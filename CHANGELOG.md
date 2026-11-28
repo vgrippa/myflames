@@ -28,6 +28,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Bug fixes
 
+- Dump, restore and clone jobs record lost connection-group consent accurately in the Audit view: refused when nothing ran, unknown once the tool had started.
 - Fixed an issue where **Rejoin to the cluster…** stayed disabled in a healthy ClusterSet primary cluster. It can now use complete SQL evidence from that primary to establish the required `OK` status; replica clusters still require additional status checks in MySQL Shell.
 - Fixed MySQL Shell dumps, restores and dry runs failing on their first step with MySQL Shell 8.0 and 8.4.
 - Fixed a dump or restore that failed after it had started being reported as a connection failure.
