@@ -11933,6 +11933,8 @@ Recordings under `test/fixtures/villagesql/`, `test/fixtures/perf/` and
 `test/fixtures/health/` cover the three codebases; synthetic development
 KNN plans are identified separately in `test/fixtures/villagesql/SYNTHETIC.md`.
 
+**ClusterSet lab** (`scripts/clusterset-matrix.sh`, MySQL 8.4 by default). MySQL 8.0 runs with `MYSQL_IMAGE=mysql:8.0.32 RUNNER_BASE_IMAGE=mysql:8.0.32 RUNNER_IMAGE=<a new tag>`; use a different runner tag, because an existing `mf-cs-runner` image is reused as is; `RUNNER_IMAGE` applies to both `scripts/clusterset-matrix.sh` and `scripts/clusterset-live.py` (the live script accepts letters, digits, `.`, `_`, `-`, `/` and `:` with no leading `-`, and refuses anything else). The script uses `RESET MASTER` below MySQL 8.2.0, and the runner build installs the system `python3` and, only when it is below 3.7 (Oracle Linux 8, Python 3.6), installs `python39` and points `python3` at it.
+
 **Live lab suites** (`test/live/`, run by `scripts/live-tests.sh`). The
 cluster lab checks are repeatable unittest suites in the spirit of mtr:
 `scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|all] [--record]` brings up
