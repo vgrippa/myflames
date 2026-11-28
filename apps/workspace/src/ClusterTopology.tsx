@@ -18,8 +18,8 @@ import type { Profile } from "./api";
 import { moveRowFocus, type Selection, type Tone } from "./kit";
 import { engineName } from "./OpsShared";
 import {
-  flowPercent, isGalera, isReadReplica, kindLabel, memberDetached, memberNoun, stateWord,
-  type ClusterMember, type ClusterReport, type ClusterRouter, type ClusterSet, type ClusterSetCluster,
+  flowPercent, isGalera, isReadReplica, kindLabel, memberDetached, memberNoun, peerReadOnNode, stateWord,
+  type ClusterMember, type ClusterPeer, type ClusterReport, type ClusterRouter, type ClusterSet, type ClusterSetCluster,
   type ClusterSetInstance,
 } from "./clusterApi";
 import "./cluster.css";
@@ -124,13 +124,48 @@ export function memberAddress(m: ClusterMember): string {
 }
 
 /** The accessible name of a card: name, marker, role, state, the tone only
- * when the state word does not already say it, the address when it differs. */
-export function memberLabel(m: ClusterMember, localWord: string | null): string {
+ * when the state word does not already say it, the address when it differs.
+ * *word* overrides the state phrase (a node read through the group). */
+export function memberLabel(m: ClusterMember, localWord: string | null, word?: string, tone?: Tone): string {
   const role = m.role ? ROLE_WORD[m.role] || m.role : "";
-  const word = stateWord(m);
+  const state = word ?? stateWord(m);
+  const status = tone ?? m.status;
   const address = memberAddress(m);
-  return [m.name, m.local && localWord ? localWord.toLowerCase() : "", role !== word ? role : "", word,
-    m.status === "unknown" ? "" : TONE_WORD[m.status], address !== m.name ? address : ""].filter(Boolean).join(", ");
+  return [m.name, m.local && localWord ? localWord.toLowerCase() : "", role !== state ? role : "", state,
+    status === "unknown" ? "" : TONE_WORD[status], address !== m.name ? address : ""].filter(Boolean).join(", ");
+}
+
+/** The engine and version of a node read through its saved connection. */
+function peerEngine(report: ClusterReport, peer: ClusterPeer): string {
+  const engine = report.kind === "pxc" ? "PXC" : report.engine === "mariadb" ? "MariaDB" : "MySQL";
+  return peer.version ? `${engine} ${peer.version}` : engine;
+}
+
+/** The full version line of a peer read, for titles. */
+function peerEngineFull(report: ClusterReport, peer: ClusterPeer): string {
+  const short = peerEngine(report, peer);
+  const product = report.kind === "pxc" ? short.replace(/^PXC/, "Percona XtraDB Cluster") : short;
+  return peer.provider_version ? `${product} · Galera provider ${peer.provider_version}` : product;
+}
+
+/** The card's own-state line for a node read through its saved connection:
+ * desync and the last committed seqno, and where the read happened. */
+function peerFlow(peer: ClusterPeer): string {
+  return [
+    peer.desync ? `Desync ${peer.desync}` : "",
+    typeof peer.last_committed === "number" ? `last committed ${peer.last_committed.toLocaleString()}` : "",
+    `read on ${peer.profile_name || "its saved connection"}`,
+  ].filter(Boolean).join(" · ");
+}
+
+/** The mark's tone for a peer-read node: the verdicts Cluster computed on
+ * that node's own read (its findings) over the state's own tone (Synced is
+ * OK, Donor/Desynced a watch, the rest not judged). */
+function peerTone(peer: ClusterPeer): Tone {
+  const state = peer.state === "Synced" ? "ok" as Tone : peer.state === "Donor/Desynced" ? "watch" as Tone : "unknown" as Tone;
+  if (peer.findings.some((f) => f.status === "problem")) return "problem";
+  if (peer.findings.some((f) => f.status === "watch")) return "watch";
+  return state;
 }
 
 function nodesText(size: number, expected: number | null, noun: string): string {
@@ -214,24 +249,29 @@ function Card({ selection, rowKey, className, label, children }: {
  * from another connection or from before a failed read. */
 export type LocalMarker = { word: string; title?: string };
 
-function MemberCard({ report, m, selection, marker, hasUse = false }: {
+function MemberCard({ report, m, selection, marker, hasUse = false, peers }: {
   report: ClusterReport; m: ClusterMember; selection?: Selection; marker: LocalMarker; hasUse?: boolean;
+  /** The group's own reads of the members (member_key to row), on a Group connection. */
+  peers?: Map<string, ClusterPeer>;
 }) {
+  const peer = !m.local ? peers?.get(m.key) : undefined;
+  const peerRead = !!peer && peerReadOnNode(peer);
   const detached = memberDetached(m);
-  const tone: Tone = m.status;
+  const tone: Tone = peerRead && peer ? peerTone(peer) : m.status;
   const role = m.role ? ROLE_WORD[m.role] || m.role : null;
   const word = stateWord(m);
-  const galeraUnread = isGalera(report) && !m.local && !m.state;
-  const markLabel = galeraUnread ? "In the component · not read here" : word;
-  const engine = memberEngine(report, m);
-  const flow = memberFlow(report, m);
+  const galeraUnread = isGalera(report) && !m.local && !m.state && !peerRead;
+  const markLabel = galeraUnread ? "In the component · not read here" : peerRead && peer ? peer.state || "Read on that node" : word;
+  const engine = peerRead && peer && peer.version ? peerEngine(report, peer) : memberEngine(report, m);
+  const engineTitle = peerRead && peer && peer.version ? peerEngineFull(report, peer) : memberEngineFull(report, m);
+  const flow = peerRead && peer ? peerFlow(peer) : memberFlow(report, m);
   const replica = isReadReplica(m);
   return (
     <Card
       selection={selection}
       rowKey={m.key}
       className={`tone-${tone}${detached ? " is-detached" : ""}${m.local ? " is-local" : ""}${replica ? " is-replica" : ""}${hasUse ? " has-use" : ""}`}
-      label={memberLabel(m, marker.word)}
+      label={memberLabel(m, marker.word, peerRead && peer ? `${peer.state || "Read"}, read on ${peer.profile_name}` : undefined, peerRead ? tone : undefined)}
     >
       <span className="cluster-card-head">
         <ServerGlyph />
@@ -240,7 +280,7 @@ function MemberCard({ report, m, selection, marker, hasUse = false }: {
       </span>
       <strong className="cluster-name" title={m.name}>{m.name}</strong>
       {memberAddress(m) !== m.name && <span className="cluster-meta" title={memberAddress(m)}>{memberAddress(m)}</span>}
-      {engine && <span className="cluster-meta" title={memberEngineFull(report, m)}>{engine}</span>}
+      {engine && <span className="cluster-meta" title={engineTitle}>{engine}</span>}
       <ClusterMark tone={tone} label={markLabel} />
       {!galeraUnread && <span className="cluster-flow" title={isGalera(report) ? GLOSSARY.galeraQueues : GLOSSARY.grQueues}>{flow}</span>}
       {m.local && <span className="cluster-local" title={marker.title}>{marker.word}</span>}
@@ -248,12 +288,15 @@ function MemberCard({ report, m, selection, marker, hasUse = false }: {
   );
 }
 
-export function ClusterTopology({ report, selection, marker = { word: "This connection" }, profiles, onSwitchConnection, onOpenReadyset, onOpenProxySql, groupName }: {
+export function ClusterTopology({ report, selection, marker = { word: "This connection" }, profiles, onSwitchConnection, onOpenReadyset, onOpenProxySql, groupName, peers }: {
   report: ClusterReport; selection?: Selection; marker?: LocalMarker;
   profiles?: Profile[]; onSwitchConnection?: (id: string) => void;
   onOpenReadyset?: () => void; onOpenProxySql?: () => void;
   /** A Group connection: a card's Use suggestion names only the group's members. */
   groupName?: string;
+  /** On a Group connection, the members' own reads (member_key to row):
+   * a read node shows its own state instead of "not read here". */
+  peers?: Map<string, ClusterPeer>;
 }) {
   const line = groupLine(report);
   const routers = report.kind === "innodb_cluster" ? report.routers : [];
@@ -277,7 +320,7 @@ export function ClusterTopology({ report, selection, marker = { word: "This conn
               const match = !m.local && onSwitchConnection ? matchingProfile(m, profiles, groupName) : undefined;
               return (
                 <li key={m.key} className={`cluster-node${memberDetached(m) ? " is-detached" : ""}`}>
-                  <MemberCard report={report} m={m} selection={selection} marker={marker} hasUse={!!match} />
+                  <MemberCard report={report} m={m} selection={selection} marker={marker} hasUse={!!match} peers={peers} />
                   {match && onSwitchConnection && (
                     <button
                       type="button"

@@ -40,7 +40,10 @@ VARIABLE_NAMES = (
 )
 VARIABLES_SQL = 'SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s)' % ', '.join(
     "'%s'" % name for name in VARIABLE_NAMES)
-STATUS_SQL = "SHOW GLOBAL STATUS LIKE 'wsrep\\_%'"
+# NO_BACKSLASH_ESCAPES disables LIKE's default escape (mysql-server/sql/
+# item_cmpfunc.cc:7039; mariadb-server/sql/sql_yacc.yy:132). Select the prefix
+# without escapes; _split_sample retains only the explicit wsrep_ allowlist.
+STATUS_SQL = "SHOW GLOBAL STATUS LIKE 'wsrep%'"
 READ_SQL = VARIABLES_SQL + '; ' + TAG + STATUS_SQL
 _EXTRA_TEXT = (
     'provider_version', 'cluster_state_uuid', 'local_state_uuid',
@@ -74,6 +77,10 @@ class _Mismatch(ValueError):
 
 class _Unproved(ValueError):
     """No gcomm UUID was available to prove a Galera member."""
+
+
+class _InvalidIdentity(ValueError):
+    """A complete response reported identity fields the binder cannot check."""
 
 
 def _text(value, limit=128):
@@ -246,10 +253,11 @@ def _unproved_packet(transport):
     # A copied provider/wsrep field would re-enable the binder's gcomm guard.
     if 'server_uuid' in evidence:
         return None
-    basic = {key: evidence.get(key) for key in ('server_id', 'hostname', 'port')}
-    dbops.target_session_guard('mariadb', basic)
-    if not evidence.get('version'):
-        return None
+    basic = {key: evidence.get(key) for key in ('server_id', 'hostname', 'port', 'version')}
+    try:
+        dbops.target_session_guard('mariadb', basic)
+    except ValueError:
+        raise _InvalidIdentity() from None
     valid_variables, valid_status = _valid_values(variables), _valid_values(status)
     if (cluster._on(valid_variables.get('wsrep_on')) is False and cluster.provider_loaded(valid_variables)
             and (cluster._on(valid_status.get('wsrep_connected')) is True
@@ -270,6 +278,8 @@ def _read_sample(conn, deadline, log_unexpected):
         sample = _unproved_packet(transport)
         if sample is not None:
             return sample
+        if transport.output is not None:
+            raise _InvalidIdentity() from None
         raise
     variables, status = _split_sample(_pairs(rows))
     _agrees(bound.variables or {}, variables, status)
@@ -604,6 +614,9 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
             entry.update(outcome='mismatch', message='This saved connection did not prove one valid matching node UUID.')
         except _Unproved:
             entry.update(outcome='unproved', message='This saved connection did not report a node UUID; membership is unproved.')
+        except _InvalidIdentity:
+            entry.update(outcome='failed', message='This server reported an identity myflames cannot check safely '
+                         '(for example an invalid version or an unusual host name), so nothing from it is shown.')
         except Exception as exc:
             if not isinstance(exc, (ConnectorError, ValueError, OSError)):
                 log_member_error()

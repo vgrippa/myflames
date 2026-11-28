@@ -245,6 +245,55 @@ export type ClusterFailure = { key: string; message: string; over: Bound<Cluster
 export const readCluster = (connection: Connection, signal?: AbortSignal) =>
   api<ClusterReport>("live/cluster", { connection }, signal);
 
+/** One saved connection of the group, read on its own (galera_peers._entry).
+ * member_key is set only for outcomes read and skipped_active and equals a
+ * members[].key of the cluster-1.1 report the active connection returned. */
+export type ClusterPeer = {
+  profile_id: string | null;
+  profile_name: string | null;
+  member_key: string | null;
+  member_name: string | null;
+  node_uuid: string | null;
+  duplicate_of: string | null;
+  outcome: "read" | "skipped_active" | "outside_view" | "unproved_membership" | "duplicate_of"
+    | "unproved" | "mismatch" | "no_password" | "not_galera" | "failed";
+  message: string | null;
+  state: string | null;
+  cluster_status: string | null;
+  last_committed: number | null;
+  metrics: Record<string, number | string | boolean | null>;
+  version: string | null;
+  provider_version: string | null;
+  desync: string | null;
+  read_at: string | null;
+  behind: number | null;
+  incomplete: string[];
+  findings: ClusterFinding[];
+  notes: string[];
+};
+
+/** The whole-cluster read of a Group connection (docs/schemas/galera-peers-1.0.json):
+ * every Galera member of the group through its own saved connection. */
+export type ClusterPeersReport = {
+  schema: "galera-peers-1.0";
+  available: boolean;
+  read_at?: string;
+  kind?: "galera" | "pxc";
+  active_profile_id?: string | null;
+  peers?: ClusterPeer[];
+  findings?: ClusterFinding[];
+  notes?: string[];
+  /** Why no peer was read, when available is false. */
+  message?: string;
+};
+
+export const readClusterPeers = (connection: Connection, signal?: AbortSignal) =>
+  api<ClusterPeersReport>("live/cluster/peers", { connection }, signal);
+
+/** The peer rows a member card may show: a proved read of that member. */
+export const peerReadOnNode = (p: ClusterPeer) =>
+  (p.outcome === "read" || p.outcome === "skipped_active") && !!p.member_key;
+
 export const KIND_LABEL: Record<ClusterKind, string> = {
   galera: "MariaDB Galera Cluster",
   pxc: "Percona XtraDB Cluster",

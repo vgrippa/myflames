@@ -15,9 +15,10 @@ from unittest import mock
 import _cluster_fixtures as F
 from myflames import cluster as m, clusterset_execution, dbops, ui
 from myflames.connector import ConnectorError
-from test_cluster import install_clusterset_batch_replay
+from test_cluster import install_clusterset_batch_replay, install_galera_evidence_replay
 
 install_clusterset_batch_replay()
+install_galera_evidence_replay()
 
 UUID = '8f1a3b2c-0d4e-11ef-9a3b-0242ac120002'
 MAX_SAFE_JS_INT = 2 ** 53 - 1
@@ -59,12 +60,12 @@ class Writes(object):
         self.conn, self.bootstrap, self.fail = conn, bootstrap, fail
         self.writes = []
 
-    def run(self, sql, extra_flags=None, timeout=None):
+    def run(self, sql, extra_flags=None, timeout=None, **kwargs):
         if 'SELECT @@global.group_replication_bootstrap_group' in sql:
             if self.bootstrap is None:
                 raise ConnectorError('mysql client exited 1: ERROR 1193 (HY000) at line 1: Unknown system variable')
             return '%s\n' % self.bootstrap
-        return self.conn.run(sql, extra_flags)
+        return self.conn.run(sql, extra_flags, timeout=timeout, **kwargs)
 
     def run_write(self, sql, extra_flags=None, timeout=None):
         self.writes.append(sql)
@@ -1233,6 +1234,223 @@ class Endpoints(Home):
                 self.assertEqual(result['not_sent'], plan['statements'])
                 self.assertEqual(calls, ['read_status(grouped=True)'])
                 self.assertIn('reaches another server or cluster', result['message'])
+
+
+class TestGaleraIdentityGuardsAndScopes(Home):
+    def setUp(self):
+        super().setUp()
+        from myflames.workspace_store import WorkspaceStore
+        self.store = WorkspaceStore(os.path.join(self.tmp.name, 'ws.sqlite3'))
+
+    def audit(self):
+        return dbops.AuditTrail(self.store, 'cluster_action', 'ui')
+
+    def test_mariadb_galera_guard_carries_version_server_uid_and_gcomm_uuid(self):
+        from myflames import reviewed_writes
+        from _reviewed_replay import SERVER_UID, guarded_packets
+
+        cases = (
+            ('galera-11.8-healthy', 'desync_node', None),
+            ('galera-11.8-donor', 'resync_node', None),
+            ('galera-11.8-non-primary', 'bootstrap_pc', 'typed'),
+        )
+        for fixture, action, typed_mode in cases:
+            with self.subTest(fixture=fixture, action=action):
+                conn = Writes(F.conn(fixture))
+                report = m.read_status(conn)
+                me = local(report)
+                plan = m.plan_action(report, action, me['key'])
+                # Public cluster-1.1 report stays unchanged; extra identity is in expect.
+                self.assertNotIn('server_id', report['server'])
+                self.assertNotIn('server_uid', report['server'])
+                self.assertNotIn('version', report['server'])
+                srv = plan['expect']['server']
+                self.assertEqual(srv['version'], report['server_version'])
+                self.assertEqual(srv['server_uid'], SERVER_UID)
+                self.assertEqual(srv['wsrep_gcomm_uuid'], report['galera']['gcomm_uuid'])
+
+                guard = reviewed_writes.session_guard(plan)[0]
+                version_hex = report['server_version'].encode('utf-8').hex()
+                self.assertIn('@@global.server_id <> 1', guard)
+                self.assertIn("@@global.hostname <> '%s'" % report['server']['hostname'], guard)
+                self.assertIn('@@global.port <> 3306', guard)
+                self.assertIn("@@global.wsrep_node_name <> '%s'" % me['name'], guard)
+                self.assertIn("NOT (BINARY @@global.version <=> BINARY X'%s')" % version_hex, guard)
+                self.assertIn("NOT (BINARY @@global.server_uid <=> BINARY '%s')" % SERVER_UID, guard)
+                self.assertIn(
+                    "NOT ((SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS "
+                    "WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid') <=> '%s')" % report['galera']['gcomm_uuid'],
+                    guard,
+                )
+
+                typed = me['name'] if typed_mode else None
+                result = m.execute_action(conn, plan, audit=self.audit(), typed=typed)
+                self.assertEqual(result['status'], 'done', result)
+                self.assertEqual(len(conn.writes), 1)
+                self.assertEqual(guarded_packets(conn.writes[0])[0][0], guard)
+
+    def test_mariadb_galera_guard_omits_unknown_or_absent_server_uid_while_keeping_version(self):
+        from myflames import reviewed_writes
+        for uid_value in ('unknown', ' unknown ', None):
+            with self.subTest(server_uid=uid_value):
+                edit = F.editor((F.VARIABLES, F.pairs(server_uid=uid_value)))
+                conn = Writes(F.recorded('galera-11.8-healthy', edit=edit)[0])
+                report = m.read_status(conn)
+                plan = m.plan_action(report, 'desync_node', local(report)['key'])
+                self.assertNotIn('server_uid', plan['expect']['server'])
+                self.assertEqual(plan['expect']['server']['version'], report['server_version'])
+                guard = reviewed_writes.session_guard(plan)[0]
+                self.assertNotIn('server_uid', guard)
+                self.assertIn("NOT (BINARY @@global.version <=> BINARY X'%s')" %
+                              report['server_version'].encode('utf-8').hex(), guard)
+                self.assertIn("WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid') <=> '%s'" %
+                              report['galera']['gcomm_uuid'], guard)
+                result = m.execute_action(conn, plan, audit=self.audit())
+                self.assertEqual(result['status'], 'done', result)
+                self.assertEqual(len(conn.writes), 1)
+
+    def test_pxc_identity_and_guard_carry_server_uuid_and_gcomm_uuid(self):
+        from myflames import reviewed_writes
+        report = F.report('pxc-8.4-healthy')
+        self.assertTrue(report._galera_bound)
+        ident = m._server_identity(report)
+        self.assertEqual(ident['engine'], 'mysql')
+        self.assertEqual(ident['kind'], 'pxc')
+        self.assertEqual(ident['server']['server_uuid'], report['server']['server_uuid'])
+        self.assertEqual(ident['server']['wsrep_gcomm_uuid'], report['galera']['gcomm_uuid'])
+        guard = dbops.target_session_guard(ident['engine'], ident['server'])[0]
+        self.assertEqual(reviewed_writes.session_guard({'expect': ident})[0], guard)
+        self.assertIn("@@global.server_uuid <> '%s'" % report['server']['server_uuid'], guard)
+        self.assertIn(
+            "NOT ((SELECT VARIABLE_VALUE FROM performance_schema.global_status "
+            "WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid') <=> '%s')" % report['galera']['gcomm_uuid'],
+            guard,
+        )
+
+    def test_changed_version_server_uid_or_gcomm_uuid_refuses_mariadb_with_nothing_sent(self):
+        other_uid = 'QkJCQkJCQkJCQkJCQkJCQkJCQkI='
+        other_gcomm = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        base_conn = Writes(F.conn('galera-11.8-healthy'))
+        base_report = m.read_status(base_conn)
+        base_plan = m.plan_action(base_report, 'desync_node', local(base_report)['key'])
+
+        changes = (
+            ('version', F.editor((F.VARIABLES, F.pairs(version='11.8.10-MariaDB-ubu2404-log')))),
+            ('server_uid_changed', F.editor((F.VARIABLES, F.pairs(server_uid=other_uid)))),
+            ('server_uid_unknown', F.editor((F.VARIABLES, F.pairs(server_uid='unknown')))),
+            ('server_uid_absent', F.editor((F.VARIABLES, F.pairs(server_uid=None)))),
+            ('wsrep_gcomm_uuid', F.editor((F.WSREP, F.pairs(wsrep_gcomm_uuid=other_gcomm)))),
+        )
+        for label, edit in changes:
+            with self.subTest(change=label):
+                changed_conn = Writes(F.recorded('galera-11.8-healthy', edit=edit)[0])
+                result = m.execute_action(changed_conn, base_plan, audit=self.audit())
+                self.assertEqual((result['status'], result['sent']), ('refused', []))
+                self.assertEqual(changed_conn.writes, [])
+
+        # Reviewing without server_uid and sending to a server that reports one also refuses.
+        no_uid_edit = F.editor((F.VARIABLES, F.pairs(server_uid=None)))
+        no_uid_report = m.read_status(F.recorded('galera-11.8-healthy', edit=no_uid_edit)[0])
+        no_uid_plan = m.plan_action(no_uid_report, 'desync_node', local(no_uid_report)['key'])
+        with_uid_conn = Writes(F.conn('galera-11.8-healthy'))
+        result = m.execute_action(with_uid_conn, no_uid_plan, audit=self.audit())
+        self.assertEqual((result['status'], result['sent']), ('refused', []))
+        self.assertEqual(with_uid_conn.writes, [])
+
+        # Even if the server swaps right after re-read, the same-packet guard refuses (ERROR 1242).
+        guard_fail = Writes(F.conn('galera-11.8-healthy'),
+                            fail=ConnectorError('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row'))
+        result = m.execute_action(guard_fail, base_plan, audit=self.audit())
+        self.assertEqual((result['status'], result['outcome'], result['sent']), ('refused', 'identity_mismatch', []))
+
+    def test_changed_pxc_server_uuid_or_gcomm_uuid_refuses_with_nothing_sent(self):
+        from myflames import reviewed_writes
+        other_server_uuid = '99999999-8888-7777-6666-555555555555'
+        other_gcomm = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        pxc_report = F.report('pxc-8.4-healthy')
+        reviewed_ident = m._server_identity(pxc_report)
+        reviewed_plan = {
+            'action': 'desync_node',
+            'statements': ['/*myflames:cluster_op*/ SET GLOBAL wsrep_desync = ON;'],
+            'expect': dict(reviewed_ident),
+        }
+        for label, edit in (
+                ('server_uuid', F.editor((F.VARIABLES, F.pairs(server_uuid=other_server_uuid)))),
+                ('wsrep_gcomm_uuid', F.editor((F.WSREP, F.pairs(wsrep_gcomm_uuid=other_gcomm))))):
+            with self.subTest(change=label):
+                changed_conn = Writes(F.recorded('pxc-8.4-healthy', edit=edit)[0])
+                result = m.execute_action(changed_conn, reviewed_plan, audit=self.audit())
+                self.assertEqual((result['status'], result['sent']), ('refused', []))
+                self.assertEqual(changed_conn.writes, [])
+                self.assertIn('reaches another server or cluster', result['message'])
+
+        # Same-packet PXC guard refusal via reviewed_writes.execute when swapped after re-read.
+        guard_fail = Writes(F.conn('pxc-8.4-healthy'),
+                            fail=ConnectorError('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row'))
+        out = reviewed_writes.execute(guard_fail, reviewed_plan, lambda: copy.deepcopy(reviewed_plan),
+                                      m.ACTION_SCHEMA_VERSION, audit=self.audit())
+        self.assertEqual((out['status'], out['outcome'], out['sent']), ('refused', 'identity_mismatch', []))
+        self.assertIn(pxc_report['server']['server_uuid'], out['session_guard'][0])
+        self.assertIn(pxc_report['galera']['gcomm_uuid'], out['session_guard'][0])
+
+    def test_action_checks_and_prepare_action_bind_galera_grants_to_reviewed_node(self):
+        from _reviewed_replay import evidence_body, evidence_options
+        other_gcomm = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        node_a = F.recorded('galera-11.8-healthy')[0]
+        node_b = F.recorded('galera-11.8-healthy', edit=F.editor((F.WSREP, F.pairs(wsrep_gcomm_uuid=other_gcomm))))[0]
+
+        class GrantsRotatingProxy(object):
+            @evidence_options
+            def run(self, sql, extra_flags=None, timeout=None):
+                body, marker = evidence_body(sql)
+                target = node_b if (marker is not None and 'myflames_grants_begin' in body) else node_a
+                return target.run(sql, extra_flags=extra_flags, timeout=timeout)
+
+        # prepare_action shares one TargetEvidenceConnection across status and SHOW GRANTS.
+        with self.assertRaises(ConnectorError) as caught:
+            m.prepare_action(GrantsRotatingProxy(), 'desync_node', check_grants=True)
+        self.assertEqual(getattr(caught.exception, 'identity_outcome', None), 'identity_unavailable')
+
+        # Direct action_checks against a different node than the report also refuses.
+        report_a = m.read_status(F.recorded('galera-11.8-healthy')[0])
+        with self.assertRaises(ConnectorError) as caught:
+            m.action_checks(node_b, report_a, 'desync_node', check_grants=True)
+        self.assertEqual(getattr(caught.exception, 'identity_outcome', None), 'identity_unavailable')
+
+    def test_execute_action_refuses_rotating_proxy_during_galera_reread_with_nothing_sent(self):
+        from _reviewed_replay import evidence_body, evidence_options
+        other_gcomm = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        for fixture, action, typed_mode in (
+                ('galera-11.8-healthy', 'desync_node', False),
+                ('galera-11.8-donor', 'resync_node', False),
+                ('galera-11.8-non-primary', 'bootstrap_pc', True)):
+            with self.subTest(fixture=fixture, action=action):
+                report = F.report(fixture)
+                me = local(report)
+                plan = m.plan_action(report, action, me['key'])
+                node_a = F.recorded(fixture)[0]
+                node_b = F.recorded(fixture, edit=F.editor((F.WSREP, F.pairs(wsrep_gcomm_uuid=other_gcomm))))[0]
+
+                class RotatingSendProxy(object):
+                    def __init__(self):
+                        self.writes = []
+
+                    @evidence_options
+                    def run(self, sql, extra_flags=None, timeout=None):
+                        body, marker = evidence_body(sql)
+                        target = node_b if (marker is not None and m.WSREP_STATUS_SQL in body) else node_a
+                        return target.run(sql, extra_flags=extra_flags, timeout=timeout)
+
+                    def run_write(self, sql, extra_flags=None, timeout=None):
+                        self.writes.append(sql)
+                        raise AssertionError('rotating proxy refusal must send nothing')
+
+                proxy = RotatingSendProxy()
+                result = m.execute_action(proxy, plan, audit=self.audit(),
+                                          typed=me['name'] if typed_mode else None)
+                self.assertEqual((result['status'], result['sent']), ('refused', []))
+                self.assertEqual(proxy.writes, [])
+                self.assertIn('identity check could not run', result['message'])
 
 
 if __name__ == '__main__':

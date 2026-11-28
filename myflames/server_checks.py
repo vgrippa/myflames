@@ -1,6 +1,7 @@
 """Server checks no other view covers: replication status, account basics,
 the query cache (MariaDB), binary log expiry, a memory scenario, dated
-version support, engine caches and Galera/wsrep.
+version support, engine caches and Galera/wsrep (state and, through
+galera_checks, configuration).
 
 :func:`server_checks` returns the ``checks-1.0`` envelope the Full analysis
 report (report.py) composes with the other views. It only reads: ``SHOW
@@ -88,7 +89,7 @@ Verified against server source (mysql-server 9.7 "M/", mariadb-server 13.0
 """
 import datetime
 
-from . import cluster, privileges
+from . import cluster, galera_checks, privileges
 from .connector import ConnectorError
 from .ps_instruments import BUILTIN_MEMORY
 from .perf_common import (Reader, Server, _bytes_text as _bytes, _count_text, _duration_text, _number, base_report,
@@ -122,6 +123,12 @@ WSREP_STATUS = ("wsrep_cluster_size", "wsrep_cluster_status", "wsrep_connected",
 WSREP_IDENTITY_STATUS = ("wsrep_gcomm_uuid", "wsrep_incoming_addresses", "wsrep_local_index", "wsrep_cluster_weight")
 WSREP_IDENTITY_SQL = "SHOW GLOBAL STATUS WHERE Variable_name IN (%s)" % ", ".join(
     "'%s'" % n for n in WSREP_IDENTITY_STATUS)
+#: What the Galera configuration checks (galera_checks.config_findings) need
+#: beyond cluster.GALERA_VARIABLES. Read in the same SHOW GLOBAL VARIABLES as
+#: the membership variables, so a Galera node costs no extra round trip; SHOW
+#: omits the names a server does not have.
+GALERA_CONFIG_VARIABLES = ("binlog_format", "innodb_autoinc_lock_mode", "wsrep_applier_threads",
+                           "wsrep_certify_nonpk", "wsrep_mode", "wsrep_slave_threads", "wsrep_sst_method")
 STATUS_VARIABLES = QCACHE_STATUS + CACHE_STATUS + WSREP_STATUS + ("Max_used_connections",)
 STATUS_SQL = "SHOW GLOBAL STATUS WHERE Variable_name IN (%s)" % ", ".join(
     "'%s'" % n for n in STATUS_VARIABLES)
@@ -1099,11 +1106,58 @@ def _wsrep_active(variables, status):
             and (_on(status.get("wsrep_connected")) or (_number(status.get("wsrep_cluster_size")) or 0) > 0))
 
 
+def _galera_config(server, raw):
+    """Galera configuration checks (galera_checks.config_findings) from the
+    variables and wsrep status this analysis already read: no extra round trip
+    and no table inventory, so the two table rules are withheld here (the
+    analysis does not read user tables for this check). A server without a
+    Galera provider gets no check, as in checks.wsrep."""
+    galera = raw.get("galera") or {}
+    variables = dict(server.variables, **(galera.get("variables") or {}))
+    provider = variables.get("wsrep_provider")
+    if provider is not None and str(provider).strip().lower() in ("", "none"):
+        # Galera explicitly disabled (checks.wsrep's scope rule).
+        return []
+    judged = galera_checks.config_findings(server.engine, server.product, server.version, variables,
+                                           status=raw.get("status") or {})
+    findings, notes = judged["findings"], judged["notes"]
+    if not findings and not notes:
+        return []
+    check_status = "info"
+    if any(f["status"] == "watch" for f in findings):
+        check_status = "watch"
+    if any(f["status"] == "problem" for f in findings):
+        check_status = "problem"
+    observation = "; ".join(f["title"] for f in findings) or \
+        "The reported Galera settings raised no finding"
+    explain = " ".join("%s: %s" % (f["title"], f["text"]) for f in findings)
+    if notes:
+        explain += (" " if explain else "") + " ".join(n["text"] for n in notes)
+    lower = dict((str(name).lower(), value) for name, value in variables.items())
+    names = []
+    for item in findings + notes:
+        if item["setting"] not in names:
+            names.append(item["setting"])
+    settings = [{"name": name, "value": lower[name.lower()], "display": lower[name.lower()]}
+                for name in names if name.lower() in lower and lower[name.lower()] is not None]
+    caveat = ("Runtime values are judged as observed, whether or not startup checks permit them (for example, "
+              "pxc_strict_mode or binlog_format changed at runtime in a session with wsrep_on OFF); a restart can "
+              "refuse a value this check judged while running. Global values are the defaults new sessions "
+              "inherit; a session can differ (wsrep_on, wsrep_replicate_myisam). User tables are not scanned "
+              "here, so non-InnoDB tables and InnoDB tables without a primary key are not judged in this report.")
+    return [_check("galera_config", "replication", "Galera configuration", check_status, observation,
+                   explain=explain, caveat=caveat, settings=settings, sources=names,
+                   value="%d finding%s, %d note%s" % (len(findings), "" if len(findings) == 1 else "s",
+                                                      len(notes), "" if len(notes) == 1 else "s"))]
+
+
 def _read_galera_inputs(reader, server):
     """The variables, status and member rows cluster.py's Galera rules read,
-    so checks.wsrep judges as the Cluster place does."""
+    so checks.wsrep judges as the Cluster place does. The one variables read
+    also carries the Galera configuration variables (GALERA_CONFIG_VARIABLES)
+    for checks.galera_config."""
     notes = []
-    variables = show_variables(reader, cluster.GALERA_VARIABLES)
+    variables = show_variables(reader, cluster.GALERA_VARIABLES + GALERA_CONFIG_VARIABLES)
     status = reader.pairs(WSREP_IDENTITY_SQL)
     table = reader.optional(cluster.WSREP_MEMBERS_SQL, "mysql.wsrep_cluster_members", notes)
     merged = dict(server.variables, **variables)
@@ -1116,7 +1170,8 @@ def compute_checks(server, raw, notes=None, as_of=None):
     """The ``checks-1.0`` report from the raw rows. Pure."""
     notes = list(notes or [])
     checks = (_replication(server, raw) + _accounts(server, raw) + _query_cache(server, raw) +
-              [_binlog_expiry(server), _memory_budget(server, raw), _version_support(server, as_of)] + _wsrep(server, raw))
+              [_binlog_expiry(server), _memory_budget(server, raw), _version_support(server, as_of)] +
+              _wsrep(server, raw) + _galera_config(server, raw))
     summary = {"status": "ok", "problem": 0, "watch": 0, "ok": 0, "info": 0, "unknown": 0}
     for check in checks:
         summary[check["status"]] += 1

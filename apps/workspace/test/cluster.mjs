@@ -18,11 +18,13 @@ import fs from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { chooseConnection, connectionOption, openConnectionPicker, openRefreshMenu } from "./chrome-helpers.mjs";
+import { chooseConnection, connectionOption, layoutMatrix, openConnectionPicker, openRefreshMenu } from "./chrome-helpers.mjs";
 import { load, open, pause } from "./perf-harness.mjs";
 
 const csShots = fileURLToPath(new URL("../../../local/cs-shots/", import.meta.url));
 mkdirSync(csShots, { recursive: true });
+const peerShots = fileURLToPath(new URL("../../../local/screens/", import.meta.url));
+mkdirSync(peerShots, { recursive: true });
 
 const R = {};
 for (const name of ["galera-11.8-healthy", "galera-11.8-donor", "galera-11.8-two-of-three", "galera-11.8-non-primary", "pxc-8.4-healthy",
@@ -40,6 +42,11 @@ const plans = [];
 const sends = [];
 const declined = [];
 const connectCalls = [];
+const peerCalls = [];
+// The whole-cluster read of the galera group, armed per case (body, delay).
+const peersMock = { body: null, delay: 0 };
+// Filled with the saved ids of the galera group profiles before they connect.
+const galeraIds = {};
 let planDelay = 0;
 const h = await open("/api/live/cluster", "cluster", {
   "/api/live/cluster/plan": (body) => {
@@ -52,19 +59,41 @@ const h = await open("/api/live/cluster", "cluster", {
     return { status: 200, body: plan, delay: planDelay };
   },
   "/api/live/cluster/action": (body) => { sends.push(body); return { status: 200, body: R["result-switchover"], delay: 1500 }; },
+  // The backend endpoint is written in parallel; mocked here from the shared
+  // contract (galera-peers-1.0).
+  "/api/live/cluster/peers": (body) => {
+    peerCalls.push(body);
+    return peersMock.body
+      ? { status: 200, body: peersMock.body, delay: peersMock.delay }
+      : { status: 400, body: { error: "The peers answer is not armed in this case." } };
+  },
   "/api/live/action/progress": () => ({ status: 200, body: R["progress-sending"] }),
   "/api/audit/declined": (body) => { declined.push(body); return { status: 200, body: { audit_id: "x", status: "declined" } }; },
   // The ClusterSet fixture's routes name the members of group "production":
-  // "local" (Local member, mf-ic-1) and "remote" (DR member, mf-dr-1).
+  // "local" (Local member, mf-ic-1) and "remote" (DR member, mf-dr-1). The
+  // galera group's members are the three nodes of the galera-11.8 fixtures.
   "/api/connect": (body) => {
     connectCalls.push(body);
     const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
-    if (name !== "production") return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
     const member = (id, profileName, host, role) => ({
       profile_id: id, profile_name: profileName, host, port: 3306,
       safety: { type: "production", read_only: false },
       server_uuid: null, role, state: null, reachable: true,
     });
+    if (name === "galera") return { status: 200, body: {
+      version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB",
+      databases: [], schemas: [],
+      group_connection: {
+        group_name: "galera",
+        effective_safety: { type: "production", read_only: false },
+        active_member_profile_id: body.active_member_profile_id || galeraIds["galera-1"],
+        primary_profile_id: null,
+        members: [member(galeraIds["galera-1"], "galera-1", "192.168.80.12", null),
+          member(galeraIds["galera-2"], "galera-2", "192.168.80.13", null),
+          member(galeraIds["galera-3"], "galera-3", "192.168.80.14", null)],
+      },
+    } };
+    if (name !== "production") return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
     return { status: 200, body: {
       version: "8.4.3", engine: "mysql", flavor: "mysql", product: "MySQL",
       databases: [], schemas: [],
@@ -235,6 +264,13 @@ try {
   // Group connection for the routed zoom.
   await api("/api/profiles/save", { value: { name: "DR member", host: "mf-dr-1", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", group: "production" } });
   await api("/api/profiles/save", { value: { name: "Read-only", host: "readonly.test", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", read_only: true } });
+  // The galera group: three saved connections opening the galera-11.8 nodes
+  // as one Group connection (the whole-cluster view reads through them). The
+  // hosts are not the fixture's, so the Use suggestions above keep matching
+  // only cluster-galera-2; the peers answer carries the members itself.
+  await api("/api/profiles/save", { value: { name: "galera-1", host: "192.168.80.12", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", group: "galera" } });
+  await api("/api/profiles/save", { value: { name: "galera-2", host: "192.168.80.13", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", group: "galera" } });
+  await api("/api/profiles/save", { value: { name: "galera-3", host: "192.168.80.14", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", group: "galera" } });
   await page.reload({ waitUntil: "networkidle0" });
 
   // Session hydration can finish after networkidle under parallel browser load.
@@ -2525,6 +2561,188 @@ try {
   assert.match(addrText, /Matched by address/, "an address-only ProxySQL link is labelled as such");
   assert.doesNotMatch(addrText, /Verified/, "an address-only match never reads Verified");
   await refreshTo(multiTierCluster);
+
+  // ---- Whole-cluster view (galera-peers-1.0): on a Group connection whose
+  // report is Galera or PXC, the Cluster place reads every member through its
+  // own saved connection, at its own triggers only.
+  assert.deepEqual(peerCalls, [], "no peers read so far: individual connections and non-Galera reports never call the endpoint");
+  await openConnectionPicker(page);
+  for (const n of ["galera-1", "galera-2", "galera-3"]) galeraIds[n] = await connectionOption(page, n);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  // The Group connection opens from the picker's group row, never from a member.
+  const openGaleraGroup = async () => {
+    await openConnectionPicker(page);
+    await page.click('.window-toolbar button[aria-label="Open group connection galera"]');
+    await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+    await page.waitForFunction(() => /galera/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+  };
+  const [m1, m2, m3] = ["galera-1", "galera-2", "galera-3"].map((n) => R["galera-11.8-healthy"].members.find((m) => m.name === n));
+  // The report as the backend serves it on this Group connection: the group bar names it.
+  const galeraGroupReport = { ...R["galera-11.8-healthy"], connection_group: { name: "galera", read: [], suggestions: [], join: [] } };
+  const peerRow = (profileName, over = {}) => ({
+    profile_id: galeraIds[profileName], profile_name: profileName, member_key: null, member_name: null, node_uuid: null,
+    duplicate_of: null, outcome: "failed", message: "This saved connection could not be read.", state: null,
+    cluster_status: null, last_committed: null, metrics: {}, version: null, provider_version: null, desync: null,
+    read_at: null, behind: null, incomplete: [], findings: [], notes: [], ...over,
+  });
+  const peersAnswer = () => ({
+    schema: "galera-peers-1.0", available: true, read_at: "2026-11-28T18:05:00Z", kind: "galera",
+    active_profile_id: galeraIds["galera-1"],
+    peers: [
+      peerRow("galera-1", { outcome: "skipped_active", member_key: m1.key, member_name: "galera-1",
+        state: "Synced", desync: "OFF", last_committed: 128800, version: "11.8.9",
+        message: "This saved connection is the connection in use; its state is in the report above." }),
+      peerRow("galera-2", { outcome: "read", member_key: m2.key, member_name: "galera-2", node_uuid: m2.uuid,
+        state: "Donor/Desynced", desync: "ON", last_committed: 128799, version: "11.8.9", provider_version: "26.4.21", message: null }),
+      peerRow("galera-3", { outcome: "no_password", message: "No password is saved for this saved connection." }),
+    ],
+    findings: [{ id: "peer-desync", status: "watch", title: "galera-2 is desynced", text: "wsrep_desync is ON on galera-2, read on galera-2.", member: m2.key }],
+    notes: ["Each node's state read through its own saved connection."],
+  });
+  const waitPeerCalls = async (n, msg) => {
+    for (let i = 0; i < 150 && peerCalls.length < n; i++) await pause(20);
+    assert.equal(peerCalls.length, n, msg);
+  };
+
+  // (a) Opening Cluster on the group reads the peers once, after the report.
+  await page.click('.main-nav button[data-place="replication"]');
+  await page.waitForSelector('.server-view[data-view="replication"]', { visible: true });
+  await openGaleraGroup();
+  await answer(galeraGroupReport);
+  peersMock.body = peersAnswer();
+  const seenBeforeOpen = state.seen.length;
+  await page.click(nav);
+  await page.waitForSelector(`${view} .cluster-topology`);
+  assert.equal(state.seen.length, seenBeforeOpen + 1, "the open read asks for the report first");
+  await waitPeerCalls(1, "opening Cluster on the group reads the peers once");
+  assert.equal(peerCalls[0].connection.group_name, "galera", "the peers read carries the Group connection");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  assert.equal(peerCalls.length, 1, "the open read starts exactly one peers read");
+
+  // A node with a peer row shows its own state, desync, last committed and
+  // version with "read on <profile>"; an unread node keeps "not read here".
+  const peerCards = await page.$$eval(`${view} .cluster-members .cluster-card`, (els) => els.map((e) => ({
+    name: e.querySelector(".cluster-name")?.textContent,
+    state: e.querySelector(".cluster-mark")?.textContent,
+    flow: e.querySelector(".cluster-flow")?.textContent || null,
+    meta: [...e.querySelectorAll(".cluster-meta")].map((m) => m.textContent) })));
+  const cardByName = Object.fromEntries(peerCards.map((c) => [c.name, c]));
+  assert.equal(cardByName["galera-1"].state, "Synced", "the connected node is unchanged");
+  assert.equal(cardByName["galera-2"].state, "Donor/Desynced", "a read node shows its own state");
+  assert.match(cardByName["galera-2"].flow, /Desync ON · last committed 128,799 · read on galera-2/);
+  assert.ok(cardByName["galera-2"].meta.includes("MariaDB 11.8.9"), `a read node shows its own version: ${cardByName["galera-2"].meta}`);
+  assert.equal(cardByName["galera-3"].state, "In the component · not read here", "an unread node keeps the component line");
+  assert.equal(cardByName["galera-3"].flow, null);
+  // The compact per-connection list: each outcome's message.
+  const peerList = await page.$$eval(`${view} .cluster-peers li`, (els) => els.map((e) => ({
+    name: e.querySelector(".cluster-peer-name")?.textContent, outcome: e.dataset.outcome, text: e.textContent })));
+  assert.deepEqual(peerList.map((r) => [r.name, r.outcome]),
+    [["galera-1", "skipped_active"], ["galera-2", "read"], ["galera-3", "no_password"]]);
+  assert.match(peerList[0].text, /connection in use/);
+  assert.match(peerList[2].text, /No password is saved/, "an unread connection says why");
+  // The response findings sit beside the Cluster findings, marked as read
+  // across the group.
+  const groupFindings = await h.text(`${view} .cluster-peer-findings`);
+  assert.match(groupFindings, /Read across the group/);
+  assert.match(groupFindings, /galera-2 is desynced/);
+  await layoutMatrix(page, peerShots, "cluster-peers", { frame: `${view} .cluster-topology` });
+  await setTheme("system");
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+
+  // (b) Cluster's own Refresh reads the peers once more, after the report.
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitPeerCalls(2, "the place's own Refresh reads the peers once");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  assert.equal(peerCalls.length, 2, "Refresh starts exactly one peers read");
+
+  // The Server place's Refresh all supplies the report; it never starts the
+  // peers read, and reopening Cluster after it reads nothing again.
+  await h.server();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await openRefreshMenu(page);
+  await page.click(".server-place [data-action=refresh-all]");
+  await page.waitForFunction(() => !document.querySelector(".server-place .refresh-all-stop") && /refreshed/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""), { timeout: 20000 });
+  await pause(400);
+  assert.equal(peerCalls.length, 2, "Refresh all never reads the peers");
+  await page.click(nav);
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  assert.equal(peerCalls.length, 2, "reopening after Refresh all does not read the peers again");
+
+  // Retry after a failed read reads the peers again, once.
+  state.fallback = { status: 400, body: { error: "mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL server on '192.168.80.2' (61)" } };
+  await h.refresh();
+  await page.waitForFunction((sel) => document.querySelector(`${sel} .view-status .error`), {}, view);
+  await pause(200);
+  assert.equal(peerCalls.length, 2, "a failed report read does not read the peers");
+  await answer(galeraGroupReport);
+  await page.click(`${view} .view-status-retry`);
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`) && !document.querySelector(`${sel} .view-status .error`), {}, view);
+  await waitPeerCalls(3, "Retry reads the peers once");
+  await page.waitForSelector(`${view} .cluster-peers`);
+
+  // (c) A completed Cluster action reads the peers once, after its follow-up read.
+  await answer(galeraGroupReport);
+  await page.click(`${view} .cluster-card[data-row-key="${m1.key}"]`);
+  await page.waitForSelector(".view-inspector .review-actions button");
+  await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+    .find((b) => b.textContent.trim() === "Desync this node…").click());
+  await page.waitForSelector("dialog.action-review[open]", { visible: true });
+  const sendsBeforePeers = sends.length;
+  await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+  await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+    .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+  assert.equal(sends.length, sendsBeforePeers + 1, "the reviewed Desync was sent");
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitPeerCalls(4, "a completed Cluster action reads the peers once after its follow-up read");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await page.keyboard.press("Escape");
+  await pause(200);
+
+  // A connection change drops a peers answer that arrives late.
+  peersMock.delay = 1200;
+  await h.refresh();
+  await waitPeerCalls(5, "the slow peers read started");
+  await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
+  assert.match(await h.text(`${view} .cluster-peers-status`), /Reading 3 group members…/);
+  await chooseConnection(page, await connectionOption(page, "Solo"));
+  await pause(1600);
+  assert.equal(await page.$(`${view} .cluster-peers`), null, "the late answer is dropped after the switch");
+  assert.equal(await page.$(`${view} .cluster-peers-status`), null, "no busy line survives the switch");
+  peersMock.delay = 0;
+  // A non-group connection showing the same Galera report never reads peers.
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await pause(300);
+  assert.equal(peerCalls.length, 5, "a connection without a group never calls the endpoint");
+
+  // Stop ends the peers read with a reason, the late answer is dropped, and
+  // Read them starts one new read.
+  await openGaleraGroup();
+  await answer(galeraGroupReport);
+  await h.refresh();
+  await waitPeerCalls(6, "back on the group, Refresh reads the peers");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  peersMock.delay = 1500;
+  await h.refresh();
+  await waitPeerCalls(7, "the slow peers read started again");
+  await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
+  await page.click(`${view} .cluster-peers-stop`);
+  await page.waitForFunction((sel) => /Stopped/.test(document.querySelector(`${sel} .cluster-peers-status`)?.textContent || ""), {}, view);
+  await pause(1800);
+  assert.equal(await page.$(`${view} .cluster-peers`), null, "a stopped read shows no result from the late answer");
+  peersMock.delay = 0;
+  await page.evaluate((sel) => [...document.querySelectorAll(`${sel} .cluster-peers-status button`)]
+    .find((b) => b.textContent.trim() === "Read them")?.click(), view);
+  await waitPeerCalls(8, "Read them starts one new peers read");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  assert.equal(peerCalls.length, 8, "every peers trigger fired exactly once");
 
   assert.deepEqual(h.errors, []);
   console.log("cluster: ok");

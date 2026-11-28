@@ -2037,6 +2037,111 @@ class TestAdditionalCheckFamilies(ReportShape):
         self.assertIn('Performance Schema is off', finding(result, 'checks.memory_budget')['verdict'])
 
 
+class TestGaleraConfigCheck(unittest.TestCase):
+    """checks.galera_config surfaces galera_checks.config_findings from the
+    variables and wsrep status the Full analysis already reads.
+
+    The Galera variable sets come from the live cluster recordings
+    (fixtures/cluster, MariaDB 11.8 galera-healthy-galera-1 and PXC 8.4
+    pxc-healthy-pxc-1). The two non-wsrep names those recordings lack
+    (binlog_format, innodb_autoinc_lock_mode) are modeled test values, marked
+    where set."""
+
+    GALERA_FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures', 'cluster')
+    WSREP_OK = {'wsrep_cluster_size': '3', 'wsrep_cluster_status': 'Primary', 'wsrep_connected': 'ON',
+                'wsrep_ready': 'ON', 'wsrep_local_state': '4', 'wsrep_local_state_comment': 'Synced',
+                'wsrep_flow_control_paused': '0', 'wsrep_local_cert_failures': '0'}
+
+    def recorded_variables(self, name):
+        with open(os.path.join(self.GALERA_FIXTURES, name + '.json'), encoding='utf-8') as handle:
+            queries = json.load(handle)['queries']
+        identity = dict(zip(queries['identity']['columns'], queries['identity']['rows'][0]))
+        variables = dict(queries['wsrep_variables']['rows'])
+        variables.update(dict(queries.get('pxc_variables', {}).get('rows') or []))
+        variables['version'] = identity['version']
+        variables['version_comment'] = identity['version_comment']
+        return variables
+
+    def analysis(self, variables, drop=()):
+        """compute_checks as server_checks.server_checks builds it: the
+        preflight names on the Server, the Galera read's variables under
+        raw['galera'] (GALERA_VARIABLES plus GALERA_CONFIG_VARIABLES)."""
+        preflight = dict((k, variables[k])
+                         for k in ('version', 'version_comment', 'wsrep_on', 'wsrep_provider') if k in variables)
+        galera_names = cluster.GALERA_VARIABLES + server_checks.GALERA_CONFIG_VARIABLES
+        galera = dict((k, v) for k, v in variables.items() if k in galera_names)
+        for name in drop:
+            galera.pop(name, None)
+        raw = {'status': dict(self.WSREP_OK),
+               'galera': {'variables': galera, 'status': {}, 'members': None, 'pxc': None, 'notes': []}}
+        checks = server_checks.compute_checks(Server(preflight, {}), raw)['checks']
+        return dict((c['key'], c) for c in checks)
+
+    def test_mariadb_galera_fixture_reports_config_findings(self):
+        variables = self.recorded_variables('galera-healthy-galera-1')
+        variables.update(binlog_format='ROW', innodb_autoinc_lock_mode='2')  # modeled
+        check = self.analysis(variables)['galera_config']
+        # The recording's wsrep_sst_method is rsync: the donor blocks writes.
+        self.assertEqual(check['status'], 'watch')
+        self.assertIn('wsrep_sst_method is rsync', check['why'])
+        self.assertIn({'name': 'wsrep_sst_method', 'value': 'rsync', 'display': 'rsync'}, check['settings'])
+        self.assertIn('wsrep_sst_method', check['sources'])
+        # Notes: wsrep_mode lacks REQUIRED_PRIMARY_KEY; the applier count.
+        self.assertIn('REQUIRED_PRIMARY_KEY', check['explain'])
+        self.assertIn('wsrep_slave_threads set to 1', check['explain'])
+        self.assertIn('User tables are not scanned', check['caveat'])
+        json.dumps(check, allow_nan=False)
+        finding = report._check_findings('checks', [check], {})[0]
+        self.assertEqual(set(finding), FINDING_FIELDS)
+        self.assertEqual(finding['family'], 'replication')
+        self.assertEqual(finding['title'], 'Galera configuration')
+        # A non-ROW binary log format is a problem, with its setting kept.
+        check = self.analysis(dict(variables, binlog_format='STATEMENT'))['galera_config']
+        self.assertEqual(check['status'], 'problem')
+        self.assertIn('binlog_format is STATEMENT', check['why'])
+        self.assertIn({'name': 'binlog_format', 'value': 'STATEMENT', 'display': 'STATEMENT'}, check['settings'])
+
+    def test_pxc84_without_global_wsrep_on_reports_config_findings(self):
+        variables = self.recorded_variables('pxc-healthy-pxc-1')
+        self.assertNotIn('wsrep_on', variables)  # PXC 8.4 has no global wsrep_on
+        variables.update(binlog_format='ROW', innodb_autoinc_lock_mode='2')  # modeled
+        check = self.analysis(dict(variables, pxc_strict_mode='PERMISSIVE'))['galera_config']
+        self.assertEqual(check['status'], 'watch')
+        self.assertIn('pxc_strict_mode is PERMISSIVE', check['why'])
+        self.assertIn({'name': 'pxc_strict_mode', 'value': 'PERMISSIVE', 'display': 'PERMISSIVE'},
+                      check['settings'])
+        self.assertIn('wsrep_applier_threads set to 2', check['explain'])
+        # The recording's ENFORCING raises no finding; the applier note remains.
+        check = self.analysis(variables)['galera_config']
+        self.assertEqual(check['status'], 'info')
+        self.assertNotIn('pxc_strict_mode is', check['why'])
+        self.assertIn('wsrep_applier_threads set to 2', check['explain'])
+
+    def test_non_galera_servers_get_no_config_check(self):
+        for variables in ({'version': '8.4.11', 'version_comment': 'MySQL Community Server - GPL'},
+                          {'version': '11.4.13-MariaDB', 'version_comment': 'mariadb.org binary distribution',
+                           'wsrep_on': 'OFF'},
+                          {'version': '8.4.11', 'version_comment': 'MySQL Community Server - GPL',
+                           'wsrep_provider': 'none'}):
+            with self.subTest(variables=variables):
+                self.assertNotIn('galera_config', self.analysis(variables))
+
+    def test_missing_inputs_withhold_judgment_as_notes(self):
+        variables = self.recorded_variables('galera-healthy-galera-1')
+        variables.update(innodb_autoinc_lock_mode='2')  # modeled
+        check = self.analysis(variables, drop=('wsrep_sst_method', 'wsrep_mode', 'wsrep_slave_threads'))[
+            'galera_config']
+        # binlog_format was never read, the rest was dropped: withheld
+        # judgments are notes, never findings.
+        self.assertEqual(check['status'], 'info')
+        self.assertEqual(check['value'], '0 findings, 4 notes')
+        for name in ('wsrep_sst_method', 'wsrep_mode', 'binlog_format', 'wsrep_slave_threads'):
+            self.assertIn(name, check['explain'])
+            self.assertIn(name, check['sources'])
+        self.assertIn('could not be checked', check['explain'])
+        self.assertNotIn('wsrep_sst_method is', check['why'])
+
+
 class TestUnknownVersionSupportText(unittest.TestCase):
     """Live review: GA MariaDB 12.3 and 13.0 and MySQL 26.7 have no proved
     maintenance date, so Version support is unknown. The text report showed

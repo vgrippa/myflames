@@ -220,26 +220,16 @@ def _provider_connected(stat):
 
 
 def _galera_enabled(var, stat=None):
-    """True for a Galera node: uses server_info.galera_enabled when present,
-    else checks global wsrep_on (MariaDB) and wsrep_provider (PXC has no
-    global wsrep_on: percona-xtradb-cluster/sql/sys_vars.cc:8384-8388).
+    """True for a Galera node: server_info.galera_enabled decides from the
+    global wsrep_on (MariaDB) and wsrep_provider (PXC has no global wsrep_on:
+    percona-xtradb-cluster/sql/sys_vars.cc:8384-8388).
 
     MariaDB allows SET GLOBAL wsrep_on=OFF without disconnecting a loaded
     provider (mariadb-server/sql/wsrep_var.cc:167-218; myflames/cluster.py:933-962),
     so wsrep_on=OFF with a loaded, connected provider is still checked.
     """
-    helper = getattr(server_info, "galera_enabled", None)
-    if helper is not None:
-        if helper(var):
-            return True
-        return _provider_loaded(var) and _provider_connected(stat)
-    on_state, on_val = _parse_bool(var, "wsrep_on")
-    if on_state == "valid":
-        if on_val:
-            return True
-        return _provider_loaded(var) and _provider_connected(stat)
-    if on_state == "absent":
-        return _provider_loaded(var)
+    if server_info.galera_enabled(var):
+        return True
     return _provider_loaded(var) and _provider_connected(stat)
 
 

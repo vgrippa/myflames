@@ -27,9 +27,9 @@ import { useOpenRead, useViewOnScreen } from "./viewOnScreen";
 import { Commands, engineName, plural } from "./OpsShared";
 import {
   ageText, blindMember, checkInText, failureText, flowPercent, identityText, isGalera, isReadReplica, kindLabel,
-  memberNoun, readCluster, stateWord, utcText, planClusterAction, sendClusterAction,
-  type ClusterAction, type ClusterFailure, type ClusterFinding, type ClusterMember, type ClusterReport, type ClusterRouter,
-  type ClusterSetCluster, type ClusterSetMember,
+  memberNoun, peerReadOnNode, readCluster, readClusterPeers, stateWord, utcText, planClusterAction, sendClusterAction,
+  type ClusterAction, type ClusterFailure, type ClusterFinding, type ClusterMember, type ClusterPeer, type ClusterPeersReport,
+  type ClusterReport, type ClusterRouter, type ClusterSetCluster, type ClusterSetMember,
 } from "./clusterApi";
 import {
   ClusterMark, ClusterTopology, GLOSSARY, instanceProfile, matchingProfile, namedGroupProfile, memberAddress, memberEngine,
@@ -245,19 +245,36 @@ export function findingKeys(findings: ClusterFinding[]): string[] {
   });
 }
 
+/** The place's own whole-cluster read of a Group connection (the Cluster
+ * report itself stays the shell's): one flight per connection, dropped with it. */
+type ClusterPeersState =
+  | { key: string; phase: "reading" }
+  | { key: string; phase: "done"; report: ClusterPeersReport }
+  | { key: string; phase: "error"; message: string }
+  | { key: string; phase: "stopped" };
+
+/** One line of the per-connection list: the outcome's message (read, or not
+ * read and why). */
+function peerLine(p: ClusterPeer): string {
+  if (p.message) return p.message;
+  if (peerReadOnNode(p)) return [p.state, p.desync ? `desync ${p.desync}` : ""].filter(Boolean).join(", ") || "Read.";
+  return "Not read.";
+}
+
 /** Findings, one compact line each: the state's shape, the title in
  * foreground text with only the member name as a link, and the reason on
  * demand, stacked under the title. Details stay open by the finding's
  * identity, so a refresh never opens another finding; the caller remounts
  * this per connection, so nothing carries over to another cluster. */
-function Findings({ report, selection }: { report: ClusterReport; selection: Selection }) {
+function FindingList({ findings, names, selection, label }: {
+  findings: ClusterFinding[]; names: Map<string, string>; selection: Selection; label: string;
+}) {
   const base = useId();
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  const names = new Map(report.members.map((m) => [m.key, m.name]));
-  const keys = findingKeys(report.findings);
+  const keys = findingKeys(findings);
   return (
-    <ul className="cluster-findings" aria-label="Findings">
-      {report.findings.map((f: ClusterFinding, i) => {
+    <ul className="cluster-findings" aria-label={label}>
+      {findings.map((f: ClusterFinding, i) => {
         const id = `${base}-finding-${i}`;
         const key = keys[i];
         const name = f.member ? names.get(f.member) : undefined;
@@ -284,6 +301,11 @@ function Findings({ report, selection }: { report: ClusterReport; selection: Sel
       })}
     </ul>
   );
+}
+
+/** The Cluster report's own findings. */
+function Findings({ report, selection }: { report: ClusterReport; selection: Selection }) {
+  return <FindingList findings={report.findings} names={new Map(report.members.map((m) => [m.key, m.name]))} selection={selection} label="Findings" />;
 }
 
 /** One action group (cluster-wide on the overview, or a member's on its
@@ -513,9 +535,70 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
         : `Reading ${zoom.name} through ${zoomCluster?.route?.profile_name || "the saved connection"}…`}
     </p>
   );
-  async function load(force = false) {
+  // The whole-cluster view on a Group connection (galera-peers-1.0): every
+  // Galera member of the group read through its own saved connection. The
+  // peer read is this place's own; the Cluster report stays the shell's.
+  // Triggers: Cluster open on screen (once per connection, even when Refresh
+  // all already supplied the report), this place's own Refresh and Retry, and
+  // once after a completed Cluster action. Never because the Server place's
+  // Refresh all changed the report, never without group_name, never for a
+  // report that is not Galera or PXC, never on a timer.
+  const [peers, setPeers] = useState<ClusterPeersState | null>(null);
+  const peerAbort = useRef<AbortController | null>(null);
+  const peerRequested = useRef<string | null>(null);
+  async function readPeers() {
+    // Single flight per connection.
+    if (disabled || !connection.group_name || peerAbort.current) return;
+    const controller = new AbortController();
+    peerAbort.current = controller;
+    const key = reads.key;
+    setPeers({ key, phase: "reading" });
+    try {
+      const result = await readClusterPeers(connection, controller.signal);
+      if (peerAbort.current !== controller) return; // stopped, or the connection changed
+      setPeers({ key, phase: "done", report: result });
+    } catch (error) {
+      if (peerAbort.current !== controller) return;
+      setPeers({ key, phase: "error", message: failureText((error as Error).message) });
+    } finally {
+      if (peerAbort.current === controller) peerAbort.current = null;
+    }
+  }
+  function stopPeers() {
+    const controller = peerAbort.current;
+    if (!controller) return;
+    peerAbort.current = null;
+    controller.abort();
+    setPeers({ key: reads.key, phase: "stopped" });
+  }
+  // A connection change drops peer results and in-flight answers.
+  useEffect(() => {
+    peerRequested.current = null;
+    const controller = peerAbort.current;
+    peerAbort.current = null;
+    controller?.abort();
+    setPeers(null);
+  }, [reads.key]);
+  // Unmounted: nothing waits for the peer read.
+  useEffect(() => () => {
+    const controller = peerAbort.current;
+    peerAbort.current = null;
+    controller?.abort();
+  }, []);
+  // Opening Cluster on screen reads the peers once per connection, after the
+  // report, even when Refresh all already supplied it. A report Refresh all
+  // changes while the place is open starts nothing (peerRequested holds).
+  const peersOpenReady = !disabled && !!onScreen && !!connection.group_name && !stale && !!report && report.available && isGalera(report);
+  useEffect(() => {
+    if (!peersOpenReady || peerRequested.current === reads.key) return;
+    peerRequested.current = reads.key;
+    void readPeers();
+  }, [peersOpenReady, reads.key]);
+  async function load(force = false, withPeers = false) {
     if (disabled) return;
-    await reads.run("cluster", "Reading the cluster…", readCluster, onReport, { force, onError: (message) => onFailure?.(reads.key, message) });
+    const read = await reads.run("cluster", "Reading the cluster…", readCluster, onReport, { force, onError: (message) => onFailure?.(reads.key, message) });
+    // The peer read starts after the report and never delays it.
+    if (withPeers && read && read.report.available && isGalera(read.report) && connection.group_name) void readPeers();
   }
   // A routed zoom moved the place to the route's member (the shell's
   // per-place member routing): read that member once its connection is in
@@ -539,7 +622,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
     connection, operation: "cluster_action",
     send: (c, plan, token, typed, progressId) => sendClusterAction(c, plan, token, typed, progressId,
       reviewedTarget.current?.token === token ? reviewedTarget.current.profileId : null),
-    onSent: () => { void load(true); },
+    onSent: () => { void load(true, true); },
   });
   const seenGroupRevision = useRef(0);
   const groupChanged = seenGroupRevision.current !== groupRevision;
@@ -561,6 +644,12 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   const chosenRouter = routerIndex >= 0 ? routers[routerIndex] : undefined;
   const galera = !!report && isGalera(report);
   const noun = report ? memberNoun(report) : "Member";
+  // The whole-cluster read of this connection, only while it is current.
+  const peersHere = peers && peers.key === reads.key ? peers : null;
+  const peersReport = peersHere?.phase === "done" && peersHere.report.available ? peersHere.report : null;
+  const peersByMember = new Map<string, ClusterPeer>();
+  for (const p of peersReport?.peers || []) if (peerReadOnNode(p) && p.member_key) peersByMember.set(p.member_key, p);
+  const groupSize = connection.group_name ? (profiles || []).filter((p) => (p.group || "").trim() === connection.group_name).length : 0;
 
   // Changes only on the current report of the connection in use, with its
   // write policy known and not read-only.
@@ -745,6 +834,15 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   const tone: Tone | undefined = !report || !isCluster ? (report && !report.available ? "unknown" : undefined) : report.status;
   const failed = current ? failureText(current.message) : reads.error && !onFailure ? failureText(reads.error) : zoomMismatch;
   const findings = isCluster && report!.findings.length > 0 && shownTab !== "routers" ? <Findings key={bound?.key} report={report!} selection={selection} /> : null;
+  // The group's own findings, beside the Cluster findings and marked as read
+  // across the group. Server text renders as text only.
+  const peerFindings = isCluster && peersReport && (peersReport.findings || []).length > 0 && shownTab !== "routers" ? (
+    <div className="cluster-peer-findings" key={`peer-findings:${bound?.key}`}>
+      <span className="cluster-row-label">Read across the group</span>
+      <FindingList findings={peersReport.findings || []} names={new Map(report!.members.map((m) => [m.key, m.name]))}
+        selection={selection} label="Findings read across the group" />
+    </div>
+  ) : null;
   const summaryNotes = useMemo(() => {
     if (!report) return undefined;
     const list = [...report.notes];
@@ -760,7 +858,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   // Routers have different columns, so each has its own id and instance.
   const membersTable = galera ? "cluster.nodes" : "cluster.members";
   return (
-    <ViewLayout id="cluster" title="Cluster" className={`cluster-view${failedOver ? " is-stale" : ""}`} onRefresh={() => { void load(); }} refreshDisabled={disabled}
+    <ViewLayout id="cluster" title="Cluster" className={`cluster-view${failedOver ? " is-stale" : ""}`} onRefresh={() => { void load(false, true); }} refreshDisabled={disabled}
       loading={!!reads.loading} otherConnection={other} inspector={content}
       inspectorEmpty={<p>Select a {noun.toLowerCase()} to see its state, role, queues and where each value comes from.</p>}
       controls={isCluster ? (
@@ -784,7 +882,28 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
       </>}
       status={<>
         <ViewStatus loading={reads.loading || (actions.planning ? "Reading the member for review…" : undefined)} error={failed || actions.error}
-          onStop={reads.loading ? reads.stop : undefined} onRetry={failed && !actions.error ? () => { void load(true); } : undefined} doneAt={reads.doneAt} />
+          onStop={reads.loading ? reads.stop : undefined} onRetry={failed && !actions.error ? () => { void load(true, true); } : undefined} doneAt={reads.doneAt} />
+        {peersHere?.phase === "reading" && (
+          <p className="cluster-peers-status" role="status">
+            Reading {groupSize ? plural(groupSize, "group member") : "group members"}…
+            <button type="button" className="text-button cluster-peers-stop" onClick={stopPeers}>Stop</button>
+          </p>
+        )}
+        {peersHere?.phase === "stopped" && (
+          <p className="cluster-peers-status" role="status">
+            Stopped: the group members were not read.
+            <button type="button" className="text-button" onClick={() => { void readPeers(); }}>Read them</button>
+          </p>
+        )}
+        {peersHere?.phase === "error" && (
+          <p className="cluster-peers-status" role="status">
+            The group members could not be read: {peersHere.message}
+            <button type="button" className="text-button" onClick={() => { void readPeers(); }}>Retry</button>
+          </p>
+        )}
+        {peersHere?.phase === "done" && !peersHere.report.available && (
+          <p className="cluster-peers-status" role="status">{peersHere.report.message || "The group members were not read."}</p>
+        )}
         {actions.result && <ActionResult shown={actions.result} onClose={actions.clearResult} />}
         {/* Close leaves progress here even while the inspector hides the list. */}
         {actions.sheet}
@@ -858,9 +977,9 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
             </div>
           )}
           {/* Not OK: what is wrong comes first, above the tiles. */}
-          {showClusterSummary && report.status !== "ok" && findings}
+          {showClusterSummary && report.status !== "ok" && <>{findings}{peerFindings}</>}
           {showClusterSummary && tiles}
-          {showClusterSummary && report.status === "ok" && findings}
+          {showClusterSummary && report.status === "ok" && <>{findings}{peerFindings}</>}
           {shownTab === "topology" ? (
             cs && !zoom ? (
               <div className="clusterset-zoom" key="set-map">
@@ -918,7 +1037,22 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
                 <ClusterTopology report={report} selection={selection} marker={marker}
                   profiles={!stale ? profiles : undefined} onSwitchConnection={!stale ? onSwitchConnection : undefined}
                   onOpenReadyset={!stale ? onOpenReadyset : undefined} onOpenProxySql={!stale ? onOpenProxySql : undefined}
-                  groupName={!stale ? connection.group_name : undefined} />
+                  groupName={!stale ? connection.group_name : undefined} peers={peersByMember} />
+                {/* The whole-cluster read: each saved connection, read or not and why. */}
+                {galera && connection.group_name && peersReport && (
+                  <section className="cluster-peers" aria-label="Each node's own read through the group">
+                    <span className="cluster-row-label">Each node's own read · {connection.group_name}</span>
+                    <ul>
+                      {(peersReport.peers || []).map((p) => (
+                        <li key={p.profile_id || p.profile_name || ""} data-outcome={p.outcome}>
+                          <span className="cluster-peer-name">{p.profile_name || p.profile_id || "Saved connection"}</span>
+                          <span className="cluster-peer-message">{peerLine(p)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    {(peersReport.notes || []).map((note, i) => <p key={i} className="hint">{note}</p>)}
+                  </section>
+                )}
               </>
             )
           ) : shownTab === "members" ? (
@@ -962,7 +1096,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
           )}
         </>}
       </> : reads.loading ? null : failed ? (
-        <EmptyState icon="cluster" title="Could not read the cluster" action={<ToolbarButton primary disabled={disabled} onClick={() => { void load(); }}>Retry</ToolbarButton>}>
+        <EmptyState icon="cluster" title="Could not read the cluster" action={<ToolbarButton primary disabled={disabled} onClick={() => { void load(false, true); }}>Retry</ToolbarButton>}>
           {failed}
         </EmptyState>
       ) : (

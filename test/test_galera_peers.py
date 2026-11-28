@@ -234,6 +234,14 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertTrue(matches, 'Missing finding ' + finding_id)
         return matches[0]
 
+    def test_status_sql_does_not_depend_on_backslash_escapes(self):
+        self.assertNotIn('\\', galera_peers.STATUS_SQL)
+        self.assertIn("LIKE 'wsrep%'", galera_peers.STATUS_SQL)
+        # The broader prefix cannot retain an unrelated or invented status.
+        _variables, status = galera_peers._split_sample({
+            'wsrep_ready': 'ON', 'wsrepExtra': 'hostile', 'wsrep_unknown': 'hostile'})
+        self.assertEqual(status, {'wsrep_ready': 'ON'})
+
     def test_recorded_three_nodes_map_without_reopening_the_active_member(self):
         original = copy.deepcopy(self.report)
         result = self.read()
@@ -1006,7 +1014,6 @@ class GaleraPeerTests(unittest.TestCase):
                                 wsrep_evs_repl_latency='\x1b\u202e</script>' + 'x' * 300000,
                                 wsrep_last_committed='9' * 4000,
                                 wsrep_local_cached_downto='9' * 4000)
-        answer['variables']['version'] = '11.8.9-MariaDB\0</script>' + 'x' * 500000
         result = self.read()
         peer = self.rows(result)[self.names[1]]
         self.assertEqual(peer['outcome'], 'read')
@@ -1032,6 +1039,61 @@ class GaleraPeerTests(unittest.TestCase):
                 self.assertLessEqual(len(value), 4096 if key in ('evs_delayed', 'evs_repl_latency') else 128, key)
         self.assertIn('</script>', peer['state'])
         self.assertLess(len(json.dumps(result, allow_nan=False)), 50000)
+
+    def assert_invalid_identity(self, result):
+        peer = self.rows(result)[self.names[1]]
+        self.assertEqual(peer['outcome'], 'failed')
+        self.assertEqual(peer['message'],
+                         'This server reported an identity myflames cannot check safely '
+                         '(for example an invalid version or an unusual host name), so nothing from it is shown.')
+        for key in ('member_key', 'member_name', 'node_uuid', 'state', 'cluster_status',
+                    'last_committed', 'version', 'provider_version', 'desync', 'read_at', 'behind'):
+            self.assertIsNone(peer[key], key)
+        self.assertTrue(all(value is None for value in peer['metrics'].values()))
+        self.assertEqual(peer['findings'], [])
+        self.assertEqual(peer['notes'], [])
+        self.assertNotIn('</script>', json.dumps(result))
+
+    def test_hostile_version_fails_closed_without_retaining_server_text(self):
+        versions = ['11.8.9-MariaDB\0</script>' + 'x' * 500000,
+                    '11.8.9-MariaDB\r</script>', '11.8.9-MariaDB\n</script>',
+                    'x' * 65, '\u00e9' * 33]
+        for version in versions:
+            with self.subTest(version_length=len(version)):
+                self.configure('galera')
+                self.answers[self.names[1] + '.example']['variables']['version'] = version
+                result = self.read()
+                self.assert_invalid_identity(result)
+                self.assertNotIn(version, json.dumps(result, ensure_ascii=False))
+
+    def test_unsafe_host_name_fails_closed_with_the_identity_reason(self):
+        for hidden_uuid in (False, True):
+            with self.subTest(hidden_uuid=hidden_uuid):
+                self.configure('galera')
+                answer = self.answers[self.names[1] + '.example']
+                answer['variables']['hostname'] = 'unsafe host</script>'
+                if hidden_uuid:
+                    answer['variables']['wsrep_on'] = 'OFF'
+                    answer['status'].pop('wsrep_gcomm_uuid')
+                self.assert_invalid_identity(self.read())
+
+    def test_hidden_uuid_does_not_allow_an_invalid_version_observation(self):
+        answer = self.answers[self.names[1] + '.example']
+        answer['variables'].update(version='11.8.9-MariaDB\0</script>', wsrep_on='OFF')
+        answer['status'].pop('wsrep_gcomm_uuid')
+        self.assert_invalid_identity(self.read())
+
+    def test_unreachable_peer_keeps_the_generic_failure_message(self):
+        self.clients.failures[self.names[1] + '.example'] = connector.ConnectorError(
+            'Unreachable: password=private-password-galera-2 </script>')
+        result = self.read()
+        peer = self.rows(result)[self.names[1]]
+        self.assertEqual(peer['outcome'], 'failed')
+        self.assertEqual(peer['message'], 'This saved connection could not be read.')
+        self.assertIsNone(peer['member_key'])
+        self.assertIsNone(peer['version'])
+        self.assertNotIn('</script>', json.dumps(result))
+        self.assertNotIn('private-password', json.dumps(result))
 
     def test_unavailable_report_refuses_before_any_open_or_secret_lookup(self):
         self.report['available'] = False

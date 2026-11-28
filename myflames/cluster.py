@@ -268,7 +268,16 @@ def _preflight(reader):
     status = reader.pairs(_LOST_SQL)
     return Server(variables, status), current_user
 
-WSREP_STATUS_SQL = "SHOW GLOBAL STATUS WHERE Variable_name LIKE 'wsrep\\_%'"
+# Explicit ESCAPE '!' avoids backslash escapes, which stop acting as the LIKE
+# escape under sql_mode NO_BACKSLASH_ESCAPES:
+# - MySQL: sql/item_cmpfunc.cc:7029-7088 (Item_func_like::eval_escape_clause
+#   checks MODE_NO_BACKSLASH_ESCAPES and sets m_escape = 0 without an ESCAPE
+#   clause, while honoring an explicit 1-char ESCAPE under both modes).
+# - MariaDB: sql/sql_yacc.yy:129-134,10108-10120 (escape(thd) passes "" under
+#   MODE_NO_BACKSLASH_ESCAPES without an ESCAPE clause) and
+#   sql/item_cmpfunc.cc:6063-6139 (fix_escape_item accepts an explicit 1-char
+#   ESCAPE under both modes).
+WSREP_STATUS_SQL = "SHOW GLOBAL STATUS WHERE Variable_name LIKE 'wsrep!_%' ESCAPE '!'"
 WSREP_MEMBERS_SQL = "SELECT node_uuid, node_name, node_incoming_address FROM mysql.wsrep_cluster_members"
 PXC_VIEW_SQL = "SELECT HOST_NAME, UUID, STATUS, LOCAL_INDEX, SEGMENT FROM performance_schema.pxc_cluster_view"
 _GR_MEMBERS_COLUMNS = ("CHANNEL_NAME", "MEMBER_ID", "MEMBER_HOST", "MEMBER_PORT", "MEMBER_STATE", "MEMBER_ROLE",
@@ -700,11 +709,13 @@ def read_status(conn, _identity=None, profiles=(), open_profile=None, reached_ho
     returns ``kind: "none"`` with the reason in ``message``; an account that
     cannot read the cluster tables returns ``available: false``.
     """
+    from . import dbops
+    existing_evidence = isinstance(conn, dbops.TargetEvidenceConnection)
     reader = Reader(conn, CLUSTER_TAG)
     try:
         server, current_user = _preflight(reader)
     except ConnectorError as exc:
-        if "Access denied" not in str(exc):
+        if not existing_evidence and "Access denied" not in str(exc):
             from . import proxysql
             try:
                 is_proxy, proxy_version = proxysql.identify(conn)
@@ -742,15 +753,14 @@ def read_status(conn, _identity=None, profiles=(), open_profile=None, reached_ho
     report = _ActionReport(_base(server), conn, server.variables, current_user=current_user)
     report["statements"].append("SHOW GLOBAL VARIABLES")
     wsrep_on = _on(server.var("wsrep_on"))
-    if is_galera_node(server.variables):
-        _read_galera(reader, server, report)
+    galera_candidate = (is_galera_node(server.variables) or
+                        (server.engine == "mariadb" and wsrep_on is False and provider_loaded(server.variables)))
+    if galera_candidate:
+        report = _read_galera_scoped(conn, reader, server, current_user, report, existing_evidence)
     elif server.engine == "mariadb":
-        if wsrep_on is False and provider_loaded(server.variables):
-            _read_galera_off(reader, server, report)
-        else:
-            report["message"] = ("Not part of a cluster: wsrep_on is %s and no Galera provider is loaded "
-                                 "(MariaDB has no Group Replication)."
-                                 % ("OFF" if wsrep_on is False else "not set"))
+        report["message"] = ("Not part of a cluster: wsrep_on is %s and no Galera provider is loaded "
+                             "(MariaDB has no Group Replication)."
+                             % ("OFF" if wsrep_on is False else "not set"))
     else:
         _read_group_replication(reader, server, report, wsrep_on)
     # The first cluster/metadata reads use separate client logins. Probe the
@@ -940,36 +950,271 @@ def _denied_read_grant_sql(server, schema=None, report=None):
         return None
 
 
+_GALERA_UNBOUND_OFF_NOTE = (
+    "This Galera report could not be bound to one identified node because MariaDB hides "
+    "wsrep_gcomm_uuid while global wsrep_on is OFF. Cluster actions are disabled."
+)
+_GALERA_UNBOUND_DENIED_NOTE = (
+    "This Galera report could not be bound to one identified node because the server identity "
+    "status could not be read. Cluster actions are disabled."
+)
+_GALERA_UNBOUND_NOTE = (
+    "This Galera report could not be bound to one identified node (for example, a router or proxy "
+    "switched nodes between reads or wsrep_gcomm_uuid was unavailable), so it may combine more "
+    "than one node. Cluster actions are disabled; connect directly to one node and Refresh."
+)
+
+
+class _GaleraTransportProbe(object):
+    """Observe transport failures before TargetEvidenceConnection wraps them.
+
+    Distinguishes connect, authentication and timeout failures from identity or
+    statement privilege refusals without altering SQL, flags, output or errors.
+    """
+    def __init__(self, conn):
+        self._conn = conn
+        self.failed = False
+        self.last_error = None
+
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return getattr(object.__getattribute__(self, "_conn"), name)
+
+    def run(self, *args, **kwargs):
+        from . import reviewed_writes
+        self.failed = False
+        self.last_error = None
+        try:
+            return self._conn.run(*args, **kwargs)
+        except BaseException as exc:
+            self.last_error = exc
+            text = str(exc)
+            is_stmt_denied = (isinstance(exc, ConnectorError) and denied(exc)
+                              and "ERROR 1045" not in text and "ERROR 1044" not in text)
+            self.failed = False if is_stmt_denied else reviewed_writes.failed_read_login(exc)
+            raise
+
+
+def _normalize_server_uid(value):
+    if not isinstance(value, str):
+        return None
+    uid = value.strip()
+    if not uid or uid.lower() == "unknown":
+        return None
+    return uid
+
+
+def _galera_evidence_agrees(evidence_vars, server, status):
+    """Confirm the bound packet identity matches the read variables and status."""
+    from . import dbops
+    ev = evidence_vars or {}
+    variables = server.variables or {}
+    preflight_keys = set(PREFLIGHT_VARIABLES) | set(EXTRA_VARIABLES)
+    for key in dbops._EVIDENCE_VARIABLES:
+        if key in preflight_keys and variables.get(key) != ev.get(key):
+            return False
+    expected_engine = "mysql" if "server_uuid" in ev else "mariadb"
+    if server.engine != expected_engine or server.version != ev.get("version"):
+        return False
+    gcomm = ev.get("wsrep_gcomm_uuid")
+    status_gcomm = (status or {}).get("wsrep_gcomm_uuid")
+    if not isinstance(gcomm, str) or not _UUID.fullmatch(gcomm):
+        return False
+    if not isinstance(status_gcomm, str) or status_gcomm.lower() != gcomm.lower():
+        return False
+    return True
+
+
+def _bind_galera_identity(evidence, server, report, status):
+    """Verify same-packet Galera/PXC identity and attach it to *report*."""
+    from . import dbops
+    evidence.check()
+    ev = evidence.variables
+    if not ev or not _galera_evidence_agrees(ev, server, status):
+        evidence.problem = ("The identity check could not run: the Galera report and packet "
+                            "identity disagree. Nothing was sent. Refresh and review again.")
+        evidence.check()
+    if server.engine == "mariadb":
+        base = {
+            "server_id": _number(ev.get("server_id")),
+            "hostname": _text(ev.get("hostname")),
+            "port": _number(ev.get("port")),
+            "version": ev.get("version"),
+            "wsrep_node_name": _text(ev.get("wsrep_node_name")),
+        }
+    else:
+        base = {"server_uuid": _text(ev.get("server_uuid"))}
+    bound = dbops.target_galera_identity(evidence, server.engine, base, server.variables, CLUSTER_TAG)
+    try:
+        dbops.target_session_guard(server.engine, bound)
+    except ValueError as exc:
+        evidence.problem = str(exc)
+        evidence.check()
+    if server.engine == "mariadb":
+        galera_id = {
+            "server_id": bound["server_id"],
+            "wsrep_node_name": bound["wsrep_node_name"],
+            "version": bound["version"],
+        }
+        if "server_uid" in bound:
+            galera_id["server_uid"] = bound["server_uid"]
+    else:
+        galera_id = {}
+    report._galera_identity = galera_id
+    report._galera_bound = True
+    report._galera_unbound_reason = None
+
+
+def _evidence_matches_identity(evidence_vars, expected):
+    """True when one evidence packet's identity matches a reviewed _server_identity."""
+    from . import reviewed_writes
+    if not isinstance(evidence_vars, dict) or not isinstance(expected, dict):
+        return False
+    engine = expected.get("engine")
+    packet_engine = "mysql" if "server_uuid" in evidence_vars else "mariadb"
+    if engine != packet_engine:
+        return False
+    server = expected.get("server")
+    if not isinstance(server, dict):
+        return False
+    if expected.get("server_version") is not None and not reviewed_writes.same_reviewed_value(
+            evidence_vars.get("version"), expected.get("server_version")):
+        return False
+    if engine == "mariadb":
+        if (not reviewed_writes.same_reviewed_value(_number(evidence_vars.get("server_id")), server.get("server_id")) or
+                not reviewed_writes.same_reviewed_value(_text(evidence_vars.get("hostname")), server.get("hostname")) or
+                not reviewed_writes.same_reviewed_value(_number(evidence_vars.get("port")), server.get("port"))):
+            return False
+        if "version" in server and not reviewed_writes.same_reviewed_value(
+                evidence_vars.get("version"), server.get("version")):
+            return False
+        if "wsrep_node_name" in server and not reviewed_writes.same_reviewed_value(
+                _text(evidence_vars.get("wsrep_node_name")), server.get("wsrep_node_name")):
+            return False
+        packet_uid = _normalize_server_uid(evidence_vars.get("server_uid"))
+        expected_uid = server.get("server_uid") if "server_uid" in server else None
+        if not reviewed_writes.same_reviewed_value(packet_uid, expected_uid):
+            return False
+    else:
+        if not reviewed_writes.same_reviewed_value(_text(evidence_vars.get("server_uuid")), server.get("server_uuid")):
+            return False
+    if expected.get("kind") in ("galera", "pxc") or "wsrep_gcomm_uuid" in server:
+        packet_gcomm = evidence_vars.get("wsrep_gcomm_uuid")
+        expected_gcomm = server.get("wsrep_gcomm_uuid")
+        if (not isinstance(packet_gcomm, str) or not isinstance(expected_gcomm, str) or
+                not _UUID.fullmatch(packet_gcomm) or packet_gcomm.lower() != expected_gcomm.lower()):
+            return False
+    return True
+
+
+def _read_galera_in_scope(evidence, server, report):
+    """Read Galera/PXC status and membership inside one TargetEvidenceConnection."""
+    bound_reader = Reader(evidence, CLUSTER_TAG)
+    wsrep_on = _on(server.var("wsrep_on"))
+    if is_galera_node(server.variables):
+        status = _read_galera(bound_reader, server, report)
+    elif server.engine == "mariadb" and wsrep_on is False and provider_loaded(server.variables):
+        status = _read_galera_off(bound_reader, server, report)
+    else:
+        evidence.problem = ("The identity check could not run: the connection did not stay on one "
+                            "Galera node. Nothing was sent. Refresh and review again.")
+        evidence.check()
+        return report
+    evidence.check()
+    if report.get("kind") in ("galera", "pxc"):
+        if report.get("available"):
+            _bind_galera_identity(evidence, server, report, status)
+        else:
+            report._galera_bound = False
+            report._galera_identity = {}
+            report._galera_unbound_reason = _GALERA_UNBOUND_DENIED_NOTE
+    return report
+
+
+def _read_galera_scoped(conn, reader, server, current_user, report, existing_evidence):
+    """Bind Galera/PXC reads to one TargetEvidenceConnection, or fail closed for actions.
+
+    When the caller already owns a TargetEvidenceConnection (action planning and
+    execution), identity refusals propagate without falling back. For ordinary
+    status reads, an identity refusal still shows the unbound report with a note
+    and disables actions.
+    """
+    from . import dbops
+    if existing_evidence:
+        return _read_galera_in_scope(conn, server, report)
+    probe = _GaleraTransportProbe(conn)
+    evidence = dbops.TargetEvidenceConnection(probe)
+    try:
+        bound_reader = Reader(evidence, CLUSTER_TAG)
+        bound_server, bound_user = _preflight(bound_reader)
+        bound_report = _ActionReport(_base(bound_server), evidence, bound_server.variables,
+                                     current_user=bound_user)
+        bound_report["statements"].append("SHOW GLOBAL VARIABLES")
+        return _read_galera_in_scope(evidence, bound_server, bound_report)
+    except ConnectorError as exc:
+        if getattr(exc, "identity_outcome", None) != "identity_unavailable" or probe.failed:
+            raise
+    wsrep_on = _on(server.var("wsrep_on"))
+    if is_galera_node(server.variables):
+        _read_galera(reader, server, report)
+    else:
+        _read_galera_off(reader, server, report)
+    if report.get("kind") in ("galera", "pxc"):
+        if not report.get("available"):
+            note = _GALERA_UNBOUND_DENIED_NOTE
+        elif wsrep_on is False:
+            note = _GALERA_UNBOUND_OFF_NOTE
+        else:
+            note = _GALERA_UNBOUND_NOTE
+        report._galera_bound = False
+        report._galera_identity = {}
+        report._galera_unbound_reason = note
+        report["notes"].append(note)
+    return report
+
+
 def _read_galera(reader, server, report):
+    from . import dbops
     report["kind"] = galera_kind(server.variables)
     try:
         status = reader.pairs(WSREP_STATUS_SQL)
     except ConnectorError as exc:
+        if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+            reader.conn.check()
         if denied(exc):
             report["available"] = False
             report["message"] = "This account cannot read the wsrep status variables: %s" % reason(exc)
             report["grant_sql"] = _denied_read_grant_sql(server, report=report)
-            return
+            return None
         raise
     report["statements"].append("SHOW GLOBAL STATUS (wsrep_%)")
     table = reader.optional(WSREP_MEMBERS_SQL, "mysql.wsrep_cluster_members", report["notes"])
+    if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+        reader.conn.check()
     if table is not None:
         report["statements"].append("SELECT mysql.wsrep_cluster_members")
     pxc = None
     if report["kind"] == "pxc":
         pxc = reader.optional(PXC_VIEW_SQL, "performance_schema.pxc_cluster_view", report["notes"])
+        if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+            reader.conn.check()
         if pxc is not None:
             report["statements"].append("SELECT performance_schema.pxc_cluster_view")
     build_galera(report, server.variables, status, table, pxc)
+    return status
 
 
 def _read_galera_off(reader, server, report):
     """MariaDB with the global wsrep_on OFF and a provider loaded: still a
     member while the provider stays connected, but new sessions do not
     replicate (module docstring)."""
+    from . import dbops
     try:
         status = reader.pairs(WSREP_STATUS_SQL)
     except ConnectorError as exc:
+        if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+            reader.conn.check()
         if not denied(exc):
             raise
         # Unreadable is not disconnected: the node may still be in a cluster.
@@ -979,19 +1224,22 @@ def _read_galera_off(reader, server, report):
                              "status variables, so whether this node is still in a cluster is not known: %s"
                              % reason(exc))
         report["grant_sql"] = _denied_read_grant_sql(server, report=report)
-        return
+        return None
     connected = _on(status.get("wsrep_connected"))
     size = _number(status.get("wsrep_cluster_size"))
     if not (connected or size):
         report["message"] = ("Not part of a cluster: wsrep_on is OFF, and the Galera provider (wsrep_provider %s) "
                              "is not connected." % server.variables.get("wsrep_provider"))
-        return
+        return None
     report["statements"].append("SHOW GLOBAL STATUS (wsrep_%)")
     report["kind"] = "galera"
     table = reader.optional(WSREP_MEMBERS_SQL, "mysql.wsrep_cluster_members", report["notes"])
+    if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+        reader.conn.check()
     if table is not None:
         report["statements"].append("SELECT mysql.wsrep_cluster_members")
     build_galera(report, server.variables, status, table, None, wsrep_off=True)
+    return status
 
 
 def build_galera(report, variables, status, table=None, pxc=None, wsrep_off=False):
@@ -3495,6 +3743,23 @@ class _ActionReport(dict):
         self._galera_identity = ({"server_id": _number(variables.get("server_id")),
                                   "wsrep_node_name": _text(variables.get("wsrep_node_name"))}
                                  if report.get("engine") == "mariadb" else {})
+        self._galera_bound = True
+        self._galera_unbound_reason = None
+
+    def __deepcopy__(self, memo):
+        import copy
+        copied = _ActionReport(copy.deepcopy(dict(self), memo), self._action_conn, {},
+                               current_user=self._current_user)
+        memo[id(self)] = copied
+        copied._action_grants = copy.deepcopy(self._action_grants, memo)
+        copied._clusterset_groups = copy.deepcopy(self._clusterset_groups, memo)
+        copied._galera_identity = copy.deepcopy(self._galera_identity, memo)
+        copied._galera_bound = self._galera_bound
+        copied._galera_unbound_reason = self._galera_unbound_reason
+        for key, value in self.__dict__.items():
+            if key not in copied.__dict__:
+                copied.__dict__[key] = copy.deepcopy(value, memo)
+        return copied
 
     def action_grants(self):
         from . import dbops
@@ -4214,6 +4479,10 @@ def _evaluate_action(report, aid, label, danger, description, scope, checks, mem
         issue = _tool_issue(report, action, checks)
     if issue is None and not report.get("available"):
         issue = ("The cluster could not be read on this connection.", "Refresh with an account that can read the cluster state.")
+    if issue is None and report.get("kind") in ("galera", "pxc") and getattr(report, "_galera_bound", True) is False:
+        issue = (getattr(report, "_galera_unbound_reason", None) or
+                 "This Galera report could not be bound to one identified node.",
+                 "Connect directly to one node, then Refresh.")
     if issue is None and getattr(report, "_clusterset_discovery_error", False):
         issue = ("ClusterSet membership could not be verified on this server.",
                  "Read the InnoDB Cluster metadata before reviewing a cluster change.")
@@ -4941,19 +5210,47 @@ def attach_topology_tiers(conn, report, profiles=(), open_profile=None, reached_
     return report
 
 
+GALERA_ACTIONS = ("desync_node", "resync_node", "bootstrap_pc")
+
+
 def action_checks(conn, report, action, check_grants=True):
     """Check the bootstrap flag and MySQL Shell, plus fresh grants for planning.
 
     Sending skips grants: the same-session identity guard and the server's
     privilege checks enforce the reviewed write. All other checks still run.
+    Galera and PXC checks run inside one TargetEvidenceConnection scope and
+    confirm that the packet identity matches the reviewed report identity.
     """
     from . import dbops
+    base = _action_name(action)[0] if isinstance(action, str) else None
+    galera = (report or {}).get("kind") in ("galera", "pxc") or base in GALERA_ACTIONS
+    if galera:
+        if getattr(report, "_galera_bound", True) is False:
+            raise ValueError(getattr(report, "_galera_unbound_reason", None) or
+                             "This Galera report could not be bound to one identified node.")
+        conn = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
+        conn.check()
     requirements, _ = _privilege_requirements(report, {"id": action, "via": _action_via(report, action)})
     # An explicit unknown prevents sibling catalog entries from triggering a
     # lazy grants read during send or when Shell validates the privileges.
     out = {"grants": None}
     if check_grants and requirements:
-        out["grants"] = _grant_model(report, dbops.read_grants(conn, CLUSTER_TAG))
+        raw_grants = dbops.read_grants(conn, CLUSTER_TAG)
+        if galera:
+            conn.check()
+            if (report or {}).get("kind") in ("galera", "pxc") and not _evidence_matches_identity(
+                    conn.variables, _server_identity(report)):
+                conn.problem = ("The identity check could not run: the server identity changed "
+                                "while checking action privileges. Nothing was sent. Refresh and review again.")
+                conn.check()
+        out["grants"] = _grant_model(report, raw_grants)
+    elif galera:
+        conn.check()
+        if conn.variables is not None and (report or {}).get("kind") in ("galera", "pxc"):
+            if not _evidence_matches_identity(conn.variables, _server_identity(report)):
+                conn.problem = ("The identity check could not run: the server identity changed "
+                                "during the action recheck. Nothing was sent. Refresh and review again.")
+                conn.check()
     if (report or {}).get("kind") == "innodb_cluster" and _via_shell(report, action):
         from .cluster_shell import find_shell
         out["shell"] = find_shell()
@@ -4979,9 +5276,12 @@ def prepare_action(conn, action, group_checks=None, check_grants=True, verify_re
     reviewed server identity check there, so a changed server is refused
     before more evidence is read from it.
     """
+    from . import dbops
     group = group_checks() if group_checks is not None else {}
     base = _action_name(action)[0] if isinstance(action, str) else None
     read_options = group.get("read_options") or {}
+    if base in GALERA_ACTIONS:
+        conn = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
     report = read_status(conn, **read_options) if base in CLUSTERSET_ACTIONS else read_status(conn)
     if verify_report is not None:
         verify_report(report)
@@ -5007,9 +5307,13 @@ def prepare_action(conn, action, group_checks=None, check_grants=True, verify_re
 
 def _server_identity(report):
     server = dict(report.get("server") or {})
-    server.update(getattr(report, "_galera_identity", {}))
+    unbound = report.get("kind") in ("galera", "pxc") and getattr(report, "_galera_bound", True) is False
+    if not unbound:
+        server.update(getattr(report, "_galera_identity", {}))
     if report.get("kind") in ("galera", "pxc"):
-        server["wsrep_gcomm_uuid"] = (report.get("galera") or {}).get("gcomm_uuid")
+        server["wsrep_gcomm_uuid"] = None if unbound else (report.get("galera") or {}).get("gcomm_uuid")
+        if report.get("engine") == "mariadb" and not unbound and "version" not in server:
+            server["version"] = report.get("server_version")
     return {"engine": report.get("engine"), "server_version": report.get("server_version"),
             "server": server, "kind": report.get("kind")}
 
@@ -5024,6 +5328,8 @@ def _connected_text(report, local):
 def target_server_identity(report):
     """The node identity persisted as route evidence, without topology labels."""
     if report.get("kind") in ("galera", "pxc"):
+        if getattr(report, "_galera_bound", True) is False:
+            return {"wsrep_node_uuid": None}
         return {"wsrep_node_uuid": (report.get("galera") or {}).get("gcomm_uuid")}
     return {"server_uuid": (report.get("server") or {}).get("server_uuid")}
 
@@ -5122,6 +5428,10 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
                               ("SUPER" if _version_of(report) < (8, 0, 0) else _GR_PRIVILEGE)])
         _plan_group(report, plan, action, member, local, checks, expect, server_name=member_name)
     else:
+        if getattr(report, "_galera_bound", True) is False:
+            raise ActionUnavailable(getattr(report, "_galera_unbound_reason", None) or
+                                    "This Galera report could not be bound to one identified node. "
+                                    "Connect directly to one node, then Refresh.")
         galera = report.get("galera") or {}
         expect.update(desync=galera.get("desync"), wsrep_on=galera.get("wsrep_on"),
                       local_state=(galera.get("metrics") or {}).get("local_state_comment"))
@@ -6045,26 +6355,51 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     """Send a reviewed plan: read the cluster again, refuse with nothing sent
     when the member, the server or the group changed, then send it.
     *progress* follows the steps for the sheet (reviewed_writes.Progress)."""
-    from . import reviewed_writes
+    from . import dbops, reviewed_writes
     reviewed = reviewed_writes.check_reviewed(reviewed)
     expect = reviewed.get("expect") if isinstance(reviewed.get("expect"), dict) else {}
     if audit is not None:
         audit.server(expect.get("engine"), expect.get("server_version"))
     clusterset = _action_name(reviewed["action"])[0] in CLUSTERSET_ACTIONS
+    galera_action = (expect.get("kind") in ("galera", "pxc") or
+                     _action_name(reviewed["action"])[0] in GALERA_ACTIONS)
+    reviewed_identity = {k: expect.get(k) for k in ("engine", "server_version", "server", "kind")}
     state = {"progress": progress}
     if clusterset and audit is not None:
         from .clusterset_execution import DeferredAudit
         audit = DeferredAudit(audit)
 
     def same_server(report):
-        if not reviewed_writes.same_reviewed_value(
-                _server_identity(report),
-                {k: expect.get(k) for k in ("engine", "server_version", "server", "kind")}):
+        if getattr(report, "_galera_bound", True) is False:
+            raise ValueError(getattr(report, "_galera_unbound_reason", None) or
+                             "This Galera report could not be bound to one identified node.")
+        if not reviewed_writes.same_reviewed_value(_server_identity(report), reviewed_identity):
             raise ValueError("This connection now reaches another server or cluster.")
 
     def fresh():
-        report, checks = prepare_action(conn, reviewed["action"], group_checks=group_checks,
-                                        check_grants=False, verify_report=same_server)
+        if galera_action:
+            if isinstance(conn, dbops.TargetEvidenceConnection):
+                probe = None
+                read_conn = conn
+            else:
+                probe = _GaleraTransportProbe(conn)
+                read_conn = dbops.TargetEvidenceConnection(probe)
+            try:
+                report, checks = prepare_action(read_conn, reviewed["action"], group_checks=group_checks,
+                                                check_grants=False, verify_report=same_server)
+                read_conn.check()
+                if read_conn.variables is not None and not _evidence_matches_identity(
+                        read_conn.variables, reviewed_identity):
+                    raise ValueError("This connection now reaches another server or cluster.")
+            except ConnectorError as exc:
+                if (getattr(exc, "identity_outcome", None) == "identity_unavailable" and
+                        not (probe is not None and probe.failed)):
+                    raise ValueError("The identity check could not run: review evidence did not come from "
+                                     "one identified server. Refresh and review again.") from None
+                raise
+        else:
+            report, checks = prepare_action(conn, reviewed["action"], group_checks=group_checks,
+                                            check_grants=False, verify_report=same_server)
         if "routing_configuration" in expect:
             current = _clusterset_routing_configuration(report.get("clusterset") or {})
             if current is None:

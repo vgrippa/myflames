@@ -1,0 +1,564 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Galera peer observations",
+  "description": "POST /api/live/cluster/peers accepts only the active Group connection. All reports and member identities come from server-side reads. An unavailable active Galera/PXC report opens no saved peers. No peer observation is persisted as topology identity.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/available"
+    },
+    {
+      "$ref": "#/$defs/unavailable"
+    }
+  ],
+  "$defs": {
+    "available": {
+      "type": "object",
+      "required": [
+        "schema",
+        "available",
+        "read_at",
+        "kind",
+        "active_profile_id",
+        "peers",
+        "findings",
+        "notes"
+      ],
+      "properties": {
+        "schema": {
+          "const": "galera-peers-1.0"
+        },
+        "available": {
+          "const": true
+        },
+        "read_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "kind": {
+          "enum": [
+            "galera",
+            "pxc"
+          ]
+        },
+        "active_profile_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "peers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/peer"
+          },
+          "description": "One row for each saved connection in the current group, in group order. Only the active connection is reused; at most 15 other saved members may log in."
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "unavailable": {
+      "type": "object",
+      "required": [
+        "schema",
+        "available",
+        "message"
+      ],
+      "properties": {
+        "schema": {
+          "const": "galera-peers-1.0"
+        },
+        "available": {
+          "const": false
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "peer": {
+      "type": "object",
+      "required": [
+        "profile_id",
+        "profile_name",
+        "member_key",
+        "member_name",
+        "node_uuid",
+        "duplicate_of",
+        "outcome",
+        "message",
+        "state",
+        "cluster_status",
+        "last_committed",
+        "metrics",
+        "version",
+        "provider_version",
+        "desync",
+        "read_at",
+        "behind",
+        "incomplete",
+        "findings",
+        "notes"
+      ],
+      "properties": {
+        "profile_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "profile_name": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "member_key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4096,
+          "description": "Only read and skipped_active identify a member of the server-built cluster-1.1 report. Peer rows never supply routing or write-target evidence."
+        },
+        "member_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "node_uuid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "duplicate_of": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 200
+        },
+        "outcome": {
+          "enum": [
+            "read",
+            "skipped_active",
+            "outside_view",
+            "unproved_membership",
+            "duplicate_of",
+            "unproved",
+            "mismatch",
+            "no_password",
+            "not_galera",
+            "failed"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "cluster_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "last_committed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "metrics": {
+          "$ref": "#/$defs/metrics"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "provider_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "desync": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "read_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "behind": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "incomplete": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "outcome": {
+              "enum": [
+                "read",
+                "skipped_active"
+              ]
+            },
+            "member_key": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "properties": {
+            "outcome": {
+              "enum": [
+                "outside_view",
+                "unproved_membership",
+                "duplicate_of",
+                "unproved",
+                "mismatch",
+                "no_password",
+                "not_galera",
+                "failed"
+              ]
+            },
+            "member_key": {
+              "type": "null"
+            }
+          }
+        }
+      ]
+    },
+    "finding": {
+      "type": "object",
+      "required": [
+        "id",
+        "status",
+        "title",
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "watch",
+            "problem"
+          ]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "member": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      },
+      "additionalProperties": false
+    },
+    "metrics": {
+      "type": "object",
+      "required": [
+        "local_state",
+        "local_recv_queue",
+        "local_recv_queue_avg",
+        "local_send_queue",
+        "local_send_queue_avg",
+        "flow_control_paused",
+        "flow_control_sent",
+        "flow_control_recv",
+        "cert_deps_distance",
+        "local_cert_failures",
+        "local_bf_aborts",
+        "desync_count",
+        "local_index",
+        "cluster_conf_id",
+        "cluster_weight",
+        "flow_control_paused_ns",
+        "gmcast_segment",
+        "ready",
+        "connected",
+        "flow_control_active",
+        "local_state_comment",
+        "evs_state",
+        "provider_version",
+        "cluster_state_uuid",
+        "local_state_uuid",
+        "cluster_status",
+        "gcomm_uuid",
+        "evs_delayed",
+        "evs_repl_latency",
+        "last_committed",
+        "local_cached_downto"
+      ],
+      "properties": {
+        "local_state": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "local_recv_queue": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "local_recv_queue_avg": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "local_send_queue": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "local_send_queue_avg": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "flow_control_paused": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "flow_control_sent": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "flow_control_recv": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cert_deps_distance": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "local_cert_failures": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "local_bf_aborts": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "desync_count": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "local_index": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cluster_conf_id": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cluster_weight": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "flow_control_paused_ns": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "gmcast_segment": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ready": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "connected": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "flow_control_active": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "local_state_comment": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "evs_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "provider_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "cluster_state_uuid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "local_state_uuid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "cluster_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "gcomm_uuid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "evs_delayed": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4096
+        },
+        "evs_repl_latency": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4096
+        },
+        "last_committed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "local_cached_downto": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

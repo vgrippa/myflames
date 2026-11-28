@@ -372,7 +372,7 @@ def _single_flight_read(path, payload, workspace, work, options=None, exclusive=
         guard()
     peers = members(profiles, current)
     credentials = []
-    if path == "/api/live/topology":
+    if path in ("/api/live/topology", "/api/live/cluster/peers"):
         from .workspace_store import _same_endpoint, _stored_ref
         # Public profile projections deliberately omit secret_ref. Read only
         # private metadata here, never the vault/keychain password. A save
@@ -1848,7 +1848,7 @@ _ACTION_PROGRESS_PATH = "/api/live/action/progress"
 # their existing lifetime. The handler also checks _WRITE_PATHS defensively.
 _CANCELLABLE_READ_PATHS = (_SERVER_VIEW_PATHS + _REPLICATION_READ_PATHS + _CATALOG_PATHS
                          + _TABLE_COLUMNS_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_READ_PATHS
-                         + ("/api/live/topology", "/api/live/readiness"))
+                         + ("/api/live/topology", "/api/live/cluster/peers", "/api/live/readiness"))
 _ACTION_PROGRESS_LOCK = threading.Lock()
 #: Maximum database names returned by /api/connection/test.
 _TEST_DATABASES_LIMIT = 1000
@@ -3067,6 +3067,52 @@ def api_response(path, payload, workspace=None):
         return _single_flight_read(path, payload, workspace, lambda: topology_group.read_group(
             workspace.store, connection["group_name"], section, current["id"],
             expected_current=current, expected_generation=current.get("group_generation")))
+    if path == "/api/live/cluster/peers":
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        from . import cluster, connection_groups, galera_peers, replication
+        from .editor_session import _connection_facts
+        from .live import connection_options
+        connection = payload.get("connection")
+        if not isinstance(connection, dict) or not connection.get("group_name"):
+            raise ValueError("This saved connection is outside the current connection group.")
+        # Group consent precedes credentials, including the active password.
+        _connection_facts(payload, workspace.store)
+        _profiles, current = connection_groups.request_profiles(workspace.store, connection)
+        if current is None:
+            raise ValueError("This saved connection is outside the current connection group.")
+        request = {"connection": connection}
+
+        def read_cluster_peers():
+            # Retain the dispatch snapshot across the single-flight boundary.
+            connection_groups.read_group_members(
+                workspace.store, connection["group_name"], current["id"], current,
+                current.get("group_generation"), read_name="Cluster")
+            filled = _with_saved_password(request, workspace)
+            options = connection_options(filled["connection"])
+            options.update(query_timeout=galera_peers.QUERY_SECONDS,
+                           connect_timeout=galera_peers.QUERY_SECONDS)
+            try:
+                with _group_guarded_connection(options, connection, workspace.store) as conn:
+                    identity = connection_groups.begin_read(workspace.store, current)
+                    # No saved-profile opener: the active report is built here
+                    # from this connection alone and never persisted or routed.
+                    report = cluster.read_status(
+                        conn, _identity=identity, reached_host=replication.reached_host(options),
+                        current_profile_id=current["id"])
+                    if not report.get("available") or report.get("kind") not in ("galera", "pxc"):
+                        return {"schema": galera_peers.SCHEMA_VERSION, "available": False,
+                                "message": report.get("message") or
+                                "This connection has no available Galera or Percona XtraDB Cluster report."}
+                    result = galera_peers.read_peers(
+                        workspace.store, connection["group_name"], current["id"], current,
+                        current.get("group_generation"), report, conn._login_guard, conn)
+                    result.update(available=True, kind=report["kind"], active_profile_id=current["id"])
+                    return result
+            except (ValueError, ConnectorError) as exc:
+                _reraise_redacted(exc, options.get("password"))
+
+        return _single_flight_read(path, request, workspace, read_cluster_peers)
     if path in _TOPOLOGY_CHANGE_PATHS:
         if workspace is None:
             raise ValueError("This operation requires a running workspace.")
@@ -4007,7 +4053,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/profiles/forget-password", "/api/ssh/hosts",
                              "/api/live/start", "/api/live/status", "/api/live/cancel", "/api/connection/test",
                              "/api/connect",
-                             "/api/live/topology", "/api/live/index-suggestion", "/api/live/top", "/api/live/slow-log", "/api/live/digest-histogram", "/api/live/digest-tables",
+                             "/api/live/topology", "/api/live/cluster/peers", "/api/live/index-suggestion", "/api/live/top", "/api/live/slow-log", "/api/live/digest-histogram", "/api/live/digest-tables",
                              "/api/live/running", "/api/live/sessions", "/api/live/sessions/history", "/api/live/ddl-progress",
                              "/api/live/locks", "/api/live/innodb", "/api/live/error-log", "/api/live/cluster", "/api/live/proxysql",
                              "/api/live/kill", "/api/live/kill/prepare",
