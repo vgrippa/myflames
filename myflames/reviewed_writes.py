@@ -40,9 +40,11 @@ the statements are with the server, ``reading`` once it answered, then
 ``finished``) and each statement's state: ``waiting``, ``sent`` (with the
 server, no answer yet: it may run), ``done``, ``failed``, ``not_run`` (after a
 failed statement), ``not_sent`` (refused before sending) or ``unknown``. A
-statement is ``done`` only after the server answered. Progress holds no SQL
-and no credentials, and a missing or reused ``progress_id`` only means no
-progress is shown. The result carries the same final ``states``, ``effect``
+statement is ``done`` only after the server answered. Progress holds no
+credentials and no SQL statements; for MySQL Shell actions, its bounded
+``output`` list carries redacted, ANSI-stripped MySQL Shell output lines. A
+missing or reused ``progress_id`` only means no progress is shown. The result
+carries the same final ``states``, ``effect``
 (what changed: rows of what, before, now, from the read after the send) and,
 from the plan, ``checks`` (what to look at when the outcome is unknown) and
 ``timeout_s``.
@@ -124,7 +126,7 @@ _PROGRESS_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 class Progress(object):
     """What one send is doing now (see the module docstring)."""
 
-    def __init__(self, count, timeout=None):
+    def __init__(self, count, timeout=None, idle_timeout=None):
         self._lock = threading.Lock()
         self.phase = "received"
         self.states = ["waiting"] * count
@@ -133,7 +135,16 @@ class Progress(object):
         self.sent_at = None
         self.answered_at = None
         self.timeout = timeout
+        self.idle_timeout = idle_timeout
         self.touched = time.monotonic()
+        self.output = []
+
+    def emit(self, text, stream="stdout"):
+        """Bounded, already-redacted Shell progress for the existing poller."""
+        with self._lock:
+            self.output.append({"stream": stream, "text": text[:2048]})
+            self.output = self.output[-100:]
+            self.touched = time.monotonic()
 
     def set(self, phase, states=None, status=None):
         with self._lock:
@@ -160,10 +171,13 @@ class Progress(object):
 
     def snapshot(self):
         with self._lock:
-            return {"schema_version": PROGRESS_SCHEMA_VERSION, "phase": self.phase, "states": list(self.states),
-                    "status": self.status, "elapsed_s": round(time.time() - self.started, 1),
-                    "waiting_s": round(time.time() - self.sent_at, 1) if self.sent_at and not self.answered_at
-                    else None, "timeout_s": self.timeout}
+            snapshot = {"schema_version": PROGRESS_SCHEMA_VERSION, "phase": self.phase, "states": list(self.states),
+                        "status": self.status, "elapsed_s": round(time.time() - self.started, 1),
+                        "waiting_s": round(time.time() - self.sent_at, 1) if self.sent_at and not self.answered_at
+                        else None, "timeout_s": self.timeout, "output": list(self.output)}
+            if self.idle_timeout is not None:
+                snapshot["idle_timeout_s"] = self.idle_timeout
+            return snapshot
 
 
 class ProgressRegistry(object):
@@ -184,7 +198,7 @@ class ProgressRegistry(object):
         while len(self._items) >= self.LIMIT:
             self._items.popitem(last=False)
 
-    def start(self, progress_id, count, timeout=None):
+    def start(self, progress_id, count, timeout=None, idle_timeout=None):
         """A new Progress, or None for a missing, invalid or reused id (the
         send goes on; only its progress is not shown)."""
         if not isinstance(progress_id, str) or not _PROGRESS_ID.match(progress_id):
@@ -193,7 +207,7 @@ class ProgressRegistry(object):
             if progress_id in self._items:
                 return None
             self._prune()
-            progress = self._items[progress_id] = Progress(count, timeout)
+            progress = self._items[progress_id] = Progress(count, timeout, idle_timeout)
             return progress
 
     def get(self, progress_id):
@@ -417,7 +431,7 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
     except (Refusal, ProfileReadError) as exc:
         # Consent can change after attempt(). A client-side adapter may also
         # translate a submitted guard's diagnostic into Refusal, including
-        # Shell's direct JavaScript exception with no ConnectorError context.
+        # Shell's direct Python exception with no ConnectorError context.
         outcome = getattr(exc, "outcome", "changed")
         out.update(status="refused", outcome=outcome, message=str(exc), not_sent=list(statements),
                    states=["not_sent"] * len(statements))
@@ -436,7 +450,12 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
     except ConnectorError as exc:
         from .dbops import redact, target_error_text
         pw = getattr(conn, "password", None) or (getattr(audit, "password", None) if audit is not None else None)
-        guard_failure = target_guard_failed(exc, packet_lines) if out["session_guard"] else None
+        shell_write = fresh.get("via") == "mysqlsh"
+        # SQL clients still prove guard failures through dbops.target_guard_failed;
+        # MySQL Shell proves pre-action failure through its per-run stdout guard
+        # acknowledgement and raises Refusal with guard_sent=True instead.
+        guard_failure = None if shell_write else (
+            target_guard_failed(exc, packet_lines) if out["session_guard"] else None)
         if guard_failure:
             index = guard_failure.get("statement_index", 0)
             out.update(status="partial" if index else "refused", outcome=guard_failure["outcome"],
@@ -448,12 +467,19 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
                 audit.complete("error" if index else "refused", outcome=out["outcome"],
                                error=redact(target_error_text(exc), pw), message=out["message"])
             return out
+        guarded_unknown = bool(getattr(exc, "guarded_unknown", False))
+        shell_not_connected = bool(getattr(exc, "shell_not_connected", False))
         if out["session_guard"]:
             exc = shift_guard_error(exc, packet_lines)
+            if guarded_unknown:
+                exc.guarded_unknown = True
+            if shell_not_connected:
+                exc.shell_not_connected = True
         text = redact(str(exc), pw)
         out["error"] = redact(server_message(text), pw)
         code, line = error_number(text), failed_line(text)
-        definite = code is not None and (target_not_connected(exc) if line is None else
+        not_connected = target_not_connected(exc) and (shell_not_connected if shell_write else True)
+        definite = code is not None and (not_connected if line is None else
                                         (not client_error(code) and 1 <= line <= len(statements)))
         if may_have_run(exc) or not definite:
             out["status"] = "unknown"

@@ -880,7 +880,7 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(plan['expect']['member']['key'], missing['key'])
         self.assertEqual(plan['expect']['target']['profile_id'], active['id'])
         self.assertEqual(plan['expect']['target']['server_identity'], cluster.target_server_identity(report))
-        self.assertIn('rejoinInstance("%s", {recoveryMethod: "incremental"})' % missing['address'],
+        self.assertIn('rejoin_instance("%s", {"recoveryMethod": "incremental"})' % missing['address'],
                       plan['statements'][0])
         self.assertEqual(plan['typed_guard'], missing['name'])
         self.assertEqual(plan['target_text'], missing['name'])
@@ -889,7 +889,7 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(dict(plan['facts'])['Instance'], '%s (%s)' % (missing['name'], missing['address']))
         send.assert_called_once_with('\n'.join(plan['session_guard'] + plan['statements']), timeout=cluster.SHELL_TIMEOUT)
         self.assertIn(report['server']['server_uuid'], plan['session_guard'][0])
-        self.assertNotIn(missing['uuid'], plan['session_guard'][0])
+        self.assertIn(missing['uuid'], plan['session_guard'][0])
 
     def test_remote_galera_desync_and_resync_review_the_peers_own_state_in_both_directions(self):
         for active_desync, peer_desync, applicable, refused in [

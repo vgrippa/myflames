@@ -5,112 +5,608 @@ InnoDB ClusterSet changes the Cluster place offers (cluster.py, "reviewed
 actions"; reviewed_writes.execute does the rest).
 
 Some changes are AdminAPI operations, not one statement: MySQL Shell's
-``Cluster.switchToMultiPrimaryMode`` runs the Group Replication UDF and then
+``Cluster.switch_to_multi_primary_mode`` runs the Group Replication UDF and then
 sets auto_increment on every member and the metadata's primary mode
 (Sh/modules/adminapi/cluster/switch_to_multi_primary_mode.cc:50-91);
-``Cluster.rejoinInstance`` recreates the recovery account and may clone
+``Cluster.rejoin_instance`` recreates the recovery account and may clone
 (Sh/modules/adminapi/cluster/rejoin_instance.cc); the ClusterSet operations
 move the ``clusterset_replication`` channels between clusters
 (Sh/modules/adminapi/cluster_set/cluster_set_impl.cc). myflames does not
 re-implement them: it runs MySQL Shell.
 
 :class:`ShellWriter` takes the place of a connection's ``run_write`` for one
-send. The reviewed statements are AdminAPI calls in JavaScript, one per line,
-sent on standard input to ``mysqlsh --js`` (batch mode stops at the first
-exception). The first JavaScript line checks the reviewed server UUID
-through ``session.runSql``, then the identity of the returned AdminAPI
-object through its extended status. The action reuses that object. A mismatch
-throws MYFLAMES_IDENTITY_MISMATCH and is a refusal with no action sent.
-The account comes from a 0600 option file on argv, as for every
-other tool myflames runs (lifecycle._credentials): never a URI, an
-environment variable or the command line. The Shell runs with an empty
-temporary HOME and MYSQLSH_USER_CONFIG_HOME, so no user startup script or
-saved credential takes part.
+send. myflames runs the MySQL Shell scripts it builds in Python mode: the
+reviewed statements are AdminAPI calls in Python, one per line, sent on
+standard input to ``mysqlsh --py`` (batch mode stops at the first exception).
+The first Python line checks the reviewed server UUID through
+``session.run_sql``, then the identity of the returned AdminAPI object through
+its extended status, and ends by printing a per-run value from the child
+environment (``MYFLAMES_SHELL_GUARD_OK``, generated with
+``secrets.token_hex(16)`` and never placed in the script or argv) to stdout and
+flushing. The action reuses that checked object. "Nothing was sent" is proven
+only when the Shell process exited by itself with a nonzero code and that
+per-run value never appeared in complete stdout: a mismatch or guard failure
+then raises ``Refusal`` with ``guard_sent = True``, and an initial connection
+error reports ``not_connected``. Once the per-run value appears in stdout, any
+failure belongs to the reviewed action (``unknown`` or ``partial``, with SQL
+verification reads), regardless of stderr text. Signals, timeouts, stream
+overflow, workspace shutdown and truncation never count as proof that nothing
+was sent. The account comes from a 0600 option file on argv, as for every other
+tool myflames runs (lifecycle._credentials): never a URI, an environment
+variable or the command line. The Shell runs with an empty temporary HOME and
+MYSQLSH_USER_CONFIG_HOME, so no user startup script or saved credential takes
+part.
 
 Errors are reported in the shape reviewed_writes reads (``ERROR <n> at line
 <l>: <message>``):
 
-* the Shell could not connect or log in (no statement ran): the MySQL error
-  number without a line, so the send is "failed: nothing was sent";
-* an exception from a statement: MySQL Shell's own number (``MYSQLSH n``) or
-  the server's (``MySQL Error n``), else 0 (an exception without a number),
-  at that statement's line. The Cluster place then reads the cluster again
-  (verify_on_error) and reports "partial" when anything it can see changed,
-  because an AdminAPI operation can fail after some of its steps ran;
-* a time limit or a Shell that ended without an exception: no number, so the
-  outcome is unknown.
+* the Shell could not connect or log in before the guard value appeared: the
+  MySQL error number without a line, so the send is "failed: nothing was sent";
+* an exception from a statement: MySQL Shell's own prefix number
+  (``mysqlsh.Error: Shell Error (n):``) or the server's prefix number
+  (``mysqlsh.DBError: MySQL Error (n):``), else 0 (an uncoded exception), at
+  the top-level traceback's line. The Cluster place then reads the cluster
+  again (verify_on_error) and reports "partial" when anything it can see
+  changed, because an AdminAPI operation can fail after some of its steps ran;
+* a time limit, signal, overflow or a Shell that ended without an exception: no
+  number, so the outcome is unknown.
 """
+import contextlib
 import json
+import math
 import os
 import re
+import secrets
 import subprocess
+import tempfile
 
 from .connector import ConnectorError
 
 #: Errors MySQL Shell prints when it cannot open its first session: nothing ran.
 #: (2006 and 2013, a lost connection, are left out: a session may have run.)
 CONNECT_ERRORS = (1044, 1045, 1130, 2002, 2003, 2005, 2026, 2059, 2061)
-_STDIN_LINE = re.compile(r"[ \t]*at STDIN:([0-9]+)(?::[0-9]+)?[ \t]*\r?")
-_SHELL_CODE = re.compile(r"\(MYSQLSH (\d+)\)")
-_MYSQL_CODE = re.compile(r"MySQL Error (\d+)")
+_PY_TRACEBACK = re.compile(r"Traceback \(most recent call last\):\r?")
+_PY_STDIN_FRAME = re.compile(r'  File "<string>", line ([0-9]{1,10}), in <module>\r?')
+_PY_SYNTAX_FRAME = re.compile(r'  File "<string>", line ([0-9]{1,10})\r?')
+_PY_ANY_FRAME = re.compile(r'  File "[^\r\n]+", line [0-9]{1,10}, in [^\r\n]+\r?')
+_PY_FRAME_DETAIL = re.compile(r'(?:    [^\r\n]*|  \[Previous line repeated [0-9]{1,10} more times\])\r?')
+_PY_SYNTAX_EXC = re.compile(r"(?:SyntaxError|IndentationError|TabError)(?::|\r?\Z)")
+_PY_EXC_LINE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|SystemExit|KeyboardInterrupt)(?::|\Z)")
+_PY_SHELL_TYPED = re.compile(r"^mysqlsh\.Error: Shell Error \((\d{1,10})\):")
+_PY_MYSQL_TYPED = re.compile(r"^mysqlsh\.DBError: MySQL Error \((\d{1,10})\):")
+_BARE_MYSQL_PREFIX = re.compile(r"^(?:ERROR:\s*)?MySQL Error (\d{1,10})(?:\s+\([A-Za-z0-9]{1,10}\))?:")
 _ANSI = re.compile(r"(?:\x1b|\\u001[bB]|\\x1[bB])\[[0-9;?]*[ -/]*[@-~]")
+# Consume an unterminated run once, including a dangling backslash. Requiring
+# a closing quote retries the same escaped suffix from each quote, quadratically.
+_JSON_STRING = re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*(?:"|\\?(?=[\r\n]|\Z))')
 IDENTITY_MISMATCH_MARKER = "MYFLAMES_IDENTITY_MISMATCH"
+GUARD_OK_ENV = "MYFLAMES_SHELL_GUARD_OK"
+_GUARD_OK_PREFIX = "MYFLAMES_GUARD_OK:"
+_GUARD_ACK_EXPR = (
+    '_myflames_guard_ok = __import__("os").environ.get("MYFLAMES_SHELL_GUARD_OK", ""); '
+    '_myflames_guard_ok and print(_myflames_guard_ok, flush=True)'
+)
+_PY_MIN_INT = -(1 << 63)
+_PY_MAX_INT = (1 << 64) - 1
+_INSTANCE_MARKER = "r'myflames:instance "
+_CLUSTERSET_MARKER = "r'myflames:clusterset "
+
+# Static Python probe executed from line 1 before create_replica_cluster.
+# Target host, port and UUID arrive only as data in myflames_target_spec;
+# the password comes only from the 0600 file named by MYFLAMES_SHELL_PASSWORD_FILE.
+_TARGET_PROBE_CODE = (
+    "import json as _mf_json, os as _mf_os\n"
+    "myflames_target = None\n"
+    "_mf_pw = None\n"
+    "try:\n"
+    "    myflames_target_options = dict(shell.parse_uri(session.uri).items())\n"
+    "    myflames_target_options.pop('socket', None)\n"
+    "    myflames_target_options.pop('schema', None)\n"
+    "    myflames_target_options['scheme'] = 'mysql'\n"
+    "    myflames_target_options['host'] = myflames_target_spec['host']\n"
+    "    myflames_target_options['port'] = myflames_target_spec['port']\n"
+    "    with open(_mf_os.getenv('MYFLAMES_SHELL_PASSWORD_FILE'), encoding='utf-8') as _mf_f:\n"
+    "        _mf_pw = _mf_json.load(_mf_f)\n"
+    "    myflames_target = shell.open_session(myflames_target_options, _mf_pw)\n"
+    "    _mf_pw = None\n"
+    "    myflames_target_uuid = myflames_target.run_sql('SELECT @@global.server_uuid').fetch_one()\n"
+    "    if (myflames_target_uuid is None or len(myflames_target_uuid) == 0 or\n"
+    "            myflames_target_uuid[0] != myflames_target_spec['server_uuid']):\n"
+    "        raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "except Exception:\n"
+    "    raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH') from None\n"
+    "finally:\n"
+    "    _mf_pw = None\n"
+    "    if myflames_target is not None:\n"
+    "        try:\n"
+    "            myflames_target.close()\n"
+    "        except Exception:\n"
+    "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH') from None\n"
+)
+
+# Application limits, not Shell deadlines. recoveryProgress=1 prints completed
+# stages, not a heartbeat (mysql-shell common/clone_progress.cc:109-169).
+# Its 500 ms status polling (member_recovery_monitoring.h:40) does not bound
+# silence during FILE COPY/FILE SYNC. Allow an hour without any output and a
+# full day overall, and disclose that even a healthy silent stage can expire.
+CLONE_IDLE_TIMEOUT = 60 * 60
+CLONE_TIMEOUT = 24 * 60 * 60
+
+
+class _ShellText(str):
+    """Redacted text with private transport evidence for the result adapter.
+
+    cluster._Sender retains stdout/stderr as strings. A string subclass lets
+    that adapter carry validated evidence without serializing raw output or
+    asking a downstream consumer to parse already redacted JSON/error text.
+    No attribute contains unredacted server text. Configuration evidence is
+    only a boolean, consumed before the display string can lose JSON keys.
+    """
+    def __new__(cls, value, diagnostic=None, error_info=None, configuration_ok=False):
+        obj = super().__new__(cls, value)
+        obj.diagnostic = diagnostic
+        obj.error_info = error_info
+        obj.configuration_ok = configuration_ok
+        return obj
+
+
+def _py_escape_string(value, reject_surrogates=True):
+    """Inner body of a single-line pure-ASCII Python double-quoted string."""
+    out = []
+    for ch in value:
+        code = ord(ch)
+        if reject_surrogates and 0xd800 <= code <= 0xdfff:
+            raise ValueError(
+                "Text values in MySQL Shell scripts cannot contain unpaired Unicode surrogate code points."
+            )
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "<":
+            out.append("\\u003c")
+        elif code < 0x20 or (0x7f <= code <= 0xffff):
+            out.append("\\u%04x" % code)
+        elif code > 0xffff:
+            out.append("\\U%08x" % code)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _shell_password_variants(password):
+    """All raw, JSON-escaped and Python-escaped forms of *password*."""
+    if not password:
+        return ()
+    normalized = password.replace("\r\n", "\n")
+    variants = set()
+    for form in (password, normalized, normalized.replace("\n", "\r\n")):
+        if not form:
+            continue
+        variants.add(form)
+        variants.add(_py_escape_string(form, reject_surrogates=False))
+        for ensure_ascii in (True, False):
+            encoded = json.dumps(form, ensure_ascii=ensure_ascii)[1:-1]
+            variants.add(encoded)
+            variants.add(encoded.replace("/", "\\/"))
+        for rendered in (repr(form)[1:-1], ascii(form)[1:-1]):
+            variants.add(rendered)
+            variants.add(rendered.replace("'", "\\'"))
+            variants.add(rendered.replace('"', '\\"'))
+    return tuple(sorted((item for item in variants if item), key=len, reverse=True))
+
+
+def _redact_shell_text(text, password):
+    """Redact raw, JSON-escaped and Python-escaped secrets before normalization.
+
+    Work on complete JSON string tokens so quotes, backslashes, Unicode and
+    escaped slashes have the same meaning as the password, then replace raw,
+    JSON-escaped and Python-literal-escaped variants in one longest-first pass
+    before delegating SQL/URL patterns to dbops.redact.
+    """
+    from . import dbops
+
+    def redact_string(match):
+        try:
+            value = json.loads(match.group(0))
+        except ValueError:
+            return match.group(0)
+        redacted = dbops.redact(value, password)
+        return json.dumps(redacted, ensure_ascii=True) if redacted != value else match.group(0)
+
+    text = _JSON_STRING.sub(redact_string, _ANSI.sub("", text))
+    variants = _shell_password_variants(password)
+    if variants:
+        pattern = re.compile("|".join(re.escape(item) for item in variants))
+        text = pattern.sub(lambda _: dbops.REDACTED, text)
+    return dbops.redact(text, password)
+
+
+def py_literal(value, sort_keys=False):
+    """Strict JSON-compatible value as a single-line pure-ASCII Python literal.
+
+    Never concatenates untrusted text into code. Escapes '<' as \\u003c and
+    uses \\uXXXX / \\UXXXXXXXX escapes so newlines, U+2028, NUL, quotes,
+    triple quotes, backslashes and non-BMP characters round-trip byte-exact
+    in Python 3. Refuses unpaired Unicode surrogates (U+D800-U+DFFF, which
+    Shell's Python converter turns into None) and integers outside Shell's
+    signed/unsigned 64-bit numeric range (-2**63 .. 2**64-1, which Shell turns
+    into strings).
+    """
+    if value is None:
+        return "None"
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, int):
+        if value < _PY_MIN_INT or value > _PY_MAX_INT:
+            raise ValueError(
+                "Integer values in MySQL Shell scripts must be between %d and %d."
+                % (_PY_MIN_INT, _PY_MAX_INT)
+            )
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite numbers are not valid JSON values.")
+        return repr(value)
+    if isinstance(value, str):
+        return '"' + _py_escape_string(value, reject_surrogates=True) + '"'
+    if isinstance(value, list):
+        return "[" + ", ".join(py_literal(item, sort_keys=sort_keys) for item in value) + "]"
+    if isinstance(value, dict):
+        items = value.items()
+        if any(not isinstance(k, str) for k in value):
+            raise TypeError("Dictionary keys must be strings.")
+        if sort_keys:
+            items = sorted(items)
+        parts = ["%s: %s" % (py_literal(k), py_literal(v, sort_keys=sort_keys)) for k, v in items]
+        return "{" + ", ".join(parts) + "}"
+    raise TypeError("Unsupported value type for MySQL Shell script: %s" % type(value).__name__)
+
+
+def _marker_json(value):
+    """Canonical ASCII JSON safe inside a Python single-quoted string literal."""
+    return (json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False)
+            .replace("<", "\\u003c")
+            .replace("'", "\\u0027"))
+
+
+def _clusterset_identity(script, full=False):
+    """Read the identity embedded in an exact, derived first-line guard."""
+    from .reviewed_writes import Refusal
+    first, _, _ = (script or "").partition("\n")
+    if not first.startswith(_CLUSTERSET_MARKER):
+        return None
+    try:
+        encoded, separator, _ = first[len(_CLUSTERSET_MARKER):].partition("'; ")
+        if not separator or "'" in encoded:
+            raise ValueError("Not the derived guard")
+        identity = json.loads(encoded)
+        if target_session_guard(identity) != [first]:
+            raise ValueError("Not the derived guard")
+    except (TypeError, ValueError, RecursionError):
+        raise Refusal("The reviewed ClusterSet identity guard is invalid. Nothing was sent. Review again.",
+                      "identity_unavailable") from None
+    return identity if full else identity["adminapi"]
+
+
+def _check_clusterset_script(script, shell):
+    """Validate the derived guard for both reviewed changes and diagnostics.
+
+    reviewed_writes binds the action lines; this check binds the complete
+    first-line guard before credentials or process creation. The object's
+    status and the global session's view narrow the identity check, but
+    cannot pin AdminAPI's internal sessions through a load-balanced address.
+    """
+    from .cluster import _shell_check_clusterset
+    from .reviewed_writes import Refusal
+    identity = _clusterset_identity(script, full=True)
+    if identity is None:
+        return None
+    try:
+        _shell_check_clusterset(shell.get("version_tuple"))
+    except (TypeError, ValueError):
+        raise Refusal("The MySQL Shell version for this ClusterSet action is missing or unsupported. "
+                      "Nothing was sent. Refresh and review again.", "identity_unavailable") from None
+    return identity
+
+
+def _strict_json(text):
+    """Parse private machine output without duplicate keys or non-JSON constants."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate output key")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("Not a JSON constant")
+
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
+def _status_output(stdout, password, identity=None):
+    """Validate the complete raw status privately, then retain redacted facts.
+
+    A secret can be a domain name, a JSON key or even JSON punctuation. No
+    identity/shape check may use the display string after secret redaction.
+    Strict JSON also prevents duplicate keys or a truncated suffix becoming
+    evidence. Validation does not require a healthy topology.
+    """
+    from . import dbops
+    diagnostic = None
+    if identity is not None:
+        try:
+            report = _strict_json(stdout)
+        except (TypeError, ValueError, RecursionError):
+            report = None
+        valid = (isinstance(report, dict) and report.get("domainName") == identity.get("name") and
+                 report.get("status") in ("HEALTHY", "AVAILABLE", "UNAVAILABLE") and
+                 isinstance(report.get("clusters"), dict) and bool(report["clusters"]) and
+                 set(report["clusters"]) == set(identity.get("groups") or {}) and
+                 all(isinstance(item, dict) and isinstance(item.get("globalStatus"), str) and
+                     bool(item["globalStatus"]) for item in report["clusters"].values()))
+        facts = []
+        if valid:
+            # Only bounded-shape scalar observations are retained as evidence;
+            # the redacted stdout carries the full diagnostic detail.
+            def observed(server, fact, value):
+                facts.append({"server": dbops.redact(server, password), "fact": fact,
+                              "expected": "reported (health is not an action effect)",
+                              "actual": dbops.redact(value, password), "status": "verified"})
+            observed(report["domainName"], "MySQL Shell ClusterSet status", report["status"])
+            for name, item in report["clusters"].items():
+                for key in ("globalStatus", "status", "clusterRole", "clusterSetReplicationStatus",
+                            "transactionSetConsistencyStatus"):
+                    if isinstance(item.get(key), str):
+                        observed(name, "MySQL Shell " + key, item[key])
+        diagnostic = {"valid": valid, "facts": facts}
+    # Never parse the redacted display copy: passwords can equal "status",
+    # "ok", the marker, or JSON punctuation. Retain no raw configuration.
+    config_lines = [line[len("MYFLAMES_CONFIG="):] for line in stdout.split("\n")
+                    if line.startswith("MYFLAMES_CONFIG=")]
+    config = None
+    if len(config_lines) == 1:
+        try:
+            config = _strict_json(config_lines[0])
+        except (TypeError, ValueError, RecursionError):
+            pass
+    return _ShellText(_redact_shell_text(stdout, password), diagnostic=diagnostic,
+                      configuration_ok=isinstance(config, dict) and config.get("status") == "ok")
+
+
+def _instance_target(value):
+    """Validate a reviewed instance endpoint without accepting connection options."""
+    from .cluster import _ADDRESS, _split_address
+    from .dbops import _TARGET_UUID
+    if not isinstance(value, dict) or set(value) != {"address", "server_uuid"}:
+        raise ValueError("The reviewed instance target is missing or invalid. Nothing was sent.")
+    address, uuid = value["address"], value["server_uuid"]
+    if (not isinstance(address, str) or len(address) > 1024 or not _ADDRESS.fullmatch(address) or
+            not isinstance(uuid, str) or not _TARGET_UUID.fullmatch(uuid)):
+        raise ValueError("The reviewed instance address or server UUID is invalid. Nothing was sent.")
+    host, port = _split_address(address)
+    if not host or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("The reviewed instance address has an invalid port. Nothing was sent.")
+    return {"address": address, "server_uuid": uuid}
+
+
+def _probe_instance_target(conn, script):
+    """Check the bound target address before Shell opens its own connection.
+
+    The prefix is part of the derived guard, review token and audit script.
+    This is an endpoint preflight, not a same-session guard: AdminAPI opens a
+    new connection to the exact same address after this probe finishes.
+    """
+    from .connection_groups import ProfileReadError
+    from .connector import MySQLConnection
+    from .cluster import CLUSTER_TAG, _split_address
+    from .perf_common import Reader
+    from .reviewed_writes import Refusal
+    if not script.startswith("r'myflames:instance"):
+        return
+    match = re.match(r"\Ar'myflames:instance ([^\r\n']*?)'; ", script)
+    try:
+        if match is None or len(match.group(1)) > 2048:
+            raise ValueError("The reviewed rejoin identity marker is invalid. Nothing was sent.")
+        target = _instance_target(json.loads(match.group(1)))
+    except (TypeError, ValueError):
+        raise Refusal("The reviewed rejoin identity marker is invalid. Nothing was sent. Review again.",
+                      "identity_unavailable") from None
+    guard = getattr(conn, "_login_guard", None)
+    if guard is not None:
+        guard()
+    options = _connection(conn)
+    options.pop("socket", None)
+    options["host"], options["port"] = _split_address(target["address"])
+    binary = getattr(conn, "_binary_override", None)
+    if binary:
+        options["binary"] = binary
+    try:
+        with MySQLConnection(**options) as probe:
+            probe._login_guard = guard
+            probe._group_login_started = False
+            rows = Reader(probe, CLUSTER_TAG).rows("SELECT @@global.server_uuid", timeout=30)
+    except (Refusal, ProfileReadError):
+        raise
+    except (ConnectorError, OSError, ValueError):
+        raise Refusal("Could not verify the server UUID at the reviewed rejoin address. Nothing was sent. "
+                      "Check that address and review again.", "identity_unavailable") from None
+    if rows != [[target["server_uuid"]]]:
+        raise Refusal("The rejoin address no longer reaches the server UUID you reviewed. Nothing was sent. "
+                      "Refresh and review again.", "identity_mismatch")
+    if guard is not None:
+        guard()
 
 
 def target_session_guard(identity):
-    """One JavaScript line, checking identity before any action call.
+    """One Python line, checking identity before any action call.
 
-    ClassicSession.runSql and ClassicResult.fetchOne are exposed in Shell's
-    modules/mod_mysql_session.cc:89 and mod_mysql_resultset.cc:67. Never
-    inspect AdminAPI until the global session's UUID has matched. AdminAPI
-    opens separate sessions (modules/adminapi/mod_dba.cc:849-862).
+    ClassicSession.run_sql and ClassicResult.fetch_one are exposed in Shell's
+    modules/mod_mysql_session.cc:89 and mod_mysql_resultset.cc:67 (snake_case
+    in Python mode via Scoped_naming_style(LowerCaseUnderscores),
+    mysqlshdk/scripting/python_context.cc:721). Never inspect AdminAPI until
+    the global session's UUID has matched. AdminAPI opens separate sessions
+    (modules/adminapi/mod_dba.cc:849-862).
     """
     from .dbops import _TARGET_UUID
     identity = identity if isinstance(identity, dict) else {}
     uuid = identity.get("server_uuid")
     if not isinstance(uuid, str) or not _TARGET_UUID.fullmatch(uuid):
         raise ValueError("The reviewed server UUID is missing or invalid. Nothing was sent. Refresh and review again.")
-    guard = ['if (session.runSql("SELECT @@global.server_uuid").fetchOne()[0] !== %s) { throw new Error(%s); }'
-             % (json.dumps(uuid), json.dumps(IDENTITY_MISMATCH_MARKER))]
+    mismatch = '(_ for _ in ()).throw(RuntimeError(%s))' % py_literal(IDENTITY_MISMATCH_MARKER)
+    guard = [
+        '_myflames_row = session.run_sql("SELECT @@global.server_uuid").fetch_one()',
+        '(_myflames_row is not None and len(_myflames_row) > 0 and _myflames_row[0] == %s) or %s'
+        % (py_literal(uuid), mismatch),
+    ]
     adminapi = identity.get("adminapi")
+    target = None
+    if identity.get("target_instance") is not None:
+        target = _instance_target(identity["target_instance"])
+        if not isinstance(adminapi, dict) or adminapi.get("kind") != "clusterset":
+            guard[0] = _INSTANCE_MARKER + _marker_json(target) + "'; " + guard[0]
     if adminapi is None:
-        return guard
+        guard.append(_GUARD_ACK_EXPR)
+        return ["; ".join(guard)]
     if not isinstance(adminapi, dict):
         raise ValueError("The reviewed AdminAPI identity is invalid. Nothing was sent.")
     # Keep every read and check on line 1: only this prefix can prove that no
     # reviewed action ran. Use the very object checked here for the action,
-    # never another getCluster/getClusterSet connection after the check.
-    mismatch = 'throw new Error(%s);' % json.dumps(IDENTITY_MISMATCH_MARKER)
+    # never another get_cluster/get_cluster_set connection after the check.
     if adminapi.get("kind") == "cluster":
         group = adminapi.get("group_name")
         if not isinstance(group, str) or not _TARGET_UUID.fullmatch(group):
             raise ValueError("The reviewed Group Replication group name is missing or invalid. Nothing was sent.")
-        guard += ['var myflamesCluster = dba.getCluster();',
-                  'var myflamesStatus = myflamesCluster.status({extended: 1});',
-                  'if (!myflamesStatus.defaultReplicaSet || myflamesStatus.defaultReplicaSet.groupName !== %s) { %s }'
-                  % (json.dumps(group), mismatch)]
+        guard += [
+            'myflames_cluster = dba.get_cluster()',
+            'myflames_status = myflames_cluster.status({"extended": 1})',
+            '(hasattr(myflames_status, "get") and hasattr(myflames_status.get("defaultReplicaSet"), "get") and '
+            'myflames_status["defaultReplicaSet"].get("groupName") == %s) or %s'
+            % (py_literal(group), mismatch),
+        ]
     elif adminapi.get("kind") == "clusterset":
         name, groups = adminapi.get("name"), adminapi.get("groups")
+        roles, invalidated = adminapi.get("roles"), adminapi.get("invalidated")
+        primary, addresses = adminapi.get("primary_cluster"), adminapi.get("metadata_addresses")
+        view = adminapi.get("view_id")
         if (not isinstance(name, str) or not name or not isinstance(groups, dict) or not groups or
                 any(not isinstance(key, str) or not key or not isinstance(value, str) or
                     not _TARGET_UUID.fullmatch(value) for key, value in groups.items())):
             raise ValueError("The reviewed ClusterSet identity is missing or invalid. Nothing was sent.")
+        if (not isinstance(roles, dict) or set(roles) != set(groups) or
+                any(role not in ("PRIMARY", "REPLICA") for role in roles.values()) or
+                not isinstance(invalidated, dict) or set(invalidated) != set(groups) or
+                any(not isinstance(flag, bool) for flag in invalidated.values()) or
+                not isinstance(primary, str) or primary not in groups or
+                roles[primary] != "PRIMARY" or invalidated[primary]):
+            raise ValueError("The reviewed ClusterSet roles or invalidation flags are missing or invalid. Nothing was sent.")
+        if (not isinstance(addresses, list) or not addresses or
+                any(not isinstance(address, str) or not address for address in addresses)):
+            raise ValueError("The reviewed ClusterSet member addresses are missing or invalid. Nothing was sent.")
+        if not isinstance(view, str) or not re.fullmatch(r"[0-9]+", view):
+            raise ValueError("The reviewed ClusterSet view is missing or invalid. Nothing was sent.")
+        reviewed = {"kind": "clusterset", "name": name, "groups": groups, "roles": roles,
+                    "invalidated": invalidated, "primary_cluster": primary,
+                    "metadata_addresses": sorted(set(addresses)), "view_id": view}
         # Shell 8.0.32: cluster_set/status.cc:132-164 and cluster/status.cc:
-        # 1555-1556,1798. extended:2 retains each cluster's groupName.
-        guard += ['var myflamesClusterSet = dba.getClusterSet();',
-                  'var myflamesStatus = myflamesClusterSet.status({extended: 2});',
-                  # JSON.parse preserves a literal cluster named __proto__;
-                  # a JavaScript object initializer would change its meaning.
-                  'var myflamesGroups = JSON.parse(%s);' % json.dumps(json.dumps(groups, sort_keys=True)),
-                  'if (myflamesStatus.domainName !== %s || !myflamesStatus.clusters || '
-                  'JSON.stringify(Object.keys(myflamesStatus.clusters).sort()) !== '
-                  'JSON.stringify(Object.keys(myflamesGroups).sort()) || '
-                  'Object.keys(myflamesGroups).some(function(name) { return '
-                  '!myflamesStatus.clusters[name] || myflamesStatus.clusters[name].groupName !== '
-                  'myflamesGroups[name]; })) { %s }' % (json.dumps(name), mismatch)]
+        # 1555-1556,1798. extended=2 retains each cluster's metadata groupName,
+        # even when unavailable. Invalidation is globalStatus == INVALIDATED
+        # (cluster_set_impl.cc:600-606), not an invalidated boolean in status.
+        # hasattr(..., "get")/("keys") works on Shell 8.0.32 Dict as well as
+        # 8.0.33+ Dict (which subclasses dict).
+        guard += [
+            'myflames_cluster_set = dba.get_cluster_set()',
+            'myflames_status = myflames_cluster_set.status({"extended": 2})',
+            'myflames_identity = %s' % py_literal(reviewed, sort_keys=True),
+            '(hasattr(myflames_status, "get") and hasattr(myflames_status, "keys") and '
+            'myflames_status.get("domainName") == myflames_identity["name"] and '
+            'myflames_status.get("primaryCluster") == myflames_identity["primary_cluster"] and '
+            'hasattr(myflames_status.get("clusters"), "get") and '
+            'hasattr(myflames_status.get("clusters"), "keys") and '
+            'sorted(myflames_status["clusters"].keys()) == sorted(myflames_identity["groups"].keys()) and '
+            'all(hasattr(myflames_status["clusters"][_mf_n], "get") and '
+            'myflames_status["clusters"][_mf_n].get("groupName") == myflames_identity["groups"][_mf_n] and '
+            'myflames_status["clusters"][_mf_n].get("clusterRole") == myflames_identity["roles"][_mf_n] and '
+            'type(myflames_status["clusters"][_mf_n].get("globalStatus")) is str and '
+            'bool(myflames_status["clusters"][_mf_n].get("globalStatus")) and '
+            '(myflames_status["clusters"][_mf_n].get("globalStatus") == "INVALIDATED") == '
+            'myflames_identity["invalidated"][_mf_n] for _mf_n in myflames_identity["groups"]) and '
+            '("metadataServer" not in myflames_status or '
+            'myflames_status["metadataServer"] in myflames_identity["metadata_addresses"])) or %s' % mismatch,
+            # No SQL parameters: Shell's string escaping depends on sql_mode.
+            # Compare server text only in Python, and keep BIGINT UNSIGNED view
+            # IDs as exact decimal strings.
+            'myflames_views = [_mf_r for _mf_r in session.run_sql("SELECT domain_name, CAST(view_id AS CHAR) '
+            'FROM mysql_innodb_cluster_metadata.v2_cs_clustersets").fetch_all() '
+            'if _mf_r is not None and len(_mf_r) >= 2 and type(_mf_r[0]) is str and '
+            '_mf_r[0] == myflames_identity["name"]]',
+            '(len(myflames_views) == 1 and type(myflames_views[0][1]) is str and '
+            'myflames_views[0][1] == myflames_identity["view_id"]) or %s' % mismatch,
+        ]
+        # The global view is not proof of the object's internal metadata
+        # session/view. Direct member addresses are required to avoid routing
+        # those separate sessions to different servers behind a load balancer.
+        # Bind all reviewed facts with the exact guard and private validator.
+        bound = {"server_uuid": uuid, "adminapi": reviewed}
+        if target is not None:
+            from .cluster import _split_address
+            host, port = _split_address(target["address"])
+            bound["target_instance"] = target
+            # Shell parse_uri(session.uri) preserves this session's TLS options
+            # and account, but uri omits its password (base_session.h:118-119).
+            # Supply that only through a private file, never the bound script.
+            # open_session does not replace the global session (mod_shell.cc:973).
+            spec = {"host": host, "port": port, "server_uuid": target["server_uuid"]}
+            guard += [
+                'myflames_target_spec = %s' % py_literal(spec, sort_keys=True),
+                'exec(compile(%s, "<myflames-guard>", "exec"))' % py_literal(_TARGET_PROBE_CODE),
+            ]
+        guard[0] = _CLUSTERSET_MARKER + _marker_json(bound) + "'; " + guard[0]
     else:
         raise ValueError("The reviewed AdminAPI object kind is invalid. Nothing was sent.")
-    return [" ".join(guard)]
+    guard.append(_GUARD_ACK_EXPR)
+    return ["; ".join(guard)]
+
+
+def _has_guard_ack(script):
+    """True when line 1 ends with the derived guard acknowledgement expression."""
+    first, _, _ = (script or "").partition("\n")
+    return first == _GUARD_ACK_EXPR or first.endswith("; " + _GUARD_ACK_EXPR)
+
+
+def _strip_guard_token(stdout, guard_token):
+    """Remove the private per-run guard acknowledgement from stdout before display or JSON parsing."""
+    if not guard_token or guard_token not in stdout:
+        return stdout
+    kept = []
+    removed = False
+    for line in stdout.splitlines(True):
+        if not removed and line.rstrip("\r\n") == guard_token:
+            removed = True
+            continue
+        kept.append(line)
+    if removed:
+        return "".join(kept)
+    return stdout.replace(guard_token, "", 1)
+
+
+def _scrub_location_framing(text):
+    """Prevent embedded text from supplying mysql-client ERROR/at-line framing."""
+    text = re.sub(r"\bERROR(?=\s+\d)", "error", text, flags=re.I)
+    text = re.sub(r"\bat line(?=\s+\d)", "at input line", text, flags=re.I)
+    return text
 
 
 def find_shell(refresh=False):
@@ -142,101 +638,244 @@ def _connection(conn):
     return out
 
 
-def error_text(stderr, stdout=""):
+def _parse_python_tracebacks(physical_lines):
+    """Find CPython traceback and syntax-error blocks referencing <string>.
+
+    mysqlsh --py runs stdin via PyRun_StringFlags(..., Py_file_input) and calls
+    PyErr_Print() on failure (mysqlshdk/scripting/python_context.cc:752-758),
+    emitting ``Traceback (most recent call last):`` followed by
+    ``  File "<string>", line <n>, in <module>`` frames and the adjacent
+    exception line, or ``  File "<string>", line <n>`` for a SyntaxError.
+    Only physical lines matched in full supply a location; blank or progress
+    lines break adjacency between frames and the exception line. Returns tuples
+    of ``(stdin_line, raw_exc_line, exc_line_index)``.
+    """
+    blocks = []
+    index = 0
+    total = len(physical_lines)
+    while index < total:
+        line = physical_lines[index]
+        if _PY_TRACEBACK.fullmatch(line):
+            j = index + 1
+            stdin_line = None
+            has_frame = False
+            while j < total:
+                current = physical_lines[j]
+                frame = _PY_STDIN_FRAME.fullmatch(current)
+                if frame:
+                    if stdin_line is None:
+                        stdin_line = int(frame.group(1))
+                    has_frame = True
+                    j += 1
+                    continue
+                if _PY_ANY_FRAME.fullmatch(current):
+                    has_frame = True
+                    j += 1
+                    continue
+                if has_frame and _PY_FRAME_DETAIL.fullmatch(current):
+                    j += 1
+                    continue
+                break
+            if stdin_line is not None:
+                exc_line = ""
+                exc_index = None
+                if j < total:
+                    stripped = physical_lines[j].rstrip("\r")
+                    if (stripped and not stripped[0].isspace() and
+                            not re.match(r"(?:NOTE|WARNING|INFO):", stripped, re.I) and
+                            _PY_EXC_LINE.match(stripped)):
+                        exc_line = stripped
+                        exc_index = j
+                blocks.append((stdin_line, exc_line, exc_index))
+                index = j + (1 if exc_index is not None else 0)
+                continue
+            index += 1
+            continue
+        syntax = _PY_SYNTAX_FRAME.fullmatch(line)
+        if syntax:
+            j = index + 1
+            while j < total and _PY_FRAME_DETAIL.fullmatch(physical_lines[j]):
+                j += 1
+            if j < total:
+                raw = physical_lines[j].rstrip("\r")
+                if raw and not raw[0].isspace() and _PY_SYNTAX_EXC.match(raw):
+                    blocks.append((int(syntax.group(1)), raw, j))
+                    index = j + 1
+                    continue
+        index += 1
+    return blocks
+
+
+def _ends_with_identity_mismatch(stderr):
+    """True only when the final non-empty stderr line is the guard's RuntimeError."""
+    text = _ANSI.sub("", stderr or "")
+    for raw in reversed(text.split("\n")):
+        cleaned = raw.rstrip("\r").strip()
+        if cleaned:
+            return cleaned == "RuntimeError: " + IDENTITY_MISMATCH_MARKER
+    return False
+
+
+def _is_guard_mismatch(stderr):
+    """True when stderr shows the line-1 guard raising MYFLAMES_IDENTITY_MISMATCH."""
+    text = _ANSI.sub("", stderr or "")
+    blocks = _parse_python_tracebacks(text.split("\n"))
+    if not blocks:
+        return False
+    later = [block for block in blocks if block[0] > 1]
+    where, raw_message, _ = later[0] if later else blocks[0]
+    return (where == 1 and raw_message.strip() == "RuntimeError: " + IDENTITY_MISMATCH_MARKER and
+            _ends_with_identity_mismatch(text))
+
+
+def error_text(stderr, stdout="", password=None):
     """The error reviewed_writes reads, using stderr exception evidence only.
 
     stdout contains AdminAPI progress and may echo instance or cluster names.
     Neither a statement location nor an exception number can come from it.
+    Machine provenance (source, code, line) comes only from the top-level
+    exception summary prefix in raw stderr; continuation lines are treated as
+    data. Display text is redacted across the complete raw stderr before any
+    line splitting or whitespace normalization.
     """
     text = _ANSI.sub("", stderr or "")
+    redacted_text = _redact_shell_text(text, password) if password else text
     # Split physical output lines only. Unicode separators in an echoed
-    # server label must not change which exception is next to a call site.
+    # server label must not change which exception is adjacent to a traceback.
     physical_lines = text.split("\n")
-    raw_lines = [" ".join(raw.split()) for raw in physical_lines]
-    lines = [line for line in raw_lines if line and not re.match(r"(?:NOTE|WARNING|INFO):", line, re.I)]
-    if not lines:
+    redacted_physical_lines = redacted_text.split("\n")
+
+    def display_for(raw_line, line_index, want_traceback):
+        if not raw_line:
+            return ""
+        if not password:
+            return " ".join(raw_line.split())
+        if line_index is not None and len(redacted_physical_lines) == len(physical_lines):
+            return " ".join(redacted_physical_lines[line_index].split())
+        # Password contained a newline and altered line counts when redacting
+        # the whole text: locate the corresponding line in redacted_physical_lines.
+        if want_traceback:
+            rblocks = _parse_python_tracebacks(redacted_physical_lines)
+            if rblocks:
+                rlater = [block for block in rblocks if block[0] > 1]
+                return " ".join((rlater[0] if rlater else rblocks[0])[1].split())
+        for raw in redacted_physical_lines:
+            cleaned = raw.rstrip("\r")
+            norm = " ".join(cleaned.split())
+            if norm and (_PY_EXC_LINE.match(cleaned) or _BARE_MYSQL_PREFIX.match(norm)):
+                return norm
+        if line_index is not None and redacted_physical_lines:
+            bounded = min(line_index, len(redacted_physical_lines) - 1)
+            return " ".join(redacted_physical_lines[bounded].split())
+        return " ".join(_redact_shell_text(raw_line, password).split())
+
+    indexed = []
+    for idx, raw in enumerate(physical_lines):
+        norm = " ".join(raw.split())
+        if norm and not re.match(r"(?:NOTE|WARNING|INFO):", norm, re.I):
+            indexed.append((idx, raw.rstrip("\r"), norm))
+    if not indexed:
         return None
-    # mysql-shell/mysqlshdk/scripting/types.cc:717 appends the location;
-    # scripting/polyglot/utils/polyglot_error.cc:438 appends backtrace sites.
-    # Keep the last stderr site, never one from stdout progress.
-    locations = [(index, match) for index, line in enumerate(physical_lines)
-                 for match in [_STDIN_LINE.fullmatch(line)] if match]
-    where = int(locations[-1][1].group(1)) if locations else None
-    if locations:
-        index = locations[-1][0]
-        # Preserve blank/progress lines when deciding adjacency. Removing
-        # them first could promote an echoed server name into an exception.
-        candidates = [line for line in reversed(raw_lines[max(0, index - 1):index + 1])
-                      if line and not re.match(r"(?:NOTE|WARNING|INFO):", line, re.I)]
+
+    blocks = _parse_python_tracebacks(physical_lines)
+    if blocks:
+        # Take the first top-level traceback on line > 1 (or the first block on
+        # line 1). Any traceback-shaped lines inside that exception's message
+        # continuation are data, not a separate top-level traceback.
+        later = [block for block in blocks if block[0] > 1]
+        where, raw_message, msg_index = later[0] if later else blocks[0]
+        exception = bool(raw_message)
+        bare_code = None
     else:
-        candidates = lines
-    shell_code = next((int(m.group(1)) for m in map(_SHELL_CODE.search, candidates) if m), None)
-    mysql_code = next((int(m.group(1)) for m in map(_MYSQL_CODE.search, candidates) if m), None)
-    exception = any(re.search(r"\(\w+Error\)|^\w*Error:", line) for line in candidates)
-    if where is None and shell_code is None and mysql_code is None and not exception:
-        return None
-    # Only a standalone call site proves a location. Exception text can echo
-    # arbitrary server labels, including embedded "at STDIN:1" strings.
-    message = candidates[-1] if locations else None
-    if message is None:
-        message = next((line for line in candidates if _SHELL_CODE.search(line) or _MYSQL_CODE.search(line)), None)
-    if message is None:
-        message = next((line for line in candidates if re.search(r"^ERROR:|Error|error|\(\w+Error\)", line)), None)
-    message = message if message is not None else candidates[0]
-    # A wrapped exception can carry several numbers; its final cause wins.
-    message_codes = [match for pattern in (_SHELL_CODE, _MYSQL_CODE) for match in pattern.finditer(message)]
-    code = int(max(message_codes, key=lambda match: match.start()).group(1)) if message_codes else 0
-    message = ("" if _STDIN_LINE.fullmatch(message) else message).strip()
-    message = re.sub(r"^ERROR:\s*", "", message)
-    if (where is None and shell_code is None and code in CONNECT_ERRORS and not exception and
-            re.match(r"^MySQL Error %d\b" % code, message)):
+        where = None
+        exc_entry = next((entry for entry in indexed if _PY_EXC_LINE.match(entry[1])), None)
+        if exc_entry is not None:
+            msg_index, raw_message, _ = exc_entry
+            exception = True
+            bare_code = None
+        else:
+            bare_entry = next(((entry, _BARE_MYSQL_PREFIX.match(entry[2])) for entry in indexed
+                               if _BARE_MYSQL_PREFIX.match(entry[2])), None)
+            if bare_entry is None:
+                return None
+            (msg_index, raw_message, _), bare_match = bare_entry
+            exception = False
+            bare_code = int(bare_match.group(1))
+
+    # Provenance and numeric codes come only from the top-level summary's own
+    # prefix (mysqlsh.Error / mysqlsh.DBError, or bare initial "MySQL Error N"
+    # from src/mysqlsh/main.cc:633-645). Embedded numbers in exception bodies
+    # are data and never supply a code.
+    summary_raw = " ".join(raw_message.split())
+    shell_typed = _PY_SHELL_TYPED.match(summary_raw)
+    mysql_typed = _PY_MYSQL_TYPED.match(summary_raw)
+    if shell_typed:
+        source, typed_code = "mysqlsh", int(shell_typed.group(1))
+    elif mysql_typed:
+        source, typed_code = "mysql", int(mysql_typed.group(1))
+    elif bare_code is not None:
+        source, typed_code = "mysql", bare_code
+    else:
+        source, typed_code = "unknown", None
+    code = typed_code if typed_code is not None else 0
+    info = {"source": source, "code": typed_code, "line": where, "stage": "unknown"}
+
+    message = display_for(raw_message, msg_index, want_traceback=bool(blocks))
+    message = re.sub(r"^ERROR:\s*", "", message.strip())
+    if where is None and bare_code is not None and not exception and bare_code in CONNECT_ERRORS:
         # src/mysqlsh/main.cc:633-645 prints this bare database error when
         # opening the first session fails. An AdminAPI-wrapped connect error
         # can occur after earlier steps ran and proves no such thing.
-        return "ERROR %d: %s" % (code, message)
+        return _ShellText("ERROR %d: %s" % (code, message),
+                          error_info=dict(info, source="mysql", code=code, stage="connection"))
     if where is None:
         # A number alone does not prove that the first statement failed. Do
         # not synthesize the ERROR/line framing used for definite outcomes,
         # or let embedded server text supply that framing to the parsers.
-        message = re.sub(r"\bERROR(\s+\d+)", r"error\1", message)
-        message = re.sub(r"\bat line(\s+\d+)\b", r"at input line\1", message)
-        return "%s; the statement location and outcome are unknown." % message
-    return "ERROR %d at line %d: %s" % (code, where, message)
+        message = _scrub_location_framing(message)
+        return _ShellText("%s; the statement location and outcome are unknown." % message, error_info=info)
+    return _ShellText("ERROR %d at line %d: %s" % (code, where, message), error_info=info)
 
 
 class ShellWriter(object):
     """*conn* whose ``run_write`` runs MySQL Shell instead of the mysql client
     (every other attribute is the connection's)."""
 
-    def __init__(self, conn, shell):
+    def __init__(self, conn, shell, progress=None):
+        from .reviewed_writes import Refusal
         if getattr(conn, "ssh_host", None):
-            raise ConnectorError("MySQL Shell changes are not run over an SSH connection: MySQL Shell would "
-                                 "connect to the other members directly, outside the tunnel, with this connection's "
-                                 "user and password; nothing was sent.")
+            raise Refusal("MySQL Shell changes are not run over an SSH connection: MySQL Shell would "
+                          "connect to the other members directly, outside the tunnel, with this connection's "
+                          "user and password; nothing was sent.", "shell_unavailable")
         mode = (getattr(conn, 'ssl_mode', None) or 'PREFERRED').upper()
         if mode == 'VERIFY_IDENTITY':
-            raise ConnectorError('MySQL Shell changes are not offered when TLS mode is VERIFY_IDENTITY: '
-                                 'MySQL Shell checks the certificate authority on its sessions to other members, '
-                                 'not their host names. Use VERIFY_CA, or run the change in MySQL Shell.')
+            raise Refusal('MySQL Shell changes are not offered when TLS mode is VERIFY_IDENTITY: '
+                          'MySQL Shell checks the certificate authority on its sessions to other members, '
+                          'not their host names. Use VERIFY_CA, or run the change in MySQL Shell. '
+                          'Nothing was sent.', "shell_unavailable")
         if mode == 'REQUIRED':
-            raise ConnectorError('MySQL Shell changes are not offered when TLS mode is REQUIRED without CA '
-                                 'verification: MySQL Shell falls back to PREFERRED on its sessions to other '
-                                 'members. Use VERIFY_CA, or run the change in MySQL Shell.')
+            raise Refusal('MySQL Shell changes are not offered when TLS mode is REQUIRED without CA '
+                          'verification: MySQL Shell falls back to PREFERRED on its sessions to other '
+                          'members. Use VERIFY_CA, or run the change in MySQL Shell. Nothing was sent.',
+                          "shell_unavailable")
         self._conn = conn
+        self._progress = progress
+        self.stdout = ""
+        self.stderr = ""
         self._shell = dict(shell or {})
         if not self._shell.get("path"):
-            raise ConnectorError("MySQL Shell (mysqlsh) is not installed here, so nothing was sent.")
+            raise Refusal("MySQL Shell (mysqlsh) is not installed here, so nothing was sent.", "shell_unavailable")
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
 
     def argv(self, defaults):
-        """The MySQL Shell command line after the option file: JavaScript, no
+        """The MySQL Shell command line after the option file: Python mode, no
         prompts (--no-wizard), nothing printed at start."""
         from .lifecycle import _shell_plugin_flags
-        return defaults + _shell_plugin_flags(self._shell) + ["--js", "--no-wizard", "--quiet-start=2"]
+        return defaults + _shell_plugin_flags(self._shell) + ["--py", "--no-wizard", "--quiet-start=2"]
 
-    def run_write(self, script, extra_flags=None, timeout=None):
+    def run_write(self, script, extra_flags=None, timeout=None, idle_timeout=None):
         from . import dbops, lifecycle
         from .connection_groups import ProfileReadError
         from .connector import _run_bounded, checked_shell_program
@@ -246,38 +885,228 @@ class ShellWriter(object):
         guard = getattr(self._conn, "_login_guard", None)
         if guard is not None:
             guard()
+        guarded_identity = _check_clusterset_script(script or "", self._shell)
+        clusterset_identity = guarded_identity["adminapi"] if guarded_identity is not None else None
+        _probe_instance_target(self._conn, script or "")
         password = getattr(self._conn, "password", None)
+        has_guard = _has_guard_ack(script or "")
+        guard_token = (_GUARD_OK_PREFIX + secrets.token_hex(16)) if has_guard else None
+        guard_bytes = guard_token.encode("ascii") if guard_token else None
+        guard_seen = False
+        guard_tail = bytearray()
+        pending = {"stdout": bytearray(), "stderr": bytearray()}
+        dropping = {"stdout": False, "stderr": False}
+        started = False
+        groups = getattr(self._conn, "_tool_groups", None)
+
+        def spawned():
+            nonlocal started
+            started = True
+
+        def shutdown_error(stdout=b"", stderr=b""):
+            from .clusterset_execution import SHELL_SHUTDOWN_MESSAGE
+            clean_stdout = _strip_guard_token(stdout.decode("utf-8", "replace"), guard_token)
+            self.stdout = _redact_shell_text(clean_stdout, password)
+            self.stderr = _ShellText(_redact_shell_text(stderr.decode("utf-8", "replace"), password),
+                                     error_info={"source": "workspace", "code": None,
+                                                 "line": None, "stage": "shutdown"})
+            record = getattr(self._conn, "_shell_shutdown_audit", None)
+            if record is not None:
+                record()
+            error = ConnectorError(SHELL_SHUTDOWN_MESSAGE)
+            error.guarded_unknown = True
+            return error
+
+        def output(stream, chunk):
+            nonlocal guard_seen
+            if stream == "stdout" and guard_bytes is not None and not guard_seen:
+                # Scan the complete live stdout byte stream before any display
+                # line cap or tail retention can drop the guard line.
+                window = bytes(guard_tail) + chunk
+                if guard_bytes in window:
+                    guard_seen = True
+                    guard_tail.clear()
+                else:
+                    keep = len(guard_bytes) - 1
+                    guard_tail[:] = window[-keep:] if keep > 0 else b""
+            if self._progress is None or not hasattr(self._progress, "emit"):
+                return
+            pending[stream].extend(chunk)
+            while b"\n" in pending[stream]:
+                line, _, rest = pending[stream].partition(b"\n")
+                pending[stream][:] = rest
+                if stream == "stdout" and guard_bytes is not None and line.rstrip(b"\r") == guard_bytes:
+                    continue
+                if dropping[stream] or len(line) > 8192:
+                    dropping[stream] = False
+                    self._progress.emit("[Long MySQL Shell progress line omitted]", stream)
+                    continue
+                decoded = line.decode("utf-8", "replace")
+                if stream == "stdout" and guard_token is not None:
+                    decoded = decoded.replace(guard_token, "")
+                clean = _redact_shell_text(decoded, password)
+                self._progress.emit(clean, stream)
+            if len(pending[stream]) > 8192:
+                # Do not publish fragments: a password can cross a chunk.
+                pending[stream].clear()
+                dropping[stream] = True
         tool = {"name": "mysqlsh", "path": self._shell["path"], "engine": "mysql"}
         try:
-            with lifecycle._credentials(_connection(self._conn), tool) as (argv, env):
+            with contextlib.ExitStack() as stack:
+                argv, env = stack.enter_context(lifecycle._credentials(_connection(self._conn), tool))
+                if guard_token is not None:
+                    # Pass the per-run guard value only in the child environment,
+                    # never in the reviewed script or command-line arguments.
+                    env = dict(env, **{GUARD_OK_ENV: guard_token})
+                if guarded_identity is not None and guarded_identity.get("target_instance") is not None:
+                    # No secret enters the reviewed script, argv, output or
+                    # environment. Only this private file's path is exported.
+                    credential_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="myflames-shell-target-"))
+                    os.chmod(credential_dir, 0o700)
+                    path = os.path.join(credential_dir, "password.json")
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        json.dump(password or "", handle, ensure_ascii=True)
+                    env = dict(env, MYFLAMES_SHELL_PASSWORD_FILE=path)
                 argv[0] = checked_shell_program(self._shell["path"], self._shell.get("realpath"))
                 if guard is not None:
                     guard()
                     self._conn._group_login_started = True
+                stream_args = {"on_output": output} if (self._progress is not None or guard_bytes is not None) else {}
+                if idle_timeout is not None:
+                    stream_args["idle_timeout"] = idle_timeout
+                if groups is not None:
+                    stream_args["tool_groups"] = groups
                 proc = _run_bounded(self.argv(argv), timeout or 120, input=(script or "").encode("utf-8"),
-                                    env=env, kill_tree=True)
-        except subprocess.TimeoutExpired:
-            raise ConnectorError("MySQL Shell timed out after %ss; the outcome is unknown." % (timeout or 120)) \
-                from None
+                                    env=env, kill_tree=True, on_spawn=spawned, **stream_args)
+        except subprocess.TimeoutExpired as exc:
+            if started and groups is not None and groups.closed:
+                raise shutdown_error(exc.output or b"", exc.stderr or b"") from None
+            # Only idle-enabled calls retain bounded timeout output. Redact
+            # before exposing it; incomplete output is never status evidence.
+            clean_stdout = _strip_guard_token((exc.output or b"").decode("utf-8", "replace"), guard_token)
+            self.stdout = _redact_shell_text(clean_stdout, password)
+            self.stderr = _redact_shell_text((exc.stderr or b"").decode("utf-8", "replace"), password)
+            if getattr(exc, "idle_timeout", None) is not None:
+                error = ConnectorError("MySQL Shell produced no output for %ss; the client was stopped and "
+                                       "the outcome is unknown." % exc.idle_timeout)
+            else:
+                error = ConnectorError("MySQL Shell timed out after %ss; the outcome is unknown." % (timeout or 120))
+            error.guarded_unknown = True
+            raise error from None
         except (Refusal, ProfileReadError):
             raise
-        except ValueError as exc:
-            raise ConnectorError(dbops.redact(str(exc), password)) from None
-        except OSError as exc:
-            raise ConnectorError("MySQL Shell could not be started (%s); nothing was sent." %
-                                 dbops.redact(str(exc), password)) from None
-        stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
-        stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
+        except (ConnectorError, ValueError, OSError) as exc:
+            if started and groups is not None and groups.closed:
+                raise shutdown_error(getattr(exc, "output", None) or b"",
+                                     getattr(exc, "stderr", None) or b"") from None
+            message = _redact_shell_text(str(exc), password)
+            if not started:
+                # Includes option-file writes, executable validation and a
+                # failed Popen. Message wording is not proof of a no-send.
+                raise Refusal("MySQL Shell could not be started (%s). Nothing was sent." % message,
+                              "shell_unavailable") from None
+            # In particular, credential cleanup can fail after Shell ran.
+            # Never let local exception text (including a file path) supply
+            # the server ERROR/line framing used to prove an unsent refusal.
+            message = re.sub(r"\bERROR(?=\s+\d)", "error code", message, flags=re.I)
+            message = re.sub(r"\bat line(?=\s+\d)", "at input line", message, flags=re.I)
+            error = ConnectorError("MySQL Shell failed after starting (%s); the outcome is unknown." % message)
+            error.guarded_unknown = True
+            raise error from None
+        if started and groups is not None and groups.closed:
+            # Shutdown can kill the group just as the last pipe closes. A
+            # signal or even a zero exit is not a fully observed completion.
+            raise shutdown_error(proc.stdout or b"", proc.stderr or b"")
+        raw_stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
+        raw_stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
+        if guard_token is not None and guard_token in raw_stdout:
+            guard_seen = True
+        stdout = _strip_guard_token(raw_stdout, guard_token)
+        self.stdout = _status_output(stdout, password, clusterset_identity)
+        line = error_text(raw_stderr, "", password=password) if proc.returncode > 0 else None
+        raw_error_info = getattr(line, "error_info", None)
+        error_info = dict(raw_error_info) if raw_error_info is not None else None
+        for stream in pending:
+            if pending[stream]:
+                output(stream, b"\n")
         if proc.returncode < 0:
-            raise ConnectorError("MySQL Shell was stopped (signal %d); the outcome is unknown." % -proc.returncode)
-        if proc.returncode != 0:
-            line = error_text(stderr, stdout)
-            if line and line.startswith("ERROR 0 at line 1:") and IDENTITY_MISMATCH_MARKER in line:
-                # Only the guard's first-line exception proves AdminAPI was
-                # never called. A later exception must retain its outcome.
-                raise Refusal(dbops.TARGET_IDENTITY_MISMATCH, "identity_mismatch")
+            self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
+            error = ConnectorError("MySQL Shell was stopped (signal %d); the outcome is unknown." % -proc.returncode)
+            error.guarded_unknown = True
+            raise error
+        if proc.returncode > 0:
+            if has_guard and not guard_seen:
+                # Complete stdout from a self-exited nonzero process lacked the
+                # per-run guard value: line 2 (the reviewed action) never ran.
+                if error_info is not None and error_info["stage"] == "connection":
+                    self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
+                    error = ConnectorError(_redact_shell_text("mysqlsh exited %d: %s" % (proc.returncode, line),
+                                                              password))
+                    error.shell_not_connected = True
+                    raise error
+                info = (dict(error_info) if error_info is not None else
+                        {"source": "unknown", "code": None, "line": 1, "stage": "identity_guard"})
+                info["stage"] = "identity_guard"
+                self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=info)
+                if _is_guard_mismatch(raw_stderr):
+                    refusal = Refusal(dbops.TARGET_IDENTITY_MISMATCH, "identity_mismatch")
+                    refusal.guard_sent = True
+                    raise refusal
+                detail = re.sub(r"\AERROR\s+\d{1,10}(?:\s+at line\s+\d{1,10})?:\s*", "", str(line)).strip() \
+                    if line else ""
+                detail = re.sub(r";\s*the statement location and outcome are unknown\.\Z", "", detail).strip()
+                if not detail:
+                    detail = "MySQL Shell exited %d before the identity check completed" % proc.returncode
+                refusal = Refusal(
+                    "The identity check could not run: %s. Nothing was sent. Refresh and review again."
+                    % detail.rstrip("."),
+                    "identity_unavailable",
+                )
+                refusal.guard_sent = True
+                raise refusal
+            if has_guard and guard_seen:
+                # The per-run guard value appeared on stdout: the guard passed
+                # and the reviewed action started. Any failure belongs to the
+                # action and is never classified as nothing sent.
+                if line is None:
+                    self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=None)
+                    error = ConnectorError("MySQL Shell exited %d without an error message; the outcome is unknown."
+                                           % proc.returncode)
+                    error.guarded_unknown = True
+                    raise error
+                if error_info is None or error_info["stage"] == "connection" or error_info["line"] in (None, 1):
+                    info = (dict(error_info) if error_info is not None else
+                            {"source": "unknown", "code": None, "line": None, "stage": "unknown"})
+                    info["stage"] = "unknown"
+                    info["line"] = None
+                    self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=info)
+                    detail = re.sub(r"\AERROR\s+\d{1,10}(?:\s+at line\s+\d{1,10})?:\s*", "", str(line)).strip()
+                    detail = re.sub(r";\s*the statement location and outcome are unknown\.\Z", "", detail).strip()
+                    detail = _scrub_location_framing(detail)
+                    error = ConnectorError(_redact_shell_text(
+                        "mysqlsh exited %d: %s; the statement location and outcome are unknown."
+                        % (proc.returncode, detail), password))
+                    error.guarded_unknown = True
+                    raise error
+                error_info["stage"] = "adminapi"
+                self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
+                raise ConnectorError(_redact_shell_text("mysqlsh exited %d: %s" % (proc.returncode, line), password))
+            # Direct unguarded call (no session guard on line 1).
+            if error_info is not None:
+                if clusterset_identity is not None and error_info["line"] == 1:
+                    error_info["stage"] = "identity_guard"
+                elif error_info["line"] is not None and error_info["line"] > 1:
+                    error_info["stage"] = "adminapi"
+            self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
             if line is None:
-                raise ConnectorError("MySQL Shell exited %d without an error message; the outcome is unknown."
-                                     % proc.returncode)
-            raise ConnectorError(dbops.redact("mysqlsh exited %d: %s" % (proc.returncode, line), password))
-        return dbops.redact(_ANSI.sub("", stdout), password)
+                error = ConnectorError("MySQL Shell exited %d without an error message; the outcome is unknown."
+                                       % proc.returncode)
+                error.guarded_unknown = True
+                raise error
+            error = ConnectorError(_redact_shell_text("mysqlsh exited %d: %s" % (proc.returncode, line), password))
+            if error_info is not None and error_info["stage"] == "connection":
+                error.shell_not_connected = True
+            raise error
+        self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
+        return self.stdout
