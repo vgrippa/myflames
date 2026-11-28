@@ -215,13 +215,14 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
   function decline(p: Pending) {
     void recordDeclined(operation, p.plan.statements, p.connection, {
       action: p.plan.action, target: p.plan.target_text, expect: p.plan.expect,
-    });
+    }, p.plan.review_token);
   }
   /** A confirmed sheet stopped here before sending (the saved connections
    * could not be read, or name another policy): recorded as refused. */
   function refuseLocally(p: Pending, reason: "policy_changed" | "policy_unknown") {
     void api("audit/declined", { operation, statements: p.plan.statements, connection: p.connection, reason,
-      target: { action: p.plan.action, target: p.plan.target_text, expect: p.plan.expect } }).catch(() => null);
+      target: { action: p.plan.action, target: p.plan.target_text, expect: p.plan.expect },
+      ...(p.plan.review_token ? { review_token: p.plan.review_token } : {}) }).catch(() => null);
   }
   // Another connection closes (and audits) an open review, and closes an
   // answered result; a request already sent belongs to its own connection.

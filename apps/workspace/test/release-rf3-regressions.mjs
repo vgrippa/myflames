@@ -46,7 +46,7 @@ function text(tree) {
   return (tree.props?.children || []).flat(Infinity).map(text).join('');
 }
 function harness() {
-  const check = deferred(), reply = deferred(), notes = [], newerNotes = [], errors = [], sent = [];
+  const check = deferred(), reply = deferred(), notes = [], newerNotes = [], errors = [], sent = [], revoked = [];
   const connection = { host: 'original', port: 3306, user: 'app', type: 'production', read_only: false };
   const review = { review_token: 'reviewed-token', statements: ['KILL QUERY 42'], mode: 'query' };
   const targets = [{ connection_id: 42, mode: 'query', expect: { user: 'app' } }];
@@ -62,7 +62,11 @@ function harness() {
     setBulkInFlight: value => { env.bulkInFlight = value; }, takeEarlier() {},
     onSuccess: note => notes.push(note), onClose: () => { closed++; },
     killBulkSessions: (...args) => { sent.push(args); return reply.promise; },
+    // A review the dialog gives up goes back to the server (api.ts revokeReview).
+    revokeReview: token => { revoked.push(token); },
   };
+  // The component sets pendingRef.current = pending on every render.
+  env.pendingRef = { get current() { return env.pending; } };
   env.waitingNote = run(`(${named(bulk, 'waitingNote')})`, {});
   const send = run(`(${named(bulk, 'sendBulk')})`, env);
   const leave = run(`(${named(bulk, 'leave')})`, env);
@@ -71,7 +75,7 @@ function harness() {
   const mount = find(bulk, n => ts.isCallExpression(n) && n.expression.getText() === 'useEffect' &&
     n.arguments[0]?.getText().includes('openDialogs.push(own)'));
   const cleanup = run(`(${mount.arguments[0].getText()})()`, env);
-  return { check, reply, notes, newerNotes, errors, sent, env, send, leave,
+  return { check, reply, notes, newerNotes, errors, sent, revoked, env, send, leave,
     unmount() { closed++; cleanup(); },
     closed: () => closed, classified: () => classified,
     newer() { env.openDialogs.push(note => newerNotes.push(note)); },
@@ -106,6 +110,7 @@ for (const departure of ['open', 'close', 'unmount']) for (const newer of depart
       h.check.resolve({ ...h.env.connection, ...change });
       await pending;
       assert.equal(h.sent.length, 0, 'policy refusal cannot send KILL');
+      assert.ok(h.revoked.includes('reviewed-token'), 'the unsent review goes back to the server');
       assert.equal(h.env.pending, null, 'a new review is required');
       assert.equal(h.env.bulkInFlight, null); assert.equal(h.env.sending.current, null); assert.equal(h.env.busy, false);
       assert.equal(h.classified(), 0, 'a refusal is not a write failure');

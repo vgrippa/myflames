@@ -759,7 +759,7 @@ try {
   await page.waitForFunction(() => /Nothing was sent/.test(document.querySelector(".statusbar-note")?.textContent || ""));
   sent = calls("/api/editor/run");
   assert.equal(sent.at(-1).decline, true, "Cancel tells the server, which records the decline");
-  assert.equal(sent.at(-1).confirm_token, undefined);
+  assert.equal(sent.at(-1).confirm_token, "t2", "Cancel hands back the confirmation it declines, so the server revokes it");
 
   // Typed destructive target is exact, resets for each token, and travels with the run.
   await setText("DROP DATABASE Camel");

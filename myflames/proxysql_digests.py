@@ -90,7 +90,7 @@ RULE_LIMIT = 500
 FACET_LIMIT = 200
 FILTER_MAX = 200
 HOSTGROUP_MAX = 2147483647
-_DIGEST_HASH = re.compile(r"^0x[0-9A-Fa-f]{1,16}$")
+_DIGEST_HASH = re.compile(r"\A0x[0-9A-Fa-f]{1,16}\Z")
 #: Admin variables the evaluation depends on (runtime_global_variables).
 VARIABLES = ("mysql-query_processor_regex", "mysql-query_processor_iterations", "mysql-query_digests",
              "mysql-query_digests_track_hostname", "mysql-select_version_forwarding")

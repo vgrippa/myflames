@@ -1,0 +1,1086 @@
+"""Abuse-case tests for secret-variable audit read redaction and one-time at-rest scrub."""
+import contextlib
+import itertools
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+import uuid
+from unittest import mock
+
+from myflames import dbops, workspace_store
+from myflames.workspace_store import WorkspaceStore
+
+MARKER = 'J9-SECRET-mark'
+MARKER_HEX = MARKER.encode('utf-8').hex()
+MARKER_BYTES = MARKER.encode('utf-8')
+MARKER_HEX_BYTES = MARKER_HEX.encode('ascii')
+
+
+@contextlib.contextmanager
+def _intercept_execute(hook):
+    """Inject failures into real SQLite connections without mocking transactions."""
+    real_connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        def execute(self, statement, parameters=()):
+            result = hook(self, statement, parameters)
+            if result is not None:
+                return result
+            return super().execute(statement, parameters)
+
+    def connect(*args, **kwargs):
+        kwargs['factory'] = Connection
+        return real_connect(*args, **kwargs)
+
+    with mock.patch.object(workspace_store.sqlite3, 'connect', side_effect=connect):
+        yield
+
+
+def _insert_raw_audit(conn, row_id=None, operation='set_global', status='ok',
+                      host='db.local', port=3306, engine='mysql',
+                      statements=None, target=None, verified=None,
+                      policy=None, message=None, after=None,
+                      attempted_at='2026-10-01T12:00:00.000000+00:00'):
+    row_id = row_id or uuid.uuid4().hex
+    if statements is None:
+        statements_sql = '[]'
+    elif isinstance(statements, str):
+        statements_sql = statements
+    else:
+        statements_sql = json.dumps(statements, ensure_ascii=False)
+    target_sql = target if isinstance(target, str) or target is None else json.dumps(target, ensure_ascii=False)
+    verified_sql = verified if isinstance(verified, str) or verified is None else json.dumps(verified, ensure_ascii=False)
+    policy_sql = policy if isinstance(policy, str) or policy is None else json.dumps(policy, ensure_ascii=False)
+    after_sql = after if isinstance(after, str) or after is None else json.dumps(after, ensure_ascii=False)
+    conn.execute(
+        'INSERT INTO audit (id, attempted_at, finished_at, status, outcome, surface, os_user, '
+        'operation, profile_id, profile_name, connection_type, read_only, host, port, db_user, '
+        'engine, server_version, statements, target, verified, policy, error_code, message, '
+        'rows_affected, after, duration_ms, ssh) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (row_id, attempted_at, attempted_at, status, 'changed', 'ui', 'tester',
+         operation, 'prof-1', 'Primary', 'production', 0, host, port, 'dba',
+         engine, '8.4.11-VillageSQL', statements_sql, target_sql, verified_sql,
+         policy_sql, None, message, None, after_sql, 12.5, None),
+    )
+    return row_id
+
+
+def _old_style_secret_rows():
+    """Rows modeled on 3.5.2 and earlier before vsql_rest.jwt_secret joined _SECRET_VARIABLES."""
+    target_vsql = {'name': 'vsql_rest.jwt_secret', 'mode': 'global'}
+    return [
+        ('plain_global', 'set_global',
+         ["/*myflames:variable*/ SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+         target_vsql, None, None),
+        ('backticked_parts', 'editor_run',
+         ["SET GLOBAL `vsql_rest`.`jwt_secret` = '%s'" % MARKER],
+         None, None, None),
+        ('backticked_whole', 'editor_run',
+         ["SET GLOBAL `vsql_rest.jwt_secret` = '%s'" % MARKER],
+         None, None, None),
+        ('double_quoted_parts', 'editor_run',
+         ['SET GLOBAL "vsql_rest"."jwt_secret" = \'%s\'' % MARKER],
+         None, None, None),
+        ('set_persist', 'set_persist',
+         ["SET PERSIST vsql_rest.jwt_secret = '%s'" % MARKER],
+         {'name': 'vsql_rest.jwt_secret', 'mode': 'persist'}, None, None),
+        ('at_global_set', 'editor_run',
+         ["SET @@global.vsql_rest.jwt_secret = '%s'" % MARKER],
+         None, None, None),
+        ('at_global_bare', 'editor_run',
+         ["@@global.vsql_rest.jwt_secret = '%s'" % MARKER],
+         None, None, None),
+        ('hex_literal_0x', 'set_global',
+         ['SET GLOBAL vsql_rest.jwt_secret = 0x%s' % MARKER_HEX],
+         target_vsql, None, None),
+        ('hex_literal_x', 'editor_run',
+         ["SET GLOBAL vsql_rest.jwt_secret = X'%s'" % MARKER_HEX],
+         None, None, None),
+        ('charset_utf8mb4', 'set_global',
+         ["SET GLOBAL vsql_rest.jwt_secret = _utf8mb4'%s'" % MARKER],
+         target_vsql, None, None),
+        ('target_fields', 'set_global',
+         ["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+         {
+             'name': 'vsql_rest.jwt_secret',
+             'mode': 'global',
+             'requested': MARKER,
+             'value': MARKER,
+             'statement': "SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER,
+             'display': MARKER,
+             'literal': "'%s'" % MARKER,
+             'sent': ["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+             'undo': ["SET GLOBAL vsql_rest.jwt_secret = '%s';" % MARKER],
+             'global_value': MARKER,
+             'persisted_state': {'state': 'present', 'read': True, 'present': True, 'value': MARKER},
+             'error': 'rejected ' + MARKER,
+         },
+         'Set vsql_rest.jwt_secret globally: old -> %s.' % MARKER,
+         {
+             'global': MARKER,
+             'persisted': MARKER,
+             'persisted_state': {'state': 'present', 'read': True, 'present': True, 'value': MARKER},
+             'global_read': True,
+             'session_read': False,
+             'session': None,
+             'engine': 'mysql',
+         }),
+        ('message_prose', 'set_global',
+         ['[redacted]'],
+         target_vsql,
+         'The server kept vsql_rest.jwt_secret at prev: it did not take %s.' % MARKER,
+         None),
+        ('message_error_1231', 'editor_run',
+         ['SELECT 1'],
+         None,
+         "ERROR 1231 (42000): Variable 'vsql_rest.jwt_secret' can't be set to the value of '%s'" % MARKER,
+         None),
+        ('message_sql', 'editor_run',
+         ['SELECT 1'],
+         None,
+         "Sent SET GLOBAL vsql_rest.jwt_secret = '%s' before timeout." % MARKER,
+         None),
+    ]
+
+
+class TestAuditSecretScrub(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        env = mock.patch.dict(os.environ, {
+            'HOME': self.temp.name,
+            'USERPROFILE': self.temp.name,
+            'MYFLAMES_SECRET_BACKEND': 'vault',
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
+        self.path = Path(self.temp.name) / '.myflames' / 'workspace.sqlite3'
+
+    def _seed_legacy_db(self, wal=False, clear_marker=True):
+        """Initialize the schema, optionally enable WAL, and insert unredacted legacy rows."""
+        WorkspaceStore(self.path)._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            if wal:
+                conn.execute('PRAGMA journal_mode = WAL')
+                conn.execute('PRAGMA wal_autocheckpoint = 0')
+            if clear_marker:
+                conn.execute('DELETE FROM settings WHERE key = ?',
+                             (workspace_store._AUDIT_REDACTION_SETTING,))
+            ids = {}
+            for idx, (label, op, stmts, target, msg, after) in enumerate(_old_style_secret_rows()):
+                ts = '2026-10-01T12:00:%02d.000000+00:00' % idx
+                ids[label] = _insert_raw_audit(
+                    conn, operation=op, statements=stmts, target=target,
+                    message=msg, after=after, attempted_at=ts)
+            conn.commit()
+        return ids
+
+    def _assert_no_marker_in_reads(self, store):
+        records = store.audit_records()
+        self.assertTrue(records)
+        encoded_records = json.dumps(records, ensure_ascii=False)
+        self.assertNotIn(MARKER, encoded_records)
+        self.assertNotIn(MARKER_HEX, encoded_records.lower())
+
+        export_json = dbops.audit_export(store, fmt='json')['content']
+        self.assertNotIn(MARKER, export_json)
+        self.assertNotIn(MARKER_HEX, export_json.lower())
+
+        export_csv = dbops.audit_export(store, fmt='csv')['content']
+        self.assertNotIn(MARKER, export_csv)
+        self.assertNotIn(MARKER_HEX, export_csv.lower())
+
+        obj_records = store.audit_object_records('db.local:3306', 'parameter', {'name': 'vsql_rest.jwt_secret'})
+        self.assertTrue(obj_records, 'target.name must remain intact for object history lookup')
+        encoded_obj = json.dumps(obj_records, ensure_ascii=False)
+        self.assertNotIn(MARKER, encoded_obj)
+        self.assertNotIn(MARKER_HEX, encoded_obj.lower())
+
+    def test_read_path_redacts_all_spellings_even_without_at_rest_scrub(self):
+        # Explicitly skip the scrub to exercise read redaction independently of
+        # the incremental scan of rows written after a completed scrub.
+        ids = self._seed_legacy_db(wal=False, clear_marker=False)
+        store = WorkspaceStore(self.path)
+        with mock.patch.object(WorkspaceStore, '_scrub_audit_secrets'):
+            self._assert_no_marker_in_reads(store)
+            by_id = {r['id']: r for r in store.audit_records()}
+        self.assertIn(MARKER_BYTES, self.path.read_bytes())
+        target_rec = by_id[ids['target_fields']]
+        self.assertEqual(target_rec['target']['name'], 'vsql_rest.jwt_secret')
+        for field in ('requested', 'value', 'statement', 'display', 'literal', 'global_value', 'error'):
+            self.assertEqual(target_rec['target'][field], dbops.REDACTED, field)
+        self.assertEqual(target_rec['target']['sent'], [dbops.REDACTED])
+        self.assertEqual(target_rec['target']['undo'], [dbops.REDACTED])
+        self.assertEqual(target_rec['target']['persisted_state']['value'], dbops.REDACTED)
+        self.assertEqual(target_rec['after']['global'], dbops.REDACTED)
+        self.assertEqual(target_rec['after']['persisted'], dbops.REDACTED)
+        self.assertEqual(target_rec['after']['persisted_state']['value'], dbops.REDACTED)
+
+    def test_reopen_scrubs_sqlite_and_wal_bytes_and_keeps_sidecar_permissions(self):
+        for wal in (False, True):
+            with self.subTest(wal=wal):
+                sub_path = Path(self.temp.name) / ('wal_%s' % wal) / 'workspace.sqlite3'
+                self.path = sub_path
+                self._seed_legacy_db(wal=wal, clear_marker=True)
+
+                # Confirm the raw secret is on disk before reopening WorkspaceStore.
+                holder = None
+                if wal:
+                    # Keep a second connection open so -wal and -shm stay present with pre-scrub frames.
+                    holder = sqlite3.connect(str(sub_path))
+                    self.addCleanup(holder.close)
+                    holder.execute('PRAGMA journal_mode = WAL')
+                    holder.execute('PRAGMA wal_autocheckpoint = 0')
+                    _insert_raw_audit(
+                        holder, operation='set_global',
+                        statements=["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+                        target={'name': 'vsql_rest.jwt_secret', 'requested': MARKER},
+                        message='Set vsql_rest.jwt_secret globally: a -> %s.' % MARKER,
+                        attempted_at='2026-10-01T12:05:00.000000+00:00')
+                    holder.commit()
+                    wal_path = Path(str(sub_path) + '-wal')
+                    shm_path = Path(str(sub_path) + '-shm')
+                    self.assertTrue(wal_path.exists())
+                    self.assertTrue(MARKER_BYTES in sub_path.read_bytes() or MARKER_BYTES in wal_path.read_bytes())
+                    if os.name == 'posix':
+                        os.chmod(str(wal_path), 0o666)
+                        os.chmod(str(shm_path), 0o666)
+                else:
+                    self.assertIn(MARKER_BYTES, sub_path.read_bytes())
+
+                store = WorkspaceStore(sub_path)
+                self._assert_no_marker_in_reads(store)
+
+                if wal and os.name == 'posix':
+                    for suffix in ('-wal', '-shm'):
+                        sidecar = Path(str(sub_path) + suffix)
+                        if sidecar.exists():
+                            self.assertEqual(sidecar.stat().st_mode & 0o777, 0o600, suffix)
+
+                if holder is not None:
+                    holder.close()
+
+                # Checkpoint WAL (no-op in rollback mode), then verify raw DB and WAL bytes.
+                with contextlib.closing(sqlite3.connect(str(sub_path))) as check_conn:
+                    if wal:
+                        check_conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    self.assertEqual(check_conn.execute('PRAGMA user_version').fetchone()[0],
+                                     workspace_store.STORE_VERSION)
+
+                db_bytes = sub_path.read_bytes()
+                self.assertNotIn(MARKER_BYTES, db_bytes)
+                self.assertNotIn(MARKER_HEX_BYTES, db_bytes.lower())
+                wal_path = Path(str(sub_path) + '-wal')
+                if wal_path.exists():
+                    wal_bytes = wal_path.read_bytes()
+                    self.assertNotIn(MARKER_BYTES, wal_bytes)
+                    self.assertNotIn(MARKER_HEX_BYTES, wal_bytes.lower())
+
+    def test_non_secret_variable_row_is_unchanged_byte_for_byte(self):
+        self._seed_legacy_db(wal=False, clear_marker=True)
+        # Use non-default JSON spacing to prove the row is never re-serialized or updated.
+        non_secret_statements = '[  "/*myflames:variable*/ SET GLOBAL max_connections = 500"  ]'
+        non_secret_target = '{"mode":   "global",  "name": "max_connections", "requested": "500", "value": "500"}'
+        non_secret_verified = '[ "statement",  "global value" ]'
+        non_secret_policy = '{"action":  "confirm"}'
+        non_secret_message = 'Set max_connections globally: 151 -> 500.'
+        non_secret_after = '{"global":  "500", "global_read": true}'
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            non_secret_id = _insert_raw_audit(
+                conn, operation='set_global', statements=non_secret_statements,
+                target=non_secret_target, verified=non_secret_verified,
+                policy=non_secret_policy, message=non_secret_message,
+                after=non_secret_after, attempted_at='2026-10-01T13:00:00.000000+00:00')
+            conn.commit()
+            before_row = conn.execute(
+                'SELECT %s FROM audit WHERE id = ?' % ', '.join(workspace_store.AUDIT_COLUMNS),
+                (non_secret_id,),
+            ).fetchone()
+
+        store = WorkspaceStore(self.path)
+        self._assert_no_marker_in_reads(store)
+
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            after_row = conn.execute(
+                'SELECT %s FROM audit WHERE id = ?' % ', '.join(workspace_store.AUDIT_COLUMNS),
+                (non_secret_id,),
+            ).fetchone()
+        self.assertEqual(after_row, before_row)
+        self.assertEqual(after_row[workspace_store.AUDIT_COLUMNS.index('statements')], non_secret_statements)
+        self.assertEqual(after_row[workspace_store.AUDIT_COLUMNS.index('target')], non_secret_target)
+        self.assertEqual(after_row[workspace_store.AUDIT_COLUMNS.index('message')], non_secret_message)
+        self.assertEqual(after_row[workspace_store.AUDIT_COLUMNS.index('after')], non_secret_after)
+
+    def test_stale_cancel_message_preserves_only_the_exact_value_free_warning(self):
+        warning = ("Cancelled. This review had already been used or had expired, "
+                   "so check the change's result before retrying.")
+        fallback = workspace_store._SENSITIVE_AUDIT_MESSAGE
+        cases = (
+            (warning, warning),
+            (warning + ' ' + MARKER, fallback),
+            (MARKER + ' ' + warning, fallback),
+            (warning + MARKER_HEX, fallback),
+            (warning + ' ', fallback),
+            (' ' + warning, fallback),
+            (warning + '\n', fallback),
+            (fallback + ' ' + warning, fallback),
+            ('', fallback),
+            (None, fallback),
+        )
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            rows = [(_insert_raw_audit(
+                conn, status='declined', statements=[dbops.REDACTED],
+                target={'name': 'vsql_rest.jwt_secret', 'requested': MARKER},
+                message=message), expected) for message, expected in cases]
+            conn.commit()
+
+        # Exercise read redaction independently, before at-rest cleanup can
+        # replace attacker-controlled additions to the allowed sentence.
+        with mock.patch.object(WorkspaceStore, '_scrub_audit_secrets'):
+            records = {row['id']: row for row in store.audit_records()}
+        for row_id, expected in rows:
+            with self.subTest(row_id=row_id, phase='read'):
+                self.assertEqual(records[row_id]['message'], expected)
+                self.assertNotIn(MARKER, json.dumps(records[row_id]))
+                self.assertNotIn(MARKER_HEX, json.dumps(records[row_id]))
+
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            for row_id, expected in rows:
+                with self.subTest(row_id=row_id, phase='stored'):
+                    self.assertEqual(conn.execute(
+                        'SELECT message FROM audit WHERE id = ?', (row_id,)).fetchone()[0], expected)
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+        self.assertNotIn(MARKER_HEX_BYTES, self.path.read_bytes().lower())
+
+    def test_second_open_writes_nothing(self):
+        self._seed_legacy_db(wal=False, clear_marker=True)
+        # First open runs the scrub.
+        WorkspaceStore(self.path).audit_records()
+        before_bytes = self.path.read_bytes()
+
+        # Second open with a fresh WorkspaceStore must execute no writes or write-locks.
+        executed = []
+        total_changes = []
+        real_connect = sqlite3.connect
+
+        def traced_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(lambda sql: executed.append(sql))
+            return conn
+
+        with mock.patch.object(workspace_store.sqlite3, 'connect', side_effect=traced_connect):
+            reopened = WorkspaceStore(self.path)
+            with contextlib.closing(reopened._connect()) as conn:
+                total_changes.append(conn.total_changes)
+
+        self.assertEqual(total_changes, [0])
+        write_sql = [sql for sql in executed
+                     if sql.lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'BEGIN IMMEDIATE'))]
+        self.assertEqual(write_sql, [], executed)
+        self.assertEqual(self.path.read_bytes(), before_bytes)
+
+    def test_second_open_reuses_done_marker_without_json_decode(self):
+        WorkspaceStore(self.path)._connect().close()
+        store = WorkspaceStore(self.path)
+        with mock.patch.object(workspace_store.json, 'loads', wraps=json.loads) as loads:
+            store._connect().close()
+            self.assertEqual(loads.call_count, 1)
+            loads.reset_mock()
+            with mock.patch.object(workspace_store, '_scrub_max_rowid',
+                                   wraps=workspace_store._scrub_max_rowid) as maximum:
+                store._connect().close()
+            self.assertEqual(loads.call_count, 0)
+            self.assertEqual(maximum.call_count, len(workspace_store._AUDIT_SCRUB_SOURCES))
+        self.assertEqual(store._audit_secret_scrubbed, workspace_store._secret_inventory_hash())
+
+    def test_marker_text_changed_by_another_connection_is_reparsed(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+            raw = conn.execute('SELECT value FROM settings WHERE key = ?',
+                               (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()[0]
+            changed = raw + '\n'
+            conn.execute('UPDATE settings SET value = ? WHERE key = ?',
+                         (changed, workspace_store._AUDIT_REDACTION_SETTING))
+        with mock.patch.object(workspace_store.json, 'loads', wraps=json.loads) as loads:
+            store._connect().close()
+            loads.assert_called_once_with(changed)
+            loads.reset_mock()
+            store._connect().close()
+            self.assertEqual(loads.call_count, 0)
+        self.assertEqual(store._audit_secret_scrubbed, workspace_store._secret_inventory_hash())
+
+    def test_cached_marker_state_is_copied_before_progress_changes(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with contextlib.closing(store._connect()) as conn, \
+                mock.patch.object(workspace_store.json, 'loads', wraps=json.loads) as loads:
+            original = workspace_store._load_scrub_state(conn, store)
+            progress = workspace_store._load_scrub_state(conn, store)
+            progress.update(phase='scan', done=False, scrubbed_rowid=2 ** 70)
+            self.assertEqual(workspace_store._load_scrub_state(conn, store), original)
+            self.assertEqual(loads.call_count, 0)
+
+    def test_invalid_replacement_marker_cannot_reuse_cached_completion(self):
+        # Keep MAX(rowid) unchanged while an older writer replaces a row and
+        # invalidates the marker. A cached done state must not hide its secret.
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+            row_id = _insert_raw_audit(conn, statements=['SELECT 1'])
+        store._connect().close()
+        watermark = self._scrub_marker()['scrubbed_rowid']
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+            conn.execute('UPDATE audit SET statements = ?, target = ? WHERE id = ?',
+                         (json.dumps(["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER]),
+                          json.dumps({'name': 'vsql_rest.jwt_secret', 'value': MARKER}), row_id))
+            conn.execute('UPDATE settings SET value = ? WHERE key = ?',
+                         ('not json', workspace_store._AUDIT_REDACTION_SETTING))
+            self.assertEqual(conn.execute('SELECT MAX(rowid) FROM audit').fetchone()[0], watermark)
+        with mock.patch.object(workspace_store, '_scrub_audit_row',
+                               wraps=workspace_store._scrub_audit_row) as scrub_row:
+            store._connect().close()
+        self.assertEqual(scrub_row.call_count, 1)
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def _scrub_marker(self):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            row = conn.execute('SELECT value FROM settings WHERE key = ?',
+                               (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def test_exit_at_vacuum_leaves_pending_marker_and_next_open_finishes(self):
+        self._seed_legacy_db()
+        store = WorkspaceStore(self.path)
+
+        def interrupt_vacuum(conn, statement, parameters):
+            if statement.strip().upper() == 'VACUUM':
+                raise SystemExit('simulated exit during VACUUM')
+
+        with _intercept_execute(interrupt_vacuum), self.assertRaises(SystemExit):
+            store._connect()
+        marker = self._scrub_marker()
+        self.assertEqual(marker['phase'], 'vacuum')
+        self.assertFalse(marker.get('done', False))
+        self.assertGreater(marker['last_rowid'], 0)
+        self.assertFalse(hasattr(store, '_audit_secret_scrubbed'))
+
+        store._connect().close()
+        finished = self._scrub_marker()
+        self.assertEqual(finished['phase'], 'done')
+        self.assertTrue(finished['done'])
+        self.assertEqual(finished['scrubbed_rowid'], marker['last_rowid'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_vacuum_error_needs_no_retry_marker_write(self):
+        self._seed_legacy_db()
+        vacuum_failed = []
+
+        def fail_vacuum_and_later_writes(conn, statement, parameters):
+            if statement.strip().upper() == 'VACUUM':
+                vacuum_failed.append(True)
+                raise sqlite3.OperationalError('database is busy')
+            if vacuum_failed and statement.lstrip().upper().startswith(('INSERT', 'UPDATE', 'REPLACE')):
+                raise sqlite3.DatabaseError('retry marker cannot be written')
+
+        store = WorkspaceStore(self.path)
+        with _intercept_execute(fail_vacuum_and_later_writes):
+            with contextlib.closing(store._connect()) as conn:
+                self.assertFalse(conn.in_transaction)
+                self.assertEqual(conn.isolation_level, '')
+        self.assertEqual(len(vacuum_failed), 1)
+        self.assertEqual(self._scrub_marker()['phase'], 'vacuum')
+        self.assertFalse(self._scrub_marker().get('done', False))
+        self.assertFalse(hasattr(store, '_audit_secret_scrubbed'))
+
+        store._connect().close()
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_done_marker_write_failure_keeps_vacuum_pending(self):
+        self._seed_legacy_db()
+        rejected = []
+
+        def fail_completion(conn, statement, parameters):
+            if (statement.lstrip().upper().startswith(('INSERT', 'REPLACE'))
+                    and len(parameters) == 2
+                    and parameters[0] == workspace_store._AUDIT_REDACTION_SETTING
+                    and json.loads(parameters[1]).get('done') is True):
+                rejected.append(True)
+                raise sqlite3.DatabaseError('completion marker cannot be written')
+
+        store = WorkspaceStore(self.path)
+        with _intercept_execute(fail_completion):
+            with contextlib.closing(store._connect()) as conn:
+                self.assertFalse(conn.in_transaction)
+        self.assertEqual(rejected, [True])
+        self.assertEqual(self._scrub_marker()['phase'], 'vacuum')
+        self.assertFalse(self._scrub_marker().get('done', False))
+        self.assertFalse(hasattr(store, '_audit_secret_scrubbed'))
+
+        store._connect().close()
+        self.assertTrue(self._scrub_marker()['done'])
+
+    def test_initial_scrub_vacuums_secrets_left_by_purge_without_live_rows(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            conn.execute('PRAGMA secure_delete = OFF')
+            conn.execute('DELETE FROM settings WHERE key = ?',
+                         (workspace_store._AUDIT_REDACTION_SETTING,))
+            for index in range(24):
+                _insert_raw_audit(
+                    conn, row_id='purged-%d' % index,
+                    statements=["SET GLOBAL vsql_rest.jwt_secret = '%s'" % (MARKER * 1024)],
+                    target={'name': 'vsql_rest.jwt_secret'})
+            conn.commit()
+
+        # Model a purge by a pre-scrub version with SQLite's secure delete off.
+        def old_open(store, conn):
+            conn.execute('PRAGMA secure_delete = OFF')
+
+        with mock.patch.object(WorkspaceStore, '_scrub_audit_secrets', new=old_open):
+            self.assertEqual(store.audit_purge(0), 24)
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM audit').fetchone()[0], 0)
+            self.assertGreater(conn.execute('PRAGMA freelist_count').fetchone()[0], 0)
+        self.assertIn(MARKER_BYTES, self.path.read_bytes())
+
+        with mock.patch.object(workspace_store, '_scrub_audit_row',
+                               wraps=workspace_store._scrub_audit_row) as scrub_row:
+            store._connect().close()
+        self.assertEqual(scrub_row.call_count, 0)
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            self.assertEqual(conn.execute('PRAGMA freelist_count').fetchone()[0], 0)
+
+    def test_legacy_done_marker_requires_one_physical_cleanup(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            _insert_raw_audit(conn, statements=['SELECT 1'])
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                         (workspace_store._AUDIT_REDACTION_SETTING,
+                          json.dumps({'inventory': workspace_store._secret_inventory_hash(), 'done': True})))
+            conn.commit()
+        vacuums = []
+
+        def track_vacuum(conn, statement, parameters):
+            if statement.strip().upper() == 'VACUUM':
+                vacuums.append(statement)
+
+        with _intercept_execute(track_vacuum):
+            store._connect().close()
+            store._connect().close()
+        self.assertEqual(len(vacuums), 1)
+        marker = self._scrub_marker()
+        self.assertTrue(marker['done'])
+        self.assertEqual(marker['phase'], 'done')
+        self.assertEqual(marker['scrubbed_rowid'], 1)
+
+    def test_row_inserted_after_done_is_scrubbed_on_same_store_next_open(self):
+        self._seed_legacy_db()
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        first_marker = self._scrub_marker()
+        self.assertTrue(first_marker['done'])
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            row_id = _insert_raw_audit(
+                conn, statements=["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+                target={'name': 'vsql_rest.jwt_secret', 'requested': MARKER})
+            rowid = conn.execute('SELECT rowid FROM audit WHERE id = ?', (row_id,)).fetchone()[0]
+            conn.commit()
+        self.assertGreater(rowid, first_marker['scrubbed_rowid'])
+        self.assertIn(MARKER_BYTES, self.path.read_bytes())
+
+        with mock.patch.object(workspace_store, '_scrub_audit_row',
+                               wraps=workspace_store._scrub_audit_row) as scrub_row:
+            store._connect().close()
+        self.assertEqual(scrub_row.call_count, 1)
+        marker = self._scrub_marker()
+        self.assertTrue(marker['done'])
+        self.assertEqual(marker['scrubbed_rowid'], rowid)
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_clean_incremental_pass_advances_watermark_without_vacuum(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            row_id = _insert_raw_audit(conn, statements=['SELECT 1'])
+            rowid = conn.execute('SELECT rowid FROM audit WHERE id = ?', (row_id,)).fetchone()[0]
+            conn.commit()
+        vacuums = []
+
+        def track_vacuum(conn, statement, parameters):
+            if statement.strip().upper() == 'VACUUM':
+                vacuums.append(statement)
+
+        with _intercept_execute(track_vacuum), \
+                mock.patch.object(workspace_store, '_scrub_audit_row',
+                                  wraps=workspace_store._scrub_audit_row) as scrub_row:
+            store._connect().close()
+            store._connect().close()
+        self.assertEqual(scrub_row.call_count, 1)
+        self.assertEqual(vacuums, [])
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertEqual(self._scrub_marker()['scrubbed_rowid'], rowid)
+
+    def test_full_purge_then_reused_rowid_is_scrubbed_on_next_open(self):
+        # The one-row case proves a reused MAX(rowid) equal to the previous
+        # watermark cannot hide the replacement row between two store opens.
+        for count in (1, 5):
+            with self.subTest(count=count):
+                self.path = Path(self.temp.name) / ('purge-%d' % count) / 'workspace.sqlite3'
+                store = WorkspaceStore(self.path)
+                store._connect().close()
+                with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+                    for index in range(count):
+                        _insert_raw_audit(conn, statements=['SELECT %d' % index])
+                store._connect().close()
+                self.assertEqual(self._scrub_marker()['scrubbed_rowid'], count)
+                self.assertEqual(store.audit_purge(0), count)
+                self.assertEqual(self._scrub_marker()['scrubbed_rowid'], 0)
+                with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+                    row_id = _insert_raw_audit(
+                        conn, statements=["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+                        target={'name': 'vsql_rest.jwt_secret', 'requested': MARKER})
+                    self.assertEqual(conn.execute('SELECT rowid FROM audit WHERE id = ?',
+                                                  (row_id,)).fetchone()[0], 1)
+                self.assertIn(MARKER_BYTES, self.path.read_bytes())
+                records = store.audit_records(record_id=row_id)
+                self.assertEqual(len(records), 1)
+                self.assertNotIn(MARKER, json.dumps(records))
+                with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+                    conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    stored = conn.execute('SELECT statements, target FROM audit WHERE id = ?',
+                                          (row_id,)).fetchone()
+                self.assertNotIn(MARKER, json.dumps(stored))
+                self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+                self.assertTrue(self._scrub_marker()['done'])
+                self.assertEqual(self._scrub_marker()['scrubbed_rowid'], 1)
+
+    def test_open_resets_watermark_when_raw_purge_lowers_maximum(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        for refill in (False, True):
+            with self.subTest(refill=refill):
+                with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+                    for index in range(5):
+                        _insert_raw_audit(conn, statements=['SELECT %d' % index])
+                store._connect().close()
+                self.assertGreaterEqual(self._scrub_marker()['scrubbed_rowid'], 5)
+                with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+                    conn.execute('DELETE FROM audit')
+                    if refill:
+                        _insert_raw_audit(
+                            conn, statements=["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+                            target={'name': 'vsql_rest.jwt_secret', 'requested': MARKER})
+                store._connect().close()
+                marker = self._scrub_marker()
+                self.assertTrue(marker['done'])
+                self.assertEqual(marker['scrubbed_rowid'], 1 if refill else 0)
+                with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+                    conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_invalid_marker_rowids_restart_from_zero_without_failing_open(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        for field, phase in (('last_rowid', 'scan'), ('last_rowid', 'vacuum'),
+                             ('scrubbed_rowid', 'done')):
+            for value in (2 ** 70, -1, True, '2', 1.5, None):
+                with self.subTest(field=field, phase=phase, value=value):
+                    marker = {'inventory': workspace_store._secret_inventory_hash(),
+                              'phase': phase, 'done': phase == 'done',
+                              'last_rowid': 0, 'scrubbed_rowid': 0}
+                    marker[field] = value
+                    with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+                        _insert_raw_audit(
+                            conn, statements=["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+                            target={'name': 'vsql_rest.jwt_secret', 'requested': MARKER})
+                        conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                                     (workspace_store._AUDIT_REDACTION_SETTING, json.dumps(marker)))
+                        conn.commit()
+                    store._connect().close()
+                    finished = self._scrub_marker()
+                    self.assertTrue(finished['done'])
+                    self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+                    self.assertGreaterEqual(finished['scrubbed_rowid'], 0)
+                    self.assertLessEqual(finished['scrubbed_rowid'], 2 ** 63 - 1)
+
+    def test_incremental_batches_keep_cleanup_pending_until_clean_tail_finishes(self):
+        self._seed_legacy_db()
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        baseline = self._scrub_marker()['scrubbed_rowid']
+        rowids = []
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            for index in range(5):
+                statements = (["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER]
+                              if index == 0 else ['SELECT %d' % index])
+                row_id = _insert_raw_audit(conn, statements=statements)
+                rowids.append(conn.execute('SELECT rowid FROM audit WHERE id = ?',
+                                           (row_id,)).fetchone()[0])
+            conn.commit()
+        self.assertGreater(rowids[0], baseline)
+        vacuums = []
+
+        def track_vacuum(conn, statement, parameters):
+            if statement.strip().upper() == 'VACUUM':
+                vacuums.append(statement)
+
+        # The scrub imports time locally. One tick per row expires its
+        # per-row deadline exactly at the two-row batch boundary.
+        with _intercept_execute(track_vacuum), \
+                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BATCH', 2), \
+                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 2.0), \
+                mock.patch('time.monotonic', side_effect=itertools.count()), \
+                mock.patch.object(workspace_store, '_scrub_audit_row',
+                                  wraps=workspace_store._scrub_audit_row) as scrub_row:
+            for completed_count in (2, 4):
+                store._connect().close()
+                pending = self._scrub_marker()
+                self.assertEqual(pending['phase'], 'scan')
+                self.assertFalse(pending['done'])
+                self.assertTrue(pending['needs_vacuum'])
+                self.assertEqual(pending['last_rowid'], rowids[completed_count - 1])
+                self.assertEqual(pending['scrubbed_rowid'], baseline)
+                self.assertEqual(scrub_row.call_count, completed_count)
+                self.assertEqual(vacuums, [])
+
+            store._connect().close()
+            finished = self._scrub_marker()
+            self.assertTrue(finished['done'])
+            self.assertEqual(finished['phase'], 'done')
+            self.assertEqual(finished['scrubbed_rowid'], rowids[-1])
+            self.assertEqual(scrub_row.call_count, 5)
+            self.assertEqual(len(vacuums), 1)
+            # A later open must neither revisit earlier rows nor repeat cleanup.
+            store._connect().close()
+            self.assertEqual(scrub_row.call_count, 5)
+            self.assertEqual(len(vacuums), 1)
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_row_recursion_error_blanks_sensitive_fields_by_rowid_and_continues(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        bad_statements = json.dumps(['SELECT 123'])
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            bad_id = _insert_raw_audit(
+                conn, statements=bad_statements,
+                target={'name': 'vsql_rest.jwt_secret', 'value': MARKER},
+                verified={'value': MARKER}, policy={'value': MARKER},
+                after={'value': MARKER}, message=MARKER)
+            bad_rowid = conn.execute('SELECT rowid FROM audit WHERE id = ?', (bad_id,)).fetchone()[0]
+            good_id = _insert_raw_audit(
+                conn, statements=["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+                target={'name': 'vsql_rest.jwt_secret', 'value': MARKER})
+            good_rowid = conn.execute('SELECT rowid FROM audit WHERE id = ?', (good_id,)).fetchone()[0]
+            # SQLite permits NULL in this legacy TEXT PRIMARY KEY. Both the
+            # fallback update and ordinary redaction must use the actual rowid.
+            conn.execute('UPDATE audit SET id = NULL WHERE id IN (?, ?)', (bad_id, good_id))
+            conn.commit()
+        real_scrub = workspace_store._scrub_audit_row
+
+        def scrub_or_raise(statements, target, verified, policy, message, after, *, operation=None):
+            if statements == bad_statements:
+                raise RecursionError('unreadable record')
+            return real_scrub(statements, target, verified, policy, message, after, operation=operation)
+
+        with mock.patch.object(workspace_store, '_scrub_audit_row', side_effect=scrub_or_raise) as scrub_row:
+            store._connect().close()
+        self.assertEqual(scrub_row.call_count, 2)
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            bad_row = conn.execute(
+                'SELECT statements, target, verified, policy, after, message FROM audit WHERE rowid = ?',
+                (bad_rowid,)).fetchone()
+            good_row = conn.execute('SELECT statements, target FROM audit WHERE rowid = ?',
+                                    (good_rowid,)).fetchone()
+        self.assertEqual(bad_row, ('[]', None, None, None, None,
+                                  'Audit record could not be read; its details were removed.'))
+        self.assertIsNotNone(good_row)
+        self.assertNotIn(MARKER, json.dumps(good_row))
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_unexpected_scrub_exception_does_not_fail_open_and_retries(self):
+        self._seed_legacy_db()
+        store = WorkspaceStore(self.path)
+        for error in (RecursionError, OverflowError, ValueError):
+            with self.subTest(error=error.__name__):
+                store._audit_secret_scrubbed = workspace_store._secret_inventory_hash()
+                with mock.patch.object(store, '_scrub_audit_secrets', side_effect=error('scrub failed')):
+                    with contextlib.closing(store._connect()) as conn:
+                        self.assertFalse(conn.in_transaction)
+                        self.assertGreater(conn.execute('SELECT COUNT(*) FROM audit').fetchone()[0], 0)
+                self.assertFalse(hasattr(store, '_audit_secret_scrubbed'))
+        store._connect().close()
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_busy_wal_checkpoint_keeps_vacuum_phase_pending(self):
+        self._seed_legacy_db(wal=True)
+        checkpoints = []
+
+        def busy_checkpoint(conn, statement, parameters):
+            if statement.strip().upper() == 'PRAGMA WAL_CHECKPOINT(TRUNCATE)':
+                checkpoints.append(statement)
+                cursor = mock.Mock()
+                cursor.fetchone.return_value = (1, 8, 3)
+                return cursor
+
+        store = WorkspaceStore(self.path)
+        with _intercept_execute(busy_checkpoint):
+            with contextlib.closing(store._connect()) as conn:
+                self.assertFalse(conn.in_transaction)
+        self.assertEqual(len(checkpoints), 1)
+        self.assertEqual(self._scrub_marker()['phase'], 'vacuum')
+        self.assertFalse(self._scrub_marker().get('done', False))
+        self.assertFalse(hasattr(store, '_audit_secret_scrubbed'))
+
+        store._connect().close()
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_malformed_json_target_row_survives_and_does_not_block_scrub(self):
+        self._seed_legacy_db(wal=False, clear_marker=True)
+        bad_target = '{"name": "vsql_rest.jwt_secret", "value": "' + MARKER
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            bad_id = _insert_raw_audit(
+                conn, operation='set_global',
+                statements=['SELECT 1'],
+                target=bad_target,
+                message='kept',
+                attempted_at='2026-10-01T14:00:00.000000+00:00')
+            conn.commit()
+
+        store = WorkspaceStore(self.path)
+        records = store.audit_records()
+        by_id = {r['id']: r for r in records}
+        self.assertIn(bad_id, by_id)
+        self.assertEqual(by_id[bad_id]['target'], workspace_store._UNREADABLE_AUDIT_DETAILS)
+        self.assertNotIn(MARKER, json.dumps(by_id[bad_id]))
+
+        # Valid legacy secret rows were still scrubbed at rest.
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            stored = conn.execute('SELECT target FROM audit WHERE id = ?', (bad_id,)).fetchone()
+        self.assertEqual(stored, (json.dumps(workspace_store._UNREADABLE_AUDIT_DETAILS),))
+
+    def test_batched_time_budget_resumes_across_opens(self):
+        WorkspaceStore(self.path)._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            conn.execute('DELETE FROM settings WHERE key = ?',
+                         (workspace_store._AUDIT_REDACTION_SETTING,))
+            for i in range(5):
+                _insert_raw_audit(
+                    conn, operation='set_global',
+                    statements=["SET GLOBAL vsql_rest.jwt_secret = '%s'" % MARKER],
+                    target={'name': 'vsql_rest.jwt_secret', 'requested': MARKER},
+                    message='Set vsql_rest.jwt_secret globally: old -> %s.' % MARKER,
+                    attempted_at='2026-10-01T12:00:%02d.000000+00:00' % i)
+            conn.commit()
+
+        # The scrub imports time locally. One tick per row expires its
+        # per-row deadline exactly at the two-row batch boundary.
+        with mock.patch.object(workspace_store, '_AUDIT_SCRUB_BATCH', 2), \
+                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 2.0), \
+                mock.patch('time.monotonic', side_effect=itertools.count()):
+            # Open 1 (a single audit_records() call) scrubs only 2 of 5 rows on
+            # disk, while read-path redaction already hides the marker in all 5.
+            store1 = WorkspaceStore(self.path)
+            records = store1.audit_records()
+            self.assertEqual(len(records), 5)
+            self.assertNotIn(MARKER, json.dumps(records))
+            with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+                raw_remaining = conn.execute(
+                    "SELECT COUNT(*) FROM audit WHERE statements LIKE ?", ('%' + MARKER + '%',)).fetchone()[0]
+                marker1 = json.loads(conn.execute(
+                    'SELECT value FROM settings WHERE key = ?',
+                    (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()[0])
+            self.assertEqual(raw_remaining, 3)
+            self.assertFalse(marker1['done'])
+
+            # Open 2 processes next 2 rows (1 left).
+            WorkspaceStore(self.path)._connect().close()
+            with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+                raw_remaining = conn.execute(
+                    "SELECT COUNT(*) FROM audit WHERE statements LIKE ?", ('%' + MARKER + '%',)).fetchone()[0]
+            self.assertEqual(raw_remaining, 1)
+
+            # Open 3 finishes the last row and marks done.
+            WorkspaceStore(self.path)._connect().close()
+            with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+                raw_remaining = conn.execute(
+                    "SELECT COUNT(*) FROM audit WHERE statements LIKE ?", ('%' + MARKER + '%',)).fetchone()[0]
+                marker3 = json.loads(conn.execute(
+                    'SELECT value FROM settings WHERE key = ?',
+                    (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()[0])
+            self.assertEqual(raw_remaining, 0)
+            self.assertTrue(marker3['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_inventory_hash_change_triggers_new_scrub(self):
+        future_var = 'vsql_future.api_secret'
+        WorkspaceStore(self.path)._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            row_id = _insert_raw_audit(
+                conn, operation='set_global',
+                statements=["SET GLOBAL %s = '%s'" % (future_var, MARKER)],
+                target={'name': future_var, 'mode': 'global', 'requested': MARKER, 'value': MARKER},
+                message='Set %s globally: prev -> %s.' % (future_var, MARKER),
+                after={'global': MARKER},
+                attempted_at='2026-10-01T15:00:00.000000+00:00')
+            conn.commit()
+
+        # Before future_var enters _SECRET_VARIABLES, the row stays intact and marker is recorded.
+        before_store = WorkspaceStore(self.path)
+        before_records = before_store.audit_records(record_id=row_id)
+        self.assertIn(MARKER, json.dumps(before_records))
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            first_marker = json.loads(conn.execute(
+                'SELECT value FROM settings WHERE key = ?',
+                (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()[0])
+        self.assertTrue(first_marker['done'])
+
+        # Adding future_var to _SECRET_VARIABLES changes the inventory hash and triggers a new scrub.
+        expanded = dbops._SECRET_VARIABLES | frozenset((future_var,))
+        with mock.patch.object(dbops, '_SECRET_VARIABLES', expanded):
+            reopened = WorkspaceStore(self.path)
+            after_records = reopened.audit_records(record_id=row_id)
+            self.assertNotIn(MARKER, json.dumps(after_records))
+            self.assertEqual(after_records[0]['target']['name'], future_var)
+            self.assertEqual(after_records[0]['target']['requested'], dbops.REDACTED)
+            self.assertEqual(after_records[0]['target']['value'], dbops.REDACTED)
+            self.assertEqual(after_records[0]['after']['global'], dbops.REDACTED)
+
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            second_marker = json.loads(conn.execute(
+                'SELECT value FROM settings WHERE key = ?',
+                (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()[0])
+        self.assertTrue(second_marker['done'])
+        self.assertNotEqual(second_marker['inventory'], first_marker['inventory'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+    def test_locked_scrub_does_not_fail_reads_and_resumes_after_unlock(self):
+        for wal in (False, True):
+            with self.subTest(wal=wal):
+                sub_path = Path(self.temp.name) / ('locked_%s' % wal) / 'workspace.sqlite3'
+                self.path = sub_path
+                self._seed_legacy_db(wal=wal, clear_marker=True)
+
+                holder = sqlite3.connect(str(sub_path), timeout=10)
+                self.addCleanup(holder.close)
+                holder.isolation_level = None
+                holder.execute('BEGIN IMMEDIATE')
+                try:
+                    store = WorkspaceStore(sub_path)
+                    started = time.monotonic()
+                    records = store.audit_records()
+                    elapsed = time.monotonic() - started
+                    self.assertLess(elapsed, 2.0)
+                    self.assertTrue(records)
+                    encoded = json.dumps(records, ensure_ascii=False)
+                    self.assertNotIn(MARKER, encoded)
+                    self.assertNotIn(MARKER_HEX, encoded.lower())
+                    self.assertFalse(hasattr(store, '_audit_secret_scrubbed'))
+
+                    # Raw row on disk must still be unscrubbed while the lock was held.
+                    raw_remaining = holder.execute(
+                        "SELECT COUNT(*) FROM audit WHERE statements LIKE ?",
+                        ('%' + MARKER + '%',),
+                    ).fetchone()[0]
+                    self.assertGreater(raw_remaining, 0)
+                finally:
+                    if holder.in_transaction:
+                        holder.execute('COMMIT')
+                holder.close()
+
+                # After the second connection commits, the next open (even on the
+                # same WorkspaceStore instance) scrubs the row at rest.
+                self._assert_no_marker_in_reads(store)
+                self.assertEqual(getattr(store, '_audit_secret_scrubbed', None),
+                                 workspace_store._secret_inventory_hash())
+                with contextlib.closing(sqlite3.connect(str(sub_path))) as check_conn:
+                    if wal:
+                        check_conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    raw_remaining = check_conn.execute(
+                        "SELECT COUNT(*) FROM audit WHERE statements LIKE ?",
+                        ('%' + MARKER + '%',),
+                    ).fetchone()[0]
+                self.assertEqual(raw_remaining, 0)
+                self.assertNotIn(MARKER_BYTES, sub_path.read_bytes())
+                self.assertNotIn(MARKER_HEX_BYTES, sub_path.read_bytes().lower())
+
+    def test_failed_scrub_restores_connection_state_and_mid_tx_error_does_not_fail_open(self):
+        self._seed_legacy_db(wal=False, clear_marker=True)
+
+        # Case 1: lock contention during _connect leaves conn open with clean state.
+        holder = sqlite3.connect(str(self.path), timeout=10)
+        self.addCleanup(holder.close)
+        holder.isolation_level = None
+        holder.execute('BEGIN IMMEDIATE')
+        try:
+            store = WorkspaceStore(self.path)
+            started = time.monotonic()
+            with contextlib.closing(store._connect()) as conn:
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0)
+                self.assertFalse(conn.in_transaction)
+                self.assertEqual(conn.isolation_level, '')
+                self.assertEqual(conn.execute('PRAGMA busy_timeout').fetchone()[0], 10000)
+                self.assertGreater(conn.execute('SELECT COUNT(*) FROM audit').fetchone()[0], 0)
+            self.assertFalse(hasattr(store, '_audit_secret_scrubbed'))
+
+            # Case 2: direct _scrub_audit_secrets failure restores non-default isolation/timeout.
+            with contextlib.closing(sqlite3.connect(str(self.path), timeout=10)) as custom_conn:
+                custom_conn.isolation_level = 'DEFERRED'
+                custom_conn.execute('PRAGMA busy_timeout = 4321')
+                with self.assertRaises(sqlite3.OperationalError):
+                    store._scrub_audit_secrets(custom_conn)
+                self.assertFalse(custom_conn.in_transaction)
+                self.assertEqual(custom_conn.isolation_level, 'DEFERRED')
+                self.assertEqual(custom_conn.execute('PRAGMA busy_timeout').fetchone()[0], 4321)
+        finally:
+            if holder.in_transaction:
+                holder.execute('ROLLBACK')
+        holder.close()
+
+        # Case 3: sqlite3.Error raised inside the scrub transaction still leaves
+        # _connect open, clean, and audit_records redacted.
+        with contextlib.closing(sqlite3.connect(str(self.path))) as trig_conn, trig_conn:
+            trig_conn.execute(
+                "CREATE TRIGGER fail_audit_scrub BEFORE UPDATE ON audit "
+                "BEGIN SELECT RAISE(ABORT, 'scrub blocked'); END"
+            )
+        store2 = WorkspaceStore(self.path)
+        with contextlib.closing(store2._connect()) as conn:
+            self.assertFalse(conn.in_transaction)
+            self.assertEqual(conn.isolation_level, '')
+            self.assertEqual(conn.execute('PRAGMA busy_timeout').fetchone()[0], 10000)
+        self.assertFalse(hasattr(store2, '_audit_secret_scrubbed'))
+        records = store2.audit_records()
+        self.assertTrue(records)
+        self.assertNotIn(MARKER, json.dumps(records, ensure_ascii=False))
+
+        # Removing the trigger allows the next open to complete the scrub.
+        with contextlib.closing(sqlite3.connect(str(self.path))) as trig_conn, trig_conn:
+            trig_conn.execute('DROP TRIGGER fail_audit_scrub')
+        self._assert_no_marker_in_reads(store2)
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+
+if __name__ == '__main__':
+    unittest.main()

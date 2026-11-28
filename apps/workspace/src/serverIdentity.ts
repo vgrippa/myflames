@@ -7,7 +7,12 @@ export function hasPerconaFeatures(flavor?: string | null, base?: string | null)
 /** Null for another product; keep a prerelease label and drop a build SHA
  * only after that label. Name the codebase only when the server reported it. */
 export function villageSQLLabel(version?: string | null, base?: string | null, product?: string | null): string | null {
-  const release = version?.match(/-villagesql-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)(?:-[0-9a-f]{7,40})?(?=[ \t\r\n\f\v]|$)/i)?.[1];
+  // Match oversized labels completely, but never retain a truncated label.
+  const match = version?.match(/-villagesql-([0-9]+\.[0-9]+\.[0-9]+)(?:-([0-9A-Za-z.]{1,40})|-[0-9A-Za-z.]{41,})?(?:-[0-9a-f]{7,40})?(?=[ \t\r\n\f\v]|$)/i);
+  let release = match?.[1];
+  if (release && release.length > 48) release = undefined;
+  const prerelease = match?.[2];
+  if (release && prerelease && release.length + 1 + prerelease.length <= 48) release += `-${prerelease}`;
   if (!release && product !== "VillageSQL") return null;
   const upstream = version?.match(/^[ \t\r\n\f\v]*([0-9]+\.[0-9]+\.[0-9]+)/)?.[1] || "?";
   const name = `VillageSQL ${release || "?"}`;

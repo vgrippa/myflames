@@ -688,7 +688,7 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
   function decline(p: Prepared) {
     void recordDeclined(p.report.operation, p.report.commands, pConnection(p), {
       target: p.report.target, server: p.report.server.identity, binding: p.report.binding,
-    });
+    }, p.report.review_token);
   }
   useEffect(() => {
     const p = sheetRef.current;

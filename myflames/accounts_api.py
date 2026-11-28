@@ -31,6 +31,7 @@ import time
 
 from . import accounts, dbops, privileges
 from .connector import ConnectorError, MySQLConnection
+from .review_tokens import ExpiryWindow
 from .ui_routes import ACCOUNT_READ_PATHS as READ_PATHS, ACCOUNT_WRITE_PATHS as WRITE_PATHS
 
 PRIVILEGES_PATH = '/api/live/privileges'
@@ -140,7 +141,19 @@ def _review_context(plan):
 
 
 def _entry_size(entry):
-    return _measure(entry, MAX_PLAN_BYTES, 'Account plan', memory=True)
+    window = entry.get('_expiry')
+    if window is None:
+        return _measure(entry, MAX_PLAN_BYTES, 'Account plan', memory=True)
+    # Keep JSON validation for plan data and count the server-only TTL object
+    # separately, including its clocks and state, without depending on field names.
+    data = dict(entry, _expiry=None)
+    size = _measure(data, MAX_PLAN_BYTES, 'Account plan', memory=True)
+    size += sys.getsizeof(entry) - sys.getsizeof(data) - sys.getsizeof(None)
+    size += sys.getsizeof(window) + sys.getsizeof(vars(window))
+    size += sum(sys.getsizeof(key) + sys.getsizeof(value) for key, value in vars(window).items())
+    if size > MAX_PLAN_BYTES:
+        raise ValueError('Account plan is too large; split the change into smaller requests.')
+    return size
 
 
 def _compact_plans(plans):
@@ -253,7 +266,8 @@ def _remember(plan, identity, workspace=None):
     # Validate before the deepcopy, then measure the objects actually retained.
     entry = {'request': plan['request'], 'identity': identity, 'statements': statements,
              'expect': plan['expect'], 'review_context': _review_context(plan),
-             'created': time.monotonic(), '_retained_bytes': 0}
+             'created': time.monotonic(), '_retained_bytes': 0,
+             '_expiry': ExpiryWindow(PLAN_TTL_SECONDS, lambda: time.monotonic(), lambda: time.time())}
     _entry_size(entry)
     entry = copy.deepcopy(entry)
     entry['_retained_bytes'] = _entry_size(entry)
@@ -263,7 +277,7 @@ def _remember(plan, identity, workspace=None):
         raise ValueError('Account plan storage is full; split the change into smaller requests.')
     with _LOCK:
         plans = _plan_store(workspace)
-        for key in [k for k, v in plans.items() if entry['created'] - v['created'] > PLAN_TTL_SECONDS]:
+        for key in [k for k, v in plans.items() if not v['_expiry'].valid()]:
             plans.pop(key, None)
         plans[plan['change_set_id']] = entry
         # Both budgets evict the oldest review, preserving the existing policy.
@@ -277,7 +291,7 @@ def _recall(plan_id, identity, workspace=None, consume=False):
     with _LOCK:
         plans = _plan_store(workspace)
         entry = plans.get(plan_id) if isinstance(plan_id, str) else None
-        if entry is None or time.monotonic() - entry['created'] > PLAN_TTL_SECONDS:
+        if entry is None or not entry['_expiry'].valid():
             plans.pop(plan_id, None) if isinstance(plan_id, str) else None
             raise ValueError('That plan has expired or is unknown; review the change again.')
         # The endpoint must match; a change of the connection's type or
@@ -294,7 +308,7 @@ def _retry(plan_id, entry, workspace):
     entry['_retained_bytes'] = _entry_size(entry)
     with _LOCK:
         plans = _plan_store(workspace)
-        if time.monotonic() - entry['created'] <= PLAN_TTL_SECONDS and len(plans) < MAX_PLANS:
+        if entry['_expiry'].valid() and len(plans) < MAX_PLANS:
             plans[plan_id] = entry
             if _registry_size(plans) > MAX_TOTAL_PLAN_BYTES:
                 plans.pop(plan_id, None)

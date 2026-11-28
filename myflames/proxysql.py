@@ -137,7 +137,7 @@ ROLE_WORD = {"writer_hostgroup": "writer", "backup_writer_hostgroup": "backup wr
 SERVER_SETTINGS = ("gtid_port", "weight", "compression", "max_connections", "max_replication_lag", "use_ssl",
                    "max_latency_ms", "comment")
 #: A host, IPv4 or IPv6 address, or socket path: never a quote or backslash.
-_HOST = re.compile(r"^[A-Za-z0-9._:%/\[\]-]{1,255}$")
+_HOST = re.compile(r"\A[A-Za-z0-9._:%/\[\]-]{1,255}\Z")
 _GLOBAL_METRICS = ("ProxySQL_Uptime", "Active_Transactions", "Client_Connections_aborted",
                    "Client_Connections_connected", "Client_Connections_created", "Server_Connections_aborted",
                    "Server_Connections_connected", "Server_Connections_created", "Questions", "Slow_queries",

@@ -37,6 +37,8 @@
     "test:tables": "npm run build && node test/tables.mjs",
     "test:percona": "npm run build && node test/percona.mjs",
     "test:villagesql-identity": "node test/villagesql-identity-unit.mjs",
+    "test:decline-review-token": "node test/decline-review-token-unit.mjs",
+    "test:review-revoke": "node test/review-revoke-unit.mjs",
     "test:query-digest-slowlog": "node test/digest-times.mjs && npm run build && node test/query-digest-slowlog.mjs",
     "test:io": "npm run build && node test/io.mjs",
     "test:config": "npm run build && node test/config.mjs",

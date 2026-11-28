@@ -19,7 +19,7 @@ from test_replication import replay, status, sent_scripts
 class TestReviewTokens(unittest.TestCase):
     def test_expiry_cap_binding_and_one_use(self):
         now = [0]
-        registry = ReviewTokens(ttl=5, capacity=2, clock=lambda: now[0])
+        registry = ReviewTokens(ttl=5, capacity=2, clock=lambda: now[0], wall_clock=lambda: now[0])
         details = {'expect': {'id': 5}, 'statements': ['KILL CONNECTION 5']}
         first = registry.issue('kill', 'owner', details)
         for action, owner, changed in [('restore', 'owner', details), ('kill', 'other', details),
@@ -42,6 +42,94 @@ class TestReviewTokens(unittest.TestCase):
         with self.assertRaises(ValueError):
             registry.check(last, 'x', 'owner', {})
         self.assertEqual(len(registry.entries), 0)
+
+    def test_normal_use_inside_both_deadlines(self):
+        monotonic, wall = [100], [1000]
+        registry = ReviewTokens(clock=lambda: monotonic[0], wall_clock=lambda: wall[0])
+        token = registry.issue('kill', 'owner', {})
+        monotonic[0] += 299
+        wall[0] += 299
+        registry.check(token, 'kill', 'owner', {}, consume=True)
+        with self.assertRaisesRegex(ValueError, 'already used'):
+            registry.check(token, 'kill', 'owner', {})
+
+    def test_sleep_expires_token_at_check_and_send_boundary(self):
+        monotonic, wall = [100], [1000]
+        registry = ReviewTokens(clock=lambda: monotonic[0], wall_clock=lambda: wall[0])
+        token = registry.issue('kill', 'owner', {})
+        consume = registry.consumer(token, 'kill', 'owner', {})
+        monotonic[0] += 1
+        wall[0] += 600
+        with self.assertRaisesRegex(ValueError, 'This review expired, changed or was already used'):
+            consume()
+        with self.assertRaises(ValueError):
+            registry.check(token, 'kill', 'owner', {})
+
+    def test_either_clock_expires_at_deadline(self):
+        for expired_clock in ('monotonic', 'wall'):
+            with self.subTest(clock=expired_clock):
+                monotonic, wall = [100], [1000]
+                registry = ReviewTokens(clock=lambda: monotonic[0], wall_clock=lambda: wall[0])
+                token = registry.issue('kill', 'owner', {})
+                if expired_clock == 'monotonic':
+                    monotonic[0] += 300
+                    wall[0] -= 5
+                else:
+                    wall[0] += 300
+                with self.assertRaises(ValueError):
+                    registry.check(token, 'kill', 'owner', {})
+
+    def test_backwards_wall_clock_invalidates_beyond_five_second_tolerance(self):
+        monotonic, wall = [100], [1000]
+        registry = ReviewTokens(clock=lambda: monotonic[0], wall_clock=lambda: wall[0])
+        token = registry.issue('kill', 'owner', {})
+        wall[0] = 995
+        registry.check(token, 'kill', 'owner', {})
+        wall[0] = 994.99
+        with self.assertRaises(ValueError):
+            registry.check(token, 'kill', 'owner', {})
+        wall[0] = 1000
+        with self.assertRaises(ValueError):
+            registry.check(token, 'kill', 'owner', {})
+
+    def test_replacing_registry_clocks_expires_existing_reviews(self):
+        for clock_name, expiry in (('clock', 105.0), ('wall_clock', 1005.0)):
+            for operation in ('check', 'consume', 'issue'):
+                with self.subTest(clock=clock_name, operation=operation):
+                    registry = ReviewTokens(ttl=5, clock=lambda: 100.0, wall_clock=lambda: 1000.0)
+                    token = registry.issue('kill', 'owner', {})
+                    deadline = registry.entries[token][1]
+                    self.assertIsInstance(deadline, float)
+                    self.assertEqual(deadline, 105.0)
+                    consume = registry.consumer(token, 'kill', 'owner', {})
+                    setattr(registry, clock_name, lambda expiry=expiry: expiry + 1)
+                    if operation == 'issue':
+                        fresh = registry.issue('kill', 'owner', {})
+                        self.assertNotIn(token, registry.entries)
+                        registry.check(fresh, 'kill', 'owner', {})
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'This review expired'):
+                            if operation == 'consume':
+                                consume()
+                            else:
+                                registry.check(token, 'kill', 'owner', {})
+
+    def test_revoke_removes_token_and_an_already_prepared_consumer(self):
+        registry = ReviewTokens()
+        token = registry.issue('kill', 'owner', {})
+        consume = registry.consumer(token, 'kill', 'owner', {})
+        self.assertIs(registry.revoke(token), True)
+        with self.assertRaisesRegex(ValueError, 'This review expired, changed or was already used'):
+            consume()
+        self.assertIs(registry.revoke(token), False)
+
+    def test_revoke_unknown_and_invalid_tokens_is_a_no_op(self):
+        registry = ReviewTokens()
+        token = registry.issue('kill', 'owner', {})
+        for invalid in ('unknown', None, 'x' * 129, {}, [], 1, True, b'bytes'):
+            with self.subTest(token=invalid):
+                self.assertIs(registry.revoke(invalid), False)
+                registry.check(token, 'kill', 'owner', {})
 
     def test_only_one_racing_consumer_wins(self):
         registry = ReviewTokens()
