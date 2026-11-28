@@ -3527,7 +3527,13 @@ refused through `ui._group_guarded_options` (Query editor runs and their
 cancellation helpers, lifecycle jobs and their monitors, CSV import) is
 recorded as its own refused row with no statements, and the job's or
 session's own row is left to its owner, which classifies partial and unknown
-outcomes. Rolling changes' `_MemberAudit.complete_unsent` leaves a finished
+outcomes. Lifecycle `_write_job` finishes a pending attempt after lost Group
+consent as `refused` with outcome `changed` and only the reviewed commands
+when no job tool has started; once a tool may have started (including database
+creation before a restore or CLONE INSTANCE before monitoring), it keeps the
+attempt's statements and finishes as `unknown` with outcome `unknown`.
+Cancellation retains its `unknown` / `cancelled` classification.
+Rolling changes' `_MemberAudit.complete_unsent` leaves a finished
 row alone and records a refused `changed` as `changed_target`. Covered by
 `test_reviewed_writes_guard.py`, `test_review_expect_contract.py` (verifying
 no floats or integers outside `-(2^53-1)..2^53-1` in planner `expect` and

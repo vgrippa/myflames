@@ -2037,13 +2037,13 @@ class LifecycleTests(unittest.TestCase):
         restore_audit = next(row for row in records if row['operation'] == 'restore')
         self.assertIn(create, json.dumps(restore_audit))
 
-    def test_restore_later_login_refusal_preserves_owner_audit_after_create(self):
+    def test_restore_group_consent_loss_classifies_unsent_and_started_jobs(self):
         from myflames import ui
 
         self.make_picked_dump()
         tools = self.native_tools()
-        for revoke_after in (1, 2):
-            with self.subTest(refused_login='load' if revoke_after == 1 else 'verification'):
+        for revoke_after in (0, 1, 2):
+            with self.subTest(refused_login=('create', 'load', 'verification')[revoke_after]):
                 profile = self.store.save('profile', dict(
                     name='recipient', host=CONNECTION['host'], port=CONNECTION['port'],
                     user=CONNECTION['user'], group='G', type='development'), 'recipient')
@@ -2054,17 +2054,28 @@ class LifecycleTests(unittest.TestCase):
                 plan = lc.prepare_restore(target, connection, self.output, tools=tools)
                 self.assertTrue(plan['ready'], plan)
                 self.assertIsNotNone(plan.get('create_database'))
+                previous_ids = {row['id'] for row in self.store.audit_records()}
                 audit = self.audit(connection=connection)
                 options = ui._group_guarded_options(connection, connection, self.store,
                     dbops.connection_identity(connection, safety), audit, plan['commands'])
-                original_run, original_invoke = target.run, lc._invoke
+                original_run, original_invoke, original_attempt = target.run, lc._invoke, audit.attempt
                 executed, pending_rows = [], []
+
+                def attempt(statements, **kwargs):
+                    # A prepared transport can add a guard to its pending
+                    # row. An unsent refusal must retain only reviewed work.
+                    if revoke_after == 0:
+                        statements = list(dbops.READ_ONLY_SESSION_GUARD) + statements
+                    return original_attempt(statements, **kwargs)
 
                 def guarded_read(*args, **kwargs):
                     target._login_guard()
                     return original_run(*args, **kwargs)
 
                 def invoke(*args, **kwargs):
+                    if revoke_after == 0:
+                        pending_rows.append(next(row for row in self.store.audit_records() if row['id'] == audit.id))
+                        self.store.delete_connection_group('G')
                     result = original_invoke(*args, **kwargs)
                     executed.append(self.calls()[-1])
                     if len(executed) == revoke_after:
@@ -2074,23 +2085,70 @@ class LifecycleTests(unittest.TestCase):
 
                 # Replay only server replies. The tools really spawn, and the
                 # production group guard runs before every later read/login.
+                calls_before = len(self.calls())
                 with mock.patch.object(lc, 'detect_tools', return_value=tools), \
                         mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                        mock.patch.object(audit, 'attempt', side_effect=attempt), \
                         mock.patch.object(target, 'run', side_effect=guarded_read):
                     job = lc.restore_job(options, plan, True, plan['target'], audit,
                                          safety=safety, factory=lambda **kw: target, start=False)
                     result = job.run()
                 self.assertEqual(len(executed), revoke_after)
-                self.assertEqual(executed[0]['create_database_sql'], lc.TAG + plan['create_database'] + ';\n')
+                self.assertEqual(len(self.calls()) - calls_before, revoke_after)
+                self.assertEqual(job.tool_started, revoke_after > 0)
+                if executed:
+                    self.assertEqual(executed[0]['create_database_sql'], lc.TAG + plan['create_database'] + ';\n')
                 records = self.store.audit_records()
                 owner = next(row for row in records if row['id'] == audit.id)
-                self.assertEqual((owner['status'], owner['outcome']), ('error', 'error'), owner)
-                self.assertEqual(owner['statements'], pending_rows[0]['statements'])
-                refusals = [row for row in records if row['id'] != audit.id and row['status'] == 'refused']
+                expected = ('unknown', 'unknown') if revoke_after else ('refused', 'changed')
+                self.assertEqual((owner['status'], owner['outcome']), expected, owner)
+                self.assertEqual(pending_rows[0]['status'], 'pending')
+                if revoke_after:
+                    self.assertEqual(owner['statements'], pending_rows[0]['statements'])
+                else:
+                    self.assertEqual(pending_rows[0]['statements'], list(dbops.READ_ONLY_SESSION_GUARD) + plan['commands'])
+                self.assertEqual(owner['statements'], plan['commands'])
+                refusals = [row for row in records if row['id'] not in previous_ids | {audit.id}
+                            and row['status'] == 'refused']
                 self.assertTrue(refusals)
                 self.assertTrue(all(row['statements'] == [] for row in refusals))
                 self.assertIn('partial_state', result['result'])
                 self.assertTrue(audit.finished)
+                self.assertNotIn(PASSWORD, json.dumps(records) + json.dumps(result))
+
+    def test_restore_row_count_consent_refusal_keeps_unknown_audit(self):
+        from myflames.connection_groups import ProfileReadError
+
+        self.make_dump()
+        tools, target = self.native_tools(), self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+        audit = self.audit()
+        original_run, original_invoke = target.run, lc._invoke
+        sent, refused = [], []
+
+        def invoke(*args, **kwargs):
+            result = original_invoke(*args, **kwargs)
+            sent.append(self.calls()[-1])
+            return result
+
+        def read(sql, *args, **kwargs):
+            if sent and sql.startswith(lc.TAG + 'SELECT COUNT(*) FROM '):
+                refused.append(sql)
+                raise ProfileReadError('Group consent changed: ' + PASSWORD)
+            return original_run(sql, *args, **kwargs)
+
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                mock.patch.object(target, 'run', side_effect=read):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], audit,
+                                    factory=lambda **kw: target, start=False).run()
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(refused), 1)
+        self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'), owner)
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertTrue(audit.finished)
+        self.assertNotIn(PASSWORD, json.dumps(owner) + json.dumps(result))
 
     def test_picked_restore_old_manifest_warns_and_uses_server_defaults(self):
         self.make_picked_dump()
@@ -2948,6 +3006,143 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(lc.Refused, 'requires TLS'):
             lc.prepare_clone(donor, recipient, dict(donor_options, ssl_mode='VERIFY_CA'), CONNECTION,
                              require_ssl=False, tools=self.tools)
+
+    def test_clone_lost_consent_redacts_both_passwords_before_and_after_tool(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        message = 'Group consent changed: ' + PASSWORD + ' ' + DONOR_PASSWORD
+        for after_tool in (False, True):
+            with self.subTest(after_tool=after_tool):
+                donor, recipient = ReplayConnection(), self.target()
+                plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+                audit = self.audit('clone')
+                consent = {'checks': 0, 'sent': False}
+
+                def guard():
+                    consent['checks'] += 1
+                    # The first check releases credentials; the second is
+                    # process_tool's final check immediately before Popen.
+                    if consent['sent'] or (not after_tool and consent['checks'] == 2):
+                        raise ProfileReadError(message)
+
+                original_run, original_invoke = recipient.run, lc._invoke
+
+                def guarded_read(*args, **kwargs):
+                    if consent['sent']:
+                        recipient._login_guard()
+                    return original_run(*args, **kwargs)
+
+                def invoke(*args, **kwargs):
+                    result = original_invoke(*args, **kwargs)
+                    consent['sent'] = True
+                    return result
+
+                options = dict(CONNECTION, _login_guard=guard)
+                connections = iter([recipient, donor])
+                calls_before = len(self.calls())
+                with mock.patch.object(recipient, 'run', side_effect=guarded_read), \
+                        mock.patch.object(lc, '_invoke', side_effect=invoke):
+                    # Keep the background monitor asleep so the first login
+                    # after CLONE INSTANCE is the deterministic readback.
+                    job = lc.clone_job(donor_options, options, plan, True, plan['target'], audit,
+                                       factory=lambda **kw: next(connections), start=False, poll_interval=60)
+                    result = job.run()
+                owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+                expected = ('unknown', 'unknown') if after_tool else ('refused', 'changed')
+                self.assertEqual((owner['status'], owner['outcome']), expected, owner)
+                self.assertEqual(owner['statements'], plan['commands'])
+                self.assertEqual(owner['message'], 'Group consent changed: [redacted] [redacted]')
+                self.assertEqual(len(self.calls()) - calls_before, int(after_tool))
+                self.assertEqual(job.tool_started, after_tool)
+                self.assertEqual(consent['checks'], 3 if after_tool else 2)
+                self.assertTrue(audit.finished)
+                if after_tool:
+                    self.assertTrue(self.calls()[-1]['donor_secret_on_stdin'])
+                text = json.dumps(owner) + json.dumps(result)
+                for password in (PASSWORD, DONOR_PASSWORD):
+                    for form in (password, password.replace("'", "''")):
+                        self.assertNotIn(form, text)
+
+    def test_clone_monitor_consent_refusal_keeps_unknown_even_if_next_login_would_pass(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        original_invoke, original_progress = lc._invoke, lc.clone_progress
+        sent, refused = threading.Event(), threading.Event()
+        owner_thread = threading.current_thread()
+        later_reads = []
+
+        def progress(conn):
+            if threading.current_thread() is not owner_thread:
+                if not sent.wait(5):
+                    raise AssertionError('Clone tool did not finish before the monitor login.')
+                refused.set()
+                raise ProfileReadError('Group consent changed: ' + PASSWORD + ' ' + DONOR_PASSWORD)
+            # A later successful login must not erase the monitor's refusal.
+            later_reads.append(True)
+            return original_progress(conn)
+
+        def invoke(*args, **kwargs):
+            result = original_invoke(*args, **kwargs)
+            sent.set()
+            self.assertTrue(refused.wait(5), 'The background monitor must observe revoked consent.')
+            return result
+
+        calls_before = len(self.calls())
+        with mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                mock.patch.object(lc, 'clone_progress', side_effect=progress):
+            job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                               factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                               start=False, poll_interval=0.1)
+            result = job.run()
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertTrue(refused.is_set())
+        self.assertEqual(len(self.calls()) - calls_before, 1)
+        self.assertTrue(self.calls()[-1]['donor_secret_on_stdin'])
+        self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'), owner)
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertEqual(later_reads, [])
+        self.assertTrue(audit.finished)
+        for password in (PASSWORD, DONOR_PASSWORD):
+            self.assertNotIn(password, json.dumps(owner) + json.dumps(result))
+
+    def test_cancelled_profile_read_error_keeps_cancelled_audit_before_and_after_tool(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        for after_tool in (False, True):
+            with self.subTest(after_tool=after_tool):
+                donor, recipient = ReplayConnection(), self.target()
+                plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+                audit = self.audit('clone')
+                original_invoke = lc._invoke
+
+                def invoke(job, *args, **kwargs):
+                    if after_tool:
+                        original_invoke(job, *args, **kwargs)
+                    # Cancellation and revoked consent can arrive together.
+                    # Raise the exact exception at the owner's action boundary.
+                    job.cancelled.set()
+                    raise ProfileReadError('Group consent changed: ' + PASSWORD + ' ' + DONOR_PASSWORD)
+
+                connections = iter([recipient, donor])
+                calls_before = len(self.calls())
+                with mock.patch.object(lc, '_invoke', side_effect=invoke):
+                    job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                                       factory=lambda **kw: next(connections), start=False, poll_interval=60)
+                    result = job.run()
+                owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+                self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'cancelled'), owner)
+                self.assertEqual(result['state'], 'cancelled')
+                self.assertEqual(owner['statements'], plan['commands'])
+                self.assertEqual(len(self.calls()) - calls_before, int(after_tool))
+                self.assertTrue(audit.finished)
+                for password in (PASSWORD, DONOR_PASSWORD):
+                    self.assertNotIn(password, json.dumps(owner) + json.dumps(result))
 
     def test_clone_early_refusals_redact_both_secrets_in_audit(self):
         self.assertEqual(lc._safe('secret secret-long', ('secret', 'secret-long')), '[redacted] [redacted]')

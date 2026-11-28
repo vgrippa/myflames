@@ -1131,6 +1131,9 @@ class LifecycleJob(object):
         self.events = collections.deque(maxlen=200)
         self.lock = threading.RLock()
         self.process = None
+        # Sticky across tools and later verification logins. Once a tool may
+        # have run, lost Group consent cannot prove the reviewed work unsent.
+        self.tool_started = False
         self.connection_id = None
         self.thread = None
         self.marker = 'myflames_job_' + self.id + ':'
@@ -1370,6 +1373,9 @@ class LifecycleJob(object):
                 guard()  # Last check before a tool may open its own sessions.
             if is_shell:
                 _require_shell_python_mode(command)
+            # Leave false when the login guard refuses the first tool. Set
+            # before spawning: process registration can fail after it starts.
+            self.tool_started = True
             return subprocess.Popen(command, stdin=input_file if input_file else subprocess.PIPE,
                                     stdout=output_file if output_file else subprocess.PIPE,
                                     stderr=subprocess.PIPE, env=child_env, start_new_session=os.name == 'posix')
@@ -2485,7 +2491,14 @@ def _write_job(operation, connection, plan, rebuild, action, confirmed, typed_ta
                     result = action(job, conn, fresh)
                     job.check_cancel()
                 except BaseException as exc:
-                    if job.cancelled.is_set() or dbops.may_have_run(exc):
+                    from .connection_groups import ProfileReadError
+                    if isinstance(exc, ProfileReadError) and not job.cancelled.is_set():
+                        if job.tool_started:
+                            audit.complete('unknown', outcome='unknown', message=_safe(str(exc), job.passwords))
+                        else:
+                            audit.complete_unsent('refused', _safe(fresh['commands'], job.passwords),
+                                                  outcome='changed', message=_safe(str(exc), job.passwords))
+                    elif job.cancelled.is_set() or dbops.may_have_run(exc):
                         audit.complete('unknown', outcome='cancelled' if job.cancelled.is_set() else 'unknown',
                                        message=_safe(str(exc), job.passwords))
                     elif isinstance(exc, Refused):
@@ -3236,6 +3249,9 @@ def restore_job(connection, plan, confirmed=False, typed_target=None, audit=None
                                                    'Exact count versus source sample; active source data may have changed.',
                                                    schema=sample['schema'], table=sample['table'], expected=sample['count'], actual=count))
             except (ConnectorError, ValueError, IndexError) as exc:
+                from .connection_groups import ProfileReadError
+                if isinstance(exc, ProfileReadError):
+                    raise  # The job owner must classify lost consent after loading.
                 verification.append(_verification('row_count', 'not_checked', str(exc), schema=sample['schema'], table=sample['table']))
         verification.append(_verification('checksums_and_other_objects', 'not_checked',
                                            'No CHECKSUM TABLE or account/routine/event/trigger comparison was run.'))
@@ -3581,7 +3597,9 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
             job.partial_state = ('The recipient may already have dropped its user data. Check it, and restart it if '
                                  'it is down, before using it or cloning again.')
         stop = threading.Event()
+        monitor_refusals = []
         def monitor():
+            from .connection_groups import ProfileReadError
             stage = None
             while not stop.wait(poll_interval):
                 try:
@@ -3591,6 +3609,11 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
                         if hasattr(control, 'connect_timeout'):
                             control.connect_timeout = 3
                         progress = clone_progress(control)
+                except ProfileReadError as exc:
+                    # A thread exception cannot finish the owner's audit. Keep
+                    # this refusal even if a later verification login succeeds.
+                    monitor_refusals.append(exc)
+                    return
                 except ConnectorError:
                     continue  # A supervised in-place clone can restart the server.
                 current = _clone_stage(progress)
@@ -3624,6 +3647,8 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
         finally:
             stop.set()
             thread.join()
+        if monitor_refusals:
+            raise monitor_refusals[0]
         verification = []
         after, back_error = None, ''
         deadline = time.monotonic() + (restart_wait if restarted else 0)
