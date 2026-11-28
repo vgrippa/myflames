@@ -41,6 +41,15 @@ def _budget(seconds):
 class TargetGaleraIdentityTests(unittest.TestCase):
     """A configured but disconnected MariaDB provider has no provider UUID."""
 
+    def test_nil_galera_node_uuid_is_not_a_session_identity(self):
+        for engine, identity in (
+                ('mariadb', dict(server_id='1', hostname='node', port='3306')),
+                ('mysql', dict(server_uuid='11111111-2222-3333-4444-555555555555'))):
+            with self.subTest(engine=engine):
+                with self.assertRaisesRegex(ValueError, 'Galera node UUID is missing or invalid'):
+                    dbops.target_session_guard(engine, dict(identity,
+                        wsrep_gcomm_uuid='00000000-0000-0000-0000-000000000000'))
+
     class Connection(object):
         def __init__(self, status=None, status_error=None, read_error=None):
             self.variables = dict(server_id='1', hostname='maria-standalone', port='3306',

@@ -9,28 +9,35 @@ import copy
 import contextlib
 import io
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import types
 import unicodedata
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
-from myflames import cluster, connection_groups, connector, dbops, galera_peers, group_members, read_cancel, topology_group, ui
+from myflames import client_tools, cluster, connection_groups, connector, dbops, galera_peers, group_members, read_cancel, topology_group, ui
 from myflames.perf_common import Server
 from myflames.accounts_api import _group_login_guard
 from _perf_replay import batch
+from _client_tools_fixture import private_client_dir
+from _reviewed_replay import SERVER_UID
 from test_connection_groups import GroupCase
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'cluster'
 TAG = '/*myflames:cluster*/ '
 EVIDENCE_NAMES = (
-    'server_uuid', 'server_id', 'hostname', 'port', 'version', 'version_comment',
+    'server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment',
     'wsrep_on', 'wsrep_provider', 'wsrep_node_name',
 )
+EVIDENCE_STATUS = ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size')
 OTHER_UUID = 'bbbbbbbb-1111-2222-3333-444444444444'
 NIL_UUID = '00000000-0000-0000-0000-000000000000'
 
@@ -59,8 +66,7 @@ def packet_response(sql, answer, prefix=None, variables=None, status=None):
         raise AssertionError('Expected exactly variables and wsrep status in the read body.')
     names = re.findall(r"'([^']*)'", statements[0])
     rows = [(key, prefix['variables'][key]) for key in EVIDENCE_NAMES if key in prefix['variables']]
-    if 'wsrep_gcomm_uuid' in prefix['status']:
-        rows.append(('wsrep_gcomm_uuid', prefix['status']['wsrep_gcomm_uuid']))
+    rows.extend((key, prefix['status'][key]) for key in EVIDENCE_STATUS if key in prefix['status'])
     rows.append((marker.group(1),))
     rows.extend((key, variables[key]) for key in names if key in variables)
     rows.extend(status.items())
@@ -78,6 +84,15 @@ def recording(name):
                  ('version', 'version_comment', 'hostname', 'port', 'server_id', 'server_uuid')
                  if name in identity}
     variables.update(dict(queries['wsrep_variables']['rows']))
+    if 'mariadb' in variables['version'].lower():
+        # The older identity SELECT omitted server_uid. Current MariaDB SHOW
+        # includes it; use the same explicit synthetic supplement as replay.
+        variables['server_uid'] = SERVER_UID
+    elif 'server_uuid' not in variables:
+        # These per-node identity captures also omitted MySQL's server_uuid.
+        # Supply an explicit synthetic, stable UUID unique to each PXC node.
+        variables['server_uuid'] = str(uuid.uuid5(uuid.NAMESPACE_DNS,
+                                                'myflames-fixture-' + recorded['node']))
     return {
         'variables': variables,
         'status': dict(queries['wsrep_status']['rows']),
@@ -234,6 +249,122 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertTrue(matches, 'Missing finding ' + finding_id)
         return matches[0]
 
+    @contextlib.contextmanager
+    def installed_client_boundary(self, failure=None):
+        """Keep discovery, selection, trust and consent real; replace spawning."""
+        from myflames import lifecycle
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory).resolve()
+            binaries = {}
+            for name, banner in (('mysql', 'mysql Ver 8.4.13'),
+                                 ('mariadb', 'mariadb Ver 11.8.9-MariaDB')):
+                folder = private_client_dir(root / name / 'bin')
+                binary = folder / name
+                binary.write_text('#!/bin/sh\nprintf "%s\\n" "' + banner + '"\n')
+                binary.chmod(0o700)
+                binaries[name] = str(binary)
+            calls = []
+            lock = threading.Lock()
+
+            def spawn(argv, **kwargs):
+                if argv[1:] == ['--no-defaults', '--version']:
+                    banner = ('mariadb Ver 11.8.9-MariaDB' if argv[0] == binaries['mariadb']
+                              else 'mysql Ver 8.4.13')
+                    return subprocess.CompletedProcess(argv, 0, (banner + '\n').encode(), b'')
+                self.assertTrue(argv[1].startswith('--defaults-file='))
+                options = Path(argv[1].split('=', 1)[1]).read_text()
+                host = re.search(r'^host="([^"]+)"$', options, re.M).group(1)
+                profile = next(p for p in self.store.profiles if p['host'] == host)
+                self.assertIn('password="' + self.store.secrets[profile['id']] + '"', options)
+                sql = argv[argv.index('-e') + 1]
+                with lock:
+                    calls.append((host, argv[0], sql))
+                # This would expose a first-contact login as an extra call.
+                if sql == 'SELECT @@version, @@version_comment':
+                    answer = self.answers[host]['variables']
+                    stdout = answer['version'] + '\t' + answer['version_comment'] + '\n'
+                    return subprocess.CompletedProcess(argv, 0, stdout.encode(), b'')
+                if failure is not None:
+                    return subprocess.CompletedProcess(argv, 1, b'', failure)
+                stdout = packet_response(sql, self.answers[host])
+                return subprocess.CompletedProcess(argv, 0, stdout.encode(), b'')
+
+            stack.enter_context(mock.patch.dict(os.environ, {
+                'PATH': os.pathsep.join(str(Path(binary).parent) for binary in binaries.values()),
+                'MYFLAMES_BUNDLED_CLIENT_DIR': ''}))
+            stack.enter_context(mock.patch.object(lifecycle, 'COMMON_BIN_DIRS', ()))
+            stack.enter_context(mock.patch.dict(connector._CLIENT_CHOICES,
+                                               {'mysql': None, 'mariadb': None}, clear=True))
+            stack.enter_context(mock.patch.dict(connector._CLIENT_RESOLUTIONS, clear=True))
+            stack.enter_context(mock.patch.dict(client_tools._FACTS, clear=True))
+            stack.enter_context(mock.patch.object(connector, '_run_bounded', side_effect=spawn))
+            yield calls, binaries
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable trust fixture')
+    def test_sixteen_members_use_at_most_fifteen_peer_client_invocations(self):
+        for number in range(3, 16):
+            name = 'extra-%d' % number
+            profile = dict(self.profiles[1], id=name, name=name, host=name + '.example')
+            self.store.profiles.append(profile)
+            self.store.secrets[name] = 'private-password-' + name
+            self.answers[profile['host']] = copy.deepcopy(self.answers[self.profiles[1]['host']])
+        self.assertEqual(len(self.store.profiles), 16)
+        with self.installed_client_boundary() as (calls, binaries):
+            for profile in self.store.profiles[1:]:
+                self.assertIsNone(client_tools.server_facts(client_tools.endpoint_key(profile)))
+            result = galera_peers.read_peers(
+                self.store, 'G', self.active['id'], self.active, 'generation-one',
+                self.report, self.guard, self.active_conn)
+            self.assertEqual(len(calls), 15)
+            self.assertEqual({host for host, _, _ in calls},
+                             {profile['host'] for profile in self.store.profiles[1:]})
+            for host, binary, sql in calls:
+                self.assertEqual(binary, binaries['mariadb'])
+                self.assertTrue(sql.startswith('DELIMITER '))
+                self.assertEqual(dbops.classify(sql)['kind'], 'read')
+            # Hints select a client without publishing presumed peer facts.
+            for profile in self.store.profiles[1:]:
+                self.assertIsNone(client_tools.server_facts(client_tools.endpoint_key(profile)))
+            self.assertEqual(connector._CLIENT_RESOLUTIONS, {})
+        self.assertTrue(all(peer['outcome'] in ('read', 'skipped_active', 'duplicate_of')
+                            for peer in result['peers']))
+        self.assertEqual(len(self.store.fills), 15)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable trust fixture')
+    def test_peer_auth_plugin_failure_does_not_spend_another_login(self):
+        with self.installed_client_boundary(
+                b"ERROR 2059 (HY000): Authentication plugin 'auth_test_plugin' cannot be loaded") as (calls, _):
+            # An older ordinary read may have marked these endpoints unknown.
+            # A bounded peer read still cannot use an alternate-client login.
+            for profile in self.store.profiles[1:]:
+                client_tools.remember_unidentified_server(client_tools.endpoint_key(profile))
+            result = galera_peers.read_peers(
+                self.store, 'G', self.active['id'], self.active, 'generation-one',
+                self.report, self.guard, self.active_conn)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([peer['outcome'] for peer in result['peers']],
+                         ['skipped_active', 'failed', 'failed'])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable trust fixture')
+    def test_client_hint_preserves_known_endpoint_facts_and_client_settings(self):
+        for known_mysql in (False, True):
+            with self.subTest(known_mysql=known_mysql), self.installed_client_boundary() as (calls, binaries):
+                if known_mysql:
+                    client_tools.remember_server(client_tools.endpoint_key(self.profiles[1]),
+                                                 'mysql', '8.4.13')
+                # Select MariaDB explicitly, so the hint must honor its setting.
+                with mock.patch.dict(connector._CLIENT_CHOICES, {'mariadb': binaries['mariadb']}):
+                    result = galera_peers.read_peers(
+                        self.store, 'G', self.active['id'], self.active, 'generation-one',
+                        self.report, self.guard, self.active_conn)
+                self.assertEqual(len(calls), 2)
+                selected = {host: binary for host, binary, _ in calls}
+                self.assertEqual(selected[self.profiles[1]['host']],
+                                 binaries['mysql' if known_mysql else 'mariadb'])
+                self.assertEqual(selected[self.profiles[2]['host']], binaries['mariadb'])
+                self.assertEqual([peer['outcome'] for peer in result['peers']],
+                                 ['skipped_active', 'read', 'read'])
+
     def test_status_sql_does_not_depend_on_backslash_escapes(self):
         self.assertNotIn('\\', galera_peers.STATUS_SQL)
         self.assertIn("LIKE 'wsrep%'", galera_peers.STATUS_SQL)
@@ -291,9 +422,38 @@ class GaleraPeerTests(unittest.TestCase):
             self.assertLessEqual(timeout, 30)
             self.assertIn(galera_peers.STATUS_SQL, sql)
 
+    def test_mariadb_evidence_uses_server_uid_and_the_complete_status_prefix(self):
+        self.assertEqual(EVIDENCE_NAMES, dbops._EVIDENCE_VARIABLES)
+        self.assertEqual(EVIDENCE_STATUS, dbops._EVIDENCE_STATUS)
+        self.assertIn("'server_uid'", galera_peers.VARIABLES_SQL)
+        for variant in ('healthy', 'hidden_uuid_off', 'invalid_identity'):
+            with self.subTest(variant=variant):
+                self.configure('galera')
+                answer = self.answers[self.names[1] + '.example']
+                self.assertEqual(answer['variables']['server_uid'], SERVER_UID)
+                self.assertIn('wsrep_connected', answer['status'])
+                self.assertIn('wsrep_cluster_size', answer['status'])
+                if variant != 'healthy':
+                    answer['variables']['wsrep_on'] = 'OFF'
+                    answer['status'].pop('wsrep_gcomm_uuid')
+                if variant == 'invalid_identity':
+                    answer['variables']['hostname'] = 'unsafe host</script>'
+                result = self.read()
+                peer = self.rows(result)[self.names[1]]
+                if variant == 'healthy':
+                    self.assertEqual(peer['outcome'], 'read')
+                    self.assertTrue(peer['member_key'])
+                elif variant == 'hidden_uuid_off':
+                    self.assertEqual(peer['outcome'], 'unproved')
+                    self.assertIsNone(peer['member_key'])
+                    self.assertNotIn('member', self.finding(result, 'wsrep_off'))
+                else:
+                    self.assert_invalid_identity(result)
+
     def test_pxc_recordings_have_no_global_wsrep_on_and_still_read(self):
         self.configure('pxc')
         self.assertTrue(all('wsrep_on' not in answer['variables'] for answer in self.answers.values()))
+        self.assertEqual(len({answer['variables']['server_uuid'] for answer in self.answers.values()}), 3)
         result = self.read()
         self.assertEqual([p['outcome'] for p in result['peers']], ['skipped_active', 'read', 'read'])
         self.assertEqual(self.rows(result)['pxc-2']['metrics']['evs_repl_latency'],
@@ -1205,7 +1365,7 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertNotIn('Writes waited', finding['text'])
 
     def test_python_37_syntax(self):
-        for module in (galera_peers, connection_groups, topology_group):
+        for module in (galera_peers, connection_groups, topology_group, connector, group_members):
             with Path(module.__file__).open(encoding='utf-8') as handle:
                 options = {'feature_version': 7} if sys.version_info >= (3, 8) else {}
                 ast.parse(handle.read(), filename=module.__file__, **options)

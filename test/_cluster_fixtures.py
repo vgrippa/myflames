@@ -39,8 +39,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from myflames.connector import ConnectorError  # noqa: E402
+from myflames.connector import ConnectorError, PartialReadError  # noqa: E402
 from _perf_replay import ReplayConn, _Refused, batch  # noqa: E402
+
+
+class _StatementReadError(PartialReadError):
+    """A client-shaped fixture refusal that survives scenario deepcopy."""
+    def __init__(self, message, stdout=''):
+        super(_StatementReadError, self).__init__(message, stdout)
 
 
 def refused(message):
@@ -658,8 +664,8 @@ SCENARIOS = {
     "galera-11.8-denied": {
         "variables": _mariadb_vars(wsrep_on="ON", wsrep_provider="/usr/lib/galera/libgalera_smm.so",
                                    wsrep_cluster_address="gcomm://a,b,c"),
-        "status_error": ConnectorError("mysql client exited 1: ERROR 1227 (42000) at line 1: Access denied; you "
-                                       "need (at least one of) the PROCESS privilege(s) for this operation"),
+        "status_error": _StatementReadError("mysql client exited 1: ERROR 1227 (42000) at line 1: Access denied; you "
+                                         "need (at least one of) the PROCESS privilege(s) for this operation", ""),
     },
 }
 
@@ -927,6 +933,18 @@ def clusterset_peer(cid="cid-2", prefix="mf-dr", start=30, scenario_name="ic-8.4
     return ScenarioConn(scenario)
 
 
+def _galera_prefix_refusal(exc):
+    """A denied prefix has no completed marker and no usable identity stdout."""
+    from myflames.reviewed_writes import failed_read_login
+    if isinstance(exc, PartialReadError) and failed_read_login(exc):
+        return exc
+    message = re.sub(r'\bat line \d+:', 'at line 2:', str(exc))
+    if not re.search(r'\bat line 2:', message):
+        message = re.sub(r'(ERROR\s+\d+(?:\s+\([^)]*\))?):', r'\1 at line 2:', message)
+    shaped = PartialReadError(message, '')
+    return exc if failed_read_login(shaped) else shaped
+
+
 def galera_evidence_values(conn):
     """Return this fake server's identity, applying its variable/status edits.
 
@@ -938,7 +956,7 @@ def galera_evidence_values(conn):
     if isinstance(conn, ScenarioConn):
         sc = conn.scenario
         if sc.get('status_error'):
-            raise sc['status_error']
+            raise _galera_prefix_refusal(sc['status_error'])
         values = {k: str(v) for k, v in sc.get('variables', {}).items()
                   if k in dbops._EVIDENCE_VARIABLES and v is not None}
         values.update({k: str(v) for k, v in sc.get('status', {}).items()
@@ -956,7 +974,7 @@ def galera_evidence_values(conn):
         if conn.edit is not None:
             text = conn.edit(cluster_preflight_sql, text, 0)
         if isinstance(text, _Refused):
-            raise ConnectorError(str(text))
+            raise _galera_prefix_refusal(ConnectorError(str(text)))
         for row in parse(text):
             if len(row) >= 2 and row[0] in dbops._EVIDENCE_VARIABLES:
                 values[row[0]] = row[1]
@@ -966,7 +984,7 @@ def galera_evidence_values(conn):
         if conn.edit is not None:
             text = conn.edit(current_wsrep, text, 0)
         if isinstance(text, _Refused):
-            raise ConnectorError(str(text))
+            raise _galera_prefix_refusal(ConnectorError(str(text)))
         for row in parse(text):
             if len(row) >= 2 and row[0] in dbops._EVIDENCE_STATUS:
                 values[row[0]] = row[1]

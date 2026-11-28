@@ -1000,6 +1000,25 @@ class Endpoints(Home):
     def audit(self):
         return dbops.audit_report(self.workspace.store)['records']
 
+    def test_pre_send_account_login_refusal_is_an_error_without_a_write(self):
+        from myflames.connector import PartialReadError
+        report = F.report('galera-11.8-healthy')
+        for code in (1698, 3118, 3955, 4151):
+            with self.subTest(code=code):
+                conn = Writes(F.conn('galera-11.8-healthy'))
+                plan = self.plan(conn, 'desync_node', local(report)['key'])
+                conn.run = mock.Mock(side_effect=PartialReadError(
+                    'mysql client exited 1: ERROR %d (HY000): Access denied; account locked' % code, ''))
+                # The API raises a connector error for its HTTP error handler;
+                # it must not return a refused/changed action result.
+                with self.assertRaises(ConnectorError):
+                    self.send(conn, plan)
+                self.assertEqual(conn.writes, [])
+                self.assertEqual(conn.run.call_count, 1)
+                record = self.audit()[0]
+                self.assertEqual(record['status'], 'error', record)
+                self.assertNotEqual(record.get('outcome'), 'changed')
+
     def test_read_endpoint_adds_actions(self):
         report = self.api('/api/live/cluster', {'connection': self.connection}, F.conn('galera-11.8-healthy'))
         self.assertEqual([a['id'] for a in local(report)['actions']],
@@ -1451,6 +1470,17 @@ class TestGaleraIdentityGuardsAndScopes(Home):
                 self.assertEqual((result['status'], result['sent']), ('refused', []))
                 self.assertEqual(proxy.writes, [])
                 self.assertIn('identity check could not run', result['message'])
+
+    def test_pre_send_requires_evidence_from_the_current_scope(self):
+        conn = Writes(F.conn('galera-11.8-healthy'))
+        report, checks = m.prepare_action(conn, 'desync_node', check_grants=False)
+        plan = m.plan_action(report, 'desync_node', local(report)['key'], checks)
+        # A future prepare shortcut must not reuse an earlier bound report
+        # while leaving the current TargetEvidenceConnection unread.
+        with mock.patch.object(m, 'prepare_action', return_value=(report, checks)):
+            result = m.execute_action(conn, plan, audit=self.audit())
+        self.assertEqual((result['status'], result['sent']), ('refused', []), result)
+        self.assertEqual(conn.writes, [])
 
 
 if __name__ == '__main__':

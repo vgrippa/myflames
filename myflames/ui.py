@@ -3102,8 +3102,12 @@ def api_response(path, payload, workspace=None):
                         current_profile_id=current["id"])
                     if not report.get("available") or report.get("kind") not in ("galera", "pxc"):
                         return {"schema": galera_peers.SCHEMA_VERSION, "available": False,
-                                "message": report.get("message") or
+                                "message":
                                 "This connection has no available Galera or Percona XtraDB Cluster report."}
+                    if getattr(report, "_galera_bound", False) is not True:
+                        return {"schema": galera_peers.SCHEMA_VERSION, "available": False,
+                                "message": getattr(report, "_galera_unbound_reason", None) or
+                                cluster._GALERA_UNBOUND_NOTE}
                     result = galera_peers.read_peers(
                         workspace.store, connection["group_name"], current["id"], current,
                         current.get("group_generation"), report, conn._login_guard, conn)

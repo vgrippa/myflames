@@ -2643,7 +2643,8 @@ def target_session_guard(engine, identity):
         raise ValueError("This server has no supported reviewed identity guard. Nothing was sent.")
     if "wsrep_gcomm_uuid" in identity or target_has_galera(identity, engine):
         uuid = identity.get("wsrep_gcomm_uuid")
-        if not isinstance(uuid, str) or not _TARGET_UUID.fullmatch(uuid):
+        if (not isinstance(uuid, str) or not _TARGET_UUID.fullmatch(uuid) or
+                uuid == "00000000-0000-0000-0000-000000000000"):
             raise ValueError("The identity check could not run: the reviewed Galera node UUID is missing or invalid. Nothing was sent. "
                              "Refresh and review again.")
         # MariaDB 10.11/11.4/11.8 sql/sql_show.cc: GLOBAL_STATUS uses

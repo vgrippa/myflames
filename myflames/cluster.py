@@ -709,13 +709,18 @@ def read_status(conn, _identity=None, profiles=(), open_profile=None, reached_ho
     returns ``kind: "none"`` with the reason in ``message``; an account that
     cannot read the cluster tables returns ``available: false``.
     """
-    from . import dbops
+    from . import dbops, reviewed_writes
     existing_evidence = isinstance(conn, dbops.TargetEvidenceConnection)
     reader = Reader(conn, CLUSTER_TAG)
     try:
         server, current_user = _preflight(reader)
     except ConnectorError as exc:
-        if not existing_evidence and "Access denied" not in str(exc):
+        from .connector import PartialReadError
+        # Ordinary preflight reads discard stdout. Their original diagnostic
+        # still distinguishes a statement refusal from a failed login; no
+        # synthetic line number or successful identity is added here.
+        login_error = exc if isinstance(exc, PartialReadError) else PartialReadError(str(exc), "")
+        if not existing_evidence and not reviewed_writes.failed_read_login(login_error):
             from . import proxysql
             try:
                 is_proxy, proxy_version = proxysql.identify(conn)
@@ -989,10 +994,7 @@ class _GaleraTransportProbe(object):
             return self._conn.run(*args, **kwargs)
         except BaseException as exc:
             self.last_error = exc
-            text = str(exc)
-            is_stmt_denied = (isinstance(exc, ConnectorError) and denied(exc)
-                              and "ERROR 1045" not in text and "ERROR 1044" not in text)
-            self.failed = False if is_stmt_denied else reviewed_writes.failed_read_login(exc)
+            self.failed = reviewed_writes.failed_read_login(exc)
             raise
 
 
@@ -1019,7 +1021,8 @@ def _galera_evidence_agrees(evidence_vars, server, status):
         return False
     gcomm = ev.get("wsrep_gcomm_uuid")
     status_gcomm = (status or {}).get("wsrep_gcomm_uuid")
-    if not isinstance(gcomm, str) or not _UUID.fullmatch(gcomm):
+    if (not isinstance(gcomm, str) or not _UUID.fullmatch(gcomm) or
+            gcomm == "00000000-0000-0000-0000-000000000000"):
         return False
     if not isinstance(status_gcomm, str) or status_gcomm.lower() != gcomm.lower():
         return False
@@ -3743,7 +3746,9 @@ class _ActionReport(dict):
         self._galera_identity = ({"server_id": _number(variables.get("server_id")),
                                   "wsrep_node_name": _text(variables.get("wsrep_node_name"))}
                                  if report.get("engine") == "mariadb" else {})
-        self._galera_bound = True
+        # Discovery sets kind after construction. Only the binder can prove
+        # a Galera report; other cluster kinds do not consult this flag.
+        self._galera_bound = False
         self._galera_unbound_reason = None
 
     def __deepcopy__(self, memo):
@@ -6370,7 +6375,7 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
         audit = DeferredAudit(audit)
 
     def same_server(report):
-        if getattr(report, "_galera_bound", True) is False:
+        if galera_action and getattr(report, "_galera_bound", False) is not True:
             raise ValueError(getattr(report, "_galera_unbound_reason", None) or
                              "This Galera report could not be bound to one identified node.")
         if not reviewed_writes.same_reviewed_value(_server_identity(report), reviewed_identity):
@@ -6388,8 +6393,7 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
                 report, checks = prepare_action(read_conn, reviewed["action"], group_checks=group_checks,
                                                 check_grants=False, verify_report=same_server)
                 read_conn.check()
-                if read_conn.variables is not None and not _evidence_matches_identity(
-                        read_conn.variables, reviewed_identity):
+                if not _evidence_matches_identity(read_conn.variables, reviewed_identity):
                     raise ValueError("This connection now reaches another server or cluster.")
             except ConnectorError as exc:
                 if (getattr(exc, "identity_outcome", None) == "identity_unavailable" and

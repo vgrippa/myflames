@@ -974,6 +974,7 @@ class MySQLConnection:
         ssh_host=None,
         ssh_user=None,
         ssh_port=None,
+        client_selection_hint=None,
     ):
         self.host = host
         self.port = int(port) if port is not None else 3306
@@ -1009,6 +1010,15 @@ class MySQLConnection:
         self._version_comment_cache = None
         self._villagesql_version_cache = None
         self._is_mariadb_cache = None
+        # Server-built, request-local selection advice for bounded peer reads.
+        # It never enters endpoint facts and cannot establish server identity.
+        self._client_selection_hint = None
+        if client_selection_hint is not None:
+            from . import client_tools
+            self._client_selection_hint = (client_tools._server(client_selection_hint)
+                                           if isinstance(client_selection_hint, dict) else None)
+            if self._client_selection_hint is None:
+                raise ValueError('A client selection hint requires a valid engine and version.')
 
     # ---- binary + defaults-file plumbing --------------------------------
 
@@ -1050,7 +1060,8 @@ class MySQLConnection:
     def _unidentified_auth_retry(self, client_engine):
         """Resolve one read's alternate without caching it for the endpoint."""
         from . import client_tools, read_cancel
-        if (self._binary_override or client_engine not in ('mysql', 'mariadb') or
+        if (self._binary_override or self._client_selection_hint is not None or
+                client_engine not in ('mysql', 'mariadb') or
                 not client_tools.first_contact_unidentified(self._endpoint_key())):
             return None
         while True:
@@ -1181,7 +1192,8 @@ class MySQLConnection:
         from . import client_tools
         endpoint = self._endpoint_key()
         return (generation, os.environ.get('PATH'), bundled_client_dir(), endpoint,
-                client_tools.server_facts(endpoint), client_tools.first_contact_unidentified(endpoint),
+                client_tools.server_facts(endpoint) or self._client_selection_hint,
+                client_tools.first_contact_unidentified(endpoint),
                 tuple(sorted(client_choices().items())), os.getcwd())
 
     def _resolve_automatic_binary(self):
@@ -1248,7 +1260,7 @@ class MySQLConnection:
                 with _CLIENT_CHOICES_LOCK:
                     if generation != _CLIENT_CHOICES_GENERATION:
                         continue
-                facts = client_tools.server_facts(self._endpoint_key())
+                facts = client_tools.server_facts(self._endpoint_key()) or self._client_selection_hint
                 if facts and errors[facts['engine']]:
                     raise ClientMissingError(errors[facts['engine']])
                 if facts is None and any(errors.values()) and not any(keys.values()):
@@ -1315,9 +1327,10 @@ class MySQLConnection:
                 self._binary_candidate = checked_candidate
                 self._binary_identity = identity
                 self._client_use = used
-                # Share only endpoints retained by the facts LRU, including
-                # answered but unidentified endpoints; empty replies retry.
-                if cacheable and (resolved_context[4] is not None or resolved_context[5]):
+                # Hints are request-local. Share only actual endpoint facts,
+                # including answered but unidentified endpoints.
+                if (cacheable and self._client_selection_hint is None
+                        and (resolved_context[4] is not None or resolved_context[5])):
                     cache_key = (resolved_context[:4] +
                                  (tuple(sorted(facts.items())) if facts else None,) + resolved_context[5:])
                     _CLIENT_RESOLUTIONS[cache_key] = (

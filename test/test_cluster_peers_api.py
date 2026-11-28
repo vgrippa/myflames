@@ -16,6 +16,7 @@ from unittest import mock
 
 from myflames import cluster, connection_groups, connector, galera_peers, read_cancel, report, ui, workspace_store
 from _perf_replay import batch
+from _reviewed_replay import evidence_body, evidence_call, evidence_options
 from test_chart_data import validate
 from test_connection_groups import GroupCase
 import test_galera_peers as peer_fixtures
@@ -45,9 +46,16 @@ class ClusterPeerClients(peer_fixtures.FakeClients):
         if sql.startswith('DELIMITER '):
             if galera_peers.STATUS_SQL in sql:
                 return peer_fixtures.packet_response(sql, answer)
-            # Optional action catalogs and topology facts have no fixture
-            # grant. Their denial cannot invent an identity or extra route.
-            raise connector.ConnectorError('ERROR 1142 (42000): SELECT command denied')
+            body, marker = evidence_body(sql)
+            if answer.get('status_denied'):
+                # The evidence prefix itself was denied: no completed marker.
+                raise connector.PartialReadError(
+                    'ERROR 1227 (42000) at line 2: Access denied: %s' % answer['status_denied'], '')
+            values = dict(answer['variables'], **answer['status'])
+            @evidence_options
+            def packet():
+                return evidence_call(lambda: ClusterPeerClients.answer(conn, body, answer), marker, values)
+            return packet(retain_partial_stdout=True)
         if sql == cluster.CLUSTER_TAG + cluster._preflight_variables_sql():
             names = re.findall(r"'([^']*)'", cluster._preflight_variables_sql())
             return batch([(name, answer['variables'][name]) for name in names
@@ -57,13 +65,15 @@ class ClusterPeerClients(peer_fixtures.FakeClients):
             return batch([('Uptime', '60')])
         if sql == cluster.CLUSTER_TAG + cluster.WSREP_STATUS_SQL:
             if answer.get('status_denied'):
-                raise connector.ConnectorError('ERROR 1227 (42000): Access denied')
+                raise connector.PartialReadError(
+                    'ERROR 1227 (42000) at line 1: Access denied: %s' % answer['status_denied'], '')
             return batch(list(answer['status'].items()))
         if sql == cluster.CLUSTER_TAG + cluster.WSREP_MEMBERS_SQL:
             return batch(answer['members'])
         if sql == cluster.CLUSTER_TAG + cluster.PXC_VIEW_SQL:
             return batch(answer['pxc'] or [])
-        raise connector.ConnectorError('ERROR 1142 (42000): SELECT command denied')
+        # Optional catalogs have a statement denial, never a login failure.
+        raise connector.PartialReadError('ERROR 1142 (42000) at line 1: SELECT command denied', '')
 
 
 class ClusterPeersAPITests(GroupCase):
@@ -151,6 +161,8 @@ class ClusterPeersAPITests(GroupCase):
                     peers.assert_not_called()
                     expected_order = self.group_order()
                     status, result = self.post()
+                    self.assertIsNotNone(peers.call_args, result)
+                    self.assertIs(peers.call_args[0][5]._galera_bound, True)
                 self.assertEqual(status, 200, result)
                 self.assert_schema(result)
                 self.assertTrue(result['available'])
@@ -174,7 +186,7 @@ class ClusterPeersAPITests(GroupCase):
                 if unavailable == 'non_galera':
                     active['variables'].update(wsrep_on='OFF', wsrep_provider='none')
                 else:
-                    active['status_denied'] = True
+                    active['status_denied'] = 'password=test-password'
                 self.clients.calls[:] = []
                 self.clients.instances[:] = []
                 with self.transport(), mock.patch.object(galera_peers, 'read_peers', wraps=galera_peers.read_peers) as peers:
@@ -184,11 +196,39 @@ class ClusterPeersAPITests(GroupCase):
                 self.assertEqual(result['available'], False)
                 self.assertEqual(set(result), {'schema', 'available', 'message'})
                 self.assertTrue(result['message'])
+                self.assertEqual(result['message'],
+                                 'This connection has no available Galera or Percona XtraDB Cluster report.')
+                self.assertNotIn('test-password', json.dumps(result))
                 peers.assert_not_called()
                 self.assertEqual({host for host, _, _, _ in self.clients.calls}, {self.active['host']})
                 self.assertEqual([conn.host for conn in self.clients.instances], [self.active['host']])
                 active.clear()
                 active.update(before)
+
+    def test_rotating_active_report_blocks_peers_and_persisted_identity(self):
+        original = self.clients.response
+        other_uuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        def rotating(conn, sql, answer):
+            body, marker = evidence_body(sql)
+            if marker is not None and cluster.WSREP_MEMBERS_SQL in body:
+                answer = copy.deepcopy(answer)
+                answer['status']['wsrep_gcomm_uuid'] = other_uuid
+            return original(conn, sql, answer)
+        self.clients.response = rotating
+        with self.transport(), mock.patch.object(galera_peers, 'read_peers', wraps=galera_peers.read_peers) as peers:
+            status, result = self.post()
+            self.assertEqual(status, 200, result)
+            self.assert_schema(result)
+            self.assertIs(result['available'], False)
+            self.assertEqual(result['message'], cluster._GALERA_UNBOUND_NOTE)
+            peers.assert_not_called()
+            self.assertEqual({conn.host for conn in self.clients.instances}, {self.active['host']})
+            status, main = self.post(path='/api/live/cluster')
+        self.assertEqual(status, 200, main)
+        self.assertIn(cluster._GALERA_UNBOUND_NOTE, main['notes'])
+        self.assertTrue(main['available'])
+        self.assertFalse(any(action['enabled'] for member in main['members'] for action in member['actions']))
+        self.assertFalse(self.store.get('profile', self.active['id']).get('topology_identity'))
 
     def test_report_member_lists_uuids_addresses_and_kind_from_client_are_ignored(self):
         forged = {'available': True, 'kind': 'pxc', 'members': [{'key': 'forged', 'uuid': 'forged'}]}
@@ -382,7 +422,8 @@ class ClusterPeersAPITests(GroupCase):
         self.assertNotIn('test-password', repr(keys))
 
     def test_no_cli_subcommand_or_mcp_tool_reaches_peer_reader(self):
-        paths = [ROOT / 'myflames/cli.py'] + sorted((ROOT / 'myflames').glob('mcp*.py'))
+        paths = [ROOT / 'myflames/cli.py', ROOT / 'myflames/workspace_cli.py'] + sorted(
+            (ROOT / 'myflames').glob('mcp*.py'))
         self.assertGreater(len(paths), 1)
         for path in paths:
             with self.subTest(path=path.name):

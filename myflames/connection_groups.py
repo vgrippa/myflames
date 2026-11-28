@@ -307,6 +307,11 @@ def identity_from_report(report, extra=None):
     A proxy can expose its backend's UUID. It must never become the proxy
     profile's identity, including when an auxiliary query supplied it.
     """
+    kind = report.get('kind') or report.get('cluster_kind')
+    if kind in ('galera', 'pxc') and getattr(report, '_galera_bound', False) is not True:
+        # A mixed-node report cannot supply persisted identity, even when an
+        # auxiliary read supplied additional fields from the same route.
+        return {}
     server = report.get('server') or {}
     products = (report.get('server_product'), report.get('flavor'),
                 server.get('product'), server.get('flavor'))
@@ -317,7 +322,6 @@ def identity_from_report(report, extra=None):
     cluster = report.get('cluster') or {}
     metadata = report.get('metadata') or {}
     cs = report.get('clusterset') or {}
-    kind = report.get('kind') or report.get('cluster_kind')
     cluster_read = report.get('schema_version') in ('cluster-1.0', 'cluster-1.1') or kind in (
         'none', 'group_replication', 'innodb_cluster', 'galera', 'pxc')
     identity = dict.fromkeys(CLUSTER_IDENTITY_FIELDS) if cluster_read else {}

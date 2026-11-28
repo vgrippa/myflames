@@ -3075,7 +3075,7 @@ class TestGalera(unittest.TestCase):
         class ProxyAdminConn(FakeAdmin):
             def run(self, sql, extra_flags=None, timeout=None):
                 if 'SHOW GLOBAL VARIABLES' in sql:
-                    raise ConnectorError('ERROR 1045 (28000) at line 1: near "SHOW": syntax error')
+                    raise ConnectorError('ERROR 1045 (28000) at line 1: ProxySQL Admin Error: near "SHOW": syntax error')
                 return super(ProxyAdminConn, self).run(sql, extra_flags=extra_flags, timeout=timeout)
         conn = ProxyAdminConn()
         report = m.read_status(conn)
@@ -4058,6 +4058,91 @@ class TestAttachTopologyTiers(unittest.TestCase):
 
 
 class TestGaleraBindingAndStatusSql(unittest.TestCase):
+    def test_unbound_by_default_when_galera_binding_is_skipped(self):
+        for name in ('galera-11.8-healthy', 'pxc-8.4-healthy'):
+            with self.subTest(fixture=name), mock.patch.object(m, '_bind_galera_identity'):
+                report = m.read_status(F.conn(name))
+                self.assertIs(report._galera_bound, False)
+                catalog = m.with_actions(report)
+                self.assertFalse(any(action['enabled'] for member in catalog['members']
+                                     for action in member['actions']))
+                self.assertIsNone(m.target_server_identity(report)['wsrep_node_uuid'])
+
+    def test_nil_gcomm_with_duplicate_fallback_identity_cannot_bind_a_rotating_route(self):
+        from _reviewed_replay import evidence_body, evidence_options
+        nil = '00000000-0000-0000-0000-000000000000'
+        # These two routes deliberately share every fallback identifier.
+        same = F.editor((F.WSREP, F.pairs(wsrep_gcomm_uuid=nil)),
+                        (F.VARIABLES, F.pairs(server_uid=None)))
+        node_a = F.recorded('galera-11.8-healthy', edit=same)[0]
+        node_b = F.recorded('galera-11.8-healthy', edit=same)[0]
+        class Rotating(object):
+            @evidence_options
+            def run(self, sql, extra_flags=None, timeout=None):
+                body, marker = evidence_body(sql)
+                target = node_b if m.WSREP_STATUS_SQL in body else node_a
+                return target.run(sql, extra_flags=extra_flags, timeout=timeout)
+        report = m.read_status(Rotating())
+        self.assertIs(report._galera_bound, False)
+        self.assertIn(m._GALERA_UNBOUND_NOTE, report['notes'])
+        self.assertFalse(any(a['enabled'] for member in m.with_actions(report)['members'] for a in member['actions']))
+        with self.assertRaises(ValueError):
+            m.plan_action(report, 'desync_node', local(report)['key'])
+        # The binder itself must reject nil even if a caller supplied evidence.
+        values = F.galera_evidence_values(node_a)
+        server = m.Server(values, {})
+        self.assertFalse(m._galera_evidence_agrees(values, server, {'wsrep_gcomm_uuid': nil}))
+
+    def test_account_login_refusals_after_unbound_preflight_stop_without_fallback(self):
+        from _reviewed_replay import evidence_body, evidence_options
+        from myflames.connector import PartialReadError
+        for code in (1698, 3118, 3955, 4151):
+            with self.subTest(code=code):
+                base = F.conn('galera-11.8-healthy')
+                calls = []
+                class Locked(object):
+                    @evidence_options
+                    def run(self, sql, extra_flags=None, timeout=None):
+                        body, marker = evidence_body(sql)
+                        calls.append(marker is not None)
+                        if marker is not None:
+                            raise PartialReadError('mysql client exited 1: ERROR %d (HY000): Access denied; account locked' % code, '')
+                        return base.run(sql, extra_flags=extra_flags, timeout=timeout)
+                with self.assertRaises(ConnectorError) as caught:
+                    m.read_status(Locked())
+                self.assertNotIn('cannot read the wsrep status variables', str(caught.exception))
+                self.assertEqual(calls.count(True), 1)
+                self.assertTrue(calls[-1])
+
+    def test_first_preflight_login_refusals_never_attempt_product_identification(self):
+        from myflames.connector import PartialReadError
+        for code in (1130, 1129, 1040, 4150):
+            for partial in (False, True):
+                with self.subTest(code=code, partial=partial):
+                    error = 'mysql client exited 1: ERROR %d (HY000): Connection refused' % code
+                    exc = PartialReadError(error, '') if partial else ConnectorError(error)
+                    conn = mock.Mock()
+                    conn.run.side_effect = exc
+                    with self.assertRaises(ConnectorError) as caught:
+                        m.read_status(conn)
+                    self.assertIs(caught.exception, exc)
+                    self.assertEqual(conn.run.call_count, 1)
+
+    def test_replay_never_fabricates_evidence_for_login_refusals(self):
+        from _reviewed_replay import evidence_call, evidence_options
+        from myflames.connector import PartialReadError
+        for code in (1698, 3118, 3955, 4151, 1040, 1130):
+            with self.subTest(code=code):
+                exc = PartialReadError('ERROR %d (HY000): Access denied' % code, '')
+                @evidence_options
+                def replay():
+                    return evidence_call(mock.Mock(side_effect=exc), 'marker', {'server_id': '1'})
+                with self.assertRaises(PartialReadError) as caught:
+                    replay(retain_partial_stdout=True)
+                self.assertIs(caught.exception, exc)
+                self.assertEqual(caught.exception.stdout, '')
+                self.assertNotIn('at line', str(caught.exception))
+
     def test_wsrep_status_sql_has_no_backslash_and_uses_explicit_escape(self):
         from myflames import dbops
         self.assertNotIn('\\', m.WSREP_STATUS_SQL)

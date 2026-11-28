@@ -34,7 +34,7 @@ from .topology_group import MAX_CONCURRENCY, QUERY_SECONDS, REQUEST_SECONDS, _uu
 SCHEMA_VERSION = 'galera-peers-1.0'
 TAG = '/*myflames:cluster*/ '
 VARIABLE_NAMES = (
-    'version', 'version_comment', 'server_id', 'server_uuid', 'hostname', 'port',
+    'version', 'version_comment', 'server_id', 'server_uuid', 'server_uid', 'hostname', 'port',
     'wsrep_on', 'wsrep_provider', 'wsrep_node_name', 'wsrep_desync', 'pxc_maint_mode',
     'wsrep_cluster_address', 'wsrep_node_address', 'wsrep_node_incoming_address', 'report_host',
 )
@@ -240,7 +240,7 @@ def _unproved_packet(transport):
     if not separator or not prefix.endswith('\n'):
         raise _Mismatch()
     evidence = _pairs(_rows(prefix))
-    if set(evidence) - set(dbops._EVIDENCE_VARIABLES + ('wsrep_gcomm_uuid',)):
+    if set(evidence) - set(dbops._EVIDENCE_VARIABLES + dbops._EVIDENCE_STATUS):
         raise _Mismatch()
     variables, status = _split_sample(_pairs(_rows(body)))
     _agrees(evidence, variables, status)
@@ -578,7 +578,9 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
             else:
                 remaining = min(QUERY_SECONDS, deadline - time.monotonic())
                 with open_group_member(store, group_name, profile, guard,
-                                       {'query_timeout': remaining, 'connect_timeout': remaining}) as opened:
+                                       {'query_timeout': remaining, 'connect_timeout': remaining},
+                                       client_selection_hint={'engine': report.get('engine'),
+                                                              'version': report.get('server_version')}) as opened:
                     conn, options = opened
                     password = options.get('password')
                     retain_password(password)

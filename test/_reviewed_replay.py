@@ -108,12 +108,19 @@ def evidence_call(answer, marker, values, xml=False):
     try:
         output = answer()
     except ConnectorError as exc:
+        from myflames.reviewed_writes import failed_read_login
         code = dbops.error_code(str(exc))
         if not _RETAIN_PARTIAL_STDOUT.get() or code is None or 2000 <= code <= 2999:
+            raise
+        # A real-shaped login failure must never gain a statement location
+        # or a successful identity prefix from the historical replay adapter.
+        if isinstance(exc, PartialReadError) and failed_read_login(exc):
             raise
         message = re.sub(r'\bat line \d+:', 'at line 2:', str(exc))
         if not re.search(r'\bat line 2:', message):
             message = re.sub(r'(ERROR\s+\d+(?:\s+\([^)]*\))?):', r'\1 at line 2:', message)
+        if failed_read_login(PartialReadError(message, '')):
+            raise
         raise PartialReadError(message, evidence_output('', marker, values, xml)) from None
     return evidence_output(output, marker, values, xml)
 
