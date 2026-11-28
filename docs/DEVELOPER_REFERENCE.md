@@ -3545,7 +3545,9 @@ Before any reviewed tool starts, a pending Group consent refusal instead uses
 before the pending attempt and do not count as a reviewed tool starting.
 The clone owner joins its monitor before handling client errors, retaining
 both the client diagnostic and any monitor consent refusal as an unknown
-outcome. If the recipient was restarting, that refusal prevents another
+outcome only when the clone client may have started (`job.tool_started`).
+When the client's own guard refused before spawning, its refusal is raised
+unchanged and the row stays refused / changed. If the recipient was restarting, that refusal prevents another
 verification login; the failure retains `restarted` and `needs_restart`, says
 myflames could not log in again to verify it, and asks the user to check the
 recipient and restart it if it is down. Separate helper-login refusal rows

@@ -2240,6 +2240,31 @@ class LifecycleTests(unittest.TestCase):
         """P2: a completed dry run does not count as the reviewed dump tool."""
         self._shell_consent_refused_before_reviewed_tool('dump')
 
+    def test_shell_dry_run_startup_failure_keeps_tool_started(self):
+        """A reader failure after Popen cannot prove the dry-run child exited."""
+        plan = lc.prepare_dump(self.conn, CONNECTION, self.output, schemas=['app'], tools=self.tools)
+        audit = self.audit('dump')
+        child = mock.Mock(stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.BytesIO())
+        for pipe in (child.stdin, child.stdout, child.stderr):
+            self.addCleanup(pipe.close)
+        child.poll.return_value = None
+        with mock.patch.object(lc.subprocess, 'Popen', return_value=child) as spawned, \
+                mock.patch.object(lc.threading.Thread, 'start', side_effect=RuntimeError('Cannot start reader thread.')), \
+                mock.patch.object(audit, 'attempt', wraps=audit.attempt) as attempt:
+            job = lc.dump_job(CONNECTION, plan, True, plan['target'], audit,
+                              factory=lambda **kw: self.conn, start=False)
+            result = job.run()
+        spawned.assert_called_once()
+        child.wait.assert_not_called()
+        attempt.assert_not_called()
+        self.assertTrue(job.tool_started)
+        self.assertEqual((result['state'], result['result']['status']), ('failed', 'failed'))
+        self.assertEqual(result['error'], 'Cannot start reader thread.')
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual((owner['status'], owner['outcome']), ('error', 'error'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertTrue(audit.finished)
+
     def test_shell_restore_dry_run_does_not_make_lost_consent_unknown(self):
         """P2b: a completed dry run does not count as the reviewed restore tool."""
         self._shell_consent_refused_before_reviewed_tool('restore')
@@ -3366,6 +3391,116 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(audit.finished)
         for password in (PASSWORD, DONOR_PASSWORD):
             self.assertNotIn(password, json.dumps(owner) + json.dumps(result))
+
+    def test_clone_monitor_and_client_guard_refusals_before_spawn_stay_unsent(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        refused = threading.Event()
+        monitors, guards = [], []
+        client_error = ProfileReadError('The client group changed; nothing was sent.')
+
+        def progress(conn):
+            monitors.append(threading.current_thread())
+            refused.set()
+            raise ProfileReadError('The monitor group changed; nothing was sent.')
+
+        def guard():
+            guards.append(True)
+            if len(guards) == 2:
+                self.assertTrue(refused.wait(5), 'The monitor must refuse before the final client guard.')
+                raise client_error
+
+        options = dict(CONNECTION, _login_guard=guard)
+        with mock.patch.object(lc, 'clone_progress', side_effect=progress), \
+                mock.patch.object(lc.subprocess, 'Popen') as spawned:
+            job = lc.clone_job(donor_options, options, plan, True, plan['target'], audit,
+                               factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                               start=False, poll_interval=0.1)
+            result = job.run()
+        spawned.assert_not_called()
+        self.assertEqual(len(guards), 2)
+        self.assertEqual(len(monitors), 1)
+        self.assertFalse(monitors[0].is_alive())
+        self.assertFalse(job.tool_started)
+        self.assertEqual((result['state'], result['result']['status']), ('refused', 'refused'))
+        self.assertEqual(result['error'], str(client_error))
+        self.assertNotIn('restarted', result['result'])
+        self.assertNotIn('needs_restart', result['result'])
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual((owner['status'], owner['outcome']), ('refused', 'changed'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertEqual(owner['message'], str(client_error))
+        self.assertTrue(audit.finished)
+
+    def test_clone_monitor_refusal_preserves_client_control_flow_exceptions(self):
+        from myflames.connection_groups import ProfileReadError
+
+        for error in (SystemExit(7), KeyboardInterrupt()):
+            with self.subTest(exception=type(error).__name__):
+                donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+                donor, recipient = ReplayConnection(), self.target()
+                plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+                audit = self.audit('clone')
+                refused, monitors = threading.Event(), []
+
+                def progress(conn):
+                    monitors.append(threading.current_thread())
+                    refused.set()
+                    raise ProfileReadError('The monitor group changed; nothing was sent.')
+
+                def invoke(*args, **kwargs):
+                    self.assertTrue(refused.wait(5), 'The monitor must record a refusal before the client raises.')
+                    raise error
+
+                with mock.patch.object(lc, 'clone_progress', side_effect=progress), \
+                        mock.patch.object(lc, '_invoke', side_effect=invoke):
+                    job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                                       factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                                       start=False, poll_interval=0.1)
+                    with self.assertRaises(type(error)) as caught:
+                        if isinstance(error, KeyboardInterrupt):
+                            # LifecycleJob handles interrupts globally; the
+                            # clone work must still propagate the original.
+                            job.work(job)
+                        else:
+                            job.run()
+                self.assertIs(caught.exception, error)
+                self.assertEqual(len(monitors), 1)
+                self.assertFalse(monitors[0].is_alive())
+                self.assertTrue(audit.finished)
+
+    def test_clone_monitor_refusal_keeps_cancellation_classification(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        refused = threading.Event()
+
+        def progress(conn):
+            refused.set()
+            raise ProfileReadError('The monitor group changed; nothing was sent.')
+
+        def invoke(job, *args, **kwargs):
+            self.assertTrue(refused.wait(5), 'The monitor must record a refusal before cancellation.')
+            job.cancelled.set()
+            job.check_cancel()
+
+        with mock.patch.object(lc, 'clone_progress', side_effect=progress), \
+                mock.patch.object(lc, '_invoke', side_effect=invoke):
+            result = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                                  factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                                  start=False, poll_interval=0.1).run()
+        self.assertEqual((result['state'], result['result']['status']), ('cancelled', 'unknown'))
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'cancelled'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertTrue(audit.finished)
 
     def test_clone_monitor_refusal_keeps_client_error_and_restart_guidance(self):
         """P5 and client-error variant: join the monitor before deciding the failure."""

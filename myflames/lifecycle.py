@@ -2478,12 +2478,10 @@ def _write_job(operation, connection, plan, rebuild, action, confirmed, typed_ta
                 if identity['identity'] != plan.get('server', {}).get('identity'):
                     refuse('Server identity changed before preflight; nothing was sent.')
                 stack.enter_context(_RESERVATIONS.hold(job.id, _resources(plan, identity)))
-                try:
-                    fresh = rebuild(conn, job)
-                finally:
-                    # Re-planning can run a Shell dry run on this job. Its
-                    # process has exited and is not the reviewed write tool.
-                    job.tool_started = False
+                fresh = rebuild(conn, job)
+                # A completed re-plan's Shell dry run is not the reviewed
+                # write tool. On an exception its child may still be alive.
+                job.tool_started = False
                 if fresh['tool'] != plan.get('tool'):
                     refuse('The tool for this server changed since the review (Settings > Client tools or an installed '
                            'program changed). Review it again; nothing was run.')
@@ -3662,7 +3660,7 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
                                    redact=False, donor_address=donor_address) + ';\n'
             try:
                 _invoke(job, tool, recipient_connection, ['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered'] + list(dbops.WRITE_CLIENT_FLAGS), sql)
-            except BaseException as exc:
+            except Exception as exc:
                 if (not isinstance(exc, LifecycleError) or request.get('data_directory') or
                         job.cancelled.is_set() or not _restart_expected(exc)):
                     client_error = exc
@@ -3676,6 +3674,10 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
             thread.join()
         if monitor_refusals:
             from .connection_groups import ProfileReadError
+            if not job.tool_started and isinstance(client_error, (Refused, ProfileReadError)):
+                # The client's own guard proves this clone was never spawned.
+                # Preserve its refusal and any existing outcome metadata.
+                raise client_error
             message = str(monitor_refusals[0])
             if client_error is not None:
                 message = str(client_error) + ' ' + message
