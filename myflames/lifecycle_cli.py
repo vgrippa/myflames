@@ -204,7 +204,7 @@ def cmd_upgrade_check(argv):
     parser = _parser(
         'upgrade-check',
         'Check a MySQL server before an upgrade to --target-version. Uses MySQL Shell '
-        '(util.checkForServerUpgrade) when it is installed; otherwise, or with --no-shell, a partial '
+        '(util.check_for_server_upgrade) when it is installed; otherwise, or with --no-shell, a partial '
         'native subset that lists what it checked and never says an upgrade is safe. On MariaDB it prints '
         'the mariadb-upgrade guidance (run on the server host after the new binaries are installed).',
         'Reads only: needs PROCESS and SELECT (Shell), or SELECT on mysql.user and the information_schema '
@@ -436,8 +436,8 @@ def cmd_dump(argv):
     from . import lifecycle as lc
     parser = _parser(
         'dump',
-        'Dump a server into DIRECTORY (absent or empty) with MySQL Shell util.dumpSchemas/dumpTables/'
-        'dumpInstance when installed, else mysqldump (MySQL) or mariadb-dump (MariaDB). Writes '
+        'Dump a server into DIRECTORY (absent or empty) with MySQL Shell util.dump_schemas/dump_tables/'
+        'dump_instance when installed, else mysqldump (MySQL) or mariadb-dump (MariaDB). Writes '
         'myflames-manifest.json with every file\'s SHA-256 and exact row counts of small tables, which '
         'restore verifies.',
         'Shows the plan and asks before starting. The connection\'s write policy applies: a read-only '
@@ -477,7 +477,7 @@ def cmd_restore(argv):
     parser = _parser(
         'restore',
         'Restore DIRECTORY, a dump made by myflames dump, into the server. The manifest and every file\'s '
-        'SHA-256 are checked first; MySQL Shell dumps load with util.loadDump (needs local_infile=ON on the '
+        'SHA-256 are checked first; MySQL Shell dumps load with util.load_dump (needs local_infile=ON on the '
         'target), SQL dumps through the mysql or mariadb client on stdin. After it, myflames compares the '
         'objects and the exact row counts recorded at dump time.',
         'Restore runs DDL and DML and cannot be undone: you type the target to confirm. It refuses when the '

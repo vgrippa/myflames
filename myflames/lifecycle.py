@@ -143,27 +143,148 @@ _ERROR_WORDS = re.compile(r'error|unsupported|not found|not exist|denied|cannot|
                           re.I)
 
 
+_TRACEBACK_HEADER = re.compile(r'^Traceback \(most recent call last\):')
+_TRACEBACK_HEADER_REDACTED = re.compile(r'^(?:Traceback|.*\[redacted\].*)\s+\(most recent call last\):')
+_CHAIN_BANNER = re.compile(
+    r'^(?:During handling of the above exception, another exception occurred:'
+    r'|The above exception was the direct cause of the following exception:)\s*$'
+)
+_PY_FRAME = re.compile(r'^  File ".*", line \d+')
+_PY_FRAME_REDACTED = re.compile(r'^  (?:File|.*\[redacted\].*) ".*", (?:line|.*\[redacted\].*) \d+')
+_PY_EXCEPTION = re.compile(r'^[A-Za-z_][\w.]*(?::|\s*$)')
+_PY_EXCEPTION_REDACTED = re.compile(r'^(?:[A-Za-z_]|\[redacted\])(?:[\w.]|\[redacted\])*(?::|\s*$)')
+_NOTE_PREFIX = re.compile(r'(?:NOTE|WARNING|INFO):', re.I)
+_SHELL_ERROR_CODE = re.compile(
+    r'^(?:'
+    r'(?:(?:ERROR|mysqlsh\.(?:DBError|Error)):\s*)*'
+    r'(?:MySQL(?:\s+Shell)?|Shell)\s+Error\s+(?:\((\d{1,10})\)|(\d{1,10})(?:\s*\([A-Za-z0-9]{5}\))?):'
+    r'|ERROR:\s*(?:Error\s+)?(\d{3,5})(?:\s*\([A-Za-z0-9]{5}\))?:'
+    r'|ERROR:\s*MYSQLSH\s+(\d{1,10}):'
+    r')'
+)
+
+
+def _has_surrogate(value):
+    return isinstance(value, str) and any('\ud800' <= char <= '\udfff' for char in value)
+
+
 def strip_ansi(text):
     """Drop terminal colour codes that MySQL Shell writes even to a pipe."""
     return _ANSI.sub('', text or '')
 
 
-def tool_error_line(stderr):
+def _has_python_traceback(text):
+    return any(_TRACEBACK_HEADER.match(line) or _PY_FRAME.match(line) for line in text.splitlines())
+
+
+def _strip_stdin_location(line):
+    """Drop Shell's trailing ' at STDIN:N' position in linear time."""
+    trimmed = line.rstrip()
+    end = len(trimmed)
+    pos = end
+    while pos > 0 and '0' <= trimmed[pos - 1] <= '9':
+        pos -= 1
+    if pos < end and trimmed.endswith('at STDIN:', 0, pos):
+        prefix_end = pos - len('at STDIN:')
+        if prefix_end > 0 and trimmed[prefix_end - 1].isspace():
+            return trimmed[:prefix_end].rstrip()
+    return line
+
+
+def _pick_error_line(lines, redacted=False):
+    tb_pat = _TRACEBACK_HEADER_REDACTED if redacted else _TRACEBACK_HEADER
+    frame_pat = _PY_FRAME_REDACTED if redacted else _PY_FRAME
+    exc_pat = _PY_EXCEPTION_REDACTED if redacted else _PY_EXCEPTION
+    tracebacks = [index for index, line in enumerate(lines) if tb_pat.match(line)]
+    frames = [index for index, line in enumerate(lines) if frame_pat.match(line)]
+    start = None
+    if tracebacks:
+        start = tracebacks[-1] + 1
+        # A chained exception ending in a headerless SyntaxError places a File
+        # frame after the chaining banner without a new Traceback header.
+        chains = [index for index, line in enumerate(lines) if index > tracebacks[-1] and _CHAIN_BANNER.match(line)]
+        if chains:
+            later_frames = [index for index in frames if index > chains[-1]]
+            if later_frames:
+                start = later_frames[-1] + 1
+    elif frames:
+        # SyntaxError / IndentationError at parse time omit the Traceback
+        # header and begin with indented File/source/caret lines.
+        start = frames[-1] + 1
+    if start is not None:
+        # Chained exceptions end in the last traceback. Its first unindented
+        # exception summary wins (name alone when it has no message); later
+        # lines such as "Details:" belong to the same exception body.
+        for index in range(start, len(lines)):
+            raw = lines[index]
+            if exc_pat.match(raw) and not _NOTE_PREFIX.match(raw):
+                return index, True
+    candidates = []
+    for index, raw in enumerate(lines):
+        line = _strip_stdin_location(raw).strip()
+        if line and not _NOTE_PREFIX.match(line):
+            candidates.append((index, line))
+    for index, line in candidates:
+        if _ERROR_WORDS.search(' '.join(line.split())):
+            return index, False
+    return (candidates[0][0], False) if candidates else (None, False)
+
+
+def tool_error_line(stderr, passwords=()):
     """The one meaningful line of a failed tool's stderr.
 
-    Colour codes are removed, NOTE and WARNING lines and Shell's trailing
-    "at STDIN:2" position are dropped, and the first line that reads like an
-    error wins (else the first remaining line). Empty output stays empty.
+    Colour codes are removed and CRLF is normalized, then the whole stderr
+    text is redacted before splitting lines or collapsing whitespace so
+    passwords with boundary spaces, tabs or line breaks never survive.
+    NOTE and WARNING lines and Shell's trailing "at STDIN:2" position are
+    dropped. Python tracebacks (including colon-less exceptions such as
+    KeyboardInterrupt and headerless SyntaxError) use the final exception
+    summary, never a source frame or earlier chained exception. Otherwise the
+    first error line wins (else the first remaining line).
     """
-    lines = []
-    for raw in strip_ansi(stderr).splitlines():
-        line = re.sub(r'\s+at STDIN:\d+\s*$', '', ' '.join(raw.split()))
-        if line and not re.match(r'(?:NOTE|WARNING|INFO):', line, re.I):
-            lines.append(line)
-    for line in lines:
-        if _ERROR_WORDS.search(line):
-            return line
-    return lines[0] if lines else ''
+    normalized = (stderr or '').replace('\r\n', '\n')
+    raw_text = strip_ansi(normalized)
+    # Redact before and after removing ANSI codes: a password may contain them.
+    redacted_text = _safe(strip_ansi(_safe(normalized, passwords)), passwords)
+    raw_lines = raw_text.splitlines()
+    redacted_lines = redacted_text.splitlines()
+    if len(raw_lines) == len(redacted_lines):
+        index, is_python = _pick_error_line(raw_lines, redacted=False)
+    else:
+        index, is_python = _pick_error_line(redacted_lines, redacted=True)
+    if index is None:
+        return ''
+    line = redacted_lines[index]
+    if not is_python:
+        line = _strip_stdin_location(line)
+    return ' '.join(line.split())
+
+
+def _extract_error_code(line):
+    match = _SHELL_ERROR_CODE.match(line)
+    if match:
+        return int(next(group for group in match.groups() if group is not None))
+    return dbops.error_code(line)
+
+
+def _tool_error_code(stderr, marker_seen=False):
+    """Read MySQL/Shell error codes before redacting the displayed message."""
+    # Covers Shell Python exception summaries (parenthesized codes), Shell
+    # connection-setup and CLI forms (ERROR: MySQL Error N (STATE): / MySQL
+    # Error N (STATE): / ERROR: ...), and classic clients (ERROR N (STATE)).
+    text = strip_ansi(stderr).replace('\r\n', '\n')
+    code = _extract_error_code(tool_error_line(text))
+    if code is not None:
+        return code
+    if _has_python_traceback(text) or marker_seen:
+        return None
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped and not _NOTE_PREFIX.match(stripped):
+            code = _extract_error_code(stripped)
+            if code is not None:
+                return code
+    return None
 
 
 def shell_version_gap(tool, server_version):
@@ -198,19 +319,82 @@ def _clean_env(home, shell=False):
               'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TEMP', 'TMP') if key in os.environ}
     result.update(HOME=home, USERPROFILE=home, MYSQLSH_USER_CONFIG_HOME=home)
     if shell:
-        result['OPENSSL_CONF'] = os.devnull
+        result.update(OPENSSL_CONF=os.devnull, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
     return result
 
 
+def _option_file_escape(value):
+    """Escape a value as _credential_file writes it in a MySQL option file."""
+    text = str(value).replace('\\', '\\\\').replace('"', '\\"')
+    for char, escaped in (('\n', '\\n'), ('\r', '\\r'), ('\t', '\\t'), ('\b', '\\b')):
+        text = text.replace(char, escaped)
+    return text
+
+
+def _password_variants(password):
+    """All literal and escaped forms of *password* that tools or Python may echo."""
+    # Never call _shell_literal here: redaction must not raise on unusual input.
+    json_utf8 = json.dumps(password, ensure_ascii=False)[1:-1]
+    shell_py = json_utf8.encode('ascii', 'backslashreplace').decode('ascii')
+    opt = _option_file_escape(password)
+    opt_sq = opt.replace("'", "\\'")
+    opt_ctrl = opt.replace('\f', '\\f').replace('\x07', '\\x07')
+    opt_ctrl_sq = opt_sq.replace('\f', '\\f').replace('\x07', '\\x07')
+    opt_bell = opt.replace('\f', '\\f').replace('\x07', '\\a')
+    opt_bell_sq = opt_sq.replace('\f', '\\f').replace('\x07', '\\a')
+    py_repr = repr(password)[1:-1]
+    py_ascii = ascii(password)[1:-1]
+    py_repr_alt = (py_repr.replace("'", "\\'") if "'" in password and '"' not in password else
+                   py_repr.replace('"', '\\"') if '"' in password and "'" not in password else py_repr)
+    py_ascii_alt = (py_ascii.replace("'", "\\'") if "'" in password and '"' not in password else
+                    py_ascii.replace('"', '\\"') if '"' in password and "'" not in password else py_ascii)
+    return {
+        password,
+        json.dumps(password)[1:-1],
+        json_utf8,
+        shell_py,
+        py_repr,
+        py_repr_alt,
+        py_ascii,
+        py_ascii_alt,
+        opt,
+        opt_sq,
+        opt_ctrl,
+        opt_ctrl_sq,
+        opt_bell,
+        opt_bell_sq,
+    }
+
+
 def _safe(value, passwords=()):
-    value = dbops.redact_value(value)
-    # Remove longer secrets first when one password contains the other. Tools
-    # may echo a JSON/option-file escaped value instead of the raw password.
-    variants = {variant for password in passwords if isinstance(password, str) and password
-                for variant in (password, json.dumps(password)[1:-1])}
-    for password in sorted(variants, key=len, reverse=True):
-        value = dbops.redact_value(value, password)
-    return value
+    # Replace the known passwords first, in every form a tool may echo (raw,
+    # with ANSI codes removed, JSON, Python repr()/ascii() or option-file
+    # escaped, SQL-quoted), longest first; generic patterns run afterwards so
+    # they cannot cut a known password into fragments that no longer match.
+    variants = set()
+    for password in passwords:
+        if not (isinstance(password, str) and password):
+            continue
+        forms = {password}
+        if '\r\n' in password:
+            forms.add(password.replace('\r\n', '\n'))
+        for form in list(forms):
+            stripped = strip_ansi(form)
+            if stripped:
+                forms.add(stripped)
+        for form in forms:
+            for variant in _password_variants(form):
+                variants.update((variant, variant.replace("'", "''"),
+                                 variant.replace('\\', '\\\\').replace("'", "\\'"),
+                                 variant.replace('"', '""')))
+    ordered = [variant for variant in sorted(variants, key=len, reverse=True) if variant]
+    if isinstance(value, str):
+        for variant in ordered:
+            value = value.replace(variant, dbops.REDACTED)
+        return dbops.redact_value(value)
+    for variant in ordered:
+        value = dbops.redact_value(value, variant)
+    return dbops.redact_value(value)
 
 
 def _report_safe(value, passwords=(), field=''):
@@ -451,7 +635,8 @@ def _credentials(connection, tool):
         # mysqlsh selects transport from the last socket/port option. Do not
         # let the default port override an explicitly reviewed socket.
         options.pop('port', None)
-    shell = tool.get('name') == 'mysqlsh'
+    shell = (tool.get('name') == 'mysqlsh' or
+             os.path.basename(tool.get('path') or '').lower() in ('mysqlsh', 'mysqlsh.exe'))
     with contextlib.ExitStack() as stack:
         if options.get('ssh_host'):
             # The tool connects to the SSH tunnel's local end, held while it runs.
@@ -478,15 +663,21 @@ def _credential_file(options, tool, shell):
                 # because a port read from my.cnf does not force TCP.
                 if not shell:
                     handle.write('protocol=%s\n' % ('SOCKET' if options.get('socket') else 'TCP'))
+                wrote_password = False
                 for key, value in options.items():
-                    if key == 'database':
+                    if value is None or key == 'database':
                         continue  # database is a client argument, not a shared tool option
                     if key in MySQLConnection._SSL_KEYS or (shell and key in ('ssl_capath', 'ssl_crl', 'ssl_crlpath')):
                         continue
-                    text = str(value).replace('\\', '\\\\').replace('"', '\\"')
-                    for char, escaped in (('\n', '\\n'), ('\r', '\\r'), ('\t', '\\t'), ('\b', '\\b')):
-                        text = text.replace(char, escaped)
+                    if key == 'password':
+                        wrote_password = True
+                    text = _option_file_escape(value)
                     handle.write('%s="%s"\n' % (key.replace('_', '-'), text))
+                if shell and not wrote_password:
+                    # Without an explicit password line, mysqlsh invokes the
+                    # system credential helper and prompts on stdin, consuming
+                    # script lines for passwordless accounts.
+                    handle.write('password=""\n')
                 from .connector import client_tls_options
                 tls_options = (_shell_tls_options(options, home) if shell else
                                client_tls_options(options, tool.get('engine')))
@@ -898,6 +1089,14 @@ class ToolGroups(object):
             self._publish()
 
 
+def _require_shell_python_mode(argv):
+    """Refuse a MySQL Shell lifecycle argv that lacks --py before any separator."""
+    rest = list(argv[1:])
+    mode_args = rest[:rest.index('--')] if '--' in rest else rest
+    if '--py' not in mode_args or any(flag in mode_args for flag in ('--js', '--javascript', '--sql', '--sqlc', '--sqlx')):
+        raise LifecycleError('MySQL Shell lifecycle invocations must pass --py; refusing to start.')
+
+
 class LifecycleJob(object):
     """LiveJob-style owner of one operation, child process group and bounded log.
 
@@ -935,6 +1134,7 @@ class LifecycleJob(object):
         self.connection_id = None
         self.thread = None
         self.marker = 'myflames_job_' + self.id + ':'
+        self._run_marker_seen = False
         self._started = False
         self.cancel_error = ''
         #: What a failure or cancel may leave behind; the operation sets it.
@@ -963,6 +1163,7 @@ class LifecycleJob(object):
         if stream in ('stdout', 'status') and re.fullmatch(re.escape(self.marker) + r'[0-9]+', raw):
             with self.lock:
                 self.connection_id = int(raw[len(self.marker):])
+                self._run_marker_seen = True
                 if self.restore_started_state is not None:
                     self.partial_state = self.restore_started_state
             if self.cancelled.is_set():
@@ -1020,7 +1221,7 @@ class LifecycleJob(object):
             self.result = _report_safe(self.work(self), self.passwords)
             self.state = 'cancelled' if self.cancelled.is_set() else 'done'
         except (Exception, KeyboardInterrupt) as exc:
-            code = getattr(exc, 'server_error_code', None) or dbops.error_code(str(exc))
+            code = exc.server_error_code if hasattr(exc, 'server_error_code') else dbops.error_code(str(exc))
             self.error = _safe(str(exc), self.passwords)
             from .connection_groups import ProfileReadError
             refused = isinstance(exc, (Refused, ProfileReadError))
@@ -1033,7 +1234,7 @@ class LifecycleJob(object):
                 _verification('operation', 'not_checked', self.error)],
                            'partial_state': self.partial_state, 'cancel_error': self.cancel_error}
             self.result['failure_category'] = (
-                'operation' if self.cancelled.is_set() or refused else
+                'operation' if self.cancelled.is_set() or refused or getattr(exc, 'marker_seen', False) else
                 'connection' if code in (1045, 2002, 2003, 2005, 2006, 2013, 2026) else
                 'input' if isinstance(exc, (ValueError, TypeError, OSError)) else 'operation')
         finally:
@@ -1144,21 +1345,31 @@ class LifecycleJob(object):
         Shell scripts containing secrets go only to stdin, on a writer thread.
         """
         self.check_cancel()
+        with self.lock:
+            self._run_marker_seen = False
+        marker_seen = False
         def spawn():
             from .connector import checked_program, checked_shell_program, bundled_client_dir, _same_dir
             bundle = bundled_client_dir()
-            if os.path.basename(argv[0]).lower() in ('mysqlsh', 'mysqlsh.exe'):
+            is_shell = os.path.basename(argv[0]).lower() in ('mysqlsh', 'mysqlsh.exe')
+            if is_shell:
                 binary = checked_shell_program(argv[0])
-                child_env = dict(env, OPENSSL_CONF=os.devnull)
+                child_env = dict(env, OPENSSL_CONF=os.devnull, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
             else:
                 binary = checked_program(argv[0], bundled=bool(bundle and _same_dir(
                     os.path.dirname(os.path.realpath(argv[0])), bundle)))
                 child_env = env
+                if os.path.basename(binary).lower() in ('mysqlsh', 'mysqlsh.exe'):
+                    is_shell = True
+                    binary = checked_shell_program(argv[0])
+                    child_env = dict(env, OPENSSL_CONF=os.devnull, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
             command = [binary] + list(argv[1:])
             _check_profile_policy(self)
             guard = login_guard or self.connection.get('_login_guard')
             if guard is not None:
                 guard()  # Last check before a tool may open its own sessions.
+            if is_shell:
+                _require_shell_python_mode(command)
             return subprocess.Popen(command, stdin=input_file if input_file else subprocess.PIPE,
                                     stdout=output_file if output_file else subprocess.PIPE,
                                     stderr=subprocess.PIPE, env=child_env, start_new_session=os.name == 'posix')
@@ -1271,6 +1482,7 @@ class LifecycleJob(object):
             if writer:
                 writer.join(3)
             with self.lock:
+                marker_seen = self._run_marker_seen
                 self.process, self.connection_id = None, None
             if groups is not None:
                 groups.settle(proc.pid)
@@ -1279,12 +1491,14 @@ class LifecycleJob(object):
         self.check_cancel()
         from .connector import _client_text
         stdout = _client_text(captured['stdout'])
-        stderr = captured['stderr'].decode('utf-8', 'replace')
+        stderr = _client_text(captured['stderr']).replace('\r\n', '\n')
         if overflow.is_set():
             raise LifecycleError('Tool output exceeded the 16 MiB capture limit.')
         if proc.returncode:
-            error = LifecycleError('Tool exited %d: %s' % (proc.returncode, _safe(tool_error_line(stderr) or strip_ansi(stderr)[-4000:], self.passwords)))
-            error.server_error_code = dbops.error_code(stderr)
+            detail = tool_error_line(stderr, self.passwords) or _safe(strip_ansi(_safe(stderr, self.passwords)), self.passwords)[-4000:]
+            error = LifecycleError('Tool exited %d: %s' % (proc.returncode, detail))
+            error.marker_seen = marker_seen
+            error.server_error_code = _tool_error_code(stderr, marker_seen=marker_seen)
             raise error
         return stdout, stderr
 
@@ -1298,6 +1512,9 @@ def _invoke(job, tool, connection, args, script=None, **kwargs):
                 os.path.basename(tool['path']).lower() in ('mysqlsh', 'mysqlsh.exe')):
             argv[0] = checked_shell_program(tool['path'], tool.get('realpath'))
             argv += _shell_plugin_flags(tool)
+            before_sep = args[:args.index('--')] if '--' in args else args
+            if '--no-wizard' not in before_sep:
+                argv.append('--no-wizard')
         else:
             argv[0] = checked_program(tool['path'], tool.get('realpath'), bundled=bool(
                 bundle and _same_dir(os.path.dirname(os.path.realpath(tool['path'])), bundle)))
@@ -1306,10 +1523,32 @@ def _invoke(job, tool, connection, args, script=None, **kwargs):
         return job.process_tool(argv + args, env, input_data=script, **kwargs)
 
 
+def _shell_literal(value):
+    """Encode script arguments as Python data, including Windows paths."""
+    if isinstance(value, str):
+        if _has_surrogate(value):
+            raise ValueError('MySQL Shell script values must be valid UTF-8 text (contains an undecodable character).')
+        # JSON quotes controls and backslashes. Escape Unicode as Python
+        # source afterwards: JSON's ASCII surrogate pairs would split an
+        # astral character into two code points in a Python string literal.
+        return json.dumps(value, ensure_ascii=False).encode('ascii', 'backslashreplace').decode('ascii')
+    if isinstance(value, dict):
+        return '{' + ', '.join('%s: %s' % (_shell_literal(key), _shell_literal(item))
+                               for key, item in value.items()) + '}'
+    if isinstance(value, (list, tuple)):
+        return '[' + ', '.join(_shell_literal(item) for item in value) + ']'
+    if value is None or isinstance(value, (bool, int)):
+        return repr(value)
+    raise TypeError('Unsupported MySQL Shell script value: ' + type(value).__name__)
+
+
 def _shell_script(job, expression):
-    # mysqlsh's JavaScript print() adds no line break: without one the marker
-    # runs into the tool's next output and the session id is never read.
-    return 'print(%s + session.getConnectionId() + "\\n");\n%s;\n' % (json.dumps(job.marker), expression)
+    # Python print ends and flushes the marker line before the utility runs,
+    # so cancellation can identify this session while the operation is busy.
+    # ClassicSession gained get_connection_id() only in Shell 9.0.0; reading
+    # CONNECTION_ID() over SQL works on Shell 8.0, 8.4 and 9.x.
+    return 'print(%s + str(session.run_sql("SELECT CONNECTION_ID()").fetch_one()[0]), flush=True)\n%s\n' % (
+        _shell_literal(job.marker), expression)
 
 
 def parse_upgrade_json(text):
@@ -1532,10 +1771,13 @@ def upgrade_check(conn, target_version, connection=None, tools=None, config_path
                                                   shell_version[1]))
         if connection is None:
             raise ValueError('Connection options are required to invoke MySQL Shell.')
-        args = ['--js', '--', 'util', 'check-for-server-upgrade',
+        args = ['--py', '--', 'util', 'check-for-server-upgrade',
                 '--target-version=' + report['target_version'], '--output-format=JSON']
         if config_path:
-            args.append('--config-path=' + os.path.abspath(config_path))
+            resolved_config = os.path.abspath(os.fspath(config_path))
+            if _has_surrogate(resolved_config):
+                raise ValueError('Config path must be valid UTF-8 text (contains an undecodable character).')
+            args.append('--config-path=' + resolved_config)
         runner = job or LifecycleJob('upgrade_check', lambda job: None, connection)
         stdout, unused = _invoke(runner, dict(shell, name='mysqlsh'), connection, args, timeout=timeout)
         report.update(parse_upgrade_json(stdout))
@@ -1559,6 +1801,8 @@ def _absolute(path):
     path = os.path.abspath(os.path.expanduser(os.fspath(path)))
     if any(c in path for c in '\x00\n\r'):
         raise ValueError('Invalid directory path.')
+    if _has_surrogate(path):
+        raise ValueError('Directory path must be valid UTF-8 text (contains an undecodable character).')
     return path
 
 
@@ -1570,7 +1814,10 @@ def _output_path(path):
     not be a link (_empty_directory).
     """
     path = _absolute(path)
-    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    resolved = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    if _has_surrogate(resolved):
+        raise ValueError('Directory path must be valid UTF-8 text (contains an undecodable character).')
+    return resolved
 
 
 def default_dump_parent():
@@ -1624,6 +1871,8 @@ def _names(values, label):
     for value in values or ():
         if not isinstance(value, str) or not value or len(value) > 64 or any(c in value for c in '\x00\n\r'):
             raise ValueError('Invalid ' + label)
+        if _has_surrogate(value):
+            raise ValueError('Invalid %s: must be valid UTF-8 text (contains an undecodable character).' % label)
         if value.startswith('-'):
             raise ValueError(label + ' cannot begin with an option prefix for external tools.')
         if value not in result:
@@ -1775,14 +2024,15 @@ def _samples(conn, catalog, limit=3, max_bytes=1024 * 1024, seconds=5, job=None)
 def _shell_dump_expression(request, dry_run=False):
     opts = {'threads': request['threads'], 'consistent': True, 'showProgress': True, 'dryRun': dry_run}
     opts.update(dump_options.shell_options(request.get('options', {})))
-    directory = json.dumps(request['directory'])
+    directory = _shell_literal(request['directory'])
     schemas, tables = request['schemas'], request['tables']
     if tables:
-        return 'util.dumpTables(%s,%s,%s,%s)' % (json.dumps(schemas[0]), json.dumps(tables), directory, json.dumps(opts))
+        return 'util.dump_tables(%s,%s,%s,%s)' % (
+            _shell_literal(schemas[0]), _shell_literal(tables), directory, _shell_literal(opts))
     if schemas:
-        return 'util.dumpSchemas(%s,%s,%s)' % (json.dumps(schemas), directory, json.dumps(opts))
+        return 'util.dump_schemas(%s,%s,%s)' % (_shell_literal(schemas), directory, _shell_literal(opts))
     opts['users'] = False  # account dumps can include credential hashes; explicit scope in manifest
-    return 'util.dumpInstance(%s,%s)' % (directory, json.dumps(opts))
+    return 'util.dump_instance(%s,%s)' % (directory, _shell_literal(opts))
 
 
 def prepare_dump(conn, connection, directory, schemas=None, tables=None, threads=4, tools=None, prefer_shell=True,
@@ -1855,7 +2105,7 @@ def prepare_dump(conn, connection, directory, schemas=None, tables=None, threads
         # Never give an unconfirmed tool the user's requested destination.
         with tempfile.TemporaryDirectory(prefix='myflames-dry-run-') as scratch:
             dry_request = dict(request, directory=os.path.join(scratch, 'dump'))
-            _invoke(runner, tool, connection, ['--js'],
+            _invoke(runner, tool, connection, ['--py'],
                     _shell_script(runner, _shell_dump_expression(dry_request, True)), timeout=120)
         checks.append(_verification('dry_run', 'passed', 'MySQL Shell dryRun completed.'))
         commands = [_shell_dump_expression(request)]
@@ -1926,7 +2176,8 @@ def _dump_args(request, tool):
 def _manifest_path(path):
     """Portable relative manifest name; never interpret drives or traversal."""
     if (not isinstance(path, str) or not path or '\\' in path or ':' in path or
-            any(c in path for c in '\x00\r\n') or any(p in ('', '.', '..') for p in path.split('/'))):
+            any(c in path for c in '\x00\r\n') or _has_surrogate(path) or
+            any(p in ('', '.', '..') for p in path.split('/'))):
         raise Refused('Backup contains an unsafe relative file path.')
     return path.split('/')
 
@@ -2323,7 +2574,7 @@ def _perform_dump(job, conn, plan, connection):
             samples = _samples(conn, catalog, job=job)
         if tool['name'] == 'mysqlsh':
             job.step('Dumping with MySQL Shell.')
-            _invoke(job, tool, connection, ['--js'], _shell_script(job, _shell_dump_expression(request)))
+            _invoke(job, tool, connection, ['--py'], _shell_script(job, _shell_dump_expression(request)))
         else:
             estimate = None if structure_only else _dump_size_estimate(
                 conn, plan['server'], catalog, request['schemas'], request['tables'], include_system)
@@ -2652,6 +2903,8 @@ def _restore_input(directory, job=None, verify=True):
         raise Refused('Choose a dump folder containing myflames-manifest.json.')
     try:
         directory = os.path.realpath(_absolute(directory))
+        if _has_surrogate(directory):
+            raise ValueError('Directory path must be valid UTF-8 text (contains an undecodable character).')
         manifest = read_manifest(directory, job) if verify else _read_manifest_value(directory)
     except Refused as exc:
         raise Refused(str(exc) + ' Choose a completed dump folder.') from None
@@ -2752,6 +3005,8 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
     server = read_server(conn, connection)
     directory, manifest = _restore_input(directory, job)
     staging_directory = os.path.realpath(_absolute(staging_directory or tempfile.gettempdir()))
+    if _has_surrogate(staging_directory):
+        raise ValueError('Restore staging directory path must be valid UTF-8 text (contains an undecodable character).')
     if not os.path.isdir(staging_directory):
         raise ValueError('Restore staging directory must exist.')
     try:
@@ -2793,7 +3048,7 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
         if server['engine'] != 'mysql' or version_tuple(server['version']) < (5, 7, 0):
             checks.append(_verification('load_target', 'failed', 'Shell loads are offered only for MySQL >=5.7; MariaDB is untested.'))
         checks.append(_verification('local_infile', 'passed' if server['variables'].get('local_infile', '').upper() in ('ON', '1') else 'failed',
-                                    'loadDump requires local_infile=ON. No SET GLOBAL is sent automatically.'))
+                                    'load_dump requires local_infile=ON. No SET GLOBAL is sent automatically.'))
     else:
         tool = _load_tool(tools, server['engine'])
         if existing_objects == 'ignore':
@@ -2862,9 +3117,9 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
         runner = job or LifecycleJob('restore_dry_run', lambda job: None, connection)
         with tempfile.TemporaryDirectory(prefix='myflames-dry-run-') as scratch:
             dry_request = dict(request, progress_file=os.path.join(scratch, 'progress.json'))
-            _invoke(runner, tool, connection, ['--js'],
+            _invoke(runner, tool, connection, ['--py'],
                     _shell_script(runner, _load_expression(dry_request, True)), timeout=120)
-        checks.append(_verification('dry_run', 'passed', 'MySQL Shell loadDump dryRun completed.'))
+        checks.append(_verification('dry_run', 'passed', 'MySQL Shell load_dump dryRun completed.'))
     plan = _plan('restore', server, connection, request, tool, target, commands, checks, warnings,
                  binding_extra={'manifest': _hash(manifest), 'create_database': create_database, 'sql_scan': sql_scan})
     plan.update(manifest=manifest, manifest_hash=_hash(manifest),
@@ -2882,7 +3137,7 @@ def _load_expression(request, dry_run=False):
         options['ignoreExistingObjects' if request['existing_objects'] == 'ignore' else 'dropExistingObjects'] = True
     if request.get('schema'):
         options['schema'] = request['schema']
-    return 'util.loadDump(%s,%s)' % (json.dumps(request['directory']), json.dumps(options))
+    return 'util.load_dump(%s,%s)' % (_shell_literal(request['directory']), _shell_literal(options))
 
 
 def _sql_load_args(request):
@@ -2926,7 +3181,7 @@ def restore_job(connection, plan, confirmed=False, typed_target=None, audit=None
                 _check_reviewed_manifest(request['directory'], fresh['manifest_hash'], job)
                 staged_request = dict(request, directory=staged)
                 job.step('Loading with MySQL Shell.')
-                _invoke(job, tool, connection, ['--js'], _shell_script(job, _load_expression(staged_request)))
+                _invoke(job, tool, connection, ['--py'], _shell_script(job, _load_expression(staged_request)))
         else:
             args = _sql_load_args(request)
             # An stdin prefix prints the actual executing session id before
