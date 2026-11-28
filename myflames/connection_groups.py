@@ -122,6 +122,29 @@ def members(profiles, current):
             and p.get('id') != current.get('id') and p.get('group') == group]
 
 
+def read_group_members(store, group_name, active_member_profile_id,
+                       expected_current, expected_generation, read_name='topology'):
+    """Validate a whole-group read against the endpoint's consent snapshot.
+
+    This only reads saved profiles. Callers still use ``open_group_member``
+    and an active-member guard to recheck consent at every client login.
+    Keep Topology's existing refusals; another reader may name its read.
+    """
+    from .workspace_store import _same_endpoint
+    group_name = validate_group(group_name)
+    profiles = [p for p in store.list('profile') if isinstance(p, dict) and isinstance(p.get('id'), str)]
+    members = [p for p in profiles if group_name and p.get('group') == group_name]
+    active = next((p for p in members if p['id'] == active_member_profile_id), None)
+    if (active is None or not isinstance(expected_current, dict) or
+            not isinstance(expected_generation, str) or not expected_generation or
+            not _same_endpoint(active, expected_current) or
+            any(p.get('group_generation') != expected_generation for p in members)):
+        raise ValueError('This saved connection is outside the current connection group.')
+    if len(members) > GROUP_MAX_MEMBERS:
+        raise ValueError('A %s read supports at most 16 saved group members.' % read_name)
+    return group_name, profiles, members, active
+
+
 def safe_problem(exc):
     """Never copy a client error: it can contain SQL, credentials or server text."""
     text = str(exc).lower()

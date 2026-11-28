@@ -1,0 +1,16 @@
+[System] [MY-010116] [Server] /usr/sbin/mysqld (mysqld 8.4) starting as process 42
+[Note] [MY-000000] [WSREP] Recovered position: 5f09dce9-e401-11f1-8370-8b870225b6fc:125
+[System] [MY-000000] [Server] MySQL Server: Closing Connections - start.
+[System] [MY-000000] [Server] MySQL Server: Closing Connections - end.
+[Note] [MY-000000] [InnoDB] FTS optimize thread exiting.
+[Note] [MY-000000] [Server] Binlog end
+[System] [MY-000000] [Server] MySQL Server: Plugins Shutdown - start.
+[Note] [MY-000000] [Server] Shutting down plugin 'InnoDB'
+[Note] [MY-000000] [InnoDB] Starting shutdown...
+[Note] [MY-000000] [InnoDB] Shutdown completed; log sequence number 199249
+[Note] [MY-000000] [Server] Shutting down plugin 'CSV'
+[System] [MY-000000] [Server] MySQL Server: Plugins Shutdown - end.
+[System] [MY-000000] [Server] MySQL Server: Components Shutdown - start.
+[System] [MY-000000] [Server] MySQL Server: Components Shutdown - end (with return value = 0).
+[System] [MY-010910] [Server] /usr/sbin/mysqld: Shutdown complete (mysqld 8.4)  PXC.
+[System] [MY-015016] [Server] MySQL Server - end.
