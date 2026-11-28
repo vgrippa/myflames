@@ -407,10 +407,12 @@ class GuardTests(unittest.TestCase):
                                  ('unknown', 'timeout' if 'timed out' in error else 'no_reply'))
 
     def test_shell_errors_report_only_visible_partial_changes(self):
-        for error in ('ERROR 2013 (HY000): Lost connection', 'RuntimeError: AdminAPI operation failed',
-                      'ERROR 1290 at line 2: mysqlsh.DBError: MySQL Error (1290): Server is read only',
-                      'ERROR 51153 at line 2: mysqlsh.Error: Shell Error (51153): Errant transactions',
-                      'ERROR 1045 at line 2: mysqlsh.DBError: MySQL Error (1045): Member access denied'):
+        for error, outcome in (
+                ('ERROR 2013 (HY000): Lost connection', 'no_reply'),
+                ('RuntimeError: AdminAPI operation failed', 'no_reply'),
+                ('ERROR 1290 at line 2: mysqlsh.DBError: MySQL Error (1290): Server is read only', 'error'),
+                ('ERROR 51153 at line 2: mysqlsh.Error: Shell Error (51153): Errant transactions', 'error'),
+                ('ERROR 1045 at line 2: mysqlsh.DBError: MySQL Error (1045): Member access denied', 'error')):
             for observed in ('changed', 'unchanged', 'unreadable'):
                 with self.subTest(error=error, observed=observed):
                     plan = self.plan()
@@ -433,7 +435,7 @@ class GuardTests(unittest.TestCase):
                     self.assertEqual(progress.snapshot()['status'], expected)
                     record = next(r for r in self.records() if r['id'] == out['audit_id'])
                     self.assertEqual((record['status'], record['outcome']),
-                                     ('error', 'partial') if expected == 'partial' else ('unknown', 'no_reply'))
+                                     ('error', 'partial') if expected == 'partial' else ('unknown', outcome))
 
     def test_non_mismatch_packet_errors_are_statement_failures(self):
         for code, message in [(1142, "SELECT command denied to user 'monitor' for table 'global_status'"),

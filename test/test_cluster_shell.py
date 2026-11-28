@@ -1582,7 +1582,7 @@ class Endpoints(Home):
         self.assertIn('unknown', result['message'])
         (record,) = dbops.audit_report(self.workspace.store)['records']
         self.assertEqual(record['message'], result['message'])
-        self.assertEqual((record['status'], record['outcome']), ('unknown', 'no_reply'))
+        self.assertEqual((record['status'], record['outcome']), ('unknown', 'error'))
 
     def test_shell_numeric_errors_do_not_certify_internal_preconditions(self):
         cases = (('ic-8.4-clusterset-primary', 'set_primary_cluster:drcluster', 'local'),
@@ -3123,6 +3123,7 @@ sys.exit(exit_code)
 
     def test_coded_and_ambiguous_errors_after_guard_use_one_verification_read(self):
         from myflames import reviewed_writes
+        from myflames.workspace_store import WorkspaceStore
         uuid = '11111111-2222-3333-4444-555555555555'
         plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
                 'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
@@ -3145,25 +3146,47 @@ sys.exit(exit_code)
             '  File "<string>", line 2, in <module>\n'
             'RuntimeError: Cluster.rejoin_instance: unexpected error\n'
         ).encode('utf-8')
-        for label, stderr in (('two_blocks', two_blocks), ('single_coded', single_coded),
-                              ('single_uncoded', single_uncoded)):
+        single_db_coded = (b'Traceback (most recent call last):\n'
+                           b'  File "<string>", line 2, in <module>\n'
+                           b'mysqlsh.DBError: MySQL Error (1290): Server is read only\n')
+        single_client_coded = (b'Traceback (most recent call last):\n'
+                               b'  File "<string>", line 2, in <module>\n'
+                               b'mysqlsh.DBError: MySQL Error (2013): Lost connection to MySQL server\n')
+        coded_timeout = single_coded.replace(b'errant transactions', b'operation timed out')
+        for label, stderr, outcome in (('two_blocks', two_blocks, 'no_reply'),
+                                       ('single_coded', single_coded, 'error'),
+                                       ('single_db_coded', single_db_coded, 'error'),
+                                       ('single_client_coded', single_client_coded, 'no_reply'),
+                                       ('single_uncoded', single_uncoded, 'no_reply'),
+                                       ('no_error', b'', 'no_reply'),
+                                       ('timeout', b'', 'timeout'),
+                                       ('coded_timeout', coded_timeout, 'timeout')):
             with self.subTest(case=label):
                 def run(argv, timeout, **options):
                     options['on_spawn']()
                     token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+                    if label == 'timeout':
+                        raise subprocess.TimeoutExpired(argv, timeout, output=token + b'\n', stderr=stderr)
                     return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n', stderr=stderr)
 
                 reads = []
-                audit = mock.Mock(password=None)
-                with mock.patch('myflames.connector._run_bounded', side_effect=run):
+                store = WorkspaceStore(os.path.join(self.tmp, 'audit-%s.sqlite3' % label))
+                audit = dbops.AuditTrail(store, 'cluster_action', 'ui')
+                with mock.patch('myflames.connector._run_bounded', side_effect=run) as sent:
                     result = reviewed_writes.execute(
                         self.writer(), copy.deepcopy(plan), lambda: copy.deepcopy(plan), 'test',
                         audit=audit, verify_on_error=True,
                         read_after=lambda: reads.append(1) or {'changed': False},
                         effect=lambda p, after: None)
                 self.assertEqual(result['status'], 'unknown', result)
+                self.assertEqual(result['states'], ['unknown'])
+                self.assertEqual(result['not_sent'], [])
+                self.assertEqual(result['after'], {'changed': False})
                 self.assertEqual(len(reads), 1)
-                self.assertEqual(audit.complete.call_args[1]['outcome'], 'no_reply')
+                sent.assert_called_once()
+                (record,) = dbops.audit_report(store)['records']
+                self.assertEqual((record['status'], record['outcome']), ('unknown', outcome))
+                self.assertEqual(record['message'], result['message'])
 
     def test_single_coded_db_error_after_guard_is_unknown_or_partial_from_one_read(self):
         from myflames import reviewed_writes
@@ -3209,7 +3232,7 @@ sys.exit(exit_code)
                 self.assertNotIn(password, str(audit.complete.call_args))
                 self.assertEqual(audit.complete.call_args[0], ('error' if expected == 'partial' else 'unknown',))
                 self.assertEqual(audit.complete.call_args[1]['outcome'],
-                                 'partial' if expected == 'partial' else 'no_reply')
+                                 'partial' if expected == 'partial' else 'error')
 
     def test_single_coded_db_error_before_guard_refuses_without_verification(self):
         from myflames import reviewed_writes

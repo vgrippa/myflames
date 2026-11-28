@@ -522,7 +522,9 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
             if audit is not None:
                 audit.complete("error" if out["status"] == "partial" else "unknown",
                                outcome="partial" if out["status"] == "partial" else
-                               "timeout" if "timed out" in text else "no_reply", error=text,
+                               "timeout" if "timed out" in text else
+                               "error" if shell_write and code is not None and code > 0 and not client_error(code)
+                               else "no_reply", error=text,
                                message=out["message"], after=out["after"])
             return out
         if line is None:
