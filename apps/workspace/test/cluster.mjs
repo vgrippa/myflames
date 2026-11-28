@@ -2582,10 +2582,22 @@ try {
   const [m1, m2, m3] = ["galera-1", "galera-2", "galera-3"].map((n) => R["galera-11.8-healthy"].members.find((m) => m.name === n));
   // The report as the backend serves it on this Group connection: the group bar names it.
   const galeraGroupReport = { ...R["galera-11.8-healthy"], connection_group: { name: "galera", read: [], suggestions: [], join: [] } };
+  // Metrics as the schema requires them (galera_peers._metrics): every key
+  // present, booleans, numbers and nulls exactly as its types say.
+  const peerMetrics = (over = {}) => ({
+    local_state: null, local_recv_queue: null, local_recv_queue_avg: null, local_send_queue: null,
+    local_send_queue_avg: null, flow_control_paused: null, flow_control_sent: null, flow_control_recv: null,
+    cert_deps_distance: null, local_cert_failures: null, local_bf_aborts: null, desync_count: null,
+    local_index: null, cluster_conf_id: null, cluster_weight: null, flow_control_paused_ns: null,
+    gmcast_segment: null, ready: null, connected: null, flow_control_active: null, local_state_comment: null,
+    evs_state: null, provider_version: null, cluster_state_uuid: null, local_state_uuid: null,
+    cluster_status: null, gcomm_uuid: null, evs_delayed: null, evs_repl_latency: null,
+    last_committed: null, local_cached_downto: null, ...over,
+  });
   const peerRow = (profileName, over = {}) => ({
     profile_id: galeraIds[profileName], profile_name: profileName, member_key: null, member_name: null, node_uuid: null,
     duplicate_of: null, outcome: "failed", message: "This saved connection could not be read.", state: null,
-    cluster_status: null, last_committed: null, metrics: {}, version: null, provider_version: null, desync: null,
+    cluster_status: null, last_committed: null, metrics: peerMetrics(), version: null, provider_version: null, desync: null,
     read_at: null, behind: null, incomplete: [], findings: [], notes: [], ...over,
   });
   const peersAnswer = () => ({
@@ -2593,10 +2605,11 @@ try {
     active_profile_id: galeraIds["galera-1"],
     peers: [
       peerRow("galera-1", { outcome: "skipped_active", member_key: m1.key, member_name: "galera-1",
-        state: "Synced", desync: "OFF", last_committed: 128800, version: "11.8.9",
+        state: "Synced", desync: false, last_committed: 128800, version: "11.8.9",
         message: "This saved connection is the connection in use; its state is in the report above." }),
       peerRow("galera-2", { outcome: "read", member_key: m2.key, member_name: "galera-2", node_uuid: m2.uuid,
-        state: "Donor/Desynced", desync: "ON", last_committed: 128799, version: "11.8.9", provider_version: "26.4.21", message: null }),
+        state: "Donor/Desynced", desync: true, last_committed: 128799, version: "11.8.9", provider_version: "26.4.21",
+        read_at: "2026-11-28T18:04:59Z", message: "Read through this saved connection." }),
       peerRow("galera-3", { outcome: "no_password", message: "No password is saved for this saved connection." }),
     ],
     findings: [{ id: "peer-desync", status: "watch", title: "galera-2 is desynced", text: "wsrep_desync is ON on galera-2, read on galera-2.", member: m2.key }],
@@ -2675,6 +2688,31 @@ try {
   await page.waitForSelector(`${view} .cluster-peers`);
   await pause(300);
   assert.equal(peerCalls.length, 2, "reopening after Refresh all does not read the peers again");
+
+  // A replacement node reusing a member key with another UUID is not joined
+  // to the old peer row: Refresh all changes the report (galera-2 has a new
+  // UUID), the kept peer row names the old one, so the card shows no peer
+  // read while the row stays in the per-connection list.
+  const replacedReport = { ...galeraGroupReport,
+    members: galeraGroupReport.members.map((m) => m.key === m2.key ? { ...m, uuid: "00000000-0000-0000-0000-00000000beef" } : m) };
+  await answer(replacedReport);
+  await h.server();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await openRefreshMenu(page);
+  await page.click(".server-place [data-action=refresh-all]");
+  await page.waitForFunction(() => !document.querySelector(".server-place .refresh-all-stop") && /refreshed/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""), { timeout: 20000 });
+  await pause(400);
+  assert.equal(peerCalls.length, 2, "Refresh all never reads the peers, even with a changed report");
+  await page.click(nav);
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  const replacedCard = await page.$eval(`${view} .cluster-card[data-row-key="${m2.key}"]`, (e) => ({
+    mark: e.querySelector(".cluster-mark")?.textContent, flow: e.querySelector(".cluster-flow")?.textContent || null }));
+  assert.equal(replacedCard.mark, "In the component · not read here", "a peer row whose UUID does not match is not shown on the card");
+  assert.equal(replacedCard.flow, null, "no peer flow on the replacement node");
+  const replacedList = await page.$$eval(`${view} .cluster-peers li`, (els) => els.map((e) => ({
+    name: e.querySelector(".cluster-peer-name")?.textContent, outcome: e.dataset.outcome })));
+  assert.ok(replacedList.some((r) => r.name === "galera-2" && r.outcome === "read"), "the row stays in the per-connection list");
 
   // Retry after a failed read reads the peers again, once.
   state.fallback = { status: 400, body: { error: "mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL server on '192.168.80.2' (61)" } };
@@ -2768,6 +2806,55 @@ try {
   await page.waitForSelector(`${view} .cluster-peers`);
   await pause(300);
   assert.equal(peerCalls.length, 8, "every peers trigger fired exactly once");
+
+  // A Refresh while a peer read is in flight cancels it and starts a fresh
+  // one: the superseded read is never retried and its late answer dropped.
+  await answer(galeraGroupReport);
+  peersMock.delay = 1500;
+  await h.refresh();
+  await waitPeerCalls(9, "the slow peers read started");
+  await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
+  await h.refresh();
+  await waitPeerCalls(10, "a Refresh during a peer read cancels it and starts a fresh one");
+  await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
+  peersMock.delay = 0;
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(400);
+  assert.equal(peerCalls.length, 10, "the superseded peer read is not retried");
+
+  // A completed Cluster action reads the peers even when its follow-up
+  // report read fails.
+  state.fallback = { status: 400, body: { error: "mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL server on '192.168.80.2' (61)" } };
+  await page.evaluate((sel, k) => document.querySelector(`${sel} .cluster-card[data-row-key="${k}"]`)?.click(), view, m1.key);
+  await page.waitForSelector(".view-inspector .review-actions button");
+  await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+    .find((b) => b.textContent.trim() === "Desync this node…").click());
+  await page.waitForSelector("dialog.action-review[open]", { visible: true });
+  await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+  await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+    .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+  await waitPeerCalls(11, "a completed action reads the peers even when its follow-up report read fails");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await page.keyboard.press("Escape");
+  await pause(200);
+  await answer(galeraGroupReport);
+
+  // A peer row missing required fields has no verdict: unknown tone, and the
+  // card names the missing fields instead of a healthy mark.
+  peersMock.body = peersAnswer();
+  peersMock.body.peers[1] = peerRow("galera-2", { outcome: "read", member_key: m2.key, member_name: "galera-2", node_uuid: m2.uuid,
+    state: "Synced", desync: false, last_committed: 128800, version: "11.8.9", provider_version: "26.4.21",
+    read_at: "2026-11-28T18:06:00Z", incomplete: ["flow_control_paused", "local_recv_queue"],
+    message: "Read through this saved connection, but some wsrep status was missing." });
+  await h.refresh();
+  await waitPeerCalls(12, "Refresh reads the peers again");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  const incompleteCard = await page.$eval(`${view} .cluster-card[data-row-key="${m2.key}"]`, (e) => ({
+    cls: e.className, mark: e.querySelector(".cluster-mark")?.textContent || "" }));
+  assert.ok(incompleteCard.cls.includes("tone-unknown"), `an incomplete peer read is not judged: ${incompleteCard.cls}`);
+  assert.match(incompleteCard.mark, /flow_control_paused/, "the card names the missing fields");
+  assert.doesNotMatch(incompleteCard.mark, /Synced/, "no healthy mark for an incomplete read");
+  assert.equal(peerCalls.length, 12, "every peers trigger fired exactly once");
 
   assert.deepEqual(h.errors, []);
   console.log("cluster: ok");

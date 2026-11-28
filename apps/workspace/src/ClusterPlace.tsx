@@ -257,7 +257,7 @@ type ClusterPeersState =
  * read and why). */
 function peerLine(p: ClusterPeer): string {
   if (p.message) return p.message;
-  if (peerReadOnNode(p)) return [p.state, p.desync ? `desync ${p.desync}` : ""].filter(Boolean).join(", ") || "Read.";
+  if (peerReadOnNode(p)) return [p.state, p.desync === null ? "" : `Desync ${p.desync ? "ON" : "OFF"}`].filter(Boolean).join(", ") || "Read.";
   return "Not read.";
 }
 
@@ -564,6 +564,13 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
       if (peerAbort.current === controller) peerAbort.current = null;
     }
   }
+  /** A peer trigger cancels an in-flight peer read and starts a fresh one. */
+  function restartPeers() {
+    const controller = peerAbort.current;
+    peerAbort.current = null;
+    controller?.abort();
+    void readPeers();
+  }
   function stopPeers() {
     const controller = peerAbort.current;
     if (!controller) return;
@@ -594,11 +601,17 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
     peerRequested.current = reads.key;
     void readPeers();
   }, [peersOpenReady, reads.key]);
-  async function load(force = false, withPeers = false) {
+  async function load(force = false, peers: "no" | "after-report" | "after-action" = "no") {
     if (disabled) return;
     const read = await reads.run("cluster", "Reading the cluster…", readCluster, onReport, { force, onError: (message) => onFailure?.(reads.key, message) });
-    // The peer read starts after the report and never delays it.
-    if (withPeers && read && read.report.available && isGalera(read.report) && connection.group_name) void readPeers();
+    // The peer read starts after the report and never delays it; each trigger
+    // cancels an in-flight peer read and starts a fresh one. After a completed
+    // action it starts even when the follow-up report read failed or was
+    // superseded (read is null then); a fresh non-Galera report ends it.
+    if (peers === "no" || !connection.group_name) return;
+    if (read && !(read.report.available && isGalera(read.report))) return;
+    if (peers === "after-report" && !read) return;
+    restartPeers();
   }
   // A routed zoom moved the place to the route's member (the shell's
   // per-place member routing): read that member once its connection is in
@@ -625,7 +638,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
     // The follow-up read always refreshes the report; only a completed
     // success starts the whole-cluster peer read (never a refused, failed,
     // partial or unknown outcome).
-    onSent: (result) => { void load(true, result.status === "done"); },
+    onSent: (result) => { void load(true, result.status === "done" ? "after-action" : "no"); },
   });
   const seenGroupRevision = useRef(0);
   const groupChanged = seenGroupRevision.current !== groupRevision;
@@ -651,7 +664,15 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   const peersHere = peers && peers.key === reads.key ? peers : null;
   const peersReport = peersHere?.phase === "done" && peersHere.report.available ? peersHere.report : null;
   const peersByMember = new Map<string, ClusterPeer>();
-  for (const p of peersReport?.peers || []) if (peerReadOnNode(p) && p.member_key) peersByMember.set(p.member_key, p);
+  for (const p of peersReport?.peers || []) {
+    if (!peerReadOnNode(p) || !p.member_key) continue;
+    // The join is by member_key; when both UUIDs are known they must match
+    // too, or the key belongs to a replacement node and the row stays in the
+    // per-connection list only.
+    const member = members.find((m) => m.key === p.member_key);
+    if (member?.uuid && p.node_uuid && member.uuid !== p.node_uuid) continue;
+    peersByMember.set(p.member_key, p);
+  }
   const groupSize = connection.group_name ? (profiles || []).filter((p) => (p.group || "").trim() === connection.group_name).length : 0;
 
   // Changes only on the current report of the connection in use, with its
@@ -861,7 +882,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   // Routers have different columns, so each has its own id and instance.
   const membersTable = galera ? "cluster.nodes" : "cluster.members";
   return (
-    <ViewLayout id="cluster" title="Cluster" className={`cluster-view${failedOver ? " is-stale" : ""}`} onRefresh={() => { void load(false, true); }} refreshDisabled={disabled}
+    <ViewLayout id="cluster" title="Cluster" className={`cluster-view${failedOver ? " is-stale" : ""}`} onRefresh={() => { void load(false, "after-report"); }} refreshDisabled={disabled}
       loading={!!reads.loading} otherConnection={other} inspector={content}
       inspectorEmpty={<p>Select a {noun.toLowerCase()} to see its state, role, queues and where each value comes from.</p>}
       controls={isCluster ? (
@@ -885,7 +906,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
       </>}
       status={<>
         <ViewStatus loading={reads.loading || (actions.planning ? "Reading the member for review…" : undefined)} error={failed || actions.error}
-          onStop={reads.loading ? reads.stop : undefined} onRetry={failed && !actions.error ? () => { void load(true, true); } : undefined} doneAt={reads.doneAt} />
+          onStop={reads.loading ? reads.stop : undefined} onRetry={failed && !actions.error ? () => { void load(true, "after-report"); } : undefined} doneAt={reads.doneAt} />
         {peersHere?.phase === "reading" && (
           <p className="cluster-peers-status" role="status">
             Reading {groupSize ? plural(groupSize, "group member") : "group members"}…
@@ -1099,7 +1120,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
           )}
         </>}
       </> : reads.loading ? null : failed ? (
-        <EmptyState icon="cluster" title="Could not read the cluster" action={<ToolbarButton primary disabled={disabled} onClick={() => { void load(false, true); }}>Retry</ToolbarButton>}>
+        <EmptyState icon="cluster" title="Could not read the cluster" action={<ToolbarButton primary disabled={disabled} onClick={() => { void load(false, "after-report"); }}>Retry</ToolbarButton>}>
           {failed}
         </EmptyState>
       ) : (

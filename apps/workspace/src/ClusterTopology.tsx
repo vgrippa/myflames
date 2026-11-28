@@ -152,7 +152,7 @@ function peerEngineFull(report: ClusterReport, peer: ClusterPeer): string {
  * desync and the last committed seqno, and where the read happened. */
 function peerFlow(peer: ClusterPeer): string {
   return [
-    peer.desync ? `Desync ${peer.desync}` : "",
+    peer.desync === null ? "" : `Desync ${peer.desync ? "ON" : "OFF"}`,
     typeof peer.last_committed === "number" ? `last committed ${peer.last_committed.toLocaleString()}` : "",
     `read on ${peer.profile_name || "its saved connection"}`,
   ].filter(Boolean).join(" · ");
@@ -160,8 +160,10 @@ function peerFlow(peer: ClusterPeer): string {
 
 /** The mark's tone for a peer-read node: the verdicts Cluster computed on
  * that node's own read (its findings) over the state's own tone (Synced is
- * OK, Donor/Desynced a watch, the rest not judged). */
+ * OK, Donor/Desynced a watch, the rest not judged). A read missing required
+ * fields has no verdict from the backend, whatever the state word says. */
 function peerTone(peer: ClusterPeer): Tone {
+  if (peer.incomplete.length > 0) return "unknown";
   const state = peer.state === "Synced" ? "ok" as Tone : peer.state === "Donor/Desynced" ? "watch" as Tone : "unknown" as Tone;
   if (peer.findings.some((f) => f.status === "problem")) return "problem";
   if (peer.findings.some((f) => f.status === "watch")) return "watch";
@@ -256,12 +258,17 @@ function MemberCard({ report, m, selection, marker, hasUse = false, peers }: {
 }) {
   const peer = !m.local ? peers?.get(m.key) : undefined;
   const peerRead = !!peer && peerReadOnNode(peer);
+  // A read missing required fields has no verdict: the card names the
+  // missing fields instead of a healthy mark.
+  const peerMissing = peerRead && peer ? peer.incomplete : [];
   const detached = memberDetached(m);
   const tone: Tone = peerRead && peer ? peerTone(peer) : m.status;
   const role = m.role ? ROLE_WORD[m.role] || m.role : null;
   const word = stateWord(m);
   const galeraUnread = isGalera(report) && !m.local && !m.state && !peerRead;
-  const markLabel = galeraUnread ? "In the component · not read here" : peerRead && peer ? peer.state || "Read on that node" : word;
+  const markLabel = galeraUnread ? "In the component · not read here"
+    : peerMissing.length ? `Missing ${peerMissing.join(", ")}`
+      : peerRead && peer ? peer.state || "Read on that node" : word;
   const engine = peerRead && peer && peer.version ? peerEngine(report, peer) : memberEngine(report, m);
   const engineTitle = peerRead && peer && peer.version ? peerEngineFull(report, peer) : memberEngineFull(report, m);
   const flow = peerRead && peer ? peerFlow(peer) : memberFlow(report, m);
@@ -271,7 +278,9 @@ function MemberCard({ report, m, selection, marker, hasUse = false, peers }: {
       selection={selection}
       rowKey={m.key}
       className={`tone-${tone}${detached ? " is-detached" : ""}${m.local ? " is-local" : ""}${replica ? " is-replica" : ""}${hasUse ? " has-use" : ""}`}
-      label={memberLabel(m, marker.word, peerRead && peer ? `${peer.state || "Read"}, read on ${peer.profile_name}` : undefined, peerRead ? tone : undefined)}
+      label={memberLabel(m, marker.word, peerRead && peer
+        ? `${peerMissing.length ? `missing ${peerMissing.join(", ")}` : peer.state || "Read"}, read on ${peer.profile_name}`
+        : undefined, peerRead ? tone : undefined)}
     >
       <span className="cluster-card-head">
         <ServerGlyph />

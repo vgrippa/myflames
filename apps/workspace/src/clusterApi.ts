@@ -264,7 +264,8 @@ export type ClusterPeer = {
   metrics: Record<string, number | string | boolean | null>;
   version: string | null;
   provider_version: string | null;
-  desync: string | null;
+  /** wsrep_desync as a boolean (cluster._on); null when not read. */
+  desync: boolean | null;
   read_at: string | null;
   behind: number | null;
   incomplete: string[];
