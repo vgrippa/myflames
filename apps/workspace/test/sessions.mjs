@@ -353,7 +353,16 @@ try {
   await page.locator(".sheet-actions ::-p-text(Cancel)").click();
   await page.waitForFunction(() => !document.querySelector("dialog.kill-dialog"));
   while (declined().length < 2) await pause(25);
-  assert.deepEqual(declined()[1], declined()[0], "Cancel records the same declined attempt");
+  // Each decline hands back the review it cancels (a fresh review per opening);
+  // everything else is the same declined attempt.
+  const { review_token: escapedToken, ...escapedAttempt } = declined()[0];
+  const { review_token: cancelledToken, ...cancelledAttempt } = declined()[1];
+  assert.deepEqual(cancelledAttempt, escapedAttempt, "Cancel records the same declined attempt");
+  // A decline sent before its review arrived carries no token; the review
+  // that arrives afterwards goes back through /api/review/revoke instead.
+  for (const token of [escapedToken, cancelledToken]) {
+    if (token !== undefined) assert.match(token, /^[A-Za-z0-9_-]{43}$/, "a decline hands back its review token");
+  }
   const reads = state.seen.length;
   await page.click('.view-inspector [aria-label="Kill: connection 93"]');
   await page.waitForSelector("dialog.kill-dialog[open]");

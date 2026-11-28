@@ -18,6 +18,7 @@ import {
   type KillTargetRead,
   number,
   recordDeclined,
+  revokeReview,
   type Connection,
   type DdlBlocker,
   type DdlWait,
@@ -483,19 +484,22 @@ export function KillDialog({
   const [review, setReview] = useState<KillReview | null>(null);
   const [reviewError, setReviewError] = useState("");
   useEffect(() => {
-    const abort = new AbortController();
+    // A sent review request is never aborted: the server may already have
+    // issued its token. A superseded or closed request is stale instead, and
+    // a review that still arrives goes back to the server.
+    let stale = false;
     setReview(null);
     setReviewError("");
     if (!target.via || !target.server_identity) {
       setReviewError("Refresh this server before reviewing the action.");
-      return () => abort.abort();
+      return () => { stale = true; };
     }
     prepareKill(target.via.connection, target.connection_id, mode, {
       user: target.user, host: target.host, trx_started: target.trx_started, ps_thread_id: target.ps_thread_id,
       connection_identity: target.via.key, server_identity: target.server_identity,
-    }, abort.signal).then(value => { if (!abort.signal.aborted) setReview(value); })
-      .catch(error => { if (!abort.signal.aborted) setReviewError((error as Error).message); });
-    return () => abort.abort();
+    }).then(value => { if (stale) revokeReview(value?.review_token); else setReview(value); })
+      .catch(error => { if (!stale) setReviewError((error as Error).message); });
+    return () => { stale = true; };
   }, [target, mode]);
   const gate = useKillPrivilege(target, target.via?.connection.user);
   const policy = useWritePolicy();
