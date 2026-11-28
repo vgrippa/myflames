@@ -515,12 +515,18 @@ class TestServerReadTools(unittest.TestCase):
         # SQL returned in an observation (a current DML statement or suggested
         # KILL) is data. Only the statements actually sent must be read-only.
         from myflames.live import TOKEN
+        from _reviewed_replay import evidence_body, read_statements
         for sql, flags in conn.calls:
-            stripped = TOKEN.sub(" ", sql)
-            for statement in stripped.split(";"):
-                if statement.strip():
-                    self.assertRegex(statement.strip(), r"^(SELECT|SHOW)\b", sql)
-                    self.assertNotRegex(statement, r"\b(KILL|SET|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|GRANT|REVOKE|CLONE|CALL)\b")
+            if sql.startswith('DELIMITER '):
+                _, marker = evidence_body(sql)
+                self.assertIsNotNone(marker, sql)
+                self.assertIn('--skip-reconnect', flags)
+            # DELIMITER is client framing. Inspect every server statement,
+            # including the identity prefix, with the same read-only checks.
+            for unit in read_statements(sql):
+                statement = TOKEN.sub(" ", unit).strip()
+                self.assertRegex(statement, r"^(SELECT|SHOW)\b", sql)
+                self.assertNotRegex(statement, r"\b(KILL|SET|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|GRANT|REVOKE|CLONE|CALL)\b")
             self.assertIn("--comments", flags)
         return result
 

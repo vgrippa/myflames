@@ -29,9 +29,9 @@ class MemberClient(Writes):
         if guard is not None:
             guard()
 
-    def run(self, sql, extra_flags=None, timeout=None):
+    def run(self, sql, extra_flags=None, timeout=None, **kwargs):
         self.check_consent()
-        return super().run(sql, extra_flags, timeout)
+        return super().run(sql, extra_flags, timeout, **kwargs)
 
     def run_write(self, sql, extra_flags=None, timeout=None):
         self.check_consent()
@@ -962,11 +962,17 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(self.records()[0]['connection']['profile_name'], 'prod-db-2')
 
     def test_galera_local_flag_and_node_name_do_not_replace_wsrep_uuid(self):
-        report = cluster.read_status(MemberClient(F.conn('galera-11.8-healthy')))
+        client = self.clients['db-2'] = MemberClient(F.conn('galera-11.8-healthy'))
+        report = cluster.read_status(client)
         local = next(m for m in report['members'] if m['local'])
         report['galera']['gcomm_uuid'] = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-        with mock.patch.object(cluster, 'read_status', return_value=report), self.assertRaises(ValueError):
+        tokens = ui._review_tokens(self.workspace)
+        with mock.patch.object(cluster, 'read_status', return_value=report), \
+                mock.patch.object(tokens, 'issue', wraps=tokens.issue) as issue, \
+                self.assertRaisesRegex(ConnectorError, 'server identity changed while checking action privileges') as caught:
             self.plan(action='desync_node', member_key=local['key'])
+        self.assertEqual(caught.exception.identity_outcome, 'identity_unavailable')
+        issue.assert_not_called()
         self.assert_no_writes()
 
     def test_first_server_uuid_record_after_galera_review_still_sends(self):

@@ -927,6 +927,123 @@ def clusterset_peer(cid="cid-2", prefix="mf-dr", start=30, scenario_name="ic-8.4
     return ScenarioConn(scenario)
 
 
+def galera_evidence_values(conn):
+    """Return this fake server's identity, applying its variable/status edits.
+
+    server_uid is an explicit synthetic supplement to older MariaDB captures,
+    not evidence recorded live. Missing fields removed by an edit stay missing.
+    """
+    from myflames import cluster as m, dbops
+    from _reviewed_replay import SERVER_UID
+    if isinstance(conn, ScenarioConn):
+        sc = conn.scenario
+        if sc.get('status_error'):
+            raise sc['status_error']
+        values = {k: str(v) for k, v in sc.get('variables', {}).items()
+                  if k in dbops._EVIDENCE_VARIABLES and v is not None}
+        values.update({k: str(v) for k, v in sc.get('status', {}).items()
+                       if k in dbops._EVIDENCE_STATUS and v is not None})
+        return values
+    cluster_preflight_sql = m.CLUSTER_TAG + m._preflight_variables_sql()
+    current_wsrep = m.CLUSTER_TAG + m.WSREP_STATUS_SQL
+    maria = 'mariadb' in (conn.version or '').lower()
+    values = {}
+    var_answers = conn.answers.get(cluster_preflight_sql)
+    if var_answers:
+        text = var_answers[0]
+        if maria and '\nserver_uid\t' not in '\n' + text:
+            text = set_pairs(text, {'server_uid': SERVER_UID})
+        if conn.edit is not None:
+            text = conn.edit(cluster_preflight_sql, text, 0)
+        if isinstance(text, _Refused):
+            raise ConnectorError(str(text))
+        for row in parse(text):
+            if len(row) >= 2 and row[0] in dbops._EVIDENCE_VARIABLES:
+                values[row[0]] = row[1]
+    wsrep_answers = conn.answers.get(current_wsrep)
+    if wsrep_answers:
+        text = wsrep_answers[0]
+        if conn.edit is not None:
+            text = conn.edit(current_wsrep, text, 0)
+        if isinstance(text, _Refused):
+            raise ConnectorError(str(text))
+        for row in parse(text):
+            if len(row) >= 2 and row[0] in dbops._EVIDENCE_STATUS:
+                values[row[0]] = row[1]
+    return values
+
+
+def install_galera_evidence_replay():
+    """Replay escape-free WSREP_STATUS_SQL and TargetEvidenceConnection packets
+    against historical cluster recordings and synthetic ScenarioConn fixtures."""
+    global recorded
+    from myflames import cluster as m
+    from _reviewed_replay import evidence_body, evidence_call, evidence_options
+
+    original_recorded = recorded
+    if getattr(original_recorded, '_galera_evidence_replay', False):
+        return
+
+    legacy_wsrep = m.CLUSTER_TAG + "SHOW GLOBAL STATUS WHERE Variable_name LIKE 'wsrep\\_%'"
+    current_wsrep = m.CLUSTER_TAG + m.WSREP_STATUS_SQL
+
+    def recorded(name, edit=None):
+        conn, data = original_recorded(name, edit=edit)
+        if legacy_wsrep in conn.answers and current_wsrep not in conn.answers:
+            conn.aliases[current_wsrep] = legacy_wsrep
+            conn.answers[current_wsrep] = conn.answers[legacy_wsrep]
+        inner_run = conn.run
+
+        @evidence_options
+        def run(sql, extra_flags=None, timeout=None):
+            body, marker = evidence_body(sql)
+            if marker is None:
+                return inner_run(sql, extra_flags=extra_flags, timeout=timeout)
+            flags = [flag for flag in (extra_flags or []) if flag != '--skip-reconnect']
+            if conn.error is not None:
+                conn.calls.append((sql, list(extra_flags or [])))
+                raise conn.error
+            try:
+                values = galera_evidence_values(conn)
+            except ConnectorError:
+                conn.calls.append((sql, list(extra_flags or [])))
+                raise
+
+            def answer():
+                start = len(conn.calls)
+                try:
+                    return inner_run(body, extra_flags=flags, timeout=timeout)
+                finally:
+                    if len(conn.calls) > start:
+                        conn.calls[-1] = (sql, list(extra_flags or []))
+
+            return evidence_call(answer, marker, values, xml='--xml' in flags)
+
+        conn.run = run
+        return conn, data
+
+    recorded._galera_evidence_replay = True
+
+    original_scenario_run = ScenarioConn.run
+
+    @evidence_options
+    def scenario_run(self, sql, extra_flags=None, timeout=None):
+        body, marker = evidence_body(sql)
+        if marker is None:
+            return original_scenario_run(self, sql, extra_flags=extra_flags, timeout=timeout)
+        self.calls.append((sql, list(extra_flags or [])))
+        self.timeouts.append(timeout)
+        values = galera_evidence_values(self)
+        inner_body = body.split('*/ ', 1)[1] if body.startswith('/*') else body
+        return evidence_call(lambda: self._answer(inner_body), marker, values,
+                             xml='--xml' in (extra_flags or []))
+
+    ScenarioConn.run = scenario_run
+
+
+install_galera_evidence_replay()
+
+
 def conn(name):
     """A connection for *name*: its recording when there is one (a live
     recording of a derived state wins over the derived twin), else the

@@ -12,7 +12,7 @@ from unittest import mock
 import _cluster_fixtures as F
 from _perf_replay import batch
 from _grants_fixtures import grants_batch
-from _reviewed_replay import guarded_packets
+from _reviewed_replay import SERVER_UID, evidence_body, evidence_call, evidence_options, guarded_packets
 from myflames import cluster as m, cluster_shell, dbops, privileges, reviewed_writes
 from myflames.connector import ConnectorError
 from test_cluster import install_clusterset_batch_replay
@@ -81,8 +81,26 @@ class GrantsClient(object):
         self.reads, self.batches, self.writes = [], [], []
         self.guard_mismatch = False
 
+    @evidence_options
     def run(self, sql, extra_flags=None, timeout=None):
         self.reads.append(sql)
+        body, marker = evidence_body(sql)
+        if marker is None:
+            return self._read(sql, extra_flags, timeout)
+        # Both the packet prefix and its body describe this overridden server.
+        # Removing an identity field must also remove it from the prefix.
+        values = F.galera_evidence_values(self.conn)
+        for key, value in self.variables.items():
+            if key in dbops._EVIDENCE_VARIABLES:
+                if value is None:
+                    values.pop(key, None)
+                else:
+                    values[key] = value
+        flags = [flag for flag in (extra_flags or []) if flag != '--skip-reconnect']
+        return evidence_call(lambda: self._read(body, flags, timeout), marker, values,
+                             xml='--xml' in flags)
+
+    def _read(self, sql, extra_flags=None, timeout=None):
         if 'myflames_grants_begin' in sql:
             if self.denied:
                 raise ConnectorError('ERROR 1142 (42000): SHOW GRANTS denied')
@@ -603,11 +621,17 @@ class TestGaleraReviewedIdentity(_ClusterPrivilegeCase):
                          {'server_id': 231, 'hostname': 'reviewed-host', 'port': 4306,
                           'wsrep_node_name': 'reviewed-node'})
         reviewed_writes.review_details(plan)
+        version = '11.8.9-MariaDB-ubu2404-log'
+        self.assertEqual(plan['expect']['server']['version'], version)
+        self.assertEqual(plan['expect']['server']['server_uid'], SERVER_UID)
         guard = ("SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE "
                  "@@global.server_id <> 231 OR @@global.hostname <> 'reviewed-host' OR @@global.port <> 4306 "
-                 "OR @@global.wsrep_node_name <> 'reviewed-node' OR NOT ((SELECT VARIABLE_VALUE FROM "
-                 "information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid') <=> '%s'));"
-                 % plan['expect']['server']['wsrep_gcomm_uuid'])
+                 "OR @@global.wsrep_node_name <> 'reviewed-node' "
+                 "OR NOT (BINARY @@global.version <=> BINARY X'%s') "
+                 "OR NOT (BINARY @@global.server_uid <=> BINARY '%s') "
+                 "OR NOT ((SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS "
+                 "WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid') <=> '%s'));"
+                 % (version.encode('utf-8').hex(), SERVER_UID, plan['expect']['server']['wsrep_gcomm_uuid']))
         self.assertEqual(plan['session_guard'], [guard])
         result = m.execute_action(conn, plan)
         self.assertEqual(result['status'], 'done', result)
@@ -673,11 +697,25 @@ class TestGaleraReviewedIdentity(_ClusterPrivilegeCase):
 
     def test_missing_identity_still_fails_closed(self):
         conn = self.client()
-        conn.variables['server_id'] = None
         plan = self.plan(conn)
+        conn.variables['server_id'] = None
+        report = m.read_status(conn)
+        self.assertIs(report._galera_bound, False)
+        member = next(item for item in report['members'] if item['local'])
+        self.assertFalse(any(action['enabled'] for action in m.available_actions(report, member['key'])))
+        with self.assertRaisesRegex(ValueError, 'could not be bound to one identified node'):
+            m.plan_action(report, 'desync_node', member['key'])
+        with self.assertRaisesRegex(ConnectorError, 'identity check could not run') as caught:
+            m.prepare_action(conn, 'desync_node')
+        self.assertEqual(caught.exception.identity_outcome, 'identity_unavailable')
+        result = m.execute_action(conn, plan)
+        self.assertEqual((result['status'], result['outcome'], result['sent']), ('refused', 'changed', []))
+        # A malformed older review is still rejected independently of reads.
+        plan['expect']['server'].pop('server_id')
         with self.assertRaisesRegex(ValueError, 'server_id is missing or invalid'):
             reviewed_writes.review_details(plan)
         self.assertEqual(conn.batches, [])
+        self.assertEqual(conn.writes, [])
 
 
 if __name__ == '__main__':
