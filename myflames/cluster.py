@@ -6176,6 +6176,10 @@ class _Sender(object):
                 output = writer.run_write(sql, **limits)
                 self._state["shell_output"] = output
                 return output
+            except Refusal as exc:
+                if getattr(exc, "guard_sent", False):
+                    self._state["shell_error"] = str(exc)
+                raise
             except ConnectorError as exc:
                 self._state["shell_error"] = str(exc)
                 raise

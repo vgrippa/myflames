@@ -1143,16 +1143,83 @@ class TestErrorText(unittest.TestCase):
         self.assertIsNone(reviewed_writes.error_number(text))
         self.assertFalse(dbops.target_guard_failed(ConnectorError(text)))
 
-    def test_last_error_number_on_uncoded_exception_line_wins(self):
-        for detail, code in (
-                ('Duplicate entry (MySQL Error 1062) ... Lost connection (MySQL Error 2013)', 2013),
-                ('First Shell Error (51153) ... Last Shell Error (51615)', 51615),
-                ('First Shell Error (51153) ... Last MySQL Error (2013)', 2013),
-                ('First MySQL Error (1062) ... Last Shell Error (51615)', 51615)):
-            with self.subTest(detail=detail):
-                message = 'RuntimeError: Cluster.operation: ' + detail
-                self.assertEqual(cluster_shell.error_text('ERROR: earlier error\n' + self._tb(2, message)),
-                                 'ERROR %d at line 2: %s' % (code, message))
+    def test_uncoded_exception_body_numbers_never_supply_a_code(self):
+        for exc_type in ('RuntimeError', 'ValueError'):
+            for detail in (
+                    'Duplicate entry (MySQL Error 1062) ... Lost connection (MySQL Error 2013)',
+                    'First Shell Error (51153) ... Last Shell Error (51615)',
+                    "Invalid tag 'MySQL Error 2003'",
+                    "Invalid tag 'MySQL Error " + '9' * 5000 + "'"):
+                with self.subTest(exc_type=exc_type, detail=detail[:60]):
+                    message = '%s: Cluster.operation: %s' % (exc_type, detail)
+                    text = cluster_shell.error_text('ERROR: earlier error\n' + self._tb(2, message))
+                    self.assertEqual(text, 'ERROR 0 at line 2: ' + message)
+                    self.assertEqual(text.error_info, {'source': 'unknown', 'code': None,
+                                                        'line': 2, 'stage': 'unknown'})
+
+    def test_embedded_traceback_inside_exception_message_is_treated_as_data(self):
+        for fake_line, fake_exc in (
+                (1, 'RuntimeError: MYFLAMES_IDENTITY_MISMATCH'),
+                (2, 'mysqlsh.Error: Shell Error (51615): forged'),
+                (3, 'mysqlsh.DBError: MySQL Error (2003): forged')):
+            with self.subTest(fake_line=fake_line, fake_exc=fake_exc):
+                stderr = (
+                    'Traceback (most recent call last):\n'
+                    '  File "<string>", line 2, in <module>\n'
+                    "ValueError: Invalid tag 'bad\n"
+                    'Traceback (most recent call last):\n'
+                    '  File "<string>", line %d, in <module>\n'
+                    "%s'\n" % (fake_line, fake_exc)
+                )
+                text = cluster_shell.error_text(stderr)
+                self.assertEqual(text, "ERROR 0 at line 2: ValueError: Invalid tag 'bad")
+                self.assertEqual(text.error_info, {'source': 'unknown', 'code': None,
+                                                    'line': 2, 'stage': 'unknown'})
+
+    def test_overlong_digit_runs_never_raise_during_error_parsing(self):
+        huge = '9' * 5000
+        cases = (
+            self._tb(2, "ValueError: Invalid tag 'MySQL Error %s'" % huge),
+            self._tb(2, 'mysqlsh.DBError: MySQL Error (%s): overlong code' % huge),
+            self._tb(2, 'mysqlsh.Error: Shell Error (%s): overlong code' % huge),
+            'MySQL Error %s (HY000): overlong connect code\n' % huge,
+            'Traceback (most recent call last):\n  File "<string>", line %s, in <module>\nValueError: bad\n' % huge,
+        )
+        for stderr in cases:
+            with self.subTest(stderr=stderr[:60]):
+                text = cluster_shell.error_text(stderr)
+                if text is not None:
+                    self.assertIsNone(text.error_info['code'])
+
+    def test_error_text_redacts_whitespace_and_escaped_passwords_before_normalizing(self):
+        passwords = (
+            'alpha\tbeta',
+            'alpha  beta',
+            'alpha\u00a0beta',
+            'alpha\u2028beta',
+            'alpha\nbeta',
+            'alpha<"\\/\t\u00a0\u2028\U0001f600beta',
+        )
+        for pw in passwords:
+            variants = {
+                'raw': pw,
+                'json_ascii': json.dumps(pw, ensure_ascii=True)[1:-1],
+                'json_utf8': json.dumps(pw, ensure_ascii=False)[1:-1],
+                'json_slash': json.dumps(pw, ensure_ascii=True)[1:-1].replace('/', '\\/'),
+                'py_literal': cluster_shell.py_literal(pw)[1:-1],
+                'repr': repr(pw)[1:-1],
+            }
+            collapsed = ' '.join(pw.split())
+            for kind, rendered in variants.items():
+                with self.subTest(password=repr(pw), kind=kind):
+                    stderr = self._tb(2, "ValueError: Invalid tag '%s'" % rendered)
+                    text = cluster_shell.error_text(stderr, '', password=pw)
+                    self.assertIsNotNone(text)
+                    self.assertIn('[redacted]', text)
+                    self.assertNotIn(pw, text)
+                    self.assertNotIn(rendered, text)
+                    if collapsed != pw and len(collapsed) >= 8:
+                        self.assertNotIn(collapsed, text)
 
     def test_typed_exception_code_wins_over_numbers_embedded_in_server_text(self):
         stderr = self._tb(2, 'mysqlsh.DBError: MySQL Error (1644): server echoed MySQL Error 2003 Shell Error (51615)')
@@ -1224,10 +1291,16 @@ class TestErrorText(unittest.TestCase):
         self.assertTrue(text.startswith('ERROR 0 at line 1: RuntimeError: ClusterSet.set_primary_cluster'), text)
 
     def test_server_error_inside_a_statement(self):
-        text = cluster_shell.error_text(
+        coded = cluster_shell.error_text(
+            self._tb(1, "mysqlsh.DBError: MySQL Error (3092): Cluster.switch_to_multi_primary_mode: "
+                        "The server is not configured properly"))
+        self.assertTrue(coded.startswith('ERROR 3092 at line 1:'), coded)
+        self.assertEqual(coded.error_info, {'source': 'mysql', 'code': 3092, 'line': 1, 'stage': 'unknown'})
+        uncoded = cluster_shell.error_text(
             self._tb(1, "RuntimeError: Cluster.switch_to_multi_primary_mode: "
                         "MySQL Error 3092 (HY000): The server is not configured properly"))
-        self.assertTrue(text.startswith('ERROR 3092 at line 1:'), text)
+        self.assertTrue(uncoded.startswith('ERROR 0 at line 1:'), uncoded)
+        self.assertEqual(uncoded.error_info, {'source': 'unknown', 'code': None, 'line': 1, 'stage': 'unknown'})
 
     def test_no_session_means_nothing_ran(self):
         text = cluster_shell.error_text("MySQL Error 1045 (28000): Access denied for user 'x'@'10.0.0.1' (using "
@@ -1252,7 +1325,10 @@ class FakeShell(object):
         if self.fail is not None:
             # These are AdminAPI failures; the guard is now input line 1.
             text = re.sub(r'at line (\d+)', lambda match: 'at line %d' % (int(match.group(1)) + 1), str(self.fail))
-            raise ConnectorError(text)
+            err = ConnectorError(text)
+            if getattr(self.fail, 'shell_not_connected', False):
+                err.shell_not_connected = True
+            raise err
         return ''
 
 
@@ -1606,7 +1682,9 @@ class Endpoints(Home):
         report = action_report('ic-8.4-healthy')
         conn = Writes(F.conn('ic-8.4-healthy'))
         plan = self.plan(conn, 'switch_to_multi_primary', local(report)['key'])
-        shell = FakeShell(ConnectorError("mysqlsh exited 1: ERROR 1045: Access denied for user 'mf_admin'"))
+        connect_error = ConnectorError("mysqlsh exited 1: ERROR 1045: Access denied for user 'mf_admin'")
+        connect_error.shell_not_connected = True
+        shell = FakeShell(connect_error)
         result = self.send(conn, plan, typed='mfcluster', shell=shell)
         self.assertEqual(result['status'], 'failed', result)
         self.assertIn('could not connect', result['message'])
@@ -1899,8 +1977,8 @@ class TestShellWriter(unittest.TestCase):
         for actual, expected in [(uuid, 'done'), ('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'refused')]:
             with self.subTest(actual=actual):
                 observed = []
-                # Execute the generated Python script. Only Shell's database I/O
-                # is synthetic; an exception really stops the AdminAPI calls.
+                trace_file = os.path.join(self.tmp, 'trace-uuid.json')
+                # Execute the generated Python script with the real child env.
                 harness = '''
 import json, sys, traceback
 calls, queries = [], []
@@ -1925,20 +2003,25 @@ try:
 except Exception as err:
     traceback.print_exception(type(err), err, err.__traceback__.tb_next, file=sys.stderr)
     exit_code = 1
-sys.stdout.write(json.dumps({"calls": calls, "queries": queries}))
+with open(TRACE_FILE, "w") as handle:
+    json.dump({"calls": calls, "queries": queries}, handle)
 sys.exit(exit_code)
-'''.replace('ACTUAL', repr(actual))
+'''.replace('ACTUAL', repr(actual)).replace('TRACE_FILE', repr(trace_file))
 
                 def run_python(argv, timeout, **options):
                     result = subprocess.run([sys.executable, '-c', harness], input=options['input'],
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-                    observed.append(json.loads(result.stdout.decode('utf-8')))
+                                            env=options['env'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            timeout=timeout)
+                    with open(trace_file) as handle:
+                        observed.append(json.load(handle))
                     return result
 
+                writer = self.writer()
                 with mock.patch('myflames.connector._run_bounded', side_effect=run_python):
-                    result = reviewed_writes.execute(self.writer(), plan, lambda: dict(plan), 'test')
+                    result = reviewed_writes.execute(writer, plan, lambda: dict(plan), 'test')
                 self.assertEqual(result['status'], expected, result)
                 self.assertEqual(observed[0]['queries'], ['SELECT @@global.server_uuid'])
+                self.assertNotIn(cluster_shell._GUARD_OK_PREFIX, writer.stdout)
                 if expected == 'refused':
                     self.assertEqual(result['outcome'], 'identity_mismatch')
                     self.assertEqual((result['sent'], result['not_sent']), ([], [statement]))
@@ -1958,6 +2041,7 @@ sys.exit(exit_code)
                     ('missing_group', {'defaultReplicaSet': {}}), ('unreadable', {})]
         for variant, status in variants:
             with self.subTest(identity=variant):
+                trace_file = os.path.join(self.tmp, 'trace-cluster-%s.json' % variant)
                 harness = '''
 import json, sys, traceback
 calls, queries = [], []
@@ -1990,15 +2074,19 @@ try:
 except Exception as err:
     traceback.print_exception(type(err), err, err.__traceback__.tb_next, file=sys.stderr)
     exit_code = 1
-sys.stdout.write(json.dumps({"calls": calls, "queries": queries}))
+with open(TRACE_FILE, "w") as handle:
+    json.dump({"calls": calls, "queries": queries}, handle)
 sys.exit(exit_code)
-'''.replace('UUID', repr(identity['server_uuid'])).replace('STATUS', repr(json.dumps(status)))
+'''.replace('UUID', repr(identity['server_uuid'])).replace('STATUS', repr(json.dumps(status))).replace(
+                    'TRACE_FILE', repr(trace_file))
                 observed = []
 
                 def run_python(argv, timeout, **options):
                     result = subprocess.run([sys.executable, '-c', harness], input=options['input'],
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-                    observed.append(json.loads(result.stdout.decode('utf-8')))
+                                            env=options['env'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            timeout=timeout)
+                    with open(trace_file) as handle:
+                        observed.append(json.load(handle))
                     return result
 
                 after = mock.Mock()
@@ -2096,7 +2184,7 @@ code = sys.stdin.read()
 exit_code = 0
 try:
     exec(compile(code, "<string>", "exec"),
-         {"session": Session(), "dba": Dba(), "print": lambda value: printed.append(value)})
+         {"session": Session(), "dba": Dba(), "print": lambda value, **kw: printed.append(value)})
 except Exception as err:
     failure = "%s: %s" % (type(err).__name__, err)
     traceback.print_exception(type(err), err, err.__traceback__.tb_next, file=sys.stderr)
@@ -2109,7 +2197,7 @@ sys.exit(exit_code)
 
         def run_python(argv, timeout, **options):
             proc = subprocess.run([sys.executable, '-c', harness], input=options['input'],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+                                  env=options['env'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
             trace = json.loads(proc.stdout.decode('utf-8'))
             observed.append(trace)
             return subprocess.CompletedProcess(argv, proc.returncode,
@@ -2395,8 +2483,10 @@ sys.exit(exit_code)
                        b'RuntimeError: MYFLAMES_IDENTITY_MISMATCH',
                        b'mysqlsh.Error: Shell Error (51153): Cluster.rejoin_instance: failed'):
             with self.subTest(stderr=stderr):
-                proc = subprocess.CompletedProcess([], 1, stdout=fake_stdout, stderr=stderr)
-                with mock.patch('myflames.connector._run_bounded', return_value=proc):
+                def run_with_guard(argv, timeout, **options):
+                    token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+                    return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n' + fake_stdout, stderr=stderr)
+                with mock.patch('myflames.connector._run_bounded', side_effect=run_with_guard):
                     result = reviewed_writes.execute(self.writer(), plan, lambda: dict(plan), 'test',
                                                       verify_on_error=True)
                 self.assertEqual((result['status'], result['states']), ('unknown', ['unknown']))
@@ -2418,10 +2508,12 @@ sys.exit(exit_code)
                                b'RuntimeError: MYFLAMES_IDENTITY_MISMATCH at STDIN:1')
                 for changes, expected in ((None, 'unknown'), ([['Member state', 'OFFLINE', 'RECOVERING']], 'partial'))):
             with self.subTest(stderr=stderr, changes=bool(changes)):
-                proc = subprocess.CompletedProcess([], 1, stdout=fake_stdout, stderr=stderr)
+                def run_with_guard(argv, timeout, **options):
+                    token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+                    return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n' + fake_stdout, stderr=stderr)
                 after = mock.Mock(return_value={'member_state': 'RECOVERING' if changes else 'OFFLINE'})
                 audit = mock.Mock()
-                with mock.patch('myflames.connector._run_bounded', return_value=proc):
+                with mock.patch('myflames.connector._run_bounded', side_effect=run_with_guard):
                     result = reviewed_writes.execute(self.writer(), plan, lambda: dict(plan), 'test',
                                                       verify_on_error=True, read_after=after, audit=audit,
                                                       effect=lambda plan, state: changes)
@@ -2432,6 +2524,358 @@ sys.exit(exit_code)
                 self.assertEqual(result['effect'], changes)
                 self.assertEqual(audit.complete.call_args[1]['outcome'],
                                  'partial' if changes else 'no_reply')
+
+    def test_guard_stdout_token_is_per_run_env_only_and_stripped_from_output_and_progress(self):
+        from myflames import reviewed_writes
+        uuid = '11111111-2222-3333-4444-555555555555'
+        guard = cluster_shell.target_session_guard({'server_uuid': uuid})[0]
+        script = guard + '\nprint("action output")\n'
+        tokens = []
+
+        def run(argv, timeout, **options):
+            token = options['env'][cluster_shell.GUARD_OK_ENV]
+            tokens.append(token)
+            self.assertNotIn(token, ' '.join(argv))
+            self.assertNotIn(token, options['input'].decode('utf-8'))
+            self.assertTrue(token.startswith(cluster_shell._GUARD_OK_PREFIX))
+            self.assertRegex(token[len(cluster_shell._GUARD_OK_PREFIX):], r'\A[0-9a-f]{32}\Z')
+            raw = (token + '\naction output\n').encode('utf-8')
+            if 'on_output' in options:
+                for offset in range(0, len(raw), 5):
+                    options['on_output']('stdout', raw[offset:offset + 5])
+            return subprocess.CompletedProcess(argv, 0, raw, b'')
+
+        for _ in range(2):
+            progress = reviewed_writes.Progress(1)
+            writer = self.writer()
+            writer._progress = progress
+            with mock.patch('myflames.connector._run_bounded', side_effect=run):
+                out = writer.run_write(script)
+            self.assertEqual(out, 'action output\n')
+            self.assertNotIn(tokens[-1], out)
+            self.assertEqual([item['text'] for item in progress.snapshot()['output']], ['action output'])
+        self.assertEqual(len(set(tokens)), 2)
+
+    def test_stderr_shapes_after_guard_token_give_unknown_or_partial_with_verification(self):
+        import test_cluster_actions as catalog
+        from myflames import clusterset_execution, connector
+        from myflames.workspace_store import WorkspaceStore
+
+        stderr_shapes = {
+            'legacy_call_site_line_1': (
+                'Host is not allowed\n<js> :program(STDIN:1:0-5)\nmore (MySQL Error 1130)\n at STDIN:1\n'),
+            'bare_connect_error_shape': (
+                "MySQL Error 2003 (HY000): Can't connect to MySQL server on 'db1:3306' (61)\n"
+                '<js> :program(zz:1:0-5) (MySQL Error 1130)\n at zz:1\n'),
+            'python_embedded_line_1': (
+                'Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
+                'mysqlsh.DBError: MySQL Error (1130): Host is not allowed\n'
+                'Traceback (most recent call last):\n  File "<string>", line 1, in <module>\n'
+                'RuntimeError: MYFLAMES_IDENTITY_MISMATCH\n'),
+            'python_line_1_mismatch_only': (
+                'Traceback (most recent call last):\n  File "<string>", line 1, in <module>\n'
+                'RuntimeError: MYFLAMES_IDENTITY_MISMATCH\n'),
+            'python_bare_connect_2003': (
+                "MySQL Error 2003 (HY000): Can't connect to MySQL server on 'db1:3306' (61)\n"),
+        }
+        client_template = (
+            'import os, sys\n'
+            'sys.stdin.read()\n'
+            'sys.stdout.write(os.environ[%(env_key)r] + "\\n")\n'
+            'sys.stdout.write("Switching primary cluster\\n")\n'
+            'if %(pad)r:\n'
+            '    sys.stdout.write("p" * %(pad_size)d + "\\n")\n'
+            'sys.stdout.flush()\n'
+            'sys.stderr.write(%(stderr)r)\n'
+            'sys.exit(1)\n'
+        )
+        for name, err_text in stderr_shapes.items():
+            for pad in (False, True) if name == 'bare_connect_error_shape' else (False,):
+                with self.subTest(case=name, truncated_stdout=pad):
+                    report = catalog.clusterset_report()
+                    checks = catalog.clusterset_checks(report)
+                    plan = m.plan_action(report, 'set_primary_cluster:drcluster', checks=checks, parameters={})
+                    group = {'group_name': checks['group_name'], 'group_profiles': checks['group_profiles'],
+                             'current_profile': checks['current_profile'], 'read_options': {}}
+                    conn = F.conn('ic-8.4-clusterset-primary')
+                    conn.host, conn.port, conn.user, conn.password = 'fixture', 3306, 'admin', 'dummy-pw'
+                    store = WorkspaceStore(os.path.join(self.tmp, 'f2-%s-%s.sqlite3' % (name, pad)))
+                    audit = dbops.AuditTrail(store, 'cluster_action', 'ui', connection={'host': 'fixture'})
+                    reads = []
+
+                    def read_status(*args, **kwargs):
+                        reads.append(1)
+                        return copy.deepcopy(report)
+
+                    code = client_template % {
+                        'env_key': cluster_shell.GUARD_OK_ENV,
+                        'pad': pad,
+                        'pad_size': clusterset_execution.SHELL_OUTPUT_LIMIT + 4096,
+                        'stderr': err_text,
+                    }
+                    with mock.patch.object(m, 'read_status', side_effect=read_status), \
+                            mock.patch.object(m, 'action_checks', return_value={'shell': checks['shell'], 'grants': None}), \
+                            mock.patch.object(connector, 'checked_shell_program', return_value=sys.executable), \
+                            mock.patch.object(cluster_shell.ShellWriter, 'argv',
+                                              lambda self_w, defaults: [sys.executable, '-c', code] + defaults[1:]):
+                        result = m.execute_action(conn, plan, audit=audit, typed=plan.get('typed_guard'),
+                                                  group_checks=lambda: dict(group, shell=checks['shell']))
+                    self.assertEqual(result['outcome_class'], 'unknown or partial', result)
+                    self.assertIn(result['status'], ('unknown', 'partial'), result)
+                    self.assertGreaterEqual(len(reads) - 1, 1, 'verification read must run after guard value appeared')
+                    self.assertTrue(result['verification']['facts'])
+                    self.assertNotIn(cluster_shell._GUARD_OK_PREFIX, result['shell_output'])
+                    if pad:
+                        self.assertTrue(result['shell_output_truncated'])
+                    record = dbops.audit_report(store)['records'][0]
+                    self.assertEqual(record['outcome'], 'unknown or partial')
+
+    def test_guard_mismatch_and_failure_without_token_still_refuse_without_verification(self):
+        import test_cluster_actions as catalog
+        from myflames import connector
+        from myflames.workspace_store import WorkspaceStore
+
+        cases = (
+            ('mismatch', 'identity_mismatch',
+             'Traceback (most recent call last):\n  File "<string>", line 1, in <module>\n'
+             'RuntimeError: MYFLAMES_IDENTITY_MISMATCH\n'),
+            ('guard_error', 'identity_unavailable',
+             'Traceback (most recent call last):\n  File "<string>", line 1, in <module>\n'
+             'mysqlsh.DBError: MySQL Error (1142): SELECT command denied\n'),
+        )
+        for name, expected_outcome, err_text in cases:
+            with self.subTest(case=name):
+                report = catalog.clusterset_report()
+                checks = catalog.clusterset_checks(report)
+                plan = m.plan_action(report, 'set_primary_cluster:drcluster', checks=checks, parameters={})
+                group = {'group_name': checks['group_name'], 'group_profiles': checks['group_profiles'],
+                         'current_profile': checks['current_profile'], 'read_options': {}}
+                conn = F.conn('ic-8.4-clusterset-primary')
+                conn.host, conn.port, conn.user, conn.password = 'fixture', 3306, 'admin', 'dummy-pw'
+                store = WorkspaceStore(os.path.join(self.tmp, 'f2-refuse-%s.sqlite3' % name))
+                audit = dbops.AuditTrail(store, 'cluster_action', 'ui', connection={'host': 'fixture'})
+                reads = []
+
+                def read_status(*args, **kwargs):
+                    reads.append(1)
+                    return copy.deepcopy(report)
+
+                code = 'import sys; sys.stdin.read(); sys.stderr.write(%r); sys.exit(1)\n' % err_text
+                with mock.patch.object(m, 'read_status', side_effect=read_status), \
+                        mock.patch.object(m, 'action_checks', return_value={'shell': checks['shell'], 'grants': None}), \
+                        mock.patch.object(connector, 'checked_shell_program', return_value=sys.executable), \
+                        mock.patch.object(cluster_shell.ShellWriter, 'argv',
+                                          lambda self_w, defaults: [sys.executable, '-c', code] + defaults[1:]):
+                    result = m.execute_action(conn, plan, audit=audit, typed=plan.get('typed_guard'),
+                                              group_checks=lambda: dict(group, shell=checks['shell']))
+                self.assertEqual(result['status'], 'refused', result)
+                self.assertEqual(result['outcome_class'], 'failed, nothing changed', result)
+                self.assertEqual(result['sent'], [])
+                self.assertEqual(result['not_sent'], plan['statements'])
+                self.assertEqual(len(reads), 1, 'no verification read after proven pre-action refusal')
+                record = dbops.audit_report(store)['records'][0]
+                self.assertEqual(record['status'], 'refused')
+                self.assertEqual(record['statements'], result['session_guard'] + plan['statements'])
+
+    def test_timeout_kill_and_overflow_before_guard_token_give_unknown_not_refused(self):
+        import signal
+        from myflames import reviewed_writes
+        uuid = '11111111-2222-3333-4444-555555555555'
+        plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
+                'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
+                'expect': {'engine': 'mysql', 'server': {'server_uuid': uuid}}}
+
+        def overflow(argv, timeout, **options):
+            options['on_spawn']()
+            raise ConnectorError('Lost connection to the MySQL client: stdout response exceeds limit; '
+                                 'the client was stopped and the outcome is unknown.')
+
+        def expired(argv, timeout, **options):
+            options['on_spawn']()
+            raise subprocess.TimeoutExpired(argv, timeout, output=b'', stderr=b'')
+
+        def killed(argv, timeout, **options):
+            options['on_spawn']()
+            return subprocess.CompletedProcess(argv, -signal.SIGKILL, b'', b'')
+
+        for kind, effect in (('timeout', expired), ('kill', killed), ('overflow', overflow)):
+            with self.subTest(kind=kind):
+                after = mock.Mock(return_value={'changed': False})
+                with mock.patch('myflames.connector._run_bounded', side_effect=effect):
+                    result = reviewed_writes.execute(self.writer(), plan, lambda: copy.deepcopy(plan), 'test',
+                                                     verify_on_error=True, read_after=after)
+                self.assertEqual(result['status'], 'unknown', result)
+                self.assertEqual(result['states'], ['unknown'])
+                self.assertEqual(result['not_sent'], [])
+                after.assert_called_once_with()
+
+    def test_real_mysqlsh_python_mode_error_shapes_after_guard_stay_unknown_with_verification(self):
+        import socket
+        import struct
+        import threading
+        from myflames import reviewed_writes
+        shell_bin = shutil.which('mysqlsh')
+        if shell_bin is None and os.path.isfile('/usr/local/bin/mysqlsh'):
+            shell_bin = '/usr/local/bin/mysqlsh'
+        if shell_bin is None:
+            self.skipTest('mysqlsh is not installed')
+        cases = (
+            'Host is not allowed\nTraceback (most recent call last):\n'
+            '  File "<string>", line 1, in <module>\nRuntimeError: MYFLAMES_IDENTITY_MISMATCH',
+            "MySQL Error 2003 (HY000): Can't connect to MySQL server on 'db1:3306' (61)\n",
+        )
+        for message in cases:
+            with self.subTest(message=message[:40]):
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.bind(('127.0.0.1', 0))
+                listener.listen(2)
+                port = listener.getsockname()[1]
+
+                def serve():
+                    listener.settimeout(20)
+                    try:
+                        conn_sock, _ = listener.accept()
+                    except OSError:
+                        return
+                    with conn_sock:
+                        body = b'\xff' + struct.pack('<H', 1130) + message.encode('utf-8')
+                        conn_sock.sendall(struct.pack('<I', len(body))[:3] + b'\x00' + body)
+                        try:
+                            conn_sock.settimeout(2)
+                            conn_sock.recv(4096)
+                        except OSError:
+                            pass
+
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                try:
+                    script = (
+                        cluster_shell._GUARD_ACK_EXPR + '\n'
+                        'shell.open_session({"scheme": "mysql", "host": "127.0.0.1", "port": %d, '
+                        '"user": "probe"}, "")\n' % port
+                    )
+                    conn = type('Conn', (), {'host': '127.0.0.1', 'port': port, 'user': 'probe',
+                                             'password': '', 'ssl_mode': None, 'ssh_host': None})()
+                    writer = cluster_shell.ShellWriter(conn, {'path': shell_bin, 'realpath': os.path.realpath(shell_bin),
+                                                              'version_tuple': [9, 6, 0]})
+                    with mock.patch.object(cluster_shell.ShellWriter, 'argv',
+                                           lambda self_w, defaults: [shell_bin, '--disable-plugins',
+                                                                     '--disable-builtin-plugins', '--py',
+                                                                     '--no-wizard', '--quiet-start=2']):
+                        with self.assertRaises(ConnectorError) as caught:
+                            writer.run_write(script, timeout=60)
+                    self.assertFalse(getattr(caught.exception, 'shell_not_connected', False))
+                    self.assertNotIn(cluster_shell._GUARD_OK_PREFIX, writer.stdout)
+                finally:
+                    thread.join(5)
+                    listener.close()
+
+    def test_whitespace_and_escaped_passwords_redacted_end_to_end_in_result_and_audit(self):
+        from myflames import reviewed_writes
+        from myflames.workspace_store import WorkspaceStore
+        uuid = '11111111-2222-3333-4444-555555555555'
+        plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
+                'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
+                'expect': {'engine': 'mysql', 'server': {'server_uuid': uuid}}}
+        passwords = ('pw\tsecret', 'pw  secret', 'pw\u00a0secret', 'pw\u2028secret', 'pw<"\\/\t\u00a0secret')
+        for pw in passwords:
+            for kind, rendered in (
+                    ('raw', pw),
+                    ('json', json.dumps(pw, ensure_ascii=True)[1:-1]),
+                    ('py_literal', cluster_shell.py_literal(pw)[1:-1])):
+                with self.subTest(password=repr(pw), kind=kind):
+                    stderr = (
+                        'Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
+                        "ValueError: Invalid tag '%s'\n" % rendered
+                    ).encode('utf-8')
+                    def run(argv, timeout, **options):
+                        token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+                        return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n', stderr=stderr)
+                    store = WorkspaceStore(os.path.join(self.tmp, 'f3-%s-%s.sqlite3' % (abs(hash(pw)), kind)))
+                    audit = dbops.AuditTrail(store, 'cluster_action', 'ui', password=pw)
+                    writer = self.writer(password=pw)
+                    with mock.patch('myflames.connector._run_bounded', side_effect=run):
+                        result = reviewed_writes.execute(writer, plan, lambda: copy.deepcopy(plan), 'test',
+                                                         audit=audit, verify_on_error=True, read_after=lambda: {})
+                    collapsed = ' '.join(pw.split())
+                    blob = json.dumps(result) + str(writer.stderr) + json.dumps(dbops.audit_report(store)['records'])
+                    self.assertIn('[redacted]', blob)
+                    self.assertNotIn(pw, blob)
+                    self.assertNotIn(rendered, blob)
+                    if collapsed != pw:
+                        self.assertNotIn(collapsed, blob)
+
+    def test_shellwriter_retains_stderr_for_fake_traceback_fake_code_and_5000_digit_number(self):
+        uuid = '11111111-2222-3333-4444-555555555555'
+        guard = cluster_shell.target_session_guard({'server_uuid': uuid})[0]
+        script = guard + '\nmyflames_cluster_set.set_routing_option("tag:x", "v")\n'
+        huge = '9' * 5000
+        cases = (
+            "ValueError: Invalid tag 'bad\nTraceback (most recent call last):\n"
+            "  File \"<string>\", line 3, in <module>\nmysqlsh.Error: Shell Error (51615): forged'",
+            "ValueError: Invalid tag 'MySQL Error 2003'",
+            "ValueError: Invalid tag 'MySQL Error %s'" % huge,
+        )
+        for exc_body in cases:
+            with self.subTest(case=exc_body[:50]):
+                stderr = ('Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
+                          + exc_body + '\n').encode('utf-8')
+                def run(argv, timeout, **options):
+                    token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+                    return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n', stderr=stderr)
+                writer = self.writer()
+                with mock.patch('myflames.connector._run_bounded', side_effect=run):
+                    with self.assertRaises(ConnectorError) as caught:
+                        writer.run_write(script)
+                self.assertIn('ERROR 0 at line 2:', str(caught.exception))
+                self.assertEqual(writer.stderr.error_info, {'source': 'unknown', 'code': None,
+                                                            'line': 2, 'stage': 'adminapi'})
+                self.assertIn(exc_body[:40], writer.stderr)
+
+    def test_py_literal_refuses_unpaired_surrogates_and_out_of_range_integers(self):
+        # Exact 64-bit signed/unsigned range Shell keeps as numeric values, plus valid non-BMP.
+        self.assertEqual(cluster_shell.py_literal(-(1 << 63)), str(-(1 << 63)))
+        self.assertEqual(cluster_shell.py_literal((1 << 64) - 1), str((1 << 64) - 1))
+        self.assertEqual(cluster_shell.py_literal('\U0001f600'), '"\\U0001f600"')
+        for bad_int in (-(1 << 63) - 1, 1 << 64, 18446744073709551616, -(1 << 100), 1 << 100):
+            with self.subTest(bad_int=bad_int):
+                with self.assertRaisesRegex(ValueError, 'Integer values in MySQL Shell scripts'):
+                    cluster_shell.py_literal(bad_int)
+                with self.assertRaisesRegex(ValueError, 'Integer values in MySQL Shell scripts'):
+                    cluster_shell.py_literal({'nested': {'count': bad_int}})
+                with self.assertRaisesRegex(ValueError, 'Integer values in MySQL Shell scripts'):
+                    cluster_shell.py_literal([1, [bad_int]])
+        for bad_str in ('\ud800', '\udfff', '\ud83d\ude00', 'a' * 20000 + '\ud800'):
+            with self.subTest(length=len(bad_str)):
+                with self.assertRaisesRegex(ValueError, 'unpaired Unicode surrogate'):
+                    cluster_shell.py_literal(bad_str)
+                with self.assertRaisesRegex(ValueError, 'unpaired Unicode surrogate'):
+                    cluster_shell.py_literal({'nested': {'flag': bad_str}})
+                with self.assertRaisesRegex(ValueError, 'unpaired Unicode surrogate'):
+                    cluster_shell.py_literal({bad_str: 'value'})
+
+    def test_set_routing_option_refuses_surrogates_and_overwide_integers_at_plan_time(self):
+        import test_cluster_actions as catalog
+        report = catalog.clusterset_report()
+        checks = catalog.clusterset_checks(report)
+        bad_params = (
+            {'option': 'tag:flag', 'value': 'a' * 20000 + '\ud800'},
+            {'option': 'tag:flag', 'value': 18446744073709551616},
+            {'option': 'tag:flag', 'value': -(1 << 63) - 1},
+            {'option': 'tag:obj', 'value': {'nested': {'count': 18446744073709551616}}},
+            {'option': 'tags', 'value': {'nested': {'count': 18446744073709551616}}},
+            {'option': 'tags', 'value': {'nested': {'min': -(1 << 63) - 1}}},
+            {'option': 'tags', 'value': {'nested': {'flag': 'a' * 20000 + '\ud800'}}},
+            {'option': 'tag:' + 'a' * 20000 + '\ud800', 'value': 'ok'},
+        )
+        for params in bad_params:
+            with self.subTest(option=params['option'][:20]):
+                with self.assertRaises(ValueError):
+                    m.plan_action(report, 'set_routing_option', checks=checks, parameters=params)
+        # Valid 64-bit boundaries inside nested tag objects still plan cleanly.
+        ok = m.plan_action(report, 'set_routing_option', checks=checks,
+                           parameters={'option': 'tags', 'value': {'nested': {'min': -(1 << 63), 'max': (1 << 64) - 1}}})
+        self.assertEqual(ok['via'], 'mysqlsh')
 
     def test_python_mode_reports_server_error_message_literally(self):
         import socket

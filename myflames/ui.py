@@ -2795,7 +2795,9 @@ def _action_response(path, payload, workspace):
             from .connection_groups import begin_read
             observation = begin_read(workspace.store, target_profile).get("_topology_observation")
             try:
-                with guarded_connection(options) as conn:
+                from .clusterset_execution import supervise_shell
+                supervisor = getattr(workspace, "lifecycle", None) if kind == "cluster" else None
+                with guarded_connection(options) as conn, supervise_shell(conn, supervisor, None):
                     plan = _action_plan(kind, module, conn, payload, target=binding,
                                         group_checks=group_checks if routed else None)
                 candidate_expected = (plan.get("expect") or {}).get("replica_candidate")
@@ -2863,7 +2865,10 @@ def _action_response(path, payload, workspace):
                 extra = {"target": current_target, "group_checks": group_checks} if routed else {}
                 from .clusterset_execution import supervise_shell
                 supervisor = (getattr(workspace, "lifecycle", None)
-                              if kind == "cluster" and reviewed.get("via") == "mysqlsh" else None)
+                              if kind == "cluster" and (
+                                  reviewed.get("via") == "mysqlsh" or
+                                  str(reviewed.get("action") or "").startswith("create_replica_cluster:"))
+                              else None)
                 with supervise_shell(conn, supervisor, audit):
                     result = module.execute_action(conn, reviewed, audit=audit, typed=typed, before_send=before_send,
                                                    progress=progress, **extra)

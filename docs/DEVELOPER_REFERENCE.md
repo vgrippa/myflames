@@ -2386,11 +2386,21 @@ in Python) and, for `create_replica_cluster`, a short `shell.open_session`
 UUID check on the reviewed spare address (password from private 0600
 `MYFLAMES_SHELL_PASSWORD_FILE`) immediately before `create_replica_cluster`. The
 action reuses that checked `myflames_cluster` or `myflames_cluster_set` object;
-AdminAPI manages its own member connections. A different identity
-raises `RuntimeError("MYFLAMES_IDENTITY_MISMATCH")`; `ShellWriter` maps that
-first-line exception to a refusal with `sent: []`. Its guard is reviewed,
-token-bound and audited like the SQL prefix, and later error line numbers
-exclude it.
+AdminAPI manages its own member connections. Line 1 ends by reading a per-run
+value from `MYFLAMES_SHELL_GUARD_OK` (generated with `secrets.token_hex(16)` in
+the child environment, never in the reviewed script or argv), printing it to
+stdout and flushing. A different identity raises
+`RuntimeError("MYFLAMES_IDENTITY_MISMATCH")`. On the MySQL Shell path, "nothing
+was sent" is proven only when the process exited by itself with a nonzero exit
+code and that per-run value never appeared in complete stdout (signals,
+timeouts, stream overflow, workspace shutdown and truncation never prove nothing
+was sent); `ShellWriter` strips the value from display/JSON stdout and marks
+every post-guard `Refusal` (identity mismatch or guard failure) with
+`guard_sent = True` while pre-spawn refusals leave it unset. Once the per-run
+value appears on stdout, any failure belongs to the reviewed action (`unknown`
+or `partial`, with verification reads) regardless of stderr wording. Its guard
+is reviewed, token-bound and audited like the SQL prefix, and later error line
+numbers exclude it.
 ProxySQL Admin checks its persisted UUID with an Admin-local SQLite guard
 in the same batch login as the changes (see [ProxySQL](#proxysql)). Readyset
 retains its separate status re-read; its public-key `SHOW` cannot serve as a
@@ -2425,7 +2435,7 @@ password) produce an audited `refused` result before password lookup. A login
 consent refusal after `audit.attempt` completes that pending record as `refused`
 with no statements sent, rather than an error or an unknown outcome. MySQL
 Shell checks the same consent before reading credentials and immediately before
-spawn, then its first JavaScript line checks the global session's reviewed
+spawn, then its first Python line checks the global session's reviewed
 server UUID and the returned AdminAPI object's reviewed cluster identity.
 
 Every editor owner path checks the connection, including ended sessions,
@@ -3507,8 +3517,7 @@ intact. Reviewed actions, Kill, Parameters, rolling changes, Accounts and
 Replication all use this one method instead of private audit storage helpers.
 The guard stays in the row whenever a client call ran, including a failed
 login or a server refusal of the guard: client adapters that ran the guard
-and then raise `Refusal` (ProxySQL Admin, and MySQL Shell once its scripts
-set it) mark it `guard_sent = True`, and `reviewed_writes.execute` then keeps
+and then raise `Refusal` (ProxySQL Admin and MySQL Shell) mark it `guard_sent = True`, and `reviewed_writes.execute` then keeps
 the guard; an audit object without `complete_unsent` falls back to
 `complete`. Earlier sent packets keep their guarded rows when a later packet
 loses consent. Only a packet's owner that knows its client never started may
@@ -7813,7 +7822,8 @@ line omitted]`) through `Progress.emit` into the bounded `output` array (last 10
 up to the last 200 lines / 120,000 characters with a **Jump to latest** button
 when scrolled up and throttled polite status announcements (`1,500` ms). Clone
 cannot be stopped through this action once it starts; workspace action Shell
-processes join `LifecycleJobs` shutdown supervision (`supervise_shell`).
+processes and `clusterset_execution.read_candidate` preflight runs (at both
+plan and apply) join `LifecycleJobs` shutdown supervision (`supervise_shell`).
 For clone creation, action progress reports the reviewed `timeout_s` (86,400)
 and `idle_timeout_s` (3,600), matching the sender's overall and no-output limits.
 Other Shell actions retain their 600-second limit and omit `idle_timeout_s`.
@@ -7851,13 +7861,22 @@ MySQL Shell 9.7.1 `dissolve` leftover `clusterset_replication` rows on former
 replica members) and persisted `group_replication_start_on_boot` /
 `skip_replica_start`, using only saved group routes; missing schemas/rows and
 failed reads remain distinct. Only an unsent refusal (`status == "refused"` or
-`not_sent == plan["statements"]`, such as a pre-spawn refusal, a bare initial
-connect error before statement 1, or a first-line identity guard mismatch)
-produces `failed, nothing changed`. Any MySQL Shell error after starting
-produces `unknown or partial`: no action-level exception proves an internal
-pre-mutation stage (even `MYSQLSH 51004` during `dissolve` follows lock
-acquisition that can install persistent locking-service UDFs without binary
-logging). One pending audit record contains the bound guard and Python script,
+`not_sent == plan["statements"]`, proven by a pre-spawn refusal or by a
+self-exited nonzero Shell process whose complete stdout never carried the
+per-run `MYFLAMES_SHELL_GUARD_OK` acknowledgement, including a bare initial
+connect error or a guard-line mismatch/failure) produces
+`failed, nothing changed`. Signals, timeouts, stream overflow, workspace
+shutdown and truncated streams never prove nothing was sent. Once the per-run
+value appears on stdout, any MySQL Shell error produces `unknown or partial`
+with SQL verification reads: stderr wording never overrides that proof, and no
+action-level exception proves an internal pre-mutation stage (even `MYSQLSH
+51004` during `dissolve` follows lock acquisition that can install persistent
+locking-service UDFs without binary logging). `cluster_shell.error_text`
+redacts the complete raw stderr (raw, JSON-escaped and Python-escaped secret
+variants) before splitting or normalizing whitespace, treats continuation lines
+of an exception message as data rather than a separate traceback, reads numeric
+codes only from the top-level summary prefix (`mysqlsh.Error`, `mysqlsh.DBError`
+or bare initial `MySQL Error N`) and bounds digit runs to 10 digits. One pending audit record contains the bound guard and Python script,
 then is completed with the outcome class and SQL evidence. The fixed
 `check_clusterset` expression is read-only (`ui.py` allows `read` policy only
 when the reviewed statement equals `_shell_check_clusterset(SHELL_MIN_VERSION)`),
@@ -8320,9 +8339,12 @@ The table shows equivalent argument notation; the review contains the exact
 one-line call. `cluster_shell.py_literal` (`cluster._py`) encodes every server
 or user value as a pure-ASCII Python literal (data only, never concatenated
 into code): strings escape `<`, newlines, NUL, quotes, backslashes and Unicode
-separators, and JSON serialization converts Shell `Dict`/`List` values on Shell
-8.0.32 as well as 8.0.33+. No preview call is generated: creation and removal
-previews can modify servers in Shell 9104d2f0b.
+separators, unpaired Unicode surrogates (`U+D800`–`U+DFFF`) and integers outside
+Shell's 64-bit numeric range (`-2**63` to `2**64 - 1`, including inside nested
+routing tag objects) are refused with `ValueError` at plan/review time before
+anything is sent, and JSON serialization converts Shell `Dict`/`List` values on
+Shell 8.0.32 as well as 8.0.33+. No preview call is generated: creation and
+removal previews can modify servers in Shell 9104d2f0b.
 
 ##### ClusterSet plan contract
 

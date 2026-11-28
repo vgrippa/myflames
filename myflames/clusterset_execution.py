@@ -156,10 +156,48 @@ def _hex(value):
     return "CONVERT(0x%s USING utf8mb4)" % data if data else "''"
 
 
+@contextmanager
+def _supervise_peer(peer, groups):
+    """Register a preflight peer's SQL and Shell clients with the workspace tool groups."""
+    if groups is None:
+        yield peer
+        return
+    if groups.closed:
+        raise ConnectorError("The workspace is closing; the client was not started.")
+    had_groups = "_tool_groups" in peer.__dict__
+    previous_groups = peer.__dict__.get("_tool_groups")
+    original_client = getattr(peer, "_run_client", None)
+    had_client = "_run_client" in peer.__dict__
+    saved_client = peer.__dict__.get("_run_client")
+    peer._tool_groups = groups
+    if original_client is not None:
+        def run_client(*args, **kwargs):
+            if groups.closed:
+                raise ConnectorError("The workspace is closing; the client was not started.")
+            kwargs["tool_groups"] = groups
+            return original_client(*args, **kwargs)
+        peer._run_client = run_client
+    try:
+        yield peer
+    finally:
+        if had_groups:
+            peer._tool_groups = previous_groups
+        elif "_tool_groups" in peer.__dict__:
+            delattr(peer, "_tool_groups")
+        if original_client is not None:
+            if had_client:
+                peer._run_client = saved_client
+            elif "_run_client" in peer.__dict__:
+                delattr(peer, "_run_client")
+
+
 def read_candidate(conn, report, action, checks):
     """Read only the selected, consenting spare, during review and pre-send."""
     from . import cluster as c
     from .cluster_shell import ShellWriter, target_session_guard
+    groups = getattr(conn, "_tool_groups", None)
+    if groups is not None and groups.closed:
+        raise ConnectorError("The workspace is closing; the client was not started.")
     pid = c._action_name(action)[1]
     options = checks.get("read_options") or {}
     profiles = options.get("profiles") or ()
@@ -189,14 +227,15 @@ def read_candidate(conn, report, action, checks):
         return rows[0][1]
 
     if route.get("self"):
-        gtids = primary_gtids(conn)
+        with _supervise_peer(conn, groups) as source:
+            gtids = primary_gtids(source)
     else:
         primary_profile = next((p for p in profiles if p.get("id") == route.get("profile_id")), None)
         if primary_profile is None:
             raise ValueError("The primary's saved route is no longer in this group.")
-        with opener(primary_profile) as source:
+        with opener(primary_profile) as source, _supervise_peer(source, groups):
             gtids = primary_gtids(source)
-    with opener(profile) as target:
+    with opener(profile) as target, _supervise_peer(target, groups):
         # Reader starts a client for every query. Each result, including an
         # empty GR/metadata table, must carry the reviewed UUID in that same
         # login, with reconnect disabled. Direct server routes are required;

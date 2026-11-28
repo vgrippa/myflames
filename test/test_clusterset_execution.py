@@ -23,6 +23,7 @@ from myflames.workspace_store import WorkspaceStore
 
 SHELL = dict(fixtures.SHELL, version="9.7.1", version_tuple=[9, 7, 1])
 SPARE_UUID = "bbbbbbbb-cccc-dddd-eeee-000000000001"
+_REAL_SHELL_RUN_WRITE = cluster_shell.ShellWriter.run_write
 
 
 def topology():
@@ -356,6 +357,8 @@ class EndpointHarness(Home):
             if self.mutate_after:
                 self.mutate_after()
             if self.error:
+                if isinstance(self.error, BaseException):
+                    raise self.error
                 raise ConnectorError(self.error)
             return cluster_shell._status_output(self.output, writer.password, cluster_shell._clusterset_identity(script))
 
@@ -396,6 +399,20 @@ class EndpointExecutionTests(EndpointHarness):
         self.assertEqual(result["outcome_class"], "verified", result)
         expected = "\n".join(plan["session_guard"] + plan["statements"])
         self.assertEqual(self.sent, [expected])
+
+    def test_plan_endpoint_refuses_surrogate_after_20000_ascii_and_out_of_range_tag_integers(self):
+        cases = (
+            {"option": "tag:flag", "value": "a" * 20000 + "\ud800"},
+            {"option": "tags", "value": {"nested": {"count": 18446744073709551616}}},
+            {"option": "tags", "value": {"nested": {"min": -(1 << 63) - 1}}},
+            {"option": "tag:obj", "value": {"nested": ["a" * 20000 + "\udfff"]}},
+        )
+        for params in cases:
+            with self.subTest(option=params["option"]):
+                with self.assertRaises(ValueError):
+                    self.plan("set_routing_option", parameters=params)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(dbops.audit_report(self.store)["records"], [])
 
     def test_audit_is_one_record_containing_exact_js_target_outcome_and_sql_facts(self):
         plan = self.plan()
@@ -718,16 +735,27 @@ class EndpointExecutionTests(EndpointHarness):
                 self.assertEqual(result["shell_error_info"]["source"], "unknown")
 
     def test_provenance_is_retained_and_only_guard_failures_prove_no_send(self):
-        for source, stage, location, expected in (
-            ("mysql", "adminapi", 2, "unknown or partial"),
-            ("mysqlsh", "adminapi", 2, "unknown or partial"),
-            ("unknown", "identity_guard", 1, "failed, nothing changed"),
-            ("mysqlsh", "unknown", 2, "unknown or partial"),
-            ("mysqlsh", "identity_guard", 1, "failed, nothing changed"),
+        for source, stage, location, as_refusal, expected in (
+            ("mysql", "adminapi", 2, False, "unknown or partial"),
+            ("mysqlsh", "adminapi", 2, False, "unknown or partial"),
+            ("unknown", "identity_guard", 1, True, "failed, nothing changed"),
+            ("mysqlsh", "unknown", 2, False, "unknown or partial"),
+            ("mysqlsh", "identity_guard", 1, True, "failed, nothing changed"),
+            # A ConnectorError claiming line 1 without ShellWriter's proven
+            # guard refusal must never produce "failed, nothing changed".
+            ("mysqlsh", "identity_guard", 1, False, "unknown or partial"),
         ):
-            with self.subTest(source=source, stage=stage):
-                self.error = "mysqlsh exited 1: ERROR 51317 at line %d: synthetic failure" % location
+            with self.subTest(source=source, stage=stage, as_refusal=as_refusal):
                 self.error_info = {"source": source, "code": 51317, "line": location, "stage": stage}
+                if as_refusal:
+                    refusal = reviewed_writes.Refusal(
+                        "The identity check could not run: synthetic failure. Nothing was sent.",
+                        "identity_unavailable",
+                    )
+                    refusal.guard_sent = True
+                    self.error = refusal
+                else:
+                    self.error = "mysqlsh exited 1: ERROR 51317 at line %d: synthetic failure" % location
                 result = self.apply(self.plan("set_primary_cluster:drcluster"))
                 self.assertEqual(result["outcome_class"], expected, result)
                 self.assertEqual(result["shell_error_info"], self.error_info)
@@ -780,6 +808,8 @@ class CandidateEndpointTests(EndpointHarness):
             self.send_timeouts.append(kwargs.get("timeout"))
             self.send_idle_timeouts.append(kwargs.get("idle_timeout"))
             if self.error:
+                if isinstance(self.error, BaseException):
+                    raise self.error
                 raise ConnectorError(self.error)
             return "Created replica cluster.\n"
 
@@ -901,6 +931,105 @@ class CandidateEndpointTests(EndpointHarness):
         self.assertEqual(records[0]["outcome"], "unknown or partial")
         self.assertIn("Unknown or partial", records[0]["message"])
         self.assertIn(message, result["error"])
+
+    @unittest.skipUnless(os.name == "posix", "desktop process-group supervision is POSIX")
+    def test_workspace_shutdown_during_candidate_preflight_stops_shell_at_plan_and_apply(self):
+        import sys
+        import threading
+        import time
+        from myflames import connector, lifecycle
+
+        # Pre-plan once cleanly so the apply phase can exercise its real token
+        # and preflight before sending, then test shutdown on both plan and apply.
+        reviewed_plan = self.plan(parameters={"name": "newcluster", "recoveryMethod": "incremental"})
+        for phase in ("plan", "apply"):
+            with self.subTest(phase=phase):
+                registry = os.path.join(self.temp.name, "tool-groups-%s.json" % phase)
+                report_path = os.path.join(self.temp.name, "preflight-client-%s.json" % phase)
+                manager = lifecycle.LifecycleJobs(registry)
+                self.addCleanup(manager.close)
+                self.workspace.lifecycle = manager
+                client_code = (
+                    "import json, os, sys, time\n"
+                    "defaults = [a for a in sys.argv if a.startswith('--defaults-file=')][0].split('=', 1)[1]\n"
+                    "with open(%r, 'w') as handle:\n"
+                    "    json.dump({'pid': os.getpid(), 'defaults': defaults,\n"
+                    "               'has_password': 'password=' in open(defaults).read()}, handle)\n"
+                    "sys.stdin.read()\n"
+                    "time.sleep(60)\n" % report_path
+                )
+                self.candidate.host, self.candidate.port = "spare", 3306
+                self.candidate.user, self.candidate.password = "admin", "secret-spare"
+                self.candidate.ssl_mode, self.candidate.ssh_host = None, None
+                outcome = {}
+
+                def request():
+                    try:
+                        if phase == "plan":
+                            outcome["result"] = self.plan(parameters={"name": "newcluster",
+                                                                      "recoveryMethod": "incremental"})
+                        else:
+                            outcome["result"] = self.apply(reviewed_plan)
+                    except BaseException as exc:
+                        outcome["error"] = exc
+
+                # Restore the real ShellWriter.run_write inside this subTest so the
+                # actual subprocess, option file and ToolGroups supervision run.
+                worker = threading.Thread(target=request, daemon=True)
+                with mock.patch.object(cluster_shell.ShellWriter, "run_write", new=_REAL_SHELL_RUN_WRITE), \
+                        mock.patch.object(connector, "checked_shell_program", return_value=sys.executable), \
+                        mock.patch.object(cluster_shell.ShellWriter, "argv",
+                                          lambda self_w, defaults: [sys.executable, "-c", client_code] + defaults[1:]):
+                    worker.start()
+                    try:
+                        deadline = time.monotonic() + 8
+                        facts = None
+                        while time.monotonic() < deadline:
+                            if os.path.exists(report_path):
+                                try:
+                                    with open(report_path) as handle:
+                                        facts = json.load(handle)
+                                    break
+                                except (OSError, ValueError):
+                                    pass
+                            if not worker.is_alive():
+                                break
+                            time.sleep(0.02)
+                        self.assertIsNotNone(facts, "stand-in preflight client did not start: %r" % (outcome,))
+                        self.assertTrue(facts["has_password"])
+                        with open(registry) as handle:
+                            listed = json.load(handle)["groups"]
+                        self.assertEqual(listed, [facts["pid"]])
+                        remaining = manager.shutdown(term_wait=0.2, kill_wait=0.5, join_wait=3)
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive())
+                        self.assertEqual(remaining, [])
+                        self.assertFalse(lifecycle._group_alive(facts["pid"]))
+                        self.assertFalse(os.path.exists(facts["defaults"]))
+                        with open(registry) as handle:
+                            self.assertEqual(json.load(handle)["groups"], [])
+                    finally:
+                        manager.groups.close_spawning()
+                        manager.groups.terminate(term_wait=0.1, kill_wait=0.5)
+                        worker.join(3)
+
+    def test_closed_tool_groups_refuse_candidate_preflight_before_opening_spare(self):
+        from myflames import lifecycle
+        groups = lifecycle.ToolGroups()
+        groups.close_spawning()
+        self.conn._tool_groups = groups
+        opened = []
+
+        @contextmanager
+        def fail_opener(profile):
+            opened.append(profile["id"])
+            yield self.candidate
+
+        checks = {"shell": SHELL, "group_name": "G", "group_profiles": [self.spare],
+                  "read_options": {"profiles": [self.spare], "open_profile": fail_opener}}
+        with self.assertRaisesRegex(ConnectorError, "workspace is closing"):
+            execution.read_candidate(self.conn, self.report, "create_replica_cluster:spare", checks)
+        self.assertEqual(opened, [])
 
 
 class VerificationFactsTests(unittest.TestCase):

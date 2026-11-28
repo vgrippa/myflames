@@ -1174,6 +1174,66 @@ class Endpoints(Home):
                 self.assertEqual(conn.writes, [])
                 checks_spy.assert_not_called()
 
+    def test_execute_action_refuses_changed_server_before_action_checks_and_preflights(self):
+        from myflames import cluster_shell
+        other_uuid = '99999999-9999-4999-8999-999999999999'
+        cases = (
+            ('create_replica_cluster:spare', {'name': 'newc', 'recoveryMethod': 'clone'}, False),
+            ('force_primary_cluster:drcluster', {}, True),
+            ('set_primary_cluster:drcluster', {}, False),
+        )
+        for action, parameters, unreachable_primary in cases:
+            with self.subTest(action=action):
+                report = clusterset_report()
+                checks = clusterset_checks(report)
+                if unreachable_primary:
+                    clusterset_unreachable(report, checks, m._clusterset_primary(report)['name'])
+                plan = m.plan_action(report, action, checks=checks, parameters=parameters)
+                calls = []
+
+                def opener(profile):
+                    raise AssertionError('changed server must not open peer profiles after status read')
+
+                group = {
+                    'group_name': checks['group_name'],
+                    'group_profiles': checks['group_profiles'],
+                    'current_profile': checks['current_profile'],
+                    'read_options': {
+                        'profiles': checks['group_profiles'],
+                        'open_profile': opener,
+                        'current_profile_id': checks['current_profile']['id'],
+                        'current_profile': checks['current_profile'],
+                    },
+                }
+
+                def read_status(conn, **options):
+                    calls.append('read_status(grouped=%s)' % ('open_profile' in options))
+                    changed = copy.deepcopy(report)
+                    changed['server']['server_uuid'] = other_uuid
+                    return changed
+
+                def record(name, value=None):
+                    def fn(*args, **kwargs):
+                        calls.append(name)
+                        return value
+                    return fn
+
+                conn = F.conn('ic-8.4-clusterset-primary')
+                with mock.patch.object(m, 'read_status', side_effect=read_status), \
+                        mock.patch.object(m, 'action_checks', side_effect=record('action_checks', {})), \
+                        mock.patch.object(m, '_clusterset_failover_evidence',
+                                          side_effect=record('failover_preflight', {})), \
+                        mock.patch.object(clusterset_execution, 'read_candidate',
+                                          side_effect=record('spare_preflight')), \
+                        mock.patch.object(cluster_shell.ShellWriter, 'run_write', side_effect=record('SHELL')):
+                    result = m.execute_action(conn, plan, typed=plan.get('typed_guard'),
+                                              group_checks=lambda: group)
+                self.assertEqual(result['status'], 'refused', result)
+                self.assertEqual(result['sent'], [])
+                self.assertEqual(result['not_sent'], plan['statements'])
+                self.assertEqual(calls, ['read_status(grouped=True)'])
+                self.assertIn('reaches another server or cluster', result['message'])
+
 
 if __name__ == '__main__':
     unittest.main()
