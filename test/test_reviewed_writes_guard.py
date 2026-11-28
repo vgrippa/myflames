@@ -406,8 +406,11 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual((record['status'], record['outcome']),
                                  ('unknown', 'timeout' if 'timed out' in error else 'no_reply'))
 
-    def test_shell_replyless_errors_report_only_visible_partial_changes(self):
-        for error in ('ERROR 2013 (HY000): Lost connection', 'RuntimeError: AdminAPI operation failed'):
+    def test_shell_errors_report_only_visible_partial_changes(self):
+        for error in ('ERROR 2013 (HY000): Lost connection', 'RuntimeError: AdminAPI operation failed',
+                      'ERROR 1290 at line 2: mysqlsh.DBError: MySQL Error (1290): Server is read only',
+                      'ERROR 51153 at line 2: mysqlsh.Error: Shell Error (51153): Errant transactions',
+                      'ERROR 1045 at line 2: mysqlsh.DBError: MySQL Error (1045): Member access denied'):
             for observed in ('changed', 'unchanged', 'unreadable'):
                 with self.subTest(error=error, observed=observed):
                     plan = self.plan()
@@ -423,6 +426,8 @@ class GuardTests(unittest.TestCase):
                                                    verify_on_error=True, progress=progress)
                     expected = 'partial' if observed == 'changed' else 'unknown'
                     self.assertEqual((out['status'], out['states'], out['sent']), (expected, ['unknown'], []))
+                    self.assertEqual(out['not_sent'], [])
+                    self.assertIn(out['error'], out['message'])
                     self.assertEqual(len(writer.writes), 1)
                     after.assert_called_once_with()
                     self.assertEqual(progress.snapshot()['status'], expected)

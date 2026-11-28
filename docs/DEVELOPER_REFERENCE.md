@@ -2454,13 +2454,14 @@ complete stdout (signals, timeouts, stream overflow, workspace shutdown and
 truncation never prove nothing was sent); an exit 0 without the per-run value,
 or a `MYFLAMES_GUARD_OK:` prefix without the right per-run value, is `unknown`
 with verification reads. `ShellWriter` strips the value from display/JSON
-stdout and marks every post-guard `Refusal` (identity mismatch or guard
-failure) with `guard_sent = True` while pre-spawn refusals leave it unset.
-After the per-run value appears on stdout, ClusterSet actions are `unknown` or
-`partial` with verification reads; Cluster-level actions read `failed` only
-when stderr holds exactly one MySQL Shell exception whose summary carries a
-server error code and the verification read shows no change; anything else is
-`unknown` (or `partial` when the verification read shows a visible change). Its
+stdout and marks a `Refusal` from an executed identity check (identity mismatch
+or guard failure before acknowledgement) with `guard_sent = True`, while
+pre-spawn refusals leave it unset.
+After the per-run value appears on stdout, every MySQL Shell action failure,
+Cluster and ClusterSet alike, is `unknown` or `partial` with verification
+reads, regardless of stderr wording or a coded MySQL Shell exception. A visible
+change makes the result `partial`; no visible change or an unavailable read
+leaves it `unknown`, never `failed` or `refused_by_server`. Its
 guard is reviewed, token-bound and audited like the SQL prefix, and later error
 line numbers exclude it.
 ProxySQL Admin checks its persisted UUID with an Admin-local SQLite guard
@@ -8032,21 +8033,21 @@ replica members) and persisted `group_replication_start_on_boot` /
 `skip_replica_start`, using only saved group routes; missing schemas/rows and
 failed reads remain distinct. Only an unsent refusal (`status == "refused"` or
 `not_sent == plan["statements"]`, proven by a pre-spawn refusal or by a
-self-exited nonzero Shell process whose complete stdout never carried the
-per-run `MYFLAMES_SHELL_GUARD_OK` acknowledgement, including a bare initial
+self-exited nonzero Shell process whose complete stdout carried neither the
+per-run `MYFLAMES_SHELL_GUARD_OK` value nor the `MYFLAMES_GUARD_OK:` prefix,
+including a bare initial
 connect error or a guard-line mismatch/failure) produces
 `failed, nothing changed`. Signals, timeouts, stream overflow, workspace
 shutdown and truncated streams never prove nothing was sent, and an exit 0
 without the per-run value or a `MYFLAMES_GUARD_OK:` prefix without the right
 value is `unknown` with SQL verification reads. After the per-run value appears
-on stdout, ClusterSet actions are `unknown` or `partial` with SQL verification
-reads (no action-level exception proves an internal pre-mutation stage; even
-`MYSQLSH 51004` during `dissolve` follows lock acquisition that can install
-persistent locking-service UDFs without binary logging); Cluster-level actions
-read `failed` only when stderr holds exactly one MySQL Shell exception whose
-summary carries a server error code and the verification read shows no change;
-anything else is `unknown` (or `partial` when the verification read shows a
-visible change). `cluster_shell.error_text`
+on stdout, every MySQL Shell action failure, Cluster and ClusterSet alike, is
+`unknown` or `partial` with SQL verification reads, regardless of stderr wording
+or a coded MySQL Shell exception (no action-level exception proves an internal
+pre-mutation stage; even `MYSQLSH 51004` during `dissolve` follows lock acquisition that can install
+persistent locking-service UDFs without binary logging). A visible change makes
+the result `partial`; no visible change or an unavailable read leaves it
+`unknown`, never `failed` or `refused_by_server`. `cluster_shell.error_text`
 redacts the complete raw stderr (raw, JSON-escaped and Python-escaped secret
 variants) before splitting or normalizing whitespace, reports the location as
 unknown when stderr holds more than one traceback-shaped block, reads numeric
