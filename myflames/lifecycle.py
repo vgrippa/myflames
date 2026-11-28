@@ -227,8 +227,10 @@ def tool_error_line(stderr, passwords=()):
     summary, never a source frame or earlier chained exception. Otherwise the
     first error line wins (else the first remaining line).
     """
-    raw_text = strip_ansi(stderr).replace('\r\n', '\n')
-    redacted_text = _safe(raw_text, passwords)
+    normalized = (stderr or '').replace('\r\n', '\n')
+    raw_text = strip_ansi(normalized)
+    # Redact before and after removing ANSI codes: a password may contain them.
+    redacted_text = _safe(strip_ansi(_safe(normalized, passwords)), passwords)
     raw_lines = raw_text.splitlines()
     redacted_lines = redacted_text.splitlines()
     if len(raw_lines) == len(redacted_lines):
@@ -350,21 +352,34 @@ def _password_variants(password):
 
 
 def _safe(value, passwords=()):
-    value = dbops.redact_value(value)
-    # Remove longer secrets first when one password contains the other. Tools
-    # may echo a JSON, Python repr()/ascii() or option-file escaped value
-    # instead of the raw password. Python uses \U escapes for non-BMP
-    # characters in our scripts.
+    # Replace the known passwords first, in every form a tool may echo (raw,
+    # with ANSI codes removed, JSON, Python repr()/ascii() or option-file
+    # escaped, SQL-quoted), longest first; generic patterns run afterwards so
+    # they cannot cut a known password into fragments that no longer match.
     variants = set()
     for password in passwords:
-        if isinstance(password, str) and password:
-            variants.update(_password_variants(password))
-            if '\r\n' in password:
-                variants.update(_password_variants(password.replace('\r\n', '\n')))
-    for password in sorted(variants, key=len, reverse=True):
-        if password:
-            value = dbops.redact_value(value, password)
-    return value
+        if not (isinstance(password, str) and password):
+            continue
+        forms = {password}
+        if '\r\n' in password:
+            forms.add(password.replace('\r\n', '\n'))
+        for form in list(forms):
+            stripped = strip_ansi(form)
+            if stripped:
+                forms.add(stripped)
+        for form in forms:
+            for variant in _password_variants(form):
+                variants.update((variant, variant.replace("'", "''"),
+                                 variant.replace('\\', '\\\\').replace("'", "\\'"),
+                                 variant.replace('"', '""')))
+    ordered = [variant for variant in sorted(variants, key=len, reverse=True) if variant]
+    if isinstance(value, str):
+        for variant in ordered:
+            value = value.replace(variant, dbops.REDACTED)
+        return dbops.redact_value(value)
+    for variant in ordered:
+        value = dbops.redact_value(value, variant)
+    return dbops.redact_value(value)
 
 
 def _report_safe(value, passwords=(), field=''):
@@ -1435,7 +1450,7 @@ class LifecycleJob(object):
         if overflow.is_set():
             raise LifecycleError('Tool output exceeded the 16 MiB capture limit.')
         if proc.returncode:
-            detail = tool_error_line(stderr, self.passwords) or _safe(strip_ansi(stderr), self.passwords)[-4000:]
+            detail = tool_error_line(stderr, self.passwords) or _safe(strip_ansi(_safe(stderr, self.passwords)), self.passwords)[-4000:]
             error = LifecycleError('Tool exited %d: %s' % (proc.returncode, detail))
             error.server_error_code = _tool_error_code(stderr)
             raise error

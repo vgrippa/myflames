@@ -455,3 +455,24 @@ class ErrorCodeDigitBoundTests(unittest.TestCase):
         self.assertIsNone(lifecycle._tool_error_code(stderr))
         self.assertEqual(lifecycle._tool_error_code("ERROR: MySQL Error 2003 (HY000): Can't connect\n"), 2003)
 
+
+class RedactionOrderTests(unittest.TestCase):
+    def test_url_shaped_password_is_fully_redacted(self):
+        from myflames import lifecycle
+        password = "head mysql://user:token@host tail"
+        line = lifecycle.tool_error_line("ERROR: bad value " + password + "\n", [password])
+        for fragment in ("head", "token", "tail", "mysql://user"):
+            self.assertNotIn(fragment, line)
+        tail = lifecycle._safe(lifecycle.strip_ansi(lifecycle._safe("NOTE: " + password, [password])), [password])
+        self.assertNotIn("token", tail)
+        self.assertNotIn("tail", tail)
+
+    def test_password_with_ansi_codes_is_redacted(self):
+        from myflames import lifecycle
+        password = "head\x1b[31msecret-tail"
+        line = lifecycle.tool_error_line("ERROR: bad value " + password + "\n", [password])
+        self.assertNotIn("secret-tail", line)
+        self.assertNotIn("headsecret", line)
+        stripped_echo = lifecycle.tool_error_line("ERROR: bad value headsecret-tail\n", [password])
+        self.assertNotIn("secret-tail", stripped_echo)
+
