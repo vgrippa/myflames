@@ -27,3 +27,5 @@
 ^Workspace npm dependencies are needed to bundle the actual TypeScript helper$
 # Source checkouts do not track the optional workspace build.
 ^Workspace assets are not built; run `npm ci` and `npm run build` in apps/workspace$
+# Real MySQL Shell runs need mysqlsh, which CI runners do not install (test_lifecycle_errors).
+^mysqlsh is not installed$

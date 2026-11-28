@@ -14,6 +14,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Improvements
 
+- Improves **Maintenance** dump, restore and upgrade check with MySQL Shell: myflames now runs the MySQL Shell scripts it builds in Python mode, accounts without a password no longer wait on a Shell prompt, and errors show the tool's own message with passwords removed in more of the forms a tool can echo.
 - The workspace's first screen loads about 10 KB less code: the Import plan dialog, the command palette's command list and the skip-loop polling of restored workspaces and other group members now load with their own chunks instead of the entry, with no change to how they open or run.
 - Changes disabled action buttons in **Cluster**, **Readyset**, **Topology** > **Parameters** (**Change on every member…**) and everywhere a missing privilege or policy blocks an action: the reason no longer sits under the button; clicking the button (or pressing Enter or Space) opens a message anchored to it with the reason, how to fix it and, when a privilege is missing, the exact `GRANT` statement to copy. Escape, a click outside or **Close** dismisses the message and returns focus to the button, and screen readers hear the reason as the button's description.
 - Secret redaction now skips unneeded variable-inventory, follow-up and REPLACE scans on large SQL scripts and uses faster linear scanning for SET statements and inventory literals, reducing redaction time while ensuring redaction never redacts less.
@@ -21,6 +22,8 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Bug fixes
 
+- Fixed MySQL Shell dumps, restores and dry runs failing on their first step with MySQL Shell 8.0 and 8.4.
+- Fixed a dump or restore that failed after it had started being reported as a connection failure.
 - Fixed an issue where the reason shown for an unavailable **Copy** on a suggested statement (Full analysis report, Configuration, Tables, Indexes and the plan's Row estimate) closed by itself right after it opened. It now stays open until Escape, a click outside, **Close** or a second click on the button.
 - Clarified why sensitive parameter editors start empty: the current value is hidden, and a replacement must be typed in full.
 - Fixed VillageSQL dump selection to use mysqldump, including for whole-instance dumps. When only MySQL Shell is available, myflames explains that mysqldump is needed for custom types. Explicit selection of the internal villagesql schema is refused; restore checks use the target server's schema classification.
