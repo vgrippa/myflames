@@ -159,6 +159,7 @@ _SHELL_ERROR_CODE = re.compile(
     r'(?:(?:ERROR|mysqlsh\.(?:DBError|Error)):\s*)*'
     r'(?:MySQL(?:\s+Shell)?|Shell)\s+Error\s+(?:\((\d{1,10})\)|(\d{1,10})(?:\s*\([A-Za-z0-9]{5}\))?):'
     r'|ERROR:\s*(?:Error\s+)?(\d{3,5})(?:\s*\([A-Za-z0-9]{5}\))?:'
+    r'|ERROR:\s*MYSQLSH\s+(\d{1,10}):'
     r')'
 )
 

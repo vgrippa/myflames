@@ -1067,3 +1067,10 @@ class DeveloperReferenceScopeTests(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 
+
+class ShellCliErrorFormTests(unittest.TestCase):
+    def test_command_line_integration_error_code_is_read(self):
+        from myflames import lifecycle
+        self.assertEqual(lifecycle._tool_error_code("ERROR: MYSQLSH 1644: something failed\n"), 1644)
+        self.assertIsNone(lifecycle._tool_error_code("ERROR: MYSQLSH " + "7" * 5000 + ": forged\n"))
+
