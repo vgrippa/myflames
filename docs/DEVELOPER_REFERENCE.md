@@ -7519,10 +7519,17 @@ invocations select `--py`, including the command-line integration used by the
 upgrade checker. Dump and restore pass Python dictionaries to `util.dump_instance`,
 `util.dump_schemas`, `util.dump_tables` and `util.load_dump`; option keys such as
 `dryRun`, `showProgress`, `ddlOnly` and `progressFile` keep their Shell spelling.
-Paths and names are escaped Python literals on stdin. The session marker uses
-`session.get_connection_id()` and a flushed Python `print` line. Python exception
-summaries are extracted from stderr tracebacks, and MySQL/Shell error codes are
-read before password redaction.
+Paths and names are escaped Python literals on stdin, and lone surrogates in
+directory paths, schema or table names, manifest paths and Shell literals are
+refused at plan time before any tool runs. The session marker uses
+`session.get_connection_id()` and a flushed Python `print` line. Tool stderr
+normalizes CRLF and is redacted in full (including Python `repr()` and
+option-file escapes) before line splitting and whitespace collapsing. Python
+exception summaries (including colon-less exceptions such as `KeyboardInterrupt`
+and headerless `SyntaxError`) are extracted from stderr tracebacks, and
+MySQL/Shell error codes are read across Python exception summaries, Shell
+connection-setup/CLI forms (`ERROR: MySQL Error N (STATE):`, `MySQL Error N
+(STATE):`, `ERROR: ...`) and classic client `ERROR N` before password redaction.
 
 Group consent is rechecked at transport setup and immediately before every control, cancellation, monitoring, MySQL Shell, dump or restore client spawn (including both clone endpoints); tools that open internal sessions, such as a single mysqldump or parallel MySQL Shell process, can only be checked immediately before their process spawns, not between logins inside that process.
 

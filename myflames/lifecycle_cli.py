@@ -204,7 +204,7 @@ def cmd_upgrade_check(argv):
     parser = _parser(
         'upgrade-check',
         'Check a MySQL server before an upgrade to --target-version. Uses MySQL Shell '
-        '(util.checkForServerUpgrade) when it is installed; otherwise, or with --no-shell, a partial '
+        '(util.check_for_server_upgrade) when it is installed; otherwise, or with --no-shell, a partial '
         'native subset that lists what it checked and never says an upgrade is safe. On MariaDB it prints '
         'the mariadb-upgrade guidance (run on the server host after the new binaries are installed).',
         'Reads only: needs PROCESS and SELECT (Shell), or SELECT on mysql.user and the information_schema '

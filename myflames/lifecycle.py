@@ -143,51 +143,131 @@ _ERROR_WORDS = re.compile(r'error|unsupported|not found|not exist|denied|cannot|
                           re.I)
 
 
+_TRACEBACK_HEADER = re.compile(r'^Traceback \(most recent call last\):')
+_TRACEBACK_HEADER_REDACTED = re.compile(r'^(?:Traceback|.*\[redacted\].*)\s+\(most recent call last\):')
+_CHAIN_BANNER = re.compile(
+    r'^(?:During handling of the above exception, another exception occurred:'
+    r'|The above exception was the direct cause of the following exception:)\s*$'
+)
+_PY_FRAME = re.compile(r'^  File ".*", line \d+')
+_PY_FRAME_REDACTED = re.compile(r'^  (?:File|.*\[redacted\].*) ".*", (?:line|.*\[redacted\].*) \d+')
+_PY_EXCEPTION = re.compile(r'^[A-Za-z_][\w.]*(?::|\s*$)')
+_PY_EXCEPTION_REDACTED = re.compile(r'^(?:[A-Za-z_]|\[redacted\])(?:[\w.]|\[redacted\])*(?::|\s*$)')
+_NOTE_PREFIX = re.compile(r'(?:NOTE|WARNING|INFO):', re.I)
+_SHELL_ERROR_CODE = re.compile(
+    r'^(?:'
+    r'(?:(?:ERROR|mysqlsh\.(?:DBError|Error)):\s*)*'
+    r'(?:MySQL(?:\s+Shell)?|Shell)\s+Error\s+(?:\((\d{1,10})\)|(\d{1,10})(?:\s*\([A-Za-z0-9]{5}\))?):'
+    r'|ERROR:\s*(?:Error\s+)?(\d{3,5})(?:\s*\([A-Za-z0-9]{5}\))?:'
+    r')'
+)
+
+
+def _has_surrogate(value):
+    return isinstance(value, str) and any('\ud800' <= char <= '\udfff' for char in value)
+
+
 def strip_ansi(text):
     """Drop terminal colour codes that MySQL Shell writes even to a pipe."""
     return _ANSI.sub('', text or '')
 
 
+def _has_python_traceback(text):
+    return any(_TRACEBACK_HEADER.match(line) or _PY_FRAME.match(line) for line in text.splitlines())
+
+
+def _pick_error_line(lines, redacted=False):
+    tb_pat = _TRACEBACK_HEADER_REDACTED if redacted else _TRACEBACK_HEADER
+    frame_pat = _PY_FRAME_REDACTED if redacted else _PY_FRAME
+    exc_pat = _PY_EXCEPTION_REDACTED if redacted else _PY_EXCEPTION
+    tracebacks = [index for index, line in enumerate(lines) if tb_pat.match(line)]
+    frames = [index for index, line in enumerate(lines) if frame_pat.match(line)]
+    start = None
+    if tracebacks:
+        start = tracebacks[-1] + 1
+        # A chained exception ending in a headerless SyntaxError places a File
+        # frame after the chaining banner without a new Traceback header.
+        chains = [index for index, line in enumerate(lines) if index > tracebacks[-1] and _CHAIN_BANNER.match(line)]
+        if chains:
+            later_frames = [index for index in frames if index > chains[-1]]
+            if later_frames:
+                start = later_frames[-1] + 1
+    elif frames:
+        # SyntaxError / IndentationError at parse time omit the Traceback
+        # header and begin with indented File/source/caret lines.
+        start = frames[-1] + 1
+    if start is not None:
+        # Chained exceptions end in the last traceback. Its first unindented
+        # exception summary wins (name alone when it has no message); later
+        # lines such as "Details:" belong to the same exception body.
+        for index in range(start, len(lines)):
+            raw = lines[index]
+            if exc_pat.match(raw) and not _NOTE_PREFIX.match(raw):
+                return index, True
+    candidates = []
+    for index, raw in enumerate(lines):
+        line = re.sub(r'\s+at STDIN:\d+\s*$', '', raw).strip()
+        if line and not _NOTE_PREFIX.match(line):
+            candidates.append((index, line))
+    for index, line in candidates:
+        if _ERROR_WORDS.search(' '.join(line.split())):
+            return index, False
+    return (candidates[0][0], False) if candidates else (None, False)
+
+
 def tool_error_line(stderr, passwords=()):
     """The one meaningful line of a failed tool's stderr.
 
-    Colour codes are removed, NOTE and WARNING lines and Shell's trailing
-    "at STDIN:2" position are dropped. Python tracebacks use their exception
-    summary, never a source frame that happens to contain an error word.
-    Otherwise the first error line wins (else the first remaining line).
-    Redact before collapsing whitespace, which may be part of a password.
+    Colour codes are removed and CRLF is normalized, then the whole stderr
+    text is redacted before splitting lines or collapsing whitespace so
+    passwords with boundary spaces, tabs or line breaks never survive.
+    NOTE and WARNING lines and Shell's trailing "at STDIN:2" position are
+    dropped. Python tracebacks (including colon-less exceptions such as
+    KeyboardInterrupt and headerless SyntaxError) use the final exception
+    summary, never a source frame or earlier chained exception. Otherwise the
+    first error line wins (else the first remaining line).
     """
-    def clean(line):
-        return ' '.join(_safe(line, passwords).split())
+    raw_text = strip_ansi(stderr).replace('\r\n', '\n')
+    redacted_text = _safe(raw_text, passwords)
+    raw_lines = raw_text.splitlines()
+    redacted_lines = redacted_text.splitlines()
+    if len(raw_lines) == len(redacted_lines):
+        index, is_python = _pick_error_line(raw_lines, redacted=False)
+    else:
+        index, is_python = _pick_error_line(redacted_lines, redacted=True)
+    if index is None:
+        return ''
+    line = redacted_lines[index]
+    if not is_python:
+        line = re.sub(r'\s+at STDIN:\d+\s*$', '', line)
+    return ' '.join(line.split())
 
-    raw_lines = strip_ansi(stderr).splitlines()
-    tracebacks = [index for index, line in enumerate(raw_lines)
-                  if line.startswith('Traceback (most recent call last):')]
-    if tracebacks:
-        # Chained exceptions end in another traceback. Its first unindented
-        # summary wins; subsequent message lines such as "Details:" are data.
-        for raw in raw_lines[tracebacks[-1] + 1:]:
-            if (re.match(r'^[A-Za-z_][\w.]*:', raw) and
-                    not re.match(r'(?:NOTE|WARNING|INFO):', raw, re.I)):
-                return clean(raw)
-    lines = []
-    for raw in raw_lines:
-        line = re.sub(r'\s+at STDIN:\d+\s*$', '', raw).strip()
-        if line and not re.match(r'(?:NOTE|WARNING|INFO):', line, re.I):
-            lines.append(line)
-    for line in lines:
-        if _ERROR_WORDS.search(' '.join(line.split())):
-            return clean(line)
-    return clean(lines[0]) if lines else ''
+
+def _extract_error_code(line):
+    match = _SHELL_ERROR_CODE.match(line)
+    if match:
+        return int(next(group for group in match.groups() if group is not None))
+    return dbops.error_code(line)
 
 
 def _tool_error_code(stderr):
-    """Read Shell's Python error code before redacting the displayed message."""
-    # mysqlsh.DBError / mysqlsh.Error use parenthesized codes in Python;
-    # connection setup and classic clients still use the ERROR n form.
-    match = re.match(r'^(?:mysqlsh\.(?:DBError|Error):\s*)?(?:MySQL|Shell) Error \((\d+)\):',
-                     tool_error_line(stderr))
-    return int(match.group(1)) if match else dbops.error_code(stderr)
+    """Read MySQL/Shell error codes before redacting the displayed message."""
+    # Covers Shell Python exception summaries (parenthesized codes), Shell
+    # connection-setup and CLI forms (ERROR: MySQL Error N (STATE): / MySQL
+    # Error N (STATE): / ERROR: ...), and classic clients (ERROR N (STATE)).
+    text = strip_ansi(stderr).replace('\r\n', '\n')
+    code = _extract_error_code(tool_error_line(text))
+    if code is not None:
+        return code
+    if _has_python_traceback(text):
+        return None
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped and not _NOTE_PREFIX.match(stripped):
+            code = _extract_error_code(stripped)
+            if code is not None:
+                return code
+    return dbops.error_code(text)
 
 
 def shell_version_gap(tool, server_version):
@@ -226,15 +306,64 @@ def _clean_env(home, shell=False):
     return result
 
 
+def _option_file_escape(value):
+    """Escape a value as _credential_file writes it in a MySQL option file."""
+    text = str(value).replace('\\', '\\\\').replace('"', '\\"')
+    for char, escaped in (('\n', '\\n'), ('\r', '\\r'), ('\t', '\\t'), ('\b', '\\b')):
+        text = text.replace(char, escaped)
+    return text
+
+
+def _password_variants(password):
+    """All literal and escaped forms of *password* that tools or Python may echo."""
+    # Never call _shell_literal here: redaction must not raise on unusual input.
+    json_utf8 = json.dumps(password, ensure_ascii=False)[1:-1]
+    shell_py = json_utf8.encode('ascii', 'backslashreplace').decode('ascii')
+    opt = _option_file_escape(password)
+    opt_sq = opt.replace("'", "\\'")
+    opt_ctrl = opt.replace('\f', '\\f').replace('\x07', '\\x07')
+    opt_ctrl_sq = opt_sq.replace('\f', '\\f').replace('\x07', '\\x07')
+    opt_bell = opt.replace('\f', '\\f').replace('\x07', '\\a')
+    opt_bell_sq = opt_sq.replace('\f', '\\f').replace('\x07', '\\a')
+    py_repr = repr(password)[1:-1]
+    py_ascii = ascii(password)[1:-1]
+    py_repr_alt = (py_repr.replace("'", "\\'") if "'" in password and '"' not in password else
+                   py_repr.replace('"', '\\"') if '"' in password and "'" not in password else py_repr)
+    py_ascii_alt = (py_ascii.replace("'", "\\'") if "'" in password and '"' not in password else
+                    py_ascii.replace('"', '\\"') if '"' in password and "'" not in password else py_ascii)
+    return {
+        password,
+        json.dumps(password)[1:-1],
+        json_utf8,
+        shell_py,
+        py_repr,
+        py_repr_alt,
+        py_ascii,
+        py_ascii_alt,
+        opt,
+        opt_sq,
+        opt_ctrl,
+        opt_ctrl_sq,
+        opt_bell,
+        opt_bell_sq,
+    }
+
+
 def _safe(value, passwords=()):
     value = dbops.redact_value(value)
     # Remove longer secrets first when one password contains the other. Tools
-    # may echo a JSON, Python or option-file escaped value instead of the raw
-    # password. Python uses \U escapes for non-BMP characters in our scripts.
-    variants = {variant for password in passwords if isinstance(password, str) and password
-                for variant in (password, json.dumps(password)[1:-1], _shell_literal(password)[1:-1])}
+    # may echo a JSON, Python repr()/ascii() or option-file escaped value
+    # instead of the raw password. Python uses \U escapes for non-BMP
+    # characters in our scripts.
+    variants = set()
+    for password in passwords:
+        if isinstance(password, str) and password:
+            variants.update(_password_variants(password))
+            if '\r\n' in password:
+                variants.update(_password_variants(password.replace('\r\n', '\n')))
     for password in sorted(variants, key=len, reverse=True):
-        value = dbops.redact_value(value, password)
+        if password:
+            value = dbops.redact_value(value, password)
     return value
 
 
@@ -508,9 +637,7 @@ def _credential_file(options, tool, shell):
                         continue  # database is a client argument, not a shared tool option
                     if key in MySQLConnection._SSL_KEYS or (shell and key in ('ssl_capath', 'ssl_crl', 'ssl_crlpath')):
                         continue
-                    text = str(value).replace('\\', '\\\\').replace('"', '\\"')
-                    for char, escaped in (('\n', '\\n'), ('\r', '\\r'), ('\t', '\\t'), ('\b', '\\b')):
-                        text = text.replace(char, escaped)
+                    text = _option_file_escape(value)
                     handle.write('%s="%s"\n' % (key.replace('_', '-'), text))
                 from .connector import client_tls_options
                 tls_options = (_shell_tls_options(options, home) if shell else
@@ -1304,11 +1431,11 @@ class LifecycleJob(object):
         self.check_cancel()
         from .connector import _client_text
         stdout = _client_text(captured['stdout'])
-        stderr = captured['stderr'].decode('utf-8', 'replace')
+        stderr = _client_text(captured['stderr']).replace('\r\n', '\n')
         if overflow.is_set():
             raise LifecycleError('Tool output exceeded the 16 MiB capture limit.')
         if proc.returncode:
-            detail = tool_error_line(stderr, self.passwords) or strip_ansi(_safe(stderr, self.passwords))[-4000:]
+            detail = tool_error_line(stderr, self.passwords) or _safe(strip_ansi(stderr), self.passwords)[-4000:]
             error = LifecycleError('Tool exited %d: %s' % (proc.returncode, detail))
             error.server_error_code = _tool_error_code(stderr)
             raise error
@@ -1335,6 +1462,8 @@ def _invoke(job, tool, connection, args, script=None, **kwargs):
 def _shell_literal(value):
     """Encode script arguments as Python data, including Windows paths."""
     if isinstance(value, str):
+        if _has_surrogate(value):
+            raise ValueError('MySQL Shell script values must be valid UTF-8 text (contains an undecodable character).')
         # JSON quotes controls and backslashes. Escape Unicode as Python
         # source afterwards: JSON's ASCII surrogate pairs would split an
         # astral character into two code points in a Python string literal.
@@ -1579,7 +1708,10 @@ def upgrade_check(conn, target_version, connection=None, tools=None, config_path
         args = ['--py', '--', 'util', 'check-for-server-upgrade',
                 '--target-version=' + report['target_version'], '--output-format=JSON']
         if config_path:
-            args.append('--config-path=' + os.path.abspath(config_path))
+            resolved_config = os.path.abspath(os.fspath(config_path))
+            if _has_surrogate(resolved_config):
+                raise ValueError('Config path must be valid UTF-8 text (contains an undecodable character).')
+            args.append('--config-path=' + resolved_config)
         runner = job or LifecycleJob('upgrade_check', lambda job: None, connection)
         stdout, unused = _invoke(runner, dict(shell, name='mysqlsh'), connection, args, timeout=timeout)
         report.update(parse_upgrade_json(stdout))
@@ -1603,6 +1735,8 @@ def _absolute(path):
     path = os.path.abspath(os.path.expanduser(os.fspath(path)))
     if any(c in path for c in '\x00\n\r'):
         raise ValueError('Invalid directory path.')
+    if _has_surrogate(path):
+        raise ValueError('Directory path must be valid UTF-8 text (contains an undecodable character).')
     return path
 
 
@@ -1614,7 +1748,10 @@ def _output_path(path):
     not be a link (_empty_directory).
     """
     path = _absolute(path)
-    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    resolved = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    if _has_surrogate(resolved):
+        raise ValueError('Directory path must be valid UTF-8 text (contains an undecodable character).')
+    return resolved
 
 
 def default_dump_parent():
@@ -1668,6 +1805,8 @@ def _names(values, label):
     for value in values or ():
         if not isinstance(value, str) or not value or len(value) > 64 or any(c in value for c in '\x00\n\r'):
             raise ValueError('Invalid ' + label)
+        if _has_surrogate(value):
+            raise ValueError('Invalid %s: must be valid UTF-8 text (contains an undecodable character).' % label)
         if value.startswith('-'):
             raise ValueError(label + ' cannot begin with an option prefix for external tools.')
         if value not in result:
@@ -1971,7 +2110,8 @@ def _dump_args(request, tool):
 def _manifest_path(path):
     """Portable relative manifest name; never interpret drives or traversal."""
     if (not isinstance(path, str) or not path or '\\' in path or ':' in path or
-            any(c in path for c in '\x00\r\n') or any(p in ('', '.', '..') for p in path.split('/'))):
+            any(c in path for c in '\x00\r\n') or _has_surrogate(path) or
+            any(p in ('', '.', '..') for p in path.split('/'))):
         raise Refused('Backup contains an unsafe relative file path.')
     return path.split('/')
 
@@ -2697,6 +2837,8 @@ def _restore_input(directory, job=None, verify=True):
         raise Refused('Choose a dump folder containing myflames-manifest.json.')
     try:
         directory = os.path.realpath(_absolute(directory))
+        if _has_surrogate(directory):
+            raise ValueError('Directory path must be valid UTF-8 text (contains an undecodable character).')
         manifest = read_manifest(directory, job) if verify else _read_manifest_value(directory)
     except Refused as exc:
         raise Refused(str(exc) + ' Choose a completed dump folder.') from None
@@ -2797,6 +2939,8 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
     server = read_server(conn, connection)
     directory, manifest = _restore_input(directory, job)
     staging_directory = os.path.realpath(_absolute(staging_directory or tempfile.gettempdir()))
+    if _has_surrogate(staging_directory):
+        raise ValueError('Restore staging directory path must be valid UTF-8 text (contains an undecodable character).')
     if not os.path.isdir(staging_directory):
         raise ValueError('Restore staging directory must exist.')
     try:
