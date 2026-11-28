@@ -218,7 +218,7 @@ def _discover_response(path, payload, workspace=None):
                 identity = begin_read(getattr(workspace, "store", None), current)
                 if path == "/api/live/cluster":
                     from .cluster import attach_topology_tiers, read_status, with_actions
-                    report = read_status(conn, _identity=identity)
+                    report = read_status(conn, _identity=identity, **t_args)
                     attach_topology_tiers(conn, report, **t_args)
                 elif path == "/api/live/proxysql":
                     from .proxysql import read_status
@@ -475,12 +475,13 @@ def _group_guarded_connection(options, connection, store, identity=None):
     return conn
 
 
-def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=False):
+def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=False, passwords=()):
     """Only a packet's owner can assert that its pending write never started.
 
     A job/session may already have sent work when a later helper login loses
     consent. Keep its row for the owner and audit only that refused login,
-    without copying the owner's statements or its separately redacted secrets.
+    without copying the owner's statements. Redact all secrets held by the
+    owner, including both clone endpoints, from this helper's diagnostic too.
     """
     if not packet_unsent:
         from . import dbops
@@ -489,17 +490,25 @@ def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=Fals
                                    password=audit.password, policy=audit.policy)
         refusal.server(audit.engine, audit.server_version)
         audit, statements = refusal, []
+    message = str(exc)
+    if passwords:
+        from .lifecycle import _safe
+        secrets = tuple(passwords) + (audit.password,)
+        statements, message, target = _safe(statements, secrets), _safe(message, secrets), _safe(target, secrets)
     if audit.pending:
-        return audit.complete_unsent("refused", statements, outcome="changed", message=str(exc))
-    return audit.outcome(statements, "refused", outcome="changed", message=str(exc), target=target)
+        return audit.complete_unsent("refused", statements, outcome="changed", message=message)
+    return audit.outcome(statements, "refused", outcome="changed", message=message, target=target)
 
 
-def _group_guarded_options(options, connection, store, identity=None, audit=None, statements=(), target=None):
+def _group_guarded_options(options, connection, store, identity=None, audit=None, statements=(), target=None,
+                           passwords=()):
     """Carry trusted consent to clients owned by jobs and persistent sessions.
 
     The private hook is added after validating request fields, never accepted
     from JSON or written to a client option file. Audit rejected logins
     separately: this hook cannot know whether its owner's work already ran.
+    Keep the passwords collection live: a later credential lookup may add
+    another endpoint's secret before any of these login hooks runs.
     """
     from .accounts_api import _group_login_guard
     from .connection_groups import ProfileReadError
@@ -512,7 +521,7 @@ def _group_guarded_options(options, connection, store, identity=None, audit=None
             guard()
         except ProfileReadError as exc:
             if audit is not None:
-                _group_login_refusal(audit, statements, exc, target)
+                _group_login_refusal(audit, statements, exc, target, passwords=passwords)
             raise
 
     return dict(options, _login_guard=checked)
@@ -936,11 +945,11 @@ def _lifecycle_donor(payload, workspace, passwords, plan=None, audit=None):
         options["_saved_password"] = True
     identity = dbops.connection_identity(donor, safety)
     options = _group_guarded_options(options, donor, workspace.store, identity, audit,
-                                      (plan or {}).get("commands", []))
+                                      (plan or {}).get("commands", []), passwords=passwords)
     # A donor login is also part of the active member's request consent.
     active_options = _group_guarded_options({}, active, workspace.store,
                                             _review_identity(active, workspace), audit,
-                                            (plan or {}).get("commands", []))
+                                            (plan or {}).get("commands", []), passwords=passwords)
     if active_options.get("_login_guard") is not None:
         donor_guard = options.get("_login_guard")
         def consent():
@@ -1044,7 +1053,8 @@ def _lifecycle_start(payload, workspace):
         passwords.append((filled.get("connection") or {}).get("password"))
         options = _lifecycle_connection(filled.get("connection"), safety)
         options = _group_guarded_options(options, connection, workspace.store,
-                                          dbops.connection_identity(plain, safety), audit, statements)
+                                          dbops.connection_identity(plain, safety), audit, statements,
+                                          passwords=passwords)
         audit.password = options.get("password")
         audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
         kwargs = dict(confirmed=confirmed, typed_target=payload.get("typed_target"), audit=audit, safety=safety,
@@ -1297,7 +1307,8 @@ def _lifecycle_response(path, payload, workspace):
             consent_audit = dbops.AuditTrail(workspace.store, 'lifecycle_preflight', 'ui',
                                            connection=connection, safety=safety, password=options.get('password'))
         options = _group_guarded_options(options, connection, workspace.store,
-                                          dbops.connection_identity(connection, safety), consent_audit, [path])
+                                          dbops.connection_identity(connection, safety), consent_audit, [path],
+                                          passwords=passwords)
         if path == "/api/lifecycle/tools":
             try:
                 with lc._connect(lc.LifecycleConnection, options) as conn:
@@ -1862,8 +1873,9 @@ _FILES_PATHS = ("/api/files/remote/list", "/api/files/remote/mkdir", "/api/files
                 "/api/files/local/rename", "/api/files/local/reveal", "/api/files/upload", "/api/files/download",
                 "/api/files/jobs", "/api/files/cancel", "/api/files/retry", "/api/files/clear")
 #: The progress of a send the review sheet is waiting for
-#: (reviewed_writes.Progress by the action request's progress_id). No
-#: connection, no SQL, no credentials: phases and statement states only.
+#: (reviewed_writes.Progress by the action request's progress_id). Polling
+#: opens no connection. Phases and statement states may include bounded,
+#: redacted MySQL Shell output, including server text and echoed SQL.
 _ACTION_PROGRESS_PATH = "/api/live/action/progress"
 
 # A positive allowlist: live/start, job controls and all reviewed writes keep
@@ -2609,12 +2621,10 @@ def _action_module(kind):
 def _action_plan(kind, module, conn, payload, target=None, group_checks=None):
     """A plan from a fresh read of *conn* for the request's inputs."""
     if kind == "cluster":
-        report = module.read_status(conn)
         action = payload.get("action")
-        checks = module.action_checks(conn, report, action)
-        if group_checks is not None:
-            checks.update(group_checks())
-        return module.plan_action(report, action, payload.get("member_key"), checks, target=target)
+        report, checks = module.prepare_action(conn, action, group_checks=group_checks)
+        return module.plan_action(report, action, payload.get("member_key"), checks, target=target,
+                                  parameters=payload.get("parameters"))
     if kind == "readyset":
         report = module.read_status(conn, schema=payload.get("schema") or "readyset")
         return module.plan_action(report, payload.get("action"), payload.get("target"), payload.get("value"), conn=conn)
@@ -2707,8 +2717,31 @@ def _action_response(path, payload, workspace):
     if reviewed is not None and not isinstance(expect, dict):
         raise ValueError("The reviewed plan is not valid. Review the action again; nothing was sent.")
     statements = list(reviewed["statements"]) if reviewed is not None else []
-    progress = (_action_progress(workspace).start(payload.get("progress_id"), len(statements), module.ACTION_TIMEOUT)
-                if reviewed is not None else None)
+    progress = None
+    if reviewed is not None:
+        timeout, idle_timeout = module.ACTION_TIMEOUT, None
+        if kind == "cluster" and reviewed.get("via") == "mysqlsh":
+            # Clone reviews carry longer limits than ordinary Shell actions.
+            # Progress starts before token validation, so accept only integer
+            # durations here; execution still uses the fresh, bound plan.
+            timeout = reviewed.get("timeout_s", module.SHELL_TIMEOUT)
+            if type(timeout) is not int or timeout <= 0:
+                timeout = module.SHELL_TIMEOUT
+            proposed_idle = reviewed.get("idle_timeout_s")
+            if type(proposed_idle) is int and 0 < proposed_idle <= timeout:
+                idle_timeout = proposed_idle
+        progress = _action_progress(workspace).start(payload.get("progress_id"), len(statements),
+                                                     timeout, idle_timeout=idle_timeout)
+
+    def action_verdict(plan):
+        # This one fixed AdminAPI expression is read-only. Arbitrary Shell code and
+        # all other actions retain the risky policy floor. The complete plan
+        # and its derived guard still need a valid token and fresh match.
+        calls = plan.get("statements") or []
+        if (kind == "cluster" and plan.get("action") == "check_clusterset" and
+                calls == [module._shell_check_clusterset(module.SHELL_MIN_VERSION)]):
+            return {"kind": "read", "category": "read", "reasons": [], "statements": calls}
+        return reviewed_writes.worst_kind(calls)
 
     try:
         def make_audit(route, safety, decision):
@@ -2729,7 +2762,7 @@ def _action_response(path, payload, workspace):
             target = workspace.store.get("profile", target_id) if isinstance(target_id, str) and len(target_id) <= 200 else None
             route = dict(target, group_name=plain.get("group_name")) if isinstance(target, dict) else plain
             safety = dbops.connection_safety(target, route, store=workspace.store)
-            decision = dbops.decide(reviewed_writes.worst_kind(statements), safety["type"], safety["read_only"],
+            decision = dbops.decide(action_verdict(reviewed), safety["type"], safety["read_only"],
                                     safety.get("profile_name"))
             audit = make_audit(route, safety, decision)
             out = reviewed_writes.result(module.ACTION_SCHEMA_VERSION, reviewed)
@@ -2747,10 +2780,48 @@ def _action_response(path, payload, workspace):
         identity = dbops.connection_identity(plain, safety)
 
         def group_checks():
-            return {"group_name": route["group_name"], "group_profiles": workspace.store.list("profile"),
-                    "current_profile": workspace.store.get("profile", target_profile["id"])}
+            from .connection_groups import GroupScope
+            from .replication import profile_opener
+            current = workspace.store.get("profile", target_profile["id"])
+            profiles = workspace.store.list("profile")
+            scope = GroupScope(profiles, current)
+            opener = profile_opener(workspace.store, current["id"], current,
+                                    group_name=route["group_name"], connection=route)
+            return {"group_name": route["group_name"], "group_profiles": profiles,
+                    "current_profile": current, "read_options": {
+                        "profiles": scope.profiles, "open_profile": scope.opener(opener),
+                        "current_profile_id": current["id"], "current_profile": current}}
+
+        candidate_expected = (expect or {}).get("replica_candidate")
+        candidate_action = payload.get("action") if planning else reviewed["action"]
+
+        def current_candidate():
+            # Creation writes to a second saved endpoint. Its consent and
+            # Read-only flag are independent of the primary route's policy.
+            # This check also runs in the primary's final Shell login guard.
+            if (kind != "cluster" or not isinstance(candidate_action, str) or
+                    not candidate_action.startswith("create_replica_cluster:")):
+                return
+            from .clusterset_execution import candidate_binding
+            pid = candidate_action.split(":", 1)[1]
+            candidate = workspace.store.get("profile", pid)
+            current = workspace.store.get("profile", target_profile["id"]) if routed else None
+            if (not routed or not candidate or not current or not route.get("group_name") or
+                    candidate.get("group") != route["group_name"] or current.get("group") != route["group_name"]):
+                raise reviewed_writes.Refusal("The standalone saved connection is no longer in the active group. "
+                                              "Nothing was sent. Refresh and review again.", "changed")
+            bound = candidate_binding(candidate)
+            if bound["read_only"]:
+                raise reviewed_writes.Refusal("The standalone saved connection is Read-only in myflames. Nothing "
+                                              "was sent. Turn off Read-only or choose another server, then review "
+                                              "creation again.", "policy_changed")
+            if candidate_expected is not None and any(candidate_expected.get(key) != value
+                                                       for key, value in bound.items()):
+                raise reviewed_writes.Refusal("The standalone saved connection changed after its preflight. Nothing "
+                                              "was sent. Read the target and review creation again.", "changed")
 
         def current_target():
+            current_candidate()
             if not routed:
                 return None
             try:
@@ -2802,9 +2873,12 @@ def _action_response(path, payload, workspace):
             from .connection_groups import begin_read
             observation = begin_read(workspace.store, target_profile).get("_topology_observation")
             try:
-                with guarded_connection(options) as conn:
+                from .clusterset_execution import supervise_shell
+                supervisor = getattr(workspace, "lifecycle", None) if kind == "cluster" else None
+                with guarded_connection(options) as conn, supervise_shell(conn, supervisor, None):
                     plan = _action_plan(kind, module, conn, payload, target=binding,
                                         group_checks=group_checks if routed else None)
+                candidate_expected = (plan.get("expect") or {}).get("replica_candidate")
                 if routed:
                     current_target()
                     live_identity = plan["expect"]["target"]["server_identity"]
@@ -2821,14 +2895,14 @@ def _action_response(path, payload, workspace):
                     current_target()
             except (ValueError, ConnectorError) as exc:
                 _reraise_redacted(exc, options.get("password"))
-            decision = dbops.decide(reviewed_writes.worst_kind(plan["statements"]), safety["type"], safety["read_only"],
+            decision = dbops.decide(action_verdict(plan), safety["type"], safety["read_only"],
                                     safety.get("profile_name"))
             plan["policy"] = {k: decision.get(k) for k in ("action", "tone", "title", "text", "connection_type",
                                                            "read_only")}
             plan["review_token"] = _review_tokens(workspace).issue(_ACTION_OPERATION[kind], identity,
                                                                    reviewed_writes.review_details(plan))
             return plan
-        decision = dbops.decide(reviewed_writes.worst_kind(statements), safety["type"], safety["read_only"],
+        decision = dbops.decide(action_verdict(reviewed), safety["type"], safety["read_only"],
                                 safety.get("profile_name"))
         audit = make_audit(route, safety, decision)
         out = reviewed_writes.result(module.ACTION_SCHEMA_VERSION, reviewed)
@@ -2855,7 +2929,7 @@ def _action_response(path, payload, workspace):
             now = dbops.connection_safety(_action_target(payload, plain, kind, workspace.store) if routed else
                                           _request_profile(connection, workspace.store), route, store=workspace.store)
             if dbops.connection_identity(plain, now) != identity or dbops.gate(dbops.decide(
-                    reviewed_writes.worst_kind(statements), now["type"], now["read_only"], now.get("profile_name")),
+                    action_verdict(reviewed), now["type"], now["read_only"], now.get("profile_name")),
                     confirmed=True):
                 raise reviewed_writes.Refusal("The connection's write policy changed after the review, so nothing was "
                                               "sent. Review the change again.", "policy_changed")
@@ -2867,8 +2941,15 @@ def _action_response(path, payload, workspace):
             audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
             with guarded_connection(options) as conn:
                 extra = {"target": current_target, "group_checks": group_checks} if routed else {}
-                result = module.execute_action(conn, reviewed, audit=audit, typed=typed, before_send=before_send,
-                                               progress=progress, **extra)
+                from .clusterset_execution import supervise_shell
+                supervisor = (getattr(workspace, "lifecycle", None)
+                              if kind == "cluster" and (
+                                  reviewed.get("via") == "mysqlsh" or
+                                  str(reviewed.get("action") or "").startswith("create_replica_cluster:"))
+                              else None)
+                with supervise_shell(conn, supervisor, audit):
+                    result = module.execute_action(conn, reviewed, audit=audit, typed=typed, before_send=before_send,
+                                                   progress=progress, **extra)
             result["policy"] = out["policy"]
             return result
         except KeyboardInterrupt as exc:

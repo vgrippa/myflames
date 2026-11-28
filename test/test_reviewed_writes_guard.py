@@ -411,7 +411,7 @@ class GuardTests(unittest.TestCase):
             for observed in ('changed', 'unchanged', 'unreadable'):
                 with self.subTest(error=error, observed=observed):
                     plan = self.plan()
-                    plan.update(via='mysqlsh', statements=['dba.getCluster().switchToMultiPrimaryMode();'])
+                    plan.update(via='mysqlsh', statements=['dba.get_cluster().switch_to_multi_primary_mode()'])
                     writer, progress = Writer(error), reviewed_writes.Progress(1)
                     after = mock.Mock(return_value={'changed': observed == 'changed'})
                     if observed == 'unreadable':
@@ -507,15 +507,20 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(out['status'], 'done')
             self.assertEqual(writer.writes, ['\n'.join(plan['statements'])])
 
-    def test_shell_guard_is_javascript_derived_from_the_reviewed_uuid(self):
+    def test_shell_guard_is_python_derived_from_the_reviewed_uuid(self):
+        from myflames import cluster_shell
         plan = self.plan()
-        plan.update(via='mysqlsh', statements=['dba.getCluster().switchToMultiPrimaryMode();'],
-                    session_guard=['dba.getCluster().dissolve();'])
+        plan.update(via='mysqlsh', statements=['dba.get_cluster().switch_to_multi_primary_mode()'],
+                    session_guard=['dba.get_cluster().dissolve()'])
         writer = Writer()
         details = reviewed_writes.review_details(plan)
         guard = details['session_guard']
-        self.assertEqual(guard, ['if (session.runSql("SELECT @@global.server_uuid").fetchOne()[0] !== "%s") '
-                                '{ throw new Error("MYFLAMES_IDENTITY_MISMATCH"); }' % UUID])
+        self.assertEqual(guard, [
+            '_myflames_row = session.run_sql("SELECT @@global.server_uuid").fetch_one(); '
+            '(_myflames_row is not None and len(_myflames_row) > 0 and _myflames_row[0] == "%s") or '
+            '(_ for _ in ()).throw(RuntimeError("MYFLAMES_IDENTITY_MISMATCH")); %s'
+            % (UUID, cluster_shell._GUARD_ACK_EXPR)
+        ])
         out = reviewed_writes.execute(writer, plan, lambda: copy.deepcopy(plan), 'test', audit=self.audit())
         self.assertEqual(out['status'], 'done')
         self.assertEqual(writer.writes, ['\n'.join(guard + plan['statements'])])
@@ -553,6 +558,92 @@ class GuardTests(unittest.TestCase):
         (record,) = self.records()
         self.assertEqual((record['status'], record['outcome']), ('refused', 'identity_mismatch'))
         self.assertEqual(record['statements'], guard + plan['statements'])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX stand-in mysqlsh')
+    def test_shell_identity_refusal_keeps_the_guard_that_its_client_ran(self):
+        from myflames import cluster_shell, connector
+        program = os.path.join(self.temp.name, 'mysqlsh')
+        seen = os.path.join(self.temp.name, 'shell-input.txt')
+        # Exercise the real ShellWriter subprocess path and Python-mode diagnostic parser.
+        with open(program, 'w') as handle:
+            handle.write('#!%s\nimport sys\n' % sys.executable)
+            handle.write('with open(%r, "w") as handle:\n    handle.write(sys.stdin.read())\n' % seen)
+            handle.write('sys.stderr.write(\'Traceback (most recent call last):\\n\'\n'
+                         '                 \'  File "<string>", line 1, in <module>\\n\'\n'
+                         '                 \'RuntimeError: MYFLAMES_IDENTITY_MISMATCH\\n\')\n')
+            handle.write('sys.exit(1)\n')
+        os.chmod(program, 0o700)
+        conn = type('Conn', (), {'host': '127.0.0.1', 'port': 3306, 'user': 'test',
+                                'password': None, 'ssl_mode': None, 'ssh_host': None})()
+        writer = cluster_shell.ShellWriter(conn, {'path': program, 'realpath': program})
+        plan = self.plan()
+        plan.update(via='mysqlsh', statements=['myflames_cluster.switch_to_multi_primary_mode()'])
+        guard = reviewed_writes.session_guard(plan)
+        with mock.patch.object(connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', os.path.join(self.temp.name, 'etc')):
+            with self.assertRaises(reviewed_writes.Refusal) as direct:
+                writer.run_write('\n'.join(guard + plan['statements']))
+            self.assertTrue(getattr(direct.exception, 'guard_sent', False))
+            self.assertEqual(direct.exception.outcome, 'identity_mismatch')
+        audit, after = self.audit(), mock.Mock()
+        with mock.patch.object(connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', os.path.join(self.temp.name, 'etc')):
+            out = reviewed_writes.execute(writer, plan, lambda: copy.deepcopy(plan), 'test',
+                                           audit=audit, read_after=after, verify_on_error=True)
+        with open(seen) as handle:
+            self.assertEqual(handle.read(), '\n'.join(guard + plan['statements']))
+        self.assertEqual((out['status'], out['outcome'], out['sent']), ('refused', 'identity_mismatch', []))
+        self.assertEqual(out['states'], ['not_sent'])
+        self.assertFalse(audit.pending)
+        after.assert_not_called()
+        (record,) = self.records()
+        self.assertEqual(record['id'], out['audit_id'])
+        self.assertEqual((record['status'], record['outcome']), ('refused', 'identity_mismatch'))
+        self.assertEqual(record['statements'], guard + plan['statements'])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX stand-in mysqlsh')
+    def test_shell_guard_failure_sets_guard_sent_while_prespawn_refusals_do_not(self):
+        from myflames import cluster_shell, connector
+        program = os.path.join(self.temp.name, 'mysqlsh-guard-err')
+        with open(program, 'w') as handle:
+            handle.write('#!%s\nimport sys\nsys.stdin.read()\n' % sys.executable)
+            handle.write('sys.stderr.write(\'Traceback (most recent call last):\\n\'\n'
+                         '                 \'  File "<string>", line 1, in <module>\\n\'\n'
+                         '                 \'mysqlsh.DBError: MySQL Error (1142): SELECT command denied\\n\')\n')
+            handle.write('sys.exit(1)\n')
+        os.chmod(program, 0o700)
+        plan = self.plan()
+        plan.update(via='mysqlsh', statements=['myflames_cluster.switch_to_multi_primary_mode()'])
+        guard = reviewed_writes.session_guard(plan)
+        conn = type('Conn', (), {'host': '127.0.0.1', 'port': 3306, 'user': 'test',
+                                'password': None, 'ssl_mode': None, 'ssh_host': None})()
+        writer = cluster_shell.ShellWriter(conn, {'path': program, 'realpath': program})
+        with mock.patch.object(connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', os.path.join(self.temp.name, 'etc')):
+            with self.assertRaises(reviewed_writes.Refusal) as direct:
+                writer.run_write('\n'.join(guard + plan['statements']))
+            self.assertTrue(getattr(direct.exception, 'guard_sent', False))
+            self.assertEqual(direct.exception.outcome, 'identity_unavailable')
+            audit = self.audit()
+            out = reviewed_writes.execute(writer, plan, lambda: copy.deepcopy(plan), 'test',
+                                           audit=audit, verify_on_error=True)
+        self.assertEqual((out['status'], out['outcome'], out['sent']), ('refused', 'identity_unavailable', []))
+        record = next(row for row in self.records() if row['id'] == out['audit_id'])
+        self.assertEqual(record['statements'], guard + plan['statements'])
+        # Pre-spawn refusals keep guard_sent unset and drop the unsent guard from audit.
+        missing_conn = type('Conn', (), {'host': '127.0.0.1', 'port': 3306, 'user': 'test',
+                                         'password': None, 'ssl_mode': 'VERIFY_IDENTITY', 'ssh_host': None})()
+        with self.assertRaises(reviewed_writes.Refusal) as pre_init:
+            cluster_shell.ShellWriter(missing_conn, {'path': program, 'realpath': program})
+        self.assertFalse(getattr(pre_init.exception, 'guard_sent', False))
+        missing_bin = os.path.join(self.temp.name, 'no-such-mysqlsh')
+        pre_writer = cluster_shell.ShellWriter(conn, {'path': missing_bin, 'realpath': missing_bin})
+        with self.assertRaises(reviewed_writes.Refusal) as pre_spawn:
+            pre_writer.run_write('\n'.join(guard + plan['statements']))
+        self.assertFalse(getattr(pre_spawn.exception, 'guard_sent', False))
+        pre_audit = self.audit()
+        pre_out = reviewed_writes.execute(pre_writer, plan, lambda: copy.deepcopy(plan), 'test',
+                                           audit=pre_audit, verify_on_error=True)
+        self.assertEqual((pre_out['status'], pre_out['outcome']), ('refused', 'shell_unavailable'))
+        pre_record = next(row for row in self.records() if row['id'] == pre_out['audit_id'])
+        self.assertEqual(pre_record['statements'], plan['statements'])
 
     def test_request_cannot_select_shell_to_suppress_a_sql_guard(self):
         fresh = self.plan()

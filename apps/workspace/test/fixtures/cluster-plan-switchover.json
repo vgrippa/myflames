@@ -4,7 +4,7 @@
  "member_key": "member:1062e681-cc92-11f1-83dd-b6daec340a27",
  "typed_guard": null,
  "warnings": [
-  "In an InnoDB ClusterSet replica cluster the server refuses while the primary replicates from the primary cluster; use MySQL Shell's setPrimaryInstance there."
+  "In an InnoDB ClusterSet replica cluster the server refuses while the primary replicates from the primary cluster; run set_primary_instance in MySQL Shell's Python mode (\\py) there."
  ],
  "next": null,
  "verified": [

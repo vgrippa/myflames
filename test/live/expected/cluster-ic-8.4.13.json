@@ -235,7 +235,7 @@
         {
           "cluster_name": null,
           "danger": true,
-          "description": "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoinInstance).",
+          "description": "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoin_instance).",
           "enabled": false,
           "fix": "Rejoin a member only after it has left the group and its fault has been checked.",
           "grant_sql": null,
@@ -364,7 +364,7 @@
         {
           "cluster_name": null,
           "danger": true,
-          "description": "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoinInstance).",
+          "description": "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoin_instance).",
           "enabled": false,
           "fix": "Rejoin a member only after it has left the group and its fault has been checked.",
           "grant_sql": null,
@@ -493,7 +493,7 @@
         {
           "cluster_name": null,
           "danger": true,
-          "description": "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoinInstance).",
+          "description": "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoin_instance).",
           "enabled": false,
           "fix": "Rejoin a member only after it has left the group and its fault has been checked.",
           "grant_sql": null,
