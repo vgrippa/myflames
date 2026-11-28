@@ -479,8 +479,8 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
         out["error"] = redact(server_message(text), pw)
         code, line = error_number(text), failed_line(text)
         not_connected = target_not_connected(exc) and (shell_not_connected if shell_write else True)
-        definite = code is not None and (not_connected if line is None else
-                                        (not client_error(code) and 1 <= line <= len(statements)))
+        definite = code is not None and code > 0 and (not_connected if line is None else
+                                                      (not client_error(code) and 1 <= line <= len(statements)))
         if may_have_run(exc) or not definite:
             out["status"] = "unknown"
             out["states"] = ["unknown"] * len(statements)

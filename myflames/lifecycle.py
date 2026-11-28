@@ -1131,6 +1131,9 @@ class LifecycleJob(object):
         self.events = collections.deque(maxlen=200)
         self.lock = threading.RLock()
         self.process = None
+        # Sticky across tools and later verification logins. Once a tool may
+        # have run, lost Group consent cannot prove the reviewed work unsent.
+        self.tool_started = False
         self.connection_id = None
         self.thread = None
         self.marker = 'myflames_job_' + self.id + ':'
@@ -1213,6 +1216,18 @@ class LifecycleJob(object):
         self._run()
         return self.snapshot()
 
+    def _failure_message(self, exc):
+        """A refused later login says nothing about tools that already ran."""
+        from .connection_groups import ProfileReadError
+        if self.tool_started and isinstance(exc, (Refused, ProfileReadError)):
+            reason = str(exc).replace('; nothing was sent', '')
+            message = ("A later login was refused after the job's tool had started: %s "
+                       'The outcome is unknown. Check the server before trying again.' % reason)
+            if self.partial_state:
+                message += ' ' + self.partial_state
+            return message
+        return str(exc)
+
     def _run(self):
         self.began = time.monotonic()
         self.state = 'running'
@@ -1222,17 +1237,21 @@ class LifecycleJob(object):
             self.state = 'cancelled' if self.cancelled.is_set() else 'done'
         except (Exception, KeyboardInterrupt) as exc:
             code = exc.server_error_code if hasattr(exc, 'server_error_code') else dbops.error_code(str(exc))
-            self.error = _safe(str(exc), self.passwords)
+            self.error = _safe(self._failure_message(exc), self.passwords)
             from .connection_groups import ProfileReadError
             refused = isinstance(exc, (Refused, ProfileReadError))
+            unknown = dbops.may_have_run(exc) or (refused and self.tool_started)
             self.state = 'cancelled' if self.cancelled.is_set() else (
-                'refused' if refused else 'failed')
-            status = ('denied' if code in (1227, 1095, 3630, 1290, 1792) else
+                'refused' if refused and not unknown else 'failed')
+            status = ('unknown' if unknown else
+                      'denied' if code in (1227, 1095, 3630, 1290, 1792) else
                       'interrupted' if code in (1317, 1205, 1213) else
-                      'unknown' if dbops.may_have_run(exc) else self.state)
+                      self.state)
             self.result = {'status': status, 'verification': [
                 _verification('operation', 'not_checked', self.error)],
                            'partial_state': self.partial_state, 'cancel_error': self.cancel_error}
+            if hasattr(exc, 'restarted'):
+                self.result.update(restarted=exc.restarted, needs_restart=exc.needs_restart)
             self.result['failure_category'] = (
                 'operation' if self.cancelled.is_set() or refused or getattr(exc, 'marker_seen', False) else
                 'connection' if code in (1045, 2002, 2003, 2005, 2006, 2013, 2026) else
@@ -1370,6 +1389,9 @@ class LifecycleJob(object):
                 guard()  # Last check before a tool may open its own sessions.
             if is_shell:
                 _require_shell_python_mode(command)
+            # Leave false when the login guard refuses the first tool. Set
+            # before spawning: process registration can fail after it starts.
+            self.tool_started = True
             return subprocess.Popen(command, stdin=input_file if input_file else subprocess.PIPE,
                                     stdout=output_file if output_file else subprocess.PIPE,
                                     stderr=subprocess.PIPE, env=child_env, start_new_session=os.name == 'posix')
@@ -2457,6 +2479,9 @@ def _write_job(operation, connection, plan, rebuild, action, confirmed, typed_ta
                     refuse('Server identity changed before preflight; nothing was sent.')
                 stack.enter_context(_RESERVATIONS.hold(job.id, _resources(plan, identity)))
                 fresh = rebuild(conn, job)
+                # A completed re-plan's Shell dry run is not the reviewed
+                # write tool. On an exception its child may still be alive.
+                job.tool_started = False
                 if fresh['tool'] != plan.get('tool'):
                     refuse('The tool for this server changed since the review (Settings > Client tools or an installed '
                            'program changed). Review it again; nothing was run.')
@@ -2478,6 +2503,7 @@ def _write_job(operation, connection, plan, rebuild, action, confirmed, typed_ta
                 if review_consumer is not None:
                     review_consumer()
                 audit.server(fresh['server']['engine'], fresh['server']['version'])
+                job.tool_started = False
                 audit.attempt(_safe(fresh['commands'], job.passwords),
                               target=_safe(fresh['server']['identity'], job.passwords),
                               verified=['connection_key', 'server_identity', 'request', 'tool', 'preflight'])
@@ -2485,12 +2511,18 @@ def _write_job(operation, connection, plan, rebuild, action, confirmed, typed_ta
                     result = action(job, conn, fresh)
                     job.check_cancel()
                 except BaseException as exc:
+                    from .connection_groups import ProfileReadError
+                    message = _safe(job._failure_message(exc), job.passwords)
                     if job.cancelled.is_set() or dbops.may_have_run(exc):
                         audit.complete('unknown', outcome='cancelled' if job.cancelled.is_set() else 'unknown',
-                                       message=_safe(str(exc), job.passwords))
+                                       message=message)
+                    elif isinstance(exc, (ProfileReadError, Refused)) and job.tool_started:
+                        audit.complete('unknown', outcome='unknown', message=message)
+                    elif isinstance(exc, ProfileReadError):
+                        audit.complete_unsent('refused', _safe(fresh['commands'], job.passwords),
+                                              outcome='changed', message=message)
                     elif isinstance(exc, Refused):
-                        audit.complete('refused', outcome='policy_changed',
-                                       message=_safe(str(exc), job.passwords))
+                        audit.complete('refused', outcome='policy_changed', message=message)
                     else:
                         audit.fail(LifecycleError(_safe(str(exc), job.passwords)))
                     raise
@@ -2500,12 +2532,15 @@ def _write_job(operation, connection, plan, rebuild, action, confirmed, typed_ta
                 result['audit_id'] = audit.id
                 return result
         except BaseException as exc:
+            from .connection_groups import ProfileReadError
             if not audit.finished:
                 if job.cancelled.is_set():
                     audit.outcome(_safe(statements, job.passwords), 'declined', outcome='cancelled',
                                   message='Cancelled during preflight; nothing was sent.')
-                elif isinstance(exc, Refused):
-                    audit.outcome(_safe(statements, job.passwords), 'refused', outcome='preflight', message=_safe(str(exc), job.passwords))
+                elif isinstance(exc, (Refused, ProfileReadError)):
+                    audit.outcome(_safe(statements, job.passwords), 'refused',
+                                  outcome='changed' if isinstance(exc, ProfileReadError) else 'preflight',
+                                  message=_safe(str(exc), job.passwords))
                 else:
                     audit.fail(LifecycleError(_safe(str(exc), job.passwords)), _safe(statements, job.passwords))
             raise
@@ -3236,6 +3271,9 @@ def restore_job(connection, plan, confirmed=False, typed_target=None, audit=None
                                                    'Exact count versus source sample; active source data may have changed.',
                                                    schema=sample['schema'], table=sample['table'], expected=sample['count'], actual=count))
             except (ConnectorError, ValueError, IndexError) as exc:
+                from .connection_groups import ProfileReadError
+                if isinstance(exc, ProfileReadError):
+                    raise  # The job owner must classify lost consent after loading.
                 verification.append(_verification('row_count', 'not_checked', str(exc), schema=sample['schema'], table=sample['table']))
         verification.append(_verification('checksums_and_other_objects', 'not_checked',
                                            'No CHECKSUM TABLE or account/routine/event/trigger comparison was run.'))
@@ -3581,7 +3619,9 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
             job.partial_state = ('The recipient may already have dropped its user data. Check it, and restart it if '
                                  'it is down, before using it or cloning again.')
         stop = threading.Event()
+        monitor_refusals = []
         def monitor():
+            from .connection_groups import ProfileReadError
             stage = None
             while not stop.wait(poll_interval):
                 try:
@@ -3591,6 +3631,11 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
                         if hasattr(control, 'connect_timeout'):
                             control.connect_timeout = 3
                         progress = clone_progress(control)
+                except ProfileReadError as exc:
+                    # A thread exception cannot finish the owner's audit. Keep
+                    # this refusal even if a later verification login succeeds.
+                    monitor_refusals.append(exc)
+                    return
                 except ConnectorError:
                     continue  # A supervised in-place clone can restart the server.
                 current = _clone_stage(progress)
@@ -3608,22 +3653,48 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
         thread = threading.Thread(target=monitor, daemon=True)
         thread.start()
         restarted = False
+        client_error = None
         try:
             sql = TAG + "SELECT CONCAT('%s',CONNECTION_ID());\n" % job.marker
             sql += clone_statement(donor_connection, request.get('data_directory'), request.get('require_ssl', True),
                                    redact=False, donor_address=donor_address) + ';\n'
             try:
                 _invoke(job, tool, recipient_connection, ['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered'] + list(dbops.WRITE_CLIENT_FLAGS), sql)
-            except LifecycleError as exc:
-                if request.get('data_directory') or job.cancelled.is_set() or not _restart_expected(exc):
-                    raise
-                restarted = True
-                job.emit('The recipient is restarting after the clone (%s). Waiting up to %d s for it to come back.'
-                         % ('no supervisor: it shut down' if dbops.error_code(str(exc)) == 3707 else 'connection closed',
-                            restart_wait))
+            except Exception as exc:
+                if (not isinstance(exc, LifecycleError) or request.get('data_directory') or
+                        job.cancelled.is_set() or not _restart_expected(exc)):
+                    client_error = exc
+                else:
+                    restarted = True
+                    job.emit('The recipient is restarting after the clone (%s). Waiting up to %d s for it to come back.'
+                             % ('no supervisor: it shut down' if dbops.error_code(str(exc)) == 3707 else 'connection closed',
+                                restart_wait))
         finally:
             stop.set()
             thread.join()
+        if monitor_refusals:
+            from .connection_groups import ProfileReadError
+            if not job.tool_started and isinstance(client_error, (Refused, ProfileReadError)):
+                # The client's own guard proves this clone was never spawned.
+                # Preserve its refusal and any existing outcome metadata.
+                raise client_error
+            message = str(monitor_refusals[0])
+            if client_error is not None:
+                message = str(client_error) + ' ' + message
+            if restarted:
+                message += (' The recipient was restarting after the clone; myflames could not log in again '
+                            'to verify it.')
+            refusal = ProfileReadError(message)
+            # The client and monitor are independent: a monitor's refusal
+            # cannot prove that the clone client did not send its statement.
+            refusal.guarded_unknown = True
+            refusal.restarted, refusal.needs_restart = restarted, restarted
+            if client_error is not None:
+                refusal.server_error_code = getattr(client_error, 'server_error_code', dbops.error_code(str(client_error)))
+                refusal.marker_seen = getattr(client_error, 'marker_seen', False)
+            raise refusal
+        if client_error is not None:
+            raise client_error
         verification = []
         after, back_error = None, ''
         deadline = time.monotonic() + (restart_wait if restarted else 0)

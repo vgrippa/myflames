@@ -68,7 +68,10 @@ class ShellShutdownSupervisionTests(unittest.TestCase):
             "time.sleep(30)\n" % (child_code, seen))
         store = WorkspaceStore()
         audit = dbops.AuditTrail(store, "cluster_action", "ui", connection={"host": "fixture"})
-        script = 'myflamesClusterSet.createReplicaCluster("spare:3306", "replica", {recoveryMethod:"clone"});'
+        script = (
+            cluster_shell._GUARD_ACK_EXPR + "\n"
+            'myflames_cluster_set.create_replica_cluster("spare:3306", "replica", {"recoveryMethod": "clone"})'
+        )
         audit_id = audit.attempt([script], target={"server_uuid": "reviewed-spare"})
         result = {}
 
@@ -85,7 +88,8 @@ class ShellShutdownSupervisionTests(unittest.TestCase):
 
         worker = threading.Thread(target=request, name="test-shell-request", daemon=True)
         with mock.patch.object(connector, "checked_shell_program", return_value=sys.executable), \
-                mock.patch.object(cluster_shell.ShellWriter, "argv", return_value=[sys.executable, "-c", code]):
+                mock.patch.object(cluster_shell.ShellWriter, "argv",
+                                  return_value=[sys.executable, "-c", code, "--py"]):
             worker.start()
             try:
                 running = self.wait_for_file(seen, worker)
@@ -140,7 +144,8 @@ class ShellShutdownSupervisionTests(unittest.TestCase):
         with mock.patch.object(connector, "checked_shell_program", return_value=sys.executable), \
                 mock.patch.object(connector.subprocess, "Popen") as spawn:
             with self.assertRaisesRegex(ValueError, "Nothing was sent"):
-                cluster_shell.ShellWriter(self.conn, self.shell).run_write("write();", timeout=2)
+                cluster_shell.ShellWriter(self.conn, self.shell).run_write(
+                    cluster_shell._GUARD_ACK_EXPR + "\nwrite()", timeout=2)
         spawn.assert_not_called()
         self.assertEqual(self.registry_groups(), [])
 

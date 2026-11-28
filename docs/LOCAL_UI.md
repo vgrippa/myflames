@@ -850,7 +850,7 @@ A member's inspector shows the changes it offers as buttons, and only these:
   member is recovering or unreachable: `group_replication_set_as_primary` with
   the member's UUID. The current primary becomes a read-only secondary once its
   running transactions finish. In an InnoDB ClusterSet replica cluster the
-  change uses MySQL Shell's `Cluster.setPrimaryInstance()` when MySQL Shell
+  change uses MySQL Shell's `Cluster.set_primary_instance()` when MySQL Shell
   8.0.32 or later is installed: the server's Group Replication switchover
   function refuses while the replica channel runs on the primary.
 - **Stop Group Replication…** on the member you are connected to: it leaves the
@@ -873,7 +873,8 @@ A member's inspector shows the changes it offers as buttons, and only these:
   installed, through the connected ONLINE member with quorum. Recovery is
   incremental only: if the transactions it needs are gone from every member's
   binary logs, MySQL Shell refuses and nothing changes. Run
-  `cluster.rejoinInstance()` with `recoveryMethod: "clone"` in MySQL Shell for
+  `cluster.rejoin_instance()` with `"recoveryMethod": "clone"` in MySQL Shell's
+  Python mode (\py) for
   clone recovery. Inside a ClusterSet, the cluster's global status must be
   `OK`: complete SQL reads from a healthy ClusterSet primary establish `OK`,
   while replica clusters require additional status checks in MySQL Shell. The
@@ -920,8 +921,8 @@ A member's inspector shows the changes it offers as buttons, and only these:
     address (`report_host`/`report_port`) matches its saved endpoint, a new
     cluster name, and **Clone** or **Incremental** recovery. Review checks the
     direct spare (MySQL 8.0.27+, stopped GR, no metadata, GTID subset,
-    `super_read_only` and `dba.checkInstanceConfiguration()`), and the Shell
-    script verifies its UUID immediately before `createReplicaCluster`.
+    `super_read_only` and `dba.check_instance_configuration()`), and the Shell
+    script verifies its UUID immediately before `create_replica_cluster`.
   - **Dissolve ClusterSet…** (Shell 9.0.0+, typed ClusterSet name): dissolves
     the ClusterSet while keeping user data (opens a **Force** sheet first only
     when a cluster is unreachable). Notes that `--no-wizard` skips Shell's own
@@ -930,7 +931,7 @@ A member's inspector shows the changes it offers as buttons, and only these:
     replica members, so inspect every reachable instance afterwards.
   - **Check with MySQL Shell (connects to every member)** (Shell 8.0.32+,
     read-only, permitted on **Read-only** connections): runs
-    `status({extended: 1})` across members without changing state and displays a
+    `status({"extended": 1})` across members without changing state and displays a
     structured status summary above the raw output.
   Mutating ClusterSet actions other than **Dissolve ClusterSet…** and confirmed
   **Fail over to `<cluster>`…** stay disabled whenever primary write fencing is
@@ -955,7 +956,7 @@ permitted on **Read-only** connections).
 The review shows the exact MySQL Shell call and the derived **Identity check**
 script (open by default; **Copy** copies the complete script as sent). For
 ClusterSet actions, the guard checks the route UUID, the AdminAPI object's
-`status({extended: 2})` facts, the metadata server address and `view_id` (plus
+`status({"extended": 2})` facts, the metadata server address and `view_id` (plus
 an in-script target UUID probe for replica creation), and switchover, failover,
 removal and routing reviews also bind stored routing configuration. Before
 sending, myflames checks everything again against a fresh read; a mismatch sends

@@ -475,12 +475,13 @@ def _group_guarded_connection(options, connection, store, identity=None):
     return conn
 
 
-def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=False):
+def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=False, passwords=()):
     """Only a packet's owner can assert that its pending write never started.
 
     A job/session may already have sent work when a later helper login loses
     consent. Keep its row for the owner and audit only that refused login,
-    without copying the owner's statements or its separately redacted secrets.
+    without copying the owner's statements. Redact all secrets held by the
+    owner, including both clone endpoints, from this helper's diagnostic too.
     """
     if not packet_unsent:
         from . import dbops
@@ -489,17 +490,25 @@ def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=Fals
                                    password=audit.password, policy=audit.policy)
         refusal.server(audit.engine, audit.server_version)
         audit, statements = refusal, []
+    message = str(exc)
+    if passwords:
+        from .lifecycle import _safe
+        secrets = tuple(passwords) + (audit.password,)
+        statements, message, target = _safe(statements, secrets), _safe(message, secrets), _safe(target, secrets)
     if audit.pending:
-        return audit.complete_unsent("refused", statements, outcome="changed", message=str(exc))
-    return audit.outcome(statements, "refused", outcome="changed", message=str(exc), target=target)
+        return audit.complete_unsent("refused", statements, outcome="changed", message=message)
+    return audit.outcome(statements, "refused", outcome="changed", message=message, target=target)
 
 
-def _group_guarded_options(options, connection, store, identity=None, audit=None, statements=(), target=None):
+def _group_guarded_options(options, connection, store, identity=None, audit=None, statements=(), target=None,
+                           passwords=()):
     """Carry trusted consent to clients owned by jobs and persistent sessions.
 
     The private hook is added after validating request fields, never accepted
     from JSON or written to a client option file. Audit rejected logins
     separately: this hook cannot know whether its owner's work already ran.
+    Keep the passwords collection live: a later credential lookup may add
+    another endpoint's secret before any of these login hooks runs.
     """
     from .accounts_api import _group_login_guard
     from .connection_groups import ProfileReadError
@@ -512,7 +521,7 @@ def _group_guarded_options(options, connection, store, identity=None, audit=None
             guard()
         except ProfileReadError as exc:
             if audit is not None:
-                _group_login_refusal(audit, statements, exc, target)
+                _group_login_refusal(audit, statements, exc, target, passwords=passwords)
             raise
 
     return dict(options, _login_guard=checked)
@@ -913,11 +922,11 @@ def _lifecycle_donor(payload, workspace, passwords, plan=None, audit=None):
         options["_saved_password"] = True
     identity = dbops.connection_identity(donor, safety)
     options = _group_guarded_options(options, donor, workspace.store, identity, audit,
-                                      (plan or {}).get("commands", []))
+                                      (plan or {}).get("commands", []), passwords=passwords)
     # A donor login is also part of the active member's request consent.
     active_options = _group_guarded_options({}, active, workspace.store,
                                             _review_identity(active, workspace), audit,
-                                            (plan or {}).get("commands", []))
+                                            (plan or {}).get("commands", []), passwords=passwords)
     if active_options.get("_login_guard") is not None:
         donor_guard = options.get("_login_guard")
         def consent():
@@ -1021,7 +1030,8 @@ def _lifecycle_start(payload, workspace):
         passwords.append((filled.get("connection") or {}).get("password"))
         options = _lifecycle_connection(filled.get("connection"), safety)
         options = _group_guarded_options(options, connection, workspace.store,
-                                          dbops.connection_identity(plain, safety), audit, statements)
+                                          dbops.connection_identity(plain, safety), audit, statements,
+                                          passwords=passwords)
         audit.password = options.get("password")
         audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
         kwargs = dict(confirmed=confirmed, typed_target=payload.get("typed_target"), audit=audit, safety=safety,
@@ -1274,7 +1284,8 @@ def _lifecycle_response(path, payload, workspace):
             consent_audit = dbops.AuditTrail(workspace.store, 'lifecycle_preflight', 'ui',
                                            connection=connection, safety=safety, password=options.get('password'))
         options = _group_guarded_options(options, connection, workspace.store,
-                                          dbops.connection_identity(connection, safety), consent_audit, [path])
+                                          dbops.connection_identity(connection, safety), consent_audit, [path],
+                                          passwords=passwords)
         if path == "/api/lifecycle/tools":
             try:
                 with lc._connect(lc.LifecycleConnection, options) as conn:
@@ -2656,7 +2667,7 @@ def _action_response(path, payload, workspace):
                                                      timeout, idle_timeout=idle_timeout)
 
     def action_verdict(plan):
-        # This one fixed AdminAPI expression is read-only. Arbitrary JS and
+        # This one fixed AdminAPI expression is read-only. Arbitrary Shell code and
         # all other actions retain the risky policy floor. The complete plan
         # and its derived guard still need a valid token and fresh match.
         calls = plan.get("statements") or []

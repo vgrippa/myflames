@@ -3710,6 +3710,53 @@ class TopologyReadTests(GroupCase):
             edge = next(e for e in report['map']['edges'] if e['kind'] == 'cache_upstream')
             self.assertEqual((edge['evidence'], edge['verified']), ('endpoint', False))
 
+    def test_map_readyset_expired_budget_reports_failed_member_and_note(self):
+        from myflames import topology_links
+
+        self.save('readyset', 'G', port=3309)
+        readyset = member_fixture(
+            proxy='readyset', readyset_adapter=True, proxied_server_uuid=UUID_A,
+            cdc_server='active.example:3306', replication_status='Running',
+            upstreams=[{'host': 'active.example', 'port': '3306', 'purpose': 'cdc, proxy',
+                        'active_cdc': '1', 'health': 'up', 'user': 'rs_user'}],
+        )
+        readyset['variables']['version_comment'] = 'Readyset'
+        clock, probes = [0.0], []
+        probe_readyset = topology_links._probe_readyset
+
+        def expire_after_upstreams(conn, base):
+            probe = probe_readyset(conn, base)
+            probes.append(probe)
+            # Upstreams were read, but the next guarded query has no time
+            # left. Drive this path without depending on a sleeping client.
+            clock[0] = topology_group.REQUEST_SECONDS + 1
+            return probe
+
+        with mock.patch.object(topology_group.time, 'monotonic', new=lambda: clock[0]), \
+                mock.patch.object(topology_group, 'MAX_CONCURRENCY', 1), \
+                mock.patch.object(topology_links, '_probe_readyset', side_effect=expire_after_upstreams), \
+                self.clients({'active.example': member_fixture(UUID_A),
+                              'readyset.example': readyset}) as observed:
+            report = self.read('map')
+        nodes = self.assert_map_schema(report)
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0]['upstreams'], readyset['upstreams'])
+        self.assertEqual(set(nodes), {'active', 'readyset'})
+        self.assertEqual(nodes['readyset']['outcome'], 'failed')
+        self.assertIsNone(nodes['readyset']['server_uuid'])
+        self.assertEqual(report['map']['edges'], [])
+        member = next(m for m in report['members'] if m['profile_id'] == 'readyset')
+        self.assertIn('the read budget was reached.', member['message'])
+        self.assertIn({'profile_id': 'readyset', 'message': member['message']}, report['map']['notes'])
+        statements = self.statements(observed, 'readyset.example')
+        self.assertIn('SHOW CACHES', statements)
+        self.assertFalse(any('@@server_uuid' in sql for sql in statements),
+                         'the expired budget must refuse the next client invocation')
+
+    # These cases exercise attribution, not client scheduling. Every fixture
+    # query starts a Python process; freeze the shared clock so CPU contention
+    # cannot spend either the 2 s probe timeout or the 120 s request budget.
+    @mock.patch.object(topology_group.time, 'monotonic', new=lambda: 0.0)
     def test_map_readyset_adapter_plus_admin_dedup_and_fallback_negative_conditions(self):
         rs_uuid = 'ad67a025-bc44-42bf-9521-58f7dc4e4f95'
         other_uuid = 'eeeeeeee-0000-4000-8000-000000000005'
@@ -3745,6 +3792,7 @@ class TopologyReadTests(GroupCase):
             primary['variables']['version'] = '5.7.44'
             with self.clients({'active.example': primary, 'readyset.example': rs_fixture()}):
                 report = self.read('map')
+            self.assertEqual(report['summary']['read'], 2, report['members'])
             nodes = self.assert_map_schema(report)
             self.assertEqual(set(nodes), {'active', 'readyset'})
             edge = next(e for e in report['map']['edges'] if e['kind'] == 'cache_upstream')

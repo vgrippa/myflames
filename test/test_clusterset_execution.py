@@ -240,6 +240,31 @@ class CandidateTests(Home):
             with self.assertRaisesRegex(ValueError, "configured for InnoDB Cluster"):
                 execution.read_candidate(self.source, self.report, "create_replica_cluster:spare", self.checks)
 
+    def test_preflight_refuses_exit_zero_without_per_run_guard_value(self):
+        self.candidate.host, self.candidate.port = "spare", 3306
+        self.candidate.user, self.candidate.password = "admin", "secret-spare"
+        self.candidate.ssl_mode, self.candidate.ssh_host = None, None
+        config_line = b'MYFLAMES_CONFIG={"status":"ok"}\n'
+        cases = (
+            ("absent", config_line),
+            ("prefix_only", cluster_shell._GUARD_OK_PREFIX.encode("ascii") + b"\n" + config_line),
+            ("wrong_value", cluster_shell._GUARD_OK_PREFIX.encode("ascii") + b"0" * 32 + b"\n" + config_line),
+        )
+        for name, stdout in cases:
+            with self.subTest(case=name):
+                def run(argv, timeout, **options):
+                    options["on_spawn"]()
+                    if "on_output" in options:
+                        options["on_output"]("stdout", stdout)
+                    return subprocess.CompletedProcess(argv, 0, stdout, b"")
+
+                with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
+                        mock.patch("myflames.connector._run_bounded", side_effect=run):
+                    with self.assertRaises(ConnectorError) as caught:
+                        execution.read_candidate(self.source, self.report, "create_replica_cluster:spare", self.checks)
+                self.assertTrue(getattr(caught.exception, "guarded_unknown", False))
+                self.assertIn("outcome is unknown", str(caught.exception))
+
     def test_create_refuses_reported_address_redirect_before_shell_configuration_check(self):
         for changed in ({"report_host": "victim.example"}, {"hostname": "victim.example", "report_host": ""},
                         {"port": "3310"}, {"report_port": "3310"}):
@@ -979,7 +1004,8 @@ class CandidateEndpointTests(EndpointHarness):
                 with mock.patch.object(cluster_shell.ShellWriter, "run_write", new=_REAL_SHELL_RUN_WRITE), \
                         mock.patch.object(connector, "checked_shell_program", return_value=sys.executable), \
                         mock.patch.object(cluster_shell.ShellWriter, "argv",
-                                          lambda self_w, defaults: [sys.executable, "-c", client_code] + defaults[1:]):
+                                          lambda self_w, defaults: [sys.executable, "-c", client_code, "--py"] +
+                                          defaults[1:]):
                     worker.start()
                     try:
                         deadline = time.monotonic() + 8
@@ -1474,10 +1500,12 @@ class ShellProgressTests(Home):
                     progress = reviewed_writes.Progress(1)
 
                     def run(argv, timeout, **kwargs):
+                        token = kwargs["env"][cluster_shell.GUARD_OK_ENV].encode("ascii")
+                        stream = token + b"\n" + raw
                         # Split escaped passwords across transport chunks.
-                        for offset in range(0, len(raw), 7):
-                            kwargs["on_output"]("stdout", raw[offset:offset + 7])
-                        return subprocess.CompletedProcess(argv, 0, raw, b"")
+                        for offset in range(0, len(stream), 7):
+                            kwargs["on_output"]("stdout", stream[offset:offset + 7])
+                        return subprocess.CompletedProcess(argv, 0, stream, b"")
 
                     with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
                             mock.patch("myflames.connector._run_bounded", side_effect=run):
@@ -1501,8 +1529,13 @@ class ShellProgressTests(Home):
                                        for c in report["clusterset"]["clusters"]}}).encode("utf-8")
         conn = types.SimpleNamespace(host="fixture", port=3306, user="admin", password="domainName")
         state = {"plan": plan, "shell": SHELL}
+
+        def run(argv, timeout, **kwargs):
+            token = kwargs["env"][cluster_shell.GUARD_OK_ENV].encode("ascii")
+            return subprocess.CompletedProcess(argv, 0, token + b"\n" + raw, b"")
+
         with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
-                mock.patch("myflames.connector._run_bounded", return_value=subprocess.CompletedProcess([], 0, raw, b"")):
+                mock.patch("myflames.connector._run_bounded", side_effect=run):
             cluster._Sender(conn, state).run_write("\n".join(reviewed_writes.session_guard(plan) + plan["statements"]))
         self.assertIsInstance(state["shell_output"], str)
         self.assertNotIn("domainName", state["shell_output"])
@@ -1521,11 +1554,15 @@ class ShellProgressTests(Home):
             with self.subTest(source=source):
                 stderr = ("Traceback (most recent call last):\n"
                           '  File "<string>", line 2, in <module>\n' + exc_line + "\n").encode("utf-8")
+
+                def run(argv, timeout, **kwargs):
+                    token = kwargs["env"][cluster_shell.GUARD_OK_ENV].encode("ascii")
+                    return subprocess.CompletedProcess(argv, 1, token + b"\nRefreshing replication account\n", stderr)
+
                 with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
-                        mock.patch("myflames.connector._run_bounded", return_value=
-                                   subprocess.CompletedProcess([], 1, b"Refreshing replication account\n", stderr)):
+                        mock.patch("myflames.connector._run_bounded", side_effect=run):
                     with self.assertRaises(ConnectorError):
-                        cluster._Sender(conn, state).run_write("guard()\ncall()")
+                        cluster._Sender(conn, state).run_write(cluster_shell._GUARD_ACK_EXPR + "\ncall()")
                 result = execution.finish({"status": "failed", "states": ["failed"], "error": "failed", "not_sent": []},
                                           {"action": "set_primary_cluster:drcluster", "statements": ["call()"]}, state)
                 self.assertEqual(result["outcome_class"], "unknown or partial", result)
@@ -1538,11 +1575,15 @@ class ShellProgressTests(Home):
         conn = types.SimpleNamespace(host="fixture", port=3306, user="admin", password=password)
         # The retained raw tail would expose the password's final five bytes.
         raw = ("discarded-prefix" + password + "x" * (limit - 5)).encode("utf-8")
+
+        def run(argv, timeout, **kwargs):
+            token = kwargs["env"][cluster_shell.GUARD_OK_ENV].encode("ascii")
+            return subprocess.CompletedProcess(argv, 0, token + b"\n" + raw, raw)
+
         with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
-                mock.patch("myflames.connector._run_bounded", return_value=
-                           subprocess.CompletedProcess([], 0, raw, raw)):
+                mock.patch("myflames.connector._run_bounded", side_effect=run):
             writer = cluster_shell.ShellWriter(conn, SHELL)
-            writer.run_write("print('output');", timeout=600)
+            writer.run_write(cluster_shell._GUARD_ACK_EXPR + "\nprint('output')", timeout=600)
         result = execution.finish({"status": "done", "states": ["done"]},
                                   {"action": "check_clusterset", "statements": []},
                                   {"shell_output": writer.stdout, "shell_stderr": writer.stderr})
@@ -1558,7 +1599,8 @@ class ShellProgressTests(Home):
                            subprocess.TimeoutExpired("mysqlsh", cluster.SHELL_TIMEOUT)) as run:
             writer = cluster_shell.ShellWriter(conn, SHELL)
             with self.assertRaisesRegex(ConnectorError, "timed out after 600s; the outcome is unknown"):
-                writer.run_write("myflames_cluster_set.create_replica_cluster()", timeout=cluster.SHELL_TIMEOUT)
+                writer.run_write(cluster_shell._GUARD_ACK_EXPR + "\nmyflames_cluster_set.create_replica_cluster()",
+                                 timeout=cluster.SHELL_TIMEOUT)
         self.assertEqual(run.call_args[0][1], 600)
         self.assertTrue(run.call_args[1]["kill_tree"])
         self.assertNotIn("idle_timeout", run.call_args[1])
@@ -1588,7 +1630,8 @@ class ShellProgressTests(Home):
                     with self.assertRaises(ConnectorError) as caught:
                         # This adapter receives the old generic action budget;
                         # only the fresh clone plan may select longer limits.
-                        cluster._Sender(conn, state).run_write("fake clone;", timeout=cluster.SHELL_TIMEOUT)
+                        cluster._Sender(conn, state).run_write(
+                            cluster_shell._GUARD_ACK_EXPR + "\nfake_clone()", timeout=cluster.SHELL_TIMEOUT)
                 self.assertIn("no output for 3600s" if idle else "timed out after 86400s", str(caught.exception))
                 self.assertIn("outcome is unknown", str(caught.exception))
                 self.assertIn("Cloning", state["shell_output"])
@@ -1603,17 +1646,20 @@ class ShellProgressTests(Home):
         stderr = b"WARNING: partial cleanup secret-split\n"
 
         def run(argv, timeout, **kwargs):
+            token = kwargs["env"][cluster_shell.GUARD_OK_ENV].encode("ascii")
             emit = kwargs["on_output"]
+            emit("stdout", token + b"\n")
             emit("stdout", b"Cloning secret-")
             self.assertEqual(progress.snapshot()["output"], [])
             emit("stdout", b"split\nfinished\n")
             emit("stderr", stderr)
-            return subprocess.CompletedProcess(argv, 0, stdout, stderr)
+            return subprocess.CompletedProcess(argv, 0, token + b"\n" + stdout, stderr)
 
         with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
                 mock.patch("myflames.connector._run_bounded", side_effect=run):
             writer = cluster_shell.ShellWriter(conn, SHELL, progress=progress)
-            output = writer.run_write("myflames_cluster_set.create_replica_cluster()", timeout=3)
+            output = writer.run_write(
+                cluster_shell._GUARD_ACK_EXPR + "\nmyflames_cluster_set.create_replica_cluster()", timeout=3)
         serialized = json.dumps(progress.snapshot())
         self.assertNotIn("secret-split", serialized + output + writer.stderr)
         self.assertIn("Cloning", serialized)

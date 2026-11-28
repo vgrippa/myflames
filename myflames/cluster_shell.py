@@ -20,18 +20,26 @@ reviewed statements are AdminAPI calls in Python, one per line, sent on
 standard input to ``mysqlsh --py`` (batch mode stops at the first exception).
 The first Python line checks the reviewed server UUID through
 ``session.run_sql``, then the identity of the returned AdminAPI object through
-its extended status, and ends by printing a per-run value from the child
-environment (``MYFLAMES_SHELL_GUARD_OK``, generated with
-``secrets.token_hex(16)`` and never placed in the script or argv) to stdout and
-flushing. The action reuses that checked object. "Nothing was sent" is proven
-only when the Shell process exited by itself with a nonzero code and that
-per-run value never appeared in complete stdout: a mismatch or guard failure
-then raises ``Refusal`` with ``guard_sent = True``, and an initial connection
-error reports ``not_connected``. Once the per-run value appears in stdout, any
-failure belongs to the reviewed action (``unknown`` or ``partial``, with SQL
-verification reads), regardless of stderr text. Signals, timeouts, stream
-overflow, workspace shutdown and truncation never count as proof that nothing
-was sent. The account comes from a 0600 option file on argv, as for every other
+its extended status, and ends by printing the fixed prefix
+``MYFLAMES_GUARD_OK:`` followed by a per-run value from the child environment
+(``MYFLAMES_SHELL_GUARD_OK``, generated with ``secrets.token_hex(16)`` and
+never placed in the script or argv) to stdout and flushing. The action reuses
+that checked object. ``ShellWriter`` refuses before spawn any script that does
+not start with the acknowledging guard (``guard_sent`` unset) and enforces
+``--py`` through ``lifecycle._require_shell_python_mode``. "Nothing was sent"
+is proven only when the Shell process exited by itself with a nonzero code and
+neither the per-run value nor the ``MYFLAMES_GUARD_OK:`` prefix appeared in
+complete stdout: a mismatch or guard failure then raises ``Refusal`` with
+``guard_sent = True``, and an initial connection error reports
+``not_connected``. An exit 0 without the per-run value, or the
+``MYFLAMES_GUARD_OK:`` prefix without the right value, is ``unknown`` with
+verification reads. Once the per-run value appears in stdout, ClusterSet
+actions are ``unknown`` or ``partial``; Cluster-level actions read ``failed``
+only when stderr holds exactly one MySQL Shell exception whose summary carries
+a server error code and the verification read shows no change; anything else is
+``unknown`` (or ``partial`` when the verification read shows a visible change).
+Signals, timeouts, stream overflow, workspace shutdown and truncation never
+count as proof that nothing was sent. The account comes from a 0600 option file on argv, as for every other
 tool myflames runs (lifecycle._credentials): never a URI, an environment
 variable or the command line. The Shell runs with an empty temporary HOME and
 MYSQLSH_USER_CONFIG_HOME, so no user startup script or saved credential takes
@@ -84,7 +92,8 @@ GUARD_OK_ENV = "MYFLAMES_SHELL_GUARD_OK"
 _GUARD_OK_PREFIX = "MYFLAMES_GUARD_OK:"
 _GUARD_ACK_EXPR = (
     '_myflames_guard_ok = __import__("os").environ.get("MYFLAMES_SHELL_GUARD_OK", ""); '
-    '_myflames_guard_ok and print(_myflames_guard_ok, flush=True)'
+    'print(_myflames_guard_ok if _myflames_guard_ok.startswith("MYFLAMES_GUARD_OK:") '
+    'else "MYFLAMES_GUARD_OK:" + _myflames_guard_ok, flush=True)'
 )
 _PY_MIN_INT = -(1 << 63)
 _PY_MAX_INT = (1 << 64) - 1
@@ -230,6 +239,56 @@ def _redact_shell_text(text, password):
         pattern = re.compile("|".join(re.escape(item) for item in variants))
         text = pattern.sub(lambda _: dbops.REDACTED, text)
     return dbops.redact(text, password)
+
+
+def _multiline_progress_pattern(password):
+    """Longest-first regex covering *password* and each non-empty line fragment."""
+    if not password or ("\n" not in password and "\r" not in password):
+        return None
+    fragments = [part for part in password.replace("\r\n", "\n").replace("\r", "\n").split("\n") if part]
+    variants = set()
+    for secret in [password] + fragments:
+        variants.update(_shell_password_variants(secret))
+        normalized = secret.replace("\r\n", "\n")
+        for form in (secret, normalized, normalized.replace("\n", "\r\n")):
+            if not form:
+                continue
+            variants.update((
+                form.replace("'", "''"),
+                form.replace("\\", "\\\\").replace("'", "\\'"),
+                form.replace('"', '""'),
+            ))
+    ordered = sorted((item for item in variants if item), key=len, reverse=True)
+    return re.compile("|".join(re.escape(item) for item in ordered)) if ordered else None
+
+
+def _redact_shell_progress_line(text, password, multiline_pattern=None):
+    """Redact one live progress line, including line fragments for multiline passwords."""
+    if multiline_pattern is None:
+        return _redact_shell_text(text, password)
+    from . import dbops
+
+    cleaned = _ANSI.sub("", text)
+    protected = []
+    for match in _JSON_STRING.finditer(cleaned):
+        raw_token = match.group(0)
+        try:
+            value = json.loads(raw_token)
+        except ValueError:
+            continue
+        redacted = dbops.redact(multiline_pattern.sub(lambda _: dbops.REDACTED, value), None)
+        if redacted != value:
+            protected.append((match.start(), match.end(), json.dumps(redacted, ensure_ascii=True)))
+    parts = []
+    pos = 0
+    for start, end, replacement in protected:
+        if start > pos:
+            parts.append(multiline_pattern.sub(lambda _: dbops.REDACTED, cleaned[pos:start]))
+        parts.append(replacement)
+        pos = end
+    if pos < len(cleaned):
+        parts.append(multiline_pattern.sub(lambda _: dbops.REDACTED, cleaned[pos:]))
+    return dbops.redact("".join(parts), None)
 
 
 def py_literal(value, sort_keys=False):
@@ -638,8 +697,8 @@ def _connection(conn):
     return out
 
 
-def _parse_python_tracebacks(physical_lines):
-    """Find CPython traceback and syntax-error blocks referencing <string>.
+def _scan_python_tracebacks(physical_lines):
+    """Find CPython traceback and syntax-error blocks referencing <string>, plus total block count.
 
     mysqlsh --py runs stdin via PyRun_StringFlags(..., Py_file_input) and calls
     PyErr_Print() on failure (mysqlshdk/scripting/python_context.cc:752-758),
@@ -647,10 +706,13 @@ def _parse_python_tracebacks(physical_lines):
     ``  File "<string>", line <n>, in <module>`` frames and the adjacent
     exception line, or ``  File "<string>", line <n>`` for a SyntaxError.
     Only physical lines matched in full supply a location; blank or progress
-    lines break adjacency between frames and the exception line. Returns tuples
-    of ``(stdin_line, raw_exc_line, exc_line_index)``.
+    lines break adjacency between frames and the exception line. Returns
+    ``(blocks, total_blocks)`` where ``blocks`` holds tuples of
+    ``(stdin_line, raw_exc_line, exc_line_index)`` and ``total_blocks`` counts
+    every traceback-shaped block.
     """
     blocks = []
+    total_blocks = 0
     index = 0
     total = len(physical_lines)
     while index < total:
@@ -676,7 +738,8 @@ def _parse_python_tracebacks(physical_lines):
                     j += 1
                     continue
                 break
-            if stdin_line is not None:
+            if has_frame:
+                total_blocks += 1
                 exc_line = ""
                 exc_index = None
                 if j < total:
@@ -686,7 +749,8 @@ def _parse_python_tracebacks(physical_lines):
                             _PY_EXC_LINE.match(stripped)):
                         exc_line = stripped
                         exc_index = j
-                blocks.append((stdin_line, exc_line, exc_index))
+                if stdin_line is not None:
+                    blocks.append((stdin_line, exc_line, exc_index))
                 index = j + (1 if exc_index is not None else 0)
                 continue
             index += 1
@@ -699,11 +763,17 @@ def _parse_python_tracebacks(physical_lines):
             if j < total:
                 raw = physical_lines[j].rstrip("\r")
                 if raw and not raw[0].isspace() and _PY_SYNTAX_EXC.match(raw):
+                    total_blocks += 1
                     blocks.append((int(syntax.group(1)), raw, j))
                     index = j + 1
                     continue
         index += 1
-    return blocks
+    return blocks, total_blocks
+
+
+def _parse_python_tracebacks(physical_lines):
+    """Find CPython traceback and syntax-error blocks referencing <string>."""
+    return _scan_python_tracebacks(physical_lines)[0]
 
 
 def _ends_with_identity_mismatch(stderr):
@@ -717,13 +787,12 @@ def _ends_with_identity_mismatch(stderr):
 
 
 def _is_guard_mismatch(stderr):
-    """True when stderr shows the line-1 guard raising MYFLAMES_IDENTITY_MISMATCH."""
+    """True when stderr holds one line-1 guard traceback raising MYFLAMES_IDENTITY_MISMATCH."""
     text = _ANSI.sub("", stderr or "")
-    blocks = _parse_python_tracebacks(text.split("\n"))
-    if not blocks:
+    blocks, total_blocks = _scan_python_tracebacks(text.split("\n"))
+    if len(blocks) != 1 or total_blocks != 1:
         return False
-    later = [block for block in blocks if block[0] > 1]
-    where, raw_message, _ = later[0] if later else blocks[0]
+    where, raw_message, _ = blocks[0]
     return (where == 1 and raw_message.strip() == "RuntimeError: " + IDENTITY_MISMATCH_MARKER and
             _ends_with_identity_mismatch(text))
 
@@ -733,10 +802,11 @@ def error_text(stderr, stdout="", password=None):
 
     stdout contains AdminAPI progress and may echo instance or cluster names.
     Neither a statement location nor an exception number can come from it.
-    Machine provenance (source, code, line) comes only from the top-level
-    exception summary prefix in raw stderr; continuation lines are treated as
-    data. Display text is redacted across the complete raw stderr before any
-    line splitting or whitespace normalization.
+    Machine provenance (source, code, line) comes only from a single top-level
+    exception summary prefix in raw stderr; multiple traceback-shaped blocks
+    leave the statement location and provenance unknown. Display text is
+    redacted across the complete raw stderr before any line splitting or
+    whitespace normalization.
     """
     text = _ANSI.sub("", stderr or "")
     redacted_text = _redact_shell_text(text, password) if password else text
@@ -757,8 +827,8 @@ def error_text(stderr, stdout="", password=None):
         if want_traceback:
             rblocks = _parse_python_tracebacks(redacted_physical_lines)
             if rblocks:
-                rlater = [block for block in rblocks if block[0] > 1]
-                return " ".join((rlater[0] if rlater else rblocks[0])[1].split())
+                chosen = next((block for block in rblocks if block[1]), rblocks[0])
+                return " ".join(chosen[1].split())
         for raw in redacted_physical_lines:
             cleaned = raw.rstrip("\r")
             norm = " ".join(cleaned.split())
@@ -777,14 +847,19 @@ def error_text(stderr, stdout="", password=None):
     if not indexed:
         return None
 
-    blocks = _parse_python_tracebacks(physical_lines)
-    if blocks:
-        # Take the first top-level traceback on line > 1 (or the first block on
-        # line 1). Any traceback-shaped lines inside that exception's message
-        # continuation are data, not a separate top-level traceback.
-        later = [block for block in blocks if block[0] > 1]
-        where, raw_message, msg_index = later[0] if later else blocks[0]
+    blocks, total_blocks = _scan_python_tracebacks(physical_lines)
+    ambiguous_blocks = total_blocks > 1
+    if len(blocks) == 1 and not ambiguous_blocks:
+        where, raw_message, msg_index = blocks[0]
         exception = bool(raw_message)
+        bare_code = None
+    elif blocks:
+        # More than one traceback-shaped block leaves the statement location
+        # and top-level exception provenance unknown.
+        where = None
+        chosen = next((block for block in blocks if block[1]), blocks[0])
+        _, raw_message, msg_index = chosen
+        exception = True
         bare_code = None
     else:
         where = None
@@ -802,27 +877,30 @@ def error_text(stderr, stdout="", password=None):
             exception = False
             bare_code = int(bare_match.group(1))
 
-    # Provenance and numeric codes come only from the top-level summary's own
-    # prefix (mysqlsh.Error / mysqlsh.DBError, or bare initial "MySQL Error N"
-    # from src/mysqlsh/main.cc:633-645). Embedded numbers in exception bodies
-    # are data and never supply a code.
+    # Provenance and numeric codes come only from a single top-level summary's
+    # own prefix (mysqlsh.Error / mysqlsh.DBError, or bare initial
+    # "MySQL Error N" from src/mysqlsh/main.cc:633-645). Embedded numbers in
+    # exception bodies are data and never supply a code.
     summary_raw = " ".join(raw_message.split())
-    shell_typed = _PY_SHELL_TYPED.match(summary_raw)
-    mysql_typed = _PY_MYSQL_TYPED.match(summary_raw)
-    if shell_typed:
-        source, typed_code = "mysqlsh", int(shell_typed.group(1))
-    elif mysql_typed:
-        source, typed_code = "mysql", int(mysql_typed.group(1))
-    elif bare_code is not None:
-        source, typed_code = "mysql", bare_code
-    else:
+    if ambiguous_blocks:
         source, typed_code = "unknown", None
+    else:
+        shell_typed = _PY_SHELL_TYPED.match(summary_raw)
+        mysql_typed = _PY_MYSQL_TYPED.match(summary_raw)
+        if shell_typed:
+            source, typed_code = "mysqlsh", int(shell_typed.group(1))
+        elif mysql_typed:
+            source, typed_code = "mysql", int(mysql_typed.group(1))
+        elif bare_code is not None:
+            source, typed_code = "mysql", bare_code
+        else:
+            source, typed_code = "unknown", None
     code = typed_code if typed_code is not None else 0
     info = {"source": source, "code": typed_code, "line": where, "stage": "unknown"}
 
     message = display_for(raw_message, msg_index, want_traceback=bool(blocks))
     message = re.sub(r"^ERROR:\s*", "", message.strip())
-    if where is None and bare_code is not None and not exception and bare_code in CONNECT_ERRORS:
+    if where is None and bare_code is not None and not exception and not ambiguous_blocks and bare_code in CONNECT_ERRORS:
         # src/mysqlsh/main.cc:633-645 prints this bare database error when
         # opening the first session fails. An AdminAPI-wrapped connect error
         # can occur after earlier steps ran and proves no such thing.
@@ -833,6 +911,8 @@ def error_text(stderr, stdout="", password=None):
         # not synthesize the ERROR/line framing used for definite outcomes,
         # or let embedded server text supply that framing to the parsers.
         message = _scrub_location_framing(message)
+        if not message:
+            return _ShellText("The statement location and outcome are unknown.", error_info=info)
         return _ShellText("%s; the statement location and outcome are unknown." % message, error_info=info)
     return _ShellText("ERROR %d at line %d: %s" % (code, where, message), error_info=info)
 
@@ -885,15 +965,25 @@ class ShellWriter(object):
         guard = getattr(self._conn, "_login_guard", None)
         if guard is not None:
             guard()
-        guarded_identity = _check_clusterset_script(script or "", self._shell)
+        script = script or ""
+        guarded_identity = _check_clusterset_script(script, self._shell)
         clusterset_identity = guarded_identity["adminapi"] if guarded_identity is not None else None
-        _probe_instance_target(self._conn, script or "")
+        if not _has_guard_ack(script):
+            raise Refusal(
+                "MySQL Shell scripts must start with the derived identity guard acknowledgement. "
+                "Nothing was sent. Review again.",
+                "identity_unavailable",
+            )
+        _probe_instance_target(self._conn, script)
         password = getattr(self._conn, "password", None)
-        has_guard = _has_guard_ack(script or "")
-        guard_token = (_GUARD_OK_PREFIX + secrets.token_hex(16)) if has_guard else None
-        guard_bytes = guard_token.encode("ascii") if guard_token else None
+        progress_pattern = _multiline_progress_pattern(password)
+        guard_token = _GUARD_OK_PREFIX + secrets.token_hex(16)
+        guard_bytes = guard_token.encode("ascii")
+        prefix_bytes = _GUARD_OK_PREFIX.encode("ascii")
         guard_seen = False
+        guard_prefix_seen = False
         guard_tail = bytearray()
+        prefix_tail = bytearray()
         pending = {"stdout": bytearray(), "stderr": bytearray()}
         dropping = {"stdout": False, "stderr": False}
         started = False
@@ -918,33 +1008,44 @@ class ShellWriter(object):
             return error
 
         def output(stream, chunk):
-            nonlocal guard_seen
-            if stream == "stdout" and guard_bytes is not None and not guard_seen:
+            nonlocal guard_seen, guard_prefix_seen
+            if stream == "stdout":
                 # Scan the complete live stdout byte stream before any display
                 # line cap or tail retention can drop the guard line.
-                window = bytes(guard_tail) + chunk
-                if guard_bytes in window:
-                    guard_seen = True
-                    guard_tail.clear()
-                else:
-                    keep = len(guard_bytes) - 1
-                    guard_tail[:] = window[-keep:] if keep > 0 else b""
+                if not guard_seen:
+                    window = bytes(guard_tail) + chunk
+                    if guard_bytes in window:
+                        guard_seen = True
+                        guard_prefix_seen = True
+                        guard_tail.clear()
+                        prefix_tail.clear()
+                    else:
+                        keep = len(guard_bytes) - 1
+                        guard_tail[:] = window[-keep:] if keep > 0 else b""
+                if not guard_prefix_seen:
+                    pwindow = bytes(prefix_tail) + chunk
+                    if prefix_bytes in pwindow:
+                        guard_prefix_seen = True
+                        prefix_tail.clear()
+                    else:
+                        pkeep = len(prefix_bytes) - 1
+                        prefix_tail[:] = pwindow[-pkeep:] if pkeep > 0 else b""
             if self._progress is None or not hasattr(self._progress, "emit"):
                 return
             pending[stream].extend(chunk)
             while b"\n" in pending[stream]:
                 line, _, rest = pending[stream].partition(b"\n")
                 pending[stream][:] = rest
-                if stream == "stdout" and guard_bytes is not None and line.rstrip(b"\r") == guard_bytes:
+                if stream == "stdout" and line.rstrip(b"\r") == guard_bytes:
                     continue
                 if dropping[stream] or len(line) > 8192:
                     dropping[stream] = False
                     self._progress.emit("[Long MySQL Shell progress line omitted]", stream)
                     continue
                 decoded = line.decode("utf-8", "replace")
-                if stream == "stdout" and guard_token is not None:
+                if stream == "stdout":
                     decoded = decoded.replace(guard_token, "")
-                clean = _redact_shell_text(decoded, password)
+                clean = _redact_shell_progress_line(decoded, password, progress_pattern)
                 self._progress.emit(clean, stream)
             if len(pending[stream]) > 8192:
                 # Do not publish fragments: a password can cross a chunk.
@@ -954,10 +1055,9 @@ class ShellWriter(object):
         try:
             with contextlib.ExitStack() as stack:
                 argv, env = stack.enter_context(lifecycle._credentials(_connection(self._conn), tool))
-                if guard_token is not None:
-                    # Pass the per-run guard value only in the child environment,
-                    # never in the reviewed script or command-line arguments.
-                    env = dict(env, **{GUARD_OK_ENV: guard_token})
+                # Pass the per-run guard value only in the child environment,
+                # never in the reviewed script or command-line arguments.
+                env = dict(env, **{GUARD_OK_ENV: guard_token})
                 if guarded_identity is not None and guarded_identity.get("target_instance") is not None:
                     # No secret enters the reviewed script, argv, output or
                     # environment. Only this private file's path is exported.
@@ -969,15 +1069,17 @@ class ShellWriter(object):
                         json.dump(password or "", handle, ensure_ascii=True)
                     env = dict(env, MYFLAMES_SHELL_PASSWORD_FILE=path)
                 argv[0] = checked_shell_program(self._shell["path"], self._shell.get("realpath"))
+                command = self.argv(argv)
+                lifecycle._require_shell_python_mode(command)
                 if guard is not None:
                     guard()
                     self._conn._group_login_started = True
-                stream_args = {"on_output": output} if (self._progress is not None or guard_bytes is not None) else {}
+                stream_args = {"on_output": output}
                 if idle_timeout is not None:
                     stream_args["idle_timeout"] = idle_timeout
                 if groups is not None:
                     stream_args["tool_groups"] = groups
-                proc = _run_bounded(self.argv(argv), timeout or 120, input=(script or "").encode("utf-8"),
+                proc = _run_bounded(command, timeout or 120, input=script.encode("utf-8"),
                                     env=env, kill_tree=True, on_spawn=spawned, **stream_args)
         except subprocess.TimeoutExpired as exc:
             if started and groups is not None and groups.closed:
@@ -1002,8 +1104,9 @@ class ShellWriter(object):
                                      getattr(exc, "stderr", None) or b"") from None
             message = _redact_shell_text(str(exc), password)
             if not started:
-                # Includes option-file writes, executable validation and a
-                # failed Popen. Message wording is not proof of a no-send.
+                # Includes option-file writes, executable validation, Python
+                # mode enforcement and a failed Popen. Message wording is not
+                # proof of a no-send.
                 raise Refusal("MySQL Shell could not be started (%s). Nothing was sent." % message,
                               "shell_unavailable") from None
             # In particular, credential cleanup can fail after Shell ran.
@@ -1020,10 +1123,12 @@ class ShellWriter(object):
             raise shutdown_error(proc.stdout or b"", proc.stderr or b"")
         raw_stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
         raw_stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
-        if guard_token is not None and guard_token in raw_stdout:
+        if guard_token in raw_stdout:
             guard_seen = True
+            guard_prefix_seen = True
+        elif _GUARD_OK_PREFIX in raw_stdout:
+            guard_prefix_seen = True
         stdout = _strip_guard_token(raw_stdout, guard_token)
-        self.stdout = _status_output(stdout, password, clusterset_identity)
         line = error_text(raw_stderr, "", password=password) if proc.returncode > 0 else None
         raw_error_info = getattr(line, "error_info", None)
         error_info = dict(raw_error_info) if raw_error_info is not None else None
@@ -1031,14 +1136,28 @@ class ShellWriter(object):
             if pending[stream]:
                 output(stream, b"\n")
         if proc.returncode < 0:
+            self.stdout = _redact_shell_text(stdout, password)
             self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
             error = ConnectorError("MySQL Shell was stopped (signal %d); the outcome is unknown." % -proc.returncode)
             error.guarded_unknown = True
             raise error
+        if guard_prefix_seen and not guard_seen:
+            # The fixed guard prefix appeared without this run's per-run value:
+            # neither success nor "nothing was sent" is established.
+            self.stdout = _redact_shell_text(stdout, password)
+            info = {"source": "unknown", "code": None, "line": None, "stage": "unknown"}
+            self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=info)
+            error = ConnectorError(
+                "MySQL Shell exited %d with an unmatched guard acknowledgement; the outcome is unknown."
+                % proc.returncode
+            )
+            error.guarded_unknown = True
+            raise error
         if proc.returncode > 0:
-            if has_guard and not guard_seen:
-                # Complete stdout from a self-exited nonzero process lacked the
-                # per-run guard value: line 2 (the reviewed action) never ran.
+            if not guard_seen:
+                # Complete stdout from a self-exited nonzero process lacked both
+                # the per-run guard value and its prefix: line 2 never ran.
+                self.stdout = _redact_shell_text(stdout, password)
                 if error_info is not None and error_info["stage"] == "connection":
                     self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
                     error = ConnectorError(_redact_shell_text("mysqlsh exited %d: %s" % (proc.returncode, line),
@@ -1065,48 +1184,46 @@ class ShellWriter(object):
                 )
                 refusal.guard_sent = True
                 raise refusal
-            if has_guard and guard_seen:
-                # The per-run guard value appeared on stdout: the guard passed
-                # and the reviewed action started. Any failure belongs to the
-                # action and is never classified as nothing sent.
-                if line is None:
-                    self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=None)
-                    error = ConnectorError("MySQL Shell exited %d without an error message; the outcome is unknown."
-                                           % proc.returncode)
-                    error.guarded_unknown = True
-                    raise error
-                if error_info is None or error_info["stage"] == "connection" or error_info["line"] in (None, 1):
-                    info = (dict(error_info) if error_info is not None else
-                            {"source": "unknown", "code": None, "line": None, "stage": "unknown"})
-                    info["stage"] = "unknown"
-                    info["line"] = None
-                    self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=info)
-                    detail = re.sub(r"\AERROR\s+\d{1,10}(?:\s+at line\s+\d{1,10})?:\s*", "", str(line)).strip()
-                    detail = re.sub(r";\s*the statement location and outcome are unknown\.\Z", "", detail).strip()
-                    detail = _scrub_location_framing(detail)
-                    error = ConnectorError(_redact_shell_text(
-                        "mysqlsh exited %d: %s; the statement location and outcome are unknown."
-                        % (proc.returncode, detail), password))
-                    error.guarded_unknown = True
-                    raise error
-                error_info["stage"] = "adminapi"
-                self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
-                raise ConnectorError(_redact_shell_text("mysqlsh exited %d: %s" % (proc.returncode, line), password))
-            # Direct unguarded call (no session guard on line 1).
-            if error_info is not None:
-                if clusterset_identity is not None and error_info["line"] == 1:
-                    error_info["stage"] = "identity_guard"
-                elif error_info["line"] is not None and error_info["line"] > 1:
-                    error_info["stage"] = "adminapi"
-            self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
+            # The per-run guard value appeared on stdout: the guard passed
+            # and the reviewed action started. Any failure belongs to the
+            # action and is never classified as nothing sent.
+            self.stdout = _redact_shell_text(stdout, password)
             if line is None:
+                self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=None)
                 error = ConnectorError("MySQL Shell exited %d without an error message; the outcome is unknown."
                                        % proc.returncode)
                 error.guarded_unknown = True
                 raise error
+            if error_info is None or error_info["stage"] == "connection" or error_info["line"] in (None, 1):
+                info = (dict(error_info) if error_info is not None else
+                        {"source": "unknown", "code": None, "line": None, "stage": "unknown"})
+                info["stage"] = "unknown"
+                info["line"] = None
+                self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=info)
+                detail = re.sub(r"\AERROR\s+\d{1,10}(?:\s+at line\s+\d{1,10})?:\s*", "", str(line)).strip()
+                detail = re.sub(r";\s*the statement location and outcome are unknown\.\Z", "", detail).strip()
+                detail = _scrub_location_framing(detail)
+                error = ConnectorError(_redact_shell_text(
+                    "mysqlsh exited %d: %s; the statement location and outcome are unknown."
+                    % (proc.returncode, detail), password))
+                error.guarded_unknown = True
+                raise error
+            error_info["stage"] = "adminapi"
+            self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
             error = ConnectorError(_redact_shell_text("mysqlsh exited %d: %s" % (proc.returncode, line), password))
-            if error_info is not None and error_info["stage"] == "connection":
-                error.shell_not_connected = True
+            if (error_info["source"] not in ("mysqlsh", "mysql") or
+                    error_info["code"] is None or error_info["code"] <= 0 or
+                    2000 <= error_info["code"] <= 2999):
+                error.guarded_unknown = True
             raise error
+        if not guard_seen:
+            # Exit 0 without the per-run guard value is never success.
+            self.stdout = _redact_shell_text(stdout, password)
+            info = {"source": "unknown", "code": None, "line": None, "stage": "unknown"}
+            self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=info)
+            error = ConnectorError("MySQL Shell exited 0 without the guard acknowledgement; the outcome is unknown.")
+            error.guarded_unknown = True
+            raise error
+        self.stdout = _status_output(stdout, password, clusterset_identity)
         self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
         return self.stdout

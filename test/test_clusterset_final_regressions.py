@@ -90,7 +90,7 @@ class PostActionShutdownTests(fixtures.EndpointHarness):
                 self.assertEqual(result["status"], "unknown", result)
                 self.assertEqual(result["outcome_class"], "unknown or partial")
                 self.assertEqual(result["states"], ["unknown"] * len(plan["statements"]))
-                self.assertIn("dba.getClusterSet().status()", result["message"])
+                self.assertIn("dba.get_cluster_set().status()", result["message"])
                 self.assertIn("direct SQL", result["message"])
                 records = dbops.audit_report(self.store)["records"]
                 record = next(r for r in records if r["id"] == result["audit_id"])
@@ -120,7 +120,7 @@ class PostActionShutdownTests(fixtures.EndpointHarness):
         self.assertEqual(len(logins), 1, logins)
         self.assertEqual(result["status"], "unknown", result)
         self.assertEqual(result["outcome_class"], "unknown or partial")
-        self.assertIn("dba.getClusterSet().status()", result["message"])
+        self.assertIn("dba.get_cluster_set().status()", result["message"])
 
 
 class VerificationTransportTests(unittest.TestCase):
