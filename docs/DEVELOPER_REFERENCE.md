@@ -8560,8 +8560,8 @@ MySQL Shell 9.7.1, can leave `clusterset_replication` rows in
 `performance_schema.replication_asynchronous_connection_failover_managed` on
 former replica members (flagged by `clusterset_verify.py`).
 
-Mode switches run `Cluster.switchToMultiPrimaryMode()` or
-`Cluster.switchToSinglePrimaryMode()`: MySQL Shell runs the Group Replication
+Mode switches run `Cluster.switch_to_multi_primary_mode()` or
+`Cluster.switch_to_single_primary_mode()`: MySQL Shell runs the Group Replication
 switch, sets `auto_increment_increment` and `auto_increment_offset` on every
 member, and updates the mode in the cluster metadata. Multi-primary uses
 increment 7, or the group size when larger, and offset
@@ -8569,22 +8569,22 @@ increment 7, or the group size when larger, and offset
 Member rejoin runs through the connected ONLINE member with quorum and an ONLINE primary, and allows
 incremental recovery only. If the missing transactions are gone from every
 member's binary logs, MySQL Shell refuses and nothing changes; the user then
-runs `cluster.rejoinInstance()` with `recoveryMethod: "clone"` in MySQL Shell.
+runs `cluster.rejoin_instance()` with `recoveryMethod: "clone"` in MySQL Shell.
 MySQL Shell connects to the missing member with this connection's account,
 which must exist there too.
 
-`ClusterSet.setPrimaryCluster(name)` is a controlled switchover: MySQL Shell
+`ClusterSet.set_primary_cluster(name)` is a controlled switchover: MySQL Shell
 waits for the new primary cluster to catch up and moves the replication
 channels; the old primary becomes a replica cluster. MySQL Shell refuses
 an unreachable or unhealthy primary or target, or a target with transactions
-the primary does not have. `ClusterSet.forcePrimaryCluster(name)` is an
+the primary does not have. `ClusterSet.force_primary_cluster(name)` is an
 emergency failover to any eligible named replica cluster and invalidates the old primary.
 It refuses while any instance of the primary cluster is reachable, including a primary without quorum or an OFFLINE member. The catalog requires complete fresh reachability evidence; it does not infer that all primary instances are unreachable from a channel error. MySQL Shell verifies remote reachability, cluster health and GTIDs before these ClusterSet operations. Transactions
 the old primary committed that this cluster did not receive are lost; the
 review warns to fence the old primary or confirm it is down before proceeding.
-`ClusterSet.rejoinCluster(name)` rejoins an invalidated cluster as a replica
+`ClusterSet.rejoin_cluster(name)` rejoins an invalidated cluster as a replica
 cluster, refusing errant transactions. In a replica cluster, Make primary
-uses `Cluster.setPrimaryInstance()` because the server refuses the Group
+uses `Cluster.set_primary_instance()` because the server refuses the Group
 Replication switchover function while the replica channel runs on its primary.
 ClusterSet plans warn when their metadata view comes from a replica cluster.
 
@@ -8604,7 +8604,7 @@ that Shell checks. Replica clusters still require the complete AdminAPI
 status, including remote GTID consistency checks (:593–600), so rejoin
 stays disabled there when that status is unavailable. Explicit non-OK
 status is never overridden. MySQL Shell repeats its own preconditions
-inside the reviewed `rejoinInstance` call.
+inside the reviewed `rejoin_instance` call.
 
 Every MySQL Shell change uses the same reviewed-change policy, review token
 and audit path as the other Cluster changes. The exact call is shown at
@@ -8621,13 +8621,15 @@ cluster and Router names are retained as data and JSON-encoded in the exact call
 0600 option file, never on the command line or in the environment. The Shell
 runs with an empty temporary `HOME` and `MYSQLSH_USER_CONFIG_HOME`, so no user
 startup script or saved credential takes part. For a replica target probe,
-`shell.parseUri(session.uri)` supplies the current account and TLS options;
-the script replaces host/port with the reviewed target and removes socket
-and schema. Shell's session URI excludes its password. `ShellWriter` passes
-that password through a separate 0600 JSON file in a private temporary
-directory, with only the file path in `MYFLAMES_SHELL_PASSWORD_FILE`.
-`shell.openSession` receives it through `os.loadTextFile`; the password stays
-out of the reviewed script, argv, environment values and audit. Both private
+`shell.parse_uri(session.uri)` supplies the current account and TLS options;
+the script sets the scheme to mysql, replaces host/port with the reviewed
+target and removes socket and schema. Shell's session URI excludes its
+password. `ShellWriter` passes that password through a separate 0600 JSON
+file in a private temporary directory, with only the file path in
+`MYFLAMES_SHELL_PASSWORD_FILE`; the probe reads it with `open()` and
+`json.load` and hands it to `shell.open_session(options, password)`. The
+password stays out of the reviewed script, argv, environment values and
+audit. Both private
 credential files are cleaned up when the invocation exits. A socket connection passes
 through that socket. MySQL Shell changes stay disabled over an SSH connection,
 because MySQL Shell connects to the other members directly with this connection's
@@ -8655,7 +8657,7 @@ client does not roll back a server-side clone. The transport retains its
 separate inactivity and overall clone limits for an already running call.
 
 Before these calls, the first script line uses the Shell global session's
-`runSql("SELECT @@global.server_uuid").fetchOne()[0]` to compare the reviewed
+`run_sql("SELECT @@global.server_uuid").fetch_one()[0]` to compare the reviewed
 UUID, throwing `MYFLAMES_IDENTITY_MISMATCH` if different. No AdminAPI method
 is evaluated before this check. AdminAPI opens separate connections
 (`modules/adminapi/mod_dba.cc:849–862`), so this UUID check covers only the

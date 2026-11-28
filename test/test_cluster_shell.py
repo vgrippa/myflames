@@ -241,7 +241,7 @@ class TestClusterSetRead(unittest.TestCase):
         mine = F.report('ic-8.4-clusterset-local-invalidated')
         (finding,) = [f for f in mine['findings'] if f['id'] == 'clusterset_invalidated']
         self.assertEqual((finding['status'], mine['clusterset']['invalidated']), ('problem', True))
-        self.assertIn('rejoinCluster', finding['text'])
+        self.assertIn('ClusterSet.rejoin_cluster', finding['text'])
 
     def test_read_is_read_only(self):
         from test_cluster import assert_cluster_read_only
@@ -1577,8 +1577,8 @@ class Endpoints(Home):
         result = self.send(conn, plan, typed=target['name'], shell=shell)
         self.assertEqual(result['status'], 'failed', result)
         self.assertEqual(result['message'],
-                         'MySQL Shell refused %s: %s. No change is visible here; check dba.getCluster().status() '
-                         'in MySQL Shell before you try again.' % (plan['statements'][0], result['error']))
+                         'MySQL Shell refused %s: %s. No change is visible here; check dba.get_cluster().status() '
+                         'in MySQL Shell\'s Python mode (\\py) before you try again.' % (plan['statements'][0], result['error']))
         (record,) = dbops.audit_report(self.workspace.store)['records']
         self.assertEqual(record['message'], result['message'])
 
@@ -1608,8 +1608,9 @@ class Endpoints(Home):
                     self.assertEqual((result['status'], result['effect']), ('failed', None), result)
                     self.assertEqual(result['message'],
                                      'MySQL Shell refused %s: operation refused. No change is visible here; check '
-                                     'dba.get%s().status() in MySQL Shell before you try again.'
-                                     % (plan['statements'][0], status))
+                                     'dba.get%s().status() in MySQL Shell\'s Python mode (\\py) before you try again.'
+                                     % (plan['statements'][0], {'ClusterSet': '_cluster_set',
+                                                               'Cluster': '_cluster'}[status]))
                 record = next(r for r in dbops.audit_report(self.workspace.store)['records']
                               if r['id'] == result['audit_id'])
                 self.assertEqual(record['message'], result['message'])

@@ -2855,7 +2855,7 @@ def _clusterset_findings(report):
         _finding(report, "problem", "clusterset_invalidated", "%s is invalidated in the ClusterSet" % name,
                  "%s is not in the ClusterSet's latest view (invalidated, for example after a failover); "
                  "this does not prove that replication or writes stopped. Check its live state and consistency "
-                 "before rejoining it (clusterSet.rejoinCluster)." % name)
+                 "before rejoining it (ClusterSet.rejoin_cluster)." % name)
     others = [c["name"] for c in clusters if c["invalidated"] and not c["local"]]
     if others and me["role"] == "PRIMARY":
         _finding(report, "watch", "clusterset_invalidated", "%s invalidated in the ClusterSet" % _names(others),
@@ -4008,8 +4008,8 @@ def _member_issue(report, action, member, checks):
             if cs and status != "OK":
                 return (("This cluster's ClusterSet status is %s; Rejoin needs exactly OK." % status if status else
                          "This cluster's ClusterSet status could not be verified as OK."),
-                        "Check the cluster's globalStatus with dba.getClusterSet().status() in MySQL Shell; "
-                        "restore an OK status before rejoining the member in MySQL Shell.")
+                        "Check the cluster's globalStatus with dba.get_cluster_set().status() in MySQL Shell's "
+                        "Python mode (\\py); restore an OK status before rejoining the member in MySQL Shell.")
             return None
         if member.get("state_source") != "replication_group_members":
             return "This member is not in the group view.", "Connect to this member and Refresh to read its state."
@@ -4251,7 +4251,7 @@ def _clusterset_actions(report, checks):
         ("rejoin_cluster", "Rejoin %s to the ClusterSet…", "Rejoin cluster to the ClusterSet…", invalidated,
          "Rejoins an invalidated cluster after MySQL Shell checks its transactions."),
         ("repair_cluster", "Repair replication on %s…", "Repair cluster replication…", replicas,
-         "Refreshes a replica's replication account and settings with rejoinCluster."),
+         "Refreshes a replica's replication account and settings with ClusterSet.rejoin_cluster."),
         ("remove_cluster", "Remove and dissolve the cluster %s…", "Remove and dissolve the cluster…",
          replicas + invalidated, "Removes the replica cluster and dissolves it into standalone instances."),
         ("remove_cluster_keep", "Remove %s, keep the cluster running…", "Remove, keep the cluster running…",
@@ -4809,7 +4809,7 @@ def available_actions(report, member_key=None, checks=None):
         ]
         if kind == "innodb_cluster":
             definitions.append(("rejoin_instance", "Rejoin to the cluster…", True,
-                                "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoinInstance)."))
+                                "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoin_instance)."))
     elif kind == "galera" and report.get("engine") == "mariadb":
         definitions = [
             ("desync_node", "Desync this node…", False, "Takes this node out of flow control (wsrep_desync = ON), for example for a backup."),
@@ -5175,11 +5175,11 @@ def _checks(action, member, local):
         "bootstrap_pc": "Refresh the Cluster place: whether %s's component is Primary." % here,
         "rejoin_instance": "Refresh the Cluster place and look at %s's member state." % name,
         "set_primary_cluster": "Refresh the Cluster place on a member of the primary cluster, or run "
-                               "dba.getClusterSet().status() in MySQL Shell.",
-        "force_primary_cluster": "Run dba.getClusterSet().status() in MySQL Shell to see which cluster is primary "
-                                 "and which are invalidated.",
-        "rejoin_cluster": "Run dba.getClusterSet().status() in MySQL Shell to see whether the cluster is still "
-                          "invalidated.",
+                               "dba.get_cluster_set().status() in MySQL Shell's Python mode (\\py).",
+        "force_primary_cluster": "Run dba.get_cluster_set().status() in MySQL Shell's Python mode (\\py) to see "
+                                 "which cluster is primary and which are invalidated.",
+        "rejoin_cluster": "Run dba.get_cluster_set().status() in MySQL Shell's Python mode (\\py) to see whether "
+                          "the cluster is still invalidated.",
     }.get(_action_name(action)[0], "Refresh the Cluster place and look at %s." % name)
     return [first, "The Audit log keeps this attempt as Outcome unknown; nothing is sent again."]
 
@@ -5301,7 +5301,8 @@ def _plan_group(report, plan, action, member, local, checks, expect, server_name
                           ["Current primary", primary.get("name") if primary else "None"]]
         if report.get("kind") == "innodb_cluster":
             plan["warnings"].append("In an InnoDB ClusterSet replica cluster the server refuses while the primary "
-                                    "replicates from the primary cluster; use MySQL Shell's setPrimaryInstance there.")
+                                    "replicates from the primary cluster; run set_primary_instance in MySQL "
+                                    "Shell's Python mode (\\py) there.")
         undo = primary.get("uuid") if primary and _UUID.match(primary.get("uuid") or "") else None
         plan["undo"] = ("SELECT group_replication_set_as_primary('%s'); makes %s the primary again." %
                         (undo, primary.get("name"))) if undo else "Make the previous primary the primary again."
@@ -5654,7 +5655,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
         old = cs.get("primary_cluster") or "the previous primary cluster"
         if base == "set_primary_cluster":
             call = _shell_set_primary_cluster(name, options, version)
-            plan.update(eyebrow="ClusterSet.setPrimaryCluster", title="Make %s the primary cluster?" % name,
+            plan.update(eyebrow="ClusterSet.set_primary_cluster", title="Make %s the primary cluster?" % name,
                         confirm_label="Make %s the primary cluster" % name,
                         description="MySQL Shell synchronizes %s with %s, promotes it and repoints replica channels; "
                                     "writes wait during the switch. Routers targeting primary follow the new primary "
@@ -5664,7 +5665,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
             # mysql-shell/modules/adminapi/mod_dba_cluster_set.cc:689-701: the isolated old
             # primary and its Routers can continue from an obsolete view.
             call = _shell_force_primary_cluster(name, options, version)
-            plan.update(eyebrow="ClusterSet.forcePrimaryCluster", title="Fail over the ClusterSet to %s?" % name,
+            plan.update(eyebrow="ClusterSet.force_primary_cluster", title="Fail over the ClusterSet to %s?" % name,
                         confirm_label="Fail over to %s" % name, typed_guard=name,
                         description="MySQL Shell promotes %s without %s and invalidates the old primary in metadata. "
                                     "Transactions committed there that %s did not receive are lost from this ClusterSet. "
@@ -5676,7 +5677,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
     elif base in ("rejoin_cluster", "repair_cluster"):
         repair = base == "repair_cluster"
         call = (_shell_repair_cluster if repair else _shell_rejoin_cluster)(name, version)
-        plan.update(eyebrow="ClusterSet.rejoinCluster", title=("Repair replication on %s?" if repair else
+        plan.update(eyebrow="ClusterSet.rejoin_cluster", title=("Repair replication on %s?" if repair else
                     "Rejoin %s to the ClusterSet?") % name, confirm_label="Repair replication" if repair else "Rejoin cluster",
                     description=("MySQL Shell refreshes %s's replication account and channel settings without adding "
                                  "a membership view; this does not guarantee that an unreachable source will recover." % name
@@ -5855,10 +5856,10 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
         # Bind the member behind Shell's address, using the same pre-launch
         # UUID probe as rejoin before AdminAPI opens its own target connection.
         expect["server_identity"]["target_instance"] = {"address": address, "server_uuid": uuid}
-        plan.update(eyebrow="Cluster.setPrimaryInstance", title="Make %s the primary?" % name,
+        plan.update(eyebrow="Cluster.set_primary_instance", title="Make %s the primary?" % name,
                     confirm_label="Make %s primary" % name, target_text=name,
                     description="This cluster is a replica cluster of the ClusterSet %s, so MySQL Shell switches "
-                                "the primary (setPrimaryInstance): it stops the clusterset_replication channel on "
+                                "the primary (set_primary_instance): it stops the clusterset_replication channel on "
                                 "the current primary and starts it on %s." % (cs.get("name") or "", name))
         plan["statements"] = ["dba.get_cluster().set_primary_instance(%s)" % _py(address)]
         plan["facts"] += [["New primary", "%s (%s)" % (name, address)],
@@ -5871,8 +5872,7 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
             plan["undo"] = "Make the previous primary the primary again."
     elif base in ("switch_to_multi_primary", "switch_to_single_primary"):
         multi = base == "switch_to_multi_primary"
-        call = "switchToMultiPrimaryMode" if multi else "switchToSinglePrimaryMode"
-        py_call = "switch_to_multi_primary_mode" if multi else "switch_to_single_primary_mode"
+        call = "switch_to_multi_primary_mode" if multi else "switch_to_single_primary_mode"
         plan.update(eyebrow="Cluster.%s" % call,
                     title="Switch the cluster %s to %s mode?" % (cluster, "multi-primary" if multi else
                                                                  "single-primary"),
@@ -5886,7 +5886,7 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
                                  "MySQL Shell runs the Group Replication switch, then resets auto_increment on every "
                                  "member (increment 1, offset 2) and the cluster's mode in the metadata. The group "
                                  "elects one primary; the other members become read-only."))
-        plan["statements"] = ["dba.get_cluster().%s()" % py_call]
+        plan["statements"] = ["dba.get_cluster().%s()" % call]
         plan["warnings"].append("MySQL Shell connects to every member with this connection's account and refuses "
                                 "unless every member is ONLINE.")
         if multi:
@@ -5904,7 +5904,7 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
         # 950-963). Bind that exact address and UUID for the transport's read-only
         # probe before launch; Shell subsequently opens its own connection there.
         expect["server_identity"]["target_instance"] = {"address": address, "server_uuid": uuid}
-        plan.update(eyebrow="Cluster.rejoinInstance", title="Rejoin %s to %s?" % (name, cluster),
+        plan.update(eyebrow="Cluster.rejoin_instance", title="Rejoin %s to %s?" % (name, cluster),
                     confirm_label="Rejoin %s" % name, target_text=name,
                     description="MySQL Shell rejoins %s with incremental recovery from a donor, restores its "
                                 "recovery account and updates the cluster metadata." % address)
@@ -6093,11 +6093,11 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
 
     def refused_text(statement, error):
         action = _action_name(reviewed["action"])[0]
-        status = ("dba.getClusterSet().status()" if action in
+        status = ("dba.get_cluster_set().status()" if action in
                   ("set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "switchover") else
-                  "dba.getCluster().status()")
-        return ("MySQL Shell refused %s: %s. No change is visible here; check %s in MySQL Shell before you try "
-                "again." % (statement, error, status))
+                  "dba.get_cluster().status()")
+        return ("MySQL Shell refused %s: %s. No change is visible here; check %s in MySQL Shell's Python mode "
+                "(\\py) before you try again." % (statement, error, status))
 
     def effect(plan, after):
         rows = _effect(plan, state.get("before") or {}, after)
