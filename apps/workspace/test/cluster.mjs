@@ -45,6 +45,8 @@ const connectCalls = [];
 const peerCalls = [];
 // The whole-cluster read of the galera group, armed per case (body, delay).
 const peersMock = { body: null, delay: 0 };
+// The reviewed action's result, armed per case (body, delay).
+const actionMock = { body: null, delay: 1500 };
 // Filled with the saved ids of the galera group profiles before they connect.
 const galeraIds = {};
 let planDelay = 0;
@@ -58,7 +60,7 @@ const h = await open("/api/live/cluster", "cluster", {
     } : R["plan-switchover"];
     return { status: 200, body: plan, delay: planDelay };
   },
-  "/api/live/cluster/action": (body) => { sends.push(body); return { status: 200, body: R["result-switchover"], delay: 1500 }; },
+  "/api/live/cluster/action": (body) => { sends.push(body); return { status: 200, body: actionMock.body || R["result-switchover"], delay: actionMock.delay }; },
   // The backend endpoint is written in parallel; mocked here from the shared
   // contract (galera-peers-1.0).
   "/api/live/cluster/peers": (body) => {
@@ -2703,6 +2705,29 @@ try {
   await page.waitForSelector(`${view} .cluster-peers`);
   await page.keyboard.press("Escape");
   await pause(200);
+
+  // A refused Cluster action refreshes the report as usual but starts no
+  // peers read: only a completed success reads the peers after an action.
+  actionMock.body = { ...R["result-switchover"], status: "refused",
+    message: "The reviewed token is stale. Nothing was sent." };
+  await answer(galeraGroupReport);
+  await page.evaluate((sel, k) => document.querySelector(`${sel} .cluster-card[data-row-key="${k}"]`)?.click(), view, m1.key);
+  await page.waitForSelector(".view-inspector .review-actions button");
+  await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+    .find((b) => b.textContent.trim() === "Desync this node…").click());
+  await page.waitForSelector("dialog.action-review[open]", { visible: true });
+  const sendsBeforeRefused = sends.length;
+  await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+  await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+    .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+  assert.equal(sends.length, sendsBeforeRefused + 1, "the reviewed Desync was sent and answered refused");
+  assert.match(await h.text("dialog.action-review[open]"), /Nothing sent/);
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await pause(400);
+  assert.equal(peerCalls.length, 4, "a refused Cluster action starts no peers read");
+  await page.keyboard.press("Escape");
+  await pause(200);
+  actionMock.body = null;
 
   // A connection change drops a peers answer that arrives late.
   peersMock.delay = 1200;

@@ -622,7 +622,10 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
     connection, operation: "cluster_action",
     send: (c, plan, token, typed, progressId) => sendClusterAction(c, plan, token, typed, progressId,
       reviewedTarget.current?.token === token ? reviewedTarget.current.profileId : null),
-    onSent: () => { void load(true, true); },
+    // The follow-up read always refreshes the report; only a completed
+    // success starts the whole-cluster peer read (never a refused, failed,
+    // partial or unknown outcome).
+    onSent: (result) => { void load(true, result.status === "done"); },
   });
   const seenGroupRevision = useRef(0);
   const groupChanged = seenGroupRevision.current !== groupRevision;

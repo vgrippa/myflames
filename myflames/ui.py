@@ -3094,11 +3094,11 @@ def api_response(path, payload, workspace=None):
                            connect_timeout=galera_peers.QUERY_SECONDS)
             try:
                 with _group_guarded_connection(options, connection, workspace.store) as conn:
-                    identity = connection_groups.begin_read(workspace.store, current)
-                    # No saved-profile opener: the active report is built here
-                    # from this connection alone and never persisted or routed.
+                    # No saved-profile opener and no observation token: the
+                    # active report is built here from this connection alone
+                    # and never persisted or routed.
                     report = cluster.read_status(
-                        conn, _identity=identity, reached_host=replication.reached_host(options),
+                        conn, reached_host=replication.reached_host(options),
                         current_profile_id=current["id"])
                     if not report.get("available") or report.get("kind") not in ("galera", "pxc"):
                         return {"schema": galera_peers.SCHEMA_VERSION, "available": False,

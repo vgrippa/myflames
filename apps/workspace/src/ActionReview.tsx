@@ -175,15 +175,15 @@ function progressId(): string {
 /**
  * The review flow of one place. *operation* names declined attempts in the
  * Audit log (proxysql_action, cluster_action, like the backend). *send*
- * posts the reviewed plan with the progress id; *onSent* runs after a send,
- * answered or not (read the place again); *onNext* starts the change a done
+ * posts the reviewed plan with the progress id; *onSent* runs after a send
+ * with its result, answered or not (read the place again); *onNext* starts the change a done
  * result offers next (Save … to disk…).
  */
 export function useReviewedActions({ connection, operation, send, onSent, onNext, resetKey = "" }: {
   connection: Connection;
   operation: string;
   send: SendReviewed;
-  onSent?: () => void;
+  onSent?: (result: ReviewedResult) => void;
   onNext?: (action: string) => void;
   /** A caller-scoped generation that closes an open review the same way a
    * connection switch does (Readyset: the report turned database-stale). */
@@ -341,7 +341,7 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
       const value = await send(checked, reviewed as ReviewedPlan, token || "", typed, id);
       stopped = true;
       finish(value);
-      if (live()) sentRef.current?.();
+      if (live()) sentRef.current?.(value);
     } catch (e) {
       stopped = true;
       // A refusal with a reply happened before anything was sent (the
@@ -358,7 +358,7 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
           `No reply arrived (${(e as Error).message}), so whether it ran is unknown. Nothing will be sent again: refresh and check the state, and the Audit log, before you do anything else.`,
           (e as Error).message);
         finish(value);
-        if (live()) sentRef.current?.();
+        if (live()) sentRef.current?.(value);
       }
     } finally {
       stopped = true;

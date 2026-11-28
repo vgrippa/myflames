@@ -336,6 +336,31 @@ class ClusterPeersAPITests(GroupCase):
         for call in (record, finish, tiers, actions):
             call.assert_not_called()
 
+    def test_peer_read_reserves_no_observation_and_writes_no_store_row(self):
+        # A peers read is a pure read: it must not commit a topology
+        # observation token or any other store row.
+        def clock():
+            conn = self.store._connect()
+            try:
+                return self.store._topology_clock(conn)
+            finally:
+                conn.close()
+        clock_before = clock()
+        with self.transport(), \
+                mock.patch.object(connection_groups, 'begin_read', wraps=connection_groups.begin_read) as begin, \
+                mock.patch.object(self.store, 'begin_topology_observation',
+                                  wraps=self.store.begin_topology_observation) as observation, \
+                mock.patch.object(self.store, 'save', wraps=self.store.save) as save, \
+                mock.patch.object(self.store, 'delete', wraps=self.store.delete) as delete:
+            self.assert_schema(self.read())
+        begin.assert_not_called()
+        observation.assert_not_called()
+        save.assert_not_called()
+        delete.assert_not_called()
+        # The observation clock sequence is unchanged (no row is persisted
+        # either; the store uuid of an empty clock is a fresh random value).
+        self.assertEqual(clock()['sequence'], clock_before['sequence'])
+
     def test_saved_secret_reference_rotation_changes_single_flight_snapshot(self):
         keys = []
         original = report.run_single_flight
