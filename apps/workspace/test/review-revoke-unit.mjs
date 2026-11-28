@@ -2,6 +2,8 @@
 // plan, a dialog closed without confirming): it posts only for a non-empty
 // token, swallows every error and never blocks the caller. sqlLiteral quotes
 // a server-reported name so SHOW VARIABLES LIKE stays one valid statement.
+// planToken reads a plan's review token and tokenLedger tracks the tokens a
+// sheet still owes the server, so each is handed back exactly once.
 // Compiles the production declarations with the TypeScript API and no server.
 // Run from apps/workspace:
 // node test/review-revoke-unit.mjs
@@ -58,4 +60,52 @@ assert.equal(`SHOW VARIABLES LIKE ${sqlLiteral("a'b\\c")};`, "SHOW VARIABLES LIK
   "a name with a quote produces a valid single statement");
 assert.equal(sqlLiteral("plain_name"), "'plain_name'");
 
-console.log("Review-revoke unit tests passed: revokeReview posts only a non-empty token and swallows errors; sqlLiteral quotes a hostile name.");
+// planToken reads only a string review_token out of a plan's expect.
+const { planToken, tokenLedger } = declarations("Config.tsx", ["planToken", "tokenLedger"]);
+assert.equal(planToken(null), "");
+assert.equal(planToken({ expect: null }), "");
+assert.equal(planToken({ expect: {} }), "");
+assert.equal(planToken({ expect: { review_token: 42 } }), "", "a non-string token is no token");
+assert.equal(planToken({ expect: { review_token: "tok-1" } }), "tok-1");
+
+// A token ledger hands every held token back exactly once.
+const ledger = tokenLedger();
+assert.deepEqual(ledger.replace("max_connections", "tok-a"), [], "the first plan owes nothing back");
+assert.deepEqual(ledger.replace("max_connections", "tok-b"), ["tok-a"], "a newer plan gives back the token it replaces");
+assert.deepEqual(ledger.replace("max_connections", "tok-b"), [], "the same token twice is not given back twice");
+assert.deepEqual(ledger.replace("sort_buffer_size", "tok-c"), []);
+assert.deepEqual(ledger.replace("sort_buffer_size", ""), ["tok-c"], "a plan without a token still gives back the one it replaces");
+assert.deepEqual(ledger.drain(), ["tok-b"], "drain hands back what is left");
+assert.deepEqual(ledger.drain(), [], "drain hands each token back once");
+
+// A removed row's token leaves with the row, once.
+const byRow = tokenLedger();
+byRow.replace("a", "tok-1");
+byRow.replace("b", "tok-2");
+assert.deepEqual(byRow.remove("a"), ["tok-1"]);
+assert.deepEqual(byRow.remove("a"), [], "a removed row's token leaves once");
+assert.deepEqual(byRow.remove("never-planned"), [], "a row without a plan owes nothing");
+assert.deepEqual(byRow.drain(), ["tok-2"]);
+
+// A confirmed apply consumes its tokens: drain never hands them back.
+const applied = tokenLedger();
+applied.replace("a", "tok-1");
+applied.replace("b", "tok-2");
+applied.replace("c", "tok-3");
+applied.consume(["a", "b"]);
+assert.deepEqual(applied.drain(), ["tok-3"], "only the change never sent still owes its token");
+applied.consume(["c"]);
+assert.deepEqual(applied.drain(), [], "consuming after the fact is harmless");
+
+// Abuse: a plan carrying an empty token never enters the ledger, and a token
+// cannot be drained twice even after interleaved replaces and removes.
+const abuse = tokenLedger();
+abuse.replace("a", "");
+assert.deepEqual(abuse.drain(), [], "a plan without a token owes nothing");
+abuse.replace("a", "tok-x");
+abuse.remove("a");
+abuse.replace("a", "tok-y");
+assert.deepEqual(abuse.drain(), ["tok-y"], "a token removed and re-issued is still handed back once");
+assert.deepEqual(abuse.drain(), []);
+
+console.log("Review-revoke unit tests passed: revokeReview posts only a non-empty token and swallows errors; sqlLiteral quotes a hostile name; planToken reads only a string token; the ledger hands every token back once.");

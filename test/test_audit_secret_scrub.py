@@ -1,5 +1,6 @@
 """Abuse-case tests for secret-variable audit read redaction and one-time at-rest scrub."""
 import contextlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -315,6 +316,51 @@ class TestAuditSecretScrub(unittest.TestCase):
         self.assertEqual(after_row[workspace_store.AUDIT_COLUMNS.index('target')], non_secret_target)
         self.assertEqual(after_row[workspace_store.AUDIT_COLUMNS.index('message')], non_secret_message)
         self.assertEqual(after_row[workspace_store.AUDIT_COLUMNS.index('after')], non_secret_after)
+
+    def test_stale_cancel_message_preserves_only_the_exact_value_free_warning(self):
+        warning = ("Cancelled. This review had already been used or had expired, "
+                   "so check the change's result before retrying.")
+        fallback = workspace_store._SENSITIVE_AUDIT_MESSAGE
+        cases = (
+            (warning, warning),
+            (warning + ' ' + MARKER, fallback),
+            (MARKER + ' ' + warning, fallback),
+            (warning + MARKER_HEX, fallback),
+            (warning + ' ', fallback),
+            (' ' + warning, fallback),
+            (warning + '\n', fallback),
+            (fallback + ' ' + warning, fallback),
+            ('', fallback),
+            (None, fallback),
+        )
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            rows = [(_insert_raw_audit(
+                conn, status='declined', statements=[dbops.REDACTED],
+                target={'name': 'vsql_rest.jwt_secret', 'requested': MARKER},
+                message=message), expected) for message, expected in cases]
+            conn.commit()
+
+        # Exercise read redaction independently, before at-rest cleanup can
+        # replace attacker-controlled additions to the allowed sentence.
+        with mock.patch.object(WorkspaceStore, '_scrub_audit_secrets'):
+            records = {row['id']: row for row in store.audit_records()}
+        for row_id, expected in rows:
+            with self.subTest(row_id=row_id, phase='read'):
+                self.assertEqual(records[row_id]['message'], expected)
+                self.assertNotIn(MARKER, json.dumps(records[row_id]))
+                self.assertNotIn(MARKER_HEX, json.dumps(records[row_id]))
+
+        store._connect().close()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            for row_id, expected in rows:
+                with self.subTest(row_id=row_id, phase='stored'):
+                    self.assertEqual(conn.execute(
+                        'SELECT message FROM audit WHERE id = ?', (row_id,)).fetchone()[0], expected)
+        self.assertTrue(self._scrub_marker()['done'])
+        self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+        self.assertNotIn(MARKER_HEX_BYTES, self.path.read_bytes().lower())
 
     def test_second_open_writes_nothing(self):
         self._seed_legacy_db(wal=False, clear_marker=True)
@@ -695,9 +741,12 @@ class TestAuditSecretScrub(unittest.TestCase):
             if statement.strip().upper() == 'VACUUM':
                 vacuums.append(statement)
 
+        # The scrub imports time locally. One tick per row expires its
+        # per-row deadline exactly at the two-row batch boundary.
         with _intercept_execute(track_vacuum), \
                 mock.patch.object(workspace_store, '_AUDIT_SCRUB_BATCH', 2), \
-                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 0.0), \
+                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 2.0), \
+                mock.patch('time.monotonic', side_effect=itertools.count()), \
                 mock.patch.object(workspace_store, '_scrub_audit_row',
                                   wraps=workspace_store._scrub_audit_row) as scrub_row:
             for completed_count in (2, 4):
@@ -844,8 +893,11 @@ class TestAuditSecretScrub(unittest.TestCase):
                     attempted_at='2026-10-01T12:00:%02d.000000+00:00' % i)
             conn.commit()
 
+        # The scrub imports time locally. One tick per row expires its
+        # per-row deadline exactly at the two-row batch boundary.
         with mock.patch.object(workspace_store, '_AUDIT_SCRUB_BATCH', 2), \
-                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 0.0):
+                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 2.0), \
+                mock.patch('time.monotonic', side_effect=itertools.count()):
             # Open 1 (a single audit_records() call) scrubs only 2 of 5 rows on
             # disk, while read-path redaction already hides the marker in all 5.
             store1 = WorkspaceStore(self.path)

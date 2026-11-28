@@ -95,11 +95,18 @@ export function MassKillDialog({
   // A send from a dialog closed before its reply: this one waits for it.
   const earlier = useBulkInFlight();
   const waitingForEarlier = !!earlier && phase !== "sending";
-  const prepareRead = useRef<AbortController | null>(null);
+  // The prepare in flight, if any. A stopped or unmounted prepare goes stale,
+  // it is never aborted: aborting the transport could drop a review the
+  // server already issued and strand its token, so a stale prepare still
+  // answers and its review goes back.
+  const prepareAttempt = useRef<{ stale: boolean } | null>(null);
   // The sheet was closed while the KILLs had no reply: the outcome goes to the
   // Processlist note, and this dialog is not closed again by the late reply.
   const left = useRef(false);
-  useEffect(() => () => prepareRead.current?.abort(), []);
+  useEffect(() => () => {
+    const attempt = prepareAttempt.current;
+    if (attempt) attempt.stale = true;
+  }, []);
   // The outcome of an earlier send that arrived while this dialog is open:
   // shown here, and passed on to Processlist when this dialog closes.
   const [earlierNote, setEarlierNote] = useState<KillNote | null>(null);
@@ -372,8 +379,8 @@ export function MassKillDialog({
 
     begin("preparing");
     setError("");
-    const controller = new AbortController();
-    prepareRead.current = controller;
+    const attempt = { stale: false };
+    prepareAttempt.current = attempt;
 
     try {
       const via = killVia(connection);
@@ -390,24 +397,26 @@ export function MassKillDialog({
         },
       }));
 
-      const review = await prepareBulkKill(connection, targets, controller.signal);
-      // Aborted (stopped or unmounted) after the server issued the review:
-      // its token goes back instead of staying valid until it expires.
-      if (controller.signal.aborted) { revokeReview(review.review_token); return; }
+      const review = await prepareBulkKill(connection, targets);
+      // Stale (stopped waiting or unmounted) after the server issued the
+      // review: its token goes back instead of staying valid until it expires.
+      if (attempt.stale) { revokeReview(review.review_token); return; }
       setPending({ review, targets, label: via.label, key: via.key, connection: via.connection });
     } catch (e) {
-      if (!controller.signal.aborted) setError(`Could not prepare the review: ${errorText(e)} Nothing was sent.`);
+      if (!attempt.stale) setError(`Could not prepare the review: ${errorText(e)} Nothing was sent.`);
     } finally {
-      if (prepareRead.current === controller) {
-        prepareRead.current = null;
+      if (prepareAttempt.current === attempt) {
+        prepareAttempt.current = null;
         end();
       }
     }
   }
-  /** Stop waiting for the review: nothing was sent, and its answer is dropped. */
+  /** Stop waiting for the review: nothing was sent, and a review that still
+   * arrives goes back to the server (the prepare itself is left to finish). */
   function stopPreparing() {
-    prepareRead.current?.abort();
-    prepareRead.current = null;
+    const attempt = prepareAttempt.current;
+    if (attempt) attempt.stale = true;
+    prepareAttempt.current = null;
     end();
     setError("Stopped waiting for the review. Nothing was sent.");
   }

@@ -568,44 +568,50 @@ class WorkspaceStore:
                             needs_vacuum = True
                         scrubbed_rowids[prefix], last_rowids[prefix] = watermark, last
                     scanned = 0
+                    budget_exhausted = False
                     for prefix, table, columns, predicate, args in _AUDIT_SCRUB_SOURCES:
-                        rows = conn.execute(
+                        # Fetch one payload at a time: a batch of compressed
+                        # snapshots can be much larger than the time budget.
+                        with closing(conn.execute(
                             'SELECT rowid, %s FROM %s WHERE rowid > ?%s ORDER BY rowid ASC LIMIT ?'
                             % (columns, table, predicate),
                             (last_rowids[prefix],) + args + (_AUDIT_SCRUB_BATCH - scanned,),
-                        ).fetchall()
-                        for row in rows:
-                            rowid = row[0]
-                            last_rowids[prefix] = rowid
-                            try:
-                                if table == 'audit':
-                                    changes = _scrub_audit_row(*row[1:7], operation=row[7])
-                                else:
-                                    scrub = (_scrub_history_row if table == 'records'
-                                             else _scrub_parameter_snapshot)
-                                    payload = scrub(row[1])
-                                    changes = {'payload': payload} if payload is not None else {}
-                            except Exception:
-                                # One malformed row cannot block later rows.
-                                # Invalid snapshots/history stay intact; audit
-                                # details have an explicit blanking fallback.
-                                changes = ({
-                                    'statements': '[]', 'target': None, 'verified': None,
-                                    'policy': None, 'after': None,
-                                    'message': 'Audit record could not be read; its details were removed.',
-                                } if table == 'audit' else {})
-                            if changes:
-                                cols = list(changes.keys())
-                                conn.execute(
-                                    'UPDATE %s SET %s WHERE rowid = ?' % (
-                                        table, ', '.join('%s = ?' % c for c in cols)),
-                                    [changes[c] for c in cols] + [rowid],
-                                )
-                                needs_vacuum = True
-                        scanned += len(rows)
-                        if scanned == _AUDIT_SCRUB_BATCH:
+                        )) as rows:
+                            for row in rows:
+                                rowid = row[0]
+                                try:
+                                    if table == 'audit':
+                                        changes = _scrub_audit_row(*row[1:7], operation=row[7])
+                                    else:
+                                        scrub = (_scrub_history_row if table == 'records'
+                                                 else _scrub_parameter_snapshot)
+                                        payload = scrub(row[1])
+                                        changes = {'payload': payload} if payload is not None else {}
+                                except Exception:
+                                    # One malformed row cannot block later rows.
+                                    # Invalid snapshots/history stay intact; audit
+                                    # details have an explicit blanking fallback.
+                                    changes = ({
+                                        'statements': '[]', 'target': None, 'verified': None,
+                                        'policy': None, 'after': None,
+                                        'message': 'Audit record could not be read; its details were removed.',
+                                    } if table == 'audit' else {})
+                                if changes:
+                                    cols = list(changes.keys())
+                                    conn.execute(
+                                        'UPDATE %s SET %s WHERE rowid = ?' % (
+                                            table, ', '.join('%s = ?' % c for c in cols)),
+                                        [changes[c] for c in cols] + [rowid],
+                                    )
+                                    needs_vacuum = True
+                                last_rowids[prefix] = rowid
+                                scanned += 1
+                                if time.monotonic() >= deadline:
+                                    budget_exhausted = True
+                                    break
+                        if budget_exhausted or scanned == _AUDIT_SCRUB_BATCH:
                             break
-                    if scanned < _AUDIT_SCRUB_BATCH:
+                    if not budget_exhausted and scanned < _AUDIT_SCRUB_BATCH:
                         if needs_vacuum:
                             cleanup_state = _scrub_progress_state(
                                 inventory, 'vacuum', last_rowids, scrubbed_rowids)
@@ -623,7 +629,7 @@ class WorkspaceStore:
                     if conn.in_transaction:
                         conn.execute('ROLLBACK')
                     raise
-                if time.monotonic() >= deadline:
+                if budget_exhausted or time.monotonic() >= deadline:
                     break
             if cleanup_state is not None:
                 # Reclaim unallocated cell bytes left in interior B-tree pages from
@@ -1491,7 +1497,9 @@ class WorkspaceStore:
                 self._remove_profile_secret(str(key), delete_record=True)
                 return {'deleted': True}
             with closing(self._connect()) as conn, conn:
-                conn.execute('DELETE FROM records WHERE id=? AND kind=?', (str(key), kind))
+                count = conn.execute('DELETE FROM records WHERE id=? AND kind=?', (str(key), kind)).rowcount
+                if count and kind == HISTORY_KIND:
+                    _reset_scrub_source(conn, 'history_')
                 if kind == 'investigation':
                     conn.execute('DELETE FROM investigation_summaries WHERE id=?', (str(key),))
         return {'deleted': True}
@@ -1886,6 +1894,8 @@ class WorkspaceStore:
                 part = drop[start:start + 500]
                 conn.execute('DELETE FROM records WHERE kind = ? AND id IN (%s)' % ', '.join('?' * len(part)),
                              [HISTORY_KIND] + part)
+            if drop:
+                _reset_scrub_source(conn, 'history_')
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1926,7 +1936,10 @@ class WorkspaceStore:
         if not self.path.exists():
             return 0
         with closing(self._connect()) as conn, conn:
-            return conn.execute('DELETE FROM records WHERE kind = ?', (HISTORY_KIND,)).rowcount
+            count = conn.execute('DELETE FROM records WHERE kind = ?', (HISTORY_KIND,)).rowcount
+            if count:
+                _reset_scrub_source(conn, 'history_')
+            return count
 
     # -- Query editor saved queries (records of kind 'saved_query') ------------
 
@@ -2237,7 +2250,9 @@ class WorkspaceStore:
         if self.parameter_snapshot_get(key) is None:
             raise ValueError('That parameter snapshot no longer exists.')
         with closing(self._connect()) as conn, conn:
-            conn.execute('DELETE FROM parameter_snapshots WHERE id = ?', (key,))
+            count = conn.execute('DELETE FROM parameter_snapshots WHERE id = ?', (key,)).rowcount
+            if count:
+                _reset_scrub_source(conn, 'snapshots_')
         return {'deleted': True, 'id': key}
 
     # -- Baselines (baselines.py) ---------------------------------------------
@@ -2470,9 +2485,9 @@ AUDIT_MAX_RETENTION_DAYS = 3650
 _AUDIT_REDACTION_SETTING = 'audit.redaction_inventory'
 _AUDIT_SCRUB_BATCH = 200
 _AUDIT_SCRUB_BUDGET_SECONDS = 0.5
-# Version 2 extends the audit-only marker to all three persisted copies.
+# Version 3 revisits truncation previews that earlier scans treated as safe.
 # SQL fragments here are constants, never data loaded from the marker.
-_AUDIT_SCRUB_VERSION = 2
+_AUDIT_SCRUB_VERSION = 3
 _AUDIT_SCRUB_SOURCES = (
     ('', 'audit', 'statements, target, verified, policy, message, after, operation', '', ()),
     ('history_', 'records', 'payload', ' AND kind = ?', (HISTORY_KIND,)),
@@ -2563,6 +2578,19 @@ def _save_scrub_state(conn, state):
                  (_AUDIT_REDACTION_SETTING, json.dumps(state, sort_keys=True)))
 
 
+def _reset_scrub_source(conn, prefix):
+    """Reset a source in the deletion transaction before SQLite can reuse rowids."""
+    state = _load_scrub_state(conn)
+    if state and (state[prefix + 'scrubbed_rowid'] or state[prefix + 'last_rowid']):
+        state[prefix + 'scrubbed_rowid'] = 0
+        state[prefix + 'last_rowid'] = 0
+        if state.get('phase') == 'vacuum':
+            # The next open must rescan reused rowids before completing the
+            # cleanup that was pending when these records were deleted.
+            state.update(phase='scan', done=False, needs_vacuum=True)
+        _save_scrub_state(conn, state)
+
+
 def _scrub_history_row(payload):
     """Rewrite only the stored SQL, preserving run metadata and clean bytes."""
     from .dbops import redact
@@ -2615,7 +2643,7 @@ def _audit_text_has_secret(text):
     return compact != folded and any(name in compact for name in _SECRET_VARIABLES)
 
 
-def _is_secret_target(target, sensitive, operation=None, raw_target=None):
+def _is_secret_target(target, sensitive, operation=None, raw_fields=()):
     from .variables import OPERATIONS
     if operation is not None and operation not in OPERATIONS.values():
         return False
@@ -2625,15 +2653,18 @@ def _is_secret_target(target, sensitive, operation=None, raw_target=None):
             cleaned = name.strip()
             if sensitive(cleaned) or sensitive(cleaned.replace('-', '_')):
                 return True
-    # Variable operations also need raw names when JSON was truncated on
-    # write. Only a NULL operation may use this fallback without proving it
-    # is a variable operation; a known non-variable operation returned above.
-    return _audit_text_has_secret(raw_target if raw_target is not None else target)
+    # A truncated target can lose its name after the preview cutoff while
+    # retaining earlier values. Any detail column can identify the variable.
+    # A known non-variable operation returned above and only gets text redaction.
+    return any(_audit_text_has_secret(raw) for raw in raw_fields) or _audit_text_has_secret(target)
 
 
 def _safe_sensitive_audit_message(message):
-    """Keep only the exact prefix and distinct fixed refusal texts."""
+    """Keep only the fixed stale-cancel warning or fixed refusal texts."""
     from .variables import _SENSITIVE_PROBLEM_TEXT
+    if message == ("Cancelled. This review had already been used or had expired, "
+                   "so check the change's result before retrying."):
+        return message
     if not isinstance(message, str) or not message.startswith(_SENSITIVE_AUDIT_MESSAGE):
         return _SENSITIVE_AUDIT_MESSAGE
     remaining = message[len(_SENSITIVE_AUDIT_MESSAGE):]
@@ -2690,12 +2721,12 @@ def _redact_audit_fields(statements, target, verified, policy, message, after,
     inventory names still get the shared SQL/diagnostic text redaction.
     """
     from .dbops import redact, sensitive
-    from .variables import _SensitiveAudit
+    from .variables import OPERATIONS, _SensitiveAudit
 
     fields = (statements, target, verified, policy, message, after)
     raw_fields = fields if raw_fields is None else raw_fields
     secret_target = _is_secret_target(target, sensitive, operation=operation,
-                                      raw_target=raw_fields[1])
+                                      raw_fields=raw_fields)
     candidate = secret_target or any(_audit_text_has_secret(v) for v in raw_fields)
     if not candidate:
         # Decoded SQL may contain JSON escapes in an inventory name. Check
@@ -2708,12 +2739,19 @@ def _redact_audit_fields(statements, target, verified, policy, message, after,
         for value in fields:
             _redact_strings(value, check_text)
         candidate = found[0]
+        if candidate and operation in OPERATIONS.values():
+            secret_target = True
     if not candidate:
         return fields
 
     clean = []
     for column, value in zip(_AUDIT_DETAIL_COLUMNS, fields):
-        if column in unreadable and secret_target:
+        # The wrapper is valid JSON, but its preview has lost the structure
+        # needed by _safe to distinguish secret values from harmless metadata.
+        truncated = (column in ('target', 'verified', 'after') and isinstance(value, dict)
+                     and value.get('truncated') is True
+                     and set(value) == {'truncated', 'original_length', 'preview'})
+        if secret_target and (column in unreadable or truncated):
             clean.append(_UNREADABLE_AUDIT_DETAILS)
         elif column == 'message' and secret_target:
             clean.append(_safe_sensitive_audit_message(value))

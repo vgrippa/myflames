@@ -392,6 +392,19 @@ function VariableSheet({
   const name = request.name;
   const { via } = request;
 
+  /** Every token the sheet still holds goes back to the server, once. */
+  function releaseTokens() {
+    const held = reviewTokens.current;
+    reviewTokens.current = [];
+    for (const token of held) revokeReview(token);
+  }
+  // Closed without a send in flight (a policy change or settings read failure
+  // at confirm, the Session SQL handoff, navigation away): the tokens the
+  // sheet still holds go back. A send keeps its token; the apply consumed it.
+  useEffect(() => () => {
+    if (!sending.current) releaseTokens();
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
     api<VariableInfo>("live/variable", { connection: via.connection, name }, controller.signal)
@@ -428,10 +441,17 @@ function VariableSheet({
       return;
     }
     const id = ++seq.current;
+    // A request still inside the debounce may be aborted; once it is sent its
+    // transport stays open, because aborting it would drop an answer whose
+    // review token the server already issued. A superseded request is stale:
+    // its plan still arrives and its token goes back.
+    let sent = false;
+    let stale = false;
     const controller = new AbortController();
     setPlanning(true);
     setPlanError("");
     const timer = window.setTimeout(() => {
+      sent = true;
       api<VariablePlan>("live/variable/plan", {
         connection: via.connection,
         name,
@@ -439,9 +459,12 @@ function VariableSheet({
         mode: planMode,
       }, controller.signal)
         .then((p) => {
-          if (controller.signal.aborted || seq.current !== id) return;
-          // A plan that arrives after Cancel: its token goes back at once.
-          if (cancelled.current) { revokeReview(planToken(p)); return; }
+          // A plan the sheet can no longer use (superseded, cancelled or the
+          // sheet closed): its token goes back before the answer is dropped.
+          if (stale || controller.signal.aborted || seq.current !== id || cancelled.current) {
+            revokeReview(planToken(p));
+            return;
+          }
           setPlan(p);
           setInfo(p.variable);
           setPlanError("");
@@ -452,17 +475,19 @@ function VariableSheet({
           reviewTokens.current = token ? [token] : [];
         })
         .catch((e) => {
-          if (controller.signal.aborted || seq.current !== id) return;
+          if (stale || controller.signal.aborted || seq.current !== id) return;
           setPlan(null);
           setPlanError((e as Error).message);
         })
         .finally(() => {
-          if (!controller.signal.aborted && seq.current === id) setPlanning(false);
+          if (!stale && !controller.signal.aborted && seq.current === id) setPlanning(false);
         });
     }, 350);
     return () => {
+      stale = true;
       window.clearTimeout(timer);
-      controller.abort();
+      // Only a request never sent may be aborted; a sent one must answer.
+      if (!sent) controller.abort();
     };
   }, [loaded, planMode, requestedValue, via, name, needsValue]);
 
@@ -508,7 +533,9 @@ function VariableSheet({
 
   async function confirm() {
     if (mode === "session") {
-      if (ready && plan && !info?.sensitive && !stale && !busy) openSessionSql(plan, onOpenSql);
+      // The Query editor owns the statement from here; the sheet's plan token
+      // is not part of the handoff, so it goes back.
+      if (ready && plan && !info?.sensitive && !stale && !busy && openSessionSql(plan, onOpenSql)) releaseTokens();
       return;
     }
     if (!ready || !plan || !mode || stale || refused || sending.current || blocked || gate.disabledReason) return;
@@ -520,10 +547,15 @@ function VariableSheet({
       try {
         const active = await policy.check(via.connection);
         if (connectionKey(active) !== via.key) {
+          // Nothing was sent: the held token goes back as the sheet closes.
+          sending.current = false;
+          releaseTokens();
           onDone({ ...base, status: "refused", message: "The connection's settings changed after this sheet opened, so nothing was sent. Check them and try again." });
           return;
         }
       } catch (e) {
+        sending.current = false;
+        releaseTokens();
         onDone({ ...base, status: "error", message: `Could not read the connection's settings, so nothing was sent: ${(e as Error).message}` });
         return;
       }
@@ -942,6 +974,40 @@ async function applyParameterBatch(rows: StagedParameter[], intents: ParameterIn
   return results;
 }
 
+/** The review tokens a sheet still owes the server, one per reviewed name.
+ * A token leaves only one way: replace (a newer plan took its place), remove
+ * (its row left the review), consume (a confirmed apply used it; it never
+ * goes back) or drain (Cancel or close). Each exit hands back what it drops. */
+function tokenLedger() {
+  const held = new Map<string, string>();
+  return {
+    /** Record the token of name's newest plan; returns the one it replaced. */
+    replace(name: string, token: string): string[] {
+      const previous = held.get(name);
+      if (token) held.set(name, token);
+      else held.delete(name);
+      return previous && previous !== token ? [previous] : [];
+    },
+    /** Drop name's token; returns it. */
+    remove(name: string): string[] {
+      const token = held.get(name);
+      held.delete(name);
+      return token ? [token] : [];
+    },
+    /** Forget the tokens a confirmed apply consumed; they never go back. */
+    consume(names: string[]) {
+      for (const name of names) held.delete(name);
+    },
+    /** Every token still held, once. */
+    drain(): string[] {
+      const tokens = [...held.values()];
+      held.clear();
+      return tokens;
+    },
+  };
+}
+type TokenLedger = ReturnType<typeof tokenLedger>;
+
 /** One review is a bounded set of server-generated plans. Changing the scope
  * invalidates all earlier plans immediately, including their audit evidence. */
 function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRemove, onDone }: {
@@ -957,6 +1023,17 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
   const since = useSince(busy);
   const sending = useRef(false);
   const cancelled = useRef(false);
+  // Every review token this sheet still owes the server, by parameter: kept
+  // apart from the current answers, so a replaced plan or a removed row
+  // cannot strand the token it was issued.
+  const ledgerRef = useRef<TokenLedger | null>(null);
+  if (!ledgerRef.current) ledgerRef.current = tokenLedger();
+  const ledger = ledgerRef.current;
+  // Closed without a send in flight (navigation away): the tokens the sheet
+  // still holds go back. Cancel and a finished apply already drained them.
+  useEffect(() => () => {
+    if (!sending.current) for (const token of ledger.drain()) revokeReview(token);
+  }, [ledger]);
   const latestKey = useRef(activeKey);
   latestKey.current = activeKey;
   const persistable = hasSetPersist(request.engine, request.serverVersion);
@@ -969,17 +1046,29 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
 
   useEffect(() => {
     if (rows.length > BATCH_LIMIT) return;
+    // Sent reads are never aborted: aborting the transport would drop a plan
+    // whose token the server already issued. A superseded generation is stale
+    // instead; a plan that still arrives has its token given back at once.
+    // The signal only stops queued reads and gates the answers.
+    let stale = false;
     const controller = new AbortController();
     setAnswers({ signature, plans: {}, errors: {} });
     // Each response belongs to this exact set of values, modes and connection.
     void planParameterBatch(intents, controller.signal,
-      intent => api<VariablePlan>("live/variable/plan", { connection: request.via.connection, ...intent }, controller.signal),
-      (name, plan) => setAnswers(a => a.signature !== signature ? a : { ...a, plans: { ...a.plans, [name]: plan } }),
+      intent => api<VariablePlan>("live/variable/plan", { connection: request.via.connection, ...intent })
+        .then(plan => {
+          if (stale) revokeReview(planToken(plan));
+          return plan;
+        }),
+      (name, plan) => {
+        for (const replaced of ledger.replace(name, planToken(plan))) revokeReview(replaced);
+        setAnswers(a => a.signature !== signature ? a : { ...a, plans: { ...a.plans, [name]: plan } });
+      },
       (name, message) => setAnswers(a => a.signature !== signature ? a : { ...a, errors: { ...a.errors, [name]: message } }),
     );
-    return () => controller.abort();
+    return () => { stale = true; controller.abort(); };
     // signature includes every row, value and mode; the review's via is immutable.
-  }, [signature, request]);
+  }, [signature, request, ledger]);
 
   const gateFor = (plan: VariablePlan) => targetPrivilege(privilegeResult(), plan.privileges);
   const gates = Object.values(plans).map(gateFor);
@@ -1002,10 +1091,15 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
         expect: reviewed?.expect ?? null, reviewed_statement: reviewed?.statement ?? null,
       }).catch(() => null);
     }
+    // Tokens the declines did not consume (a replaced plan, a row whose read
+    // never answered) go back on their own.
+    for (const token of ledger.drain()) revokeReview(token);
     onClose();
   }
   function remove(name: string) {
     if (sending.current) return;
+    // The row leaves the review: its plan's token goes back with it.
+    for (const token of ledger.remove(name)) revokeReview(token);
     setRows(r => r.filter(x => x.parameter.name !== name));
     onRemove(name);
   }
@@ -1018,6 +1112,10 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
         connection: request.via.connection, ...intent, expect: plan.expect, confirmed: true,
       }),
     );
+    // A sent change consumed its plan's token; the tokens of the changes the
+    // batch never reached go back.
+    ledger.consume(results.filter(r => r.status !== "not_sent").map(r => r.name));
+    for (const token of ledger.drain()) revokeReview(token);
     onDone(results);
   }
   if (left) return null;

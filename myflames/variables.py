@@ -1524,9 +1524,10 @@ def typed_statement(name, mode, value):
     return statement_for(name, mode, text if re.fullmatch(r"[A-Za-z0-9_.+-]+", text, re.ASCII) else _text_literal(text))
 
 
-def unsent_result(name, mode, value, status, message):
+def unsent_result(name, mode, value, status, message, outcome=None):
     """A variable-change-1.0 result for a change myflames did not send."""
-    return _result({"name": name, "mode": mode, "requested": value}, status, message)
+    extra = {"outcome": outcome} if outcome is not None else {}
+    return _result({"name": name, "mode": mode, "requested": value}, status, message, **extra)
 
 
 def _same(a, b):
@@ -1702,6 +1703,12 @@ def _public_result(result):
         return result
     out = _SensitiveAudit._safe(result)
     status = result.get("status")
+    if status == "declined" and result.get("outcome") == "declined_stale":
+        # The old review may already have sent a change. This fixed warning
+        # contains no value and must not become a claim that nothing was sent.
+        out["message"] = ("Cancelled. This review had already been used or had expired, "
+                          "so check the change's result before retrying.")
+        return out
     summary = {
         "changed": "Changed the variable", "unchanged": "The variable is unchanged",
         "applied_unverified": "Sent the change, but could not verify its complete effect; read the variable before retrying",
@@ -1885,6 +1892,26 @@ def apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None,
         raise safe from None
 
 
+class _VariableReadTransport(object):
+    """Keep the raw login result before evidence checks replace its error."""
+
+    def __init__(self, conn):
+        self.connection = conn
+        self.failed = False
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+    def run(self, *args, **kwargs):
+        from .reviewed_writes import failed_read_login
+        self.failed = False
+        try:
+            return self.connection.run(*args, **kwargs)
+        except BaseException as exc:
+            self.failed = failed_read_login(exc)
+            raise
+
+
 def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None, before_send=None):
     """Internal execution and verification; public copies are redacted last."""
     if not isinstance(plan, dict):
@@ -1904,9 +1931,16 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
     if blocked:
         return _unsent(stub, audit, "refused" if blocked[0] == "refused" else "needs_confirmation",
                        "read_only" if blocked[0] == "refused" else "needs_confirmation", blocked[1], expect)
+    transport = _VariableReadTransport(conn)
+    evidence = dbops.TargetEvidenceConnection(transport)
     try:
-        v = read_variable(conn, name)
+        v = read_variable(evidence, name)
     except ConnectorError as exc:
+        # Judge the raw client error, not the binder's rebuilt diagnostic.
+        # A validated packet or statement error keeps the identity refusal.
+        if (getattr(exc, "identity_outcome", None) == "identity_unavailable" and
+                transport.failed and evidence.variables is None):
+            raise
         if getattr(exc, "identity_outcome", None):
             return _unsent(stub, audit, "refused", exc.identity_outcome, str(exc), expect)
         raise

@@ -2489,8 +2489,16 @@ def _variable_apply(payload, workspace):
         target.pop("review_token", None)
         message = ("Cancelled. This review had already been used or had expired, "
                    "so check the change's result before retrying.") if missing_review else "Nothing was sent."
-        result = variables.unsent_result(name, mode, request["requested"], "declined", message)
-        result["audit_id"] = audit.outcome([variables.TAG + reviewed] if reviewed else [], "declined",
+        result = variables.unsent_result(name, mode, request["requested"], "declined", message,
+                                         outcome="declined_stale" if missing_review else None)
+        statements = [variables.TAG + reviewed] if reviewed else []
+        if missing_review and isinstance(audit, variables._SensitiveAudit):
+            # Preserve the fixed, value-free warning while applying the same
+            # statement and target redaction as the sensitive audit wrapper.
+            statements = [dbops.REDACTED for _ in statements]
+            target = audit._safe(target)
+            audit = audit.audit
+        result["audit_id"] = audit.outcome(statements, "declined",
                                            outcome="declined", message=result["message"], target=target)
         return result
     expect = dict(variables.check_expect(payload.get("expect"), name, mode))

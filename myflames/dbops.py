@@ -5794,16 +5794,18 @@ def _json(value, password):
         return text
     truncated = {"truncated": True, "original_length": len(text), "preview": ""}
     # Measure the whole wrapper: quoting the serialized prefix escapes it again.
-    # Binary search keeps the longest prefix that fits without slicing JSON.
+    # Redact after slicing too, since serialization can expose inventory names
+    # in keys and truncation can change the text's credential boundaries.
+    # Include any longer redaction replacements when finding a bounded prefix.
     lower, upper = 0, _TEXT_CAP
     while lower < upper:
         length = (lower + upper + 1) // 2
-        truncated["preview"] = text[:length]
+        truncated["preview"] = redact(text[:length], password)
         if len(json.dumps(truncated, ensure_ascii=False, allow_nan=False)) <= _TEXT_CAP:
             lower = length
         else:
             upper = length - 1
-    truncated["preview"] = text[:lower]
+    truncated["preview"] = redact(text[:lower], password)
     return json.dumps(truncated, ensure_ascii=False, allow_nan=False)
 
 

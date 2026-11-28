@@ -3784,6 +3784,18 @@ def _registry(workspace):
     return registry
 
 
+def _decline_request(registry, payload):
+    """Revoke at request entry, even when cancellation is malformed.
+
+    Profile/session lookup and validation can fail before the write gate.
+    None of those failures may preserve a cancelled confirmation's authority.
+    """
+    if "decline" in payload and payload["decline"] is not False:
+        registry.revoke_token(payload.get("confirm_token"))
+    if "decline" in payload and not isinstance(payload["decline"], bool):
+        raise ValueError("decline must be a boolean.")
+
+
 def _connection_facts(payload, store, allow_group_revoked=False):
     """(options without password, identity key, safety, display name) for the request's connection.
 
@@ -5605,8 +5617,9 @@ def _run_review_state(plan, decision):
 
 
 def _run_api(payload, workspace, fill_password):
-    store = workspace.store
     registry = _registry(workspace)
+    _decline_request(registry, payload)
+    store = workspace.store
     tab_id = _tab_id(payload)
     options, identity, safety, name = _connection_facts(payload, store)
     limit = int(_number(payload, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT, "limit"))
@@ -5763,9 +5776,10 @@ def _action_api(payload, workspace, action):
     Development allows and audits it; Production confirms; read-only refuses.
     ROLLBACK remains available to release a transaction under every policy.
     """
+    registry = _registry(workspace)
+    _decline_request(registry, payload)
     from . import dbops
     store = workspace.store
-    registry = _registry(workspace)
     tab_id = _tab_id(payload)
     options, identity, safety, name = _connection_facts(payload, store, allow_group_revoked=action == "ROLLBACK")
     lookup = _owned_session if action == "ROLLBACK" else _session_for
@@ -5815,8 +5829,9 @@ def _action_api(payload, workspace, action):
 def _open_api(payload, workspace, fill_password):
     """Open (or return) the tab's session and apply its safe-updates setting.
     Turning safe updates off follows the write policy and is audited."""
-    store = workspace.store
     registry = _registry(workspace)
+    _decline_request(registry, payload)
+    store = workspace.store
     tab_id = _tab_id(payload)
     options, identity, safety, name = _connection_facts(payload, store)
     session = _session_for(registry, tab_id, identity)

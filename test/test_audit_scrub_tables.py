@@ -1,5 +1,6 @@
 """Legacy history and snapshots share the audit scrub's durable lifecycle."""
 from contextlib import closing
+import itertools
 import json
 import os
 from pathlib import Path
@@ -243,8 +244,11 @@ class TestAuditScrubTables(unittest.TestCase):
                     self.assertNotIn(MARKER.encode('utf-8'), zlib.decompress(row[0]))
                 vacuums.append(statement)
 
+        # The scrub imports time locally. One clock tick per row makes its
+        # per-row deadline expire exactly at the three-row batch boundary.
         with mock.patch.object(workspace_store, '_AUDIT_SCRUB_BATCH', 3), \
-                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 0.0), \
+                mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 3.0), \
+                mock.patch('time.monotonic', side_effect=itertools.count()), \
                 _intercept_execute(track_pass):
             for count, expected in ((3, (2, 1, 0)), (6, (2, 3, 1))):
                 self.store._connect().close()
