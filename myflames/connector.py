@@ -303,6 +303,10 @@ def _run_bounded(argv, timeout, input=None, env=None, tail_timeout=None, on_tail
                 if proc.poll() is not None:
                     break
             changed.wait(min(remaining, 0.05))
+        if failed:
+            # A reader can record an overflow after the last loop check and
+            # then finish; truncated output is never a normal completion.
+            raise failed[0]
         result = subprocess.CompletedProcess(argv, proc.returncode, bytes(buffers[0]), bytes(buffers[1]))
         return result
     except subprocess.TimeoutExpired as exc:
