@@ -33,6 +33,11 @@ a client error at a line (2013 lost connection, 2006 gone away), or a client
 that ended without printing an error number (killed, crashed). Each one is
 audited, an unknown one with outcome ``timeout`` or ``no_reply``.
 
+MySQL Shell actions use a separate proof: only the writer's explicit initial
+connection failure can report "failed: nothing was sent". Once the per-run
+guard value appears, any error is ``unknown`` regardless of its code or
+location, or ``partial`` when the verification read shows a visible change.
+
 While a send runs, the sheet that asked for it reads its :class:`Progress`
 (``/api/live/action/progress`` with the request's ``progress_id``): the phase
 (``received``, ``checking`` while the target is read again, ``sending`` once
@@ -374,9 +379,9 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
     failure; *done_text(plan, after)* the success message; *effect(plan,
     after)* the rows of what changed (what, before, now). *progress* (a
     :class:`Progress`) follows each step. *refused_text(statement, error)*
-    words a statement refusal when no partial change was observed.
+    words a SQL statement refusal when no partial change was observed.
     *verify_on_error* permits a state read after a first-statement server
-    error; only MySQL Shell plans also read after a reply-less error.
+    error; only MySQL Shell plans also read after an uncertain action error.
     Returns the ``schema_version``
     envelope (see the module docstring).
     """
@@ -481,15 +486,23 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
         not_connected = target_not_connected(exc) and (shell_not_connected if shell_write else True)
         definite = code is not None and code > 0 and (not_connected if line is None else
                                                       (not client_error(code) and 1 <= line <= len(statements)))
-        if may_have_run(exc) or not definite:
+        # Shell error codes and locations describe an AdminAPI call, not the
+        # internal steps it may already have run. Only the writer's explicit
+        # pre-guard connection failure permits the unsent failure path below.
+        if may_have_run(exc) or not definite or (shell_write and not not_connected):
             out["status"] = "unknown"
             out["states"] = ["unknown"] * len(statements)
-            out["message"] = ("No reply arrived (%s), so whether %s ran is unknown. Nothing will be sent again: "
-                              "refresh and check the state before you do anything else."
-                              % (out["error"], "these statements" if len(statements) > 1 else "the statement"))
-            # An AdminAPI exception can omit its call site after changing
-            # the cluster. A read can show a partial change, but an unchanged
-            # visible snapshot cannot prove that no operation ran elsewhere.
+            if shell_write:
+                out["message"] = ("MySQL Shell reported an error (%s), so whether the action completed is unknown. "
+                                  "Nothing will be sent again: refresh and check the state before you do "
+                                  "anything else." % out["error"])
+            else:
+                out["message"] = ("No reply arrived (%s), so whether %s ran is unknown. Nothing will be sent again: "
+                                  "refresh and check the state before you do anything else."
+                                  % (out["error"], "these statements" if len(statements) > 1 else "the statement"))
+            # An AdminAPI exception can follow changes even when its code
+            # and call site are known. A read can show a partial change, but
+            # an unchanged snapshot cannot prove that no operation ran elsewhere.
             if fresh.get("via") == "mysqlsh" and verify_on_error and read_after is not None:
                 _set(progress, "reading")
                 try:
@@ -504,13 +517,14 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
                 if out["effect"]:
                     out["status"] = "partial"
                     out["message"] = ("An error was reported (%s), and part of the change is visible. "
-                                      "The statement location is unknown; check the current state before "
-                                      "doing anything else." % out["error"])
+                                      "Check the current state before doing anything else." % out["error"])
             _set(progress, "finished", out["states"], out["status"])
             if audit is not None:
                 audit.complete("error" if out["status"] == "partial" else "unknown",
                                outcome="partial" if out["status"] == "partial" else
-                               "timeout" if "timed out" in text else "no_reply", error=text,
+                               "timeout" if "timed out" in text else
+                               "error" if shell_write and code is not None and code > 0 and not client_error(code)
+                               else "no_reply", error=text,
                                message=out["message"], after=out["after"])
             return out
         if line is None:
