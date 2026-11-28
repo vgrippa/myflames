@@ -7514,22 +7514,33 @@ Workspace UI (`Tuning.tsx`, `tuning.css`, `tuningRules.ts`, `apps/workspace/test
 
 ### Server lifecycle: upgrade-check, dump, restore, clone
 
-myflames runs the MySQL Shell scripts it builds in Python mode. Lifecycle
-invocations select `--py`, including the command-line integration used by the
-upgrade checker. Dump and restore pass Python dictionaries to `util.dump_instance`,
-`util.dump_schemas`, `util.dump_tables` and `util.load_dump`; option keys such as
-`dryRun`, `showProgress`, `ddlOnly` and `progressFile` keep their Shell spelling.
-Paths and names are escaped Python literals on stdin, and lone surrogates in
-directory paths, schema or table names, manifest paths and Shell literals are
-refused at plan time before any tool runs. The session marker uses
-`session.get_connection_id()` and a flushed Python `print` line. Tool stderr
-normalizes CRLF and is redacted in full (including Python `repr()` and
-option-file escapes) before line splitting and whitespace collapsing. Python
-exception summaries (including colon-less exceptions such as `KeyboardInterrupt`
-and headerless `SyntaxError`) are extracted from stderr tracebacks, and
-MySQL/Shell error codes are read across Python exception summaries, Shell
-connection-setup/CLI forms (`ERROR: MySQL Error N (STATE):`, `MySQL Error N
-(STATE):`, `ERROR: ...`) and classic client `ERROR N` before password redaction.
+For server lifecycle operations (upgrade check, dump and restore), myflames runs
+the MySQL Shell scripts it builds in Python mode. Lifecycle invocations pass
+`--no-wizard` and `--py` (including the command-line integration used by the
+upgrade checker), set `PYTHONDONTWRITEBYTECODE=1` and `PYTHONNOUSERSITE=1` in
+the Shell environment, and always write a `password=` line (empty when no
+password is set) in the MySQL Shell option file (shared with `cluster_shell.py`
+via `lifecycle._credentials`) so Shell never prompts on stdin. `process_tool`
+refuses any `mysqlsh` invocation that lacks `--py` before spawning. Dump and
+restore pass Python dictionaries to `util.dump_instance`, `util.dump_schemas`,
+`util.dump_tables` and `util.load_dump`; option keys such as `dryRun`,
+`showProgress`, `ddlOnly` and `progressFile` keep their Shell spelling. Paths
+and names are escaped Python literals on stdin, and lone surrogates in directory
+paths, schema or table names, manifest paths and Shell literals are refused at
+plan time before any tool runs. The session marker uses
+`session.run_sql("SELECT CONNECTION_ID()").fetch_one()[0]` and a flushed Python
+`print` line (working on MySQL Shell 8.0, 8.4 and 9.x). Tool stderr normalizes
+CRLF and is redacted in full (including Python `repr()` and option-file escapes)
+before line splitting and whitespace collapsing, with linear-time `at STDIN:N`
+trimming. Python exception summaries (including colon-less exceptions such as
+`KeyboardInterrupt` and headerless `SyntaxError`) are extracted from stderr
+tracebacks, and MySQL/Shell error codes are read across Python exception
+summaries, Shell connection-setup/CLI forms (`ERROR: MySQL Error N (STATE):`,
+`MySQL Error N (STATE):`, `ERROR: ...`) and classic client `ERROR N` before
+password redaction. A tool failure is classified as `connection` only when that
+run never printed the job's marker; once the marker has been printed, failures
+classify as `operation` and earlier stderr lines are not scanned for fallback
+error codes.
 
 Group consent is rechecked at transport setup and immediately before every control, cancellation, monitoring, MySQL Shell, dump or restore client spawn (including both clone endpoints); tools that open internal sessions, such as a single mysqldump or parallel MySQL Shell process, can only be checked immediately before their process spawns, not between logins inside that process.
 
@@ -8565,12 +8576,14 @@ Backend `myflames/privileges.py` (the one SHOW GRANTS parser, `has`, `requiremen
 
 ### MySQL Shell
 
-myflames runs the MySQL Shell scripts it builds in Python mode. Lifecycle
-utilities receive positional Python dictionaries, for example
+For server lifecycle operations (upgrade check, dump and restore), myflames runs
+the MySQL Shell scripts it builds in Python mode. Lifecycle utilities receive
+positional Python dictionaries, for example
 `util.dump_schemas(["app"], "/backup", {"dryRun": True, "showProgress": True})`.
 The Python method names use snake_case; Shell option keys keep their documented
-camelCase spelling. Upgrade checks retain the command-line integration arguments:
-`mysqlsh --py -- util check-for-server-upgrade --target-version=... --output-format=JSON`.
+camelCase spelling. Upgrade checks pass `--no-wizard` and `--py` with the
+command-line integration arguments:
+`mysqlsh --no-wizard --py -- util check-for-server-upgrade --target-version=... --output-format=JSON`.
 
 `import-shell --list` honors `-o/--output` and `-q`, as does `advise --list-rules` (text or JSON).
 

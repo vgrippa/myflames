@@ -176,6 +176,20 @@ def _has_python_traceback(text):
     return any(_TRACEBACK_HEADER.match(line) or _PY_FRAME.match(line) for line in text.splitlines())
 
 
+def _strip_stdin_location(line):
+    """Drop Shell's trailing ' at STDIN:N' position in linear time."""
+    trimmed = line.rstrip()
+    end = len(trimmed)
+    pos = end
+    while pos > 0 and '0' <= trimmed[pos - 1] <= '9':
+        pos -= 1
+    if pos < end and trimmed.endswith('at STDIN:', 0, pos):
+        prefix_end = pos - len('at STDIN:')
+        if prefix_end > 0 and trimmed[prefix_end - 1].isspace():
+            return trimmed[:prefix_end].rstrip()
+    return line
+
+
 def _pick_error_line(lines, redacted=False):
     tb_pat = _TRACEBACK_HEADER_REDACTED if redacted else _TRACEBACK_HEADER
     frame_pat = _PY_FRAME_REDACTED if redacted else _PY_FRAME
@@ -206,7 +220,7 @@ def _pick_error_line(lines, redacted=False):
                 return index, True
     candidates = []
     for index, raw in enumerate(lines):
-        line = re.sub(r'\s+at STDIN:\d+\s*$', '', raw).strip()
+        line = _strip_stdin_location(raw).strip()
         if line and not _NOTE_PREFIX.match(line):
             candidates.append((index, line))
     for index, line in candidates:
@@ -241,7 +255,7 @@ def tool_error_line(stderr, passwords=()):
         return ''
     line = redacted_lines[index]
     if not is_python:
-        line = re.sub(r'\s+at STDIN:\d+\s*$', '', line)
+        line = _strip_stdin_location(line)
     return ' '.join(line.split())
 
 
@@ -252,7 +266,7 @@ def _extract_error_code(line):
     return dbops.error_code(line)
 
 
-def _tool_error_code(stderr):
+def _tool_error_code(stderr, marker_seen=False):
     """Read MySQL/Shell error codes before redacting the displayed message."""
     # Covers Shell Python exception summaries (parenthesized codes), Shell
     # connection-setup and CLI forms (ERROR: MySQL Error N (STATE): / MySQL
@@ -261,7 +275,7 @@ def _tool_error_code(stderr):
     code = _extract_error_code(tool_error_line(text))
     if code is not None:
         return code
-    if _has_python_traceback(text):
+    if _has_python_traceback(text) or marker_seen:
         return None
     for raw in text.splitlines():
         stripped = raw.strip()
@@ -269,7 +283,7 @@ def _tool_error_code(stderr):
             code = _extract_error_code(stripped)
             if code is not None:
                 return code
-    return dbops.error_code(text)
+    return None
 
 
 def shell_version_gap(tool, server_version):
@@ -304,7 +318,7 @@ def _clean_env(home, shell=False):
               'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TEMP', 'TMP') if key in os.environ}
     result.update(HOME=home, USERPROFILE=home, MYSQLSH_USER_CONFIG_HOME=home)
     if shell:
-        result['OPENSSL_CONF'] = os.devnull
+        result.update(OPENSSL_CONF=os.devnull, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
     return result
 
 
@@ -620,7 +634,8 @@ def _credentials(connection, tool):
         # mysqlsh selects transport from the last socket/port option. Do not
         # let the default port override an explicitly reviewed socket.
         options.pop('port', None)
-    shell = tool.get('name') == 'mysqlsh'
+    shell = (tool.get('name') == 'mysqlsh' or
+             os.path.basename(tool.get('path') or '').lower() in ('mysqlsh', 'mysqlsh.exe'))
     with contextlib.ExitStack() as stack:
         if options.get('ssh_host'):
             # The tool connects to the SSH tunnel's local end, held while it runs.
@@ -647,13 +662,21 @@ def _credential_file(options, tool, shell):
                 # because a port read from my.cnf does not force TCP.
                 if not shell:
                     handle.write('protocol=%s\n' % ('SOCKET' if options.get('socket') else 'TCP'))
+                wrote_password = False
                 for key, value in options.items():
-                    if key == 'database':
+                    if value is None or key == 'database':
                         continue  # database is a client argument, not a shared tool option
                     if key in MySQLConnection._SSL_KEYS or (shell and key in ('ssl_capath', 'ssl_crl', 'ssl_crlpath')):
                         continue
+                    if key == 'password':
+                        wrote_password = True
                     text = _option_file_escape(value)
                     handle.write('%s="%s"\n' % (key.replace('_', '-'), text))
+                if shell and not wrote_password:
+                    # Without an explicit password line, mysqlsh invokes the
+                    # system credential helper and prompts on stdin, consuming
+                    # script lines for passwordless accounts.
+                    handle.write('password=""\n')
                 from .connector import client_tls_options
                 tls_options = (_shell_tls_options(options, home) if shell else
                                client_tls_options(options, tool.get('engine')))
@@ -1065,6 +1088,14 @@ class ToolGroups(object):
             self._publish()
 
 
+def _require_shell_python_mode(argv):
+    """Refuse a MySQL Shell lifecycle argv that lacks --py before any separator."""
+    rest = list(argv[1:])
+    mode_args = rest[:rest.index('--')] if '--' in rest else rest
+    if '--py' not in mode_args or any(flag in mode_args for flag in ('--js', '--javascript', '--sql', '--sqlc', '--sqlx')):
+        raise LifecycleError('MySQL Shell lifecycle invocations must pass --py; refusing to start.')
+
+
 class LifecycleJob(object):
     """LiveJob-style owner of one operation, child process group and bounded log.
 
@@ -1102,6 +1133,7 @@ class LifecycleJob(object):
         self.connection_id = None
         self.thread = None
         self.marker = 'myflames_job_' + self.id + ':'
+        self._run_marker_seen = False
         self._started = False
         self.cancel_error = ''
         #: What a failure or cancel may leave behind; the operation sets it.
@@ -1130,6 +1162,7 @@ class LifecycleJob(object):
         if stream in ('stdout', 'status') and re.fullmatch(re.escape(self.marker) + r'[0-9]+', raw):
             with self.lock:
                 self.connection_id = int(raw[len(self.marker):])
+                self._run_marker_seen = True
                 if self.restore_started_state is not None:
                     self.partial_state = self.restore_started_state
             if self.cancelled.is_set():
@@ -1187,7 +1220,7 @@ class LifecycleJob(object):
             self.result = _report_safe(self.work(self), self.passwords)
             self.state = 'cancelled' if self.cancelled.is_set() else 'done'
         except (Exception, KeyboardInterrupt) as exc:
-            code = getattr(exc, 'server_error_code', None) or dbops.error_code(str(exc))
+            code = exc.server_error_code if hasattr(exc, 'server_error_code') else dbops.error_code(str(exc))
             self.error = _safe(str(exc), self.passwords)
             from .connection_groups import ProfileReadError
             refused = isinstance(exc, (Refused, ProfileReadError))
@@ -1200,7 +1233,7 @@ class LifecycleJob(object):
                 _verification('operation', 'not_checked', self.error)],
                            'partial_state': self.partial_state, 'cancel_error': self.cancel_error}
             self.result['failure_category'] = (
-                'operation' if self.cancelled.is_set() or refused else
+                'operation' if self.cancelled.is_set() or refused or getattr(exc, 'marker_seen', False) else
                 'connection' if code in (1045, 2002, 2003, 2005, 2006, 2013, 2026) else
                 'input' if isinstance(exc, (ValueError, TypeError, OSError)) else 'operation')
         finally:
@@ -1311,21 +1344,31 @@ class LifecycleJob(object):
         Shell scripts containing secrets go only to stdin, on a writer thread.
         """
         self.check_cancel()
+        with self.lock:
+            self._run_marker_seen = False
+        marker_seen = False
         def spawn():
             from .connector import checked_program, checked_shell_program, bundled_client_dir, _same_dir
             bundle = bundled_client_dir()
-            if os.path.basename(argv[0]).lower() in ('mysqlsh', 'mysqlsh.exe'):
+            is_shell = os.path.basename(argv[0]).lower() in ('mysqlsh', 'mysqlsh.exe')
+            if is_shell:
                 binary = checked_shell_program(argv[0])
-                child_env = dict(env, OPENSSL_CONF=os.devnull)
+                child_env = dict(env, OPENSSL_CONF=os.devnull, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
             else:
                 binary = checked_program(argv[0], bundled=bool(bundle and _same_dir(
                     os.path.dirname(os.path.realpath(argv[0])), bundle)))
                 child_env = env
+                if os.path.basename(binary).lower() in ('mysqlsh', 'mysqlsh.exe'):
+                    is_shell = True
+                    binary = checked_shell_program(argv[0])
+                    child_env = dict(env, OPENSSL_CONF=os.devnull, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
             command = [binary] + list(argv[1:])
             _check_profile_policy(self)
             guard = login_guard or self.connection.get('_login_guard')
             if guard is not None:
                 guard()  # Last check before a tool may open its own sessions.
+            if is_shell:
+                _require_shell_python_mode(command)
             return subprocess.Popen(command, stdin=input_file if input_file else subprocess.PIPE,
                                     stdout=output_file if output_file else subprocess.PIPE,
                                     stderr=subprocess.PIPE, env=child_env, start_new_session=os.name == 'posix')
@@ -1438,6 +1481,7 @@ class LifecycleJob(object):
             if writer:
                 writer.join(3)
             with self.lock:
+                marker_seen = self._run_marker_seen
                 self.process, self.connection_id = None, None
             if groups is not None:
                 groups.settle(proc.pid)
@@ -1452,7 +1496,8 @@ class LifecycleJob(object):
         if proc.returncode:
             detail = tool_error_line(stderr, self.passwords) or _safe(strip_ansi(_safe(stderr, self.passwords)), self.passwords)[-4000:]
             error = LifecycleError('Tool exited %d: %s' % (proc.returncode, detail))
-            error.server_error_code = _tool_error_code(stderr)
+            error.marker_seen = marker_seen
+            error.server_error_code = _tool_error_code(stderr, marker_seen=marker_seen)
             raise error
         return stdout, stderr
 
@@ -1466,6 +1511,9 @@ def _invoke(job, tool, connection, args, script=None, **kwargs):
                 os.path.basename(tool['path']).lower() in ('mysqlsh', 'mysqlsh.exe')):
             argv[0] = checked_shell_program(tool['path'], tool.get('realpath'))
             argv += _shell_plugin_flags(tool)
+            before_sep = args[:args.index('--')] if '--' in args else args
+            if '--no-wizard' not in before_sep:
+                argv.append('--no-wizard')
         else:
             argv[0] = checked_program(tool['path'], tool.get('realpath'), bundled=bool(
                 bundle and _same_dir(os.path.dirname(os.path.realpath(tool['path'])), bundle)))
@@ -1496,7 +1544,9 @@ def _shell_literal(value):
 def _shell_script(job, expression):
     # Python print ends and flushes the marker line before the utility runs,
     # so cancellation can identify this session while the operation is busy.
-    return 'print(%s + str(session.get_connection_id()), flush=True)\n%s\n' % (
+    # ClassicSession gained get_connection_id() only in Shell 9.0.0; reading
+    # CONNECTION_ID() over SQL works on Shell 8.0, 8.4 and 9.x.
+    return 'print(%s + str(session.run_sql("SELECT CONNECTION_ID()").fetch_one()[0]), flush=True)\n%s\n' % (
         _shell_literal(job.marker), expression)
 
 

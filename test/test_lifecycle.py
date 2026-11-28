@@ -258,7 +258,10 @@ cnf = sys.argv[1].split('=',1)[1]
 config = Path(cnf).read_text(encoding="utf-8")
 stdin = sys.stdin.read()
 if name == 'mysqlsh':
-    assert '--py' in sys.argv and '--js' not in sys.argv, sys.argv
+    before_sep = sys.argv[1:sys.argv.index('--')] if '--' in sys.argv else sys.argv[1:]
+    assert '--py' in before_sep and '--js' not in before_sep, sys.argv
+    assert '--no-wizard' in before_sep, sys.argv
+    assert re.search(r'^password=".*"$', config, re.M), config
     compile(ast.parse(stdin), '<lifecycle-shell>', 'exec')
 record = {'name':name, 'argv':sys.argv, 'env':dict(os.environ), 'cnf':cnf,
           'cnf_mode':stat.S_IMODE(os.stat(cnf).st_mode), 'password_seen':'password=' in config,
@@ -301,9 +304,17 @@ if name.endswith('dump') or name == 'mysqldump':
     print('CREATE TABLE t(id INT);\nINSERT INTO t VALUES (1),(2);')
     print('100% dumped',file=sys.stderr,flush=True)
 elif name == 'mysqlsh':
+    class Result:
+        def __init__(self, row):
+            self._row = row
+
+        def fetch_one(self):
+            return self._row
+
     class Session:
-        def get_connection_id(self):
-            return 41
+        def run_sql(self, sql):
+            assert sql == 'SELECT CONNECTION_ID()', sql
+            return Result((41,))
 
     class Util:
         def _run(self, method, args):
@@ -577,10 +588,15 @@ class ShellPythonScriptTests(unittest.TestCase):
         script = lc._shell_script(job, expression)
         parsed = ast.parse(script, filename='<lifecycle-shell>')
         compiled = compile(parsed, '<lifecycle-shell>', 'exec')
-        session = types.SimpleNamespace(get_connection_id=lambda: 41)
+        seen_sql = []
+        def run_sql(sql):
+            seen_sql.append(sql)
+            return types.SimpleNamespace(fetch_one=lambda: (41,))
+        session = types.SimpleNamespace(run_sql=run_sql)
         util = types.SimpleNamespace(**{method: capture})
         with mock.patch('sys.stdout', output), mock.patch.object(output, 'flush', side_effect=flush):
             exec(compiled, {'session': session, 'util': util})
+        self.assertEqual(seen_sql, ['SELECT CONNECTION_ID()'])
         self.assertEqual(len(observed), 1)
         return observed[0]
 
@@ -1744,10 +1760,12 @@ class LifecycleTests(unittest.TestCase):
         for call in calls:
             with self.subTest(argv=call['argv']):
                 self.assertEqual(call['argv'].count('--py'), 1)
+                self.assertEqual(call['argv'].count('--no-wizard'), 1)
                 self.assertNotIn('--js', call['argv'])
                 self.assert_secret_transport(call)
                 if '--' in call['argv']:
                     self.assertLess(call['argv'].index('--py'), call['argv'].index('--'))
+                    self.assertLess(call['argv'].index('--no-wizard'), call['argv'].index('--'))
                     self.assertEqual(call['argv'][call['argv'].index('--') + 1:],
                                      ['util', 'check-for-server-upgrade', '--target-version=8.4.0',
                                       '--output-format=JSON'])
@@ -3927,9 +3945,14 @@ class LifecycleTests(unittest.TestCase):
         job.emit(job.marker + '73')
         self.assertEqual(job.connection_id, 73)
         output = io.StringIO()
+        seen_sql = []
+        def run_sql(sql):
+            seen_sql.append(sql)
+            return types.SimpleNamespace(fetch_one=lambda: (41,))
         with mock.patch('sys.stdout', output):
             exec(compile(lc._shell_script(job, 'print("after marker")'), '<marker>', 'exec'),
-                 {'session': types.SimpleNamespace(get_connection_id=lambda: 41)})
+                 {'session': types.SimpleNamespace(run_sql=run_sql)})
+        self.assertEqual(seen_sql, ['SELECT CONNECTION_ID()'])
         self.assertEqual(output.getvalue(), job.marker + '41\nafter marker\n')
 
     def test_tools_never_fetch_untrusted_server_public_keys(self):
@@ -4260,7 +4283,7 @@ class ClientToolTrustTests(unittest.TestCase):
                     stdout, stderr = lc._invoke(job, tool, {'host': 'h'}, ['--py', '--', 'util', 'check'])
                     argv = json.loads(stdout)
                     self.assertTrue(argv[0].startswith('--defaults-file='))
-                    self.assertEqual(argv[1:], flags + ['--py', '--', 'util', 'check'])
+                    self.assertEqual(argv[1:], flags + ['--no-wizard', '--py', '--', 'util', 'check'])
                     self.assertEqual(stderr, '')
             self.assertEqual(lc._shell_plugin_flags({'version': 'mysqlsh Ver 9.6.0'}),
                              ['--disable-plugins', '--disable-builtin-plugins'])
@@ -4269,12 +4292,17 @@ class ClientToolTrustTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             binary = root / 'mysqlsh'
-            binary.write_text('#!' + sys.executable + '\nimport os\nprint(os.environ["OPENSSL_CONF"])\n')
+            binary.write_text('#!' + sys.executable + '\nimport json, os\n'
+                              'print(json.dumps({k: os.environ.get(k) for k in '
+                              '("OPENSSL_CONF", "PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE")}))\n')
             binary.chmod(0o700)
             job = lc.LifecycleJob('test', lambda j: None, {'host': 'h'})
             with mock.patch.object(connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', str(root / 'etc-mysql')):
-                stdout, stderr = job.process_tool([str(binary)], dict(os.environ, OPENSSL_CONF='/hostile'))
-            self.assertEqual(stdout.strip(), os.devnull)
+                stdout, stderr = job.process_tool(
+                    [str(binary), '--py'],
+                    dict(os.environ, OPENSSL_CONF='/hostile', PYTHONDONTWRITEBYTECODE='0', PYTHONNOUSERSITE='0'))
+            self.assertEqual(json.loads(stdout), {
+                'OPENSSL_CONF': os.devnull, 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONNOUSERSITE': '1'})
 
     def test_upgrade_cli_integration_keeps_shell_plugin_flags_before_separator(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -4288,7 +4316,7 @@ class ClientToolTrustTests(unittest.TestCase):
             with mock.patch.object(connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', str(root / 'etc-mysql')):
                 stdout, stderr = lc._invoke(job, tool, {'host': 'h'}, args)
             argv = json.loads(stdout)
-            for flag in ('--disable-plugins', '--disable-builtin-plugins'):
+            for flag in ('--disable-plugins', '--disable-builtin-plugins', '--no-wizard'):
                 self.assertLess(argv.index(flag), argv.index('--'))
             self.assertEqual(argv[argv.index('--') + 1:], args[2:])
 

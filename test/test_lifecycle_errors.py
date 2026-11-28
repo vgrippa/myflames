@@ -8,15 +8,21 @@ import io
 import json
 import os
 from pathlib import Path
+import secrets
+import socket
+import struct
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
 from unittest import mock
 
 from _client_tools_fixture import private_client_dir
 from test_lifecycle import CONNECTION, ReplayConnection, server_variables
 
-from myflames import lifecycle as lc, lifecycle_cli
+from myflames import client_tools, cluster_shell, connector, lifecycle as lc, lifecycle_cli
 
 
 class LoneSurrogateRefusalTests(unittest.TestCase):
@@ -445,9 +451,6 @@ class ShellPythonDocsAndHelpTests(unittest.TestCase):
         self.assertNotIn('ddlOnly: true', handbook)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 class ErrorCodeDigitBoundTests(unittest.TestCase):
     def test_huge_digit_run_is_not_an_error_code(self):
         from myflames import lifecycle
@@ -475,4 +478,592 @@ class RedactionOrderTests(unittest.TestCase):
         self.assertNotIn("headsecret", line)
         stripped_echo = lifecycle.tool_error_line("ERROR: bad value headsecret-tail\n", [password])
         self.assertNotIn("secret-tail", stripped_echo)
+
+
+def _discover_local_mysqlsh():
+    try:
+        shells = client_tools.discover(refresh=True, cache_shell_trust=False).get('shells') or []
+    except Exception:
+        return None
+    for entry in shells:
+        if entry.get('path') and tuple(entry.get('version_tuple') or ()) >= (8, 0, 0):
+            return dict(entry, name='mysqlsh', available=True, engine='mysql')
+    return None
+
+
+class _MinimalClassicServer(object):
+    """Minimal loopback classic-protocol MySQL server for offline mysqlsh tests.
+
+    Completes Handshake v10 without TLS, records the auth response payload and
+    queries, answers Shell's connect-time session-tracking queries and
+    SELECT CONNECTION_ID(), and optionally returns a configured ERR packet for
+    other queries.
+    """
+
+    def __init__(self, server_version='8.0.36'):
+        self.server_version = server_version
+        self._conn_id = 40
+        self._stop = False
+        self._lock = threading.Lock()
+        self._clients = set()
+        self._threads = []
+        self.auth_responses = []
+        self.queries = []
+        self.error_code = None
+        self.error_message = ''
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(('127.0.0.1', 0))
+        self._sock.listen(8)
+        self.port = self._sock.getsockname()[1]
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    @staticmethod
+    def _lenenc_int(value):
+        if value < 0xfb:
+            return bytes([value])
+        if value < 0x10000:
+            return b'\xfc' + struct.pack('<H', value)
+        return b'\xfd' + struct.pack('<I', value)[:3]
+
+    @classmethod
+    def _lenenc_str(cls, data):
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        return cls._lenenc_int(len(data)) + data
+
+    @staticmethod
+    def _send(conn, seq, payload):
+        conn.sendall(struct.pack('<I', len(payload))[:3] + bytes([seq & 0xff]) + payload)
+
+    @staticmethod
+    def _recv_exact(conn, count):
+        buf = bytearray()
+        while len(buf) < count:
+            chunk = conn.recv(count - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @classmethod
+    def _recv(cls, conn):
+        header = cls._recv_exact(conn, 4)
+        if header is None:
+            return None, None
+        length = header[0] | (header[1] << 8) | (header[2] << 16)
+        payload = cls._recv_exact(conn, length) if length else b''
+        return (None, None) if payload is None else (header[3], payload)
+
+    @classmethod
+    def _send_resultset(cls, conn, seq, columns, rows):
+        cls._send(conn, seq, cls._lenenc_int(len(columns)))
+        seq += 1
+        for name in columns:
+            raw = name.encode('utf-8')
+            col_def = (
+                cls._lenenc_str(b'def') + cls._lenenc_str(b'') + cls._lenenc_str(b'') +
+                cls._lenenc_str(b'') + cls._lenenc_str(raw) + cls._lenenc_str(raw) +
+                b'\x0c' + struct.pack('<H', 45) + struct.pack('<I', 1024) +
+                bytes([0xfd]) + struct.pack('<H', 0) + b'\x00\x00\x00'
+            )
+            cls._send(conn, seq, col_def)
+            seq += 1
+        cls._send(conn, seq, b'\xfe' + struct.pack('<HH', 0, 0x0002))
+        seq += 1
+        for row in rows:
+            cls._send(conn, seq, b''.join(b'\xfb' if cell is None else cls._lenenc_str(str(cell)) for cell in row))
+            seq += 1
+        cls._send(conn, seq, b'\xfe' + struct.pack('<HH', 0, 0x0002))
+
+    @staticmethod
+    def _parse_auth(payload):
+        if len(payload) < 32:
+            return b'', ''
+        caps = struct.unpack('<I', payload[:4])[0]
+        pos = payload.find(b'\x00', 32)
+        if pos < 0:
+            return b'', ''
+        pos += 1
+        if caps & 0x00200000:
+            first = payload[pos]
+            if first < 0xfb:
+                auth_len, pos = first, pos + 1
+            elif first == 0xfc:
+                auth_len, pos = struct.unpack('<H', payload[pos + 1:pos + 3])[0], pos + 3
+            else:
+                auth_len, pos = 0, pos + 1
+            auth = payload[pos:pos + auth_len]
+            pos += auth_len
+        elif caps & 0x8000:
+            auth_len = payload[pos]
+            auth = payload[pos + 1:pos + 1 + auth_len]
+            pos += 1 + auth_len
+        else:
+            nul = payload.find(b'\x00', pos)
+            auth = payload[pos:] if nul < 0 else payload[pos:nul]
+            pos = len(payload) if nul < 0 else nul + 1
+        if caps & 0x0008:
+            nul = payload.find(b'\x00', pos)
+            pos = len(payload) if nul < 0 else nul + 1
+        plugin = ''
+        if caps & 0x00080000 and pos < len(payload):
+            nul = payload.find(b'\x00', pos)
+            plugin = (payload[pos:] if nul < 0 else payload[pos:nul]).decode('ascii', 'replace')
+        return auth, plugin
+
+    def _accept_loop(self):
+        self._sock.settimeout(0.2)
+        while not self._stop:
+            try:
+                conn, unused = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self._lock:
+                self._conn_id += 1
+                cid = self._conn_id
+                self._clients.add(conn)
+            thread = threading.Thread(target=self._handle, args=(conn, cid), daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def _handle(self, conn, cid):
+        conn.settimeout(10.0)
+        ok = b'\x00\x00\x00' + struct.pack('<HH', 0x0002, 0)
+        try:
+            scramble = bytes((b % 94) + 33 for b in secrets.token_bytes(20))
+            caps = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0200 | 0x2000 | 0x8000 | 0x00020000 | 0x00080000
+            handshake = (
+                b'\x0a' + self.server_version.encode('ascii') + b'\x00' +
+                struct.pack('<I', cid) + scramble[:8] + b'\x00' +
+                struct.pack('<H', caps & 0xffff) + b'\x2d' +
+                struct.pack('<H', 0x0002) + struct.pack('<H', (caps >> 16) & 0xffff) +
+                bytes([21]) + b'\x00' * 10 + scramble[8:] + b'\x00' +
+                b'mysql_native_password\x00'
+            )
+            self._send(conn, 0, handshake)
+            seq, payload = self._recv(conn)
+            if payload is None:
+                return
+            auth, plugin = self._parse_auth(payload)
+            with self._lock:
+                self.auth_responses.append(auth)
+            if plugin == 'caching_sha2_password':
+                self._send(conn, seq + 1, b'\x01\x03')
+                self._send(conn, seq + 2, ok)
+            else:
+                self._send(conn, seq + 1, ok)
+            while not self._stop:
+                seq, payload = self._recv(conn)
+                if payload is None:
+                    break
+                cmd = payload[0]
+                if cmd == 0x01:
+                    break
+                if cmd in (0x02, 0x0e):
+                    self._send(conn, seq + 1, ok)
+                    continue
+                if cmd == 0x03:
+                    sql = payload[1:].decode('utf-8', 'replace')
+                    with self._lock:
+                        self.queries.append(sql)
+                        err_code, err_msg = self.error_code, self.error_message
+                    low = ' '.join(sql.strip().lower().split())
+                    if low == 'select @@session.session_track_system_variables':
+                        self._send_resultset(conn, seq + 1, ['@@SESSION.session_track_system_variables'],
+                                             [['time_zone,autocommit,character_set_client']])
+                    elif low.startswith('set session session_track_system_variables'):
+                        self._send(conn, seq + 1, ok)
+                    elif low == 'select connection_id()':
+                        self._send_resultset(conn, seq + 1, ['CONNECTION_ID()'], [[cid]])
+                    elif err_code is not None:
+                        err = b'\xff' + struct.pack('<H', err_code) + b'#45000' + err_msg.encode('utf-8')
+                        self._send(conn, seq + 1, err)
+                    else:
+                        self._send_resultset(conn, seq + 1, ['1'], [['1']])
+                    continue
+                self._send(conn, seq + 1, ok)
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                self._clients.discard(conn)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self._stop = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        with self._lock:
+            active = list(self._clients)
+        for conn in active:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self._accept_thread.join(2)
+        for thread in self._threads:
+            thread.join(1)
+
+
+class ShellPre9ConnectionIdTests(unittest.TestCase):
+    """Item 1: connection id marker works on MySQL Shell 8.0 and 8.4 (no get_connection_id)."""
+
+    def test_shell_script_uses_select_connection_id_without_get_connection_id(self):
+        job = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+        script = lc._shell_script(job, 'util.dump_schemas(["app"], "/out", {"dryRun": True})')
+        first_line = script.splitlines()[0]
+        self.assertNotIn('get_connection_id', script)
+        self.assertIn('session.run_sql("SELECT CONNECTION_ID()").fetch_one()[0]', first_line)
+        self.assertIn('flush=True', first_line)
+
+        # Simulate a Shell 8.0/8.4 ClassicSession: exposes run_sql/fetch_one, no get_connection_id.
+        class Pre9ClassicSession(object):
+            def __init__(self):
+                self.queries = []
+
+            def run_sql(self, sql):
+                self.queries.append(sql)
+                return types.SimpleNamespace(fetch_one=lambda: (73,))
+
+        session = Pre9ClassicSession()
+        self.assertFalse(hasattr(session, 'get_connection_id'))
+        output = io.StringIO()
+        flushed = []
+        original_flush = output.flush
+
+        def flush():
+            flushed.append(output.getvalue())
+            original_flush()
+
+        called = []
+        util = types.SimpleNamespace(dump_schemas=lambda *args: called.append((output.getvalue(), list(flushed), args)))
+        with mock.patch('sys.stdout', output), mock.patch.object(output, 'flush', side_effect=flush):
+            exec(compile(script, '<pre9-shell>', 'exec'), {'session': session, 'util': util})
+        self.assertEqual(session.queries, ['SELECT CONNECTION_ID()'])
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0][0], job.marker + '73\n')
+        self.assertIn(job.marker + '73\n', called[0][1])
+        job.emit(called[0][0].strip(), 'stdout')
+        self.assertEqual(job.connection_id, 73)
+
+
+class PasswordlessShellTests(unittest.TestCase):
+    """Item 2: mysqlsh always gets password="" when none is set and --no-wizard."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='lc-nopw-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.bin = private_client_dir(self.root / 'bin')
+
+    def test_credentials_always_writes_password_line_for_mysqlsh_and_cluster_shell(self):
+        shell_tool = {'name': 'mysqlsh', 'path': str(self.bin / 'mysqlsh'), 'engine': 'mysql'}
+        dump_tool = {'name': 'mysqldump', 'path': str(self.bin / 'mysqldump'), 'engine': 'mysql'}
+        for connection in ({'host': '127.0.0.1', 'port': 3306, 'user': 'operator'},
+                           {'host': '127.0.0.1', 'port': 3306, 'user': 'operator', 'password': None},
+                           {'host': '127.0.0.1', 'port': 3306, 'user': 'operator', 'password': ''}):
+            with self.subTest(connection=connection):
+                with lc._credentials(connection, shell_tool) as (argv, unused):
+                    content = Path(argv[1].split('=', 1)[1]).read_text(encoding='utf-8')
+                self.assertIn('password=""\n', content)
+                if connection.get('password') is None:
+                    with lc._credentials(connection, dump_tool) as (argv, unused):
+                        dump_content = Path(argv[1].split('=', 1)[1]).read_text(encoding='utf-8')
+                    self.assertNotIn('password=', dump_content)
+
+        # cluster_shell shares lifecycle._credentials: passwordless accounts get password="" there too.
+        for pw in (None, ''):
+            with self.subTest(cluster_password=pw):
+                conn = types.SimpleNamespace(host='127.0.0.1', port=3306, user='mf_admin', password=pw,
+                                             socket=None, ssl_mode=None, ssl_ca=None, ssl_cert=None,
+                                             ssl_key=None, ssl_cipher=None, ssh_host=None,
+                                             ssh_user=None, ssh_port=None)
+                with lc._credentials(cluster_shell._connection(conn), shell_tool) as (argv, unused):
+                    content = Path(argv[1].split('=', 1)[1]).read_text(encoding='utf-8')
+                self.assertIn('password=""\n', content)
+
+    def test_invoke_adds_no_wizard_and_empty_password_for_mysqlsh(self):
+        if os.name == 'nt':
+            self.skipTest('POSIX fake binary')
+        binary = self.bin / 'mysqlsh'
+        binary.write_text(
+            '#!' + sys.executable + '\n'
+            'import json, sys\n'
+            'from pathlib import Path\n'
+            'cnf = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--defaults-file="))\n'
+            'print(json.dumps({"argv": sys.argv[1:], "cnf": Path(cnf).read_text(encoding="utf-8")}))\n',
+            encoding='utf-8')
+        binary.chmod(0o700)
+        tool = {'name': 'mysqlsh', 'path': str(binary), 'realpath': str(binary),
+                'version_tuple': [9, 6, 0], 'engine': 'mysql'}
+        job = lc.LifecycleJob('dump', lambda j: None, {'host': '127.0.0.1', 'user': 'operator'})
+        with mock.patch.object(connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', str(self.root / 'etc-mysql')):
+            stdout, stderr = lc._invoke(job, tool, {'host': '127.0.0.1', 'user': 'operator'}, ['--py'])
+        self.assertEqual(stderr, '')
+        seen = json.loads(stdout)
+        self.assertIn('--no-wizard', seen['argv'])
+        self.assertIn('--py', seen['argv'])
+        self.assertIn('password=""\n', seen['cnf'])
+
+    def test_real_mysqlsh_passwordless_run_prints_marker_and_does_not_wait(self):
+        tool = _discover_local_mysqlsh()
+        if not tool:
+            self.skipTest('mysqlsh is not installed')
+        server = _MinimalClassicServer(server_version='8.0.36')
+        self.addCleanup(server.close)
+        connection = {'host': '127.0.0.1', 'port': server.port, 'user': 'operator', 'ssl_mode': 'PREFERRED'}
+        job = lc.LifecycleJob('probe', lambda j: None, connection)
+        script = lc._shell_script(job, 'import site, sys\nprint("FLAGS", sys.flags.dont_write_bytecode, sys.flags.no_user_site, site.ENABLE_USER_SITE, flush=True)')
+        started = time.monotonic()
+        stdout, stderr = lc._invoke(job, tool, connection, ['--py'], script, timeout=30)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 25)
+        self.assertIn(job.marker + '41', stdout)
+        self.assertIn('FLAGS 1 1 False', stdout)
+        self.assertTrue(any('select connection_id()' == ' '.join(q.strip().lower().split()) for q in server.queries),
+                        server.queries)
+        self.assertEqual(server.auth_responses, [b''])
+        self.assertNotIn('Please provide the password', stderr)
+
+
+class FailureCategoryAfterMarkerTests(unittest.TestCase):
+    """Item 3: tool failure is 'connection' only when that run never printed its marker."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='lc-cat-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.bin = private_client_dir(self.root / 'bin')
+
+    def _run_tool_job(self, body, operation='restore'):
+        if os.name == 'nt':
+            self.skipTest('POSIX fake tool')
+        tool = self.bin / 'fake-tool'
+        tool.write_text('#!' + sys.executable + '\n' + body, encoding='utf-8')
+        tool.chmod(0o700)
+        errors = []
+
+        def work(job):
+            try:
+                return job.process_tool([str(tool), job.marker], dict(os.environ))
+            except lc.LifecycleError as exc:
+                errors.append(exc)
+                raise
+
+        job = lc.LifecycleJob(operation, work, CONNECTION)
+        return job.run(), errors[0]
+
+    def test_codes_1045_and_2013_after_marker_classify_as_operation_and_cli_exit_1(self):
+        stderr_cases = (
+            ('direct 1045',
+             'Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
+             'mysqlsh.DBError: MySQL Error (1045): Access denied for user\n', 1045),
+            ('direct 2013',
+             'Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
+             'mysqlsh.DBError: MySQL Error (2013): gone\n', 2013),
+            ('spoofed traceback 1045',
+             'Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
+             'mysqlsh.DBError: MySQL Error (1644): x\n'
+             'Traceback (most recent call last):\n'
+             'mysqlsh.DBError: MySQL Error (1045): Access denied\n', 1045),
+            ('classic 1045 after marker', 'ERROR 1045 (28000): Access denied\n', 1045),
+            ('classic 2013 after marker', 'ERROR 2013 (HY000) at line 2: Lost connection to MySQL server\n', 2013),
+        )
+        for label, stderr_text, expected_code in stderr_cases:
+            with self.subTest(label=label):
+                body = (
+                    'import sys\n'
+                    'print(sys.argv[1] + "41", flush=True)\n'
+                    'sys.stderr.write(%r)\n'
+                    'sys.exit(1)\n' % (stderr_text,)
+                )
+                snapshot, exc = self._run_tool_job(body)
+                self.assertTrue(exc.marker_seen)
+                self.assertEqual(exc.server_error_code, expected_code)
+                self.assertEqual(snapshot['state'], 'failed')
+                self.assertEqual(snapshot['result']['failure_category'], 'operation')
+                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
+
+    def test_earlier_error_1045_line_ignored_after_marker(self):
+        cases = (
+            'NOTE: table `ERROR 1045 x` skipped\n'
+            'Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
+            'RuntimeError: Fatal error during dump\n',
+            'NOTE: table `ERROR 1045 x` skipped\n'
+            'Fatal error during load\n',
+            'Failed while applying DDL\n'
+            'Earlier context: ERROR 1045 (28000): unrelated\n',
+        )
+        for stderr_text in cases:
+            with self.subTest(stderr=stderr_text.splitlines()[0]):
+                self.assertIsNone(lc._tool_error_code(stderr_text, marker_seen=True))
+                body = (
+                    'import sys\n'
+                    'print(sys.argv[1] + "41", flush=True)\n'
+                    'sys.stderr.write(%r)\n'
+                    'sys.exit(1)\n' % (stderr_text,)
+                )
+                snapshot, exc = self._run_tool_job(body)
+                self.assertTrue(exc.marker_seen)
+                self.assertIsNone(exc.server_error_code)
+                self.assertEqual(snapshot['result']['failure_category'], 'operation')
+                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
+
+    def test_status_codes_1227_and_1317_after_marker_keep_status_and_operation_category(self):
+        for code, expected_status in ((1227, 'denied'), (1317, 'interrupted')):
+            with self.subTest(code=code):
+                stderr_text = ('Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
+                               'mysqlsh.DBError: MySQL Error (%d): server error\n' % code)
+                body = ('import sys\nprint(sys.argv[1] + "41", flush=True)\n'
+                        'sys.stderr.write(%r)\nsys.exit(1)\n' % (stderr_text,))
+                snapshot, exc = self._run_tool_job(body)
+                self.assertEqual(exc.server_error_code, code)
+                self.assertEqual(snapshot['result']['status'], expected_status)
+                self.assertEqual(snapshot['result']['failure_category'], 'operation')
+                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
+
+    def test_nothing_listening_before_marker_gives_connection_and_cli_exit_2(self):
+        # Fake-tool unit check (no marker emitted -> connection).
+        body = ('import sys\n'
+                'sys.stderr.write("ERROR: MySQL Error 2003 (HY000): Can\'t connect to MySQL server on \'127.0.0.1:9\' (61)\\n")\n'
+                'sys.exit(1)\n')
+        snapshot, exc = self._run_tool_job(body)
+        self.assertFalse(exc.marker_seen)
+        self.assertEqual(exc.server_error_code, 2003)
+        self.assertEqual(snapshot['result']['failure_category'], 'connection')
+        self.assertEqual(lifecycle_cli._exit_code(snapshot), 2)
+
+        # Real mysqlsh offline against an unbound ephemeral localhost port.
+        tool = _discover_local_mysqlsh()
+        if not tool:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(('127.0.0.1', 0))
+        unused_port = sock.getsockname()[1]
+        sock.close()
+        connection = {'host': '127.0.0.1', 'port': unused_port, 'user': 'operator', 'ssl_mode': 'PREFERRED'}
+        job = lc.LifecycleJob(
+            'restore',
+            lambda j: lc._invoke(j, tool, connection, ['--py'], lc._shell_script(j, 'print("NEVER")'), timeout=30),
+            connection,
+        )
+        real_snapshot = job.run()
+        self.assertEqual(real_snapshot['state'], 'failed')
+        self.assertEqual(real_snapshot['result']['failure_category'], 'connection')
+        self.assertEqual(lifecycle_cli._exit_code(real_snapshot), 2)
+
+
+class LinearStdinLocationTrimmingTests(unittest.TestCase):
+    """Item 4: stripping trailing ' at STDIN:N' is strictly linear on long whitespace runs."""
+
+    def test_strip_stdin_location_matches_expected_edge_cases(self):
+        cases = (
+            ('Unsupported server (RuntimeError)  at STDIN:2', 'Unsupported server (RuntimeError)'),
+            ('Error text at STDIN:123   \t', 'Error text'),
+            ('at STDIN:2', 'at STDIN:2'),
+            ('foo_at STDIN:2', 'foo_at STDIN:2'),
+            ('foo at STDIN:', 'foo at STDIN:'),
+            ('foo at STDIN:2x', 'foo at STDIN:2x'),
+            ('plain error   ', 'plain error   '),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(lc._strip_stdin_location(raw), expected)
+
+    def test_long_space_run_and_statement_echo_finish_in_linear_time(self):
+        cases = (
+            ('200k spaces', 'x' + ' ' * 200000 + 'y\n', 'x y'),
+            ('200k spaces with STDIN suffix', 'ERROR: bad' + ' ' * 200000 + 'at STDIN:2   \n', 'ERROR: bad'),
+            ('long statement echo',
+             'ERROR: [Worker001]: While executing DDL script for `app`.`t`: ' + ' ' * 200000 + 'SELECT 1\n',
+             'ERROR: [Worker001]: While executing DDL script for `app`.`t`: SELECT 1'),
+        )
+        for label, stderr, expected in cases:
+            with self.subTest(label=label):
+                started = time.perf_counter()
+                line = lc.tool_error_line(stderr)
+                code = lc._tool_error_code(stderr)
+                elapsed = time.perf_counter() - started
+                self.assertEqual(line, expected)
+                self.assertIsNone(code)
+                self.assertLess(elapsed, 0.5, '%s took %.3fs' % (label, elapsed))
+
+
+class ShellEnvAndArgvHardeningTests(unittest.TestCase):
+    """Item 5: Shell env disables bytecode/user-site and process_tool requires --py."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='lc-hard-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.bin = private_client_dir(self.root / 'bin')
+
+    def test_clean_env_sets_python_isolation_only_for_shell(self):
+        with mock.patch.dict(os.environ, {'PYTHONDONTWRITEBYTECODE': '0', 'PYTHONNOUSERSITE': '0'}):
+            shell_env = lc._clean_env(str(self.root), shell=True)
+            plain_env = lc._clean_env(str(self.root), shell=False)
+        self.assertEqual(shell_env['PYTHONDONTWRITEBYTECODE'], '1')
+        self.assertEqual(shell_env['PYTHONNOUSERSITE'], '1')
+        self.assertEqual(shell_env['OPENSSL_CONF'], os.devnull)
+        self.assertNotIn('PYTHONDONTWRITEBYTECODE', plain_env)
+        self.assertNotIn('PYTHONNOUSERSITE', plain_env)
+        self.assertNotIn('OPENSSL_CONF', plain_env)
+
+    def test_process_tool_refuses_mysqlsh_without_py_before_spawning(self):
+        binary = self.bin / ('mysqlsh.exe' if os.name == 'nt' else 'mysqlsh')
+        binary.write_text('#!/bin/sh\necho must not run\n', encoding='utf-8')
+        if os.name == 'posix':
+            binary.chmod(0o700)
+        job = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+        bad_argvs = (
+            [str(binary), '--defaults-file=/tmp/x.cnf'],
+            [str(binary), '--defaults-file=/tmp/x.cnf', '--js'],
+            [str(binary), '--defaults-file=/tmp/x.cnf', '--py', '--js'],
+            [str(binary), '--defaults-file=/tmp/x.cnf', '--py', '--javascript'],
+            [str(binary), '--defaults-file=/tmp/x.cnf', '--py', '--sql'],
+            [str(binary), '--defaults-file=/tmp/x.cnf', '--', '--py'],
+        )
+        with mock.patch.object(connector, 'checked_shell_program', side_effect=lambda p, *a, **kw: p), \
+                mock.patch.object(lc.subprocess, 'Popen') as spawn:
+            for argv in bad_argvs:
+                with self.subTest(argv=argv), self.assertRaisesRegex(lc.LifecycleError, '--py'):
+                    job.process_tool(argv, lc._clean_env(str(self.root), shell=True))
+            # Also check Windows binary basename explicitly on any OS.
+            with self.assertRaisesRegex(lc.LifecycleError, '--py'):
+                job.process_tool([str(self.bin / 'mysqlsh.exe'), '--defaults-file=x'], {})
+            spawn.assert_not_called()
+
+
+class DeveloperReferenceScopeTests(unittest.TestCase):
+    """Item 6: DEVELOPER_REFERENCE scopes Python-mode MySQL Shell to server lifecycle."""
+
+    def test_developer_reference_scopes_python_mode_and_leaves_cluster_js_intact(self):
+        ref = (Path(__file__).resolve().parent.parent / 'docs' / 'DEVELOPER_REFERENCE.md').read_text(encoding='utf-8')
+        self.assertNotIn('\nmyflames runs the MySQL Shell scripts it builds in Python mode.', ref)
+        lifecycle_idx = ref.index('### Server lifecycle: upgrade-check, dump, restore, clone\n')
+        lifecycle_block = ref[lifecycle_idx:lifecycle_idx + 2200]
+        self.assertIn('For server lifecycle operations (upgrade check, dump and restore)', lifecycle_block)
+        self.assertIn('SELECT CONNECTION_ID()', lifecycle_block)
+        self.assertNotIn('get_connection_id', lifecycle_block)
+
+        shell_idx = ref.index('### MySQL Shell\n')
+        shell_block = ref[shell_idx:shell_idx + 800]
+        self.assertIn('For server lifecycle operations (upgrade check, dump and restore)', shell_block)
+
+        cluster_idx = ref.index('`cluster_shell.ShellWriter` sends the reviewed script')
+        cluster_block = ref[cluster_idx:cluster_idx + 200]
+        self.assertIn('mysqlsh --js --no-wizard --quiet-start=2', cluster_block)
+
+
+if __name__ == '__main__':
+    unittest.main()
 
