@@ -2534,7 +2534,11 @@ sys.exit(exit_code)
         self.assertIsNone(result['error'])
         after.assert_not_called()
         audit.attempt.assert_called_once()
-        audit.complete.assert_called_once_with('refused', outcome='shell_unavailable', message=result['message'])
+        # Before the Shell process starts, the pending row is finished as unsent
+        # with only the reviewed statements (reviewed_writes.execute, master #94).
+        audit.complete.assert_not_called()
+        audit.complete_unsent.assert_called_once_with('refused', result['statements'],
+                                                      outcome='shell_unavailable', message=result['message'])
         audit.fail.assert_not_called()
         self.assertFalse(os.path.exists(self.out))
 
