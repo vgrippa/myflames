@@ -54,7 +54,8 @@ class ClusterPeerClients(peer_fixtures.FakeClients):
             values = dict(answer['variables'], **answer['status'])
             @evidence_options
             def packet():
-                return evidence_call(lambda: ClusterPeerClients.answer(conn, body, answer), marker, values)
+                return evidence_call(lambda: ClusterPeerClients.answer(conn, body, answer), marker, values,
+                                     preserve_login_errors=True)
             return packet(retain_partial_stdout=True)
         if sql == cluster.CLUSTER_TAG + cluster._preflight_variables_sql():
             names = re.findall(r"'([^']*)'", cluster._preflight_variables_sql())

@@ -4132,16 +4132,42 @@ class TestGaleraBindingAndStatusSql(unittest.TestCase):
         from _reviewed_replay import evidence_call, evidence_options
         from myflames.connector import PartialReadError
         for code in (1698, 3118, 3955, 4151, 1040, 1130):
-            with self.subTest(code=code):
-                exc = PartialReadError('ERROR %d (HY000): Access denied' % code, '')
-                @evidence_options
-                def replay():
-                    return evidence_call(mock.Mock(side_effect=exc), 'marker', {'server_id': '1'})
-                with self.assertRaises(PartialReadError) as caught:
-                    replay(retain_partial_stdout=True)
-                self.assertIs(caught.exception, exc)
-                self.assertEqual(caught.exception.stdout, '')
-                self.assertNotIn('at line', str(caught.exception))
+            for partial in (False, True):
+                with self.subTest(code=code, partial=partial):
+                    message = 'ERROR %d (HY000): Access denied' % code
+                    exc = PartialReadError(message, '') if partial else ConnectorError(message)
+                    @evidence_options
+                    def replay():
+                        return evidence_call(mock.Mock(side_effect=exc), 'marker', {'server_id': '1'},
+                                             preserve_login_errors=True)
+                    with self.assertRaises(ConnectorError) as caught:
+                        replay(retain_partial_stdout=True)
+                    self.assertIs(caught.exception, exc)
+                    if partial:
+                        self.assertEqual(caught.exception.stdout, '')
+                    self.assertNotIn('at line', str(caught.exception))
+
+    def test_replay_keeps_legacy_statement_errors_without_login_opt_in(self):
+        from _reviewed_replay import evidence_call, evidence_options, evidence_output
+        from myflames.connector import PartialReadError
+        for partial in (False, True):
+            for preserve in (False, True, False):
+                with self.subTest(partial=partial, preserve=preserve):
+                    message = 'ERROR 1045: recorded statement failure'
+                    exc = PartialReadError(message, '') if partial else ConnectorError(message)
+                    @evidence_options
+                    def replay():
+                        # Omit the option in the legacy case to verify its default.
+                        options = {'preserve_login_errors': True} if preserve else {}
+                        return evidence_call(mock.Mock(side_effect=exc), 'marker', {'server_id': '1'}, **options)
+                    with self.assertRaises(ConnectorError) as caught:
+                        replay(retain_partial_stdout=True)
+                    if preserve:
+                        self.assertIs(caught.exception, exc)
+                    else:
+                        self.assertIsInstance(caught.exception, PartialReadError)
+                        self.assertEqual(str(caught.exception), 'ERROR 1045 at line 2: recorded statement failure')
+                        self.assertEqual(caught.exception.stdout, evidence_output('', 'marker', {'server_id': '1'}))
 
     def test_wsrep_status_sql_has_no_backslash_and_uses_explicit_escape(self):
         from myflames import dbops

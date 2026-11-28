@@ -548,7 +548,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   const peerRequested = useRef<string | null>(null);
   async function readPeers() {
     // Single flight per connection.
-    if (disabled || !connection.group_name || peerAbort.current) return;
+    if (reads.currentKey() !== reads.key || disabled || !connection.group_name || peerAbort.current) return;
     const controller = new AbortController();
     peerAbort.current = controller;
     const key = reads.key;
@@ -603,11 +603,14 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   }, [peersOpenReady, reads.key]);
   async function load(force = false, peers: "no" | "after-report" | "after-action" = "no") {
     if (disabled) return;
+    const key = reads.key;
     const read = await reads.run("cluster", "Reading the cluster…", readCluster, onReport, { force, onError: (message) => onFailure?.(reads.key, message) });
+    if (reads.currentKey() !== key) return;
     // The peer read starts after the report and never delays it; each trigger
     // cancels an in-flight peer read and starts a fresh one. After a completed
     // action it starts even when the follow-up report read failed or was
-    // superseded (read is null then); a fresh non-Galera report ends it.
+    // superseded on this connection (read is null then); a fresh non-Galera
+    // report ends it. Switching connections never starts an old peer read.
     if (peers === "no" || !connection.group_name) return;
     if (read && !(read.report.available && isGalera(read.report))) return;
     if (peers === "after-report" && !read) return;

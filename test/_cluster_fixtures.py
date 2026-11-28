@@ -1035,7 +1035,8 @@ def install_galera_evidence_replay():
                     if len(conn.calls) > start:
                         conn.calls[-1] = (sql, list(extra_flags or []))
 
-            return evidence_call(answer, marker, values, xml='--xml' in flags)
+            return evidence_call(answer, marker, values, xml='--xml' in flags,
+                                 preserve_login_errors=True)
 
         conn.run = run
         return conn, data
@@ -1054,7 +1055,7 @@ def install_galera_evidence_replay():
         values = galera_evidence_values(self)
         inner_body = body.split('*/ ', 1)[1] if body.startswith('/*') else body
         return evidence_call(lambda: self._answer(inner_body), marker, values,
-                             xml='--xml' in (extra_flags or []))
+                             xml='--xml' in (extra_flags or []), preserve_login_errors=True)
 
     ScenarioConn.run = scenario_run
 

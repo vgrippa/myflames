@@ -98,7 +98,7 @@ class GrantsClient(object):
                     values[key] = value
         flags = [flag for flag in (extra_flags or []) if flag != '--skip-reconnect']
         return evidence_call(lambda: self._read(body, flags, timeout), marker, values,
-                             xml='--xml' in flags)
+                             xml='--xml' in flags, preserve_login_errors=True)
 
     def _read(self, sql, extra_flags=None, timeout=None):
         if 'myflames_grants_begin' in sql:

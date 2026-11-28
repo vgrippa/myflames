@@ -2856,6 +2856,38 @@ try {
   assert.doesNotMatch(incompleteCard.mark, /Synced/, "no healthy mark for an incomplete read");
   assert.equal(peerCalls.length, 12, "every peers trigger fired exactly once");
 
+  // Switching connections while a completed action's follow-up report is
+  // pending must not start peer logins through the abandoned connection.
+  const peersBeforeActionSwitch = peerCalls.length;
+  const finishAbandonedActionRead = holdZoomRead(galeraGroupReport);
+  try {
+    await page.evaluate((sel, k) => document.querySelector(`${sel} .cluster-card[data-row-key="${k}"]`)?.click(), view, m1.key);
+    await page.waitForSelector(".view-inspector .review-actions button");
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+      .find((b) => b.textContent.trim() === "Desync this node…").click());
+    await page.waitForSelector("dialog.action-review[open]", { visible: true });
+    const readsBeforeActionSwitch = state.seen.length;
+    const sendsBeforeActionSwitch = sends.length;
+    await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+    await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+      .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+    await page.waitForSelector(`${view} .spinner`, { visible: true });
+    assert.equal(sends.length, sendsBeforeActionSwitch + 1, "the action completed before switching connections");
+    assert.equal(state.seen.length, readsBeforeActionSwitch + 1, "the post-action follow-up read is pending");
+    assert.equal(state.seen.at(-1).connection.group_name, "galera", "the pending read belongs to the old Group connection");
+    assert.equal(peerCalls.length, peersBeforeActionSwitch, "peers wait for the follow-up report read");
+    await page.keyboard.press("Escape");
+    await chooseConnection(page, await connectionOption(page, "Solo"));
+    await pause(300);
+    assert.equal(peerCalls.length, peersBeforeActionSwitch, "cancelling the old follow-up read sends no peers request");
+  } finally {
+    finishAbandonedActionRead();
+  }
+  await pause(300);
+  assert.equal(peerCalls.length, peersBeforeActionSwitch, "the late follow-up answer sends no peers request");
+  assert.equal(await page.$(`${view} .cluster-peers`), null, "the abandoned action cannot restore old peer results");
+  assert.equal(await page.$(`${view} .cluster-peers-status`), null, "the abandoned action leaves no peer read running");
+
   assert.deepEqual(h.errors, []);
   console.log("cluster: ok");
 } finally {
