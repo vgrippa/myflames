@@ -201,35 +201,39 @@ def _run_bounded(argv, timeout, input=None, env=None, tail_timeout=None, on_tail
 
     def drain(pipe, index, limit, label):
         try:
-            while True:
-                chunk = pipe.read(min(65536, limit - len(buffers[index]) + 1))
-                if not chunk:
-                    break
-                if last_output is not None:
-                    last_output[index] = time.monotonic()
-                if len(buffers[index]) + len(chunk) > limit:
-                    failed.append(ConnectorError("Lost connection to the MySQL client: %s response exceeds "
-                                                 "the %d-byte limit; "
-                                                 "the client was stopped and the outcome is unknown."
-                                                 % (label, limit)))
-                    break
-                old_size = len(buffers[index])
-                buffers[index].extend(chunk)
-                if on_output is not None:
-                    # The callback must be bounded and nonblocking. It sees
-                    # bytes before decoding so callers can retain split UTF-8.
-                    try:
-                        on_output(label, chunk)
-                    except Exception:
-                        pass  # Display failure must never interrupt a write.
-                if index == 0 and tail_marker is not None and not tail_deadline:
-                    # Include a split marker, but never rescan a large result.
-                    start = max(0, old_size - len(tail_timeout[0]) - 3)
-                    if tail_marker.search(buffers[0], start):
-                        tail_deadline.append(time.monotonic() + tail_timeout[1])
-                        if on_tail_start is not None:
-                            on_tail_start()
-                        changed.set()
+            try:
+                while True:
+                    chunk = pipe.read(min(65536, limit - len(buffers[index]) + 1))
+                    if not chunk:
+                        break
+                    if last_output is not None:
+                        last_output[index] = time.monotonic()
+                    if len(buffers[index]) + len(chunk) > limit:
+                        failed.append(ConnectorError("Lost connection to the MySQL client: %s response exceeds "
+                                                     "the %d-byte limit; "
+                                                     "the client was stopped and the outcome is unknown."
+                                                     % (label, limit)))
+                        break
+                    old_size = len(buffers[index])
+                    buffers[index].extend(chunk)
+                    if on_output is not None:
+                        # The callback must be bounded and nonblocking. It sees
+                        # bytes before decoding so callers can retain split UTF-8.
+                        try:
+                            on_output(label, chunk)
+                        except Exception:
+                            pass  # Display failure must never interrupt a write.
+                    if index == 0 and tail_marker is not None and not tail_deadline:
+                        # Include a split marker, but never rescan a large result.
+                        start = max(0, old_size - len(tail_timeout[0]) - 3)
+                        if tail_marker.search(buffers[0], start):
+                            tail_deadline.append(time.monotonic() + tail_timeout[1])
+                            if on_tail_start is not None:
+                                on_tail_start()
+                            changed.set()
+            finally:
+                # A failed close leaves client observation incomplete too.
+                pipe.close()
         except OSError:
             failed.append(ConnectorError("Lost connection to the MySQL client while reading; "
                                          "the outcome is unknown."))
@@ -240,25 +244,33 @@ def _run_bounded(argv, timeout, input=None, env=None, tail_timeout=None, on_tail
                                          "the client output was not read completely and "
                                          "the outcome is unknown."))
         finally:
-            pipe.close()
             changed.set()
 
     def send():
+        early_exit = False
         try:
-            # FileIO.write can be short (notably on Windows).
-            data = memoryview(input)
-            while data:
-                written = proc.stdin.write(data[:65536])
-                if not written:
-                    raise BrokenPipeError()
-                data = data[written:]
-        except BrokenPipeError:
-            pass  # The return code/stderr explains an early client exit.
+            try:
+                # FileIO.write can be short (notably on Windows).
+                data = memoryview(input)
+                while data:
+                    written = proc.stdin.write(data[:65536])
+                    if not written:
+                        raise BrokenPipeError()
+                    data = data[written:]
+            except BrokenPipeError:
+                # The return code/stderr explains an early client exit.
+                early_exit = True
+            finally:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    # A close-only failure cannot establish an early exit.
+                    if not early_exit:
+                        raise
         except BaseException:
             failed.append(ConnectorError("Lost connection to the MySQL client while sending SQL; "
                                          "the outcome is unknown."))
         finally:
-            proc.stdin.close()
             changed.set()
 
     try:
