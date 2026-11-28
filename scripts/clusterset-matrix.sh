@@ -7,8 +7,8 @@
 #
 # Usage:
 #   scripts/clusterset-matrix.sh up             start, configure, form ClusterSet mfcs, bootstrap Router (idempotent)
-#   scripts/clusterset-matrix.sh status         container status plus dba.getClusterSet().status({extended:1})
-#   scripts/clusterset-matrix.sh shell ['<js>'] run mysqlsh --js in mf-cs-runner (stdin if omitted or -)
+#   scripts/clusterset-matrix.sh status         container status plus dba.get_cluster_set().status({"extended": 1})
+#   scripts/clusterset-matrix.sh shell ['<py>'] run mysqlsh --py in mf-cs-runner (stdin if omitted or -)
 #   scripts/clusterset-matrix.sh down           remove mf-cs-* containers, volumes, network and lab state
 #   scripts/clusterset-matrix.sh reset          down then up
 #
@@ -22,7 +22,7 @@
 #
 # Accounts (random passwords in $CREDS_FILE, chmod 0600, never on argv):
 #   root       container root password (used only for bootstrap and readiness)
-#   mf_admin   clusterAdmin created by dba.configureInstance
+#   mf_admin   clusterAdmin created by dba.configure_instance
 #   mf_read    read-only monitoring account (SELECT, PROCESS, REPLICATION CLIENT, SHOW VIEW on *.*)
 #
 # Settings (environment):
@@ -336,8 +336,8 @@ ensure_images() {
 }
 
 # --- runner mysqlsh helpers ------------------------------------------------
-# runner_sh USER HOST: execute mysqlsh --js inside mf-cs-runner on mf-cs-net
-# with stdin JavaScript. Credentials travel strictly via the 0600 file mounted
+# runner_sh USER HOST: execute mysqlsh --py inside mf-cs-runner on mf-cs-net
+# with stdin Python. Credentials travel strictly via the 0600 file mounted
 # at /run/creds.env, never on argv or in container env.
 runner_sh() {
   local db_user="$1" db_host="$2"
@@ -357,7 +357,7 @@ runner_sh() {
       grep -v "Cannot set LC_ALL" < /tmp/err.pipe >&2 &
       err_pid=$!
       set +e
-      mysqlsh --defaults-file=/tmp/my.cnf --js --no-wizard --quiet-start=2 2> /tmp/err.pipe
+      mysqlsh --defaults-file=/tmp/my.cnf --py --no-wizard --quiet-start=2 2> /tmp/err.pipe
       rc=$?
       wait "$err_pid" || true
       exit "$rc"
@@ -365,23 +365,33 @@ runner_sh() {
 }
 
 RUNNER_PRELUDE='
-function readCred(name) {
-  var lines = os.loadTextFile("/run/creds.env").split(/\r?\n/);
-  for (var i = 0; i < lines.length; i++) {
-    var idx = lines[i].indexOf("=");
-    if (idx > 0 && lines[i].slice(0, idx) === name) {
-      return lines[i].slice(idx + 1).replace(/^['\''"]|['\''"]$/g, "");
-    }
-  }
-  throw new Error("Missing credential: " + name);
-}
-var rootPw = readCred("ROOT_PASSWORD");
-var adminPw = readCred("MF_ADMIN_PASSWORD");
-function U(h) { return {scheme: "mysql", user: "root", host: h, port: 3306, password: rootPw}; }
-function UA(h) { return {scheme: "mysql", user: "mf_admin", host: h, port: 3306, password: adminPw}; }
+def read_cred(name):
+    for line in os.load_text_file("/run/creds.env").splitlines():
+        idx = line.find("=")
+        if idx > 0 and line[:idx] == name:
+            value = line[idx + 1:]
+            if value[:1] in ("'\''", "\""):
+                value = value[1:]
+            if value[-1:] in ("'\''", "\""):
+                value = value[:-1]
+            return value
+    raise RuntimeError("Missing credential: " + name)
+
+
+root_pw = read_cred("ROOT_PASSWORD")
+admin_pw = read_cred("MF_ADMIN_PASSWORD")
+
+
+def U(h):
+    return {"scheme": "mysql", "user": "root", "host": h, "port": 3306, "password": root_pw}
+
+
+def UA(h):
+    return {"scheme": "mysql", "user": "mf_admin", "host": h, "port": 3306, "password": admin_pw}
+
 '
 
-runner_setup_js() {
+runner_setup_py() {
   local db_user="$1" db_host="$2"
   { printf '%s\n' "$RUNNER_PRELUDE"; cat; } | runner_sh "$db_user" "$db_host"
 }
@@ -472,15 +482,11 @@ ensure_spare_c1() {
   has_admin="$(rq c1 "SELECT COUNT(*) FROM mysql.user WHERE user='$MF_ADMIN_USER' AND host='%'" || echo 0)"
   if [ "$has_admin" != 1 ]; then
     log "c1: configuring spare instance with clusterAdmin $MF_ADMIN_USER"
-    runner_setup_js root mf-cs-c1 <<'JS' || die "c1: configureInstance failed"
-dba.configureInstance(U("mf-cs-c1"), {
-  clusterAdmin: "mf_admin",
-  clusterAdminPassword: adminPw,
-  restart: false
-});
-JS
+    runner_setup_py root mf-cs-c1 <<'PY' || die "c1: configure_instance failed"
+dba.configure_instance(U("mf-cs-c1"), {"clusterAdmin": "mf_admin", "clusterAdminPassword": admin_pw, "restart": False})
+PY
     ensure_read_user c1 1
-    # Clear local GTIDs on the spare instance so createReplicaCluster tests can
+    # Clear local GTIDs on the spare instance so create_replica_cluster tests can
     # also run with default recoveryMethod without hitting errant transactions.
     rootsql c1 -e "RESET BINARY LOGS AND GTIDS;" < /dev/null > /dev/null
   else
@@ -505,13 +511,14 @@ wait_cluster_online() {
 wait_clusterset_ok() {
   local p="$1" limit="${2:-120}" i ok
   for i in $(seq 1 "$limit"); do
-    ok="$(runner_setup_js "$MF_ADMIN_USER" "$(cname "$p")" <<'JS' 2> /dev/null | grep '^MFCS_OK=' | tail -1 || true
-var s = dba.getClusterSet().status({extended: 1});
-var a = s.clusters && s.clusters.csa;
-var b = s.clusters && s.clusters.csb;
-var good = !!(a && b && a.clusterRole === "PRIMARY" && b.clusterRole === "REPLICA" && a.globalStatus === "OK" && b.globalStatus === "OK");
-print("MFCS_OK=" + (good ? "1" : "0") + "\n");
-JS
+    ok="$(runner_setup_py "$MF_ADMIN_USER" "$(cname "$p")" <<'PY' 2> /dev/null | grep '^MFCS_OK=' | tail -1 || true
+s = dba.get_cluster_set().status({"extended": 1})
+clusters = s.get("clusters") or {}
+a = clusters.get("csa") or {}
+b = clusters.get("csb") or {}
+good = a.get("clusterRole") == "PRIMARY" and b.get("clusterRole") == "REPLICA" and a.get("globalStatus") == "OK" and b.get("globalStatus") == "OK"
+print("MFCS_OK=" + ("1" if good else "0"))
+PY
 )"
     [ "$ok" = "MFCS_OK=1" ] && { log "clusterset $CLUSTERSET_NAME: csa PRIMARY OK, csb REPLICA OK (${i}s)"; return 0; }
     sleep 2
@@ -523,50 +530,42 @@ JS
 clusterset_fresh_create() {
   log "configuring instances and creating ClusterSet $CLUSTERSET_NAME"
   # Configure a1 with clusterAdmin, create mf_read on a1, form csa and mfcs.
-  runner_setup_js root mf-cs-a1 <<'JS' || die "failed to configure a1"
-dba.configureInstance(U("mf-cs-a1"), {
-  clusterAdmin: "mf_admin",
-  clusterAdminPassword: adminPw,
-  restart: false
-});
-JS
+  runner_setup_py root mf-cs-a1 <<'PY' || die "failed to configure a1"
+dba.configure_instance(U("mf-cs-a1"), {"clusterAdmin": "mf_admin", "clusterAdminPassword": admin_pw, "restart": False})
+PY
   ensure_read_user a1 0
 
-  runner_setup_js "$MF_ADMIN_USER" mf-cs-a1 <<'JS' || die "failed to create cluster csa / clusterset mfcs"
-var csa = dba.createCluster("csa");
-var cs = csa.createClusterSet("mfcs");
-JS
+  runner_setup_py "$MF_ADMIN_USER" mf-cs-a1 <<'PY' || die "failed to create cluster csa / clusterset mfcs"
+csa = dba.create_cluster("csa")
+cs = csa.create_cluster_set("mfcs")
+PY
 
   # Configure a2, b1, b2 with clusterAdmin too so UA() connects before clone.
-  runner_setup_js root mf-cs-a1 <<'JS' || die "failed to configure a2/b1/b2"
-["mf-cs-a2", "mf-cs-b1", "mf-cs-b2"].forEach(function (h) {
-  dba.configureInstance(U(h), {
-    clusterAdmin: "mf_admin",
-    clusterAdminPassword: adminPw,
-    restart: false
-  });
-});
-JS
+  runner_setup_py root mf-cs-a1 <<'PY' || die "failed to configure a2/b1/b2"
+for h in ["mf-cs-a2", "mf-cs-b1", "mf-cs-b2"]:
+    dba.configure_instance(U(h), {"clusterAdmin": "mf_admin", "clusterAdminPassword": admin_pw, "restart": False})
+
+PY
 
   log "csa: adding mf-cs-a2 (clone)"
-  runner_setup_js "$MF_ADMIN_USER" mf-cs-a1 <<'JS' || die "failed to add mf-cs-a2 to csa"
-var csa = dba.getCluster("csa");
-csa.addInstance(UA("mf-cs-a2"), {recoveryMethod: "clone"});
-JS
+  runner_setup_py "$MF_ADMIN_USER" mf-cs-a1 <<'PY' || die "failed to add mf-cs-a2 to csa"
+csa = dba.get_cluster("csa")
+csa.add_instance(UA("mf-cs-a2"), {"recoveryMethod": "clone"})
+PY
   wait_cluster_online "$PRIMARY_CLUSTER" "a1 a2" 2 180 || die "csa members not ONLINE"
 
   log "csb: creating replica cluster on mf-cs-b1 (clone)"
-  runner_setup_js "$MF_ADMIN_USER" mf-cs-a1 <<'JS' || die "failed to create replica cluster csb"
-var cs = dba.getClusterSet();
-cs.createReplicaCluster("mf-cs-b1:3306", "csb", {recoveryMethod: "clone"});
-JS
+  runner_setup_py "$MF_ADMIN_USER" mf-cs-a1 <<'PY' || die "failed to create replica cluster csb"
+cs = dba.get_cluster_set()
+cs.create_replica_cluster("mf-cs-b1:3306", "csb", {"recoveryMethod": "clone"})
+PY
   wait_cluster_online "$REPLICA_CLUSTER" "b1" 1 180 || die "csb primary mf-cs-b1 not ONLINE"
 
   log "csb: adding mf-cs-b2 (clone)"
-  runner_setup_js "$MF_ADMIN_USER" mf-cs-b1 <<'JS' || die "failed to add mf-cs-b2 to csb"
-var csb = dba.getCluster("csb");
-csb.addInstance(UA("mf-cs-b2"), {recoveryMethod: "clone"});
-JS
+  runner_setup_py "$MF_ADMIN_USER" mf-cs-b1 <<'PY' || die "failed to add mf-cs-b2 to csb"
+csb = dba.get_cluster("csb")
+csb.add_instance(UA("mf-cs-b2"), {"recoveryMethod": "clone"})
+PY
   wait_cluster_online "$REPLICA_CLUSTER" "b1 b2" 2 180 || die "csb members not ONLINE"
 
   ensure_spare_c1
@@ -578,51 +577,56 @@ clusterset_reconcile() {
   pa="$(cluster_primary_for a1 a2 || true)"
   if [ -z "$pa" ]; then
     log "csa: no member ONLINE; rebooting from complete outage"
-    runner_setup_js "$MF_ADMIN_USER" mf-cs-a1 <<'JS' || die "csa: rebootClusterFromCompleteOutage failed"
-dba.rebootClusterFromCompleteOutage("csa");
-JS
+    runner_setup_py "$MF_ADMIN_USER" mf-cs-a1 <<'PY' || die "csa: reboot_cluster_from_complete_outage failed"
+dba.reboot_cluster_from_complete_outage("csa")
+PY
     pa="$(cluster_primary_for a1 a2)" || die "csa: no primary after reboot"
   fi
-  runner_setup_js "$MF_ADMIN_USER" "$(cname "$pa")" <<'JS' || log "WARN csa: member reconcile reported an error (checked below)"
-var c = dba.getCluster();
-var topo = c.status().defaultReplicaSet.topology;
-["mf-cs-a1", "mf-cs-a2"].forEach(function (h) {
-  var m = topo[h + ":3306"];
-  if (!m) { c.addInstance(UA(h), {recoveryMethod: "clone"}); }
-  else if (m.status !== "ONLINE") { c.rejoinInstance(UA(h)); }
-});
-JS
+  runner_setup_py "$MF_ADMIN_USER" "$(cname "$pa")" <<'PY' || log "WARN csa: member reconcile reported an error (checked below)"
+c = dba.get_cluster()
+topo = c.status()["defaultReplicaSet"]["topology"]
+for h in ["mf-cs-a1", "mf-cs-a2"]:
+    m = topo.get(h + ":3306")
+    if m is None:
+        c.add_instance(UA(h), {"recoveryMethod": "clone"})
+    elif m.get("status") != "ONLINE":
+        c.rejoin_instance(UA(h))
+
+PY
   wait_cluster_online "$PRIMARY_CLUSTER" "a1 a2" 2 180 || die "csa: members not ONLINE"
 
   # Ensure replica cluster csb has quorum and all members ONLINE.
   pb="$(cluster_primary_for b1 b2 || true)"
   if [ -z "$pb" ]; then
     log "csb: no member ONLINE; rebooting from complete outage"
-    runner_setup_js "$MF_ADMIN_USER" mf-cs-b1 <<'JS' || die "csb: rebootClusterFromCompleteOutage failed"
-dba.rebootClusterFromCompleteOutage("csb");
-JS
+    runner_setup_py "$MF_ADMIN_USER" mf-cs-b1 <<'PY' || die "csb: reboot_cluster_from_complete_outage failed"
+dba.reboot_cluster_from_complete_outage("csb")
+PY
     pb="$(cluster_primary_for b1 b2)" || die "csb: no primary after reboot"
   fi
-  runner_setup_js "$MF_ADMIN_USER" "$(cname "$pb")" <<'JS' || log "WARN csb: member reconcile reported an error (checked below)"
-var c = dba.getCluster();
-var topo = c.status().defaultReplicaSet.topology;
-["mf-cs-b1", "mf-cs-b2"].forEach(function (h) {
-  var m = topo[h + ":3306"];
-  if (!m) { c.addInstance(UA(h), {recoveryMethod: "clone"}); }
-  else if (m.status !== "ONLINE") { c.rejoinInstance(UA(h)); }
-});
-JS
+  runner_setup_py "$MF_ADMIN_USER" "$(cname "$pb")" <<'PY' || log "WARN csb: member reconcile reported an error (checked below)"
+c = dba.get_cluster()
+topo = c.status()["defaultReplicaSet"]["topology"]
+for h in ["mf-cs-b1", "mf-cs-b2"]:
+    m = topo.get(h + ":3306")
+    if m is None:
+        c.add_instance(UA(h), {"recoveryMethod": "clone"})
+    elif m.get("status") != "ONLINE":
+        c.rejoin_instance(UA(h))
+
+PY
   wait_cluster_online "$REPLICA_CLUSTER" "b1 b2" 2 180 || die "csb: members not ONLINE"
 
   # Ensure csb is rejoined in ClusterSet if it became invalidated.
   pa="$(cluster_primary_for a1 a2)" || die "csa: no primary"
-  runner_setup_js "$MF_ADMIN_USER" "$(cname "$pa")" <<'JS' || log "WARN csb: ClusterSet rejoin check reported an error (checked below)"
-var cs = dba.getClusterSet();
-var st = cs.status({extended: 1});
-if (st.clusters && st.clusters.csb && st.clusters.csb.status === "INVALIDATED") {
-  cs.rejoinCluster("csb");
-}
-JS
+  runner_setup_py "$MF_ADMIN_USER" "$(cname "$pa")" <<'PY' || log "WARN csb: ClusterSet rejoin check reported an error (checked below)"
+cs = dba.get_cluster_set()
+st = cs.status({"extended": 1})
+csb_info = (st.get("clusters") or {}).get("csb") or {}
+if csb_info.get("status") == "INVALIDATED":
+    cs.rejoin_cluster("csb")
+
+PY
 
   ensure_spare_c1
 }
@@ -766,18 +770,20 @@ cmd_status() {
     echo "ClusterSet status: unavailable (no running cluster member)"
     return 1
   fi
-  echo "ClusterSet status (dba.getClusterSet().status({extended:1}) and listRouters() via $(cname "$p")):"
-  runner_sh "$MF_ADMIN_USER" "$(cname "$p")" <<'JS'
-var cs = dba.getClusterSet();
-print(JSON.stringify(cs.status({extended: 1}), null, 2) + "\n");
-print("ClusterSet routers (dba.getClusterSet().listRouters()):\n");
-print(JSON.stringify(cs.listRouters(), null, 2) + "\n");
-JS
+  echo "ClusterSet status (dba.get_cluster_set().status({\"extended\": 1}) and list_routers() via $(cname "$p")):"
+  runner_sh "$MF_ADMIN_USER" "$(cname "$p")" <<'PY'
+import json
+
+cs = dba.get_cluster_set()
+print(json.dumps(cs.status({"extended": 1}), indent=2))
+print("ClusterSet routers (dba.get_cluster_set().list_routers()):")
+print(json.dumps(cs.list_routers(), indent=2))
+PY
 }
 
 cmd_shell() {
   load_creds
-  local target="" js="" has_arg=0
+  local target="" py="" has_arg=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --target)
@@ -790,12 +796,12 @@ cmd_shell() {
         break
         ;;
       -*)
-        [ "$1" = "-" ] && { has_arg=1; js="-"; shift; break; }
-        die "unknown option '$1' (expected: shell [--target NODE] '<js>')"
+        [ "$1" = "-" ] && { has_arg=1; py="-"; shift; break; }
+        die "unknown option '$1' (expected: shell [--target NODE] '<py>')"
         ;;
       *)
         if [ "$has_arg" = 0 ]; then
-          js="$1"
+          py="$1"
           has_arg=1
           shift
         else
@@ -805,7 +811,7 @@ cmd_shell() {
     esac
   done
   if [ "$#" -gt 0 ] && [ "$has_arg" = 0 ]; then
-    js="$1"
+    py="$1"
     has_arg=1
   fi
 
@@ -822,8 +828,8 @@ cmd_shell() {
     host="$(cname "$p")"
   fi
 
-  if [ "$has_arg" = 1 ] && [ "$js" != "-" ]; then
-    printf '%s\n' "$js" | runner_sh "$MF_ADMIN_USER" "$host"
+  if [ "$has_arg" = 1 ] && [ "$py" != "-" ]; then
+    printf '%s\n' "$py" | runner_sh "$MF_ADMIN_USER" "$host"
   else
     runner_sh "$MF_ADMIN_USER" "$host"
   fi

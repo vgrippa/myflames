@@ -222,14 +222,17 @@ class ConfigurationTransportTests(unittest.TestCase):
                 progress = reviewed_writes.Progress(1)
 
                 def run(argv, timeout, **options):
-                    for offset in range(0, len(raw), 3):
-                        options["on_output"]("stdout", raw[offset:offset + 3])
-                    return subprocess.CompletedProcess(argv, 0, raw, b"")
+                    token = options["env"][cluster_shell.GUARD_OK_ENV].encode("ascii")
+                    stream = token + b"\n" + raw
+                    for offset in range(0, len(stream), 3):
+                        options["on_output"]("stdout", stream[offset:offset + 3])
+                    return subprocess.CompletedProcess(argv, 0, stream, b"")
 
                 with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
                         mock.patch("myflames.connector._run_bounded", side_effect=run):
                     writer = cluster_shell.ShellWriter(conn, SHELL, progress=progress)
                     output = writer.run_write(
+                        cluster_shell._GUARD_ACK_EXPR + "\n"
                         'print("MYFLAMES_CONFIG=" + __import__("json").dumps('
                         'dba.check_instance_configuration(), allow_nan=False))')
                 self.assertIs(output.configuration_ok, True)

@@ -1044,7 +1044,7 @@ class ShellEnvAndArgvHardeningTests(unittest.TestCase):
 
 
 class DeveloperReferenceScopeTests(unittest.TestCase):
-    """Item 6: DEVELOPER_REFERENCE scopes Python-mode MySQL Shell to server lifecycle."""
+    """DEVELOPER_REFERENCE records Python-mode MySQL Shell for lifecycle and Cluster."""
 
     def test_developer_reference_scopes_python_mode_and_leaves_cluster_js_intact(self):
         ref = (Path(__file__).resolve().parent.parent / 'docs' / 'DEVELOPER_REFERENCE.md').read_text(encoding='utf-8')
@@ -1061,7 +1061,7 @@ class DeveloperReferenceScopeTests(unittest.TestCase):
 
         cluster_idx = ref.index('`cluster_shell.ShellWriter` sends the reviewed script')
         cluster_block = ref[cluster_idx:cluster_idx + 200]
-        self.assertIn('mysqlsh --js --no-wizard --quiet-start=2', cluster_block)
+        self.assertIn('mysqlsh --py --no-wizard --quiet-start=2', cluster_block)
 
 
 if __name__ == '__main__':

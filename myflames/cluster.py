@@ -5659,7 +5659,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                         description="MySQL Shell synchronizes %s with %s, promotes it and repoints replica channels; "
                                     "writes wait during the switch. Routers targeting primary follow the new primary "
                                     "after refreshing; named targets and routing guidelines can route elsewhere." % (name, old),
-                        undo="dba.getClusterSet().setPrimaryCluster(%s);" % _py(old))
+                        undo="In MySQL Shell Python mode (\\py): dba.get_cluster_set().set_primary_cluster(%s)" % _py(old))
         else:
             # mysql-shell/modules/adminapi/mod_dba_cluster_set.cc:689-701: the isolated old
             # primary and its Routers can continue from an obsolete view.
@@ -5824,7 +5824,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
         "Read the ClusterSet view_id, roles and invalidation flags on the current primary.",
         "Read Group Replication, clusterset_replication source/receiver/applier and super_read_only on every reachable cluster primary.",
         "Name every member that could not be read; a Shell success message does not verify those servers.",
-        "Use dba.getClusterSet().status() for the Shell view and compare it with the direct SQL reads.",
+        "Use dba.get_cluster_set().status() in MySQL Shell Python mode (\\py) for the Shell view and compare it with the direct SQL reads.",
     ]
     if base == "dissolve_clusterset":
         plan["checks"].append("On every reachable instance, check metadata removal, Group Replication, both managed "
@@ -5864,7 +5864,8 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
         plan["facts"] += [["New primary", "%s (%s)" % (name, address)],
                           ["Current primary", primary.get("name") if primary else "None"]]
         if primary and _ADDRESS.fullmatch(primary.get("address") or ""):
-            plan["undo"] = ("dba.getCluster().setPrimaryInstance(%s); makes %s the primary again."
+            plan["undo"] = ("In MySQL Shell Python mode (\\py), dba.get_cluster().set_primary_instance(%s) "
+                            "makes %s the primary again."
                             % (_py(primary.get("address")), primary.get("name")))
         else:
             plan["undo"] = "Make the previous primary the primary again."
@@ -5892,8 +5893,8 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
             plan["warnings"].append("Clients that write must be able to reach every member: MySQL Router sends "
                                     "writes to all of them in multi-primary mode.")
         plan["typed_guard"] = cluster if _CLUSTER_NAME.fullmatch(cluster) else (local.get("name") if local else None)
-        plan["undo"] = "dba.getCluster().%s();" % ("switchToSinglePrimaryMode" if multi else
-                                                   "switchToMultiPrimaryMode")
+        plan["undo"] = "In MySQL Shell Python mode (\\py): dba.get_cluster().%s()" % (
+            "switch_to_single_primary_mode" if multi else "switch_to_multi_primary_mode")
     elif base == "rejoin_instance":
         address = member.get("address")
         uuid = member.get("uuid")
@@ -5916,10 +5917,11 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
         plan["warnings"].append("Find out why %s left the group (its error log) before you rejoin it: MySQL Shell "
                                 "refuses an instance with transactions the cluster does not have." % name)
         plan["warnings"].append("When the transactions this instance misses are no longer in any member's binary "
-                                "logs, MySQL Shell refuses and nothing changes. Run cluster.rejoinInstance(%s, "
-                                '{recoveryMethod: "clone"}) in MySQL Shell then.' % _py(address))
+                                "logs, MySQL Shell refuses and nothing changes. Run dba.get_cluster().rejoin_instance(%s, "
+                                '{"recoveryMethod": "clone"}) in MySQL Shell Python mode (\\py) then.' % _py(address))
         plan["typed_guard"] = name
-        plan["undo"] = "dba.getCluster().removeInstance(%s); or STOP GROUP_REPLICATION on it." % _py(address)
+        plan["undo"] = ("In MySQL Shell Python mode (\\py): dba.get_cluster().remove_instance(%s), "
+                        "or STOP GROUP_REPLICATION on it." % _py(address))
     # Reuse the checked object; another dba.get_* call would open unchecked
     # sessions. The derived guard is shown and bound by reviewed_writes.
     plan["statements"] = [statement.replace("dba.get_cluster_set()", "myflames_cluster_set").replace(

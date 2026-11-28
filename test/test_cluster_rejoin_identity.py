@@ -34,11 +34,14 @@ class RejoinIdentityTests(unittest.TestCase):
         def credentials(options, tool):
             yield ["/fixture/mysqlsh", "--defaults-file=/fixture/private.cnf"], {}
 
+        def run_shell(argv, timeout, **kwargs):
+            token = kwargs["env"][cluster_shell.GUARD_OK_ENV].encode("ascii")
+            return subprocess.CompletedProcess(argv, 0, token + b"\nok\n", b"")
+
         with mock.patch("myflames.connector.MySQLConnection", return_value=self.target) as opened, \
                 mock.patch("myflames.lifecycle._credentials", side_effect=credentials) as credential_file, \
                 mock.patch("myflames.connector.checked_shell_program", return_value="/fixture/mysqlsh"), \
-                mock.patch("myflames.connector._run_bounded", return_value=
-                           subprocess.CompletedProcess([], 0, b"ok\n", b"")) as shell:
+                mock.patch("myflames.connector._run_bounded", side_effect=run_shell) as shell:
             yield opened, credential_file, shell
 
     def apply(self):
@@ -129,7 +132,8 @@ class RejoinIdentityTests(unittest.TestCase):
                        {"address": "victim:3306'; do_write() #", "server_uuid": self.member["uuid"]},
                        {"address": "victim:3306", "server_uuid": self.member["uuid"], "password": "injected"}):
             with self.subTest(target=target):
-                script = "r'myflames:instance %s'; print('never')" % json.dumps(target)
+                script = "r'myflames:instance %s'; %s\nprint('never')" % (
+                    json.dumps(target), cluster_shell._GUARD_ACK_EXPR)
                 with self.transports() as (opened, credentials, shell), \
                         self.assertRaises(reviewed_writes.Refusal):
                     cluster_shell.ShellWriter(self.source, fixtures.SHELL).run_write(script)

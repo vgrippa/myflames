@@ -233,6 +233,12 @@ def _run_bounded(argv, timeout, input=None, env=None, tail_timeout=None, on_tail
         except OSError:
             failed.append(ConnectorError("Lost connection to the MySQL client while reading; "
                                          "the outcome is unknown."))
+        except BaseException:
+            # A dead reader cannot prove that the client's output is complete,
+            # even when the client itself has already exited successfully.
+            failed.append(ConnectorError("Lost connection to the MySQL client while reading; "
+                                         "the client output was not read completely and "
+                                         "the outcome is unknown."))
         finally:
             pipe.close()
             changed.set()
@@ -248,7 +254,7 @@ def _run_bounded(argv, timeout, input=None, env=None, tail_timeout=None, on_tail
                 data = data[written:]
         except BrokenPipeError:
             pass  # The return code/stderr explains an early client exit.
-        except OSError:
+        except BaseException:
             failed.append(ConnectorError("Lost connection to the MySQL client while sending SQL; "
                                          "the outcome is unknown."))
         finally:
@@ -304,8 +310,8 @@ def _run_bounded(argv, timeout, input=None, env=None, tail_timeout=None, on_tail
                     break
             changed.wait(min(remaining, 0.05))
         if failed:
-            # A reader can record an overflow after the last loop check and
-            # then finish; truncated output is never a normal completion.
+            # A reader or sender can fail after the last loop check and then
+            # finish; incomplete client I/O is never a normal completion.
             raise failed[0]
         result = subprocess.CompletedProcess(argv, proc.returncode, bytes(buffers[0]), bytes(buffers[1]))
         return result
