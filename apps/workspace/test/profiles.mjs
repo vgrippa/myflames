@@ -1,5 +1,5 @@
 import { connectionAction, connectionRow } from "./connection-helpers.mjs";
-import { chooseView, openConnectionPicker } from "./chrome-helpers.mjs";
+import { chooseView, killReviewed, openConnectionPicker } from "./chrome-helpers.mjs";
 // Remembered connection passwords, managed in Home's Connections section,
 // and each connection's write safety: Type (Production by default,
 // Development) and Read-only, the strip and the picker's type dot; an
@@ -688,6 +688,7 @@ try {
   await page.waitForSelector("dialog.kill-dialog[open]");
   items = items.map((p) => (p.name === "Dev box" ? { ...p, type: "development" } : p));
   const lists = (seen["/api/profiles/list"] || []).length;
+  await killReviewed(page);
   await page.click(".sheet-actions .danger-solid");
   await page.waitForSelector(".server-view[data-view=sessions] .kill-result");
   assert.ok(seen["/api/profiles/list"].length > lists, "the policy is read again right before sending");
@@ -704,6 +705,7 @@ try {
   await page.click('.server-view[data-view=sessions] tbody tr[data-session="93"]');
   await page.click(kill);
   await page.waitForSelector("dialog.kill-dialog[open]");
+  await killReviewed(page);
   await page.click(".sheet-actions .danger-solid");
   await page.waitForSelector(".server-view[data-view=sessions] .kill-result.killed:not([data-refreshing])");
   assert.equal(seen["/api/live/kill"].length, 1);

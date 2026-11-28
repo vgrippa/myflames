@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { killReviewed } from "./chrome-helpers.mjs";
 import { assertPrivilege, privilegeAnswer, load, open, pause, SERVER_GROUPS, WORKLOAD_GROUPS } from "./perf-harness.mjs";
 
 const active = await load("sessions-mysql-8.4-active.json");
@@ -357,6 +358,7 @@ try {
   await page.click('.view-inspector [aria-label="Kill: connection 93"]');
   await page.waitForSelector("dialog.kill-dialog[open]");
   state.queue.push({ status: 200, body: killFreed });
+  await killReviewed(page);
   await page.click(".sheet-actions .danger-solid");
   await page.waitForSelector(`${view} .kill-result.killed:not([data-refreshing])`);
   const sent = state.other.find((o) => o.path === "/api/live/kill").body;
@@ -480,7 +482,7 @@ try {
   const readsBefore = state.seen.length;
   // Progress, then the answer at once, then the list read again.
   state.delay = 400;
-  await page.waitForFunction(() => !document.querySelector("dialog.kill-dialog .danger-solid")?.disabled);
+  await killReviewed(page);
   await page.click("dialog.kill-dialog .danger-solid");
   await page.waitForSelector(`${view} .kill-result[data-refreshing=true]`);
   assert.match(await text(`${view} .kill-result`), /^Done\. Ended connection 93/);
@@ -509,6 +511,7 @@ try {
   hiddenWaiter.filters.min_seconds = 60;
   delete hiddenWaiter.blocking_edges;
   state.fallback = { status: 200, body: hiddenWaiter };
+  await killReviewed(page);
   await page.click(".sheet-actions .danger-solid");
   await page.waitForSelector(`${view} .kill-result.killed:not([data-refreshing])`);
   assert.match(await text(`${view} .kill-result`), /Connection 94: this read cannot show whether it still waits\./);
@@ -536,6 +539,7 @@ try {
   Object.assign(rollingSession, { command: "Killed", state: "Rolling back" });
   Object.assign(rollingSession.trx, { state: "ROLLING BACK", rows_modified: 120 });
   state.fallback = { status: 200, body: rollingBack };
+  await killReviewed(page);
   await page.click(".sheet-actions .danger-solid");
   await page.waitForSelector(`${view} .kill-result.killed:not([data-refreshing])`);
   assert.equal(await text(`${view} .kill-result .kill-state.warn`), "Rolling back: about 120 changes left to undo.");
@@ -580,6 +584,7 @@ try {
   state.queue.push({ status: 200, body: rollingBack, wait: heldFirstReport });
   state.fallback = { status: 200, body: rollingBack };
   const firstReportStarted = page.waitForRequest((r) => new URL(r.url()).pathname === "/api/live/sessions");
+  await killReviewed(page);
   await page.click(".sheet-actions .danger-solid");
   await firstReportStarted;
   await page.waitForSelector(`${view} .kill-result[data-refreshing=true]`);
@@ -613,6 +618,7 @@ try {
     const next = structuredClone(prepared ? killable : goneAndFreed);
     next.sessions = next.sessions.filter((s) => s.id !== 93);
     state.fallback = { status: 200, body: next };
+    await killReviewed(page);
     await page.click(".sheet-actions .danger-solid");
     await page.waitForSelector(`${view} .kill-result.killed:not([data-refreshing])`);
     if (prepared) {
@@ -950,6 +956,9 @@ try {
   assert.equal(hostEnableFocus.isAnchor, false, "S-F1: focus never moves onto the newly enabled anchor");
   await assertPrivilege(page, gatedKill, "allowed");
   await page.click(gatedKill); await page.waitForSelector("dialog.kill-dialog[open]");
+  // Until the review is in, "Preparing the action for review." is the reason
+  // the confirm gives, not the denial asserted below.
+  await killReviewed(page);
   const gatedConfirm = "dialog.kill-dialog .sheet-actions button:last-of-type";
   await h.setPrivileges({ kill: privilegeAnswer("denied", "SYSTEM_USER", { grant_sql: systemUserGrant }) });
   await assertPrivilege(page, gatedConfirm, "denied", "SYSTEM_USER");

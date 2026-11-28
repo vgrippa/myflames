@@ -1,6 +1,6 @@
 // Feedback audit, part C: the reviewed SQL runner (Optimize), local exports,
 // Library delete with its sheet, Plans Compare, and the Processlist scope.
-import { chooseView } from "./chrome-helpers.mjs";
+import { chooseView, killReviewed } from "./chrome-helpers.mjs";
 import { editorRun, editorSession, pause, waitVisible } from "./feedback-audit-lib.mjs";
 import { goPlace } from "./feedback-audit-scenarios.mjs";
 import { load } from "./feedback-audit-lib.mjs";
@@ -149,7 +149,7 @@ export const SCENARIOS_C = [
       await goPlace(page, "workload"); await chooseView(page, "sessions"); await pause(900);
       await page.locator('tr[data-session="94"] td:nth-child(3)').click(); await pause(500);
       await page.click('button[aria-label="Kill: connection 94"]');
-      await page.waitForSelector("dialog.kill-dialog[open]");
+      await killReviewed(page);
       await confirmButton("dialog.kill-dialog[open]")(page);
       ctx.modes["/api/live/sessions"] = "hang";
     },

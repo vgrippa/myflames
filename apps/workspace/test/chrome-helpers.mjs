@@ -52,6 +52,25 @@ export async function chooseView(page, kind) {
   await page.locator(`#server-nav-${kind}`).click();
   await page.waitForSelector(`.server-view[data-view="${kind}"]`, { visible: true });
 }
+/**
+ * Wait until the open Kill sheet shows the reviewed statement for the mode
+ * chosen now. Until /api/live/kill/prepare answers (and again after a switch
+ * between Kill query and Kill connection), the confirm button is only
+ * aria-disabled with the reason "Preparing the action for review.": a click
+ * opens that reason and sends nothing, and neither page.click nor a locator
+ * click (which checks the disabled attribute only) waits for it. Call this
+ * right before confirming a Kill, or before asserting the confirm's reason.
+ */
+export async function killReviewed(page, dialog = 'dialog.kill-dialog[open]') {
+  await page.waitForFunction((scope) => {
+    const sheet = document.querySelector(scope);
+    const label = [...(sheet?.querySelectorAll('.lock-sql-label') || [])].find((e) => e.textContent === 'Statement to send');
+    const statement = label?.parentElement?.querySelector('code')?.textContent || '';
+    const mode = sheet?.querySelector('input[name="kill-mode"]:checked')?.value || 'connection';
+    return new RegExp(`\\bKILL ${mode === 'query' ? 'QUERY' : 'CONNECTION'} \\d+\\b`).test(statement);
+  }, {}, dialog);
+}
+
 /** The Server or Workload view on screen ("" when none is). */
 export const currentView = (page) => page.evaluate(() =>
   [...document.querySelectorAll('.server-place .server-view')].find((v) => v.offsetParent !== null)?.dataset.view || '');
