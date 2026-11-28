@@ -366,7 +366,7 @@ runner_sh() {
 
 RUNNER_PRELUDE='
 def read_cred(name):
-    for line in os.load_text_file("/run/creds.env").splitlines():
+    for line in open("/run/creds.env").read().splitlines():
         idx = line.find("=")
         if idx > 0 and line[:idx] == name:
             value = line[idx + 1:]
