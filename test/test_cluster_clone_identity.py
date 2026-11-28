@@ -139,7 +139,9 @@ sys.exit(exit_code)
             self.assertNotIn(self.password, options["input"].decode("utf-8"))
             proc = subprocess.run([sys.executable, "-c", harness], input=options["input"], env=options["env"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-            traces.append(json.loads(proc.stdout.decode("utf-8")))
+            # A passed guard prints its per-run value before the harness JSON,
+            # which is always the last line.
+            traces.append(json.loads(proc.stdout.decode("utf-8").splitlines()[-1]))
             return proc
 
         after = mock.Mock(return_value={})
