@@ -1159,7 +1159,7 @@ def find_statement(conn, digest, schema=None):
     ``top-1.0`` fields. Raises ValueError when nothing or more than one
     digest matches.
     """
-    if not isinstance(digest, str) or not re.match(r"^[0-9a-fA-F]{8,64}$", digest):
+    if not isinstance(digest, str) or not re.match(r"\A[0-9a-fA-F]{8,64}\Z", digest):
         raise ValueError("Pass a statement digest: 8 to 64 hexadecimal characters "
                          "(myflames top --json lists them).")
     digest = digest.lower()
@@ -1330,7 +1330,7 @@ def digest_histogram(conn, schema, digest):
     histogram, and a MySQL without the table answers ``available`` False with
     the reason, so the workspace omits the section.
     """
-    if not isinstance(digest, str) or not re.match(r"^[0-9a-fA-F]{32,64}$", digest):
+    if not isinstance(digest, str) or not re.match(r"\A[0-9a-fA-F]{32,64}\Z", digest):
         raise ValueError("Pass a full statement digest: 32 to 64 hexadecimal characters.")
     if schema is not None and (not isinstance(schema, str) or not schema or len(schema) > 64
                                or "\x00" in schema):

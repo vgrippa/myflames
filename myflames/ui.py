@@ -787,10 +787,18 @@ def _table_columns_response(payload, workspace=None):
         return {"schema": schema, "table": table, "columns": cols}
 
 
-def _declined_response(payload, store):
-    """Record that the person cancelled a write's confirmation sheet: nothing
-    was sent. The statements are the ones the sheet showed (redacted)."""
+def _review_revoke_response(payload, workspace):
+    """Abandon a review without reading profiles or writing an audit row."""
+    return {"revoked": _review_tokens(workspace).revoke(payload.get("review_token"))}
+
+
+def _declined_response(payload, store, review_tokens=None):
+    """Cancel a confirmation and record its reviewed statements (redacted)."""
+    token = payload.get("review_token")
+    revoked = review_tokens.revoke(token) if review_tokens is not None else False
     from . import dbops
+    if "declined" in payload and not isinstance(payload["declined"], bool):
+        raise ValueError("declined must be a boolean.")
     operation, statements = payload.get("operation"), payload.get("statements")
     if not isinstance(operation, str) or not 0 < len(operation) <= 100:
         raise ValueError("Name the operation that was declined.")
@@ -800,6 +808,18 @@ def _declined_response(payload, store):
     target = payload.get("target")
     if target is not None and not isinstance(target, dict):
         raise ValueError("target must be an object.")
+    if target is not None:
+        # Check containers iteratively before JSON encoding or recursive audit
+        # redaction, so deeply nested input produces a validation error.
+        pending = [(target, 1)]
+        while pending:
+            value, depth = pending.pop()
+            if depth > 32:
+                raise ValueError("target must not be nested more than 32 levels.")
+            children = value.values() if isinstance(value, dict) else value
+            pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+        if len(json.dumps(target, ensure_ascii=False, allow_nan=False)) > 20000:
+            raise ValueError("target JSON must not exceed 20,000 characters.")
     connection = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
     safety = dbops.connection_safety(_request_profile(connection, store), connection)
     password = connection.get("password") if isinstance(connection.get("password"), str) else None
@@ -808,22 +828,25 @@ def _declined_response(payload, store):
     reason = payload.get("reason")
     refusals = {"policy_changed": "The connection or its write policy changed after the review; nothing was sent.",
                 "policy_unknown": "The saved connections could not be read before sending; nothing was sent."}
-    if reason is not None and reason not in refusals:
+    if reason is not None and (not isinstance(reason, str) or reason not in refusals):
         raise ValueError("reason must be policy_changed or policy_unknown.")
     status = "refused" if reason else "declined"
+    message = refusals[reason] if reason else "Cancelled in the confirmation; nothing was sent."
+    if not reason and isinstance(token, str) and 0 < len(token) <= 128 and not revoked:
+        message = ("Cancelled. This review had already been used or had expired, "
+                   "so check the change's result before retrying.")
     audit_id = dbops.record_outcome(store, operation, statements, "ui", status, outcome=reason or "declined",
-                                    message=refusals[reason] if reason else
-                                    "Cancelled in the confirmation; nothing was sent.",
+                                    message=message,
                                     connection={k: connection.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")},
                                     safety=safety, target=target, password=password)
-    return {"audit_id": audit_id, "status": status}
+    return {"audit_id": audit_id, "status": status, "message": message}
 
 
-def _audit_response(path, payload, store):
+def _audit_response(path, payload, store, workspace=None):
     """The audit trail of server writes (dbops.py): list, export, settings, declined."""
     from . import dbops
     if path == "/api/audit/declined":
-        return _declined_response(payload, store)
+        return _declined_response(payload, store, _review_tokens(workspace) if workspace is not None else None)
     since, server = payload.get("since_days"), payload.get("server") or None
     status = payload.get("status") or None
     if path == "/api/audit/object":
@@ -2344,22 +2367,46 @@ def _variable_policy(name, mode, connection, store):
 
 def _variable_response(path, payload, workspace):
     """Server variables (variables.py): read one, plan a change (reads only),
-    or apply one confirmed change. Every request opens one connection."""
-    from . import dbops, variables
+    or apply one confirmed change."""
+    from . import variables
     from .live import connection_options
-    from .connector import MySQLConnection
     if path == "/api/live/variable/apply":
         return _variable_apply(payload, workspace)
+    if path == "/api/live/variable/plan":
+        return _variable_plan(payload, workspace)
     name = variables.check_name(payload.get("name"))
-    mode = variables.check_mode(payload.get("mode", "global")) if path == "/api/live/variable/plan" else None
-    if mode and mode != "reset_persist" and "value" not in payload:
+    options = connection_options(payload.get("connection"))
+    options["query_timeout"] = 30
+    try:
+        with _group_guarded_connection(options, payload.get("connection"), workspace.store) as conn:
+            return variables.read_variable(conn, name)
+    except (ValueError, ConnectorError) as exc:
+        _reraise_redacted(exc, options.get("password"))
+
+
+_SECRET_SESSION_REASON = (
+    "myflames does not put secret values in a Query tab, which is saved on this computer. "
+    "Run SET SESSION in your own client.")
+
+
+def _variable_plan(payload, workspace):
+    """Plan a workspace change, refusing secret SQL before a Query tab handoff."""
+    from . import dbops, variables
+    from .live import connection_options
+    name = variables.check_name(payload.get("name"))
+    mode = variables.check_mode(payload.get("mode", "global"))
+    if mode == "session" and dbops.sensitive(name):
+        # The workspace saves Query tabs. The CLI and direct apply use their
+        # own connections, so this restriction belongs only at this boundary.
+        return {"schema_version": variables.PLAN_SCHEMA, "name": name, "mode": mode,
+                "sensitive": True, "status": "refused", "statement": None, "expect": None,
+                "problems": [{"code": "mode_unavailable", "message": _SECRET_SESSION_REASON}]}
+    if mode != "reset_persist" and "value" not in payload:
         raise ValueError("Send the new value for %s (JSON null means SQL NULL)." % name)
     options = connection_options(payload.get("connection"))
     options["query_timeout"] = 30
     try:
         with _group_guarded_connection(options, payload.get("connection"), workspace.store) as conn:
-            if path == "/api/live/variable":
-                return variables.read_variable(conn, name)
             plan = variables.plan_change(conn, name, payload.get("value"), mode)
     except (ValueError, ConnectorError) as exc:
         _reraise_redacted(exc, options.get("password"))
@@ -2384,9 +2431,24 @@ def _variable_apply(payload, workspace):
     confirmed: true); on a read-only connection nothing is opened. Only then
     is the saved password filled. The change is re-planned from a fresh read
     and refused unless it matches ``expect``. Every attempt is audited."""
+    if "declined" in payload and payload["declined"] is not False:
+        # Even a malformed cancellation must drop every supplied credential
+        # before validation, policy lookup or a locked store can interrupt it.
+        expect = payload.get("expect")
+        tokens = (expect.get("review_token") if isinstance(expect, dict) else None,
+                  payload.get("review_token"))
+        seen = set()
+        missing_review = False
+        for token in tokens:
+            if isinstance(token, str) and 0 < len(token) <= 128 and token not in seen:
+                seen.add(token)
+                revoked = _review_tokens(workspace).revoke(token)
+                missing_review = missing_review or not revoked
     from . import dbops, param_compare, variables
     from .live import connection_options
     from .connector import MySQLConnection
+    if "declined" in payload and not isinstance(payload["declined"], bool):
+        raise ValueError("declined must be a boolean.")
     name = variables.check_name(payload.get("name"))
     mode = variables.check_mode(payload.get("mode"))
     value = payload.get("value")
@@ -2408,9 +2470,14 @@ def _variable_apply(payload, workspace):
         reviewed = payload.get("reviewed_statement")
         if reviewed is not None and (not isinstance(reviewed, str) or len(reviewed) > variables.MAX_VALUE_LENGTH * 3):
             raise ValueError("The reviewed statement must be text or null.")
-        target = dict(payload.get("expect") or {}, **request)
+        expect = payload.get("expect")
+        if expect is not None and not isinstance(expect, dict):
+            raise ValueError("expect must be an object.")
+        target = dict(expect or {}, **request)
         target.pop("review_token", None)
-        result = variables.unsent_result(name, mode, request["requested"], "declined", "Nothing was sent.")
+        message = ("Cancelled. This review had already been used or had expired, "
+                   "so check the change's result before retrying.") if missing_review else "Nothing was sent."
+        result = variables.unsent_result(name, mode, request["requested"], "declined", message)
         result["audit_id"] = audit.outcome([variables.TAG + reviewed] if reviewed else [], "declined",
                                            outcome="declined", message=result["message"], target=target)
         return result
@@ -3011,7 +3078,11 @@ def api_response(path, payload, workspace=None):
     if path.startswith("/api/audit/"):
         if workspace is None:
             raise ValueError("This operation requires a running workspace.")
-        return _audit_response(path, payload, workspace.store)
+        return _audit_response(path, payload, workspace.store, workspace)
+    if path == "/api/review/revoke":
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        return _review_revoke_response(payload, workspace)
     if path in _SLOW_LOG_PATHS:
         # Query digest's Slow log file source: files on this computer, no server.
         if workspace is None:
@@ -3381,7 +3452,8 @@ class WorkspaceServer(ThreadingHTTPServer):
         self.session_secret = secrets.token_urlsafe(32)
         self.cookie_name = "myflames_" + secrets.token_hex(12)
         self.bootstrap_secret = secrets.token_urlsafe(32)
-        self.bootstrap_deadline = time.monotonic() + 30 * 60
+        from .review_tokens import ExpiryWindow
+        self.bootstrap_deadline = ExpiryWindow(30 * 60)
         self.bootstrap_lock = threading.Lock()
         self._worker_slots = threading.BoundedSemaphore(self.MAX_REQUEST_WORKERS)
         self._refusal_drain_slots = threading.BoundedSemaphore(self.MAX_REFUSAL_DRAINS)
@@ -3863,7 +3935,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         secret = payload.get("secret", "")
         with self.server.bootstrap_lock:
             accepted = bool(self.server.bootstrap_secret and
-                            time.monotonic() <= self.server.bootstrap_deadline and
+                            self.server.bootstrap_deadline.valid() and
                             secrets.compare_digest(secret.encode("utf-8", "replace"),
                                                    self.server.bootstrap_secret.encode("ascii")))
             if accepted:
@@ -3952,7 +4024,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/session/load", "/api/session/save", "/api/session/clear",
                              "/api/session/settings",
                              "/api/audit/list", "/api/audit/export", "/api/audit/settings",
-                             "/api/audit/declined", "/api/audit/object",
+                             "/api/audit/declined", "/api/audit/object", "/api/review/revoke",
                              "/api/table-data/open", "/api/table-data/prepare", "/api/table-data/apply",
                              "/api/table-data/decline", "/api/table-data/status", "/api/table-data/cancel", "/api/table-data/close",
                              "/api/editor/open", "/api/editor/run", "/api/editor/status", "/api/editor/preview",

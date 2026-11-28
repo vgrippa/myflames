@@ -4,7 +4,8 @@
 // drafts and reviews belong to one connection. The single-variable sheet keeps
 // all modes, including the Query editor handoff for Session SQL.
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, formatNumber, type ConfigCheck, type ConfigReport, type ConfigParameter, type Connection } from "./api";
+import { api, formatNumber, revokeReview, type ConfigCheck, type ConfigReport, type ConfigParameter, type Connection } from "./api";
+import { sqlLiteral } from "./sqlIdent";
 import { uptime } from "./Health";
 import { connectionKey, connectionLabel, useConnectionReads, type Bound } from "./binding";
 import { useOpenRead } from "./viewOnScreen";
@@ -80,6 +81,7 @@ type VariableValues = { global: string | null; session: string | null; persisted
 /** variable-plan-1.0: the checked change, its exact statement and what it does. */
 export type VariablePlan = {
   schema_version: "variable-plan-1.0";
+  sensitive?: boolean;
   engine: "mysql" | "mariadb";
   server_version: string | null;
   name: string;
@@ -116,6 +118,7 @@ export type VariableChange = {
 };
 
 const MODE_ORDER: VariableMode[] = ["global", "persist", "persist_only", "session", "reset_persist"];
+const SECRET_SESSION_REASON = "myflames does not put secret values in a Query tab, which is saved on this computer. Run SET SESSION in your own client.";
 const MODES: Record<VariableMode, { label: string; hint: string; verb: string; confirm: string }> = {
   global: { label: "Now only", hint: "SET GLOBAL: until the server restarts.", verb: "SET GLOBAL", confirm: "Set globally" },
   persist: {
@@ -147,7 +150,7 @@ const MODES: Record<VariableMode, { label: string; hint: string; verb: string; c
 /** Hand off the server-generated SQL verbatim, with its statement terminator.
  * This action never calls the apply endpoint. The editor owns execution. */
 export function openSessionSql(plan: VariablePlan, onOpenSql?: (sql: string) => void): boolean {
-  if (plan.mode !== "session" || plan.status !== "ready" || !plan.statement || !onOpenSql) return false;
+  if (plan.mode !== "session" || plan.status !== "ready" || plan.sensitive || plan.variable?.sensitive || !plan.statement || !onOpenSql) return false;
   onOpenSql(plan.statement.endsWith(";") ? plan.statement : `${plan.statement};`);
   return true;
 }
@@ -202,10 +205,19 @@ function persistedText(type: VariableInfo["type"], state: PersistedState | undef
   return valueText(type, state.value);
 }
 
+function modeAvailable(info: VariableInfo, mode: VariableMode): boolean {
+  return !!info.modes[mode]?.available && !(mode === "session" && info.sensitive);
+}
+
+function modeReason(info: VariableInfo, mode: VariableMode): string | null {
+  return mode === "session" && info.sensitive && info.modes.session?.available
+    ? SECRET_SESSION_REASON : info.modes[mode]?.reason;
+}
+
 function firstMode(info: VariableInfo, wanted: VariableMode | null): VariableMode | null {
-  if (wanted && info.modes[wanted]?.available) return wanted;
-  const recommended = MODE_ORDER.find((m) => info.modes[m]?.available && info.modes[m]?.recommended);
-  return recommended || MODE_ORDER.find((m) => m !== "reset_persist" && info.modes[m]?.available) || null;
+  if (wanted && modeAvailable(info, wanted)) return wanted;
+  const recommended = MODE_ORDER.find((m) => modeAvailable(info, m) && info.modes[m]?.recommended);
+  return recommended || MODE_ORDER.find((m) => m !== "reset_persist" && modeAvailable(info, m)) || null;
 }
 
 function startValue(info: VariableInfo, mode: VariableMode | null) {
@@ -332,6 +344,12 @@ function privilegeText(p: NonNullable<VariablePlan["privileges"]>) {
   return `${p.need} (${state}).${p.note ? ` ${p.note}` : ""}`;
 }
 
+/** The review token a plan's expect carries, when it carries one. */
+function planToken(plan: VariablePlan | null): string {
+  const token = plan?.expect?.review_token;
+  return typeof token === "string" ? token : "";
+}
+
 /** The Change sheet: the value, when it applies, and the exact statement,
  * checked by the server (plan) as the inputs settle. Cancel has focus;
  * Cancel and Escape send nothing and are recorded as declined. */
@@ -367,6 +385,10 @@ function VariableSheet({
   const since = useSince(busy);
   const seq = useRef(0);
   const cancelled = useRef(false);
+  // The review tokens of the plans this sheet received, newest last. A token
+  // the sheet abandons goes back to the server: a newer plan gives back the
+  // ones it replaces, and Cancel gives back the rest.
+  const reviewTokens = useRef<string[]>([]);
   const name = request.name;
   const { via } = request;
 
@@ -393,8 +415,8 @@ function VariableSheet({
   // Plan the change once the inputs settle; only the latest answer counts.
   // Without an available mode (a read-only MariaDB variable) the plan of
   // SET GLOBAL still says why and gives the option file line.
-  const undoUnavailable = !!request.exactMode && !!info && (!request.mode || !info.modes[request.mode]?.available);
-  const undoReason = undoUnavailable ? `Cannot undo: ${request.mode ? info?.modes[request.mode]?.reason || "the original scope is no longer available." : "the original scope is unknown."}` : "";
+  const undoUnavailable = !!request.exactMode && !!info && (!request.mode || !modeAvailable(info, request.mode));
+  const undoReason = undoUnavailable ? `Cannot undo: ${request.mode && info ? modeReason(info, request.mode) || "the original scope is no longer available." : "the original scope is unknown."}` : "";
   const planMode: VariableMode | null = undoUnavailable ? null : mode ?? (info?.exists ? "global" : null);
   const requestedValue = (planMode ?? request.mode) === "reset_persist" || isNull ? null : value;
   const loaded = !!info;
@@ -418,9 +440,16 @@ function VariableSheet({
       }, controller.signal)
         .then((p) => {
           if (controller.signal.aborted || seq.current !== id) return;
+          // A plan that arrives after Cancel: its token goes back at once.
+          if (cancelled.current) { revokeReview(planToken(p)); return; }
           setPlan(p);
           setInfo(p.variable);
           setPlanError("");
+          // This plan replaces the previous one: its token is the only one
+          // the sheet may still use, so the older ones go back.
+          const token = planToken(p);
+          for (const older of reviewTokens.current) if (older !== token) revokeReview(older);
+          reviewTokens.current = token ? [token] : [];
         })
         .catch((e) => {
           if (controller.signal.aborted || seq.current !== id) return;
@@ -457,18 +486,29 @@ function VariableSheet({
     // Cancelling before a plan arrives is still an attempt. A previous plan
     // belongs to different inputs and must never become the audit evidence.
     const intentMode = planMode ?? request.mode ?? "global";
-    if (intentMode === "session") { onClose(); return; }
+    const latest = reviewTokens.current[reviewTokens.current.length - 1] || "";
+    reviewTokens.current = [];
+    if (intentMode === "session") {
+      // Session changes run from the Query editor, so no decline is recorded;
+      // the token the sheet holds still goes back.
+      revokeReview(latest);
+      onClose();
+      return;
+    }
     const reviewed = current ? plan : null;
     void api<VariableChange>("live/variable/apply", {
       connection: via.connection, name, mode: intentMode, value: requestedValue,
       declined: true, expect: reviewed?.expect ?? null, reviewed_statement: reviewed?.statement ?? null,
+      // The decline revokes the latest token server-side; it stays out of the
+      // audited expect. Any token a replaced plan left goes back on its own.
+      ...(latest ? { review_token: latest } : {}),
     }).catch(() => null);
     onClose();
   }
 
   async function confirm() {
     if (mode === "session") {
-      if (ready && plan && !stale && !busy) openSessionSql(plan, onOpenSql);
+      if (ready && plan && !info?.sensitive && !stale && !busy) openSessionSql(plan, onOpenSql);
       return;
     }
     if (!ready || !plan || !mode || stale || refused || sending.current || blocked || gate.disabledReason) return;
@@ -497,6 +537,8 @@ function VariableSheet({
         expect: plan.expect,
         confirmed: true,
       });
+      // The server consumed this plan's token; the sheet forgets it.
+      reviewTokens.current = reviewTokens.current.filter(t => t !== planToken(plan));
       onDone({ ...base, status: result.status, message: result.message, result });
     } catch (e) {
       const failure = writeFailure(e, { audited: true });
@@ -504,7 +546,7 @@ function VariableSheet({
     }
   }
 
-  const modes = info ? MODE_ORDER.filter((m) => info.modes[m]?.available && (!request.exactMode || m === request.mode)) : [];
+  const modes = info ? MODE_ORDER.filter((m) => modeAvailable(info, m) && (!request.exactMode || m === request.mode)) : [];
   const confirmLabel = mode ? MODES[mode].confirm : "No change at runtime";
   let lock = "";
   if (undoReason) lock = undoReason;
@@ -595,6 +637,9 @@ function VariableSheet({
                 {info.modes.global.reason} It changes only at a restart.
               </p>
             )
+          )}
+          {!request.exactMode && info.sensitive && info.modes.session?.available && (
+            <p className="variable-note" role="note">{SECRET_SESSION_REASON}</p>
           )}
           {!request.exactMode && request.mode === "reset_persist" && !info.modes.reset_persist?.available && (
             <p className="variable-note" role="note">
@@ -1343,7 +1388,7 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
           ...(onOpenSql ? [{
             label: "Query in Editor (SHOW VARIABLES)",
             icon: "query",
-            onClick: () => onOpenSql(`SHOW VARIABLES LIKE '${p.name}';`),
+            onClick: () => onOpenSql(`SHOW VARIABLES LIKE ${sqlLiteral(p.name)};`),
           }] : []),
         ]} />
     </>}

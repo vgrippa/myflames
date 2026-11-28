@@ -8,6 +8,7 @@ import {
   prepareBulkKill,
   killBulkSessions,
   recordDeclined,
+  revokeReview,
   type BulkKillReview,
   type BulkKillTarget,
   type Connection,
@@ -125,6 +126,11 @@ export function MassKillDialog({
       if (index >= 0) openDialogs.splice(index, 1);
       const note = earlierOutcome.current;
       earlierOutcome.current = null;
+      // Closed without confirming (a connection switch unmounts the dialog):
+      // the review it still holds goes back. A send in flight keeps its token;
+      // a decline through recordDeclined already gave it back.
+      const held = pendingRef.current;
+      if (held && !sending.current) revokeReview(held.review.review_token);
       if (sending.current && !left.current) {
         // Its outcome goes where a late one goes (a dialog opened since, or
         // Processlist), and Processlist says it is waiting for it.
@@ -155,6 +161,9 @@ export function MassKillDialog({
   const [userOverridden, setUserOverridden] = useState<boolean>(false);
   // The reviewed KILL statements, shown in a confirmation sheet before anything is sent.
   const [pending, setPending] = useState<{ review: BulkKillReview; targets: BulkKillTarget[]; label: string; key: string; connection: Connection } | null>(null);
+  // The review the unmount cleanup can still give back (see below).
+  const pendingRef = useRef<typeof pending>(null);
+  pendingRef.current = pending;
   const [previewScrollTop, setPreviewScrollTop] = useState(0);
   const previewWrap = useRef<HTMLDivElement>(null);
   const previewRaf = useRef<number | null>(null);
@@ -382,7 +391,9 @@ export function MassKillDialog({
       }));
 
       const review = await prepareBulkKill(connection, targets, controller.signal);
-      if (controller.signal.aborted) return;
+      // Aborted (stopped or unmounted) after the server issued the review:
+      // its token goes back instead of staying valid until it expires.
+      if (controller.signal.aborted) { revokeReview(review.review_token); return; }
       setPending({ review, targets, label: via.label, key: via.key, connection: via.connection });
     } catch (e) {
       if (!controller.signal.aborted) setError(`Could not prepare the review: ${errorText(e)} Nothing was sent.`);
@@ -410,6 +421,7 @@ export function MassKillDialog({
       p.review.statements,
       connection,
       { mode: p.review.mode, connection_ids: p.targets.map((t) => t.connection_id) },
+      p.review.review_token,
     );
   }
 
@@ -444,6 +456,8 @@ export function MassKillDialog({
       const active = policy ? await policy.check(connection) : connection;
       if (connectionKey(active) !== connectionKey(connection)) {
         setPending(null);
+        // Nothing was sent, so the review's token goes back.
+        revokeReview(p.review.review_token);
         const message = "The connection or its type or read-only setting changed after this review, so nothing was sent. Check it and try again.";
         if (left.current) deliver({ status: "refused", message, outcome: [], on, sent: false });
         else setError(message);
@@ -460,6 +474,8 @@ export function MassKillDialog({
     } catch (e) {
       setPending(null);
       if (!attempted) {
+        // Nothing was sent, so the review's token goes back.
+        revokeReview(p.review.review_token);
         const message = `Could not check the connection's write policy: ${errorText(e)} Nothing was sent.`;
         if (left.current) deliver({ status: "error", message, outcome: [], on, sent: false });
         else setError(message);

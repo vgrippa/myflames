@@ -1284,6 +1284,20 @@
       "timeout": 180,
       "reason": "In-place update flow with a fake desktop bridge; every check/stage mocked or answered by the real server through MYFLAMES_TEST_UPDATE; no network."
     },
+    "decline-review-token-unit.mjs": {
+      "kind": "suite",
+      "script": "test:decline-review-token",
+      "timeout": 120,
+      "safety": "A declined write sends the review token only as the request's top-level review_token, never inside the audited target.",
+      "reason": "Production recordDeclined compiled in Node with a stub api; no browser, sockets or server."
+    },
+    "review-revoke-unit.mjs": {
+      "kind": "suite",
+      "script": "test:review-revoke",
+      "timeout": 120,
+      "safety": "An abandoned review token is given back best effort (non-empty tokens only, errors swallowed); a server-reported variable name is quoted as a string literal so SHOW VARIABLES LIKE stays one statement.",
+      "reason": "Production revokeReview and sqlLiteral compiled in Node with a stub api; no browser, sockets or server."
+    },
     "villagesql-identity-unit.mjs": {
       "kind": "suite",
       "script": "test:villagesql-identity",

@@ -644,13 +644,29 @@ export function readObjectAudit(server: string, object: AuditObject, signal?: Ab
 /**
  * Record that a write's confirmation was cancelled (Cancel or Escape):
  * nothing was sent. *statements* are the ones the sheet would have sent and
- * *connection* the same identity the write would have used. Best effort: a
- * failure to record never keeps the sheet open.
+ * *connection* the same identity the write would have used. A *reviewToken*
+ * the sheet holds is sent as the body's top-level review_token (never inside
+ * *target*, which is written to the audit trail), so the server cancels that
+ * review. Best effort: a failure to record never keeps the sheet open.
  */
-export function recordDeclined(operation: string, statements: string[], connection: Connection, target?: Record<string, unknown>) {
-  return api<{ audit_id: string; status: "declined" }>("audit/declined", { operation, statements, connection, target }).catch(
+export function recordDeclined(operation: string, statements: string[], connection: Connection, target?: Record<string, unknown>, reviewToken?: string) {
+  return api<{ audit_id: string; status: "declined" }>("audit/declined", {
+    operation, statements, connection, target,
+    ...(reviewToken ? { review_token: reviewToken } : {}),
+  }).catch(
     () => null,
   );
+}
+
+/**
+ * Give back a review token the workspace will not use: a newer plan replaced
+ * the one it came with, or a dialog closed without confirming. The server
+ * forgets the review and records nothing in the audit trail. Best effort: a
+ * failure is swallowed and the caller never waits on the answer.
+ */
+export function revokeReview(reviewToken?: string) {
+  if (!reviewToken) return;
+  void api<{ revoked: boolean }>("review/revoke", { review_token: reviewToken }).catch(() => null);
 }
 /** Where remembered passwords go on this computer. Never contains secrets. */
 export type SecretStore = {

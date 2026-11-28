@@ -418,14 +418,16 @@ function confirmedTarget(target: KillTarget, mode: "connection" | "query") {
   return out;
 }
 /** A cancelled Kill (Cancel or Escape) is recorded as declined in the audit
- * trail, for the connection the dialog was opened on: nothing was sent. */
-export function declineKill(target: KillTarget, mode: "connection" | "query") {
+ * trail, for the connection the dialog was opened on: nothing was sent. The
+ * review's token goes with it, so the server cancels that review. */
+export function declineKill(target: KillTarget, mode: "connection" | "query", reviewToken?: string) {
   if (!target.via) return;
   void recordDeclined(
     mode === "query" ? "kill_query" : "kill",
     [killStatement(target.connection_id, mode)],
     target.via.connection,
     confirmedTarget(target, mode),
+    reviewToken,
   );
 }
 
@@ -533,7 +535,7 @@ export function KillDialog({
       leaveText="The KILL may still be running. Close does not stop it; its outcome shows in the view."
       confirmLabel={<VisiblePrivilegeConfirmLabel gate={confirmGate}>{busy ? `Ending connection ${id}…` : mode === "query" ? `Kill query on connection ${id}` : `Kill connection ${id}`}</VisiblePrivilegeConfirmLabel>}
       onCancel={() => {
-        declineKill(target, mode);
+        declineKill(target, mode, review?.review_token);
         onCancel();
       }}
       onConfirm={() => { if (!busy && !confirmGate.disabledReason && review) onConfirm(mode, review.review_token); }}

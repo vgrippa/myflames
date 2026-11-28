@@ -130,13 +130,13 @@ OPERATIONS = {"global": "set_global", "persist": "set_persist", "persist_only": 
 MODE_LABELS = {"global": "Now only", "persist": "Now and after restart", "persist_only": "After restart only",
                "session": "This session only", "reset_persist": "Remove the persisted value"}
 MAX_VALUE_LENGTH = 4096
-_NAME = re.compile(r"^[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?$")
-_INT = re.compile(r"^[+-]?\d+$")
-_DECIMAL = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_SIZE = re.compile(r"^(\d+(?:\.\d+)?)\s*([KMGTPE])(?:I?B)?$", re.I)
+_NAME = re.compile(r"\A[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?\Z", re.ASCII)
+_INT = re.compile(r"\A[+-]?[0-9]+\Z", re.ASCII)
+_DECIMAL = re.compile(r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z", re.ASCII)
+_SIZE = re.compile(r"\A([0-9]+(?:\.[0-9]+)?)[ \t]*([KMGTPE])(?:I?B)?\Z", re.I | re.ASCII)
 _UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50, "E": 1 << 60}
 #: Text that needs no escaping inside '...' under either backslash reading.
-_PLAIN_TEXT = re.compile(r"^[A-Za-z0-9 _.,:/=+@%*()\-]*$")
+_PLAIN_TEXT = re.compile(r"\A[A-Za-z0-9 _.,:/=+@%*()\-]*\Z", re.ASCII)
 _BOOL_TRUE = ("ON", "1", "TRUE", "YES")
 _BOOL_FALSE = ("OFF", "0", "FALSE", "NO")
 
@@ -349,12 +349,15 @@ _BYTE_NAMES = frozenset(n for n, v in MYSQL_VARIABLES.items() if v[1] == "bytes"
 def check_name(name):
     """A system variable name (lower case): letters, digits and underscores,
     with one optional dot for component variables (validate_password.length)."""
-    if not isinstance(name, str) or not 0 < len(name.strip()) <= 64:
+    # Reject Unicode before case folding or stripping can turn it into ASCII.
+    if not isinstance(name, str) or not name.isascii() or not 0 < len(name.strip()) <= 64:
         raise ValueError("Name a system variable, for example max_connections.")
+    if "\n" in name or "\r" in name:
+        raise ValueError("%r is not a system variable name: use letters, digits and underscores." % name)
     text = name.strip().lower().replace("-", "_")
     if text.startswith("@@"):
         text = re.sub(r"^@@(?:global\.|session\.|persist\.|persist_only\.)?", "", text)
-    if not _NAME.match(text):
+    if not _NAME.fullmatch(text):
         raise ValueError("%r is not a system variable name: use letters, digits and underscores." % name)
     return text
 
@@ -690,13 +693,13 @@ def _set_by(info):
 
 def _flag_values(text, allow_default=False):
     """Parse the server's complete flag set without guessing flag names."""
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or not text or "\n" in text or "\r" in text:
         return None
     flags = {}
     allowed = ("on", "off", "default") if allow_default else ("on", "off")
     for item in text.split(","):
         pair = item.strip().lower().split("=")
-        if len(pair) != 2 or not _NAME.match(pair[0]) or pair[1] not in allowed or pair[0] in flags:
+        if len(pair) != 2 or not _NAME.fullmatch(pair[0]) or pair[1] not in allowed or pair[0] in flags:
             return None
         flags[pair[0]] = pair[1]
     return flags
@@ -928,7 +931,7 @@ def _problem(code, message):
 def _text_literal(text):
     """A quoted SQL string: plain text as '...', anything else as a hex literal
     (perf_common.literal), so no escaping rule or sql_mode can change it."""
-    if _PLAIN_TEXT.match(text):
+    if _PLAIN_TEXT.fullmatch(text):
         return "'%s'" % text
     return literal(text)
 
@@ -947,8 +950,9 @@ def normalize_value(v, raw):
     ``literal`` is the SQL text after ``=``; ``value`` is the canonical text
     the server should show afterwards."""
     if raw is None:
-        return {"literal": "NULL", "value": None, "number": None, "display": "SQL NULL", "sql_null": True,
-                "default": False, "problems": [] if v.get("nullable") else [
+        nullable = bool(v.get("nullable"))
+        return {"literal": "NULL" if nullable else None, "value": None, "number": None, "display": "SQL NULL",
+                "sql_null": True, "default": False, "problems": [] if nullable else [
                     _problem("invalid_value", "%s does not accept SQL NULL." % v["name"])]}
     if isinstance(raw, bool):
         raw = "ON" if raw else "OFF"
@@ -956,8 +960,6 @@ def normalize_value(v, raw):
         raw = repr(raw) if isinstance(raw, float) else str(raw)
     if not isinstance(raw, str):
         raise ValueError("Pass the new value as text.")
-    if len(raw) > MAX_VALUE_LENGTH:
-        raise ValueError("The value is limited to %d characters." % MAX_VALUE_LENGTH)
     kind = v.get("type")
     text = raw if kind == "string" else raw.strip()
     name = v["name"]
@@ -967,16 +969,21 @@ def normalize_value(v, raw):
     def fail(code, message):
         out["problems"].append(_problem(code, message))
         return out
+    if len(raw) > MAX_VALUE_LENGTH:
+        out.update(value=None, display=None)
+        return fail("value_too_long", "The value is limited to %d characters." % MAX_VALUE_LENGTH)
+    if "\x00" in text:
+        return fail("invalid_value", "%s cannot contain NUL characters." % name)
     if text.upper() == "DEFAULT":
         out.update(literal="DEFAULT", value=None, display="DEFAULT (the server's default)", default=True)
         return out
     if kind in ("bytes", "integer"):
         number = None
         try:
-            if _INT.match(text):
+            if _INT.fullmatch(text):
                 number = int(text)
             elif kind == "bytes":
-                m = _SIZE.match(text)
+                m = _SIZE.fullmatch(text)
                 if m:
                     with localcontext() as context:
                         context.prec = len(text) + 32
@@ -998,7 +1005,7 @@ def normalize_value(v, raw):
         out.update(literal=str(number), value=str(number), number=number, display=_display_number(kind, number))
         return out
     if kind == "double":
-        if not _DECIMAL.match(text):
+        if not _DECIMAL.fullmatch(text):
             return fail("invalid_value", "%s takes a number, not %r." % (name, text))
         try:
             exact = Decimal(text)
@@ -1069,7 +1076,7 @@ def normalize_value(v, raw):
         return out
     # Unknown type (a MySQL variable outside the map, before 9.0): a number,
     # ON/OFF, or text; the server checks the rest.
-    if _INT.match(text) or _DECIMAL.match(text):
+    if _INT.fullmatch(text) or _DECIMAL.fullmatch(text):
         out.update(literal=text, value=text)
     elif text.upper() in ("ON", "OFF"):
         out.update(literal=text.upper(), value=text.upper())
@@ -1083,8 +1090,10 @@ def statement_for(name, mode, literal_text=None):
     check_mode(mode)
     if mode == "reset_persist":
         return "RESET PERSIST %s" % name
+    if literal_text is None:
+        raise ValueError("A SQL literal is required for %s." % mode)
     keyword = {"global": "GLOBAL", "persist": "PERSIST", "persist_only": "PERSIST_ONLY", "session": "SESSION"}[mode]
-    return "SET %s %s = %s" % (keyword, name, literal_text if literal_text is not None else "0")
+    return "SET %s %s = %s" % (keyword, name, literal_text)
 
 
 def config_line(name, value):
@@ -1097,7 +1106,7 @@ def config_line(name, value):
     return "%s = %s" % (name, text)
 
 
-def _undo(v, mode):
+def _undo(v, mode, caveats=None):
     name = v["name"]
     if dbops.sensitive(name):
         return []
@@ -1105,9 +1114,12 @@ def _undo(v, mode):
     current = v["global_value"] if mode != "session" else v["session_value"]
     persisted = v["persisted"]
     if mode in ("global", "persist", "session") and (current is not None or v.get("nullable")):
-        literal_text = normalize_value(v, current).get("literal")
-        if literal_text:
+        normalized = normalize_value(v, current)
+        literal_text = normalized.get("literal")
+        if literal_text and not normalized["problems"]:
             out.append(statement_for(name, "global" if mode != "session" else "session", literal_text) + ";")
+        elif caveats is not None:
+            caveats.append("Undo cannot restore the previous running value automatically; note it before applying.")
     if mode in ("persist", "persist_only") and persisted.get("read"):
         if persisted["present"]:
             normalized = normalize_value(v, persisted["value"])
@@ -1329,6 +1341,15 @@ def build_plan(v, value, mode, grants=None):
                        "source_metadata": _source_metadata(v), "read_at": v.get("read_at")},
             "undo": [], "effect": None, "caveats": [], "privileges": None, "classification": None,
             "expect": None, "variable": v, "alternative": None}
+
+    def finish():
+        # The Change sheet still needs the requested value and full variable.
+        # Only problem messages cross this privacy boundary during planning.
+        if dbops.sensitive(name):
+            for problem in problems:
+                problem["message"] = _sensitive_problem(problem)["message"]
+        return plan
+
     if dbops.sensitive(name) and isinstance(value, str) and dbops.REDACTED in value:
         # The display marker is never an instruction to replace a credential,
         # including when it is embedded in an otherwise plausible value.
@@ -1336,7 +1357,7 @@ def build_plan(v, value, mode, grants=None):
         plan["status"] = "refused"
         problems.append(_problem("redacted_value", "Enter a new sensitive value; the hidden-value marker "
                                  "cannot be used as a replacement. Nothing was sent."))
-        return plan
+        return finish()
     if mode == "reset_persist":
         normalized = {"literal": None, "value": None, "number": None, "display": None, "problems": []}
     else:
@@ -1367,14 +1388,21 @@ def build_plan(v, value, mode, grants=None):
     if v["exists"] and mode != "reset_persist" and not normalized["problems"]:
         line = plan["config_line"] = config_line(name, normalized.get("value"))
     plan["alternative"] = _alternative(v, mode, line) if not available["available"] else None
+    statement = None
+    if not problems:
+        statement = statement_for(name, mode, normalized["literal"])
+        # UTF-8 hex literals can outgrow the apply/decline request bound even
+        # when the raw value fits. Never offer a review that cannot be used.
+        if len(statement) > MAX_VALUE_LENGTH * 3:
+            problems.append(_problem("value_too_long", "The encoded statement is limited to %d characters; "
+                                     "use a shorter value." % (MAX_VALUE_LENGTH * 3)))
     if problems:
         plan["status"] = "refused"
-        return plan
-    statement = statement_for(name, mode, normalized["literal"])
+        return finish()
     plan["statement"] = statement
-    plan["undo"] = _undo(v, mode)
     plan["effect"] = _effect(v, mode)
     plan["caveats"] = _caveats(v, mode, normalized)
+    plan["undo"] = _undo(v, mode, plan["caveats"])
     if mode in ("global", "session") and v["dynamic"] is None and v["engine"] == "mysql":
         plan["caveats"].append("myflames does not know whether %s can change while the server runs; the server "
                                "refuses with error 1238 when it cannot (try SET PERSIST_ONLY then)." % name)
@@ -1396,7 +1424,7 @@ def build_plan(v, value, mode, grants=None):
         plan["session_guard"] = []
         plan["problems"].append(_problem("identity_unavailable", str(exc)))
         plan["status"] = "refused"
-    return plan
+    return finish()
 
 
 def plan_change(conn, name, value, mode, grants=True):
@@ -1492,8 +1520,8 @@ def typed_statement(name, mode, value):
     before the server was read (its types unknown): never sent."""
     if mode == "reset_persist":
         return statement_for(name, mode)
-    text = "NULL" if value is None else str(value).strip()
-    return statement_for(name, mode, text if re.match(r"^[A-Za-z0-9_.+-]+$", text) else _text_literal(text))
+    text = "NULL" if value is None else str(value)
+    return statement_for(name, mode, text if re.fullmatch(r"[A-Za-z0-9_.+-]+", text, re.ASCII) else _text_literal(text))
 
 
 def unsent_result(name, mode, value, status, message):
@@ -1645,6 +1673,29 @@ def _change_message(v, plan, after, matched):
     return text
 
 
+#: Fixed, value-free refusal texts per problem code for sensitive variables.
+#: Never quote the requested value or state its own length (limits only).
+_SENSITIVE_PROBLEM_TEXT = {
+    "invalid_value": "The requested value is not valid for this variable's type or format.",
+    "out_of_range": "The requested value is outside the allowed range for this variable.",
+    "value_too_long": "The value must be at most %d characters." % MAX_VALUE_LENGTH,
+    "line_break": "The value cannot contain line breaks.",
+    "redacted_value": "Enter a new sensitive value; the hidden-value marker cannot be used as a replacement.",
+    "mode_unavailable": "This change mode is not available for this variable on this server.",
+    "identity_unavailable": "Could not verify the server identity. Nothing can be changed until the target server can be identified.",
+    "validation_unavailable": "myflames cannot fully validate a value for SET PERSIST_ONLY on this variable.",
+    "persisted_unreadable": "The persisted state must be readable before changing it.",
+}
+_SENSITIVE_PROBLEM_FALLBACK = "The requested change was refused for this sensitive variable."
+
+
+def _sensitive_problem(problem):
+    """Keep the problem code with a fixed, value-free message."""
+    code = problem.get("code") if isinstance(problem, dict) else None
+    safe_code = code if isinstance(code, str) and code in _SENSITIVE_PROBLEM_TEXT else "refused"
+    return {"code": safe_code, "message": _SENSITIVE_PROBLEM_TEXT.get(safe_code, _SENSITIVE_PROBLEM_FALLBACK)}
+
+
 def _public_result(result):
     """Copy-only privacy boundary, including nested plans and unsent attempts."""
     if not dbops.sensitive(result.get("name") or ""):
@@ -1668,6 +1719,12 @@ def _public_result(result):
             summary = "The requested value was already set; the variable is unchanged"
         elif result.get("value_matched") is False:
             summary = "The server kept the previous value and did not take the requested change"
+    problems = (out.get("plan") or {}).get("problems") or []
+    if status == "refused" and problems:
+        details = " ".join(p["message"] for p in problems if isinstance(p, dict) and p.get("message"))
+        if details:
+            out["message"] = "%s: %s Values: %s." % (summary, details, dbops.REDACTED)
+            return out
     out["message"] = "%s. Values: %s." % (summary, dbops.REDACTED)
     return out
 
@@ -1688,6 +1745,8 @@ def _unsent(plan, audit, status, outcome, message, expect, verified=None):
     if audit is not None:
         if dbops.sensitive(plan.get("name") or "") and not isinstance(audit, _SensitiveAudit):
             audit = _SensitiveAudit(audit)
+        if isinstance(audit, _SensitiveAudit):
+            audit._remember_problems(plan)
         # A fresh plan can name a different target or statement. An unsent
         # refusal records the reviewed SQL, never that plan's session guard.
         if "statement" in (expect or {}):
@@ -1717,44 +1776,67 @@ class _SensitiveAudit(object):
 
     def __init__(self, audit):
         self.audit = audit
+        self._problem_messages = []
 
     def __getattr__(self, name):
         return getattr(self.audit, name)
 
     def __setattr__(self, name, value):
-        if name == 'audit':
+        if name in ('audit', '_problem_messages'):
             object.__setattr__(self, name, value)
         else:
             setattr(self.audit, name, value)
 
     @classmethod
     def _safe(cls, value, field=None):
+        if field == "problems" and isinstance(value, list):
+            return [_sensitive_problem(item) if isinstance(item, dict) else cls._safe(item, field)
+                    for item in value]
         if isinstance(value, dict):
             return {key: cls._safe(item, key) for key, item in value.items()}
         if isinstance(value, list):
             return [cls._safe(item, field) for item in value]
         return dbops.REDACTED if value is not None and field in cls._VALUES else value
 
+    def _remember_problems(self, target):
+        """Retain only fixed texts, never a target's free-form diagnostics."""
+        if not isinstance(target, dict):
+            return
+        problems = target.get('problems')
+        if isinstance(problems, list):
+            for problem in problems:
+                message = _sensitive_problem(problem)['message']
+                if message not in self._problem_messages:
+                    self._problem_messages.append(message)
+        if isinstance(target.get('plan'), dict):
+            self._remember_problems(target['plan'])
+
+    def _message(self):
+        return ' '.join(['Sensitive variable change: values are redacted.'] + self._problem_messages)
+
     def attempt(self, statements, target=None, verified=None):
+        self._remember_problems(target)
         return self.audit.attempt([dbops.REDACTED for _ in statements],
                                   target=self._safe(target), verified=self._safe(verified))
 
     def complete(self, status, outcome=None, error=None, message=None, **kwargs):
         if 'after' in kwargs:
+            self._remember_problems(kwargs['after'])
             kwargs['after'] = self._safe(kwargs['after'])
         code = dbops.error_code(str(error)) if error is not None else None
         return self.audit.complete(status, outcome=outcome, error=code,
-                                   message='Sensitive variable change: values are redacted.', **kwargs)
+                                   message=self._message(), **kwargs)
 
     def complete_unsent(self, status, statements, outcome=None, message=None, error=None):
         code = dbops.error_code(str(error)) if error is not None else None
         return self.audit.complete_unsent(status, [dbops.REDACTED for _ in statements], outcome=outcome,
-            message='Sensitive variable change: values are redacted.', error=code)
+            message=self._message(), error=code)
 
     def outcome(self, statements, status, outcome=None, message=None, error=None, target=None, verified=None):
+        self._remember_problems(target)
         code = dbops.error_code(str(error)) if error is not None else None
         return self.audit.outcome([dbops.REDACTED for _ in statements], status, outcome=outcome,
-            message='Sensitive variable change: values are redacted.', error=code,
+            message=self._message(), error=code,
             target=self._safe(target), verified=self._safe(verified))
 
     def fail(self, exc, statements=()):

@@ -3369,13 +3369,15 @@ class EditorSessions(object):
     def issue_token(self, digest):
         """A one-time confirmation token for *digest* (what was shown), valid
         TOKEN_TTL seconds."""
+        from .review_tokens import ExpiryWindow
         token = secrets.token_urlsafe(18)
-        now = time.monotonic()
         with self.lock:
-            self.tokens = {k: v for k, v in self.tokens.items() if v[0] > now}
+            self.tokens = {k: v for k, v in self.tokens.items() if v[0].valid()}
             if len(self.tokens) > 500:
-                self.tokens = dict(sorted(self.tokens.items(), key=lambda kv: kv[1][0])[-250:])
-            self.tokens[token] = (now + TOKEN_TTL, digest)
+                # Insertion order keeps the most recently issued reviews.
+                self.tokens = dict(list(self.tokens.items())[-250:])
+            window = ExpiryWindow(TOKEN_TTL, lambda: time.monotonic(), lambda: time.time())
+            self.tokens[token] = (window, digest)
         return token
 
     def take_token(self, token, digest):
@@ -3384,7 +3386,13 @@ class EditorSessions(object):
             return False
         with self.lock:
             entry = self.tokens.pop(token, None)
-        return entry is not None and entry[0] > time.monotonic() and entry[1] == digest
+        return entry is not None and entry[0].valid() and entry[1] == digest
+
+    def revoke_token(self, token):
+        """Forget a declined confirmation without requiring its digest."""
+        if isinstance(token, str):
+            with self.lock:
+                self.tokens.pop(token, None)
 
     def remove(self, tab_id, session=None):
         with self.lock:
@@ -3466,7 +3474,7 @@ NUMERIC_TYPES = ("tinyint", "smallint", "mediumint", "int", "integer", "bigint",
 # A value written unquoted must read back as the same text even if the column
 # turns out not to be numeric (a type inferred from another table, a shadowing
 # temporary table): no leading zeros, no exponent, no negative zero.
-_NUMBER = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
+_NUMBER = re.compile(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _FORMULA = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -5334,9 +5342,12 @@ def _gate(registry, decision, payload, digest, audit, statements, write_statemen
     """None when the request may go ahead; else the response to send. A
     confirmation needs ``confirmed: true`` and the one-time token issued for
     exactly these statements (TOKEN_TTL seconds)."""
+    if "decline" in payload and not isinstance(payload["decline"], bool):
+        raise ValueError("decline must be a boolean.")
     if payload.get("decline") is True:
         # A decline never runs anything, whatever the policy says now (the
         # sheet may have been answered after the connection's type changed).
+        registry.revoke_token(payload.get("confirm_token"))
         audit_id = None
         if write_statements:
             audit_id = audit.outcome(statements, "declined", outcome="declined",
