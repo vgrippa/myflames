@@ -1,5 +1,5 @@
 import { connectionAction } from "./connection-helpers.mjs";
-import { chooseConnection } from "./chrome-helpers.mjs";
+import { chooseConnection, killReviewed } from "./chrome-helpers.mjs";
 // Reports, selections, requests and actions bound to the connection they
 // belong to (binding.ts). Two saved connections, Prod (p1) and Staging (p2):
 // a report read on one is greyed with its actions off on the other; a late
@@ -311,6 +311,7 @@ try {
   await page.click('.view-inspector [aria-label="Kill: connection 79"]');
   await page.waitForSelector("dialog.kill-dialog[open]");
   assert.match(await text("dialog.kill-dialog"), /Server\s*Staging \(dev@db\.staging:3307\)/);
+  await killReviewed(page);
   await page.click(".sheet-actions .danger-solid");
   await page.waitForSelector(`${view("sessions")} .kill-result.killed:not([data-refreshing])`);
   const kill = calls("/api/live/kill").at(-1).body;

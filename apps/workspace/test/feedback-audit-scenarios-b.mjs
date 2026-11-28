@@ -1,6 +1,6 @@
 // Feedback audit, part B: writes behind confirmation sheets, multi-step
 // flows, exports and the Query editor's capture paths.
-import { chooseView } from "./chrome-helpers.mjs";
+import { chooseView, killReviewed } from "./chrome-helpers.mjs";
 import { FIX, load, pause, waitVisible } from "./feedback-audit-lib.mjs";
 import { goPlace } from "./feedback-audit-scenarios.mjs";
 
@@ -75,7 +75,7 @@ export const SCENARIOS_B = [
     setup: async ({ page }) => {
       await selectSession(page, 94);
       await page.click('button[aria-label="Kill: connection 94"]');
-      await page.waitForSelector("dialog.kill-dialog[open]");
+      await killReviewed(page);
     },
     target: confirmButton("dialog.kill-dialog[open]"),
   },

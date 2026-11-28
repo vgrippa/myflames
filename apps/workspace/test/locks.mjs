@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
+import { killReviewed } from "./chrome-helpers.mjs";
 import { assertPrivilege as assertPrivilegeState, privilegeAnswer, seedUiPreferences } from "./perf-harness.mjs";
 
 
@@ -556,6 +557,7 @@ try {
   let before = lockCalls().length;
   await page.locator(killButton).click();
   await page.waitForSelector("dialog.kill-dialog[open]");
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result.killed:not([data-refreshing])");
   const call = killCalls().at(-1);
@@ -596,6 +598,7 @@ try {
   mocks["/api/live/locks"] = { status: 200, body: stillBlocked };
   await openBlocker();
   await page.locator(killButton).click();
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result.killed:not([data-refreshing])");
   assert.match(await text(".kill-result"), /The ALTER TABLE on connection 54 still waits, now for connection 14\./);
@@ -638,6 +641,7 @@ try {
     mode: "query", statement: null, verified: [], after: null,
     message: "Connection 53 is now a different session (user web, not app): the one you saw ended and its id was reused. Nothing was ended. Refresh the lock report." } };
   before = lockCalls().length;
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result.refused");
   assert.equal(killCalls().at(-1).mode, "query");
@@ -657,6 +661,7 @@ try {
     outcome: "identity", connection_id: 53, mode: "connection", statement: null, verified: [], after: null,
     message: "The server identity is missing or changed after confirmation; nothing was sent." } };
   before = lockCalls().length;
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result.refused");
   assert.match(await text(".kill-result"), /The server identity is missing or changed after confirmation; nothing was sent\./);
@@ -673,6 +678,7 @@ try {
   await reload();
   await openBlocker();
   await page.locator(killButton).click();
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result.denied");
   assert.match(await text(".kill-result"), /The server refused\. The server refused to end connection 53/);
@@ -796,6 +802,7 @@ try {
   mocks["/api/live/locks"] = { status: 200, body: queryStopped };
   await page.locator('input[name="kill-mode"][value="query"]').click();
   assert.equal(await sheetLabel(), "Kill query on connection 53");
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result.killed:not([data-refreshing])");
   assert.equal(await text(".kill-result .kill-state.warn"), "Query ended; transaction and locks still open.");
@@ -834,6 +841,7 @@ try {
   Object.assign(statementRolling.blocking_tree[0], { trx_state: "ROLLING BACK", rows_modified: 120, command: "Query" });
   mocks["/api/live/locks"] = { status: 200, body: statementRolling };
   await page.locator('input[name="kill-mode"][value="query"]').click();
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result.killed:not([data-refreshing])");
   assert.equal(await text(".kill-result .kill-state.warn"), "Rolling back: about 120 changes left to undo.");
@@ -867,6 +875,7 @@ try {
   Object.assign(connectionRolling.transactions[0], { state: "ROLLING BACK", rows_modified: 120, command: "Killed" });
   Object.assign(connectionRolling.blocking_tree[0], { trx_state: "ROLLING BACK", rows_modified: 120, command: "Killed" });
   mocks["/api/live/locks"] = { status: 200, body: connectionRolling };
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result.killed:not([data-refreshing])");
   assert.equal(await text(".kill-result .kill-state.warn"), "Rolling back: about 120 changes left to undo.");
@@ -893,6 +902,7 @@ try {
   await page.locator(killButton).click();
   await page.waitForSelector("dialog.kill-dialog[open]");
   mocks["/api/live/locks"] = { status: 200, body: connectionRolling };
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await page.waitForSelector(".kill-result .kill-stale", { timeout: 45000 });
   assert.match(await text(".kill-result .kill-stale"), /Still rolling back after 30 s/);
@@ -913,6 +923,7 @@ try {
   const heldFirstReport = new Promise((resolve) => { releaseFirstReport = resolve; });
   mocks["/api/live/locks"] = { status: 200, body: ddl, wait: heldFirstReport };
   const firstReportStarted = page.waitForRequest((r) => new URL(r.url()).pathname === "/api/live/locks");
+  await killReviewed(page);
   await page.locator(".sheet-actions .danger-solid").click();
   await firstReportStarted;
   await page.waitForSelector(".kill-result[data-refreshing=true]");
