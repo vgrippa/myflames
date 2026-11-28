@@ -324,11 +324,15 @@ for the compromised eMudhra intermediate certificates, GHSA-jr5w-w6x2-84p9;
 `electron-builder` 26.18.0) and `apps/workspace/package.json` (`puppeteer`
 25.18.1, which renames the mouse `clickCount` option to `count`). Remaining
 `npm audit` advisories stay intentionally until an upstream change fits our
-bundle and build requirements: `mermaid` 12 (a low KaTeX advisory; assessed and
-not applied because it changes ER diagram layout and adds about 24% to assets),
-Vite dev-server advisories (the shipped workspace and desktop app never run the
-Vite dev server), and `electron-builder`'s transitive `minimatch` chain (cleared
-only by a downgrade or an alpha release).
+bundle and build requirements: Vite dev-server advisories (the shipped
+workspace and desktop app never run the Vite dev server), and
+`electron-builder`'s transitive `minimatch` chain (cleared only by a downgrade
+or an alpha release). `mermaid` 12.4.0 is applied (it brings KaTeX 0.18.10, so
+GHSA-238p-pmpm-9mq7 no longer shows) with layout and look pinned in
+`SchemaDiagram.tsx` (`layout: "dagre"`, `look: "classic"`), so the ER diagram is
+unchanged. It adds about 2.0 MB of lazy assets (7.76 MB to 9.79 MB), mostly an
+ELK layout chunk (1.52 MB) that never loads because the layout is pinned to
+dagre; the entry chunk is unchanged.
 
 **Client tool discovery and selection.** `myflames/client_tools.py` is shared
 by query connections and Maintenance. `snapshot` only stats executable regular
@@ -9308,8 +9312,10 @@ renamed columns, unknown nullability). Nullable attribute types use Mermaid
 SQL round-trip fidelity.
 
 A **Diagram | Mermaid** switch toggles between the interactive canvas and the
-Mermaid view. The Mermaid view shows the rendered diagram (`mermaid` 11.17.2,
-pinned in `apps/workspace/package.json`, loaded on first use as separate chunks
+Mermaid view. The Mermaid view shows the rendered diagram (`mermaid` 12.4.0,
+pinned in `apps/workspace/package.json`, with `layout: "dagre"` and
+`look: "classic"` pinned in `mermaid.initialize` so the ER layout and look do
+not change; loaded on first use as separate chunks
 so the main bundle does not grow; `securityLevel: "strict"`; follows light and
 dark; zoom in, zoom out, fit; render errors shown inline) beside the code with
 **Copy**, **Download .mmd** and the export notes.

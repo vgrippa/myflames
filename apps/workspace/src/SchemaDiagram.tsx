@@ -157,6 +157,10 @@ function MermaidDiagram({ diagram }: { diagram: SchemaDiagram }) {
           securityLevel: "strict",
           maxTextSize: 10000000,
           theme: tmpl.theme,
+          // Mermaid 12 defaults unconfigured diagrams to the ELK layout and the
+          // neo look; the templates above are tuned for the previous rendering.
+          layout: "dagre",
+          look: "classic",
           ...(tmpl.themeVariables ? { themeVariables: tmpl.themeVariables } : {}),
         });
         const result = await mermaid.render(id, file.text);

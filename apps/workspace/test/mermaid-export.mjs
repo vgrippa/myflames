@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
 
 const workspace = fileURLToPath(new URL("../", import.meta.url));
+const mermaidVersion = JSON.parse(fs.readFileSync(path.join(workspace, "node_modules", "mermaid", "package.json"), "utf8")).version;
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const generated = spawnSync(process.env.PYTHON || "python3", [path.join(workspace, "test", "mermaid_export_cases.py")], {
   cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
@@ -66,4 +68,4 @@ for (const result of results) {
 }
 const failed = results.filter(result => !result.parse || !result.render);
 assert.deepEqual(failed, [], `${failed.length} Mermaid export cases failed`);
-console.log(`mermaid export: ${results.length} cases parse and render with Mermaid 11.17.2`);
+console.log(`mermaid export: ${results.length} cases parse and render with Mermaid ${mermaidVersion}`);

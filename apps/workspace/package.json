@@ -145,7 +145,7 @@
     "@lezer/common": "1.5.4",
     "@lezer/highlight": "1.2.5",
     "@lezer/lr": "1.4.11",
-    "mermaid": "11.17.2",
+    "mermaid": "12.4.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "sql-formatter": "15.9.0"

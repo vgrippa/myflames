@@ -72,6 +72,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Security fixes
 
+- Updated mermaid to 12.4.0 for the **Database diagram** Mermaid view, which brings KaTeX 0.18.10 (GHSA-238p-pmpm-9mq7); the diagram layout and look are unchanged.
 - Fixed a pre-existing exposure of known secret variables in Parameters and the variable inspector, including server passwords, authentication credentials and telemetry headers. Current, default and persisted secret values are now redacted wherever shown.
 - Fixed secret variable changes returning values in results, messages and Audit log details. Reviews now detect changes to secret values before applying them; restarting the backend requires a fresh review.
 - Fixed shared KNN plans and charts retaining query-point literals or shortened previews when **Hide literal values** was selected.
