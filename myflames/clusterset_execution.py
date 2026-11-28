@@ -21,8 +21,8 @@ CANDIDATE_READ_TIMEOUT = 120.0
 SHELL_SHUTDOWN_MESSAGE = (
     "The workspace closed while MySQL Shell was running; the outcome is unknown. "
     "Stopping the client does not roll back a server operation. Check the target's clone status, "
-    "server restart, ClusterSet membership and replication with dba.getClusterSet().status() "
-    "and direct SQL before retrying.")
+    "server restart, ClusterSet membership and replication with dba.get_cluster_set().status() in MySQL Shell's "
+    "Python mode (\\py) and direct SQL before retrying.")
 
 
 @contextmanager

@@ -2386,21 +2386,30 @@ in Python) and, for `create_replica_cluster`, a short `shell.open_session`
 UUID check on the reviewed spare address (password from private 0600
 `MYFLAMES_SHELL_PASSWORD_FILE`) immediately before `create_replica_cluster`. The
 action reuses that checked `myflames_cluster` or `myflames_cluster_set` object;
-AdminAPI manages its own member connections. Line 1 ends by reading a per-run
-value from `MYFLAMES_SHELL_GUARD_OK` (generated with `secrets.token_hex(16)` in
-the child environment, never in the reviewed script or argv), printing it to
-stdout and flushing. A different identity raises
-`RuntimeError("MYFLAMES_IDENTITY_MISMATCH")`. On the MySQL Shell path, "nothing
-was sent" is proven only when the process exited by itself with a nonzero exit
-code and that per-run value never appeared in complete stdout (signals,
-timeouts, stream overflow, workspace shutdown and truncation never prove nothing
-was sent); `ShellWriter` strips the value from display/JSON stdout and marks
-every post-guard `Refusal` (identity mismatch or guard failure) with
-`guard_sent = True` while pre-spawn refusals leave it unset. Once the per-run
-value appears on stdout, any failure belongs to the reviewed action (`unknown`
-or `partial`, with verification reads) regardless of stderr wording. Its guard
-is reviewed, token-bound and audited like the SQL prefix, and later error line
-numbers exclude it.
+AdminAPI manages its own member connections. Line 1 ends by always printing the
+fixed prefix `MYFLAMES_GUARD_OK:` followed by a per-run value from
+`MYFLAMES_SHELL_GUARD_OK` (generated with `secrets.token_hex(16)` in
+the child environment, never in the reviewed script or argv) to stdout and
+flushing. A different identity raises
+`RuntimeError("MYFLAMES_IDENTITY_MISMATCH")`. `ShellWriter` refuses before
+spawn any script that does not start with the acknowledging guard (`guard_sent`
+unset) and enforces `--py` before spawn via
+`lifecycle._require_shell_python_mode`. On the MySQL Shell path, "nothing was
+sent" is proven only when the process exited by itself with a nonzero exit code
+and neither the per-run value nor the `MYFLAMES_GUARD_OK:` prefix appeared in
+complete stdout (signals, timeouts, stream overflow, workspace shutdown and
+truncation never prove nothing was sent); an exit 0 without the per-run value,
+or a `MYFLAMES_GUARD_OK:` prefix without the right per-run value, is `unknown`
+with verification reads. `ShellWriter` strips the value from display/JSON
+stdout and marks every post-guard `Refusal` (identity mismatch or guard
+failure) with `guard_sent = True` while pre-spawn refusals leave it unset.
+After the per-run value appears on stdout, ClusterSet actions are `unknown` or
+`partial` with verification reads; Cluster-level actions read `failed` only
+when stderr holds exactly one MySQL Shell exception whose summary carries a
+server error code and the verification read shows no change; anything else is
+`unknown` (or `partial` when the verification read shows a visible change). Its
+guard is reviewed, token-bound and audited like the SQL prefix, and later error
+line numbers exclude it.
 ProxySQL Admin checks its persisted UUID with an Admin-local SQLite guard
 in the same batch login as the changes (see [ProxySQL](#proxysql)). Readyset
 retains its separate status re-read; its public-key `SHOW` cannot serve as a
@@ -3740,8 +3749,8 @@ packet error mapping discards that echo before displaying the server reason.
 Missing or invalid identity evidence still refuses before sending with outcome
 `identity_unavailable`. Review tokens and audit statements retain their
 existing guard-plus-statements metadata; client delimiter commands and repeated
-copies of the guard do not change it. MySQL Shell actions retain their
-first-line JavaScript guard and original error mapping.
+copies of the guard do not change it. MySQL Shell actions run in Python mode
+(`--py`) with their first-line Python guard and acknowledgement contract.
 The scalar-subquery behavior is documented in the
 [MySQL manual](https://dev.mysql.com/doc/refman/8.4/en/subquery-errors.html)
 and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/data-manipulation/selecting-data/subqueries/subqueries-scalar-subqueries).
@@ -7921,17 +7930,26 @@ self-exited nonzero Shell process whose complete stdout never carried the
 per-run `MYFLAMES_SHELL_GUARD_OK` acknowledgement, including a bare initial
 connect error or a guard-line mismatch/failure) produces
 `failed, nothing changed`. Signals, timeouts, stream overflow, workspace
-shutdown and truncated streams never prove nothing was sent. Once the per-run
-value appears on stdout, any MySQL Shell error produces `unknown or partial`
-with SQL verification reads: stderr wording never overrides that proof, and no
-action-level exception proves an internal pre-mutation stage (even `MYSQLSH
-51004` during `dissolve` follows lock acquisition that can install persistent
-locking-service UDFs without binary logging). `cluster_shell.error_text`
+shutdown and truncated streams never prove nothing was sent, and an exit 0
+without the per-run value or a `MYFLAMES_GUARD_OK:` prefix without the right
+value is `unknown` with SQL verification reads. After the per-run value appears
+on stdout, ClusterSet actions are `unknown` or `partial` with SQL verification
+reads (no action-level exception proves an internal pre-mutation stage; even
+`MYSQLSH 51004` during `dissolve` follows lock acquisition that can install
+persistent locking-service UDFs without binary logging); Cluster-level actions
+read `failed` only when stderr holds exactly one MySQL Shell exception whose
+summary carries a server error code and the verification read shows no change;
+anything else is `unknown` (or `partial` when the verification read shows a
+visible change). `cluster_shell.error_text`
 redacts the complete raw stderr (raw, JSON-escaped and Python-escaped secret
-variants) before splitting or normalizing whitespace, treats continuation lines
-of an exception message as data rather than a separate traceback, reads numeric
+variants) before splitting or normalizing whitespace, reports the location as
+unknown when stderr holds more than one traceback-shaped block, reads numeric
 codes only from the top-level summary prefix (`mysqlsh.Error`, `mysqlsh.DBError`
-or bare initial `MySQL Error N`) and bounds digit runs to 10 digits. One pending audit record contains the bound guard and Python script,
+or bare initial `MySQL Error N`) and bounds digit runs to 10 digits. Live
+progress (`ShellWriter.run_write`) also redacts each non-empty line fragment
+(and its escaped forms) of a password containing a line break (`\n`, `\r\n` or
+`\r`) in every progress line while retained output, results and audit keep
+whole-text redaction. One pending audit record contains the bound guard and Python script,
 then is completed with the outcome class and SQL evidence. The fixed
 `check_clusterset` expression is read-only (`ui.py` allows `read` policy only
 when the reviewed statement equals `_shell_check_clusterset(SHELL_MIN_VERSION)`),
@@ -8569,8 +8587,8 @@ MySQL Shell 9.7.1, can leave `clusterset_replication` rows in
 `performance_schema.replication_asynchronous_connection_failover_managed` on
 former replica members (flagged by `clusterset_verify.py`).
 
-Mode switches run `Cluster.switchToMultiPrimaryMode()` or
-`Cluster.switchToSinglePrimaryMode()`: MySQL Shell runs the Group Replication
+Mode switches run `Cluster.switch_to_multi_primary_mode()` or
+`Cluster.switch_to_single_primary_mode()`: MySQL Shell runs the Group Replication
 switch, sets `auto_increment_increment` and `auto_increment_offset` on every
 member, and updates the mode in the cluster metadata. Multi-primary uses
 increment 7, or the group size when larger, and offset
@@ -8578,22 +8596,22 @@ increment 7, or the group size when larger, and offset
 Member rejoin runs through the connected ONLINE member with quorum and an ONLINE primary, and allows
 incremental recovery only. If the missing transactions are gone from every
 member's binary logs, MySQL Shell refuses and nothing changes; the user then
-runs `cluster.rejoinInstance()` with `recoveryMethod: "clone"` in MySQL Shell.
+runs `cluster.rejoin_instance()` with `recoveryMethod: "clone"` in MySQL Shell.
 MySQL Shell connects to the missing member with this connection's account,
 which must exist there too.
 
-`ClusterSet.setPrimaryCluster(name)` is a controlled switchover: MySQL Shell
+`ClusterSet.set_primary_cluster(name)` is a controlled switchover: MySQL Shell
 waits for the new primary cluster to catch up and moves the replication
 channels; the old primary becomes a replica cluster. MySQL Shell refuses
 an unreachable or unhealthy primary or target, or a target with transactions
-the primary does not have. `ClusterSet.forcePrimaryCluster(name)` is an
+the primary does not have. `ClusterSet.force_primary_cluster(name)` is an
 emergency failover to any eligible named replica cluster and invalidates the old primary.
 It refuses while any instance of the primary cluster is reachable, including a primary without quorum or an OFFLINE member. The catalog requires complete fresh reachability evidence; it does not infer that all primary instances are unreachable from a channel error. MySQL Shell verifies remote reachability, cluster health and GTIDs before these ClusterSet operations. Transactions
 the old primary committed that this cluster did not receive are lost; the
 review warns to fence the old primary or confirm it is down before proceeding.
-`ClusterSet.rejoinCluster(name)` rejoins an invalidated cluster as a replica
+`ClusterSet.rejoin_cluster(name)` rejoins an invalidated cluster as a replica
 cluster, refusing errant transactions. In a replica cluster, Make primary
-uses `Cluster.setPrimaryInstance()` because the server refuses the Group
+uses `Cluster.set_primary_instance()` because the server refuses the Group
 Replication switchover function while the replica channel runs on its primary.
 ClusterSet plans warn when their metadata view comes from a replica cluster.
 
@@ -8613,7 +8631,7 @@ that Shell checks. Replica clusters still require the complete AdminAPI
 status, including remote GTID consistency checks (:593–600), so rejoin
 stays disabled there when that status is unavailable. Explicit non-OK
 status is never overridden. MySQL Shell repeats its own preconditions
-inside the reviewed `rejoinInstance` call.
+inside the reviewed `rejoin_instance` call.
 
 Every MySQL Shell change uses the same reviewed-change policy, review token
 and audit path as the other Cluster changes. The exact call is shown at
@@ -8625,17 +8643,20 @@ cluster names, roles and invalidation flags. Metadata instance addresses are val
 cluster and Router names are retained as data and JSON-encoded in the exact call.
 
 `cluster_shell.ShellWriter` sends the reviewed script on standard input to
-`mysqlsh --js --no-wizard --quiet-start=2`. The account is passed in a private
+`mysqlsh --py --no-wizard --quiet-start=2` (enforced before spawn by
+`lifecycle._require_shell_python_mode`). The account is passed in a private
 0600 option file, never on the command line or in the environment. The Shell
 runs with an empty temporary `HOME` and `MYSQLSH_USER_CONFIG_HOME`, so no user
 startup script or saved credential takes part. For a replica target probe,
-`shell.parseUri(session.uri)` supplies the current account and TLS options;
-the script replaces host/port with the reviewed target and removes socket
-and schema. Shell's session URI excludes its password. `ShellWriter` passes
-that password through a separate 0600 JSON file in a private temporary
-directory, with only the file path in `MYFLAMES_SHELL_PASSWORD_FILE`.
-`shell.openSession` receives it through `os.loadTextFile`; the password stays
-out of the reviewed script, argv, environment values and audit. Both private
+`shell.parse_uri(session.uri)` supplies the current account and TLS options;
+the script sets the scheme to mysql, replaces host/port with the reviewed
+target and removes socket and schema. Shell's session URI excludes its
+password. `ShellWriter` passes that password through a separate 0600 JSON
+file in a private temporary directory, with only the file path in
+`MYFLAMES_SHELL_PASSWORD_FILE`; the probe reads it with `open()` and
+`json.load` and hands it to `shell.open_session(options, password)`. The
+password stays out of the reviewed script, argv, environment values and
+audit. Both private
 credential files are cleaned up when the invocation exits. A socket connection passes
 through that socket. MySQL Shell changes stay disabled over an SSH connection,
 because MySQL Shell connects to the other members directly with this connection's
@@ -8663,7 +8684,7 @@ client does not roll back a server-side clone. The transport retains its
 separate inactivity and overall clone limits for an already running call.
 
 Before these calls, the first script line uses the Shell global session's
-`runSql("SELECT @@global.server_uuid").fetchOne()[0]` to compare the reviewed
+`run_sql("SELECT @@global.server_uuid").fetch_one()[0]` to compare the reviewed
 UUID, throwing `MYFLAMES_IDENTITY_MISMATCH` if different. No AdminAPI method
 is evaluated before this check. AdminAPI opens separate connections
 (`modules/adminapi/mod_dba.cc:849–862`), so this UUID check covers only the
@@ -8739,10 +8760,10 @@ MySQL Shell prints Python tracebacks via `PyErr_Print()` in
 `  File "<string>", line <line>, in <module>` (or `  File "<string>", line <line>`
 for syntax errors). Only full physical traceback blocks supply a location, and
 blank or progress lines break adjacency between frames and the exception line.
-When stderr contains both a `line > 1` traceback and a forged `line 1` block
-(either earlier in progress or embedded inside a server message), `line > 1`
-takes precedence; a line-1 `MYFLAMES_IDENTITY_MISMATCH` refusal also requires
-that the final non-empty stderr line is `RuntimeError: MYFLAMES_IDENTITY_MISMATCH`.
+When stderr contains more than one traceback-shaped block, the statement
+location and provenance are unknown; a line-1 `MYFLAMES_IDENTITY_MISMATCH`
+refusal requires a single line-1 traceback block and that the final non-empty
+stderr line is `RuntimeError: MYFLAMES_IDENTITY_MISMATCH`.
 NOTE, WARNING and INFO lines cannot supply a location;
 Unicode separators inside a line do not create extra output lines. Stdout is
 progress and cannot supply a location or an

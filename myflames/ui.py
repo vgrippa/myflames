@@ -2667,7 +2667,7 @@ def _action_response(path, payload, workspace):
                                                      timeout, idle_timeout=idle_timeout)
 
     def action_verdict(plan):
-        # This one fixed AdminAPI expression is read-only. Arbitrary JS and
+        # This one fixed AdminAPI expression is read-only. Arbitrary Shell code and
         # all other actions retain the risky policy floor. The complete plan
         # and its derived guard still need a valid token and fresh match.
         calls = plan.get("statements") or []

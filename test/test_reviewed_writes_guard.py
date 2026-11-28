@@ -411,7 +411,7 @@ class GuardTests(unittest.TestCase):
             for observed in ('changed', 'unchanged', 'unreadable'):
                 with self.subTest(error=error, observed=observed):
                     plan = self.plan()
-                    plan.update(via='mysqlsh', statements=['dba.getCluster().switchToMultiPrimaryMode();'])
+                    plan.update(via='mysqlsh', statements=['dba.get_cluster().switch_to_multi_primary_mode()'])
                     writer, progress = Writer(error), reviewed_writes.Progress(1)
                     after = mock.Mock(return_value={'changed': observed == 'changed'})
                     if observed == 'unreadable':

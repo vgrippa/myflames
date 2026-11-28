@@ -147,17 +147,19 @@ def routing_change(active, password, value):
     Use the backend's private option-file writer, keeping credentials off argv
     and stdin. This is separate from the reviewed action being tested.
     """
-    from myflames import lifecycle
+    from myflames import cluster_shell, lifecycle
     import shutil
     path = shutil.which("mysqlsh")
     if not path:
         raise RuntimeError("MySQL Shell is unavailable for the routing drift proof.")
     options = dict(active, password=password)
     tool = {"name": "mysqlsh", "path": path, "engine": "mysql"}
-    script = 'dba.getClusterSet().setRoutingOption("stats_updates_frequency", %s);\n' % json.dumps(value)
+    script = ("dba.get_cluster_set().set_routing_option(\"stats_updates_frequency\", %s)\n"
+              "print(%s)\n") % (cluster_shell.py_literal(value),
+                                cluster_shell.py_literal("MFCS_ROUTING_DRIFT_DONE"))
     event("routing_drift_call", {"statement": script.strip()})
     with lifecycle._credentials(options, tool) as (argv, env):
-        result = subprocess.run(argv + ["--js", "--no-wizard", "--quiet-start=2"],
+        result = subprocess.run(argv + ["--py", "--no-wizard", "--quiet-start=2"],
                                 input=script, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 universal_newlines=True, env=env, timeout=120)
     event("routing_drift_result", {"returncode": result.returncode,
