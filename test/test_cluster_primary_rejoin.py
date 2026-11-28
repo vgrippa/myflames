@@ -50,9 +50,9 @@ class PrimaryRejoinTests(unittest.TestCase):
         member = self.member(report)
         plan = cluster.plan_action(report, "rejoin_instance", member["key"], shell_fixtures.CHECKS)
         self.assertEqual(plan["member_key"], member["key"])
-        self.assertIn("rejoinInstance", plan["statements"][0])
+        self.assertIn("rejoin_instance", plan["statements"][0])
         self.assertIn(member["address"], plan["statements"][0])
-        self.assertIn('recoveryMethod: "incremental"', plan["statements"][0])
+        self.assertIn('"recoveryMethod": "incremental"', plan["statements"][0])
 
     def test_primary_proof_requires_complete_current_local_identity_and_health(self):
         changes = (
@@ -184,7 +184,11 @@ class DissolvePreconditionTests(execution_fixtures.EndpointHarness):
         for source in ("mysqlsh", "mysql", "unknown"):
             with self.subTest(source=source):
                 before = copy.deepcopy(self.report)
-                self.warning = message + " (MYSQLSH 51004)\n at STDIN:2\n"
+                self.warning = (
+                    "Traceback (most recent call last):\n"
+                    '  File "<string>", line 2, in <module>\n'
+                    "mysqlsh.Error: Shell Error (51004): " + message + "\n"
+                )
                 self.error = "mysqlsh exited 1: ERROR 51004 at line 2: " + message
                 self.error_info = {"source": source, "code": 51004, "line": 2, "stage": "adminapi"}
                 result = self.apply(self.plan("dissolve_clusterset"))

@@ -3,7 +3,7 @@
 """ClusterSet preparation and outcome handling around the shared review gate.
 
 This module never constructs a write at execution time. reviewed_writes sends
-the bound JavaScript after a fresh plan matches, and this layer qualifies its
+the bound Python script after a fresh plan matches, and this layer qualifies its
 result using independent SQL evidence and completes the same audit record.
 """
 from contextlib import contextmanager
@@ -238,10 +238,12 @@ def read_candidate(conn, report, action, checks):
         fenced = c._on(variables.get("super_read_only"))
         if not isinstance(fenced, bool):
             raise ValueError("The standalone server's super_read_only could not be read.")
-        # checkInstanceConfiguration is read-only. Unlike a create dryRun, it
+        # check_instance_configuration is read-only. Unlike a create dryRun, it
         # performs no provisioning and never changes super_read_only.
         script = target_session_guard({"server_uuid": uuid}) + [
-            'print("MYFLAMES_CONFIG=" + JSON.stringify(dba.checkInstanceConfiguration()));']
+            'print("MYFLAMES_CONFIG=" + __import__("json").dumps('
+            'dba.check_instance_configuration(), allow_nan=False, '
+            'default=lambda v: dict(v.items()) if hasattr(v, "items") else list(v)))']
         output = ShellWriter(target, checks.get("shell")).run_write("\n".join(script), timeout=120)
         # ShellWriter validates raw private output before redaction. A
         # password can overlap the marker, a JSON key or the "ok" value.

@@ -44,7 +44,7 @@ class CatalogAndPlanTests(unittest.TestCase):
                 remove = cluster.plan_action(report, "remove_cluster:" + name, checks=checks,
                                              parameters={"force": True})
                 self.assertTrue(remove["parameters"]["force"])
-                self.assertIn("removeCluster", remove["statements"][0])
+                self.assertIn("remove_cluster", remove["statements"][0])
 
     def test_diagnostic_without_recorded_primary_is_disabled_before_review(self):
         for primary_state in ("role_recorded", "role_missing", "invalidated", "mismatched_name"):

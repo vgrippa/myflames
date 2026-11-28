@@ -880,7 +880,7 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(plan['expect']['member']['key'], missing['key'])
         self.assertEqual(plan['expect']['target']['profile_id'], active['id'])
         self.assertEqual(plan['expect']['target']['server_identity'], cluster.target_server_identity(report))
-        self.assertIn('rejoinInstance("%s", {recoveryMethod: "incremental"})' % missing['address'],
+        self.assertIn('rejoin_instance("%s", {"recoveryMethod": "incremental"})' % missing['address'],
                       plan['statements'][0])
         self.assertEqual(plan['typed_guard'], missing['name'])
         self.assertEqual(plan['target_text'], missing['name'])

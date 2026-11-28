@@ -534,25 +534,27 @@ class TestClusterSetPlans(Home):
         self.assertIn('.status(', check['statements'][0])
         self.assertIn('extended', check['statements'][0])
         self.assertNotIn(m.CLUSTER_ACTION_TAG, check['statements'][0])
+        self.assertNotIn(m.CLUSTER_SHELL_ACTION_TAG, check['statements'][0])
         replica = next(c for c in report['clusterset']['clusters'] if c['name'] == 'drcluster')
         replica['status'] = 'NOT_REPLICATING'
         replica['channel']['present'] = False
         repair = self.plan(report, 'repair_cluster:drcluster')
         self.assertIsNone(repair['typed_guard'])
-        self.assertIn('.rejoinCluster("drcluster")', repair['statements'][0])
+        self.assertIn('.rejoin_cluster("drcluster")', repair['statements'][0])
         self.assertNotIn('removeCluster', repair['undo'])
 
     def test_create_uses_saved_address_and_requires_an_explicit_recovery_method(self):
+        import ast
         report = clusterset_report()
         plan = self.plan(report, 'create_replica_cluster:spare',
                          parameters={'name': 'new-cluster', 'recoveryMethod': 'incremental'})
         call = plan['statements'][0]
         self.assertIn('"saved-endpoint:3307"', call)
-        # Object arguments use JSON.parse to preserve __proto__ as data;
-        # decode both JSON layers instead of matching its display escapes.
-        encoded, _ = json.JSONDecoder().raw_decode(call.split('JSON.parse(', 1)[1])
-        self.assertEqual(json.loads(encoded)['recoveryMethod'], 'incremental')
-        self.assertIn('recoveryProgress', call)
+        parsed = ast.parse(call, mode='eval' if '#' not in call else 'exec')
+        call_node = parsed.body[0].value if hasattr(parsed.body, '__iter__') else parsed.body
+        options = ast.literal_eval(call_node.args[2])
+        self.assertEqual(options['recoveryMethod'], 'incremental')
+        self.assertEqual(options['recoveryProgress'], 1)
         self.assertNotIn('dryRun', call)
         self.assertTrue(all(isinstance(k, str) and isinstance(v, str) for k, v in plan['facts']), plan['facts'])
         facts = dict(plan['facts'])
@@ -580,9 +582,9 @@ class TestClusterSetPlans(Home):
         self.assertEqual(plan['expect']['server_identity']['target_instance'], {
             'address': candidate['address'], 'server_uuid': candidate['server_uuid']})
         guard = reviewed_writes.session_guard(plan)[0]
-        self.assertIn('shell.openSession', guard)
+        self.assertIn('shell.open_session', guard)
         self.assertIn(candidate['server_uuid'], guard)
-        self.assertIn('myflamesTarget.close()', guard)
+        self.assertIn('myflames_target.close()', guard)
 
     def test_routing_options_accept_only_supported_values_and_shell_versions(self):
         cases = [('target_cluster', 'drcluster', (8, 0, 27)),
@@ -757,7 +759,7 @@ class TestClusterSetPlans(Home):
         identity = {'profile_id': 'cs-0', 'type': 'production'}
         token = tokens.issue('cluster_action', identity, reviewed_writes.review_details(plan))
         for field, value in (('typed_guard', None), ('description', 'Nothing changes.'),
-                             ('statements', ['myflamesClusterSet.dissolve();']), ('warnings', [])):
+                             ('statements', ['myflames_cluster_set.dissolve()']), ('warnings', [])):
             changed = copy.deepcopy(plan)
             changed[field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):

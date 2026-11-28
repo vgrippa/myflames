@@ -433,15 +433,18 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(out['status'], 'done')
             self.assertEqual(writer.writes, ['\n'.join(plan['statements'])])
 
-    def test_shell_guard_is_javascript_derived_from_the_reviewed_uuid(self):
+    def test_shell_guard_is_python_derived_from_the_reviewed_uuid(self):
         plan = self.plan()
-        plan.update(via='mysqlsh', statements=['dba.getCluster().switchToMultiPrimaryMode();'],
-                    session_guard=['dba.getCluster().dissolve();'])
+        plan.update(via='mysqlsh', statements=['dba.get_cluster().switch_to_multi_primary_mode()'],
+                    session_guard=['dba.get_cluster().dissolve()'])
         writer = Writer()
         details = reviewed_writes.review_details(plan)
         guard = details['session_guard']
-        self.assertEqual(guard, ['if (session.runSql("SELECT @@global.server_uuid").fetchOne()[0] !== "%s") '
-                                '{ throw new Error("MYFLAMES_IDENTITY_MISMATCH"); }' % UUID])
+        self.assertEqual(guard, [
+            '_myflames_row = session.run_sql("SELECT @@global.server_uuid").fetch_one(); '
+            '(_myflames_row is not None and len(_myflames_row) > 0 and _myflames_row[0] == "%s") or '
+            '(_ for _ in ()).throw(RuntimeError("MYFLAMES_IDENTITY_MISMATCH"))' % UUID
+        ])
         out = reviewed_writes.execute(writer, plan, lambda: copy.deepcopy(plan), 'test', audit=self.audit())
         self.assertEqual(out['status'], 'done')
         self.assertEqual(writer.writes, ['\n'.join(guard + plan['statements'])])

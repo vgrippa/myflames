@@ -54,7 +54,7 @@ class RejoinIdentityTests(unittest.TestCase):
         self.assertEqual(plan["expect"]["server_identity"].get("target_instance"), expected)
         guard = reviewed_writes.session_guard(plan)
         self.assertEqual(len(guard), 1)
-        self.assertTrue(guard[0].startswith("/*myflames:instance "))
+        self.assertTrue(guard[0].startswith("r'myflames:instance "))
         self.assertIn(member["uuid"], guard[0])
         self.assertIn(member["address"], guard[0])
 
@@ -126,10 +126,10 @@ class RejoinIdentityTests(unittest.TestCase):
     def test_invalid_transport_marker_refuses_before_any_connection(self):
         for target in ({"address": "victim:3306", "server_uuid": "invalid"},
                        {"address": "victim:65536", "server_uuid": self.member["uuid"]},
-                       {"address": "victim:3306*/doWrite();/*", "server_uuid": self.member["uuid"]},
+                       {"address": "victim:3306'; do_write() #", "server_uuid": self.member["uuid"]},
                        {"address": "victim:3306", "server_uuid": self.member["uuid"], "password": "injected"}):
             with self.subTest(target=target):
-                script = "/*myflames:instance %s*/ " % json.dumps(target) + "print('never');"
+                script = "r'myflames:instance %s'; print('never')" % json.dumps(target)
                 with self.transports() as (opened, credentials, shell), \
                         self.assertRaises(reviewed_writes.Refusal):
                     cluster_shell.ShellWriter(self.source, fixtures.SHELL).run_write(script)
@@ -139,10 +139,10 @@ class RejoinIdentityTests(unittest.TestCase):
 
     def test_malformed_transport_marker_refuses_before_any_connection(self):
         target = json.dumps({"address": self.member["address"], "server_uuid": self.member["uuid"]})
-        for script in ("/*myflames:instance" + target + "*/ print('never');",
-                       "/*myflames:instance " + target,
-                       "/*myflames:instance " + target + "\n*/ print('never');",
-                       "/*myflames:instance \n" + target + "*/ print('never');"):
+        for script in ("r'myflames:instance" + target + "'; print('never')",
+                       "r'myflames:instance " + target,
+                       "r'myflames:instance " + target + "\n'; print('never')",
+                       "r'myflames:instance \n" + target + "'; print('never')"):
             with self.subTest(script=script):
                 with self.transports() as (opened, credentials, shell), \
                         self.assertRaises(reviewed_writes.Refusal):

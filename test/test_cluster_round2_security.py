@@ -51,7 +51,7 @@ class PrimaryInstanceIdentityTests(fixtures.Home):
         self.assertEqual(details["expect"]["server_identity"]["target_instance"], expected)
         guard = details["session_guard"]
         self.assertEqual(len(guard), 1)
-        self.assertTrue(guard[0].startswith("/*myflames:instance "))
+        self.assertTrue(guard[0].startswith("r'myflames:instance "))
         self.assertIn(self.member["address"], guard[0])
         self.assertIn(self.member["uuid"], guard[0])
 
@@ -144,10 +144,10 @@ class AdminAPITimeoutTests(unittest.TestCase):
                         builder(timeout)
             for timeout in (0, 1, cluster.SHELL_TIMEOUT - 1):
                 with self.subTest(action=name, timeout=timeout):
-                    # The final options argument is a JSON.parse string,
-                    # so decode both the JavaScript string and its JSON.
-                    encoded = builder(timeout).split("JSON.parse(", 1)[1][:-3]
-                    self.assertEqual(json.loads(json.loads(encoded))["timeout"], timeout)
+                    import ast
+                    parsed = ast.parse(builder(timeout), mode="eval")
+                    options = ast.literal_eval(parsed.body.args[-1])
+                    self.assertEqual(options["timeout"], timeout)
 
     def test_timeout_keeps_integer_type_and_nonnegative_validation(self):
         for name, builder in self.builders():

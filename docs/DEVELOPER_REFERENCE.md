@@ -2372,22 +2372,24 @@ a partial outcome. No after-read or retry follows a definite mismatch. Other
 packet errors use that statement's existing failure contract. Account plans
 that need several client invocations guard each invocation and retain earlier
 accepted statements after a later refusal. Cluster SQL and UDF actions are covered
-by `reviewed_writes`; MySQL Shell actions derive a JavaScript guard instead:
+by `reviewed_writes`; myflames runs the MySQL Shell scripts it builds in Python
+mode (`--py`), deriving a Python guard instead:
 the first line reads `@@global.server_uuid` through the Shell's global
-`session.runSql(...).fetchOne()`, before any `dba` or AdminAPI call. It then
+`session.run_sql(...).fetch_one()`, before any `dba` or AdminAPI call. It then
 checks the returned AdminAPI object's extended status: a Cluster's group UUID
-(`status({extended: 1})`), or a ClusterSet's `status({extended: 2})` (domain
+(`status({"extended": 1})`), or a ClusterSet's `status({"extended": 2})` (domain
 name, exact cluster-to-group UUID map, cluster roles, invalidation flags,
 primary cluster and `metadataServer` address against reviewed metadata), plus
 the global session's `view_id` (selected without SQL interpolation and compared
-in JavaScript) and, for `create_replica_cluster`, a short `shell.openSession`
+in Python) and, for `create_replica_cluster`, a short `shell.open_session`
 UUID check on the reviewed spare address (password from private 0600
-`MYFLAMES_SHELL_PASSWORD_FILE`) immediately before `createReplicaCluster`. The
-action reuses that checked `myflamesCluster` or `myflamesClusterSet` object;
+`MYFLAMES_SHELL_PASSWORD_FILE`) immediately before `create_replica_cluster`. The
+action reuses that checked `myflames_cluster` or `myflames_cluster_set` object;
 AdminAPI manages its own member connections. A different identity
-throws `MYFLAMES_IDENTITY_MISMATCH`; `ShellWriter` maps that first-line
-exception to a refusal with `sent: []`. Its guard is reviewed, token-bound and
-audited like the SQL prefix, and later error line numbers exclude it.
+raises `RuntimeError("MYFLAMES_IDENTITY_MISMATCH")`; `ShellWriter` maps that
+first-line exception to a refusal with `sent: []`. Its guard is reviewed,
+token-bound and audited like the SQL prefix, and later error line numbers
+exclude it.
 ProxySQL Admin checks its persisted UUID with an Admin-local SQLite guard
 in the same batch login as the changes (see [ProxySQL](#proxysql)). Readyset
 retains its separate status re-read; its public-key `SHOW` cannot serve as a
@@ -7749,20 +7751,21 @@ identity/role, route UUID, metadata `view_id` and (for switchover, failover,
 both removal choices and routing changes) stored global and per-Router
 `routing_configuration` are bound and rebuilt immediately before sending
 (routing configuration is compared with type-strict canonical JSON so booleans
-and integers never conflate). The derived Shell session guard checks the global
-session's UUID, then the AdminAPI object's own `status({extended: 2})` (domain,
+and integers never conflate). myflames runs the MySQL Shell scripts it builds in
+Python mode (`--py`). The derived Shell session guard checks the global
+session's UUID, then the AdminAPI object's own `status({"extended": 2})` (domain,
 exact cluster/group UUID map, roles, invalidation, primary cluster and
 `metadataServer` address against reviewed metadata addresses), then the global
 session's `view_id` (selected without SQL name interpolation and compared in
-JavaScript), and for `create_replica_cluster` opens a short Shell session to the
+Python), and for `create_replica_cluster` opens a short Shell session to the
 reviewed spare address to verify `@@global.server_uuid` right before creation.
-The sender executes the reviewed JavaScript unchanged; no dry-run provisioning is offered.
+The sender executes the reviewed Python script unchanged; no dry-run provisioning is offered.
 Creation catalog entries need a known direct, non-Read-only saved group identity
 outside cluster metadata (unprobed members of any metadata cluster are excluded
 by UUID and endpoint); `prepare_action` enforces the catalog route, Shell/version
 and spare transport/Read-only gates before opening the spare for standalone SQL
 checks (including verifying that `report_host`/`report_port` matches the saved
-direct endpoint) and the read-only `dba.checkInstanceConfiguration()` check. A
+direct endpoint) and the read-only `dba.check_instance_configuration()` check. A
 successful check must report `status: "ok"`; GTID subset, version, stopped GR,
 no existing cluster metadata and `super_read_only` are read separately through a
 UUID-bound `_ClusterSetReader`.
@@ -7826,16 +7829,16 @@ produces `failed, nothing changed`. Any MySQL Shell error after starting
 produces `unknown or partial`: no action-level exception proves an internal
 pre-mutation stage (even `MYSQLSH 51004` during `dissolve` follows lock
 acquisition that can install persistent locking-service UDFs without binary
-logging). One pending audit record contains the bound guard and JS, then is
-completed with the outcome class and SQL evidence. The fixed `check_clusterset`
-expression is read-only (`ui.py` allows `read` policy only when the reviewed
-statement equals `_shell_check_clusterset(SHELL_MIN_VERSION)`), keeps the review
-token/identity gate, and returns `status({extended: 1})` JSON in `shell_output`
-(`ShellWriter` validates the raw JSON against the reviewed `domainName`,
-`clusters` object and `status` string; `clusterset_execution.finish` consumes
-the retained validation evidence). Its policy permits a read-only connection
-(`ClusterPlace.tsx` separates `readBlock` from `changeBlock`); arbitrary
-JavaScript keeps the risky policy floor. In the workspace, `ActionReview.tsx`
+logging). One pending audit record contains the bound guard and Python script,
+then is completed with the outcome class and SQL evidence. The fixed
+`check_clusterset` expression is read-only (`ui.py` allows `read` policy only
+when the reviewed statement equals `_shell_check_clusterset(SHELL_MIN_VERSION)`),
+keeps the review token/identity gate, and returns `status({"extended": 1})` JSON
+in `shell_output` (`ShellWriter` validates the raw JSON against the reviewed
+`domainName`, `clusters` object and `status` string; `clusterset_execution.finish`
+consumes the retained validation evidence). Its policy permits a read-only
+connection (`ClusterPlace.tsx` separates `readBlock` from `changeBlock`);
+arbitrary Shell scripts keep the risky policy floor. In the workspace, `ActionReview.tsx`
 renders the derived **Identity check** disclosure (open by default, Copy copies
 the complete script as sent) and collapsible **SQL verification** table
 (`VerificationSection`: Server, Fact, Expected, Actual, Result **Verified** /
@@ -8259,34 +8262,39 @@ Set-level eligibility instead uses each target cluster's fresh route, quorum
 and primary evidence. Both InnoDB Cluster mode switches are disabled in
 any ClusterSet, including its primary cluster, and require every member ONLINE.
 
-The reviewed statements below are JavaScript AdminAPI calls, tagged
-`/*myflames:cluster_op*/` (except `check_clusterset`, which is untagged).
-The first-line session guard obtains and checks `myflamesCluster` (`dba.getCluster()`)
-or `myflamesClusterSet` (`dba.getClusterSet()`), and the reviewed action line
-reuses that checked object instead of opening another unchecked AdminAPI session.
+myflames runs the MySQL Shell scripts it builds in Python mode (`--py`,
+`--no-wizard`, `--quiet-start=2`). The reviewed statements below are Python
+AdminAPI calls, tagged with a trailing `# myflames:cluster_op` comment (except
+`check_clusterset`, which is untagged).
+The first-line session guard obtains and checks `myflames_cluster`
+(`dba.get_cluster()`) or `myflames_cluster_set` (`dba.get_cluster_set()`), and
+the reviewed action line reuses that checked object instead of opening another
+unchecked AdminAPI session.
 
 | Action | Reviewed call | Additional offering conditions | Typed name |
 | --- | --- | --- | --- |
-| `switch_to_multi_primary` | `myflamesCluster.switchToMultiPrimaryMode();` | not in a ClusterSet, every member ONLINE, currently single-primary | cluster name |
-| `switch_to_single_primary` | `myflamesCluster.switchToSinglePrimaryMode();` | not in a ClusterSet, every member ONLINE, currently multi-primary | cluster name |
-| `rejoin_instance` Rejoin to the cluster… | `myflamesCluster.rejoinInstance("<host:port>", {recoveryMethod: "incremental"});` | metadata 2.0.0+, target in metadata and MISSING, OFFLINE or ERROR, valid metadata address, an ONLINE primary and quorum, cluster not invalidated, local cluster's ClusterSet global status exactly OK when in a set | member name |
-| `switchover` Make primary… | `myflamesCluster.setPrimaryInstance("<host:port>");` | ClusterSet replica cluster, single-primary, target ONLINE SECONDARY with a UUID and valid metadata address | no |
-| `set_primary_cluster:<name>` | `myflamesClusterSet.setPrimaryCluster(name[, options]);` | replica read OK, primary available and confirmed unfenced (`fenced_writes === False`), routing configuration readable | no |
-| `force_primary_cluster:<name>` | `myflamesClusterSet.forcePrimaryCluster(name[, options]);` | any reachable non-invalidated replica, routing configuration readable, every old-primary member confirmed unreachable | target cluster name |
-| `rejoin_cluster:<name>` | `myflamesClusterSet.rejoinCluster(name);` | reachable invalidated target, primary available and confirmed unfenced (`fenced_writes === False`) | no |
-| `repair_cluster:<name>` | `myflamesClusterSet.rejoinCluster(name);` | non-invalidated replica with observed channel trouble, primary available and confirmed unfenced (`fenced_writes === False`) | no |
-| `remove_cluster:<name>` | `myflamesClusterSet.removeCluster(name[, options]);` | replica or invalidated target; primary available and confirmed unfenced (`fenced_writes === False`); routing configuration read; healthy channel or explicitly forced unreachable target | cluster name |
-| `remove_cluster_keep:<name>` | `myflamesClusterSet.removeCluster(name, {dissolve: false, ...});` | reachable replica or invalidated target with quorum, ONLINE primary and healthy channel (no force on unreachable targets); primary available and confirmed unfenced (`fenced_writes === False`); routing configuration read; Shell 9.0.0+ | cluster name |
-| `set_routing_option[:<address::name>]` | `myflamesClusterSet.setRoutingOption([router,] option, value);` | primary available and confirmed unfenced (`fenced_writes === False`), global and Router metadata readable | no |
-| `create_replica_cluster:<profile_id>` | `myflamesClusterSet.createReplicaCluster(address, name, options);` | primary available and confirmed unfenced (`fenced_writes === False`); direct, non-Read-only standalone MySQL 8.0.27+ target in the active Group connection outside cluster metadata whose reported address matches its saved endpoint | new cluster name |
-| `dissolve_clusterset` | `myflamesClusterSet.dissolve([options]);` | primary available, Shell 9.0.0+ | ClusterSet name |
-| `check_clusterset` | `print(JSON.stringify(myflamesClusterSet.status({extended: 1}), null, 2));` (untagged) | readable set identity with a primary cluster recorded in the view; Shell opens connections to every member; permitted on Read-only connections | none, read-only |
+| `switch_to_multi_primary` | `myflames_cluster.switch_to_multi_primary_mode()` | not in a ClusterSet, every member ONLINE, currently single-primary | cluster name |
+| `switch_to_single_primary` | `myflames_cluster.switch_to_single_primary_mode()` | not in a ClusterSet, every member ONLINE, currently multi-primary | cluster name |
+| `rejoin_instance` Rejoin to the cluster… | `myflames_cluster.rejoin_instance("<host:port>", {"recoveryMethod": "incremental"})` | metadata 2.0.0+, target in metadata and MISSING, OFFLINE or ERROR, valid metadata address, an ONLINE primary and quorum, cluster not invalidated, local cluster's ClusterSet global status exactly OK when in a set | member name |
+| `switchover` Make primary… | `myflames_cluster.set_primary_instance("<host:port>")` | ClusterSet replica cluster, single-primary, target ONLINE SECONDARY with a UUID and valid metadata address | no |
+| `set_primary_cluster:<name>` | `myflames_cluster_set.set_primary_cluster(name[, options])` | replica read OK, primary available and confirmed unfenced (`fenced_writes === False`), routing configuration readable | no |
+| `force_primary_cluster:<name>` | `myflames_cluster_set.force_primary_cluster(name[, options])` | any reachable non-invalidated replica, routing configuration readable, every old-primary member confirmed unreachable | target cluster name |
+| `rejoin_cluster:<name>` | `myflames_cluster_set.rejoin_cluster(name)` | reachable invalidated target, primary available and confirmed unfenced (`fenced_writes === False`) | no |
+| `repair_cluster:<name>` | `myflames_cluster_set.rejoin_cluster(name)` | non-invalidated replica with observed channel trouble, primary available and confirmed unfenced (`fenced_writes === False`) | no |
+| `remove_cluster:<name>` | `myflames_cluster_set.remove_cluster(name[, options])` | replica or invalidated target; primary available and confirmed unfenced (`fenced_writes === False`); routing configuration read; healthy channel or explicitly forced unreachable target | cluster name |
+| `remove_cluster_keep:<name>` | `myflames_cluster_set.remove_cluster(name, {"dissolve": False, ...})` | reachable replica or invalidated target with quorum, ONLINE primary and healthy channel (no force on unreachable targets); primary available and confirmed unfenced (`fenced_writes === False`); routing configuration read; Shell 9.0.0+ | cluster name |
+| `set_routing_option[:<address::name>]` | `myflames_cluster_set.set_routing_option([router,] option, value)` | primary available and confirmed unfenced (`fenced_writes === False`), global and Router metadata readable | no |
+| `create_replica_cluster:<profile_id>` | `myflames_cluster_set.create_replica_cluster(address, name, options)` | primary available and confirmed unfenced (`fenced_writes === False`); direct, non-Read-only standalone MySQL 8.0.27+ target in the active Group connection outside cluster metadata whose reported address matches its saved endpoint | new cluster name |
+| `dissolve_clusterset` | `myflames_cluster_set.dissolve([options])` | primary available, Shell 9.0.0+ | ClusterSet name |
+| `check_clusterset` | `print(__import__("json").dumps(myflames_cluster_set.status({"extended": 1}), indent=2, allow_nan=False, default=...))` (untagged) | readable set identity with a primary cluster recorded in the view; Shell opens connections to every member; permitted on Read-only connections | none, read-only |
 
 The table shows equivalent argument notation; the review contains the exact
-one-line call. `_js` encodes every server or user value as strict JSON;
-objects and arrays use `JSON.parse` to preserve own `__proto__` keys. Strings
-escape `<`, newlines and Unicode separators. No preview call is generated:
-creation and removal previews can modify servers in Shell 9104d2f0b.
+one-line call. `cluster_shell.py_literal` (`cluster._py`) encodes every server
+or user value as a pure-ASCII Python literal (data only, never concatenated
+into code): strings escape `<`, newlines, NUL, quotes, backslashes and Unicode
+separators, and JSON serialization converts Shell `Dict`/`List` values on Shell
+8.0.32 as well as 8.0.33+. No preview call is generated: creation and removal
+previews can modify servers in Shell 9104d2f0b.
 
 ##### ClusterSet plan contract
 
@@ -8558,9 +8566,9 @@ global session. The rest of that same first line obtains and checks the
 AdminAPI object: `Cluster.status({extended: 1}).defaultReplicaSet.groupName`
 must match the reviewed server's own `group_replication_group_name` variable.
 The field exists in Shell 8.0.32 (`modules/adminapi/cluster/status.cc:1555–1556,1798`
-at that tag). ClusterSet actions use `ClusterSet.status({extended: 2})`:
-`domainName`, the exact cluster-name to `clusters[name].groupName` map,
-each `clusterRole`, invalidation (`globalStatus === "INVALIDATED"`) and
+at that tag). ClusterSet actions use `ClusterSet.status({"extended": 2})`:
+`domainName`, the exact cluster-name to `clusters[name]["groupName"]` map,
+each `clusterRole`, invalidation (`globalStatus == "INVALIDATED"`) and
 `primaryCluster` must match the reviewed metadata. Extended level 2 retains
 those group names, including unavailable clusters; level 1 omits them
 (Shell tag 8.0.32, `modules/adminapi/cluster_set/status.cc:132–164`,
@@ -8573,19 +8581,20 @@ If status exposes `metadataServer`, its address must equal a reviewed member
 address from this set's metadata, excluding unrelated clusters and saved
 profile aliases. The same first line then selects `domain_name` and
 `CAST(view_id AS CHAR)` from `mysql_innodb_cluster_metadata.v2_cs_clustersets`
-on the global session. JavaScript requires exactly one matching domain and
+on the global session. Python requires exactly one matching domain and
 the exact reviewed decimal view string, preserving unsigned 64-bit values.
 The SQL contains no name interpolation or parameters, so Shell's SQL string
 escaping cannot depend on `NO_BACKSLASH_ESCAPES` here. A missing or changed
-identity throws the same mismatch marker before any action. The reviewed action calls
-`myflamesCluster` or `myflamesClusterSet`, reusing the checked object instead
+identity raises the same mismatch marker before any action. The reviewed action calls
+`myflames_cluster` or `myflames_cluster_set`, reusing the checked object instead
 of obtaining another object with new unchecked connections. Shell's
-`mysqlshdk/shellcore/shell_core.cc:140–177` evaluates stdin JavaScript as one
-script, so that exception prevents subsequent calls. `session_guard` exposes
-the derived JavaScript line to review, token binding and audit. Its identities
-come from `expect.server_identity`, including the AdminAPI object kind and
-group UUID or ClusterSet name, groups, roles, invalidation, primary cluster,
-member addresses and view. `ShellWriter`
+`mysqlshdk/shellcore/shell_core.cc:140–177` and
+`mysqlshdk/scripting/python_context.cc:717–765` evaluate stdin Python as one
+script via `PyRun_StringFlags`, so that exception prevents subsequent calls.
+`session_guard` exposes the derived Python line to review, token binding and
+audit. Its identities come from `expect.server_identity`, including the
+AdminAPI object kind and group UUID or ClusterSet name, groups, roles,
+invalidation, primary cluster, member addresses and view. `ShellWriter`
 maps the first-line marker to `refused` / `identity_mismatch` with every
 reviewed call `not_sent`; no after-read follows. Later exception locations
 subtract this prefix line, and a marker in a later AdminAPI error cannot
@@ -8614,25 +8623,29 @@ reviewed-write result is failed with nothing sent. Only the bare initial
 `MySQL Error <n>` format from Shell `src/mysqlsh/main.cc:633–645` establishes
 that failure: an AdminAPI-wrapped connection error without a location remains
 unknown. A statement exception maps
-to `ERROR <n> at line <l>: <message>` only when stderr supplies a call location,
-using the MySQL Shell number, the MySQL number, or 0 when neither is present.
-MySQL Shell appends that location in `mysqlshdk/scripting/types.cc:717` and
-`mysqlshdk/scripting/polyglot/utils/polyglot_error.cc:438`. Only a physical
-line consisting of ` at STDIN:<line>` (with optional `:<column>`, spaces or
-tabs and a CRLF terminator) supplies a location. The last such stderr
-location takes precedence over embedded text; only that physical line and
-its immediately preceding line supply the exception message and number.
-Blank and progress lines are preserved when deciding adjacency, so earlier
-echoed server text cannot be promoted into the exception. The immediately
-preceding exception supplies its message; the last number within that
-exception line wins. NOTE, WARNING and INFO lines cannot supply a location;
+to `ERROR <n> at line <l>: <message>` only when stderr supplies a Python
+traceback or syntax-error call location, using the MySQL Shell number
+(`mysqlsh.Error: Shell Error (<n>): ...`), the MySQL number
+(`mysqlsh.DBError: MySQL Error (<n>): ...`), or 0 when neither is present.
+MySQL Shell prints Python tracebacks via `PyErr_Print()` in
+`mysqlshdk/scripting/python_context.cc:758`, formatting `mysqlsh.Error` and
+`mysqlsh.DBError` from `python/packages/mysqlsh/__init__.py:40–55` with
+`Traceback (most recent call last):` and physical frame lines
+`  File "<string>", line <line>, in <module>` (or `  File "<string>", line <line>`
+for syntax errors). Only full physical traceback blocks supply a location, and
+blank or progress lines break adjacency between frames and the exception line.
+When stderr contains both a `line > 1` traceback and a forged `line 1` block
+(either earlier in progress or embedded inside a server message), `line > 1`
+takes precedence; a line-1 `MYFLAMES_IDENTITY_MISMATCH` refusal also requires
+that the final non-empty stderr line is `RuntimeError: MYFLAMES_IDENTITY_MISMATCH`.
+NOTE, WARNING and INFO lines cannot supply a location;
 Unicode separators inside a line do not create extra output lines. Stdout is
 progress and cannot supply a location or an
 exception number. Without a location, a numbered or
 typed exception retains its message with the statement location and outcome
 unknown; no line 1 is invented and no identity mismatch is inferred.
-An exception message containing `at STDIN:1` without a standalone call-site
-line stays unlocated and cannot suppress the after-read.
+An exception message containing a frame string without a standalone traceback
+block stays unlocated and cannot suppress the after-read.
 Since one AdminAPI call can fail after
 some steps ran, `verify_on_error` reads the cluster again and reports partial
 when the before/after comparison shows a visible change. That read also runs

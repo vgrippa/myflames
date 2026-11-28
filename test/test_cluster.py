@@ -2501,7 +2501,7 @@ class TestClusterSetReadModel(unittest.TestCase):
                     self.assertIn('source UUID', replica['status_reason'])
                     self.assertIn(primary_uuid, replica['status_reason'])
                     plan = m.plan_action(report, 'repair_cluster:drcluster', checks=checks)
-                    self.assertIn('.rejoinCluster("drcluster")', plan['statements'][0])
+                    self.assertIn('.rejoin_cluster("drcluster")', plan['statements'][0])
                 validate(report, SCHEMA)
                 assert_read_only(self, peer, m.CLUSTER_TAG)
 
@@ -2656,11 +2656,12 @@ class TestActionCatalog(unittest.TestCase):
                                              parameters=parameters)
                         if base == 'check_clusterset':
                             # The read-only Shell lane consumes this explicit
-                            # plan kind; the SQL classifier does not parse JS.
+                            # plan kind; the SQL classifier does not parse Python.
                             self.assertEqual((action['kind'], plan['kind']), ('read', 'read'))
                             self.assertTrue(plan['read_only'])
                             self.assertIsNone(plan['typed_guard'])
                             self.assertNotIn(m.CLUSTER_ACTION_TAG, plan['statements'][0])
+                            self.assertNotIn(m.CLUSTER_SHELL_ACTION_TAG, plan['statements'][0])
                         else:
                             self.assertEqual(action['kind'], reviewed_writes.worst_kind(plan['statements'])['kind'])
                     else:

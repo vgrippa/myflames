@@ -3460,13 +3460,14 @@ def check_in_text(router):
 #     verify_primary_cluster_not_recoverable); rejoinCluster(name) (:3324)
 #     for an invalidated cluster. A replica cluster's metadata is a
 #     replicated copy: MySQL Shell checks the primary cluster's before each.
-#   - Every Shell call is one reviewed statement (JavaScript), checked again
+#   - Every Shell call is one reviewed statement (Python mode), checked again
 #     from a fresh read like the SQL ones; an exception after part of an
 #     operation ran is judged from a read after it (reviewed_writes,
 #     verify_on_error).
 
 ACTION_SCHEMA_VERSION = "cluster-action-1.1"
 CLUSTER_ACTION_TAG = "/*myflames:cluster_op*/ "
+CLUSTER_SHELL_ACTION_TAG = "  # myflames:cluster_op"
 GR_UDF_MIN = (8, 0, 13)
 #: START GROUP_REPLICATION and the UDFs wait for the group (a join, the old
 #: primary's transactions), so a send waits longer than a read.
@@ -5148,7 +5149,10 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
             plan["warnings"].append("MySQL Shell connects to every member with %s's account." % target["profile_name"])
     if selected["why_not"]:
         plan["warnings"].append(selected["why_not"])
-    plan["statements"] = [CLUSTER_ACTION_TAG + s for s in plan["statements"]]
+    if plan.get("via") == "mysqlsh":
+        plan["statements"] = [s + CLUSTER_SHELL_ACTION_TAG for s in plan["statements"]]
+    else:
+        plan["statements"] = [CLUSTER_ACTION_TAG + s for s in plan["statements"]]
     plan["timeout_s"] = SHELL_TIMEOUT if plan.get("via") == "mysqlsh" else ACTION_TIMEOUT
     plan["checks"] = _checks(action, member, local)
     return plan
@@ -5378,17 +5382,10 @@ def _via_shell(report, action):
     return base == "switchover" and (report.get("clusterset") or {}).get("local_role") == "REPLICA"
 
 
-def _js(value):
-    """Strict JSON as a single JavaScript expression, including hostile text.
-
-    JSON.parse preserves object keys such as __proto__; a JS object literal
-    silently treats that key as a prototype setter. Escaping '<' also keeps
-    the exact reviewed line safe when copied into an HTML script element.
-    """
-    encoded = json.dumps(value, ensure_ascii=True, allow_nan=False).replace("<", "\\u003c")
-    if isinstance(value, (dict, list)):
-        return "JSON.parse(%s)" % json.dumps(encoded, ensure_ascii=True)
-    return encoded
+def _py(value):
+    """Strict JSON-compatible value as a single-line pure-ASCII Python literal."""
+    from .cluster_shell import py_literal
+    return py_literal(value)
 
 
 def _clusterset_shell_version(version, minimum):
@@ -5424,17 +5421,17 @@ def _clusterset_shell_options(options, allowed, version, gates=None):
 
 
 def _clusterset_call(method, arguments, options=None):
-    values = [_js(value) for value in arguments]
+    values = [_py(value) for value in arguments]
     if options:
-        values.append(_js(options))
-    return "myflamesClusterSet.%s(%s);" % (method, ", ".join(values))
+        values.append(_py(options))
+    return "myflames_cluster_set.%s(%s)" % (method, ", ".join(values))
 
 
 def _shell_set_primary_cluster(name, options, version):
     # mysql-shell @8.0.27 modules/adminapi/cluster_set/api_options.cc:153-162.
     _clusterset_shell_version(version, SHELL_CLUSTERSET_MIN_VERSION)
     options = _clusterset_shell_options(options, ("timeout", "invalidateReplicaClusters"), version)
-    return _clusterset_call("setPrimaryCluster", [name], options)
+    return _clusterset_call("set_primary_cluster", [name], options)
 
 
 def _shell_force_primary_cluster(name, options, version):
@@ -5442,14 +5439,14 @@ def _shell_force_primary_cluster(name, options, version):
     _clusterset_shell_version(version, SHELL_CLUSTERSET_MIN_VERSION)
     options = _clusterset_shell_options(options, ("timeout", "invalidateReplicaClusters"), version,
                                         {"timeout": (8, 0, 32)})
-    return _clusterset_call("forcePrimaryCluster", [name], options)
+    return _clusterset_call("force_primary_cluster", [name], options)
 
 
 def _shell_rejoin_cluster(name, version):
     # mysql-shell/modules/adminapi/cluster_set/api_options.cc:298 registers only
     # the preview option; this review never runs a preview call.
     _clusterset_shell_version(version, SHELL_CLUSTERSET_MIN_VERSION)
-    return _clusterset_call("rejoinCluster", [name])
+    return _clusterset_call("rejoin_cluster", [name])
 
 
 def _shell_repair_cluster(name, version):
@@ -5463,7 +5460,7 @@ def _shell_remove_cluster(name, options, version):
     _clusterset_shell_version(version, SHELL_CLUSTERSET_MIN_VERSION)
     options = _clusterset_shell_options(options, ("force", "timeout", "dissolve"), version,
                                         {"dissolve": (9, 0, 0)})
-    return _clusterset_call("removeCluster", [name], options)
+    return _clusterset_call("remove_cluster", [name], options)
 
 
 def _shell_set_routing_option(router, option, value, version):
@@ -5489,7 +5486,7 @@ def _shell_set_routing_option(router, option, value, version):
         }[option]()
         if not valid:
             raise ValueError("The value for %s is not valid." % option)
-    return _clusterset_call("setRoutingOption", ([router] if router is not None else []) + [option, value])
+    return _clusterset_call("set_routing_option", ([router] if router is not None else []) + [option, value])
 
 
 def _shell_create_replica_cluster(address, name, options, version):
@@ -5501,7 +5498,7 @@ def _shell_create_replica_cluster(address, name, options, version):
     if "recoveryMethod" not in options:
         raise ValueError("Choose recoveryMethod clone or incremental explicitly.")
     options = _clusterset_shell_options(options, ("recoveryMethod", "recoveryProgress", "timeout"), version)
-    return _clusterset_call("createReplicaCluster", [address, name], options)
+    return _clusterset_call("create_replica_cluster", [address, name], options)
 
 
 def _shell_dissolve_clusterset(options, version):
@@ -5516,7 +5513,8 @@ def _shell_check_clusterset(version):
     # extended level 1 includes topology, channel and GTID consistency detail.
     _clusterset_shell_version(version, SHELL_CLUSTERSET_MIN_VERSION)
     call = _clusterset_call("status", [], {"extended": 1})
-    return "print(JSON.stringify(%s, null, 2));" % call.rstrip(";")
+    return ('print(__import__("json").dumps(%s, indent=2, allow_nan=False, '
+            'default=lambda v: dict(v.items()) if hasattr(v, "items") else list(v)))' % call)
 
 
 def _clusterset_plan_parameters(base, parameters):
@@ -5580,8 +5578,8 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
     """Plan-only contract for the ClusterSet execution/verification lane.
 
     reviewed_writes.review_details binds the entire result, including exact
-    JS, effects, confirmation, parameters, route UUID and metadata view_id.
-    Existing server/AdminAPI group-UUID guards remain in server_identity.
+    Python script, effects, confirmation, parameters, route UUID and metadata
+    view_id. Existing server/AdminAPI group-UUID guards remain in server_identity.
     """
     base, suffix = _action_name(selected["id"])
     cs = report["clusterset"]
@@ -5661,7 +5659,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                         description="MySQL Shell synchronizes %s with %s, promotes it and repoints replica channels; "
                                     "writes wait during the switch. Routers targeting primary follow the new primary "
                                     "after refreshing; named targets and routing guidelines can route elsewhere." % (name, old),
-                        undo="dba.getClusterSet().setPrimaryCluster(%s);" % _js(old))
+                        undo="dba.getClusterSet().setPrimaryCluster(%s);" % _py(old))
         else:
             # mysql-shell/modules/adminapi/mod_dba_cluster_set.cc:689-701: the isolated old
             # primary and its Routers can continue from an obsolete view.
@@ -5821,7 +5819,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
     if target_binding is not None:
         expect["target"] = dict(target_binding, server_identity=target_server_identity(report))
     plan["facts"].append(["Route server UUID", route["server_uuid"]])
-    plan["statements"] = [call if base == "check_clusterset" else CLUSTER_ACTION_TAG + call]
+    plan["statements"] = [call if base == "check_clusterset" else call + CLUSTER_SHELL_ACTION_TAG]
     plan["checks"] = [
         "Read the ClusterSet view_id, roles and invalidation flags on the current primary.",
         "Read Group Replication, clusterset_replication source/receiver/applier and super_read_only on every reachable cluster primary.",
@@ -5862,17 +5860,18 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
                     description="This cluster is a replica cluster of the ClusterSet %s, so MySQL Shell switches "
                                 "the primary (setPrimaryInstance): it stops the clusterset_replication channel on "
                                 "the current primary and starts it on %s." % (cs.get("name") or "", name))
-        plan["statements"] = ["dba.getCluster().setPrimaryInstance(%s);" % _js(address)]
+        plan["statements"] = ["dba.get_cluster().set_primary_instance(%s)" % _py(address)]
         plan["facts"] += [["New primary", "%s (%s)" % (name, address)],
                           ["Current primary", primary.get("name") if primary else "None"]]
         if primary and _ADDRESS.fullmatch(primary.get("address") or ""):
             plan["undo"] = ("dba.getCluster().setPrimaryInstance(%s); makes %s the primary again."
-                            % (_js(primary.get("address")), primary.get("name")))
+                            % (_py(primary.get("address")), primary.get("name")))
         else:
             plan["undo"] = "Make the previous primary the primary again."
     elif base in ("switch_to_multi_primary", "switch_to_single_primary"):
         multi = base == "switch_to_multi_primary"
         call = "switchToMultiPrimaryMode" if multi else "switchToSinglePrimaryMode"
+        py_call = "switch_to_multi_primary_mode" if multi else "switch_to_single_primary_mode"
         plan.update(eyebrow="Cluster.%s" % call,
                     title="Switch the cluster %s to %s mode?" % (cluster, "multi-primary" if multi else
                                                                  "single-primary"),
@@ -5886,7 +5885,7 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
                                  "MySQL Shell runs the Group Replication switch, then resets auto_increment on every "
                                  "member (increment 1, offset 2) and the cluster's mode in the metadata. The group "
                                  "elects one primary; the other members become read-only."))
-        plan["statements"] = ["dba.getCluster().%s();" % call]
+        plan["statements"] = ["dba.get_cluster().%s()" % py_call]
         plan["warnings"].append("MySQL Shell connects to every member with this connection's account and refuses "
                                 "unless every member is ONLINE.")
         if multi:
@@ -5908,7 +5907,7 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
                     confirm_label="Rejoin %s" % name, target_text=name,
                     description="MySQL Shell rejoins %s with incremental recovery from a donor, restores its "
                                 "recovery account and updates the cluster metadata." % address)
-        plan["statements"] = ['dba.getCluster().rejoinInstance(%s, {recoveryMethod: "incremental"});' % _js(address)]
+        plan["statements"] = ['dba.get_cluster().rejoin_instance(%s, {"recoveryMethod": "incremental"})' % _py(address)]
         plan["facts"] += [["Instance", "%s (%s)" % (name, address)],
                           ["Target server UUID", uuid],
                           ["Seen here as", member.get("state") or "Not reported"]]
@@ -5918,13 +5917,13 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
                                 "refuses an instance with transactions the cluster does not have." % name)
         plan["warnings"].append("When the transactions this instance misses are no longer in any member's binary "
                                 "logs, MySQL Shell refuses and nothing changes. Run cluster.rejoinInstance(%s, "
-                                '{recoveryMethod: "clone"}) in MySQL Shell then.' % _js(address))
+                                '{recoveryMethod: "clone"}) in MySQL Shell then.' % _py(address))
         plan["typed_guard"] = name
-        plan["undo"] = "dba.getCluster().removeInstance(%s); or STOP GROUP_REPLICATION on it." % _js(address)
-    # Reuse the checked object; another dba.get* call would open unchecked
+        plan["undo"] = "dba.getCluster().removeInstance(%s); or STOP GROUP_REPLICATION on it." % _py(address)
+    # Reuse the checked object; another dba.get_* call would open unchecked
     # sessions. The derived guard is shown and bound by reviewed_writes.
-    plan["statements"] = [statement.replace("dba.getClusterSet()", "myflamesClusterSet").replace(
-        "dba.getCluster()", "myflamesCluster") for statement in plan["statements"]]
+    plan["statements"] = [statement.replace("dba.get_cluster_set()", "myflames_cluster_set").replace(
+        "dba.get_cluster()", "myflames_cluster") for statement in plan["statements"]]
 
 
 def _plan_galera(report, plan, action, member, expect, server_name=None):

@@ -134,7 +134,7 @@ class CandidateTests(Home):
         self.assertTrue(result["super_read_only"])
         self.assertTrue(result["gtid_subset"])
         script = shell.call_args[0][0]
-        self.assertIn("dba.checkInstanceConfiguration()", script)
+        self.assertIn("dba.check_instance_configuration()", script)
         self.assertIn(SPARE_UUID, script)
         self.assertNotIn("dryRun", script)
         self.assertFalse(any("SET " in sql or "CREATE " in sql for sql, _ in self.candidate.calls))
@@ -288,7 +288,7 @@ class CandidateTests(Home):
                     "address": "spare:3306", "server_uuid": SPARE_UUID})
                 self.assertEqual(plan["parameters"]["recoveryMethod"], method)
                 guard = reviewed_writes.session_guard(plan)[0]
-                self.assertIn("shell.openSession", guard)
+                self.assertIn("shell.open_session", guard)
                 self.assertIn(SPARE_UUID, guard)
                 self.assertIn("Use a direct server address", " ".join(plan["warnings"]))
                 if method == "clone":
@@ -541,15 +541,15 @@ class EndpointExecutionTests(EndpointHarness):
 
     def test_diagnostic_review_cannot_authorize_an_appended_mutation(self):
         plan = self.plan("check_clusterset")
-        plan["statements"].append(cluster.CLUSTER_ACTION_TAG + "myflamesClusterSet.dissolve();")
+        plan["statements"].append("myflames_cluster_set.dissolve()" + cluster.CLUSTER_SHELL_ACTION_TAG)
         result = self.apply(plan)
         self.assertEqual(result["status"], "refused", result)
         self.assertEqual(self.sent, [])
 
-    def test_altered_js_and_replayed_token_are_refused_by_real_registry(self):
+    def test_altered_script_and_replayed_token_are_refused_by_real_registry(self):
         plan = self.plan()
         tampered = copy.deepcopy(plan)
-        tampered["statements"][0] += " dba.dropMetadataSchema();"
+        tampered["statements"][0] += "; dba.drop_metadata_schema()"
         result = self.apply(tampered)
         self.assertEqual(result["status"], "refused")
         self.assertEqual(self.sent, [])
@@ -766,7 +766,7 @@ class CandidateEndpointTests(EndpointHarness):
             yield self.candidate
 
         def send(writer, script, **kwargs):
-            if "dba.checkInstanceConfiguration()" in script:
+            if "dba.check_instance_configuration()" in script:
                 self.config_reads += 1
                 if self.on_config:
                     self.on_config()
@@ -1385,17 +1385,20 @@ class ShellProgressTests(Home):
         # An action call's line is not proof of its internal mutation stage.
         conn = types.SimpleNamespace(host="fixture", port=3306, user="admin", password="secret")
         state = {"plan": {"via": "mysqlsh"}, "shell": SHELL}
-        for suffix, source in (("(MySQL Error 51317)", "mysql"), ("(MYSQLSH 51317)", "mysqlsh"),
-                               ("(MYSQLSH 51317) (RuntimeError)", "unknown")):
+        for exc_line, source in (
+                ("mysqlsh.DBError: MySQL Error (51317): ClusterSet.set_primary_cluster: failed", "mysql"),
+                ("mysqlsh.Error: Shell Error (51317): ClusterSet.set_primary_cluster: failed", "mysqlsh"),
+                ("RuntimeError: ClusterSet.set_primary_cluster: failed Shell Error (51317)", "unknown")):
             with self.subTest(source=source):
-                stderr = ("ClusterSet.setPrimaryCluster: failed " + suffix + "\n at STDIN:2\n").encode("utf-8")
+                stderr = ("Traceback (most recent call last):\n"
+                          '  File "<string>", line 2, in <module>\n' + exc_line + "\n").encode("utf-8")
                 with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
                         mock.patch("myflames.connector._run_bounded", return_value=
                                    subprocess.CompletedProcess([], 1, b"Refreshing replication account\n", stderr)):
                     with self.assertRaises(ConnectorError):
-                        cluster._Sender(conn, state).run_write("guard;\ncall();")
+                        cluster._Sender(conn, state).run_write("guard()\ncall()")
                 result = execution.finish({"status": "failed", "states": ["failed"], "error": "failed", "not_sent": []},
-                                          {"action": "set_primary_cluster:drcluster", "statements": ["call();"]}, state)
+                                          {"action": "set_primary_cluster:drcluster", "statements": ["call()"]}, state)
                 self.assertEqual(result["outcome_class"], "unknown or partial", result)
                 self.assertEqual(result["shell_error_info"]["source"], source)
                 self.assertEqual(result["shell_error_info"]["stage"], "adminapi")
@@ -1426,7 +1429,7 @@ class ShellProgressTests(Home):
                            subprocess.TimeoutExpired("mysqlsh", cluster.SHELL_TIMEOUT)) as run:
             writer = cluster_shell.ShellWriter(conn, SHELL)
             with self.assertRaisesRegex(ConnectorError, "timed out after 600s; the outcome is unknown"):
-                writer.run_write("myflamesClusterSet.createReplicaCluster();", timeout=cluster.SHELL_TIMEOUT)
+                writer.run_write("myflames_cluster_set.create_replica_cluster()", timeout=cluster.SHELL_TIMEOUT)
         self.assertEqual(run.call_args[0][1], 600)
         self.assertTrue(run.call_args[1]["kill_tree"])
         self.assertNotIn("idle_timeout", run.call_args[1])
@@ -1481,7 +1484,7 @@ class ShellProgressTests(Home):
         with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
                 mock.patch("myflames.connector._run_bounded", side_effect=run):
             writer = cluster_shell.ShellWriter(conn, SHELL, progress=progress)
-            output = writer.run_write("myflamesClusterSet.createReplicaCluster();", timeout=3)
+            output = writer.run_write("myflames_cluster_set.create_replica_cluster()", timeout=3)
         serialized = json.dumps(progress.snapshot())
         self.assertNotIn("secret-split", serialized + output + writer.stderr)
         self.assertIn("Cloning", serialized)

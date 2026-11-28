@@ -1,4 +1,4 @@
-"""Run the replica-creation guard as JavaScript, without opening a database.
+"""Run the replica-creation guard as Python, without opening a database.
 
 Only the external transport and Shell API are synthetic. The real guard,
 private credential files, reviewed-write refusal and output adapters run.
@@ -6,9 +6,9 @@ private credential files, reviewed-write refusal and output adapters run.
 import copy
 import json
 import os
-import shutil
 import stat
 import subprocess
+import sys
 import types
 import unittest
 from unittest import mock
@@ -23,9 +23,6 @@ SPARE_UUID = "bbbbbbbb-cccc-dddd-eeee-000000000001"
 
 class ReplicaTargetGuardTests(unittest.TestCase):
     def setUp(self):
-        self.node = shutil.which("node")
-        if self.node is None:
-            self.skipTest("node is needed to execute the generated guard without a database")
         self.identity, self.status = fixtures.TestShellWriter._clusterset_guard_fixture()
         self.identity["target_instance"] = {"address": "spare:3310", "server_uuid": SPARE_UUID}
         self.password = "private-quote'\\\"-slash/\u00e9-secret"
@@ -35,8 +32,9 @@ class ReplicaTargetGuardTests(unittest.TestCase):
     def execute(self, method="clone", variant="match", address="spare:3310"):
         identity = copy.deepcopy(self.identity)
         identity["target_instance"]["address"] = address
-        statement = cluster.CLUSTER_ACTION_TAG + cluster._shell_create_replica_cluster(
-            address, "newcluster", {"recoveryMethod": method}, SHELL["version_tuple"])
+        statement = (cluster._shell_create_replica_cluster(
+            address, "newcluster", {"recoveryMethod": method}, SHELL["version_tuple"]) +
+            cluster.CLUSTER_SHELL_ACTION_TAG)
         plan = {"action": "create_replica_cluster:spare", "via": "mysqlsh", "statements": [statement],
                 "expect": {"engine": "mysql", "server_identity": identity}}
         config = {"identity": identity, "status": self.status, "variant": variant,
@@ -46,60 +44,88 @@ class ReplicaTargetGuardTests(unittest.TestCase):
                                      "ssl-mode": "VERIFY_CA", "ssl-ca": "/saved/ca.pem",
                                      "ssl-cert": "/saved/client.pem", "ssl-key": "/saved/client.key"}}
         harness = r'''
-            const fs = require('fs'), vm = require('vm');
-            const config = JSON.parse(CONFIG);
-            const calls = [], events = [];
-            const session = {uri: 'source-session-uri', runSql(sql) {
-                events.push('source-sql');
-                if (sql === 'SELECT @@global.server_uuid')
-                    return {fetchOne() { return [config.identity.server_uuid]; }};
-                if (sql === 'SELECT domain_name, CAST(view_id AS CHAR) FROM mysql_innodb_cluster_metadata.v2_cs_clustersets')
-                    return {fetchAll() { return [[config.identity.adminapi.name, config.identity.adminapi.view_id]]; }};
-                throw new Error('unexpected source SQL');
-            }};
-            const object = {
-                status(options) { events.push('status'); return config.status; },
-                createReplicaCluster(...args) { events.push('action'); calls.push(['action', args]); }
-            };
-            const dba = {getClusterSet() { events.push('object'); return object; }};
-            const shell = {
-                parseUri(uri) {
-                    if (uri !== session.uri) throw new Error('wrong session URI');
-                    return Object.assign({}, config.source_options);
-                },
-                openSession(options, password) {
-                    events.push('open');
-                    calls.push(['open', options]);
-                    if (typeof password !== 'string' || !password) throw new Error('missing password');
-                    if (config.variant === 'open-error') throw new Error('cannot connect');
-                    return {
-                        runSql(sql) {
-                            events.push('target-sql');
-                            calls.push(['target-sql', sql]);
-                            if (sql !== 'SELECT @@global.server_uuid') throw new Error('unexpected target SQL');
-                            if (config.variant === 'read-error') throw new Error('lost connection');
-                            return {fetchOne() {
-                                if (config.variant === 'missing') return null;
-                                if (config.variant === 'empty') return [];
-                                if (config.variant === 'wrong') return ['99999999-2222-3333-4444-555555555555'];
-                                return [config.target_uuid];
-                            }};
-                        },
-                        close() {
-                            events.push('close');
-                            if (config.variant === 'close-error') throw new Error('close failed');
-                        }
-                    };
-                }
-            };
-            const os = {getenv: name => process.env[name], loadTextFile: path => fs.readFileSync(path, 'utf8')};
-            let failure = null;
-            try { vm.runInNewContext(fs.readFileSync(0, 'utf8'), {session, dba, shell, os}, {filename: 'STDIN'}); }
-            catch (error) {
-                failure = String(error); console.error(failure + '\n at STDIN:1'); process.exitCode = 1;
-            }
-            console.log(JSON.stringify({calls, events, failure}));
-        '''.replace("CONFIG", json.dumps(json.dumps(config)))
+import json, sys, traceback
+config = json.loads(CONFIG)
+calls, events = [], []
+class LegacyDict(object):
+    def __init__(self, data):
+        self._d = {k: LegacyDict(v) if isinstance(v, dict) else v for k, v in data.items()}
+    def items(self): return self._d.items()
+    def keys(self): return self._d.keys()
+    def get(self, k, default=None): return self._d.get(k, default)
+    def __contains__(self, k): return k in self._d
+    def __getitem__(self, k): return self._d[k]
+class Result(object):
+    def __init__(self, one=None, rows=None):
+        self._one, self._rows = one, rows
+    def fetch_one(self): return self._one
+    def fetch_all(self): return self._rows
+class Session(object):
+    uri = "source-session-uri"
+    def run_sql(self, sql):
+        events.append("source-sql")
+        if sql == "SELECT @@global.server_uuid":
+            return Result(one=[config["identity"]["server_uuid"]])
+        if sql == "SELECT domain_name, CAST(view_id AS CHAR) FROM mysql_innodb_cluster_metadata.v2_cs_clustersets":
+            return Result(rows=[[config["identity"]["adminapi"]["name"], config["identity"]["adminapi"]["view_id"]]])
+        raise RuntimeError("unexpected source SQL")
+class ClusterSetObj(object):
+    def status(self, options=None):
+        events.append("status")
+        return LegacyDict(config["status"]) if isinstance(config["status"], dict) else config["status"]
+    def create_replica_cluster(self, *args):
+        events.append("action")
+        calls.append(["action", list(args)])
+class Dba(object):
+    def get_cluster_set(self):
+        events.append("object")
+        return ClusterSetObj()
+class TargetSession(object):
+    def run_sql(self, sql):
+        events.append("target-sql")
+        calls.append(["target-sql", sql])
+        if sql != "SELECT @@global.server_uuid":
+            raise RuntimeError("unexpected target SQL")
+        if config["variant"] == "read-error":
+            raise RuntimeError("lost connection")
+        variant = config["variant"]
+        if variant == "missing":
+            return Result(one=None)
+        if variant == "empty":
+            return Result(one=[])
+        if variant == "wrong":
+            return Result(one=["99999999-2222-3333-4444-555555555555"])
+        return Result(one=[config["target_uuid"]])
+    def close(self):
+        events.append("close")
+        if config["variant"] == "close-error":
+            raise RuntimeError("close failed")
+class Shell(object):
+    def parse_uri(self, uri):
+        if uri != Session.uri:
+            raise RuntimeError("wrong session URI")
+        return LegacyDict(config["source_options"])
+    def open_session(self, options, password):
+        events.append("open")
+        calls.append(["open", dict(options)])
+        if not isinstance(password, str) or not password:
+            raise RuntimeError("missing password")
+        if config["variant"] == "open-error":
+            raise RuntimeError("cannot connect")
+        return TargetSession()
+failure = None
+code = sys.stdin.read()
+env = {"session": Session(), "dba": Dba(), "shell": Shell()}
+exit_code = 0
+try:
+    exec(compile(code, "<string>", "exec"), env)
+except Exception as err:
+    failure = "%s: %s" % (type(err).__name__, err)
+    traceback.print_exception(type(err), err, err.__traceback__.tb_next, file=sys.stderr)
+    exit_code = 1
+sys.stdout.write(json.dumps({"calls": calls, "events": events, "failure": failure}))
+sys.exit(exit_code)
+'''.replace("CONFIG", repr(json.dumps(config)))
         paths, traces = [], []
 
         def run(argv, timeout, **options):
@@ -111,7 +137,7 @@ class ReplicaTargetGuardTests(unittest.TestCase):
                 self.assertEqual(json.load(handle), self.password)
             self.assertNotIn(self.password, json.dumps(argv) + json.dumps(options["env"]))
             self.assertNotIn(self.password, options["input"].decode("utf-8"))
-            proc = subprocess.run([self.node, "-e", harness], input=options["input"], env=options["env"],
+            proc = subprocess.run([sys.executable, "-c", harness], input=options["input"], env=options["env"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
             traces.append(json.loads(proc.stdout.decode("utf-8")))
             return proc
@@ -165,19 +191,19 @@ class ReplicaTargetGuardTests(unittest.TestCase):
         guard = cluster_shell.target_session_guard(self.identity)[0]
         for edited in (guard.replace(SPARE_UUID, "99999999-2222-3333-4444-555555555555", 1),
                        guard.replace('"spare:3310"', '"victim:3310"', 1),
-                       guard.replace('myflamesTarget.close();', '')):
+                       guard.replace('myflames_target.close()', '')):
             with self.subTest(edited=edited), \
                     mock.patch("myflames.lifecycle._credentials") as credentials, \
                     mock.patch("myflames.connector._run_bounded") as run:
                 with self.assertRaises(reviewed_writes.Refusal):
-                    cluster_shell.ShellWriter(self.conn, SHELL).run_write(edited + "\nneverSend();")
+                    cluster_shell.ShellWriter(self.conn, SHELL).run_write(edited + "\nnever_send()")
                 credentials.assert_not_called()
                 run.assert_not_called()
 
     def test_target_validation_rejects_injected_options_and_malformed_endpoint(self):
         for target in ({"address": "spare:3310", "server_uuid": SPARE_UUID, "password": "injected"},
                        {"address": "spare:65536", "server_uuid": SPARE_UUID},
-                       {"address": "spare:3310*/write();/*", "server_uuid": SPARE_UUID},
+                       {"address": "spare:3310'; write() #", "server_uuid": SPARE_UUID},
                        {"address": "spare:3310", "server_uuid": "not-a-uuid"}):
             with self.subTest(target=target):
                 identity = dict(self.identity, target_instance=target)
@@ -201,7 +227,9 @@ class ConfigurationTransportTests(unittest.TestCase):
                 with mock.patch("myflames.connector.checked_shell_program", return_value=SHELL["path"]), \
                         mock.patch("myflames.connector._run_bounded", side_effect=run):
                     writer = cluster_shell.ShellWriter(conn, SHELL, progress=progress)
-                    output = writer.run_write('print("MYFLAMES_CONFIG=" + JSON.stringify(dba.checkInstanceConfiguration()));')
+                    output = writer.run_write(
+                        'print("MYFLAMES_CONFIG=" + __import__("json").dumps('
+                        'dba.check_instance_configuration(), allow_nan=False))')
                 self.assertIs(output.configuration_ok, True)
                 self.assertIs(writer.stdout, output)
                 self.assertNotIn(password, output)
