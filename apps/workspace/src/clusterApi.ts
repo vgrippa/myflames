@@ -435,10 +435,12 @@ export type ClusterRecoveryReport = {
   plan: RecoveryPlan;
 };
 
-/** Evidence kinds the panel can send; the server parses everything. */
+/** Evidence kinds the panel can send; the server parses everything. The
+ * outcome_unknown kind acknowledges a stuck run claim: the node's last
+ * command may have run, and its outcome is recorded as unknown. */
 export type RecoveryEvidenceKind =
   | "grastate_paste" | "gvwstate_paste" | "recovery_paste" | "stopped"
-  | "install" | "still_off" | "inventory_complete" | "ack";
+  | "install" | "still_off" | "inventory_complete" | "ack" | "outcome_unknown";
 
 /** One node's access row (the /node answer's node field): the saved link
  * between the group member and its SSH connection, the SFTP state path and

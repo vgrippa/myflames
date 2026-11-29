@@ -77,14 +77,23 @@ function DisabledWithReason({ label, reason }: { label: string; reason: string }
   );
 }
 
+/** The server's refusal of a run or review while a pending host-command audit
+ * claims the node (cluster_recovery.py _pending). It offers the stuck-claim
+ * acknowledgement: the outcome_unknown evidence kind. */
+const PENDING_AUDIT = /pending host-command audit/;
+
 /** The review sheet for one host command: the exact command, target, host-key
  * fingerprint and runs-as from the server, its warnings, and the typed guard
  * (the node name) before Run. The run shows progress and Cancel, then the
- * capped output and the outcome; "unknown: it may have run" is said plainly. */
-function ReviewSheet({ session, node, rowId, onDone, onClose }: {
+ * capped output and the outcome; "unknown: it may have run" is said plainly.
+ * A run or review refused over a pending host-command audit offers the
+ * stuck-claim acknowledgement for the node. */
+function ReviewSheet({ session, node, name, rowId, onDone, onClose }: {
   session: string;
   /** The session's node key (the typed guard expects its display name). */
   node: string;
+  /** The node's display name, for the acknowledgement sentence. */
+  name: string;
   rowId: string;
   /** The run answered with the refreshed report. */
   onDone: (report: ClusterRecoveryReport) => void;
@@ -97,6 +106,10 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
   const [result, setResult] = useState<RecoveryRunResult | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const [refused, setRefused] = useState("");
+  const [ackConfirm, setAckConfirm] = useState(false);
+  const [ackBusy, setAckBusy] = useState(false);
+  const [ackError, setAckError] = useState("");
+  const [ackDone, setAckDone] = useState(false);
   const runAbort = useRef<AbortController | null>(null);
   const cancelPosted = useRef(false);
   const dialogRef = useModalDialog();
@@ -164,11 +177,29 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
     setRunning(false);
     setCancelled(true);
   }
+  const nodeName = review?.typed || name;
+  /** A run or review refused over a pending host-command audit: the node's
+   * last command may have run. The acknowledgement records its outcome as
+   * unknown (the outcome_unknown evidence) and unblocks a new command. */
+  const stuckClaim = !result && !ackDone && (PENDING_AUDIT.test(error) || PENDING_AUDIT.test(refused));
+  function acknowledgeUnknown() {
+    if (ackBusy) return;
+    setAckBusy(true);
+    setAckError("");
+    sendClusterRecoveryEvidence(session, node, "outcome_unknown").then((next) => {
+      setAckBusy(false);
+      setAckDone(true);
+      onDone(next);
+    }, (e: Error) => {
+      setAckBusy(false);
+      setAckError(e.message || "The acknowledgement was not accepted.");
+    });
+  }
   return (
     <dialog ref={dialogRef} className="cluster-recovery-review" role="dialog" aria-modal="true"
-      aria-label={`Review the command for ${review?.typed || node}`}
+      aria-label={`Review the command for ${nodeName}`}
       onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <span className="eyebrow">Run over SSH on {review?.typed || node}</span>
+      <span className="eyebrow">Run over SSH on {nodeName}</span>
       {error && <p className="hint error" role="alert">{error}</p>}
       {!review && !error && <p className="cluster-recovery-status" role="status">Preparing the review…</p>}
       {review && <>
@@ -212,6 +243,27 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
           </label>
         )}
       </>}
+      {(stuckClaim || ackDone) && (
+        <div className="cluster-recovery-ack-unknown">
+          {ackDone ? (
+            <p className="cluster-recovery-status" role="status">Recorded: the outcome is unknown. You can run a new command on {nodeName}.</p>
+          ) : !ackConfirm ? (
+            <button type="button" className="text-button" onClick={() => setAckConfirm(true)}>
+              Mark the last run's outcome unknown…
+            </button>
+          ) : (
+            <>
+              <p className="hint">The last command on {nodeName} may have run. myflames records its outcome as unknown and lets you run a new command.</p>
+              {ackError && <p className="hint error" role="alert">{ackError}</p>}
+              <div className="sheet-buttons">
+                <button type="button" className="button" disabled={ackBusy} onClick={() => setAckConfirm(false)}>Back</button>
+                <button type="button" className="button primary" disabled={ackBusy}
+                  onClick={acknowledgeUnknown}>{ackBusy ? "Recording…" : "Record outcome unknown"}</button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
       <div className="sheet-buttons">
         <button type="button" className="button" onClick={onClose}>{result || cancelled || refused ? "Close" : "Cancel"}</button>
         {review && !result && !cancelled && !refused && (
@@ -259,9 +311,12 @@ function ModeChooser({ initial, onChoose, onClose }: {
 }
 
 /** The per-node installation form (the install evidence kind): only fields
- * the server's _galera_installation accepts. Engine and product are asked
- * only when no SQL facts exist for the node; otherwise they stay the SQL
- * read's identity and are not offered. Paths are plain text; the server
+ * the server's _galera_installation accepts, pre-filled from the report node's
+ * install facts so the user edits only what is missing. Engine and product are
+ * asked only when no SQL facts exist for the node; otherwise they stay the SQL
+ * read's identity and are not offered, and the provenance line dates the
+ * pre-filled facts. Every field has a visible label in one aligned grid; a
+ * field the user never saw is never sent. Paths are plain text; the server
  * validates them. */
 function InstallForm({ node, busy, onSend }: {
   node: RecoveryNode;
@@ -271,7 +326,9 @@ function InstallForm({ node, busy, onSend }: {
   const base = useId();
   const install = node.install;
   const config = install.config || {};
-  const sqlFacts = Object.values(install.provenance || {}).includes("sql");
+  const provenance = install.provenance || {};
+  const sqlFacts = Object.values(provenance).includes("sql");
+  const sqlAt = typeof provenance.at === "string" ? provenance.at : "";
   const [kind, setKind] = useState<RecoveryNode["install"]["kind"]>(install.kind);
   const [unit, setUnit] = useState(install.unit || "");
   const [osUser, setOsUser] = useState(install.os_user || "");
@@ -301,38 +358,45 @@ function InstallForm({ node, busy, onSend }: {
   }
   return (
     <div className="cluster-recovery-install" aria-label={`Installation facts for ${node.name}`}>
-      {sqlFacts
-        ? <p className="hint">Engine and product come from the SQL read; enter the rest.</p>
-        : <Select label="Engine and product" value={identity} onChange={setIdentity}
-            options={[["mariadb|galera", "MariaDB with Galera"], ["mysql|pxc", "MySQL, Percona XtraDB Cluster"], ["mysql|galera", "MySQL with Galera"]]} />}
-      <Select label="How it is installed" value={kind} onChange={(v) => setKind(v as RecoveryNode["install"]["kind"])}
-        options={[["unknown", "Unknown"], ["systemd", "systemd service"], ["mysqld", "Direct server program"]]} />
-      {kind === "systemd" && (
-        <label className="cluster-recovery-install-field">systemd unit
-          <input type="text" value={unit} onChange={(e) => setUnit(e.target.value)}
+      {sqlFacts && (
+        <p className="hint cluster-recovery-install-provenance">
+          {sqlAt
+            ? `Pre-filled from the last read at ${sqlAt}. Engine and product stay the SQL read's; edit only what is missing.`
+            : "Pre-filled from the SQL read. Engine and product stay the SQL read's; edit only what is missing."}
+        </p>
+      )}
+      <div className="cluster-recovery-install-grid">
+        {!sqlFacts && <>
+          <label htmlFor={`${base}-identity`}>Engine and product</label>
+          <Select id={`${base}-identity`} label="Engine and product" value={identity} onChange={setIdentity}
+            options={[["mariadb|galera", "MariaDB with Galera"], ["mysql|pxc", "MySQL, Percona XtraDB Cluster"], ["mysql|galera", "MySQL with Galera"]]} />
+        </>}
+        <label htmlFor={`${base}-kind`}>How it is installed</label>
+        <Select id={`${base}-kind`} label="How it is installed" value={kind} onChange={(v) => setKind(v as RecoveryNode["install"]["kind"])}
+          options={[["unknown", "Unknown"], ["systemd", "systemd service"], ["mysqld", "Direct server program"]]} />
+        {kind === "systemd" && <>
+          <label htmlFor={`${base}-unit`}>systemd unit</label>
+          <input id={`${base}-unit`} type="text" value={unit} onChange={(e) => setUnit(e.target.value)}
             aria-label={`systemd unit for ${node.name}`} autoComplete="off" spellCheck={false} />
-        </label>
-      )}
-      <label className="cluster-recovery-install-field">Operating-system user
-        <input type="text" value={osUser} onChange={(e) => setOsUser(e.target.value)}
+        </>}
+        <label htmlFor={`${base}-os-user`}>Operating-system user</label>
+        <input id={`${base}-os-user`} type="text" value={osUser} onChange={(e) => setOsUser(e.target.value)}
           aria-label={`Operating-system user for ${node.name}`} autoComplete="off" spellCheck={false} />
-      </label>
-      <label className="cluster-recovery-install-field">Data directory
-        <input type="text" value={datadir} onChange={(e) => setDatadir(e.target.value)}
+        <label htmlFor={`${base}-datadir`}>Data directory</label>
+        <input id={`${base}-datadir`} type="text" value={datadir} onChange={(e) => setDatadir(e.target.value)}
           aria-label={`Data directory for ${node.name}`} autoComplete="off" spellCheck={false} />
-      </label>
-      <label className="cluster-recovery-install-field">Provider state directory
-        <input type="text" value={stateDir} onChange={(e) => setStateDir(e.target.value)}
+        <label htmlFor={`${base}-state-dir`}>Provider state directory</label>
+        <input id={`${base}-state-dir`} type="text" value={stateDir} onChange={(e) => setStateDir(e.target.value)}
           aria-label={`Provider state directory for ${node.name}`} autoComplete="off" spellCheck={false} />
-      </label>
-      <Select id={field} label="Defaults file" value={defaultsChoice} onChange={setDefaultsChoice}
-        options={[["unknown", "Not verified"], ["none", "Standard defaults (no defaults file)"], ["path", "A defaults file"]]} />
-      {defaultsChoice === "path" && (
-        <label className="cluster-recovery-install-field">Defaults file path
-          <input type="text" value={defaultsFile} onChange={(e) => setDefaultsFile(e.target.value)}
+        <label htmlFor={field}>Defaults file</label>
+        <Select id={field} label="Defaults file" value={defaultsChoice} onChange={setDefaultsChoice}
+          options={[["unknown", "Not verified"], ["none", "Standard defaults (no defaults file)"], ["path", "A defaults file"]]} />
+        {defaultsChoice === "path" && <>
+          <label htmlFor={`${base}-defaults-path`}>Defaults file path</label>
+          <input id={`${base}-defaults-path`} type="text" value={defaultsFile} onChange={(e) => setDefaultsFile(e.target.value)}
             aria-label={`Defaults file path for ${node.name}`} autoComplete="off" spellCheck={false} />
-        </label>
-      )}
+        </>}
+      </div>
       <div className="sheet-buttons">
         <button type="button" className="button primary" disabled={busy}
           onClick={() => onSend(facts())}>Save installation facts</button>
@@ -349,6 +413,10 @@ const VERDICT_LABEL: Record<RecoveryNode["verdict"], string> = {
   most_advanced: "Most advanced",
   behind: "Behind",
 };
+
+/** The quorum-override needs the still-off confirmation box restates with its
+ * button; while the box shows, they leave the node's needs list. */
+const OVERRIDE_NEED = /pc\.ignore_(sb|quorum)/;
 
 /** True when both quorum overrides are known OFF (the still_off evidence, or
  * the provider read, set them explicitly False). */
@@ -382,7 +450,7 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
   const [commandsNode, setCommandsNode] = useState<{ key: string; name: string } | null>(null);
   const [commandRows, setCommandRows] = useState<RecoveryCommandRow[]>([]);
   const [commandsError, setCommandsError] = useState("");
-  const [review, setReview] = useState<{ node: string; rowId: string } | null>(null);
+  const [review, setReview] = useState<{ node: string; name: string; rowId: string } | null>(null);
   const [chooser, setChooser] = useState<{ pending: (mode: "show" | "ssh_after_review") => void } | null>(null);
   const [sessionMode, setSessionMode] = useState<"show" | "ssh_after_review" | null>(null);
   const [busyEvidence, setBusyEvidence] = useState(false);
@@ -535,6 +603,8 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
     const sshName = access.ssh_connection_id
       ? sshConnections.find((c) => c.id === access.ssh_connection_id)?.name || "Linked"
       : null;
+    const showStillOff = node.running === false && !stillOffConfirmed(node);
+    const needs = showStillOff ? node.needs.filter((s) => !OVERRIDE_NEED.test(s)) : node.needs;
     return (
       <li key={node.node} className="cluster-recovery-node" data-node={node.name}>
         <div className="cluster-recovery-node-head">
@@ -557,10 +627,10 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
         {(node.verdict !== "unknown" || node.why) && (
           <p className="cluster-recovery-verdict">{VERDICT_LABEL[node.verdict]}{node.why ? ` ${node.why}` : ""}</p>
         )}
-        {node.needs.map((s, i) => <p key={`need-${i}`} className="cluster-recovery-need">{s}</p>)}
-        {node.running === false && !stillOffConfirmed(node) && (
+        {needs.map((s, i) => <p key={`need-${i}`} className="cluster-recovery-need">{s}</p>)}
+        {showStillOff && (
           <div className="cluster-recovery-stilloff">
-            {node.needs.filter((s) => /pc\.ignore_(sb|quorum)/.test(s)).map((s, i) => <p key={`stilloff-${i}`} className="hint">{s}</p>)}
+            {node.needs.filter((s) => OVERRIDE_NEED.test(s)).map((s, i) => <p key={`stilloff-${i}`} className="hint">{s}</p>)}
             <button type="button" className="text-button" disabled={busyEvidence}
               onClick={() => void evidence(node.node, "still_off")}>
               pc.ignore_sb and pc.ignore_quorum stayed OFF on this node
@@ -632,7 +702,7 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
               {!shown && row.runnable_reason && <p className="hint">{row.runnable_reason}</p>}
               {runMode && (
                 row.runnable
-                  ? <button type="button" className="text-button" onClick={() => setReview({ node: commandsNode.key, rowId: row.id })}>Run over SSH…</button>
+                  ? <button type="button" className="text-button" onClick={() => setReview({ node: commandsNode.key, name: commandsNode.name, rowId: row.id })}>Run over SSH…</button>
                   : <DisabledWithReason label="Run over SSH…" reason={row.runnable_reason || "This row cannot run over SSH."} />
               )}
             </li>
@@ -765,7 +835,7 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
           }} />
       )}
       {review && report && (
-        <ReviewSheet session={report.session} node={review.node} rowId={review.rowId}
+        <ReviewSheet session={report.session} node={review.node} name={review.name} rowId={review.rowId}
           onClose={() => setReview(null)} onDone={(next) => adopt(next)} />
       )}
     </dialog>

@@ -40,6 +40,8 @@ const fx5Shots = fileURLToPath(new URL("../../../local/galera/int2/shots-fx5/", 
 mkdirSync(fx5Shots, { recursive: true });
 const secShots = fileURLToPath(new URL("../../../local/galera/int2/shots-sec/", import.meta.url));
 mkdirSync(secShots, { recursive: true });
+const sec2Shots = fileURLToPath(new URL("../../../local/galera/int2/shots-sec2/", import.meta.url));
+mkdirSync(sec2Shots, { recursive: true });
 
 const R = {};
 for (const name of ["galera-11.8-healthy", "galera-11.8-donor", "galera-11.8-two-of-three", "galera-11.8-non-primary", "pxc-8.4-healthy",
@@ -71,7 +73,7 @@ const windowMock = { body: null, delay: 0 };
 // rejects a request field the server does not accept (the accepted sets of
 // myflames/cluster_recovery.py), so a client drift fails this suite.
 const recoveryCalls = [];
-const recoveryMock = { collect: null, collectDelay: 0, evidence: null, evidenceDelay: 0, commands: null, review: null, run: null, runDelay: 0, runError: null, nodeError: null };
+const recoveryMock = { collect: null, collectDelay: 0, evidence: null, evidenceDelay: 0, evidenceError: null, commands: null, review: null, reviewError: null, run: null, runDelay: 0, runError: null, nodeError: null };
 // The accepted request fields per endpoint (cluster_recovery.py _fields and
 // _evidence): a drift in the client is refused here like the server refuses it.
 const RECOVERY_ACCEPTED = {
@@ -84,7 +86,7 @@ const RECOVERY_ACCEPTED = {
   node: { required: ["connection", "profile_id", "ssh_connection_id", "sftp_state_dir", "sudo"], optional: [] },
 };
 const RECOVERY_PASTES = new Set(["grastate_paste", "gvwstate_paste", "recovery_paste"]);
-const RECOVERY_KINDS = new Set([...RECOVERY_PASTES, "stopped", "install", "still_off", "inventory_complete", "ack"]);
+const RECOVERY_KINDS = new Set([...RECOVERY_PASTES, "stopped", "install", "still_off", "inventory_complete", "ack", "outcome_unknown"]);
 function recoveryFieldError(kind, body) {
   const spec = RECOVERY_ACCEPTED[kind];
   const allowed = new Set([...spec.required, ...spec.optional]);
@@ -145,6 +147,7 @@ const h = await open("/api/live/cluster", "cluster", {
     recoveryCalls.push({ kind: "evidence", body });
     const bad = recoveryFieldError("evidence", body);
     if (bad) return { status: 400, body: { error: bad } };
+    if (recoveryMock.evidenceError) return { status: 400, body: { error: recoveryMock.evidenceError } };
     return recoveryMock.evidence
       ? { status: 200, body: recoveryMock.evidence, delay: recoveryMock.evidenceDelay }
       : { status: 400, body: { error: "The recovery evidence answer is not armed in this case." } };
@@ -161,6 +164,7 @@ const h = await open("/api/live/cluster", "cluster", {
     recoveryCalls.push({ kind: "review", body });
     const bad = recoveryFieldError("review", body);
     if (bad) return { status: 400, body: { error: bad } };
+    if (recoveryMock.reviewError) return { status: 400, body: { error: recoveryMock.reviewError } };
     return recoveryMock.review
       ? { status: 200, body: recoveryMock.review }
       : { status: 400, body: { error: "The review answer is not armed in this case." } };
@@ -3892,9 +3896,69 @@ try {
   const refusedRunText = await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-outcome");
   assert.match(refusedRunText, /Refused: This review is no longer available\. Nothing was run\./);
   assert.doesNotMatch(refusedRunText, /may have run/, "N4: an answered refusal is never may-have-run");
+  assert.equal(await page.$("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown"), null,
+    "SEC-F2: a refusal without a pending audit offers no acknowledgement");
   await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Close");
   await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
   recoveryMock.runError = null;
+  await closeRecovery();
+
+  // SEC-F2 stuck claim: a review or a run refused with "This node has a
+  // pending host-command audit" (cluster_recovery.py _pending) offers "Mark
+  // the last run's outcome unknown…" for that node. It asks with the
+  // confirmation sentence, then sends the outcome_unknown evidence; the
+  // server's refusal (the wait) shows as text.
+  const unknownCalls = () => recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "outcome_unknown");
+  const unknownCallsBefore = unknownCalls().length;
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Show commands");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
+  recoveryMock.reviewError = "This node has a pending host-command audit. Check its outcome before another run. Nothing was run.";
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  assert.match(await h.text("dialog.cluster-recovery-review[open]"), /pending host-command audit/, "SEC-F2: the refused review shows the server's sentence");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown button", "Mark the last run's outcome unknown…");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery-review[open]")?.textContent
+    .includes("myflames records its outcome as unknown"));
+  assert.match(await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown"),
+    /The last command on galera-2 may have run\. myflames records its outcome as unknown and lets you run a new command\./,
+    "SEC-F2: the confirmation sentence names the node");
+  assert.equal(unknownCalls().length, unknownCallsBefore, "SEC-F2: the sentence alone sends nothing");
+  recoveryMock.evidenceError = "Wait at least 960 seconds after the command started before acknowledging an unknown outcome.";
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown .sheet-buttons button", "Record outcome unknown");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown .error", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown .error"),
+    /Wait at least 960 seconds/, "SEC-F2: the server's refusal shows as text");
+  assert.equal(unknownCalls().length, unknownCallsBefore + 1, "SEC-F2: the confirmed acknowledgement sends once");
+  assert.deepEqual(Object.keys(unknownCalls().at(-1).body).sort(), ["kind", "node", "session"],
+    "SEC-F2: outcome_unknown sends only session, node and kind");
+  assert.equal(unknownCalls().at(-1).body.node, galeraIds["galera-2"], "SEC-F2: outcome_unknown names the session node key");
+  recoveryMock.evidenceError = null;
+  recoveryMock.evidence = { ...readyReport, mode: "ssh_after_review", acknowledged: true };
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown .sheet-buttons button", "Record outcome unknown");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown")?.textContent
+    .includes("Recorded: the outcome is unknown"));
+  assert.equal(unknownCalls().length, unknownCallsBefore + 2, "SEC-F2: the accepted acknowledgement sends once more");
+  recoveryMock.evidence = null;
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] > .sheet-buttons button", "Cancel");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+
+  // A refused run over the same pending audit offers the acknowledgement too.
+  recoveryMock.reviewError = null;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  recoveryMock.runError = "This node has a pending host-command audit. Check its outcome before another run. Nothing was run.";
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-outcome.is-error");
+  assert.match(await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-outcome"),
+    /Refused: This node has a pending host-command audit\./);
+  assert.ok(await page.$("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown button"),
+    "SEC-F2: a refused run offers the stuck-claim acknowledgement");
+  recoveryMock.runError = null;
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] > .sheet-buttons button", "Close");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
   await closeRecovery();
 
   // Restart all: one plain instruction.
@@ -3920,9 +3984,12 @@ try {
     inventory_complete: true,
     nodes: [
       recoveryNode("galera-1", { running: false, running_source: "attested",
-        install: recoveryInstall({ datadir: "/var/lib/mysql", state_dir: "/var/lib/mysql",
-          config: { "pc.ignore_sb": false, "pc.ignore_quorum": false },
-          provenance: { datadir: "sql", state_dir: "sql", at: "2026-11-29T05:05:27+00:00" } }),
+        install: recoveryInstall({ kind: "systemd", unit: "mariadb.service", os_user: "mysql",
+          datadir: "/var/lib/mysql", state_dir: "/var/lib/mysql",
+          config: { "pc.ignore_sb": false, "pc.ignore_quorum": false, defaults_file: "/etc/mysql/my.cnf" },
+          provenance: { kind: "user", unit: "user", os_user: "user", datadir: "sql", state_dir: "sql",
+            "config.pc.ignore_sb": "sql", "config.pc.ignore_quorum": "sql", "config.defaults_file": "sql",
+            at: "2026-11-29T05:05:27+00:00" } }),
         evidence: recoveryEvidence("1234", { source: "grastate", safe_to_bootstrap: true }),
         verdict: "most_advanced", why: "This node has the highest sequence number (1234) in the shared history." }),
       recoveryNode("galera-2", { running: false, running_source: "attested",
@@ -3942,6 +4009,17 @@ try {
   const stillOffText = await h.text("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-stilloff");
   assert.ok(stillOffText.includes(stillOffNeedSb), "N2: the exact pc.ignore_sb sentence shows");
   assert.ok(stillOffText.includes(stillOffNeedQuorum), "N2: the exact pc.ignore_quorum sentence shows");
+  // SEC-F2: each override need shows once, inside the confirmation box with
+  // its button; the node's needs list drops the duplicates while it shows.
+  for (const name of ["galera-2", "galera-3"]) {
+    const rowText = await h.text(`dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${name}]`);
+    for (const need of [stillOffNeedSb, stillOffNeedQuorum]) {
+      assert.equal(rowText.split(need).length - 1, 1, `SEC-F2: ${name} shows the override need once`);
+    }
+    const rowNeeds = await page.$$eval(`dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${name}] .cluster-recovery-need`,
+      (els) => els.map((e) => e.textContent));
+    assert.ok(!rowNeeds.some((s) => /pc\.ignore_(sb|quorum)/.test(s)), `SEC-F2: ${name}'s needs list keeps no duplicates`);
+  }
   await layoutMatrix(page, secShots, "recovery-stilloff", { frame: "dialog.cluster-recovery[open]" });
   await page.evaluate(() => { delete document.documentElement.dataset.theme; });
   await page.setViewport({ width: 1440, height: 1000 });
@@ -3963,12 +4041,36 @@ try {
 
   // The install form: kind, unit, os_user, datadir, state_dir and
   // config.defaults_file, plus engine and product only without SQL facts.
+  // SEC-F2: every field has a visible label, and labels and inputs sit in one
+  // aligned two-column grid that collapses to one column at 720 px.
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-3] .cluster-recovery-node-actions button", "Installation…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
   assert.ok(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) =>
     [...f.querySelectorAll("select")].some((s) => s.value === "mariadb|galera")),
     "N2: without SQL facts the form asks engine and product");
+  const formLayout = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) => {
+    const controls = [...f.querySelectorAll("input, select")];
+    const grid = f.querySelector(".cluster-recovery-install-grid");
+    return {
+      controls: controls.length,
+      labelled: controls.every((c) => !!c.id && !!f.querySelector(`label[for="${CSS.escape(c.id)}"]`)),
+      cols: grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length : 0,
+      labelLefts: new Set([...f.querySelectorAll(".cluster-recovery-install-grid > label")].map((l) => Math.round(l.getBoundingClientRect().left))).size,
+      inputLefts: new Set([...f.querySelectorAll(".cluster-recovery-install-grid > input, .cluster-recovery-install-grid > select")]
+        .map((c) => Math.round(c.getBoundingClientRect().left))).size,
+    };
+  });
+  assert.ok(formLayout.controls >= 5, `SEC-F2: the form shows its fields: ${JSON.stringify(formLayout)}`);
+  assert.ok(formLayout.labelled, "SEC-F2: every install field has a visible label, the selects included");
+  assert.equal(formLayout.cols, 2, "SEC-F2: labels and inputs in a two-column grid");
+  assert.equal(formLayout.labelLefts, 1, "SEC-F2: the labels share one fixed column");
+  assert.equal(formLayout.inputLefts, 1, "SEC-F2: the inputs align in one column");
   await layoutMatrix(page, secShots, "recovery-install-form", { frame: "dialog.cluster-recovery[open]" });
+  await layoutMatrix(page, sec2Shots, "recovery-install-form", { frame: "dialog.cluster-recovery[open]" });
+  // The matrix ends at 720 px dark: the grid has collapsed to one column.
+  const cols720 = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install-grid",
+    (g) => getComputedStyle(g).gridTemplateColumns.split(" ").filter(Boolean).length);
+  assert.equal(cols720, 1, "SEC-F2: the install form collapses to one column at 720 px");
   await page.evaluate(() => { delete document.documentElement.dataset.theme; });
   await page.setViewport({ width: 1440, height: 1000 });
   await pause(250);
@@ -3991,13 +4093,40 @@ try {
     engine: "mariadb", product: "galera",
   }, "N2: the form sends exactly the typed facts the server accepts");
   assert.ok(!("text" in installCall[0].body), "N2: install carries no text");
-  recoveryMock.evidence = null;
   // With SQL facts the identity stays the SQL read's: no engine/product select.
+  // SEC-F2 pre-fill: the form starts from the report node's install facts with
+  // the "from the last read at <time>" provenance line, and a save sends
+  // nothing the user never saw (no engine or product here).
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-node-actions button", "Installation…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
   assert.ok(!(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) =>
     [...f.querySelectorAll("select")].some((s) => s.value === "mariadb|galera"))),
     "N2: SQL facts keep engine and product out of the form");
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-install-provenance"),
+    /Pre-filled from the last read at 2026-11-29T05:05:27\+00:00\./, "SEC-F2: the provenance line dates the pre-filled facts");
+  const prefilled = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) => ({
+    kind: f.querySelector('select[aria-label="How it is installed"]')?.value,
+    unit: f.querySelector('input[aria-label="systemd unit for galera-1"]')?.value ?? null,
+    osUser: f.querySelector('input[aria-label="Operating-system user for galera-1"]')?.value,
+    datadir: f.querySelector('input[aria-label="Data directory for galera-1"]')?.value,
+    stateDir: f.querySelector('input[aria-label="Provider state directory for galera-1"]')?.value,
+    defaults: f.querySelector('select[aria-label="Defaults file"]')?.value,
+    defaultsPath: f.querySelector('input[aria-label="Defaults file path for galera-1"]')?.value ?? null,
+  }));
+  assert.deepEqual(prefilled, { kind: "systemd", unit: "mariadb.service", osUser: "mysql",
+    datadir: "/var/lib/mysql", stateDir: "/var/lib/mysql", defaults: "path", defaultsPath: "/etc/mysql/my.cnf" },
+    "SEC-F2: the form pre-fills what the server knows for the node");
+  recoveryMock.evidence = stoppedReport;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
+  await pause(300);
+  const prefillCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "install").at(-1);
+  assert.deepEqual(prefillCall.body.facts, {
+    kind: "systemd", unit: "mariadb.service", os_user: "mysql", datadir: "/var/lib/mysql",
+    state_dir: "/var/lib/mysql", config: { defaults_file: "/etc/mysql/my.cnf" },
+  }, "SEC-F2: a pre-filled form sends exactly the shown facts, never a hidden field");
+  assert.ok(!("engine" in prefillCall.body.facts) && !("product" in prefillCall.body.facts),
+    "SEC-F2: engine and product are not sent from a form that never showed them");
+  recoveryMock.evidence = null;
   await closeRecovery();
 
   // Stale evidence says "Collect again before acting" and Collect again reads

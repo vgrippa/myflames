@@ -1284,8 +1284,8 @@ dialog.cluster-recovery-chooser {
   overflow-wrap: anywhere;
 }
 
-/* The installation form: one row per labeled field, aligned like the typed
- * guard in the review sheet. */
+/* The installation form: labels in one fixed column and the inputs aligned in
+ * the second column, collapsing to one column at 720 px. */
 .cluster-recovery-install {
   display: flex;
   flex-direction: column;
@@ -1293,17 +1293,47 @@ dialog.cluster-recovery-chooser {
   margin-top: var(--space-2);
 }
 
-.cluster-recovery-install .cluster-recovery-install-field {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-  font-size: var(--text-sm);
+.cluster-recovery-install-provenance {
+  margin: 0;
 }
 
-.cluster-recovery-install-field input {
+.cluster-recovery-install-grid {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
+  align-items: baseline;
+}
+
+.cluster-recovery-install-grid > label {
+  font-size: var(--text-sm);
+  color: var(--ink);
+}
+
+.cluster-recovery-install-grid input,
+.cluster-recovery-install-grid .select {
   font: inherit;
-  flex: 1 1 auto;
   min-width: 0;
+  width: 100%;
+}
+
+@media (max-width: 720px) {
+  .cluster-recovery-install-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* The stuck-claim acknowledgement in the review sheet: the confirmation
+ * sentence and its control beside the refusal. */
+.cluster-recovery-ack-unknown {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-ack-unknown .hint {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
 }
 
 .cluster-recovery-access-error {
