@@ -95,6 +95,29 @@ class _InvalidIdentity(ValueError):
     """A complete response reported identity fields the binder cannot check."""
 
 
+class _InvalidRecoveryFacts(ValueError):
+    """An answering node supplied an unsupported installation identity."""
+
+
+def _server_answered(error):
+    """A server diagnostic proves a response, even when login was refused.
+
+    The binder keeps the original error in read_failure without chaining
+    raw client stderr. Client errors in 2000 through 2999 and unnumbered
+    transport failures do not establish an answering server.
+    """
+    seen = set()
+    while isinstance(error, ConnectorError) and id(error) not in seen:
+        seen.add(id(error))
+        code = getattr(error, 'server_error_code', None)
+        if type(code) is not int or code <= 0:
+            code = dbops.error_code(str(error))
+        if code is not None and code > 0 and not 2000 <= code <= 2999:
+            return True
+        error = getattr(error, 'read_failure', None)
+    return False
+
+
 def _text(value, limit=128):
     """Bound every retained server/name string and remove invisible controls."""
     if value is None:
@@ -144,6 +167,16 @@ def _recovery_report(variables, status):
 
 def _recovery_facts(variables, report):
     """Only checked paths, provider facts and the bootstrap capability cross here."""
+    from .workspace_store import _galera_path
+    if (report.get('engine'), report.get('kind')) not in (
+            ('mariadb', 'galera'), ('mysql', 'pxc'), ('mysql', 'galera')):
+        raise _InvalidRecoveryFacts()
+    # Reject oversized explicit paths before sanitation can erase them and
+    # make a different provider directory look like an effective fallback.
+    for name in ('datadir', 'wsrep_data_home_dir'):
+        value = variables.get(name)
+        if isinstance(value, str) and len(value) > 4096:
+            raise _InvalidRecoveryFacts()
     checked = _valid_values(variables)
     facts = dict(datadir=None, wsrep_data_home_dir=None,
                  provider_facts=galera_recovery.provider_facts(checked.get('wsrep_provider_options')),
@@ -151,11 +184,18 @@ def _recovery_facts(variables, report):
                  engine=report.get('engine'), product=report.get('kind'),
                  name=_text(checked.get('wsrep_node_name')), address=None,
                  component_members=[])
+    provider_path = facts['provider_facts'].get('base_dir')
+    if isinstance(provider_path, str) and len(provider_path) > 4096:
+        raise _InvalidRecoveryFacts()
     for name in ('datadir', 'wsrep_data_home_dir'):
         try:
-            facts[name] = galera_recovery._path(checked.get(name), name)
+            facts[name] = _galera_path(checked.get(name), name)
         except ValueError:
             pass  # A hostile or unsupported path never becomes a command.
+    try:
+        facts['provider_facts']['base_dir'] = _galera_path(facts['provider_facts'].get('base_dir'), 'base_dir')
+    except ValueError:
+        facts['provider_facts']['base_dir'] = None
     for member in report.get('members') or ():
         value = dict(name=_text(member.get('name')), address=_text(member.get('address'), 4096),
                      uuid=_uuid(member.get('uuid')), local=bool(member.get('local')))
@@ -718,10 +758,16 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
         except _InvalidIdentity:
             entry.update(outcome='invalid_identity', message='This server reported an identity myflames cannot check safely '
                          '(for example an invalid version or an unusual host name), so nothing from it is shown.')
+        except _InvalidRecoveryFacts:
+            entry = _entry(profile)
+            entry.update(outcome='invalid_identity',
+                         message='This server answered, but its install facts could not be used.')
         except Exception as exc:
             if not isinstance(exc, (ConnectorError, ValueError, OSError)):
                 log_member_error()
             entry = _entry(profile)
+            if _server_answered(exc):
+                entry.update(outcome='refused', message='This server answered but refused the read.')
         return entry
 
     # Read the active route through its own request connection, without looking

@@ -1309,6 +1309,15 @@ class WorkspaceStore:
             value = None
             if delete_record:
                 conn.execute("DELETE FROM records WHERE id=? AND kind='profile'", (key,))
+                # Delete node access in the same transaction so recreating a
+                # profile cannot restore its SSH link or sudo opt-in. Legacy
+                # profile IDs outside the node ID rules never had node access.
+                try:
+                    node_key = _galera_key(key)
+                except ValueError:
+                    node_key = None
+                if node_key is not None:
+                    self._remove_galera_node(conn, node_key)
             else:
                 value = {field: existing[field] for field in PROFILE_FIELDS if field in existing}
                 value.update(_safety_fields(existing, existing))
@@ -1790,6 +1799,18 @@ class WorkspaceStore:
             conn.close()
         return clean
 
+    def _remove_galera_node(self, conn, key):
+        """Remove node access inside the caller's transaction and retire its revision."""
+        kind, previous = self._record(conn, key)
+        if kind not in (None, GALERA_NODE_KIND):
+            raise ValueError('Record type does not match.')
+        revision = self._galera_revision(conn, key, previous)
+        if kind == GALERA_NODE_KIND:
+            revision += 1
+            conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, GALERA_NODE_KIND))
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))
+        return revision
+
     def galera_node_delete(self, profile_id):
         """Remove access and advance its durable revision, without a login."""
         key = _galera_key(profile_id)
@@ -1797,14 +1818,7 @@ class WorkspaceStore:
             return {'deleted': True, 'revision': 0}
         conn = self._transaction()
         try:
-            kind, previous = self._record(conn, key)
-            if kind not in (None, GALERA_NODE_KIND):
-                raise ValueError('Record type does not match.')
-            revision = self._galera_revision(conn, key, previous)
-            if kind == GALERA_NODE_KIND:
-                revision += 1
-                conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, GALERA_NODE_KIND))
-                conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))
+            revision = self._remove_galera_node(conn, key)
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:

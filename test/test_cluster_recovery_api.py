@@ -8,14 +8,17 @@ with synthetic install paths and provider configuration for recovery tests.
 import base64
 import contextlib
 import copy
+import datetime
 from email.message import Message
 import json
 import multiprocessing
 from pathlib import Path
 import re
+import shlex
 import struct
 import threading
 import types
+import unittest
 from unittest import mock
 
 from myflames import cluster, cluster_recovery, connector, dbops, galera_host, galera_peers, galera_recovery
@@ -88,11 +91,14 @@ class ClusterRecoveryAPITests(GroupCase):
             else ClusterPeerClients.answer(conn, sql, answer))
         self.files, self.file_sessions, self.ssh_records = {}, [], {}
         self.secret = None
+        self.original_ssh_options = sftp.ssh_options
         # Replay local ssh configuration/key lookup subprocesses too. Trust
         # parsing and fingerprint binding remain real, with no user SSH config.
         for patcher in (
                 mock.patch.object(sftp, 'find_ssh', return_value='/synthetic/ssh'),
                 mock.patch.object(sftp, 'known_hosts_config', return_value=([], [])),
+                mock.patch.object(sftp, 'ssh_options', side_effect=self.ssh_options),
+                mock.patch.object(sftp, 'session_overrides_ok', return_value=(True, None), create=True),
                 mock.patch.object(connector, '_run_bounded', side_effect=self.local_ssh)):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -102,18 +108,61 @@ class ClusterRecoveryAPITests(GroupCase):
             host = argv[-1]
             port = argv[argv.index('-p') + 1] if '-p' in argv else '22'
             user = argv[argv.index('-l') + 1] if '-l' in argv else 'operator'
-            config = ('hostname %s\nport %s\nuser %s\nstricthostkeychecking true\n'
-                      'updatehostkeys false\npermitlocalcommand no\ncontrolmaster false\n'
-                      'requesttty no\nuserknownhostsfile none\nglobalknownhostsfile %s\n') % (
-                          host, port, user, ssh_connections.known_hosts_file(self.store))
+            options = {}
+            for index, option in enumerate(argv[:-1]):
+                if option == '-o':
+                    key, _, value = argv[index + 1].partition('=')
+                    options.setdefault(key.lower(), value)
+            values = {'hostname': host, 'port': port, 'user': user,
+                      'stricthostkeychecking': 'true', 'updatehostkeys': 'false',
+                      'permitlocalcommand': 'no', 'controlmaster': 'false', 'requesttty': 'no',
+                      'forkafterauthentication': 'no', 'sessiontype': 'default', 'stdinnull': 'yes',
+                      'userknownhostsfile': 'none',
+                      'globalknownhostsfile': str(ssh_connections.known_hosts_file(self.store))}
+            for key in ('hostkeyalias', 'userknownhostsfile', 'globalknownhostsfile'):
+                if key in options:
+                    values[key] = (' '.join(shlex.split(options[key]))
+                                   if key.endswith('knownhostsfile') else options[key])
+            config = ''.join('%s %s\n' % item for item in values.items())
             return types.SimpleNamespace(returncode=0, stdout=config.encode('utf-8'), stderr=b'')
         if '-F' in argv:
             host, path = argv[argv.index('-F') + 1], argv[argv.index('-f') + 1]
             raw = Path(path).read_text(encoding='ascii')
-            matches = [line for line in raw.splitlines() if line.split(' ', 1)[0] == host]
+            matches = []
+            for line in raw.splitlines():
+                fields = line.split()
+                index = 1 if fields and fields[0].startswith('@') else 0
+                if len(fields) > index and host in fields[index].split(','):
+                    matches.append(line)
             return types.SimpleNamespace(returncode=0 if matches else 1,
                                          stdout=('\n'.join(matches) + '\n').encode('ascii'), stderr=b'')
         raise AssertionError('Unexpected local process: %r' % argv)
+
+    def ssh_options(self, record, has_secret=False, binary=None, host_key_alias=None,
+                    pin_known_hosts=False):
+        """Replay the sibling transport lane's pinning interface, without SSH."""
+        options = self.original_ssh_options(record, has_secret=has_secret, binary=binary)
+        if host_key_alias is not None:
+            options = ['-o', 'HostKeyAlias=' + host_key_alias] + options
+        if pin_known_hosts:
+            path = sftp.quoted_path(record['_known_hosts'])
+            options = ['-o', 'UserKnownHostsFile=' + path,
+                       '-o', 'GlobalKnownHostsFile=' + path] + options
+        return options
+
+    @contextlib.contextmanager
+    def host_run(self, return_value=None, side_effect=None, spawned=True):
+        """A transport fake signals its actual send boundary explicitly."""
+        def invoke(*args, **kwargs):
+            if spawned:
+                kwargs['on_spawn']()
+            if isinstance(side_effect, BaseException):
+                raise side_effect
+            if side_effect is not None:
+                return side_effect(*args, **kwargs)
+            return return_value
+        with mock.patch.object(galera_host, 'run', side_effect=invoke) as runner:
+            yield runner
 
     def request_api(self, verb, payload):
         return self.assert_schema(ui.api_response(BASE + verb, payload, self.workspace))
@@ -233,7 +282,7 @@ class ClusterRecoveryAPITests(GroupCase):
         self.enable_runs()
         with self.transport():
             review = self.review(report, node)
-            with mock.patch.object(galera_host, 'run', return_value=dict(
+            with self.host_run(return_value=dict(
                     exit_code=0, outcome='ok', output=output, truncated=False, reason=None)) as runner:
                 report = self.run_review(report, node, review)['report']
             runner.assert_called_once()
@@ -267,7 +316,7 @@ class ClusterRecoveryAPITests(GroupCase):
         }
         with mock.patch.object(connector, 'MySQLConnection') as sql, \
                 mock.patch.object(sftp, 'SftpSession') as ssh, \
-                mock.patch.object(galera_host, 'run') as run:
+                self.host_run() as run:
             for verb, payload in payloads.items():
                 for field, value in (('argv', ['mariadbd', '--wsrep-recover']),
                                      ('seqno', '9007199254740993'), ('path', '/evil')):
@@ -415,7 +464,7 @@ class ClusterRecoveryAPITests(GroupCase):
 
     def test_review_run_mode_typed_name_and_untrusted_key_are_server_gates(self):
         report = self.prepare_stopped()
-        with self.transport(), mock.patch.object(galera_host, 'run') as run:
+        with self.transport(), self.host_run() as run:
             with self.assertRaises(ValueError):
                 self.review(report, self.names[0])
             self.enable_runs()
@@ -440,7 +489,7 @@ class ClusterRecoveryAPITests(GroupCase):
         self.store.set_profile_safety(self.names[0], read_only=True)
         report = self.prepare_stopped()
         self.enable_runs()
-        with mock.patch.object(galera_host, 'run') as run, self.assertRaises(ValueError):
+        with self.host_run() as run, self.assertRaises(ValueError):
             self.review(report, self.names[0])
         run.assert_not_called()
         rows = [row for row in self.store.audit_records() if row['operation'] == 'galera_host_command']
@@ -458,7 +507,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 ssh_connections.save(self.store, {'connection': dict(draft, id=current['id'], user=user)})
                 with mock.patch.object(connector, 'MySQLConnection') as sql, \
                         mock.patch.object(sftp, 'SftpSession') as files, \
-                        mock.patch.object(galera_host, 'run') as runner:
+                        self.host_run() as runner:
                     row = next(row for row in self.command_rows(report, self.names[0]) if row['id'] == 'recover')
                     self.assertEqual(row['runnable'], user == 'dbadmin', row)
                     self.assertEqual(row['argv'][0], 'mariadbd')
@@ -485,7 +534,7 @@ class ClusterRecoveryAPITests(GroupCase):
             self.assertEqual(review['command'], row['command'])
             self.assertIn('operator@', review['ssh_target'])
             self.assertEqual(review['runs_as'], 'as root through sudo -n')
-            with mock.patch.object(galera_host, 'run', return_value=dict(
+            with self.host_run(return_value=dict(
                     exit_code=0, outcome='ok', truncated=False, reason=None,
                     output=recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':777'))) as runner:
                 result = self.run_review(report, self.names[0], review)
@@ -553,7 +602,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.assertEqual(argv, review['argv'])
                 self.assertIsNotNone(kwargs.get('cancel'))
                 return {'exit_code': 0, 'output': output, 'truncated': False, 'outcome': 'ok', 'reason': None}
-            with mock.patch.object(galera_host, 'run', side_effect=run) as runner:
+            with self.host_run(side_effect=run) as runner:
                 result = self.run_review(report, self.names[0], review)
                 self.assertEqual(result['result']['outcome'], 'ok')
                 recovered = next(row for row in result['report']['nodes'] if row['profile_id'] == self.names[0])
@@ -574,7 +623,7 @@ class ClusterRecoveryAPITests(GroupCase):
         self.enable_runs()
         with self.transport():
             review = self.review(report, self.names[0])
-            with mock.patch.object(galera_host, 'run') as run:
+            with self.host_run() as run:
                 for changes in ({'node': self.names[1]}, {'row_id': 'bootstrap'}, {'token': 'forged'}):
                     with self.subTest(changes=changes), self.assertRaises(ValueError):
                         payload = dict(session=report['session'], node=self.names[0], row_id='recover',
@@ -599,7 +648,7 @@ class ClusterRecoveryAPITests(GroupCase):
                     else:
                         value = self.store.galera_node_effective(self.names[0])
                         self.store.galera_node_save(self.names[0], value)
-                    with mock.patch.object(galera_host, 'run') as run, self.assertRaises(ValueError):
+                    with self.host_run() as run, self.assertRaises(ValueError):
                         self.run_review(report, self.names[0], review)
                     run.assert_not_called()
                     if mutation == 'install':
@@ -617,7 +666,7 @@ class ClusterRecoveryAPITests(GroupCase):
             host = self.ssh_records[self.names[0]]['host']
             other = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
             self.files[host]['/data/gvwstate.dat'] = recovery_fixtures.saved_view(local=other, members=[other], uuid=other)
-            with mock.patch.object(galera_host, 'run') as run, self.assertRaisesRegex(ValueError,
+            with self.host_run() as run, self.assertRaisesRegex(ValueError,
                     'either this is another host, or the node restarted without a saved view since that read'):
                 self.run_review(report, self.names[0], review)
             run.assert_not_called()
@@ -628,7 +677,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             review = self.review(report, self.names[0])
             self.files[self.ssh_records[self.names[0]]['host']]['/data/grastate.dat'] = recovery_fixtures.grastate(seqno=42)
-            with mock.patch.object(galera_host, 'run') as run, self.assertRaises(ValueError):
+            with self.host_run() as run, self.assertRaises(ValueError):
                 self.run_review(report, self.names[0], review)
             run.assert_not_called()
 
@@ -642,7 +691,7 @@ class ClusterRecoveryAPITests(GroupCase):
                          group_generation=profile['group_generation'])
             audit = dbops.AuditTrail(self.store, 'galera_host_command', 'ui', connection=route)
             audit.attempt([review['command']], target={'node': self.names[0]})
-            with mock.patch.object(galera_host, 'run') as run, self.assertRaises(ValueError):
+            with self.host_run() as run, self.assertRaises(ValueError):
                 self.run_review(report, self.names[0], review)
             run.assert_not_called()
 
@@ -657,7 +706,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.assertNotIn(SECRET, json.dumps(argv))
                 self.assertNotIn(SECRET, json.dumps(record))
                 return {'exit_code': 0, 'output': output, 'truncated': False, 'outcome': 'ok', 'reason': None}
-            with mock.patch.object(galera_host, 'run', side_effect=run):
+            with self.host_run(side_effect=run):
                 result = self.run_review(report, self.names[0], review)
         self.assertNotIn(SECRET, json.dumps(review))
         self.assertNotIn(SECRET, json.dumps(result))
@@ -685,7 +734,7 @@ class ClusterRecoveryAPITests(GroupCase):
         self.enable_runs()
         with self.transport():
             review = self.review(report, self.names[0])
-            with mock.patch.object(galera_host, 'run', side_effect=ValueError(
+            with self.host_run(side_effect=ValueError(
                     'SSH failed: ' + SECRET + ' test-password')):
                 with self.assertRaises(cluster_recovery.RunOutcomeUnknown) as caught:
                     self.run_review(report, self.names[0], review)
@@ -778,7 +827,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 session = cluster_recovery._registry(self.workspace).sessions[report['session']]
                 self.assertEqual(session['attempts'], {})
                 self.assertEqual(session['reviews'], {})
-                with mock.patch.object(galera_host, 'run') as runner, self.assertRaises(ValueError):
+                with self.host_run() as runner, self.assertRaises(ValueError):
                     self.run_review(report, self.names[0], review)
                 runner.assert_not_called()
                 # A fresh collect requires the existing override confirmation
@@ -902,7 +951,12 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.assertNotIn('until it answers', node['sql_reason'])
                 self.assertNotIn(node['evidence']['source'], ('pasted', 'recovered'))
                 self.assertNotEqual(node['evidence']['seqno'], '777')
-                self.assertIsNone(node['running'])
+                if outcome == 'invalid_identity':
+                    self.assertIs(node['running'], True)
+                    with self.assertRaises(ValueError):
+                        self.evidence(report, name, 'stopped')
+                else:
+                    self.assertIsNone(node['running'])
                 self.assertFalse(any(row['id'] == 'recover' and row['runnable']
                                      for row in self.command_rows(report, name)))
 
@@ -916,7 +970,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 output = recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':123')
                 result = {'exit_code': exit_code, 'output': output, 'truncated': truncated,
                           'outcome': outcome, 'reason': 'transport incomplete' if truncated else None}
-                with mock.patch.object(galera_host, 'run', return_value=result):
+                with self.host_run(return_value=result):
                     got = self.run_review(report, self.names[0], review)
                 node = next(row for row in got['report']['nodes'] if row['profile_id'] == self.names[0])
                 self.assertNotEqual(node['evidence']['source'], 'recovered')
@@ -1045,7 +1099,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             review = self.review(report, self.names[0])
             with mock.patch.object(cluster_recovery, '_transport_trust', side_effect=prepare_then_revoke), \
-                    mock.patch.object(galera_host, 'run') as login:
+                    self.host_run() as login:
                 with self.assertRaisesRegex(ValueError,
                         '^This saved connection is outside the current connection group[.]$'):
                     self.run_review(report, self.names[0], review)
@@ -1145,7 +1199,7 @@ class ClusterRecoveryAPITests(GroupCase):
             local=wrong, members=[wrong], uuid=wrong)
         self.store = type(self.store)(self.store.path)
         self.workspace = types.SimpleNamespace(store=self.store, token='restarted-workspace')
-        with self.transport(), mock.patch.object(galera_host, 'run') as run:
+        with self.transport(), self.host_run() as run:
             report = self.collect()
             for name in self.names:
                 report = self.evidence(report, name, 'stopped')
@@ -1281,7 +1335,7 @@ class ClusterRecoveryAPITests(GroupCase):
                         self.assertEqual(argv, review['argv'])
                         self.assertEqual(timeout_s, 900)
                         return {'exit_code': 0, 'output': '', 'truncated': False, 'outcome': 'ok', 'reason': None}
-                    with mock.patch.object(galera_host, 'run', side_effect=run) as runner:
+                    with self.host_run(side_effect=run) as runner:
                         result = self.run_review(report, self.names[0], review)
                     runner.assert_called_once()
                     self.assertEqual(result['status'], 'ok')
@@ -1292,7 +1346,7 @@ class ClusterRecoveryAPITests(GroupCase):
             review = self.review(report, self.names[0], 'bootstrap')
             host = self.ssh_records[self.names[1]]['host']
             self.files[host]['/data/grastate.dat'] = recovery_fixtures.grastate(seqno=200, safe=1)
-            with mock.patch.object(galera_host, 'run') as runner:
+            with self.host_run() as runner:
                 with self.assertRaisesRegex(ValueError, 'Nothing was run'):
                     self.run_review(report, self.names[0], review)
                 runner.assert_not_called()
@@ -1311,7 +1365,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             review = self.review(report, self.names[0])
             with mock.patch.object(store_type, 'audit_insert', insert_then_edit), \
-                    mock.patch.object(galera_host, 'run') as runner:
+                    self.host_run() as runner:
                 with self.assertRaisesRegex(ValueError, 'Nothing was run|nothing was run'):
                     self.run_review(report, self.names[0], review)
                 runner.assert_not_called()
@@ -1336,7 +1390,7 @@ class ClusterRecoveryAPITests(GroupCase):
                     outcomes.append(self.run_review(report, self.names[0], review))
                 except BaseException as exc:
                     errors.append(exc)
-            with mock.patch.object(galera_host, 'run', side_effect=runner) as run:
+            with self.host_run(side_effect=runner) as run:
                 thread = threading.Thread(target=send)
                 thread.start()
                 try:
@@ -1376,7 +1430,7 @@ class ClusterRecoveryAPITests(GroupCase):
             self.assertIn('grastate UUID only', json.dumps(review['warnings']))
             self.files[self.ssh_records[self.names[0]]['host']].pop('/data/gvwstate.dat')
             outcome = {'exit_code': 1, 'output': '', 'truncated': False, 'outcome': 'error', 'reason': None}
-            with mock.patch.object(galera_host, 'run', return_value=outcome) as runner:
+            with self.host_run(return_value=outcome) as runner:
                 result = self.run_review(report, self.names[0], review)
             runner.assert_called_once()
             self.assertEqual(result['status'], 'error')
@@ -1392,7 +1446,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             review = self.review(report, self.names[0], 'bootstrap')
             with mock.patch.object(cluster_recovery, '_collect_into', side_effect=collect_then_change), \
-                    mock.patch.object(galera_host, 'run') as runner, self.assertRaises(ValueError):
+                    self.host_run() as runner, self.assertRaises(ValueError):
                 self.run_review(report, self.names[0], review)
             runner.assert_not_called()
 
@@ -1418,7 +1472,7 @@ class ClusterRecoveryAPITests(GroupCase):
                     outcomes.append(self.run_review(report, self.names[0], review))
                 except BaseException as exc:
                     errors.append(exc)
-            with mock.patch.object(galera_host, 'run', side_effect=runner):
+            with self.host_run(side_effect=runner):
                 thread = threading.Thread(target=send)
                 thread.start()
                 try:
@@ -1507,7 +1561,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 return result
             with self.subTest(extra=extra), \
                     mock.patch.object(connector, '_run_bounded', side_effect=changed), \
-                    mock.patch.object(galera_host, 'run') as runner, self.assertRaises(ValueError):
+                    self.host_run() as runner, self.assertRaises(ValueError):
                 self.review(report, self.names[0])
             runner.assert_not_called()
 
@@ -1523,7 +1577,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             review = self.review(report, self.names[0])
             with mock.patch.object(connector, '_run_bounded', side_effect=changed), \
-                    mock.patch.object(galera_host, 'run') as runner, self.assertRaises(ValueError):
+                    self.host_run() as runner, self.assertRaises(ValueError):
                 self.run_review(report, self.names[0], review)
             runner.assert_not_called()
 
@@ -1540,7 +1594,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 ssh_connections.save(self.store, {'connection': dict(draft, id=saved['id'], name='Edited before spawn')})
                 kwargs['cancel'].is_set()
                 raise AssertionError('Changed SSH must be refused by the final spawn boundary.')
-            with mock.patch.object(galera_host, 'run', side_effect=runner), self.assertRaisesRegex(ValueError, 'Nothing was run'):
+            with self.host_run(side_effect=runner, spawned=False), self.assertRaisesRegex(ValueError, 'Nothing was run'):
                 self.run_review(report, self.names[0], review)
         rows = [row for row in self.store.audit_records() if row['operation'] == 'galera_host_command']
         self.assertTrue(any(row['status'] == 'refused' for row in rows), rows)
@@ -1654,7 +1708,7 @@ class ClusterRecoveryAPITests(GroupCase):
                                                   'session': report['session']})
         for name in self.names:
             report = self.evidence(report, name, 'stopped')
-        with mock.patch.object(galera_host, 'run') as runner:
+        with self.host_run() as runner:
             with self.assertRaisesRegex(ValueError, 'Read-only'):
                 self.review(report, self.names[0])
         runner.assert_not_called()
@@ -1692,7 +1746,7 @@ class ClusterRecoveryAPITests(GroupCase):
                                 output.write('# changed after inspection\n')
                     return result
                 with mock.patch.object(cluster_recovery, '_transport_trust', side_effect=inspect_then_change), \
-                        mock.patch.object(galera_host, 'run') as runner:
+                        self.host_run() as runner:
                     with self.assertRaises(ValueError):
                         self.run_review(report, self.names[0], review)
                     runner.assert_not_called()
@@ -1726,11 +1780,11 @@ class ClusterRecoveryAPITests(GroupCase):
                 review = self.review(report, self.names[0])
                 success = dict(exit_code=0, outcome='ok', truncated=False, reason=None,
                                output=recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':777'))
-                with mock.patch.object(galera_host, 'run', return_value=success):
+                with self.host_run(return_value=success):
                     report = self.run_review(report, self.names[0], review)['report']
                 unrelated = self.review(report, self.names[1])
                 review = self.review(report, self.names[0])
-                with mock.patch.object(galera_host, 'run', return_value=dict(result, truncated=False, reason=None)):
+                with self.host_run(return_value=dict(result, truncated=False, reason=None)):
                     report = self.run_review(report, self.names[0], review)['report']
                 node = next(row for row in report['nodes'] if row['node'] == self.names[0])
                 self.assertIsNone(node['evidence']['seqno'])
@@ -1749,7 +1803,7 @@ class ClusterRecoveryAPITests(GroupCase):
             review = self.review(report, self.names[0])
             self.clients.failures.pop(self.active['host'])
             before = len(self.clients.calls)
-            with mock.patch.object(galera_host, 'run') as runner:
+            with self.host_run() as runner:
                 with self.assertRaisesRegex(ValueError, self.names[0] + ' is running now[.] Nothing was run[.]'):
                     self.run_review(report, self.names[0], review)
             runner.assert_not_called()
@@ -1763,7 +1817,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             reviews = {name: self.review(report, name, 'start') for name in self.names}
             for index, name in enumerate(self.names):
-                with mock.patch.object(galera_host, 'run', return_value=dict(
+                with self.host_run(return_value=dict(
                         exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
                     report = self.run_review(report, name, reviews[name])['report']
                 runner.assert_called_once()
@@ -1783,7 +1837,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             review = self.review(report, self.names[0])
             output = 'x' * ((1 << 20) + 1)
-            with mock.patch.object(galera_host, 'run', return_value=dict(
+            with self.host_run(return_value=dict(
                     exit_code=0, outcome='ok', output=output, truncated=False, reason=None)) as runner:
                 status, result = self.post('run', dict(session=report['session'], node=self.names[0],
                     row_id='recover', token=review['token'], typed=self.names[0]))
@@ -1800,7 +1854,7 @@ class ClusterRecoveryAPITests(GroupCase):
         self.enable_runs()
         with self.transport():
             review = self.review(report, self.names[0])
-            with mock.patch.object(galera_host, 'run', return_value=dict(
+            with self.host_run(return_value=dict(
                     exit_code=0, outcome='ok', output='', truncated=False, reason=None)), \
                     mock.patch.object(cluster_recovery, '_public', side_effect=ValueError('cannot construct report')):
                 status, result = self.post('run', dict(session=report['session'], node=self.names[0],
@@ -1827,7 +1881,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.store.save('profile', self.profiles[0], self.active['id'], password=word, remember=True)
                 report = self.evidence(report, self.names[0], 'stopped')
                 review = self.review(report, self.names[0])
-                with mock.patch.object(galera_host, 'run', return_value=dict(exit_code=1, outcome=word,
+                with self.host_run(return_value=dict(exit_code=1, outcome=word,
                         output='private diagnostic: ' + word, truncated=False, reason='result: ' + word)):
                     result = self.run_review(report, self.names[0], review)
                 self.assertEqual(result['outcome'], word)
@@ -1887,7 +1941,7 @@ class ClusterRecoveryAPITests(GroupCase):
 
             try:
                 with self.transport(), mock.patch.object(store_type, 'audit_insert', simultaneous_insert), \
-                        mock.patch.object(galera_host, 'run', side_effect=run):
+                        self.host_run(side_effect=run):
                     result = self.run_review(report, self.names[0], review)
                 channel.send(('result', result['status']))
             except ValueError as exc:
@@ -1930,7 +1984,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             first = self.review(report, self.names[0], 'start')
             second = self.review(report, self.names[1], 'start')
-            with mock.patch.object(galera_host, 'run', return_value=dict(
+            with self.host_run(return_value=dict(
                     exit_code=0 if outcome == 'ok' else 1, outcome=outcome, output='', truncated=False, reason=None),
                     side_effect=ValueError('result processing failed') if raise_after_start else None):
                 if raise_after_start:
@@ -1957,7 +2011,7 @@ class ClusterRecoveryAPITests(GroupCase):
         record = self.store.galera_node_effective(self.names[2])
         record['sudo'] = not record['sudo']
         self.store.galera_node_save(self.names[2], record)
-        with self.transport(), mock.patch.object(galera_host, 'run') as runner:
+        with self.transport(), self.host_run() as runner:
             with self.assertRaisesRegex(ValueError, 'changed'):
                 self.run_review(report, self.names[1], review)
         runner.assert_not_called()
@@ -1966,7 +2020,7 @@ class ClusterRecoveryAPITests(GroupCase):
         report, review = self._restart_after_first_start(answering=True)
         uuid = self.answers[self.active['host']]['status']['wsrep_gcomm_uuid']
         self.answers[self.active['host']]['status']['wsrep_gcomm_uuid'] = uuid[:19] + 'abcd' + uuid[23:]
-        with self.transport(), mock.patch.object(galera_host, 'run', return_value=dict(
+        with self.transport(), self.host_run(return_value=dict(
                 exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
             result = self.run_review(report, self.names[1], review)
         runner.assert_called_once()
@@ -1978,7 +2032,7 @@ class ClusterRecoveryAPITests(GroupCase):
         report, review = self._restart_after_first_start(answering=True)
         section = 'variables' if variable else 'status'
         self.answers[self.active['host']][section][field] = value
-        with self.transport(), mock.patch.object(galera_host, 'run') as runner:
+        with self.transport(), self.host_run() as runner:
             with self.assertRaisesRegex(ValueError, 'changed'):
                 self.run_review(report, self.names[1], review)
         runner.assert_not_called()
@@ -2043,7 +2097,7 @@ class ClusterRecoveryAPITests(GroupCase):
                                 session['window'].expired = True
                     return result
                 with mock.patch.object(cluster_recovery, '_host_keys', side_effect=key_read), \
-                        mock.patch.object(galera_host, 'run', return_value=dict(
+                        self.host_run(return_value=dict(
                             exit_code=1, outcome='error', output='', truncated=False, reason=None)) as runner:
                     with self.assertRaises(ValueError):
                         self.run_review(report, self.names[0], review)
@@ -2061,7 +2115,7 @@ class ClusterRecoveryAPITests(GroupCase):
             return original(progress, phase, *args, **kwargs)
         with self.transport():
             review = self.review(report, self.names[0])
-            with mock.patch.object(galera_host, 'run', return_value=dict(
+            with self.host_run(return_value=dict(
                     exit_code=0, outcome='ok', output='', truncated=False, reason=None)), \
                     mock.patch.object(Progress, 'set', fail_completion):
                 status, result = self.post('run', dict(session=report['session'], node=self.names[0],
@@ -2087,7 +2141,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             review = self.review(report, self.names[0])
             with mock.patch.object(peers.FakeConnection, 'run', read), \
-                    mock.patch.object(galera_host, 'run', return_value=dict(
+                    self.host_run(return_value=dict(
                         exit_code=1, outcome='error', output='', truncated=False, reason=None)) as runner:
                 with self.assertRaisesRegex(ValueError, 'is running now[.] Nothing was run[.]'):
                     self.run_review(report, self.names[0], review)
@@ -2101,7 +2155,7 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertIn(review['token'], session['reviews'])
         self.assertIsNone(session['nodes'][self.names[0]]['running'])
         self.assertIs(session['nodes'][self.names[1]]['running'], False)
-        with self.transport(), mock.patch.object(galera_host, 'run', return_value=dict(
+        with self.transport(), self.host_run(return_value=dict(
                 exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
             self.run_review(report, self.names[1], review)
         runner.assert_called_once()
@@ -2120,7 +2174,7 @@ class ClusterRecoveryAPITests(GroupCase):
         self.enable_runs()
         with self.transport():
             review = self.review(report, self.names[0])
-            with mock.patch.object(galera_host, 'run', return_value=dict(exit_code=0, outcome='ok',
+            with self.host_run(return_value=dict(exit_code=0, outcome='ok',
                     output=recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':777'),
                     truncated=False, reason=None)):
                 report = self.run_review(report, self.names[0], review)['report']
@@ -2137,9 +2191,534 @@ class ClusterRecoveryAPITests(GroupCase):
                     return lock.__exit__(kind, value, traceback)
             session['lock'] = ObservedLock()
             try:
-                with mock.patch.object(galera_host, 'run', side_effect=ValueError('transport lost')):
+                with self.host_run(side_effect=ValueError('transport lost')):
                     with self.assertRaises(cluster_recovery.RunOutcomeUnknown):
                         self.run_review(report, self.names[0], review)
             finally:
                 session['lock'] = lock
         self.assertEqual(released, [(None, {})])
+
+    def test_nondefault_ssh_port_rejects_bare_host_keys_and_markers_in_every_file(self):
+        saved = self.link(self.names[0])
+        record = ssh_connections.get(self.store, saved['id'])
+        record['port'] = 2222
+        workspace_file = Path(record['_known_hosts'])
+        trusted = workspace_file.read_text(encoding='ascii').replace(
+            record['host'] + ' ', '[%s]:2222 ' % record['host'])
+        user_file = workspace_file.parent / 'recovery-extra-known-hosts'
+        algorithm = b'ssh-ed25519'
+        blob = struct.pack('>I', len(algorithm)) + algorithm + struct.pack('>I', 32) + bytes(reversed(range(32)))
+        other = '%s ssh-ed25519 %s\n' % (record['host'], base64.b64encode(blob).decode('ascii'))
+        original = self.local_ssh
+        searched = []
+        def configured(argv, *args, **kwargs):
+            result = original(argv, *args, **kwargs)
+            if '-G' in argv and not any(arg.startswith('UserKnownHostsFile=') for arg in argv):
+                result.stdout = result.stdout.replace(b'userknownhostsfile none\n',
+                    ('userknownhostsfile %s\n' % shlex.quote(str(user_file))).encode('ascii'))
+            if '-F' in argv:
+                searched.append((argv[argv.index('-F') + 1], argv[argv.index('-f') + 1]))
+            return result
+        for where in ('workspace', 'user'):
+            for marker in ('', '@cert-authority ', '@revoked '):
+                with self.subTest(where=where, marker=marker):
+                    workspace_file.write_text(trusted + (marker + other if where == 'workspace' else ''),
+                                              encoding='ascii')
+                    user_file.write_text(marker + other if where == 'user' else '', encoding='ascii')
+                    explicit = cluster_recovery._host_keys(record)
+                    searched[:] = []
+                    with mock.patch.object(connector, '_run_bounded', side_effect=configured):
+                        with self.assertRaises(ValueError):
+                            cluster_recovery._transport_trust(record, explicit)
+                    offending = workspace_file if where == 'workspace' else user_file
+                    self.assertIn((record['host'], str(offending)), searched)
+
+    def test_recovery_transport_requires_exact_reviewed_host_key_alias(self):
+        saved = self.link(self.names[0])
+        record = ssh_connections.get(self.store, saved['id'])
+        record['port'] = 2222
+        path = Path(record['_known_hosts'])
+        path.write_text(path.read_text(encoding='ascii').replace(
+            record['host'] + ' ', '[%s]:2222 ' % record['host']), encoding='ascii')
+        explicit = cluster_recovery._host_keys(record)
+        original = self.local_ssh
+        def changed(argv, *args, **kwargs):
+            result = original(argv, *args, **kwargs)
+            if '-G' in argv:
+                result.stdout = result.stdout.replace(
+                    ('hostkeyalias [%s]:2222\n' % record['host']).encode('ascii'),
+                    ('hostkeyalias %s\n' % record['host']).encode('ascii'))
+            return result
+        with mock.patch.object(connector, '_run_bounded', side_effect=changed):
+            with self.assertRaisesRegex(ValueError, 'hostkeyalias|host.key alias|HostKeyAlias'):
+                cluster_recovery._transport_trust(record, explicit)
+
+    def test_recovery_sftp_and_host_command_receive_exact_alias_and_pinned_trust(self):
+        report = self.prepare_stopped()
+        saved = self.ssh_records[self.names[0]]
+        draft = {key: saved[key] for key in ssh_connections._FIELDS}
+        self.ssh_records[self.names[0]] = ssh_connections.save(self.store, {
+            'connection': dict(draft, id=saved['id'], port=2222)})['connection']
+        path = Path(ssh_connections.known_hosts_file(self.store))
+        path.write_text(path.read_text(encoding='ascii').replace(
+            saved['host'] + ' ', '[%s]:2222 ' % saved['host']), encoding='ascii')
+        self.enable_runs()
+        seen = []
+        def files(**kwargs):
+            seen.append(kwargs)
+            return FileTransport(self, {'host': kwargs['spec']['ssh_host']})
+        with self.transport(), mock.patch.object(sftp, 'SftpSession', side_effect=files):
+            report = self.collect(report['session'])
+            report = self.evidence(report, self.names[0], 'stopped')
+            report = self.evidence(report, self.names[0], 'still_off')
+            review = self.review(report, self.names[0])
+            with self.host_run(return_value=dict(exit_code=1, outcome='error', output='',
+                                                truncated=False, reason=None)) as runner:
+                self.run_review(report, self.names[0], review)
+        self.assertTrue(seen)
+        for kwargs in seen:
+            host = kwargs['spec']['ssh_host']
+            port = kwargs['spec'].get('ssh_port') or 22
+            self.assertEqual(kwargs.get('host_key_alias'), '[%s]:%s' % (host, port) if port != 22 else host)
+            self.assertIs(kwargs.get('pin_known_hosts'), True)
+        self.assertEqual(runner.call_args[1].get('host_key_alias'),
+                         '[%s]:2222' % self.ssh_records[self.names[0]]['host'])
+        self.assertTrue(callable(runner.call_args[1].get('on_spawn')))
+
+    def test_invalid_member_install_facts_do_not_abort_other_members(self):
+        victim = self.names[1]
+        original = copy.deepcopy(self.answers[victim + '.example'])
+        for variant in ('engine_product', 'provider_path', 'datadir', 'provider_home'):
+            with self.subTest(variant=variant):
+                self.answers[victim + '.example'] = copy.deepcopy(original)
+                variables = self.answers[victim + '.example']['variables']
+                if variant == 'engine_product':
+                    variables['version_comment'] = 'Percona XtraDB Cluster (GPL)'
+                elif variant == 'provider_path':
+                    variables['wsrep_provider_options'] = (
+                        'base_dir=/' + 'a' * 5000 + '; pc.ignore_quorum=FALSE; '
+                        'pc.ignore_sb=FALSE; pc.recovery=TRUE;')
+                else:
+                    variables['datadir' if variant == 'datadir' else 'wsrep_data_home_dir'] = '/' + 'a' * 5000
+                with self.transport():
+                    report = self.collect()
+                rows = {row['name']: row for row in report['nodes']}
+                self.assertEqual(rows[victim]['sql'], 'invalid_identity')
+                self.assertEqual(rows[victim]['sql_reason'],
+                                 'This server answered, but its install facts could not be used.')
+                self.assertIs(rows[victim]['running'], True)
+                with self.assertRaises(ValueError):
+                    self.evidence(report, victim, 'stopped')
+                for name in (self.names[0], self.names[2]):
+                    self.assertEqual(rows[name]['sql'], 'read')
+                self.assertNotIn('/' + 'a' * 5000, json.dumps(report))
+
+    def test_per_node_install_validation_error_uses_fixed_reason_and_continues(self):
+        original = cluster_recovery._save_sql_install
+        def save(session, node, facts, workspace):
+            if node['node'] == self.names[1]:
+                raise ValueError('sensitive-install-value ' + SECRET)
+            return original(session, node, facts, workspace)
+        with self.transport(), mock.patch.object(cluster_recovery, '_save_sql_install', side_effect=save):
+            report = self.collect()
+        rows = {row['name']: row for row in report['nodes']}
+        self.assertIn('install facts could not be used', rows[self.names[1]]['sql_reason'])
+        self.assertNotEqual(rows[self.names[1]]['sql'], 'read')
+        self.assertEqual(rows[self.names[0]]['sql'], 'read')
+        self.assertEqual(rows[self.names[2]]['sql'], 'read')
+        self.assertNotIn('sensitive-install-value', json.dumps(report))
+
+    def test_saved_active_read_only_applies_to_other_member_when_request_omits_flag(self):
+        report = self.prepare_stopped()
+        self.store.set_profile_safety(self.names[0], read_only=True)
+        self.enable_runs()
+        self.assertNotIn('read_only', self.connection)
+        with self.transport(), self.host_run() as runner:
+            for name in self.names:
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Read-only'):
+                    self.review(report, name)
+            runner.assert_not_called()
+        refused = [row for row in self.store.audit_records() if row['operation'] == cluster_recovery.OPERATION]
+        self.assertEqual(len(refused), len(self.names))
+        self.assertTrue(all(row['status'] == 'refused' and row['outcome'] == 'read_only' for row in refused))
+
+    def test_run_mode_refuses_unchecked_or_session_changing_ssh_configuration(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        for helper in (None, mock.Mock(return_value=(False, 'Run over SSH requires SessionType=default in the SSH configuration.'))):
+            with self.subTest(helper=helper), self.transport(), \
+                    mock.patch.object(sftp, 'session_overrides_ok', helper, create=True), self.host_run() as runner:
+                with self.assertRaisesRegex(ValueError, 'SSH|ssh'):
+                    self.review(report, self.names[0])
+                runner.assert_not_called()
+
+    def test_server_login_refusals_cancel_stopped_attestation_before_recovery(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        for code in (1045, 1040, 1129, 1130, 3000):
+            with self.subTest(code=code), self.transport():
+                review = self.review(report, self.names[0])
+                self.clients.failures[self.active['host']] = connector.ConnectorError(
+                    'ERROR %d (HY000): server refused login' % code)
+                with self.host_run() as runner, self.assertRaisesRegex(ValueError,
+                        'is running now[.] Nothing was run[.]'):
+                    self.run_review(report, self.names[0], review)
+                runner.assert_not_called()
+                session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+                node = session['nodes'][self.names[0]]
+                self.assertIs(node['running'], True)
+                self.assertIsNone(node['seqno'])
+                self.assertIsNone(node['source'])
+                self.clients.failures[self.active['host']] = connector.ConnectorError('Connection refused')
+                report = self.collect(report['session'])
+                report = self.evidence(report, self.names[0], 'stopped')
+                report = self.evidence(report, self.names[0], 'still_off')
+
+    def test_client_connect_failures_keep_explicit_stop_at_last_moment(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        for text in ('ERROR 2002 (HY000): local socket unavailable',
+                     'ERROR 2003 (HY000): connection refused', 'ERROR 2005 (HY000): unknown host',
+                     'Connection timed out'):
+            with self.subTest(text=text), self.transport():
+                review = self.review(report, self.names[0])
+                self.clients.failures[self.active['host']] = connector.ConnectorError(text)
+                with self.host_run(return_value=dict(exit_code=1, outcome='error', output='',
+                                                     truncated=False, reason=None)) as runner:
+                    result = self.run_review(report, self.names[0], review)
+                runner.assert_called_once()
+                report = result['report']
+                node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+                self.assertIs(node['running'], False)
+                self.assertEqual(node['running_source'], 'attested')
+
+    def test_answered_but_refused_or_invalid_identity_cannot_be_marked_stopped(self):
+        for outcome in ('refused', 'invalid_identity'):
+            with self.subTest(outcome=outcome):
+                if self.ssh_records:
+                    for saved in self.ssh_records.values():
+                        ssh_connections.delete(self.store, saved['id'])
+                    self.ssh_records.clear()
+                    self.clients.failures.clear()
+                report = self.prepare_stopped()
+                report = self.recover_position(report, self.names[1])
+                host = self.names[1] + '.example'
+                if outcome == 'refused':
+                    self.clients.failures[host] = connector.ConnectorError('ERROR 1040 (08004): Too many connections')
+                else:
+                    self.clients.failures.pop(host)
+                    self.answers[host]['variables']['hostname'] = 'uncheckable host'
+                with self.transport():
+                    report = self.collect(report['session'])
+                node = next(row for row in report['nodes'] if row['node'] == self.names[1])
+                self.assertEqual(node['sql'], outcome)
+                self.assertNotEqual(node['running_source'], 'attested')
+                self.assertNotIn(node['evidence']['source'], ('pasted', 'recovered'))
+                self.assertNotEqual(node['evidence']['seqno'], '777')
+                self.assertNotIn('until it answers', node['sql_reason'])
+                with self.assertRaises(ValueError):
+                    self.evidence(report, self.names[1], 'stopped')
+                self.answers[host]['variables']['hostname'] = peers.recording('galera-healthy-' + self.names[1])['variables']['hostname']
+                self.clients.failures.pop(host, None)
+
+    def test_bootstrap_and_start_recollect_drop_answering_peer_stop_and_position(self):
+        for restart_all in (False, True):
+            for outcome in ('refused', 'invalid_identity'):
+                with self.subTest(restart_all=restart_all, outcome=outcome):
+                    if self.ssh_records:
+                        for saved in self.ssh_records.values():
+                            ssh_connections.delete(self.store, saved['id'])
+                        self.ssh_records.clear()
+                        self.clients.failures.clear()
+                    report = self.prepare_start_plan(restart_all=restart_all)
+                    host = self.names[1] + '.example'
+                    row = 'start' if restart_all else 'bootstrap'
+                    with self.transport():
+                        review = self.review(report, self.names[0], row)
+                        if outcome == 'refused':
+                            self.clients.failures[host] = connector.ConnectorError('ERROR 1130 (HY000): Host is blocked')
+                        else:
+                            self.clients.failures.pop(host)
+                            self.answers[host]['variables']['hostname'] = 'uncheckable host'
+                        with self.host_run() as runner, self.assertRaises(ValueError):
+                            self.run_review(report, self.names[0], review)
+                        runner.assert_not_called()
+                    session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+                    node = session['nodes'][self.names[1]]
+                    self.assertEqual(node['sql'], outcome)
+                    self.assertNotEqual(node['running_source'], 'attested')
+                    self.assertNotIn(node['source'], ('pasted', 'recovered'))
+                    self.assertEqual(session['plan']['decision'], 'refuse')
+                    self.answers[host]['variables']['hostname'] = peers.recording('galera-healthy-' + self.names[1])['variables']['hostname']
+                    self.clients.failures.pop(host, None)
+
+    def test_failed_collect_keeps_previous_nodes_but_clears_inventory_ack_and_reviews(self):
+        report = self.prepare_start_plan()
+        with self.transport():
+            review = self.review(report, self.names[0], 'bootstrap')
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        nodes, before = session['nodes'], copy.deepcopy(session['nodes'])
+        self.assertTrue(session['inventory_complete'])
+        self.assertIsNotNone(session['ack'])
+        self.assertIn(review['token'], session['reviews'])
+        original = cluster_recovery._read_files
+        def files(current, node, workspace, **kwargs):
+            if node['node'] == self.names[1]:
+                raise RuntimeError('collection failed after building part of its table')
+            return original(current, node, workspace, **kwargs)
+        with self.transport(), mock.patch.object(cluster_recovery, '_read_files', side_effect=files):
+            with self.assertRaisesRegex(RuntimeError, 'collection failed'):
+                self.collect(report['session'])
+        self.assertIs(session['nodes'], nodes)
+        self.assertEqual(session['nodes'], before)
+        self.assertFalse(session['inventory_complete'])
+        self.assertIsNone(session['ack'])
+        self.assertEqual(session['reviews'], {})
+        with self.transport(), self.host_run() as runner, self.assertRaises(ValueError):
+            self.run_review(report, self.names[0], review)
+        runner.assert_not_called()
+
+    def test_run_looks_up_node_only_after_session_lock_is_held(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+            session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+            lock, held, lookups = session['lock'], [False], []
+            class ObservedLock:
+                def __enter__(inner):
+                    result = lock.__enter__()
+                    held[0] = True
+                    return result
+                def __exit__(inner, *args):
+                    held[0] = False
+                    return lock.__exit__(*args)
+            original = cluster_recovery._node
+            def node(current, key):
+                self.assertTrue(held[0], 'Recovery node lookup preceded the session lock.')
+                lookups.append(key)
+                return original(current, key)
+            session['lock'] = ObservedLock()
+            try:
+                with mock.patch.object(cluster_recovery, '_node', side_effect=node), \
+                        self.host_run(return_value=dict(exit_code=1, outcome='error', output='',
+                                                        truncated=False, reason=None)):
+                    self.run_review(report, self.names[0], review)
+            finally:
+                session['lock'] = lock
+        self.assertTrue(lookups)
+        self.assertFalse(cluster_recovery._RUNS)
+
+    def test_failure_before_spawn_is_refused_and_does_not_claim_unknown_outcome(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with self.host_run(side_effect=ValueError('SSH executable is missing'), spawned=False):
+                status, result = self.post('run', dict(session=report['session'], node=self.names[0],
+                    row_id='recover', token=review['token'], typed=self.names[0]))
+        self.assertEqual(status, 400, result)
+        self.assertNotIn('may have run', json.dumps(result).lower())
+        rows = [row for row in self.store.audit_records() if row['operation'] == cluster_recovery.OPERATION]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['status'], 'refused')
+        self.assertNotIn('may have run', rows[0]['message'].lower())
+        self.assertFalse(self.store.audit_records(status='pending'))
+
+    def test_node_access_audits_ssh_link_and_sudo_opt_in_as_local_metadata(self):
+        saved = self.link(self.names[0])
+        payload = dict(connection=self.connection, profile_id=self.names[0], ssh_connection_id=saved['id'],
+                       sftp_state_dir='/data', sudo=True)
+        with mock.patch.object(connector, 'MySQLConnection') as sql, \
+                mock.patch.object(sftp, 'SftpSession') as ssh, self.host_run() as runner:
+            self.request_api('node', payload)
+            self.request_api('node', dict(payload, ssh_connection_id=None, sudo=False))
+            sql.assert_not_called()
+            ssh.assert_not_called()
+            runner.assert_not_called()
+        rows = [row for row in self.store.audit_records() if row['operation'] == 'galera_node_access']
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row['status'] == 'ok' for row in rows))
+        self.assertTrue(all(row['target']['node'] == self.names[0] for row in rows))
+        self.assertEqual(rows[0]['after']['ssh_connection_id'], None)
+        self.assertIs(rows[0]['after']['sudo'], False)
+        self.assertEqual(rows[1]['after']['ssh_connection_id'], saved['id'])
+        self.assertIs(rows[1]['after']['sudo'], True)
+        self.assertNotIn(SECRET, json.dumps(rows))
+
+    def pending_host_claim(self, node, age):
+        """Persist a real pending audit at a controlled age, without a runner."""
+        attempted_at = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)).isoformat()
+        profile = self.store.get('profile', node)
+        audit = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui', connection=self.request(profile))
+        with mock.patch.object(dbops, '_now', return_value=attempted_at):
+            audit.attempt(['mariadbd --wsrep-recover'], target={'node': node})
+        return audit.id
+
+    def test_old_pending_claim_requires_explicit_unknown_acknowledgement_and_keeps_audit(self):
+        report = self.prepare_start_plan()
+        with self.transport():
+            review = self.review(report, self.names[0], 'bootstrap')
+        pending = self.pending_host_claim(self.names[0], cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 1)
+        other = self.pending_host_claim(self.names[1], cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 1)
+        with self.transport(), self.host_run() as runner:
+            with self.assertRaisesRegex(ValueError, 'pending host-command audit'):
+                self.review(report, self.names[0], 'bootstrap')
+            report = self.evidence(report, self.names[0], 'outcome_unknown')
+            runner.assert_not_called()
+        rows = {row['id']: row for row in self.store.audit_records()}
+        self.assertEqual(rows[pending]['status'], 'unknown')
+        self.assertEqual(rows[pending]['outcome'], 'unknown')
+        self.assertIs(rows[pending]['after']['acknowledged_outcome_unknown'], True)
+        self.assertIn('may have run', rows[pending]['message'].lower())
+        self.assertEqual(rows[other]['status'], 'pending')
+        self.assertFalse(report['inventory_complete'])
+        self.assertFalse(report['acknowledged'])
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        self.assertNotIn(review['token'], session['reviews'])
+        self.assertEqual(session['reviews'], {})
+        node = session['nodes'][self.names[0]]
+        self.assertIsNone(node['running'])
+        self.assertIsNone(node['source'])
+        self.assertIsNone(node['seqno'])
+
+    def test_pending_unknown_acknowledgement_refuses_young_or_live_claims(self):
+        report = self.prepare_stopped()
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        young = self.pending_host_claim(self.names[0], cluster_recovery.RUN_TIMEOUT)
+        with self.assertRaisesRegex(ValueError, 'Wait|wait'):
+            self.evidence(report, self.names[0], 'outcome_unknown')
+        self.assertEqual(self.store.audit_records(record_id=young)[0]['status'], 'pending')
+        old = self.pending_host_claim(self.names[1], cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 1)
+        key = cluster_recovery._run_key(self.workspace, session['nodes'][self.names[1]])
+        with cluster_recovery._RUN_LOCK:
+            cluster_recovery._RUNS[key] = {'session': session['id'], 'event': threading.Event()}
+        try:
+            with self.assertRaisesRegex(ValueError, 'running'):
+                self.evidence(report, self.names[1], 'outcome_unknown')
+        finally:
+            with cluster_recovery._RUN_LOCK:
+                cluster_recovery._RUNS.pop(key, None)
+        self.assertEqual(self.store.audit_records(record_id=old)[0]['status'], 'pending')
+
+    def test_unknown_acknowledgement_is_atomic_when_one_matching_claim_is_too_young(self):
+        report = self.prepare_stopped()
+        old = self.pending_host_claim(self.names[0], cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 1)
+        young = self.pending_host_claim(self.names[0], 10)
+        before = copy.deepcopy(self.store.audit_records())
+        with self.assertRaises(ValueError):
+            self.evidence(report, self.names[0], 'outcome_unknown')
+        self.assertEqual(self.store.audit_records(), before)
+        self.assertEqual({row['id'] for row in self.store.audit_records(status='pending')}, {old, young})
+
+    def test_server_error_number_matching_password_still_proves_running(self):
+        self.store.save('profile', self.active, self.active['id'], password='1045', remember=True)
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+            self.clients.failures[self.active['host']] = connector.ConnectorError(
+                'ERROR 1045 (28000): Access denied for user')
+            with self.host_run() as runner, self.assertRaisesRegex(ValueError,
+                    'is running now[.] Nothing was run[.]'):
+                self.run_review(report, self.names[0], review)
+            runner.assert_not_called()
+        node = cluster_recovery._registry(self.workspace).sessions[report['session']]['nodes'][self.names[0]]
+        self.assertIs(node['running'], True)
+        self.assertNotEqual(node['running_source'], 'attested')
+
+    def test_runner_result_without_spawn_callback_cannot_supply_recovered_evidence(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        output = recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':777')
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with self.host_run(return_value=dict(exit_code=0, outcome='ok', output=output,
+                                                truncated=False, reason=None), spawned=False):
+                with self.assertRaisesRegex(ValueError, 'SSH did not start'):
+                    self.run_review(report, self.names[0], review)
+        node = cluster_recovery._registry(self.workspace).sessions[report['session']]['nodes'][self.names[0]]
+        self.assertNotEqual(node['source'], 'recovered')
+        self.assertNotEqual(node['seqno'], 777)
+        rows = [row for row in self.store.audit_records() if row['operation'] == cluster_recovery.OPERATION]
+        self.assertEqual(rows[0]['status'], 'refused')
+        self.assertFalse(self.store.audit_records(status='pending'))
+
+    def test_unknown_acknowledgement_refuses_unusable_or_future_claim_time(self):
+        report = self.prepare_stopped()
+        claim = self.pending_host_claim(self.names[0], cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 1)
+        future = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)).isoformat()
+        for attempted_at in ('not-a-time', '', '2026-01-01T00:00:00', future):
+            with self.subTest(attempted_at=attempted_at):
+                connection = self.store._transaction()
+                try:
+                    connection.execute('UPDATE audit SET attempted_at = ? WHERE id = ?', (attempted_at, claim))
+                    connection.execute('COMMIT')
+                finally:
+                    connection.close()
+                with self.assertRaises(ValueError):
+                    self.evidence(report, self.names[0], 'outcome_unknown')
+                self.assertEqual(self.store.audit_records(record_id=claim)[0]['status'], 'pending')
+
+    def test_unknown_acknowledgement_matches_original_claim_through_node_uuid(self):
+        report = self.prepare_stopped()
+        node = cluster_recovery._registry(self.workspace).sessions[report['session']]['nodes'][self.names[0]]
+        attempted_at = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+            seconds=cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 1)).isoformat()
+        audit = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui', connection=self.request(self.active))
+        with mock.patch.object(dbops, '_now', return_value=attempted_at):
+            audit.attempt(['mariadbd --wsrep-recover'], target={
+                'node': 'an-earlier-saved-route', 'gcomm_uuid': node['last_proved_gcomm_uuid']})
+        self.evidence(report, self.names[0], 'outcome_unknown')
+        row = self.store.audit_records(record_id=audit.id)[0]
+        self.assertEqual(row['status'], 'unknown')
+        self.assertEqual(row['target']['node'], 'an-earlier-saved-route')
+        self.assertEqual(row['after']['node'], self.names[0])
+
+    def test_node_access_change_requires_durable_audit_before_mutation(self):
+        saved = self.link(self.names[0])
+        before = self.store.galera_node_effective(self.names[0])
+        with mock.patch.object(self.store, 'audit_insert', side_effect=OSError('audit disk unavailable')):
+            with self.assertRaises(OSError):
+                self.request_api('node', dict(connection=self.connection, profile_id=self.names[0],
+                    ssh_connection_id=saved['id'], sftp_state_dir='/data', sudo=True))
+        self.assertEqual(self.store.galera_node_effective(self.names[0]), before)
+
+
+    def test_overlong_effective_provider_directory_never_uses_safe_fallback_home(self):
+        report = self.prepare_stopped()
+        victim = self.names[1]
+        host = victim + '.example'
+        before = copy.deepcopy(self.store.galera_node_effective(victim))
+        self.assertEqual(before['install']['state_dir'], '/srv/provider')
+        self.clients.failures.pop(host)
+        variables = self.answers[host]['variables']
+        variables['wsrep_data_home_dir'] = '/srv/provider'
+        variables['wsrep_provider_options'] = (
+            'base_dir=/' + 'a' * 5000 + '; pc.ignore_quorum=FALSE; '
+            'pc.ignore_sb=FALSE; pc.recovery=TRUE;')
+        with self.transport():
+            report = self.collect(report['session'])
+        node = next(row for row in report['nodes'] if row['node'] == victim)
+        self.assertEqual(node['sql'], 'invalid_identity')
+        self.assertEqual(node['sql_reason'],
+                         'This server answered, but its install facts could not be used.')
+        self.assertIs(node['running'], True)
+        self.assertEqual(self.store.galera_node_effective(victim), before)
+        with self.assertRaises(ValueError):
+            self.evidence(report, victim, 'stopped')
+        self.assertFalse(any(row['id'] == 'recover' and row['runnable']
+                             for row in self.command_rows(report, victim)))
+        self.assertNotIn('/' + 'a' * 5000, json.dumps(report))
+
+
+class OverrideCheckContractTest(unittest.TestCase):
+    """The recovery transport calls sftp's real helper signature and shape."""
+
+    def test_real_helper_signature_and_return_shape(self):
+        import inspect
+        from myflames import sftp as real_sftp
+        params = list(inspect.signature(real_sftp.session_overrides_ok).parameters)
+        self.assertEqual(params[:2], ['binary', 'record'])
+        source = inspect.getsource(cluster_recovery)
+        self.assertIn('override_check(binary, record)', source)

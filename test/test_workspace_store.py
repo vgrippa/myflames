@@ -1534,6 +1534,62 @@ class TestGaleraNodeStore(unittest.TestCase):
         self.assertEqual(self.store.galera_node_get('p1'), original)
         self.store.delete('profile', 'p1')
         self.assertIsNone(self.store.galera_node_effective('p1'))
+        self.assertIsNone(self.store.galera_node_get('p1'))
+
+    def test_deleted_profile_cannot_restore_node_access_in_the_same_group(self):
+        from myflames import connector, sftp, ssh_connections
+        first_profile = self.profile()
+        self.profile('p2')  # Keep the existing group incarnation alive.
+        neighbor = self.store.galera_node_save('p2', self.value())
+        ssh = ssh_connections.save(self.store, {'connection': {
+            'name': 'Node host', 'host': 'ssh.example', 'user': 'operator', 'auth': 'agent'}})['connection']
+        first = self.store.galera_node_save('p1', self.value(
+            ssh_connection_id=ssh['id'], sudo=True))
+        with patch.object(sftp, 'SftpSession') as sftp_open, \
+                patch.object(ssh_connections, 'open_session') as ssh_open, \
+                patch.object(connector, 'MySQLConnection') as database_open, \
+                patch.object(secret_store, 'get_secret') as secret_read:
+            self.assertTrue(self.store.delete('profile', 'p1')['deleted'])
+            reopened = WorkspaceStore(self.path)
+            self.assertIsNone(reopened.get('profile', 'p1'))
+            self.assertIsNone(reopened.galera_node_get('p1'))
+            self.assertIsNone(reopened.galera_node_effective('p1'))
+            recreated = self.profile()
+            self.assertEqual(recreated['group_generation'], first_profile['group_generation'])
+            self.assertIsNone(reopened.galera_node_effective('p1'))
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                reopened.galera_node_save('p1', first)
+            fresh = reopened.galera_node_save('p1', {})
+            self.assertGreater(fresh['revision'], first['revision'])
+            self.assertIsNone(fresh['ssh_connection_id'])
+            self.assertFalse(fresh['sudo'])
+            self.assertIsNone(fresh['install'])
+            self.assertEqual(fresh['install_provenance'], {})
+            self.assertEqual(reopened.galera_node_effective('p2'), neighbor)
+            self.assertIsNotNone(reopened.get('ssh_connection', ssh['id']))
+            for factory in (sftp_open, ssh_open, database_open, secret_read):
+                factory.assert_not_called()
+
+    def test_profile_and_node_deletion_share_one_transaction(self):
+        self.profile()
+        original = self.store.galera_node_save('p1', self.value(sudo=True))
+        remove = self.store._remove_galera_node
+
+        def fail_after_node_delete(conn, key):
+            remove(conn, key)
+            raise RuntimeError('cannot finish transaction')
+
+        with patch.object(self.store, '_remove_galera_node', side_effect=fail_after_node_delete), \
+                self.assertRaisesRegex(RuntimeError, 'cannot finish'):
+            self.store.delete('profile', 'p1')
+        self.assertIsNotNone(self.store.get('profile', 'p1'))
+        self.assertEqual(self.store.galera_node_effective('p1'), original)
+
+    def test_legacy_profile_id_without_node_access_can_still_be_deleted(self):
+        # Profile IDs predate the stricter node-access ID validation.
+        self.profile('legacy\nprofile', name='Legacy profile', host='legacy.example')
+        self.assertTrue(self.store.delete('profile', 'legacy\nprofile')['deleted'])
+        self.assertIsNone(self.store.get('profile', 'legacy\nprofile'))
 
     def test_node_parallel_saves_get_distinct_monotonic_revisions(self):
         self.profile()

@@ -469,7 +469,7 @@ class GaleraPeerTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     result = self.read()
                 failed = self.rows(result)[self.names[1]]
-                self.assertEqual(failed['outcome'], 'failed')
+                self.assertEqual(failed['outcome'], 'refused' if isinstance(error, connector.ConnectorError) else 'failed')
                 self.assertEqual(self.rows(result)[self.names[2]]['outcome'], 'read')
                 self.assertIsNone(failed['member_key'])
                 self.assertIsNone(failed['state'])
@@ -955,7 +955,7 @@ class GaleraPeerTests(unittest.TestCase):
                 self.clients.response = fail_packet
                 result = self.read()
                 peer = self.rows(result)[self.names[1]]
-                self.assertEqual(peer['outcome'], 'failed')
+                self.assertEqual(peer['outcome'], 'refused')
                 self.assertIsNone(peer['member_key'])
                 self.assertIsNone(peer['last_committed'])
                 self.assertNotIn('wsrep_off', [item['id'] for item in result['findings']])
@@ -1206,6 +1206,7 @@ class GaleraPeerTests(unittest.TestCase):
         schema = json.loads((Path(__file__).resolve().parent.parent /
                              'docs/schemas/galera-peers-1.0.json').read_text(encoding='utf-8'))
         self.assertIn(peer['outcome'], schema['$defs']['peer']['properties']['outcome']['enum'])
+        self.assertIn(peer['outcome'], schema['$defs']['peer']['oneOf'][1]['properties']['outcome']['enum'])
         self.assertEqual(peer['message'],
                          'This server reported an identity myflames cannot check safely '
                          '(for example an invalid version or an unusual host name), so nothing from it is shown.')
@@ -1257,6 +1258,67 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertIsNone(peer['version'])
         self.assertNotIn('</script>', json.dumps(result))
         self.assertNotIn('private-password', json.dumps(result))
+
+    def test_server_login_refusals_are_typed_without_retaining_untrusted_error_text(self):
+        # A real server diagnostic is evidence that mysqld answered, even
+        # though the binder could not read its identity prefix.
+        for recovery in (False, True):
+            for code in (1040, 1045, 1129, 1130, 1999, 3000):
+                for typed in (False, True):
+                    with self.subTest(recovery=recovery, code=code, typed=typed):
+                        self.configure('galera')
+                        text = 'private-password-galera-2 </script>'
+                        error = connector.ConnectorError(text if typed else 'ERROR %d: %s' % (code, text))
+                        if typed:
+                            error.server_error_code = code
+                        self.clients.failures[self.names[1] + '.example'] = error
+                        result = self.read(report=None if recovery else self.report, recovery=recovery)
+                        peer = self.rows(result)[self.names[1]]
+                        self.assertEqual(peer['outcome'], 'refused')
+                        self.assertEqual(peer['message'], 'This server answered but refused the read.')
+                        self.assertEqual(self.rows(result)[self.names[2]]['outcome'], 'read')
+                        for key in ('member_key', 'node_uuid', 'state', 'cluster_status', 'last_committed'):
+                            self.assertIsNone(peer[key], key)
+                        self.assertNotIn('recovery', peer)
+                        self.assertTrue(all(value is None for value in peer['metrics'].values()))
+                        self.assertEqual(peer['findings'], [])
+                        for private in ('private-password', '</script>', 'ERROR'):
+                            self.assertNotIn(private, json.dumps(result))
+                        self.assertEqual(len(self.clients.calls), 3)
+        schema = json.loads((Path(__file__).resolve().parent.parent /
+                             'docs/schemas/galera-peers-1.0.json').read_text(encoding='utf-8'))
+        self.assertIn('refused', schema['$defs']['peer']['properties']['outcome']['enum'])
+        self.assertIn('refused', schema['$defs']['peer']['oneOf'][1]['properties']['outcome']['enum'])
+
+    def test_client_errors_and_timeouts_do_not_claim_the_server_answered(self):
+        for code in (2000, 2002, 2003, 2005, 2999, None):
+            for typed in (False, True):
+                with self.subTest(code=code, typed=typed):
+                    self.configure('galera')
+                    error = connector.ConnectorError('The connection timed out.' if typed or code is None
+                                                     else 'ERROR %d: connection unavailable' % code)
+                    if typed:
+                        error.server_error_code = code
+                    self.clients.failures[self.names[1] + '.example'] = error
+                    result = self.read(report=None, recovery=True)
+                    peer = self.rows(result)[self.names[1]]
+                    self.assertEqual(peer['outcome'], 'failed')
+                    self.assertEqual(peer['message'], 'This saved connection could not be read.')
+                    self.assertNotIn('recovery', peer)
+                    self.assertNotIn('running', peer)
+                    self.assertEqual(self.rows(result)[self.names[2]]['outcome'], 'read')
+
+    def test_server_answered_follows_binder_failure_without_looping_or_parsing_untyped_exceptions(self):
+        wrapper = connector.ConnectorError('The server identity could not be checked.')
+        wrapper.read_failure = connector.ConnectorError('ERROR 1045: private-password')
+        self.assertTrue(galera_peers._server_answered(wrapper))
+        wrapper.read_failure = wrapper
+        self.assertFalse(galera_peers._server_answered(wrapper))
+        self.assertFalse(galera_peers._server_answered(ValueError('ERROR 1045: invalid local option')))
+        wrapper.read_failure = None
+        for code in (True, False, 0, -1045, '1045'):
+            wrapper.server_error_code = code
+            self.assertFalse(galera_peers._server_answered(wrapper))
 
     def test_recovery_reads_active_once_without_a_cluster_report(self):
         result = self.read(report=None, recovery=True)
@@ -1338,6 +1400,56 @@ class GaleraPeerTests(unittest.TestCase):
         for unused_host, sql, unused_flags, unused_timeout in self.clients.calls:
             for name in ('datadir', 'wsrep_data_home_dir', 'wsrep_provider_options'):
                 self.assertIn("'%s'" % name, sql)
+
+    def test_recovery_rejects_one_members_contradictory_engine_product_without_losing_other_members(self):
+        self.answers[self.names[1] + '.example']['variables']['version_comment'] = 'Percona XtraDB Cluster (GPL)'
+        result = self.read(report=None, recovery=True)
+        self.assertEqual([peer['outcome'] for peer in result['peers']],
+                         ['skipped_active', 'invalid_identity', 'read'])
+        peer = self.rows(result)[self.names[1]]
+        self.assertEqual(peer['message'], 'This server answered, but its install facts could not be used.')
+        self.assertNotIn('recovery', peer)
+        for key in ('member_key', 'node_uuid', 'state', 'cluster_status', 'last_committed'):
+            self.assertIsNone(peer[key], key)
+        self.assertTrue(all(value is None for value in peer['metrics'].values()))
+        self.assertEqual(peer['findings'], [])
+        self.assertEqual(peer['notes'], [])
+        self.assertEqual(len(self.clients.calls), 3)
+        self.assertNotIn('Percona XtraDB Cluster', json.dumps(result))
+
+    def test_recovery_path_limit_rejects_overlong_facts_without_truncation(self):
+        for field in ('datadir', 'wsrep_data_home_dir', 'base_dir'):
+            for size in (4095, 4096, 4097, 5001):
+                with self.subTest(field=field, size=size):
+                    self.configure('galera')
+                    path = '/' + 'a' * (size - 1)
+                    variables = self.answers[self.names[1] + '.example']['variables']
+                    variables.update(datadir='/srv/database', wsrep_data_home_dir='/srv/provider',
+                                     wsrep_provider_options='base_dir = /srv/provider; pc.ignore_sb = false;')
+                    if field == 'base_dir':
+                        variables['wsrep_provider_options'] = 'base_dir = %s; pc.ignore_sb = false;' % path
+                    else:
+                        variables[field] = path
+                    result = self.read(report=None, recovery=True)
+                    peer = self.rows(result)[self.names[1]]
+                    self.assertEqual(result['peers'][0]['outcome'], 'skipped_active')
+                    self.assertEqual(result['peers'][2]['outcome'], 'read')
+                    self.assertEqual(len(self.clients.calls), 3)
+                    if size > 4096:
+                        self.assertEqual(peer['outcome'], 'invalid_identity')
+                        self.assertEqual(peer['message'],
+                                         'This server answered, but its install facts could not be used.')
+                        self.assertNotIn('recovery', peer)
+                        for key in ('member_key', 'node_uuid', 'state', 'cluster_status', 'last_committed'):
+                            self.assertIsNone(peer[key], key)
+                        self.assertTrue(all(value is None for value in peer['metrics'].values()))
+                        self.assertEqual(peer['findings'], [])
+                        self.assertNotIn(path, json.dumps(result))
+                    else:
+                        self.assertEqual(peer['outcome'], 'read')
+                        facts = peer['recovery']
+                        self.assertEqual((facts['provider_facts'] if field == 'base_dir' else facts)[field], path)
+                        self.assertIs(facts['provider_facts']['pc.ignore_sb'], False)
 
     def test_recovery_bootstrap_capability_is_each_nodes_variable_presence(self):
         for answer in self.answers.values():
