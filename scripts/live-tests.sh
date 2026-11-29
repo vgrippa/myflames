@@ -111,8 +111,8 @@ writes_labs=""
 kill_labs=""
 case "$selection" in
   ic)       labs="ic";                  ic_lane="live_ic_group_routing live_topology_ic"; ic_labs="ic" ;;
-  galera)   labs="galera";              galera_lane="live_galera live_topology_galera"; galera_labs="galera" ;;
-  pxc)      labs="pxc";                 pxc_lane="live_pxc live_topology_pxc"; pxc_labs="pxc" ;;
+  galera)   labs="galera";              galera_lane="live_galera live_galera_peers live_topology_galera"; galera_labs="galera" ;;
+  pxc)      labs="pxc";                 pxc_lane="live_pxc live_pxc_peers live_topology_pxc"; pxc_labs="pxc" ;;
   proxysql) labs="ic galera proxysql";  ic_lane="live_editor_proxysql"; ic_labs="ic proxysql" ;;
   shell)    labs="ic";                  ic_lane="live_shell"; ic_labs="ic" ;;
   writes)   labs="ic galera";           writes_lane="live_writes"; writes_labs="ic galera" ;;
@@ -125,8 +125,8 @@ case "$selection" in
   all)      labs="ic galera pxc proxysql"
             ic_lane="live_ic_group_routing live_topology_ic live_shell live_editor_proxysql"
             ic_labs="ic proxysql"
-            galera_lane="live_galera live_topology_galera"; galera_labs="galera"
-            pxc_lane="live_pxc live_topology_pxc"; pxc_labs="pxc"
+            galera_lane="live_galera live_galera_peers live_topology_galera"; galera_labs="galera"
+            pxc_lane="live_pxc live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
             writes_lane="live_writes"; writes_labs="ic galera"
             kill_lane="live_kill"; kill_labs="galera pxc"
             ga_up && ga_lane="live_writes_ga" ;;
