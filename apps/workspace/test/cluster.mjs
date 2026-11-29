@@ -3080,6 +3080,32 @@ try {
   assert.doesNotMatch(incompleteCard.mark, /Synced/, "no healthy mark for an incomplete read");
   assert.equal(peerCalls.length, 12, "every peers trigger fired exactly once");
 
+  // FX-5c: an invalid_identity row renders like an unread node: its message
+  // in the per-connection list, never a read, and the card and the Nodes tile
+  // keep the node unread.
+  peersMock.body = peersAnswer();
+  peersMock.body.peers[2] = peerRow("galera-3", { outcome: "invalid_identity",
+    message: "This server reported an identity myflames cannot check safely (for example an invalid version or an unusual host name), so nothing from it is shown." });
+  const peersBeforeInvalid = peerCalls.length;
+  await h.refresh();
+  await waitPeerCalls(peersBeforeInvalid + 1, "Refresh reads the peers again");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  const invalidList = await page.$$eval(`${view} .cluster-peers li`, (els) => els.map((e) => ({
+    name: e.querySelector(".cluster-peer-name")?.textContent, outcome: e.dataset.outcome, text: e.textContent })));
+  const invalidRow = invalidList.find((r) => r.name === "galera-3");
+  assert.equal(invalidRow?.outcome, "invalid_identity", "the row carries the server outcome");
+  assert.match(invalidRow?.text || "", /identity myflames cannot check safely/, "an invalid_identity row shows its message");
+  const invalidCard = await page.$eval(`${view} .cluster-card[data-row-key="${m3.key}"]`, (e) => ({
+    mark: e.querySelector(".cluster-mark")?.textContent, flow: e.querySelector(".cluster-flow")?.textContent || null }));
+  assert.equal(invalidCard.mark, "In the component · not read here", "an invalid_identity node is never shown as read");
+  assert.equal(invalidCard.flow, null, "an invalid_identity node shows no peer flow");
+  const invalidTiles = await page.$$eval(`${view} .cluster-tiles .metric-tile`, (els) => els.map((e) => ({
+    label: e.querySelector(".tile-label")?.textContent, hint: e.querySelector(".tile-hint")?.textContent || "" })));
+  assert.equal(invalidTiles.find((t) => t.label === "Nodes")?.hint, "2 of 3 nodes read",
+    `an invalid_identity node never counts as read: ${JSON.stringify(invalidTiles)}`);
+  peersMock.body = peersAnswer();
+
   // Switching connections while a completed action's follow-up report is
   // pending must not start peer logins through the abandoned connection.
   const peersBeforeActionSwitch = peerCalls.length;

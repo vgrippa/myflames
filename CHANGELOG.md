@@ -36,7 +36,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Bug fixes
 
 - Corrected **Resync** on MariaDB and PXC: the statement returns after the node asks to rejoin flow control. The node can show **Joined** while its queue catches up before becoming **Synced**, or stay **Donor/Desynced** while a backup or transfer still holds it.
-- **Bootstrap a Primary component** now explains why it cannot run while MariaDB's provider plugin manages provider options. Galera and PXC action results remain unknown when the read after sending cannot confirm the outcome.
+- **Bootstrap a Primary component** now works on MariaDB 11 servers that load the wsrep_provider plugin, which makes `wsrep_provider_options` read-only: when the server exposes `wsrep_provider_pc_bootstrap`, the action and the Recovery advisor's SQL row send `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`. Galera and PXC action results remain unknown when the read after sending cannot confirm the outcome.
 - Fixed an issue where the **Database diagram** Mermaid view could fail to draw a schema whose table, column or relationship names contain characters such as `%`, `~` or `\`.
 - Dump, restore and clone jobs record lost connection-group consent accurately in the Audit view: refused when nothing ran, unknown once the tool had started.
 - Fixed an issue where **Rejoin to the cluster…** stayed disabled in a healthy ClusterSet primary cluster. It can now use complete SQL evidence from that primary to establish the required `OK` status; replica clusters still require additional status checks in MySQL Shell.

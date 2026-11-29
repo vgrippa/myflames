@@ -258,7 +258,7 @@ export type ClusterPeer = {
   node_uuid: string | null;
   duplicate_of: string | null;
   outcome: "read" | "skipped_active" | "outside_view" | "unproved_membership" | "duplicate_of"
-    | "unproved" | "mismatch" | "no_password" | "not_galera" | "failed";
+    | "unproved" | "mismatch" | "no_password" | "not_galera" | "failed" | "invalid_identity";
   message: string | null;
   state: string | null;
   cluster_status: string | null;

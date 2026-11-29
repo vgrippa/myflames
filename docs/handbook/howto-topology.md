@@ -216,7 +216,7 @@ Use this before a backup or maintenance task on MariaDB Galera or PXC.
 
 What you see: the result shows the state before and after. A completed Desync or Resync also reads the group nodes again. Maintenance does not prove existing work has drained. If the server's transition period cannot be used, the disabled action explains how to change it. During a PXC upgrade across major versions, the server can keep maintenance on until the versions agree.
 
-**Bootstrap a Primary component…** is for recovery after losing the Primary component. In a **Group connection**, the review compares saved peers before you confirm. Read its refusals and unread-node warnings first. Nodes outside the component without a saved connection were not checked. MariaDB's provider plugin can make this action unavailable. For a stopped cluster, use the advisor below.
+**Bootstrap a Primary component…** is for recovery after losing the Primary component. In a **Group connection**, the review compares saved peers before you confirm. Read its refusals and unread-node warnings first. Nodes outside the component without a saved connection were not checked. On MariaDB servers that load the wsrep_provider plugin, it sets `wsrep_provider_pc_bootstrap = ON` instead of changing provider options. For a stopped cluster, use the advisor below.
 
 Related: [Run a cluster action on another member](#run-a-cluster-action-on-another-member) and [Reviewed changes](safety.md#reviewed-changes).
 

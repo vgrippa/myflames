@@ -8734,7 +8734,7 @@ actions" comment in `cluster.py`:
 | `switch_to_multi_primary`, `switch_to_single_primary` | `SELECT group_replication_switch_to_multi_primary_mode();` / `..._single_primary_mode();` | plain Group Replication (InnoDB Cluster uses MySQL Shell below), from the connected member, group ready as for switchover; the other mode is active; multi-primary is disabled while `group_replication_preemptive_garbage_collection` is ON (read in preflight when present, absent variables tolerated) | the connected member's name |
 | `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera or PXC, the connected node (or in a Group connection a node with a confirmed saved connection in the group), `wsrep_desync` OFF and Synced, and on MariaDB global `wsrep_on` ON | no |
 | `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera or PXC, the connected node (or in a Group connection a node with a confirmed saved connection in the group), `wsrep_desync` ON | no |
-| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` | MariaDB Galera or PXC, the connected node (or in a Group connection a node with a confirmed saved connection in the group), component `non-Primary`, `wsrep_connected` ON, not joining, and on MariaDB global `wsrep_on` ON; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed Group member plan) |
+| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (on MariaDB when the bound read exposes `wsrep_provider_pc_bootstrap`: `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`) | MariaDB Galera or PXC, the connected node (or in a Group connection a node with a confirmed saved connection in the group), component `non-Primary`, `wsrep_connected` ON, not joining, and on MariaDB global `wsrep_on` ON; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed Group member plan) |
 | `maint_on` Start maintenance… | `SET GLOBAL pxc_maint_mode = 'MAINTENANCE';` | PXC, local or confirmed saved group route, current mode DISABLED, readable nonnegative `pxc_maint_transition_period` at most 600 s | no |
 | `maint_off` End maintenance… | `SET GLOBAL pxc_maint_mode = 'DISABLED';` | PXC, local or confirmed saved group route, current mode MAINTENANCE | no |
 
@@ -8759,9 +8759,14 @@ can confirm the mode; an unread or mismatched follow-up leaves the outcome
 unknown. Any Galera action whose follow-up cannot be bound to the reviewed
 node remains unknown rather than reporting a confirmed success.
 
-Bootstrap also refuses on MariaDB 11.0.1+ when the `wsrep_provider` plugin is
-ACTIVE, because it makes `wsrep_provider_options` read-only. An unread plugin
-status withholds Bootstrap too. In a Group connection, `bootstrap_guard`
+On MariaDB 11.0.1+ the `wsrep_provider` plugin makes `wsrep_provider_options`
+read-only and registers each provider option as its own variable. When the
+bound variable read exposes `wsrep_provider_pc_bootstrap` (its presence is the
+signal, never its ON/OFF value), Bootstrap and the Recovery advisor's SQL row
+send `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`; otherwise they send
+`SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (PXC always the
+latter). `expect.bootstrap_variable` binds the chosen variable, so a server
+whose capability changed needs another review. In a Group connection, `bootstrap_guard`
 compares peers during planning and again at execution, binding
 `expect.peer_positions`. The comparison uses exact integer sequence numbers,
 serialized as decimal text, within a non-nil shared local state history.
