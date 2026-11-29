@@ -12,6 +12,8 @@ import { autoLayout, boundedCoordinate, COLUMN_HEIGHT, conceptualRelationship, d
 import { Icon } from "./components";
 import { useUiPreferences } from "./uiPreferences";
 import { useWheelZoom } from "./wheelZoom";
+import type { MermaidConfig } from "mermaid";
+import mermaidConfig from "./mermaid-config.json";
 import "./schema-diagram.css";
 
 type Format = "sql" | "mermaid" | "json";
@@ -153,14 +155,16 @@ function MermaidDiagram({ diagram }: { diagram: SchemaDiagram }) {
         if (cancelled) return;
         const tmpl = MERMAID_TEMPLATES[template] || (dark ? MERMAID_TEMPLATES.dark_modern : MERMAID_TEMPLATES.apple_light);
         mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: "strict",
-          maxTextSize: 10000000,
+          // Shared with test/mermaid-export.mjs: strict security, maxTextSize,
+          // and the dagre layout with the classic look (Mermaid 12 otherwise
+          // defaults erDiagram to the neo look; the templates below are tuned
+          // for classic, and the ELK layout is not bundled). Its `secure` list
+          // keeps Mermaid's defaults and adds layout, look, the er, elk, grid and
+          // layered sections, theme, themeVariables, themeCSS, fontFamily and
+          // htmlLabels, so front matter and %%{init}%% directives cannot change them.
+          ...(mermaidConfig as MermaidConfig),
+          // Set by the app, never by diagram text.
           theme: tmpl.theme,
-          // Mermaid 12 defaults unconfigured diagrams to the ELK layout and the
-          // neo look; the templates above are tuned for the previous rendering.
-          layout: "dagre",
-          look: "classic",
           ...(tmpl.themeVariables ? { themeVariables: tmpl.themeVariables } : {}),
         });
         const result = await mermaid.render(id, file.text);

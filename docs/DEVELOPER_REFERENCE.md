@@ -328,11 +328,23 @@ bundle and build requirements: Vite dev-server advisories (the shipped
 workspace and desktop app never run the Vite dev server), and
 `electron-builder`'s transitive `minimatch` chain (cleared only by a downgrade
 or an alpha release). `mermaid` 12.4.0 is applied (it brings KaTeX 0.18.10, so
-GHSA-238p-pmpm-9mq7 no longer shows) with layout and look pinned in
-`SchemaDiagram.tsx` (`layout: "dagre"`, `look: "classic"`), so the ER diagram is
-unchanged. It adds about 2.0 MB of lazy assets (7.76 MB to 9.79 MB), mostly an
-ELK layout chunk (1.52 MB) that never loads because the layout is pinned to
-dagre; the entry chunk is unchanged.
+GHSA-238p-pmpm-9mq7 no longer shows) with layout and look pinned
+(`layout: "dagre"`, `look: "classic"`), so the ER diagram is unchanged. The
+pin lives in `apps/workspace/src/mermaid-config.json`, which `SchemaDiagram.tsx`
+passes to `mermaid.initialize` and `test/mermaid-export.mjs` reads; its
+`secure` list keeps Mermaid 12's defaults (`secure`, `securityLevel`,
+`startOnLoad`, `maxTextSize`, `suppressErrorRendering`, `maxEdges`) and adds
+`layout`, `look`, `er`, `elk`, `grid`, `layered`, `theme`, `themeVariables`,
+`themeCSS`, `fontFamily` and `htmlLabels`, so front matter and `%%{init}%%`
+directives in diagram text cannot change them (the app still sets the
+template's theme and theme variables). The ELK layout is not bundled: elkjs
+(`EPL-2.0 OR GPL-3.0-or-later`) and Mermaid's ELK layout adapter are aliased
+in `apps/workspace/vite.config.ts` to `src/mermaidLayoutStub.ts`, a 168-byte
+chunk that throws "The ELK layout is not included in myflames." if anything
+constructs it. With the stub, Mermaid 12 adds about 0.5 MB of lazy assets over
+11.17.2 (`myflames/ui_assets` is 8,271,685 bytes, from 7.76 MB on 11.17.2 and
+9,788,158 bytes on 12.4.0 with the 1.52 MB ELK chunk); the entry chunk is
+unchanged.
 
 **Client tool discovery and selection.** `myflames/client_tools.py` is shared
 by query connections and Maintenance. `snapshot` only stats executable regular
@@ -9302,8 +9314,20 @@ parser. Mermaid import accepts a bounded erDiagram subset with entities,
 aliases, attributes, symbolic cardinalities, and reads column names and
 nullability back. Conceptual relationships never fabricate executable SQL
 foreign keys. SQL export revalidates retained original DDL; without reusable
-DDL it emits a structural subset with warnings. Mermaid export uses Mermaid
-entity escaping (`#quot;`, `#39;`, `#36;`) rather than HTML entities (`$` escapes to `#36;` so labels containing `$$` cannot render as KaTeX math in Mermaid preview), readable sanitized
+DDL it emits a structural subset with warnings. Mermaid export escapes table,
+column and relationship names with an allowlist (`_mermaid_escape`): letters
+and digits (`str.isalnum()`), space, `_`, `.` and `-` stay literal, and every
+other character becomes Mermaid's decimal entity `#<code point>;` (`"` is
+`#34;`, `'` is `#39;`, `$` is `#36;`, `%` is `#37;`, `~` is `#126;`, U+00A0 is
+`#160;`), never an HTML entity. `$` therefore cannot start KaTeX math, `%%`
+cannot start a comment or directive, and `~`, `\` or line separators cannot end
+a quoted label early. The first letter of a case-insensitive `direction`
+followed by whitespace and TB, BT, RL, LR or TD, and of `C4Context`,
+`C4Container`, `C4Component`, `C4Dynamic` or `C4Deployment`, is encoded too,
+because Mermaid's diagram detectors and lexers match those anywhere in a line;
+column aliases and display types avoid them the same way. Import decodes the
+decimal entities to the exact code point, so export followed by import returns
+the same names. Export also writes readable sanitized
 types (`int_unsigned`, `decimal(15-5)`), `PK`, `FK` and single-column `UK`
 markers, readable column aliases with the original name in a comment, and
 comments only where information would otherwise be lost (enum or set values,
@@ -9313,12 +9337,20 @@ SQL round-trip fidelity.
 
 A **Diagram | Mermaid** switch toggles between the interactive canvas and the
 Mermaid view. The Mermaid view shows the rendered diagram (`mermaid` 12.4.0,
-pinned in `apps/workspace/package.json`, with `layout: "dagre"` and
-`look: "classic"` pinned in `mermaid.initialize` so the ER layout and look do
-not change; loaded on first use as separate chunks
+pinned in `apps/workspace/package.json`, initialized from
+`apps/workspace/src/mermaid-config.json` with `layout: "dagre"` and
+`look: "classic"`, both listed in its `secure` keys so diagram text cannot
+change the ER layout or look; the ELK layout is not bundled, a build-time stub
+replaces it; loaded on first use as separate chunks
 so the main bundle does not grow; `securityLevel: "strict"`; follows light and
 dark; zoom in, zoom out, fit; render errors shown inline) beside the code with
-**Copy**, **Download .mmd** and the export notes.
+**Copy**, **Download .mmd** and the export notes. `test/mermaid-export.mjs`
+initializes Mermaid with the same file, renders hostile names exported by the
+backend (script tags, `onerror=`, `javascript:` and `http://` text, `$$x^2$$`,
+`%`, `~`, `\`, U+2028, keyword sequences) and checks literal text, no `script`
+or `math` element, no `on*` attribute and no external URL; it also checks that
+front matter and `%%{init}%%` asking for ELK, grid or another look render the
+same as without them and that only the erDiagram and dagre chunks load.
 
 The canvas supports search, selection, inspection, orthogonal links, drag/pan,
 zoom, Fit and auto layout. Table keyboard arrows move 16 pixels, Shift moves 64,

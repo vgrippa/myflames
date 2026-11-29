@@ -2302,7 +2302,10 @@ Once a diagram is shown, a **Diagram | Mermaid** switch toggles between the inte
 on first use as separate chunks with `securityLevel: "strict"`, following light
 and dark appearances, with zoom in, zoom out, fit, and inline render errors)
 beside the Mermaid code, **Copy**, **Download .mmd** and the export notes.
-Mermaid export uses Mermaid entity escaping (`#quot;`, `#39;`), readable
+Mermaid export escapes with an allowlist: letters, digits, space, `_`, `.` and `-`
+stay literal and every other character becomes a Mermaid entity `#<decimal code point>;`
+(`"` is `#34;`, `'` is `#39;`, `$` is `#36;`; the first letter of `direction
+TB|BT|RL|LR|TD` and of the C4 keywords is encoded too), readable
 sanitized types (`int_unsigned`, `decimal(15-5)`), PK, FK and single-column UK
 markers, readable column aliases with the original name in a comment, and
 comments only where information would otherwise be lost (enum or set values,

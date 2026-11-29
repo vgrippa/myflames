@@ -1,0 +1,26 @@
+{
+  "startOnLoad": false,
+  "securityLevel": "strict",
+  "maxTextSize": 10000000,
+  "layout": "dagre",
+  "look": "classic",
+  "secure": [
+    "secure",
+    "securityLevel",
+    "startOnLoad",
+    "maxTextSize",
+    "suppressErrorRendering",
+    "maxEdges",
+    "layout",
+    "look",
+    "er",
+    "elk",
+    "grid",
+    "layered",
+    "theme",
+    "themeVariables",
+    "themeCSS",
+    "fontFamily",
+    "htmlLabels"
+  ]
+}
