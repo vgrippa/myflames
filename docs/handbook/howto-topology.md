@@ -24,6 +24,8 @@ Use this when you already have saved connections for the servers in a cluster or
 4. Check or uncheck saved connections in the list (1 to 16 connections; a connection already in another group notes `Moves it from group <other>`).
 5. Click **Create group**.
 
+![On Home, click New group… in the Connections header, type mf-ic as the Group name, tick db-1, db-2 and db-3 in the saved connections list, click Create group, and see mf-ic appear under Group connections with its server count, member names and Open and Edit group… buttons.](../screenshots/howto-topology-new-group.gif)
+
 What you see: the new group appears under **Group connections** above **Saved connections** on **Home** (and under **Group connections** in the **Connection in use** picker), showing its server count, member names and strictest write-safety tags, along with **Open** (or **Refresh** and **In use** when active) and **Edit group…**.
 
 Good to know:
@@ -43,6 +45,8 @@ Use this to inspect every member of a connection group together (map, member sta
 3. Switch to **Members** for the summary line (which highlights version drift when members run different versions and counts read, failed and not-reached servers) and the table showing **Server**, **Role**, **State**, **Engine and version**, **Read only**, **Lag**, **Behind** and **Read**. Select any row to inspect channels, choose that member for your next visit to **Server** with **Use in Server views** (which keeps you on **Topology**), or jump with **Open in Cluster** or **Open in Replication**.
 4. Switch to **Parameters**, **Accounts** or **Plugins** to compare global settings, user accounts and roles, or plugins and MySQL components across the read members. Use **Show** (**Differences** or **All**) and the search box (`Search parameters…`, `Search accounts…` or `Search plugins…`) to filter rows. Select a row in **Parameters** to inspect values per member and start **Change on every member…**, or select a row in **Accounts** to inspect **Differences** and jump with **Open in Users and roles on `<member>`**.
 5. Click **Refresh** in the toolbar whenever you want a fresh read of the tab on screen (or **Load** / **Retry** if a tab has not loaded yet).
+
+![Open the mf-ic group card on Home to open it as a Group connection, review the Map tab's Group topology diagram and its Servers, Links and Clusters lists, switch to Parameters and select max_connections to compare its value per member, switch to Accounts and select 'app'@'%' to read its differences, switch to Plugins, and click Refresh for a fresh read.](../screenshots/howto-topology-read-group.gif)
 
 What you see: each tab sends one bounded read across the saved members only when it first comes on screen for that **Group connection** and when you click **Refresh** (at most 4 logins at once, 30 s per query (2 s for the replication, cluster, ProxySQL and Readyset queries that **Map** shares with those places' topology bars), 120 s per tab request on **Map**, **Members**, **Parameters** and **Plugins**, and 300 s on **Accounts**, where accounts are read one at a time). Returning to a tab that already read keeps its report without logging in again.
 
@@ -65,6 +69,8 @@ Use this when you want to look at one server of the group on its own page instea
 2. When the place reads a member other than the group's active member, look for `Using <server> from group <group>.` (in the view header beside **Server:** in **Server**, or in the top bar in **Replication**, **Cluster**, **ProxySQL** and **Readyset**); no note is shown when the place already reads the group's active member.
 3. Click **Back to Topology** (the back chip in the top bar) to return to the map as you left it, with your tab and selection kept.
 
+![On Topology > Map, click the db-1 card to open its Cluster place with Using db-1 from group mf-ic. in the top bar, then click Back to Topology to return to the map with the db-1 card still selected.](../screenshots/howto-topology-open-server.gif)
+
 What you see: the place reads that server directly, so its views, numbers and actions belong to that server alone. If a **Server** view already showed another member from an earlier visit, it keeps that previous report greyed until you click **Refresh**. A card marked **Not in this group** is a reported peer: clicking it opens its details, not a place, because you have no saved connection for it.
 
 Good to know:
@@ -84,6 +90,8 @@ Use this from **Topology** > **Parameters** when you want to roll one global ser
 3. In **Change `<parameter>` on every member?**, enter **New value** (prefilled with the most common current value), choose **When it applies** (**This server now (SET GLOBAL)**, **Now and after restart (SET PERSIST)** or **After restart only (SET PERSIST_ONLY)**), tick or untick **Members** (ProxySQL Admin, Readyset and **Not compared** members stay unticked and disabled with their reason) and click **Review**. When every changeable member is MariaDB, only **This server now (SET GLOBAL)** is shown; in mixed MySQL and MariaDB groups, MariaDB members plan `SET GLOBAL` plus the `[mysqld]` option-file line to copy.
 4. Check the reviewed order and each member's pill (**Planned**, **Unchanged** or **Refused**), exact SQL statement, statement kind badge, scope changes (**Global**, **Persisted**), effect and caveats. If any selected member is **Refused**, **Apply** stays disabled (`Untick the refused servers and review again.`): click **Back** to adjust your selection.
 5. On a **Production** group, type the exact group name under **Type `<group>` to confirm**. If any group member is excluded (not changeable or unticked), tick **I understand `<names>` will not be changed.**. Click **Apply** to start (or **Cancel**; cancelling a reviewed plan records a declined attempt in the **Audit log** when at least one member has a planned SQL statement, while cancelling an all-**Unchanged** or all-**Refused** plan records no attempt).
+
+![Open Topology > Parameters on a Group connection, select the max_connections row, click Change on every member… in the inspector, set New value to 400, choose Now and after restart (SET PERSIST), click Review, check the planned order (the secondaries db-1 and db-3, then the primary db-2) with each member's exact SET PERSIST statement, type the group name mf-ic to confirm, click Apply, watch each member change in turn, and read the per-server Applied outcome.](../screenshots/howto-topology-change-every-member.gif)
 
 What you see: myflames runs the reviewed statements sequentially, one server at a time, re-checking each server before sending and stopping on the first failure, mismatch, refusal, warning-only no-op or adjusted value.
 
@@ -155,6 +163,8 @@ Use this to inspect every cluster in an InnoDB ClusterSet, zoom into a cluster's
    - **Check with MySQL Shell (connects to every member)**: read-only extended status check (permitted on **Read-only** connections).
 5. In the review sheet, inspect both the exact MySQL Shell call and the **Identity check** script (checking route UUID, ClusterSet status facts, metadata address and `view_id`, plus the target UUID check for replica creation). While MySQL Shell runs, follow live **MySQL Shell progress** lines in the sheet (click **Jump to latest** if you scroll up). When it finishes, check the outcome (**Verified**, **Done, not fully verified**, **Failed, nothing changed**, or **Unknown or partial**), open the collapsible **SQL verification** table (**Verified**, **Not read**, **Mismatch** per server), inspect the **Check with MySQL Shell** summary table (when checking status and stdout fits within the 1 MiB retention limit), and open the collapsible **MySQL Shell output** block (which says **(retained tail)** with **Copy retained tail** if earlier output exceeded 1 MiB).
 
+![Open Cluster on a Group connection, read the ClusterSet map with the set status Healthy and one card per cluster, open the mfcluster card to zoom into its members, zoom out to the map, click Make drcluster the primary cluster… under Changes · the ClusterSet, review the MySQL Shell call and the Identity check script, confirm, follow the live MySQL Shell progress lines, read the Verified by SQL outcome with the SQL verification table and the MySQL Shell output, close the sheet, and see drcluster as the primary cluster on the re-read map.](../screenshots/howto-clusterset-manage.gif)
+
 What you see: disabled ClusterSet actions (and disabled removal choices) stay visible and open a message anchored to the button on click with the reason and fix. Any cluster marked **Writes fenced** meets MySQL Shell's rule (`super_read_only` on with `mysql_disable_super_read_only_if_primary` disabled on its primary) and makes the ClusterSet **Unavailable**; **Not OK** means no quorum, no unique `ONLINE` primary, or a primary reporting `super_read_only` on without confirmed write fencing; **Misconfigured** means an unexpected active or errored `clusterset_replication` channel on the primary or a replica channel replicating from the wrong source UUID.
 
 Good to know:
@@ -176,6 +186,8 @@ Use this when you want to stop or start Group Replication, desync or resync a Ga
 3. In the review sheet, verify **Target** and **Runs on** (which name the member's saved connection `<connection> (<host:port>)`), **Server UUID** or **Galera node UUID**, and **Listed in the cluster as**. Type the saved connection's name if the action asks for confirmation, then confirm.
 4. When you are using a single connection instead of a **Group connection**, local member actions on other servers stay disabled because they run on the server they change (`<Action> runs on the server/node it changes, <member>; this connection is to <current>.`). When a saved connection on this computer matches that member's address, click the disabled action in the inspector and then **Use `<connection>`** in the message that opens (or **Use `<connection>`** on the member's card in **Topology**) to switch to that server and run the action there.
 
+![Open Cluster on a Group connection whose identity line says each member's actions run through its own saved connection, select the other member db-1 on Topology, click Stop Group Replication… in its inspector, review the sheet whose Runs on names db-1's own saved connection together with the Server UUID and the Listed in the cluster as lines, click Stop Group Replication, and close the outcome sheet.](../screenshots/howto-cluster-action-other-member.gif)
+
 What you see: in a **Group connection**, clicking the action logs in to that member's saved connection in the group, verifies that its live `server_uuid` (or `wsrep_gcomm_uuid` on Galera) matches the selected member and that the member is local to that session, and opens the review sheet bound to that saved connection. Without a **Group connection**, **Use `<connection>`** switches the active connection to that server and reloads **Cluster** from it.
 
 Good to know:
@@ -196,6 +208,8 @@ Use this to compare nodes and check whether flow control or conflicts are happen
 4. Open a configuration finding's details to see the setting behind it. The same checks appear in **Tuning > Full analysis**.
 5. Use Cluster's **Refresh** to read the nodes and measure another window.
 
+![Open the galera Group connection and open Cluster, read the findings (galera-2 is desynced, flow control, certification failures), select Nodes and select galera-2's row to inspect its state, queues, flow control and version in its inspector, go Back, read the Last 5 s health window with its flow control and write rates and open How this is estimated for the write-set cache estimate, open the configuration finding's Details to see the setting behind it, and click Refresh to read the nodes and measure another window.](../screenshots/howto-galera-inspect.gif)
+
 What you see: findings can flag different histories, changing membership, mixed versions or several desynced nodes. The health window replaces older flow-control or conflict judgments only when it could measure them. The transfer estimate depends on the current write rate and cache contents; it does not guarantee that incremental transfer will be possible.
 
 Good to know:
@@ -213,6 +227,8 @@ Use this before a backup or maintenance task on MariaDB Galera or PXC.
 2. Choose **Desync this node…** to let the cluster keep committing if this node falls behind. Check the target and statement, then confirm. The node keeps receiving and applying writes, but its reads can be stale. A proxy that routes by state can take it out of traffic.
 3. When the task is finished, choose **Resync this node…** and review the change. The statement returns after the node asks to rejoin flow control. It can show **Joined** while catching up, then **Synced**. A backup or state transfer can keep it **Donor/Desynced**.
 4. On PXC, choose **Start maintenance…** when a monitoring ProxySQL should stop sending new traffic. Review the transition period and confirm. Use **End maintenance…** when the node can take new traffic again.
+
+![On the galera Group connection in Cluster, select galera-1 on Topology to open its inspector, click Desync this node…, review the sheet with the exact SET GLOBAL wsrep_desync = ON statement, the galera-1 target and the Runs on, Server, Cluster and Privilege facts, confirm with Desync this node, read the Done outcome whose effect table shows wsrep_desync OFF to ON and State Synced to Donor/Desynced, close the sheet and see galera-1 Donor/Desynced after the follow-up read, then click Resync this node…, review SET GLOBAL wsrep_desync = OFF, confirm, and read the outcome as the effect table shows the node back to Synced.](../screenshots/howto-galera-node-actions.gif)
 
 What you see: the result shows the state before and after. A completed Desync or Resync also reads the group nodes again. Maintenance does not prove existing work has drained. If the server's transition period cannot be used, the disabled action explains how to change it. During a PXC upgrade across major versions, the server can keep maintenance on until the versions agree.
 
@@ -232,6 +248,8 @@ Use this after a cluster outage when you need to compare nodes before choosing h
 6. Before a recommended Bootstrap, acknowledge that no node or partition was bootstrapped separately and that quorum overrides remained off since the last shared Primary view. Follow commands for the selected node only. If the advisor asks for a provider-file edit, make that edit yourself and read the file again.
 7. For a command you want myflames to run, choose **Run over SSH after review** in the mode chooser or **Settings > Clusters > Host commands**. Check the command, target, host key and account. Type the node name and confirm. Every command needs its own review, even if you remember the mode.
 8. Check the result and **Audit**, then read the nodes again before the next step. After an interruption, the outcome is unknown: check what happened on the node before retrying.
+
+![Open a Group connection with a saved connection for every node, open Cluster on the non-Primary component and open the Recovery advisor, which collects the nodes' evidence; paste grastate.dat and then gvwstate.dat for the node that did not answer, confirm These are all the nodes of this cluster, read the comparison that names galera-2 the most advanced, open Show commands on galera-2 for the recommended recovery commands, and acknowledge that no node was bootstrapped separately.](../screenshots/howto-galera-recovery.gif)
 
 What you see: each node has its own evidence, position and reason. The advisor compares positions and explains whether the evidence supports a recovery path. Resolve the reasons it shows before acting. A recovered position can survive another collection while the node stays stopped and its saved files still match.
 

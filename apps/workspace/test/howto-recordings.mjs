@@ -2342,30 +2342,1949 @@ GUIDES.push(
 // GUIDES.push(...) only between its own start and end markers.
 
 // ==== slot G1 start: topology: groups and the Topology map ====
+// G1 fixtures: the mf-ic group over groupMocks()'s db-1..3 (db-2 the primary)
+// with one reported peer, shaped as topology-place.mjs shapes
+// topology-group-1.0 (one report per tab section).
+const g1Member = (over) => ({
+  profile_id: "", profile_name: "", host: "", port: 3306,
+  safety: { type: "development", read_only: false },
+  outcome: "read", message: "Read from this member.", elapsed_s: 0.1,
+  engine: "mysql", product: "MySQL", version: "8.4.6", version_comment: "MySQL Community Server - GPL",
+  server_uuid: null, server_id: null, hostname: null,
+  read_only: false, read_only_value: "OFF", super_read_only: false,
+  role: "standalone", state: "reachable", lag: null, behind: null, behind_reason: null, channels: [],
+  ...over,
+});
+const G1_CLUSTER = "gr:cccccccc-cccc-cccc-cccc-cccccccccccc";
+function g1TopologyMocks() {
+  const lag = (value) => ({ kind: "gr_applier_queue", value, message: "Transactions waiting in this member's applier queue." });
+  const behind = { kind: "mysql_gtid_transactions", value: 1204, message: "Transactions in the primary or source sample absent from this member sample." };
+  const members = [
+    g1Member({ profile_id: "p-ic-2", profile_name: "db-2", host: "10.0.0.12", version: "8.4.6",
+      safety: { type: "production", read_only: false },
+      role: "primary", state: "ONLINE", server_uuid: "22222222-2222-2222-2222-222222222222", lag: lag(0), behind: { ...behind, value: 0 } }),
+    g1Member({ profile_id: "p-ic-1", profile_name: "db-1", host: "10.0.0.11", version: "8.4.4",
+      role: "secondary", state: "ONLINE", server_uuid: "11111111-1111-1111-1111-111111111111",
+      read_only: true, read_only_value: "ON", super_read_only: true, lag: lag(3), behind }),
+    g1Member({ profile_id: "p-ic-3", profile_name: "db-3", host: "10.0.0.13", version: "8.4.4",
+      role: "secondary", state: "ONLINE", server_uuid: "33333333-3333-3333-3333-333333333333",
+      read_only: true, read_only_value: "ON", super_read_only: true, lag: lag(1), behind }),
+  ];
+  const summary = { read: 3, failed: 0, not_reached: 0, versions: ["8.4.4", "8.4.6"], text: "3 read." };
+  const compared = ["p-ic-2", "p-ic-1", "p-ic-3"];
+  const report = (section, extra = {}) => ({
+    schema_version: "topology-group-1.0", section, group_name: "mf-ic",
+    taken_at: "2026-10-14T16:26:00Z", elapsed_s: 0.4,
+    effective_safety: { type: "production", read_only: false },
+    active_member_profile_id: "p-ic-2", primary_profile_id: "p-ic-2",
+    members, summary, ...extra,
+  });
+  const mapNode = (m, cluster) => ({
+    id: m.profile_id, kind: "member", profile_id: m.profile_id, label: m.profile_name,
+    host: m.host, port: m.port, engine: m.engine, product: m.product, version: m.version,
+    role: m.role, state: m.state, outcome: m.outcome, server_uuid: m.server_uuid, cluster_id: cluster,
+  });
+  const reports = {
+    map: report("map", { map: {
+      nodes: [
+        mapNode(members[0], G1_CLUSTER), mapNode(members[1], G1_CLUSTER), mapNode(members[2], G1_CLUSTER),
+        { id: "peer:10.0.0.77:3306", kind: "peer", profile_id: null, label: "10.0.0.77:3306",
+          host: "10.0.0.77", port: 3306, server_uuid: null, seen_by: ["p-ic-1"], reason: "Not in this group" },
+      ],
+      edges: [
+        { from: "p-ic-2", to: "p-ic-1", kind: "replication", evidence: "server_uuid", verified: true, state: "running", label: "Replication" },
+        { from: "p-ic-2", to: "p-ic-3", kind: "replication", evidence: "server_uuid", verified: true, state: "running", label: "Replication" },
+        { from: "p-ic-2", to: "peer:10.0.0.77:3306", kind: "replication", evidence: "endpoint", verified: false, state: null, label: "Replication" },
+      ],
+      clusters: [{ id: G1_CLUSTER, kind: "group_replication", name: "cccccccc-cccc-cccc-cccc-cccccccccccc",
+        members: compared, seen_from: compared }],
+      notes: [],
+    } }),
+    members: report("members"),
+    parameters: report("parameters", { parameters: {
+      rows: [
+        { name: "group_replication_group_name", status: "missing", values: { "p-ic-2": "cccccccc-cccc-cccc-cccc-cccccccccccc" }, apply_type: null, dynamic: false },
+        { name: "max_connections", status: "different", values: { "p-ic-2": 500, "p-ic-1": 200, "p-ic-3": 200 }, apply_type: null, dynamic: true },
+        { name: "innodb_buffer_pool_size", status: "same", values: { "p-ic-2": 134217728, "p-ic-1": 134217728, "p-ic-3": 134217728 }, apply_type: null, dynamic: false },
+        { name: "server_id", status: "per_server", values: { "p-ic-2": 12, "p-ic-1": 11, "p-ic-3": 13 }, apply_type: null, dynamic: false, reason: "Server identity: each member keeps its own value." },
+      ],
+      compared, not_compared: [],
+    } }),
+    accounts: report("accounts", { accounts: {
+      rows: [
+        { account: "'app'@'%'", status: "different", present_on: compared, differences: [
+          { profile_id: "p-ic-1", kind: "privileges", detail: "Grants differ: UPDATE on shop.* is missing." }] },
+        { account: "'root'@'localhost'", status: "same", present_on: compared, differences: [] },
+      ],
+      compared, not_compared: [],
+    } }),
+    plugins: report("plugins", { plugins: {
+      rows: [
+        { name: "audit_log", kind: "plugin", status: "missing", values: { "p-ic-2": { status: "ACTIVE", version: "1.1" }, "p-ic-1": null, "p-ic-3": { status: "ACTIVE", version: "1.1" } } },
+        { name: "group_replication", kind: "plugin", status: "different", values: { "p-ic-2": { status: "ACTIVE", version: "1.1.1" }, "p-ic-1": { status: "ACTIVE", version: "1.1.0" }, "p-ic-3": { status: "ACTIVE", version: "1.1.0" } } },
+        { name: "clone", kind: "plugin", status: "same", values: { "p-ic-2": { status: "ACTIVE", version: "1.0" }, "p-ic-1": { status: "ACTIVE", version: "1.0" }, "p-ic-3": { status: "ACTIVE", version: "1.0" } } },
+      ],
+      compared, not_compared: [],
+      notes: [{ profile_id: "p-ic-2", message: "mysql.component lists components installed with INSTALL COMPONENT; components loaded from a manifest file are not listed." }],
+    } }),
+  };
+  return {
+    ...groupMocks(),
+    "/api/live/topology": (body) => ok(reports[body.section] || reports.map),
+  };
+}
+GUIDE_MOCKS.set("topology-read-group", g1TopologyMocks);
+GUIDE_MOCKS.set("topology-open-server", g1TopologyMocks);
+
+// Create a connection group from Home (topology-new-group): the same small lab
+// as groupMocks(), but no group exists yet; db-1..3 become mf-ic.
+function g1NewGroupMocks() {
+  const profiles = [
+    { ...groupBase, id: "p-g1-1", name: "db-1", host: "10.0.0.11", type: "development", group: "" },
+    { ...groupBase, id: "p-g1-2", name: "db-2", host: "10.0.0.12", type: "production", group: "" },
+    { ...groupBase, id: "p-g1-3", name: "db-3", host: "10.0.0.13", type: "development", group: "" },
+    { ...groupBase, id: "p-g1-solo", name: "solo-db", host: "10.0.0.99", type: "development", group: "" },
+    { ...groupBase, id: "p-dev", name: "Dev MySQL", host: "dev.example", type: "development", group: "" },
+    { ...groupBase, id: "p-prod", name: "Prod MySQL", host: "prod.example", type: "production", group: "" },
+  ];
+  const groupList = () => {
+    const byName = new Map();
+    for (const p of profiles) {
+      const g = (p.group || "").trim();
+      if (!g) continue;
+      if (!byName.has(g)) byName.set(g, []);
+      byName.get(g).push(p);
+    }
+    return [...byName.entries()]
+      .sort(([a], [b]) => a.toLowerCase().localeCompare(b.toLowerCase()) || a.localeCompare(b))
+      .map(([name, members]) => ({ name, profile_ids: members.map((m) => m.id), count: members.length,
+        type: members.some((m) => m.type !== "development") ? "production" : "development",
+        read_only: members.every((m) => m.read_only === true) }));
+  };
+  return {
+    "/api/profiles/list": () => ok({ items: profiles,
+      secret_store: { backend: "vault", label: "myflames encrypted vault", available: true } }),
+    "/api/profiles/groups/save": (body) => {
+      const name = (body.name || "").trim();
+      const previous = (body.previous_name || "").trim() || name;
+      const ids = new Set(body.profile_ids || []);
+      if (!name || !ids.size) return { status: 400, body: { error: "Enter a connection group name." } };
+      for (const p of profiles) {
+        if (ids.has(p.id)) p.group = name;
+        else if ((p.group || "") === previous) p.group = "";
+      }
+      return ok({ group: name, name, profile_ids: [...ids], updated: [...ids], groups: groupList(), profiles });
+    },
+  };
+}
+GUIDE_MOCKS.set("topology-new-group", g1NewGroupMocks);
+
+/** Home, with its saved connections listed. */
+async function g1Home(h) {
+  const { page } = h;
+  if (!(await page.$('.main-nav button[data-place="home"].active')))
+    await page.click('.main-nav button[data-place="home"]');
+  await page.waitForSelector('.server-view[data-view="connections"] tbody tr[data-row-key]', { visible: true });
+}
+/** Open mf-ic's group card on Home and wait for the Topology map. */
+async function g1OpenGroup(h) {
+  const { page } = h;
+  await g1Home(h);
+  await page.waitForSelector('button[aria-label="Open group connection mf-ic"]', { visible: true });
+  await page.click('button[aria-label="Open group connection mf-ic"]');
+  await page.waitForSelector('.topology-place .topology-map-node[data-node="p-ic-1"]', { visible: true });
+}
+
+GUIDES.push(
+  ["topology-new-group", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/GroupEditorSheet.tsx", "apps/workspace/src/group-connections.css"], async (h, rec) => {
+    const { page } = h;
+    await g1Home(h);
+    await rec.restart();
+    await rec.hold(3000);
+    await rec.caption("New group…");
+    await clickText(page, ".connections-header-actions button", "New group…");
+    await page.waitForSelector("dialog.group-editor-sheet[open]", { visible: true });
+    await rec.hold(1600);
+    await rec.caption("Group name: mf-ic");
+    await page.click('dialog.group-editor-sheet input[aria-label="Group name"]');
+    await page.keyboard.type("mf-ic", { delay: 90 });
+    await rec.hold(1200);
+    await rec.caption("tick db-1, db-2 and db-3");
+    for (const id of ["p-g1-1", "p-g1-2", "p-g1-3"]) {
+      await page.click(`dialog.group-editor-sheet .group-editor-item[data-profile-id="${id}"] input[type="checkbox"]`);
+      await pause(600);
+    }
+    await rec.hold(1800);
+    await rec.caption("Create group");
+    await page.click("dialog.group-editor-sheet .sheet-buttons button.primary");
+    await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
+    await page.waitForSelector('.group-connection-row[data-group="mf-ic"]', { visible: true });
+    await rec.caption("");
+    await rec.hold(4800);
+  }],
+  ["topology-read-group", ["apps/workspace/src/TopologyPlace.tsx", "apps/workspace/src/TopologyMap.tsx", "apps/workspace/src/GroupDriftTable.tsx", "apps/workspace/src/topologyApi.ts", "apps/workspace/src/topology-place.css"], async (h, rec) => {
+    const { page } = h;
+    await g1OpenGroup(h);
+    await rec.restart();
+    await rec.caption("Map: the whole group");
+    await rec.hold(3200);
+    await rec.caption("Parameters");
+    await clickText(page, ".topology-place .segmented button", "Parameters");
+    await page.waitForSelector('.topology-place tr[data-row-key="max_connections"]', { visible: true });
+    await rec.hold(1200);
+    await rec.caption("select max_connections");
+    await h.select('.topology-place tr[data-row-key="max_connections"]');
+    await rec.hold(2600);
+    // The row's detail covers the list (and the tabs): Escape goes back first.
+    await rec.caption("Esc");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => ![...document.querySelectorAll(".view-inspector.is-detail")]
+      .some((e) => e.getClientRects().length > 0));
+    await rec.caption("Accounts");
+    await clickText(page, ".topology-place .segmented button", "Accounts");
+    await page.waitForSelector(".topology-place tr[data-row-key=\"'app'@'%'\"]", { visible: true });
+    await rec.hold(1000);
+    await rec.caption("select 'app'@'%'");
+    await h.select(".topology-place tr[data-row-key=\"'app'@'%'\"]");
+    await rec.hold(2600);
+    await rec.caption("Esc");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => ![...document.querySelectorAll(".view-inspector.is-detail")]
+      .some((e) => e.getClientRects().length > 0));
+    await rec.caption("Plugins");
+    await clickText(page, ".topology-place .segmented button", "Plugins");
+    await page.waitForSelector('.topology-place tr[data-row-key="plugin:group_replication"]', { visible: true });
+    await rec.hold(2200);
+    await rec.caption("Refresh");
+    await h.refresh();
+    await page.waitForSelector('.topology-place tr[data-row-key="plugin:group_replication"]', { visible: true });
+    await rec.caption("");
+    await rec.hold(1500);
+  }],
+  ["topology-open-server", ["apps/workspace/src/TopologyPlace.tsx", "apps/workspace/src/TopologyMap.tsx", "apps/workspace/src/topologyApi.ts", "apps/workspace/src/topology-place.css"], async (h, rec) => {
+    const { page } = h;
+    await g1OpenGroup(h);
+    await rec.restart();
+    await rec.caption("Topology > Map");
+    await rec.hold(3800);
+    await rec.caption("click the db-1 card");
+    await page.click('.topology-map-node[data-node="p-ic-1"]');
+    await page.waitForSelector('.main-nav button[data-place="cluster"].active');
+    await page.waitForFunction(() => document.querySelector(".nav-member-note")?.textContent.trim() === "Using db-1 from group mf-ic.");
+    await page.waitForFunction(() => [...document.querySelectorAll('.server-view[data-view="cluster"]')]
+      .some((v) => v.offsetParent && v.querySelector(".cluster-topology")), { timeout: 15000 });
+    await rec.caption("Using db-1 from group mf-ic.");
+    await rec.hold(6200);
+    await rec.caption("Back to Topology");
+    await page.click('button.nav-back-chip[aria-label="Back to Topology"]');
+    await page.waitForSelector('.main-nav button[data-place="topology"].active');
+    await page.waitForSelector('.topology-map-node[data-node="p-ic-1"].is-selected');
+    await rec.caption("");
+    await rec.hold(4000);
+  }],
+);
 // ==== slot G1 end ====
 
 // ==== slot G2 start: topology: change on every member, cluster action on another member ====
+// Both guides open the shared groupMocks() connection group mf-ic from the
+// picker (db-1, db-2 the primary, db-3 at 10.0.0.11-13; db-2 is Production,
+// so the group asks for the typed name). topology-change-every-member mirrors
+// topology-place.mjs's Parameters drift and rolling change endpoints;
+// cluster-action-other-member mirrors group-connections.mjs's routed member
+// actions over the healthy InnoDB Cluster fixture, read as Group Replication.
+const g2Profiles = [
+  { id: "p-ic-1", name: "db-1", host: "10.0.0.11", type: "development", role: "secondary" },
+  { id: "p-ic-2", name: "db-2", host: "10.0.0.12", type: "production", role: "primary" },
+  { id: "p-ic-3", name: "db-3", host: "10.0.0.13", type: "development", role: "secondary" },
+];
+const g2Uuid = {
+  "p-ic-1": "1062e681-cc92-11f1-83dd-b6daec340a27",
+  "p-ic-2": "10a527c5-cc92-11f1-956e-2a01c1402350",
+  "p-ic-3": "10db71e2-cc92-11f1-aaa1-eec8cb922a3b",
+};
+const g2Compared = g2Profiles.map((p) => p.id);
+const g2Members = g2Profiles.map((p) => ({
+  profile_id: p.id, profile_name: p.name, host: p.host, port: 3306,
+  safety: { type: p.type, read_only: false },
+  outcome: "read", message: "Read from this member.", elapsed_s: 0.1,
+  engine: "mysql", product: "MySQL", version: "8.4.6", version_comment: "MySQL Community Server - GPL",
+  server_uuid: g2Uuid[p.id], server_id: null, hostname: p.host,
+  read_only: p.role !== "primary", read_only_value: p.role === "primary" ? "OFF" : "ON",
+  super_read_only: p.role !== "primary",
+  role: p.role, state: "ONLINE",
+  lag: null, behind: null, behind_reason: null, channels: [], duplicate_of: null,
+}));
+// The Topology place's one read per tab (topology-group-1.0). max_connections
+// differs (500, 500, 200), so the sheet pre-fills 500.
+const g2Topology = (section) => {
+  const base = {
+    schema_version: "topology-group-1.0", section, group_name: "mf-ic",
+    taken_at: CLOCK, elapsed_s: 0.4,
+    effective_safety: { type: "production", read_only: false },
+    active_member_profile_id: "p-ic-2", primary_profile_id: "p-ic-2",
+    members: g2Members,
+    summary: { read: 3, failed: 0, not_reached: 0, versions: ["8.4.6"], text: "3 read." },
+  };
+  if (section === "parameters") return { ...base, parameters: {
+    rows: [
+      { name: "max_connections", status: "different", values: { "p-ic-1": 500, "p-ic-2": 500, "p-ic-3": 200 }, apply_type: null, dynamic: true },
+      { name: "innodb_buffer_pool_size", status: "same", values: { "p-ic-1": 134217728, "p-ic-2": 134217728, "p-ic-3": 134217728 }, apply_type: null, dynamic: false },
+      { name: "server_id", status: "per_server", values: { "p-ic-1": 11, "p-ic-2": 12, "p-ic-3": 13 }, apply_type: null, dynamic: false, reason: "Server identity: each member keeps its own value." },
+    ],
+    compared: g2Compared, not_compared: [] } };
+  if (section === "accounts") return { ...base, accounts: { rows: [], compared: g2Compared, not_compared: [] } };
+  if (section === "plugins") return { ...base, plugins: { rows: [], compared: g2Compared, not_compared: [] } };
+  if (section === "map") return { ...base, map: {
+    nodes: g2Profiles.map((p) => ({ id: p.id, kind: "member", profile_id: p.id, label: p.name, host: p.host, port: 3306,
+      engine: "mysql", product: "MySQL", version: "8.4.6", role: p.role, state: "ONLINE", outcome: "read",
+      server_uuid: g2Uuid[p.id], cluster_id: "gr:cccccccc-cccc-cccc-cccc-cccccccccccc", duplicate_of: null })),
+    edges: [],
+    clusters: [{ id: "gr:cccccccc-cccc-cccc-cccc-cccccccccccc", kind: "group_replication",
+      name: "cccccccc-cccc-cccc-cccc-cccccccccccc", members: g2Compared, seen_from: g2Compared }],
+    notes: [] } };
+  return base; // members
+};
+// The rolling plan (topology-change-plan-1.0): secondaries first, then the
+// primary, every member planned with its exact statement.
+const g2PlanMember = (id, before) => {
+  const p = g2Profiles.find((profile) => profile.id === id);
+  return {
+    profile_id: p.id, profile_name: p.name, host: p.host, port: 3306, identity: null,
+    status: "planned", statement: "SET PERSIST max_connections = 400;",
+    before: { global: before, persisted: null }, after: { global: "400", persisted: "400" },
+    effect: { global: `${before} to 400` }, caveats: [], privileges: null,
+    config_line: "max_connections = 400", reason: null,
+  };
+};
+const g2PlanOrder = [g2PlanMember("p-ic-1", "500"), g2PlanMember("p-ic-3", "200"), g2PlanMember("p-ic-2", "500")];
+GUIDE_MOCKS.set("topology-change-every-member", () => {
+  let progressTick = 0;
+  return {
+    ...groupMocks(),
+    "/api/live/topology": (body) => ok(g2Topology(body.section)),
+    "/api/live/topology/variable/plan": (body) => ok({
+      schema_version: "topology-change-plan-1.0", plan_id: "g2-plan-1", change_set_id: "g2-cs-1",
+      group_name: "mf-ic", name: body.name, value: body.value, mode: body.mode,
+      order_rule: "Group Replication and InnoDB Cluster secondaries first, then the primary; ties use saved name order.",
+      effective_safety: { type: "production", read_only: false },
+      confirmation: { required: true, typed_name: "mf-ic" },
+      members: g2PlanOrder.filter((m) => body.member_ids.includes(m.profile_id)),
+      expect: { group_name: "mf-ic", group_generation: "g1", active_member_profile_id: "p-ic-2",
+        active_endpoint: { host: "10.0.0.12", port: 3306, user: "dba", ssl_mode: "PREFERRED", ssl_ca: "", ssh_host: "", ssh_user: "", ssh_port: 22 },
+        effective_safety: { type: "production", read_only: false }, members: [] },
+    }),
+    // A slow apply, so the sheet shows the per-member progress before the
+    // per-server outcome (the polls name the member being changed in order).
+    "/api/live/topology/variable/apply": () => ({ ...ok({
+      schema_version: "topology-change-1.0", plan_id: "g2-plan-1", change_set_id: "g2-cs-1",
+      group_name: "mf-ic", name: "max_connections", value: "400", mode: "persist",
+      status: "applied", message: "The reviewed value was applied on every member.",
+      members: g2PlanOrder.map((m, i) => ({ ...m, status: "applied", message: "The reviewed value was applied.", audit_id: `g2-a-${i + 1}` })),
+      audit_ids: ["g2-a-1", "g2-a-2", "g2-a-3"],
+    }), delay: 3200 }),
+    "/api/live/action/progress": () => {
+      const m = g2PlanOrder[Math.min(progressTick++, g2PlanOrder.length - 1)];
+      return ok({ phase: "sending", states: ["sent", "waiting"], status: null,
+        profile_id: m.profile_id, profile_name: m.profile_name, message: `${m.profile_name}: sending.` });
+    },
+  };
+});
+// The cluster read on the Group connection: every member routed to its own
+// saved connection, so each member's Stop Group Replication… is enabled.
+const g2Db1Key = clusterHealthy.members[0].key;
+const g2StopTemplate = clusterHealthy.members[0].actions.find((a) => a.id === "stop_member");
+const g2StartTemplate = clusterHealthy.members[0].actions.find((a) => a.id === "start_member");
+function g2Cluster(connection) {
+  const report = structuredClone(clusterHealthy);
+  report.kind = "group_replication";
+  report.metadata = null;
+  report.routers = [];
+  report.actions = [];
+  report.findings = [];
+  report.connection_group = null;
+  report.captured_at = CLOCK;
+  report.members.forEach((m, i) => {
+    const p = g2Profiles[i];
+    m.name = p.name;
+    m.label = p.name;
+    m.host = p.host;
+    m.port = 3306;
+    m.address = `${p.host}:3306`;
+    m.endpoint = m.address;
+    m.local = p.id === connection.profile_id;
+    m.role = p.role.toUpperCase();
+    m.state = "ONLINE";
+    const target = { self: m.local, member_name: p.name, profile_id: p.id };
+    m.actions = [
+      { ...structuredClone(g2StopTemplate), member_key: m.key, member_name: p.name, member_uuid: m.uuid,
+        enabled: true, why_not: null, fix: null, target },
+      { ...structuredClone(g2StartTemplate), member_key: m.key, member_name: p.name, member_uuid: m.uuid,
+        enabled: false, why_not: "This member is not OFFLINE.",
+        fix: "Stop Group Replication on this member before starting it again.", target },
+    ];
+  });
+  const local = report.members.find((m) => m.local);
+  report.local = local.key;
+  report.server = { hostname: local.host, port: 3306, report_host: local.host, server_uuid: local.uuid };
+  return report;
+}
+GUIDE_MOCKS.set("cluster-action-other-member", () => ({
+  ...groupMocks(),
+  "/api/live/cluster": (body) => ok(g2Cluster(body.connection)),
+  "/api/live/cluster/plan": (body) => {
+    const report = g2Cluster(body.connection);
+    const member = report.members.find((m) => m.key === body.member_key);
+    const p = g2Profiles.find((profile) => profile.id === (body.target_profile_id || body.connection.profile_id));
+    const target = `${p.name} (${p.host}:3306)`;
+    return ok({
+      schema_version: "cluster-action-1.1", action: "stop_member", member_key: member.key,
+      eyebrow: "STOP GROUP_REPLICATION", title: `Stop Group Replication on ${target}?`,
+      confirm_label: "Stop Group Replication",
+      description: "This member leaves the group and becomes read-only (super_read_only ON).",
+      target_text: target, server_name: target,
+      statements: ["/*myflames:cluster_op*/ STOP GROUP_REPLICATION;"],
+      facts: [["Runs on", target], ["Server UUID", member.uuid], ["Listed in the cluster as", member.name]],
+      warnings: [], typed_guard: null,
+      undo: "START GROUP_REPLICATION;", next: null,
+      expect: { kind: report.kind, member: { key: member.key, uuid: member.uuid } },
+      policy: { action: "confirm", tone: "danger", title: "Review cluster change", text: "Confirm the reviewed change." },
+      review_token: "g2-stop-1",
+    });
+  },
+  "/api/live/cluster/action": { ...ok({
+    schema_version: "cluster-action-1.1", action: "stop_member", status: "done", message: "Group Replication stopped.",
+    statements: ["/*myflames:cluster_op*/ STOP GROUP_REPLICATION;"], sent: ["/*myflames:cluster_op*/ STOP GROUP_REPLICATION;"],
+    not_sent: [], error: null, after: null, undo: "START GROUP_REPLICATION;", next: null,
+    audit_id: "g2-audit-stop", states: ["done"],
+  }), delay: 700 },
+}));
+/** Open the mf-ic Group connection from the picker on the Query place. */
+async function g2OpenGroup(h) {
+  const { page } = h;
+  await page.click('.main-nav button[data-place="query"]');
+  await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
+  await openConnectionPicker(page);
+  await page.click('button[aria-label="Open group connection mf-ic"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-ic · 3 servers"));
+}
+GUIDES.push(
+  ["topology-change-every-member", ["apps/workspace/src/TopologyPlace.tsx", "apps/workspace/src/RollingChangeSheet.tsx", "apps/workspace/src/topology-place.css", "apps/workspace/src/topologyApi.ts"], async (h, rec) => {
+    const { page } = h;
+    await g2OpenGroup(h);
+    await page.click('.main-nav button[data-place="topology"]');
+    await page.waitForSelector(".topology-place .topology-map-node", { visible: true });
+    await rec.restart();
+    await rec.hold(1400);
+    await rec.caption("Parameters");
+    await clickText(page, ".topology-place .segmented button", "Parameters");
+    await page.waitForSelector('.topology-place tr[data-row-key="max_connections"]', { visible: true });
+    await rec.caption("");
+    await rec.hold(1200);
+    await rec.caption("select max_connections");
+    await h.select('.topology-place tr[data-row-key="max_connections"]');
+    await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector button")]
+      .some((b) => b.textContent.trim() === "Change on every member…"));
+    await rec.hold(900);
+    await rec.caption("Change on every member…");
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector button")]
+      .find((b) => b.textContent.trim() === "Change on every member…").click());
+    await page.waitForSelector("dialog.rolling-change-sheet[open]", { visible: true });
+    await rec.caption("");
+    await rec.hold(1600);
+    await rec.caption("New value: 400");
+    await page.click("dialog.rolling-change-sheet .rolling-field input", { count: 3 });
+    await page.keyboard.type("400", { delay: 90 });
+    await rec.hold(900);
+    await rec.caption("Now and after restart (SET PERSIST)");
+    await clickText(page, "dialog.rolling-change-sheet .rolling-modes label", "Now and after restart");
+    await rec.hold(1000);
+    await rec.caption("Review");
+    await clickText(page, "dialog.rolling-change-sheet .sheet-buttons button", "Review");
+    await page.waitForSelector("dialog.rolling-change-sheet .rolling-review-list li", { visible: true });
+    await rec.caption("");
+    await rec.hold(3200);
+    await rec.caption("type: mf-ic");
+    await page.type("dialog.rolling-change-sheet .rolling-typed input", "mf-ic", { delay: 90 });
+    await rec.hold(900);
+    await rec.caption("Apply");
+    await page.evaluate(() => [...document.querySelectorAll("dialog.rolling-change-sheet .sheet-buttons button")]
+      .find((b) => b.textContent.trim() === "Apply" && !b.disabled).click());
+    await page.waitForFunction(() => document.querySelector("dialog.rolling-change-sheet")?.textContent.includes("sending."), { timeout: 10000 });
+    await rec.caption("");
+    await rec.hold(2400);
+    await page.waitForSelector("dialog.rolling-change-sheet .rolling-result", { visible: true, timeout: 15000 });
+    assert.equal(await page.$$eval("dialog.rolling-change-sheet .rolling-result-list li[data-status=\"applied\"]", (els) => els.length), 3,
+      "the outcome lists every member applied");
+    await rec.hold(3000);
+    await rec.caption("Close");
+    await clickText(page, "dialog.rolling-change-sheet .sheet-buttons button", "Close");
+    await page.waitForFunction(() => !document.querySelector("dialog.rolling-change-sheet"));
+    await rec.caption("");
+    await rec.hold(1500);
+  }],
+  ["cluster-action-other-member", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/cluster.css", "apps/workspace/src/clusterApi.ts"], async (h, rec) => {
+    const { page } = h;
+    await g2OpenGroup(h);
+    await openPlace(h, "cluster");
+    const view = '.server-view[data-view="cluster"]';
+    await page.waitForSelector(`${view} .cluster-card`, { visible: true });
+    await page.waitForFunction((sel) => document.querySelector(`${sel} .cluster-identity`)?.textContent
+      .includes("Each member's actions run through its own saved connection in mf-ic."), {}, view);
+    await rec.restart();
+    await rec.caption("connected to db-2; actions route per member");
+    await rec.hold(3200);
+    await rec.caption("select db-1");
+    await h.select(`${view} .cluster-card[data-row-key="${g2Db1Key}"]`);
+    await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+      .some((b) => b.textContent.trim() === "Stop Group Replication…"));
+    await rec.caption("");
+    await rec.hold(1800);
+    await rec.caption("Stop Group Replication…");
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+      .find((b) => b.textContent.trim() === "Stop Group Replication…").click());
+    await page.waitForSelector("dialog.action-review[open]", { visible: true });
+    await page.waitForFunction(() => /STOP GROUP_REPLICATION/.test(document.querySelector("dialog.action-review")?.textContent || ""));
+    await page.waitForFunction(() => /Runs on/.test(document.querySelector("dialog.action-review")?.textContent || ""));
+    await rec.caption("");
+    await rec.hold(4200);
+    await rec.caption("Stop Group Replication");
+    await page.click("dialog.action-review[open] .sheet-actions button:last-child");
+    await page.waitForSelector("dialog.action-review[open] .action-outcome", { visible: true, timeout: 10000 });
+    await rec.caption("");
+    await rec.hold(2800);
+    await rec.caption("Close");
+    await clickText(page, "dialog.action-review[open] .sheet-actions button", "Close");
+    await page.waitForFunction(() => !document.querySelector("dialog.action-review[open]"));
+    await rec.caption("");
+    await rec.hold(2000);
+  }],
+);
 // ==== slot G2 end ====
 
 // ==== slot G3 start: InnoDB ClusterSet ====
+// Manage an InnoDB ClusterSet (guide: clusterset-manage): the zoomable
+// ClusterSet map of cluster-ic-8.4-clusterset-primary.json (the fixture
+// cluster.mjs and clusterset-forms.mjs drive), then the reviewed
+// set_primary_cluster switchover: the Identity check script and MySQL Shell
+// call in the sheet (myflames/cluster.py _plan_clusterset), live MySQL Shell
+// progress, and the outcome with SQL verification and the Shell output
+// (myflames/clusterset_execution.py finish). The profiles and the group
+// connection mirror clusterset-forms.mjs (routes "local"/"remote", group
+// "production"); Dev MySQL and Prod MySQL stand in for the seeded list.
+const csBase = await load("cluster-ic-8.4-clusterset-primary.json");
+// The re-read after the confirmed switchover: drcluster is the primary
+// cluster, mfcluster a fenced replica replicating from mf-dr-1.
+const csAfter = (() => {
+  const r = structuredClone(csBase);
+  const cs = r.clusterset;
+  cs.primary_cluster = "drcluster";
+  cs.local_role = "REPLICA";
+  const [mf, dr] = cs.clusters;
+  Object.assign(dr, { role: "PRIMARY", super_read_only: false, fenced_writes: false,
+    disable_super_read_only_if_primary: true,
+    channel: { present: null, workers: [], read_error: "The replication channel could not be read in full." },
+    status_reason: "The group members read on this route show quorum and an ONLINE primary. The primary's clusterset_replication channel was not read in full." });
+  Object.assign(mf, { role: "REPLICA", super_read_only: true, fenced_writes: true,
+    disable_super_read_only_if_primary: false,
+    channel: { receiver_state: "ON", applier_state: "ON", last_error_number: 0, source: "mf-dr-1:3306",
+      present: true, source_uuid: null,
+      workers: [{ worker_id: 1, state: "ON", last_error_number: 0, last_error_message: null }],
+      read_error: null, status: "OK" },
+    status_reason: "The cluster has quorum and an ONLINE primary with its replication receiver and applier ON." });
+  return r;
+})();
+// The Identity check exactly as the backend derives it
+// (cluster_shell.target_session_guard) for this fixture's ClusterSet identity:
+// route UUID, set status facts, metadata addresses and view_id.
+const CS_GUARD = `r'myflames:clusterset {"adminapi": {"groups": {"drcluster": "22222222-3333-4444-5555-000000000001", "mfcluster": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}, "invalidated": {"drcluster": false, "mfcluster": false}, "kind": "clusterset", "metadata_addresses": ["mf-dr-1:3306", "mf-dr-2:3306", "mf-dr-3:3306", "mf-ic-1:3306", "mf-ic-2:3306", "mf-ic-3:3306"], "name": "mfcs", "primary_cluster": "mfcluster", "roles": {"drcluster": "REPLICA", "mfcluster": "PRIMARY"}, "view_id": "4294967297"}, "server_uuid": "11111111-1111-11f0-8a00-0242ac130002"}'; _myflames_row = session.run_sql("SELECT @@global.server_uuid").fetch_one(); (_myflames_row is not None and len(_myflames_row) > 0 and _myflames_row[0] == "11111111-1111-11f0-8a00-0242ac130002") or (_ for _ in ()).throw(RuntimeError("MYFLAMES_IDENTITY_MISMATCH")); myflames_cluster_set = dba.get_cluster_set(); myflames_status = myflames_cluster_set.status({"extended": 2}); myflames_identity = {"groups": {"drcluster": "22222222-3333-4444-5555-000000000001", "mfcluster": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}, "invalidated": {"drcluster": False, "mfcluster": False}, "kind": "clusterset", "metadata_addresses": ["mf-dr-1:3306", "mf-dr-2:3306", "mf-dr-3:3306", "mf-ic-1:3306", "mf-ic-2:3306", "mf-ic-3:3306"], "name": "mfcs", "primary_cluster": "mfcluster", "roles": {"drcluster": "REPLICA", "mfcluster": "PRIMARY"}, "view_id": "4294967297"}; (hasattr(myflames_status, "get") and hasattr(myflames_status, "keys") and myflames_status.get("domainName") == myflames_identity["name"] and myflames_status.get("primaryCluster") == myflames_identity["primary_cluster"] and hasattr(myflames_status.get("clusters"), "get") and hasattr(myflames_status.get("clusters"), "keys") and sorted(myflames_status["clusters"].keys()) == sorted(myflames_identity["groups"].keys()) and all(hasattr(myflames_status["clusters"][_mf_n], "get") and myflames_status["clusters"][_mf_n].get("groupName") == myflames_identity["groups"][_mf_n] and myflames_status["clusters"][_mf_n].get("clusterRole") == myflames_identity["roles"][_mf_n] and type(myflames_status["clusters"][_mf_n].get("globalStatus")) is str and bool(myflames_status["clusters"][_mf_n].get("globalStatus")) and (myflames_status["clusters"][_mf_n].get("globalStatus") == "INVALIDATED") == myflames_identity["invalidated"][_mf_n] for _mf_n in myflames_identity["groups"]) and ("metadataServer" not in myflames_status or myflames_status["metadataServer"] in myflames_identity["metadata_addresses"])) or (_ for _ in ()).throw(RuntimeError("MYFLAMES_IDENTITY_MISMATCH")); myflames_views = [_mf_r for _mf_r in session.run_sql("SELECT domain_name, CAST(view_id AS CHAR) FROM mysql_innodb_cluster_metadata.v2_cs_clustersets").fetch_all() if _mf_r is not None and len(_mf_r) >= 2 and type(_mf_r[0]) is str and _mf_r[0] == myflames_identity["name"]]; (len(myflames_views) == 1 and type(myflames_views[0][1]) is str and myflames_views[0][1] == myflames_identity["view_id"]) or (_ for _ in ()).throw(RuntimeError("MYFLAMES_IDENTITY_MISMATCH")); _myflames_guard_ok = __import__("os").environ.get("MYFLAMES_SHELL_GUARD_OK", ""); print(_myflames_guard_ok if _myflames_guard_ok.startswith("MYFLAMES_GUARD_OK:") else "MYFLAMES_GUARD_OK:" + _myflames_guard_ok, flush=True)`;
+const CS_CALL = 'myflames_cluster_set.set_primary_cluster("drcluster")  # myflames:cluster_op';
+const csPlan = {
+  schema_version: "cluster-action-1.1", action: "set_primary_cluster:drcluster", scope: "clusterset",
+  member_key: "member:11111111-1111-11f0-8a00-0242ac130002", via: "mysqlsh", kind: "risky",
+  typed_guard: null, warnings: [], next: null, parameters: {},
+  verified: ["server identity", "ClusterSet membership and view", "target route UUID", "MySQL Shell installed"],
+  facts: [["Runs on", "mf-ic-1:3306"], ["ClusterSet", "mfcs"], ["Metadata view", "4294967297"],
+    ["Runs with", "MySQL Shell 8.4.6 (/usr/local/bin/mysqlsh)"],
+    ["Privilege", "The cluster administrator account: MySQL Shell connects to the members with this connection's user and password"],
+    ["New primary cluster", "drcluster"], ["Previous primary cluster", "mfcluster"]],
+  timeout_s: 600, target_text: "drcluster",
+  eyebrow: "ClusterSet.set_primary_cluster", title: "Make drcluster the primary cluster?",
+  confirm_label: "Make drcluster the primary cluster",
+  description: "MySQL Shell synchronizes drcluster with mfcluster, promotes it and repoints replica channels; writes wait during the switch. Routers targeting primary follow the new primary after refreshing; named targets and routing guidelines can route elsewhere.",
+  undo: 'In MySQL Shell Python mode (\\py): dba.get_cluster_set().set_primary_cluster("mfcluster")',
+  statements: [CS_CALL], session_guard: [CS_GUARD],
+  expect: { engine: "mysql", server_version: "8.4.11" },
+  checks: ["Refresh the Cluster place on a member of the primary cluster, or run dba.get_cluster_set().status() in MySQL Shell's Python mode (\\py).",
+    "The Audit log keeps this attempt as Outcome unknown; nothing is sent again."],
+  policy: { action: "confirm", tone: "danger", title: "Production connection",
+    text: "Connection group production is a Production connection, so myflames asks before every write.",
+    connection_type: "production", read_only: false },
+  review_token: "tok-clusterset-switchover",
+};
+const CS_PROGRESS_LINES = [
+  "Switching the primary cluster of the clusterset to 'drcluster'",
+  "Synchronizing 'drcluster' with 'mfcluster'...",
+  "Promoting 'drcluster' to primary of the clusterset...",
+  "Updating metadata...",
+];
+const csResult = {
+  schema_version: "cluster-action-1.1", action: "set_primary_cluster:drcluster",
+  status: "done", message: "Verified by SQL on every required route.",
+  statements: [CS_CALL], sent: [CS_CALL], not_sent: [], error: null,
+  after: { cs_primary: "drcluster", cs_invalidated: [] },
+  undo: csPlan.undo, next: null, audit_id: "audit-clusterset-1", states: ["done"],
+  session_guard: [CS_GUARD],
+  effect: [["Primary cluster", "mfcluster", "drcluster"], ["Invalidated", "none", "none"]],
+  checks: csPlan.checks,
+  outcome_class: "verified", outcome: "verified",
+  verification: {
+    facts: [
+      { server: "Local member", fact: "ClusterSet identity", expected: "mfcs", actual: "mfcs", status: "verified" },
+      { server: "Local member", fact: "member clusters", expected: ["drcluster", "mfcluster"], actual: ["drcluster", "mfcluster"], status: "verified" },
+      { server: "Local member", fact: "primary cluster", expected: "drcluster", actual: "drcluster", status: "verified" },
+      { server: "Local member", fact: "invalidated clusters", expected: [], actual: [], status: "verified" },
+      { server: "drcluster", fact: "cluster role", expected: "PRIMARY", actual: "PRIMARY", status: "verified" },
+      { server: "mfcluster", fact: "cluster role", expected: "REPLICA", actual: "REPLICA", status: "verified" },
+      { server: "drcluster", fact: "Group Replication quorum", expected: true, actual: true, status: "verified" },
+      { server: "drcluster", fact: "cluster primary ONLINE", expected: "ONLINE", actual: "ONLINE", status: "verified" },
+      { server: "mfcluster", fact: "clusterset_replication receiver", expected: "ON", actual: "ON", status: "verified" },
+      { server: "mfcluster", fact: "clusterset_replication applier", expected: "ON", actual: "ON", status: "verified" },
+    ],
+    missing: [], mismatches: [], summary: "All expected SQL facts were verified.",
+  },
+  shell_output: "Switching the primary cluster of the clusterset to 'drcluster'\n\nSynchronizing 'drcluster' with 'mfcluster'...\nUpdating replication channel in cluster 'drcluster'...\nPromoting 'drcluster' to primary of the clusterset...\nUpdating metadata...\nCluster 'drcluster' was promoted to primary of the clusterset.\nThe primary cluster is now 'drcluster'.\n",
+  shell_output_truncated: false, shell_stderr: "", shell_stderr_truncated: false,
+};
+const CS_PROFILES = [
+  { ...groupBase, id: "local", name: "Local member", host: "mf-ic-1", type: "production", group: "production" },
+  { ...groupBase, id: "remote", name: "DR member", host: "mf-dr-1", type: "production", group: "production" },
+  { ...groupBase, id: "p-dev", name: "Dev MySQL", host: "dev.example", type: "development", group: "" },
+  { ...groupBase, id: "p-prod", name: "Prod MySQL", host: "prod.example", type: "production", group: "" },
+];
+GUIDE_MOCKS.set("clusterset-manage", () => {
+  let switched = false;
+  let polls = 0;
+  return {
+    "/api/profiles/list": () => ok({ items: CS_PROFILES,
+      secret_store: { backend: "vault", label: "myflames encrypted vault", available: true } }),
+    "/api/connect": (body) => {
+      const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
+      const members = CS_PROFILES.filter((p) => p.group === name);
+      if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+      return ok({
+        version: "8.4.3", engine: "mysql", flavor: "mysql", product: "MySQL",
+        databases: ["shop"], schemas: ["shop"],
+        group_connection: {
+          group_name: name,
+          effective_safety: { type: "production", read_only: false },
+          active_member_profile_id: "local", primary_profile_id: "local",
+          members: members.map((m) => ({ profile_id: m.id, profile_name: m.name, host: m.host, port: m.port,
+            safety: { type: m.type, read_only: false }, server_uuid: null,
+            role: m.id === "local" ? "PRIMARY" : "SECONDARY", state: null, reachable: true })),
+        },
+      });
+    },
+    "/api/live/cluster": () => ok(switched ? csAfter : csBase),
+    "/api/live/cluster/plan": () => ok(csPlan),
+    "/api/live/cluster/action": (_body, request) => {
+      switched = true;
+      setTimeout(() => {
+        void request.respond({ status: 200, contentType: "application/json", body: JSON.stringify(csResult) }).catch(() => {});
+      }, 5200);
+      return null;
+    },
+    "/api/live/action/progress": () => {
+      polls += 1;
+      return ok({ schema_version: "action-progress-1.0",
+        phase: polls === 1 ? "checking" : "sending",
+        states: [polls === 1 ? "waiting" : "sent"],
+        status: null, elapsed_s: Math.min(polls * 0.4, 5.2), waiting_s: 0.4, timeout_s: 600,
+        output: CS_PROGRESS_LINES.slice(0, Math.max(0, polls - 1)).map((text) => ({ stream: "stdout", text })) });
+    },
+  };
+});
+
+GUIDES.push(
+  ["clusterset-manage", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/ClusterSetMap.tsx", "apps/workspace/src/ActionReview.tsx", "apps/workspace/src/ShellOutput.tsx", "apps/workspace/src/cluster.css", "apps/workspace/src/clusterApi.ts"], async (h, rec) => {
+    const { page } = h;
+    const view = '.server-view[data-view="cluster"]';
+    await rec.caption("Cluster");
+    await openPlace(h, "cluster");
+    await openConnectionPicker(page);
+    await page.click('button[aria-label="Open group connection production"]');
+    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+    // The place read the previous connection while it opened; Refresh reads
+    // the group connection in use.
+    await refreshForConnection(h, "cluster");
+    await page.waitForSelector(`${view} .clusterset-map`, { visible: true, timeout: 20000 });
+    await page.waitForFunction((sel) => /ClusterSet mfcs/.test(document.querySelector(`${sel} .clusterset-setline`)?.textContent || ""), {}, view);
+    await rec.restart();
+    await rec.caption("the ClusterSet map: set status, changes, one card per cluster");
+    await rec.hold(2800);
+    // Step 2: Open zooms into the cluster's own Topology, Members and Routers.
+    await rec.caption("Open mfcluster");
+    await page.click(`${view} .clusterset-cluster[data-cluster="mfcluster"] .clusterset-open`);
+    await page.waitForSelector(`${view} .clusterset-breadcrumb`, { visible: true });
+    await page.waitForFunction((sel) => !document.querySelector(`${sel} .clusterset-pending`)
+      && document.querySelector(`${sel} .summary-line`)?.textContent.includes("InnoDB Cluster mfcluster"), { timeout: 15000 }, view);
+    await rec.hold(2200);
+    await rec.caption("Members");
+    await clickText(page, `${view} .segmented button`, "Members");
+    await page.waitForSelector(`${view} tbody tr[data-row-key^="member:"]`, { visible: true });
+    await rec.hold(1800);
+    // Step 3: Zoom out in the breadcrumb returns to the ClusterSet map.
+    await rec.caption("Zoom out");
+    await page.click(`${view} .clusterset-zoom-out`);
+    await page.waitForSelector(`${view} .clusterset-map`, { visible: true });
+    await rec.hold(1200);
+    // Step 4: a reviewed ClusterSet action from the map.
+    await page.evaluate((sel) => document.querySelector(`${sel} .cluster-actions[aria-label="ClusterSet changes"]`)?.scrollIntoView({ block: "center" }), view);
+    await rec.caption("Changes · the ClusterSet");
+    await rec.hold(2000);
+    await rec.caption("Make drcluster the primary cluster…");
+    await clickText(page, `${view} .cluster-actions[aria-label="ClusterSet changes"] .review-actions > button`, "Make drcluster the primary cluster");
+    await page.waitForSelector("dialog.action-review[open]", { visible: true });
+    await page.waitForFunction(() => /myflames_cluster_set\.set_primary_cluster/.test(document.querySelector("dialog.action-review")?.textContent || ""));
+    await rec.caption("the MySQL Shell call, then the Identity check below it");
+    await rec.hold(2600);
+    await page.evaluate(() => document.querySelector("dialog.action-review[open] details.action-guard")?.scrollIntoView({ block: "center" }));
+    await rec.caption("Identity check: sent first on the Shell session");
+    await rec.hold(2600);
+    await rec.caption("confirm");
+    await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+    await page.waitForSelector("dialog.action-review[open] .shell-output-live", { visible: true, timeout: 10000 });
+    await rec.caption("MySQL Shell progress");
+    await rec.hold(4200);
+    await page.waitForSelector("dialog.action-review[open] .action-outcome", { visible: true, timeout: 15000 });
+    await page.waitForFunction(() => /Verified by SQL/.test(document.querySelector("dialog.action-review")?.textContent || ""));
+    await rec.caption("Verified by SQL on every required route");
+    await rec.hold(2200);
+    await rec.caption("SQL verification");
+    await page.click("dialog.action-review[open] details.action-verification > summary");
+    await page.waitForFunction(() => document.querySelector("dialog.action-review[open] details.action-verification")?.open === true);
+    await page.evaluate(() => document.querySelector("dialog.action-review[open] details.action-verification")?.scrollIntoView({ block: "center" }));
+    await rec.hold(3000);
+    await rec.caption("MySQL Shell output");
+    await page.click("dialog.action-review[open] details.shell-output-details > summary");
+    await page.waitForFunction(() => document.querySelector("dialog.action-review[open] details.shell-output-details")?.open === true);
+    await page.evaluate(() => document.querySelector("dialog.action-review[open] details.shell-output-details")?.scrollIntoView({ block: "center" }));
+    await rec.hold(2600);
+    await rec.caption("Close");
+    await clickText(page, "dialog.action-review[open] .sheet-buttons button", "Close");
+    await page.waitForFunction(() => !document.querySelector("dialog.action-review[open]"));
+    // The place re-read after the change: the map now shows drcluster primary.
+    await page.waitForSelector(`${view} .clusterset-map`, { visible: true });
+    await page.waitForFunction((sel) => /primary cluster/i.test(
+      document.querySelector(`${sel} .clusterset-cluster[data-cluster="drcluster"]`)?.textContent || ""), {}, view);
+    await rec.caption("drcluster is the primary cluster now");
+    await rec.hold(2200);
+    await rec.caption("");
+  }],
+);
 // ==== slot G3 end ====
 
 // ==== slot G4 start: Galera and PXC: inspect, desync, resync and maintenance ====
+// Inspect (guide: galera-inspect) and node actions (guide: galera-node-actions)
+// on a MariaDB Galera Group connection, mirroring cluster.mjs's whole-cluster
+// section (galera-peers-1.0, galera-window-1.0): the report fixtures, a peers
+// answer whose galera-2 is desynced and galera-3 has no saved password, the
+// busy health window, and the reviewed Desync/Resync plans and outcomes built
+// by myflames/cluster.py's plan_action/_done_text for the connected node.
+const g4Healthy = await load("cluster-galera-11.8-healthy.json");
+const g4Donor = await load("cluster-galera-11.8-donor.json");
+const g4WindowOk = await load("cluster-window-galera-ok.json");
+const g4WindowBusy = await load("cluster-window-galera-busy.json");
+const g4PlanDesync = await load("howto/G4-plan-desync.json");
+const g4PlanResync = await load("howto/G4-plan-resync.json");
+const G4_PROFILES = [
+  { ...groupBase, id: "g4-1", name: "galera-1", host: "192.168.80.12", type: "development", group: "galera" },
+  { ...groupBase, id: "g4-2", name: "galera-2", host: "192.168.80.13", type: "production", group: "galera" },
+  { ...groupBase, id: "g4-3", name: "galera-3", host: "192.168.80.14", type: "development", group: "galera" },
+  { ...groupBase, id: "p-dev", name: "Dev MySQL", host: "dev.example", type: "development", group: "" },
+  { ...groupBase, id: "p-prod", name: "Prod MySQL", host: "prod.example", type: "production", group: "" },
+];
+const [g4m1, g4m2, g4m3] = ["galera-1", "galera-2", "galera-3"].map((n) => g4Healthy.members.find((m) => m.name === n));
+// The connect and report answers every G4 guide shares.
+const g4Connect = (body) => {
+  const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
+  if (name !== "galera") return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+  const members = G4_PROFILES.filter((p) => p.group === "galera");
+  const active = members.find((m) => m.id === body.active_member_profile_id) || members[0];
+  return ok({
+    version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB",
+    databases: [], schemas: [],
+    group_connection: {
+      group_name: "galera",
+      effective_safety: { type: "production", read_only: false },
+      active_member_profile_id: active.id,
+      primary_profile_id: null,
+      members: members.map((m) => ({
+        profile_id: m.id, profile_name: m.name, host: m.host, port: m.port,
+        safety: { type: m.type, read_only: false }, server_uuid: null,
+        role: null, state: null, reachable: true,
+      })),
+    },
+  });
+};
+// Metrics as the schema requires them (galera_peers._metrics), from cluster.mjs.
+const g4PeerMetrics = (over = {}) => ({
+  local_state: null, local_recv_queue: null, local_recv_queue_avg: null, local_send_queue: null,
+  local_send_queue_avg: null, flow_control_paused: null, flow_control_sent: null, flow_control_recv: null,
+  cert_deps_distance: null, local_cert_failures: null, local_bf_aborts: null, desync_count: null,
+  local_index: null, cluster_conf_id: null, cluster_weight: null, flow_control_paused_ns: null,
+  gmcast_segment: null, ready: null, connected: null, flow_control_active: null, local_state_comment: null,
+  evs_state: null, provider_version: null, cluster_state_uuid: null, local_state_uuid: null,
+  cluster_status: null, gcomm_uuid: null, evs_delayed: null, evs_repl_latency: null,
+  last_committed: null, local_cached_downto: null, ...over,
+});
+const g4PeerRow = (profileName, over = {}) => ({
+  profile_id: `g4-${profileName.split("-")[1]}`, profile_name: profileName, member_key: null, member_name: null,
+  node_uuid: null, duplicate_of: null, outcome: "failed", message: "This saved connection could not be read.",
+  state: null, cluster_status: null, last_committed: null, metrics: g4PeerMetrics(), version: null,
+  provider_version: null, desync: null, read_at: null, behind: null, incomplete: [], findings: [], notes: [], ...over,
+});
+// The whole-cluster read: galera-2 answers desynced, galera-3 has no saved
+// password (the unread-node case the section describes).
+const g4PeersAnswer = () => ({
+  schema: "galera-peers-1.0", available: true, read_at: "2026-10-14T16:25:40Z", kind: "galera",
+  active_profile_id: "g4-1",
+  peers: [
+    g4PeerRow("galera-1", { outcome: "skipped_active", member_key: g4m1.key, member_name: "galera-1",
+      state: "Synced", desync: false, last_committed: 128800, version: "11.8.9",
+      message: "This saved connection is the connection in use; its state is in the report above." }),
+    g4PeerRow("galera-2", { outcome: "read", member_key: g4m2.key, member_name: "galera-2", node_uuid: g4m2.uuid,
+      state: "Donor/Desynced", cluster_status: "Primary", desync: true, last_committed: 128799, version: "11.8.9", provider_version: "26.4.21",
+      metrics: g4PeerMetrics({ local_recv_queue: 3, local_send_queue: 1, flow_control_paused: 0.02, local_cert_failures: 0 }),
+      read_at: "2026-10-14T16:25:39Z", message: "Read through this saved connection." }),
+    g4PeerRow("galera-3", { outcome: "no_password", message: "No password is saved for this saved connection." }),
+  ],
+  findings: [{ id: "peer-desync", status: "watch", title: "galera-2 is desynced", text: "wsrep_desync is ON on galera-2, read on galera-2.", member: g4m2.key }],
+  notes: ["Each node's state read through its own saved connection."],
+});
+const g4ProfilesList = () => ok({ items: G4_PROFILES,
+  secret_store: { backend: "vault", label: "myflames encrypted vault", available: true } });
+// The inspected report (cluster.mjs's findingsReport): the busy window
+// supersedes the since-reset flow-control finding only, so the configuration
+// finding with its setting stays for step 4.
+const g4InspectReport = { ...g4Healthy, status: "watch",
+  connection_group: { name: "galera", read: [], suggestions: [], join: [] },
+  findings: [
+    { id: "flow_control", status: "watch", title: "Flow control paused replication", text: "wsrep_flow_control_paused is 12% since the provider's statistics were last reset." },
+    { id: "cert_failures", status: "watch", title: "Certification failures", text: "5 certification failures since start.", setting: "wsrep_provider_options" },
+  ] };
+GUIDE_MOCKS.set("galera-inspect", () => ({
+  ...groupMocks(),
+  "/api/profiles/list": g4ProfilesList,
+  "/api/connect": g4Connect,
+  "/api/live/cluster": () => ok(g4InspectReport),
+  "/api/live/cluster/peers": () => ok(g4PeersAnswer()),
+  "/api/live/cluster/window": () => ok({ ...g4WindowBusy, supersedes: ["flow_control"] }),
+}));
+// The reviewed Desync on the connected node, then Resync (cluster.mjs's
+// action answers, the outcomes worded by _done_text and _effect).
+const g4ActionResult = (plan, desync, state, beforeDesync, beforeState) => ({
+  schema_version: "cluster-action-1.1", action: plan.action, status: "done",
+  message: `Sent. wsrep_desync is ${desync}; galera-1 is ${state}.`,
+  statements: plan.statements, sent: plan.statements, not_sent: [], error: null,
+  after: {
+    member: { ...plan.expect.member, state }, local: { ...plan.expect.local, state },
+    primary: null, component: "Primary", topology: null, desync, local_state: state,
+    cs_present: false, cs_metadata_server_uuid: null,
+  },
+  undo: plan.undo, next: null, audit_id: null, states: ["done"],
+  effect: [["wsrep_desync", beforeDesync, desync], ["State", beforeState, state]],
+  checks: plan.checks, session_guard: null,
+});
+GUIDE_MOCKS.set("galera-node-actions", () => {
+  let desynced = false;
+  return {
+    ...groupMocks(),
+    "/api/profiles/list": g4ProfilesList,
+    "/api/connect": g4Connect,
+    "/api/live/cluster": () => ok({ ...(desynced ? g4Donor : g4Healthy),
+      connection_group: { name: "galera", read: [], suggestions: [], join: [] } }),
+    "/api/live/cluster/peers": () => ok(g4PeersAnswer()),
+    "/api/live/cluster/window": () => ok(g4WindowOk),
+    "/api/live/cluster/plan": (body) => ok(body.action === "resync_node" ? g4PlanResync : g4PlanDesync),
+    "/api/live/cluster/action": (body) => {
+      if (body.plan?.action === "resync_node") {
+        desynced = false;
+        return { status: 200, body: g4ActionResult(g4PlanResync, "OFF", "Synced", "ON", "Donor/Desynced"), delay: 900 };
+      }
+      desynced = true;
+      return { status: 200, body: g4ActionResult(g4PlanDesync, "ON", "Donor/Desynced", "OFF", "Synced"), delay: 900 };
+    },
+  };
+});
+/** Open the galera Group connection from the picker, then Cluster. */
+async function g4OpenGaleraCluster(h, rec) {
+  const { page } = h;
+  await page.click('.main-nav button[data-place="query"]');
+  await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
+  await openConnectionPicker(page);
+  await page.waitForSelector('.picker-panel .group-connection-row[data-group="galera"]', { visible: true });
+  await rec.caption("Open group connection galera");
+  await page.click('button[aria-label="Open group connection galera"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection galera · 3 servers"));
+  await rec.caption("");
+  await rec.restart();
+  await rec.hold(1200);
+  await rec.caption("Cluster");
+  await openPlace(h, "cluster");
+  const view = '.server-view[data-view="cluster"]';
+  await page.waitForSelector(`${view} .cluster-topology`, { visible: true, timeout: 15000 });
+  await page.waitForSelector(`${view} .cluster-peers`, { visible: true, timeout: 15000 });
+  await page.waitForSelector(`${view} .cluster-window`, { visible: true, timeout: 15000 });
+  await rec.caption("");
+  return view;
+}
+GUIDES.push(
+  ["galera-inspect", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/cluster.css", "apps/workspace/src/clusterApi.ts"], async (h, rec) => {
+    const { page } = h;
+    const view = await g4OpenGaleraCluster(h, rec);
+    // Step 2: the findings (galera-2 desynced, flow control superseded by the
+    // window, the configuration finding), then the Nodes tab.
+    await rec.caption("Findings");
+    await page.evaluate((sel) => document.querySelector(sel)?.scrollIntoView({ block: "start" }), `${view} .cluster-findings`);
+    await rec.hold(3000);
+    await rec.caption("Nodes");
+    await clickText(page, `${view} .segmented button`, "Nodes");
+    await page.waitForSelector(`${view} tbody tr[data-row-key^="node:"]`, { visible: true });
+    await rec.hold(1600);
+    await rec.caption("select galera-2");
+    await h.select(`${view} tr[data-row-key="${g4m2.key}"]`);
+    await rec.hold(2400);
+    await rec.caption("Back");
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector.is-detail .detail-back")]
+      .find((b) => b.getClientRects().length > 0)?.click());
+    await page.waitForFunction(() => ![...document.querySelectorAll(".view-inspector.is-detail")]
+      .some((e) => e.getClientRects().length > 0));
+    // Step 3: the connected node's health window and its estimate.
+    await rec.caption("Topology");
+    await clickText(page, `${view} .segmented button`, "Topology");
+    await page.waitForSelector(`${view} .cluster-topology`, { visible: true });
+    await rec.caption("Last 5 s");
+    await page.evaluate((sel) => document.querySelector(sel)?.scrollIntoView({ block: "center" }), `${view} .cluster-window`);
+    await rec.hold(3000);
+    await rec.caption("How this is estimated");
+    await page.evaluate((sel) => document.querySelector(sel)?.click(), `${view} .cluster-window-ist .cluster-finding-toggle`);
+    await page.waitForFunction((sel) => document.querySelector(`${sel} .cluster-window-ist-detail`)?.hidden === false, {}, view);
+    await rec.hold(3000);
+    await rec.caption("");
+    // Step 4: the configuration finding's details show the setting behind it.
+    await rec.caption("Details");
+    await page.evaluate((sel) => {
+      const li = [...document.querySelectorAll(`${sel} .cluster-findings li`)]
+        .find((e) => !e.closest(".cluster-window, .cluster-peer-findings") && e.querySelector(".cluster-finding-setting"));
+      li?.scrollIntoView({ block: "center" });
+      li?.querySelector(".cluster-finding-toggle")?.click();
+    }, view);
+    await rec.hold(2800);
+    // Step 5: Cluster's own Refresh reads the nodes and measures again.
+    await rec.caption("Refresh");
+    await h.refresh();
+    await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+    await page.waitForSelector(`${view} .cluster-window`, { visible: true });
+    await rec.caption("");
+    await rec.hold(2000);
+  }],
+  ["galera-node-actions", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/ActionReview.tsx", "apps/workspace/src/cluster.css", "apps/workspace/src/clusterApi.ts"], async (h, rec) => {
+    const { page } = h;
+    const view = await g4OpenGaleraCluster(h, rec);
+    // Step 1: select the connected node on Topology to open its inspector.
+    await rec.caption("select galera-1");
+    await h.select(`${view} .cluster-card[data-row-key="${g4m1.key}"]`);
+    await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+      .some((b) => b.textContent.trim() === "Desync this node…"));
+    await page.evaluate(() => document.querySelector(".view-inspector .review-actions")?.scrollIntoView({ block: "center" }));
+    await rec.hold(1200);
+    // Step 2: Desync this node…, the review sheet's exact statement, confirm.
+    await rec.caption("Desync this node…");
+    await clickText(page, ".view-inspector .review-actions > button", "Desync this node…");
+    await page.waitForSelector("dialog.action-review[open]", { visible: true });
+    await page.waitForFunction(() => /SET GLOBAL wsrep_desync = ON/.test(document.querySelector("dialog.action-review")?.textContent || ""));
+    await rec.caption("");
+    await rec.hold(3200);
+    await rec.caption("Desync this node");
+    await clickText(page, "dialog.action-review[open] .sheet-buttons button", "Desync this node");
+    await page.waitForSelector("dialog.action-review[open] .action-outcome", { visible: true, timeout: 15000 });
+    await rec.caption("");
+    await rec.hold(2800);
+    await clickText(page, "dialog.action-review[open] .sheet-buttons button", "Close");
+    await page.waitForFunction(() => !document.querySelector("dialog.action-review[open]"));
+    // The follow-up read shows the node Donor/Desynced; the peers read again.
+    await page.waitForFunction((sel) => /Donor\/Desynced/.test(document.querySelector(sel)?.textContent || ""), { timeout: 15000 }, view);
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector.is-detail .detail-back")]
+      .find((b) => b.getClientRects().length > 0)?.click());
+    await page.waitForFunction(() => ![...document.querySelectorAll(".view-inspector.is-detail")]
+      .some((e) => e.getClientRects().length > 0));
+    await page.waitForSelector(`${view} .cluster-peers`, { visible: true, timeout: 15000 });
+    await page.waitForFunction((sel) => /Donor\/Desynced/.test(
+      document.querySelector(`${sel} .cluster-card[data-row-key] .cluster-mark`)?.textContent || ""), {}, view);
+    await rec.hold(2400);
+    // Step 3: Resync this node…, review, confirm, the node is Synced again.
+    await h.select(`${view} .cluster-card[data-row-key="${g4m1.key}"]`);
+    await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+      .some((b) => b.textContent.trim() === "Resync this node…"));
+    await page.evaluate(() => document.querySelector(".view-inspector .review-actions")?.scrollIntoView({ block: "center" }));
+    await rec.caption("Resync this node…");
+    await clickText(page, ".view-inspector .review-actions > button", "Resync this node…");
+    await page.waitForSelector("dialog.action-review[open]", { visible: true });
+    await page.waitForFunction(() => /SET GLOBAL wsrep_desync = OFF/.test(document.querySelector("dialog.action-review")?.textContent || ""));
+    await rec.caption("");
+    await rec.hold(3200);
+    await rec.caption("Resync this node");
+    await clickText(page, "dialog.action-review[open] .sheet-buttons button", "Resync this node");
+    await page.waitForSelector("dialog.action-review[open] .action-outcome", { visible: true, timeout: 15000 });
+    await rec.caption("");
+    await rec.hold(2800);
+    await clickText(page, "dialog.action-review[open] .sheet-buttons button", "Close");
+    await page.waitForFunction(() => !document.querySelector("dialog.action-review[open]"));
+    await page.waitForFunction((sel) => /Synced/.test(document.querySelector(sel)?.textContent || ""), { timeout: 15000 }, view);
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector.is-detail .detail-back")]
+      .find((b) => b.getClientRects().length > 0)?.click());
+    await page.waitForFunction(() => ![...document.querySelectorAll(".view-inspector.is-detail")]
+      .some((e) => e.getClientRects().length > 0));
+    await page.waitForFunction((sel) => [...document.querySelectorAll(`${sel} .cluster-card .cluster-mark`)]
+      .some((e) => e.textContent.trim() === "Synced"), {}, view);
+    await rec.hold(2200);
+  }],
+);
 // ==== slot G4 end ====
 
 // ==== slot G5 start: Galera and PXC: recovery advisor ====
+// Recovery advisor (guide: galera-recovery): a Group connection on a MariaDB
+// Galera cluster whose component is non-Primary (the recorded fixture), so the
+// advisor is offered among the Cluster actions. The collect answer has one
+// node read over SQL, one stopped node to supply grastate.dat and
+// gvwstate.dat by paste, and one more SQL reading; the evidence answers walk
+// the report to the bootstrap recommendation, mirroring cluster.mjs's
+// recovery section (galera-recovery-1.0).
+const galeraClusterReport = await load("cluster-galera-11.8-non-primary.json");
+const GALERA_PROFILES = [
+  { ...groupBase, id: "g-1", name: "galera-1", host: "192.168.80.12", type: "development", group: "galera" },
+  { ...groupBase, id: "g-2", name: "galera-2", host: "192.168.80.13", type: "production", group: "galera" },
+  { ...groupBase, id: "g-3", name: "galera-3", host: "192.168.80.14", type: "development", group: "galera" },
+  { ...groupBase, id: "p-dev", name: "Dev MySQL", host: "dev.example", type: "development", group: "" },
+  { ...groupBase, id: "p-prod", name: "Prod MySQL", host: "prod.example", type: "production", group: "" },
+];
+const GALERA_STATE_UUID = "58fabe80-cc92-11f1-baa6-0b645d2f9239";
+const galeraEvidence = (seqno, over = {}) => ({
+  source: "sql", state_uuid: GALERA_STATE_UUID, seqno, conf_id: null,
+  safe_to_bootstrap: null, cluster_status: null, local_state: null, gcomm_uuid: null,
+  view: null, read_on: null, collected_at: "2026-10-14T16:25:27+00:00", ...over,
+});
+const galeraInstall = (over = {}) => ({
+  kind: "unknown", unit: null, os_user: null, datadir: null, state_dir: null, config: null, provenance: {}, ...over,
+});
+const galeraRecoveryNode = (id, name, over = {}) => ({
+  node: id, profile_id: id, name,
+  ssh_connection_id: null, sftp_state_dir: null, sudo: false, revision: 0,
+  sql: "failed", sql_reason: "The database connection has not been read.", ssh: "none", ssh_reason: null, limits: [],
+  running: null, running_source: null,
+  evidence: galeraEvidence(null, { source: null }), install: galeraInstall(),
+  verdict: "unknown", why: "", needs: [], ...over,
+});
+const galeraRecoveryAnswer = (over = {}) => ({
+  schema: "galera-recovery-1.0", session: "rec-1", expires_in: 600, group_name: "galera",
+  collected_at: "2026-10-14T16:25:30+00:00", mode: "show",
+  inventory_complete: false, acknowledged: false, nodes: [],
+  plan: { decision: "refuse", recommended: null, reasons: [] }, ...over,
+});
+// The acknowledgement text (galera_recovery._ACKNOWLEDGEMENT).
+const GALERA_ACK = "Confirm that no node or partition was bootstrapped separately and both quorum overrides, pc.ignore_sb and pc.ignore_quorum, remained OFF on every node since all nodes last shared a Primary view.";
+const galeraCollectReport = galeraRecoveryAnswer({
+  nodes: [
+    galeraRecoveryNode("g-1", "galera-1", { sql: "read", running: true, running_source: "sql",
+      evidence: galeraEvidence("1180") }),
+    galeraRecoveryNode("g-2", "galera-2", {
+      sql_reason: "This saved connection could not be read. Its position is unknown until it answers, or until you read its files over SSH.",
+      ssh_reason: "No SSH connection: while this server is stopped, myflames cannot read its grastate.dat or gvwstate.dat, and cannot run recovery or start commands on it. You can paste their output instead.",
+      limits: ["No database connection: myflames cannot read this node's state, position or flow control, and cannot desync, resync or bootstrap it.",
+        "No SSH connection: while this server is stopped, myflames cannot read its grastate.dat or gvwstate.dat, and cannot run recovery or start commands on it. You can paste their output instead."],
+      needs: ["Read its grastate.dat over SSH or paste it."] }),
+    galeraRecoveryNode("g-3", "galera-3", { sql: "read", running: true, running_source: "sql",
+      evidence: galeraEvidence("1200") }),
+  ],
+  plan: { decision: "refuse", recommended: null, reasons: [
+    "galera-2's position is unknown: read its files over SSH or paste them.",
+    "The inventory is not confirmed complete."] },
+});
+const galeraGrastateReport = galeraRecoveryAnswer({
+  nodes: [
+    galeraCollectReport.nodes[0],
+    galeraRecoveryNode("g-2", "galera-2", {
+      evidence: galeraEvidence("1234", { source: "grastate", safe_to_bootstrap: true }),
+      needs: ["Paste its gvwstate.dat to prove the last Primary view it saw."] }),
+    galeraCollectReport.nodes[2],
+  ],
+  plan: { decision: "refuse", recommended: null, reasons: [
+    "galera-2's last Primary view is unproven: paste its gvwstate.dat.",
+    "The inventory is not confirmed complete."] },
+});
+const galeraReadyBase = {
+  nodes: [
+    galeraRecoveryNode("g-1", "galera-1", { sql: "read", running: true, running_source: "sql",
+      evidence: galeraEvidence("1180"),
+      verdict: "behind", why: "54 sequence numbers behind the highest observed position (1234)." }),
+    galeraRecoveryNode("g-2", "galera-2", {
+      evidence: galeraEvidence("1234", { source: "grastate", safe_to_bootstrap: true, conf_id: 47 }),
+      verdict: "most_advanced", why: "This node has the highest sequence number (1234) in the shared history." }),
+    galeraRecoveryNode("g-3", "galera-3", { sql: "read", running: true, running_source: "sql",
+      evidence: galeraEvidence("1200"),
+      verdict: "behind", why: "34 sequence numbers behind the highest observed position (1234)." }),
+  ],
+  plan: { decision: "refuse", recommended: null, reasons: ["The inventory is not confirmed complete."] },
+};
+const galeraComparedReport = galeraRecoveryAnswer(galeraReadyBase);
+const galeraReadyReport = galeraRecoveryAnswer({
+  ...galeraReadyBase,
+  inventory_complete: true,
+  plan: { decision: "bootstrap", recommended: "galera-2", reasons: [
+    `galera-2 has the highest sequence number (1234) in the shared history ${GALERA_STATE_UUID}. Every supplied node has a reconciled position and none reports Primary; matching state UUIDs alone do not exclude histories split by separate bootstraps or quorum overrides.`,
+    "Include every cluster node, including unreachable nodes, and refresh all evidence before acting. This advice cannot verify omitted nodes or changes after collection."],
+    requires_ack: "no_separate_bootstrap", acknowledgement: GALERA_ACK },
+});
+const GALERA_COMMANDS = { schema: "galera-recovery-1.0", session: "rec-1", node: "g-2",
+  commands: [
+    { id: "recover", purpose: "Recover only this stopped instance. Capture the entire invocation's stdout/stderr and actual exit status as one identified attempt; do not reuse a shared error log.",
+      command: "mariadbd --defaults-file=/etc/database.cnf --wsrep-recover --user=dbadmin --datadir=/srv/database --wsrep-data-home-dir=/srv/provider --disable-log-error",
+      argv: ["mariadbd", "--defaults-file=/etc/database.cnf", "--wsrep-recover", "--user=dbadmin", "--datadir=/srv/database", "--wsrep-data-home-dir=/srv/provider", "--disable-log-error"],
+      sql: false, runs_on: "galera-2", writes: true, privileged: true, needs: null, runnable: true, runnable_reason: null,
+      attempt_id: "1Z-q6uO3i7ZB_8ugB-RpmQ",
+      paste_envelope: 'mariadbd --defaults-file=/etc/database.cnf --wsrep-recover --user=dbadmin --datadir=/srv/database --wsrep-data-home-dir=/srv/provider --disable-log-error; echo "myflames-attempt 1Z-q6uO3i7ZB_8ugB-RpmQ exit=$?"' },
+    { id: "bootstrap", purpose: "Bootstrap the selected stopped mariadb.service instance once using its verified helper.",
+      command: "galera_new_cluster", argv: ["galera_new_cluster"], sql: false, runs_on: "galera-2", writes: true, privileged: true, needs: null,
+      requires_ack: "no_separate_bootstrap", acknowledgement: GALERA_ACK, runnable: true, runnable_reason: null },
+    { id: "read_grastate", purpose: "Read grastate.dat from the provider directory; a running server needs a current SQL position.",
+      command: "cat -- /srv/provider/grastate.dat", argv: ["cat", "--", "/srv/provider/grastate.dat"], sql: false, runs_on: "galera-2",
+      writes: false, privileged: true, needs: null, runnable: false,
+      runnable_reason: "cat is not one of the programs myflames runs over SSH." },
+  ] };
+const GRASTATE_PASTE = [
+  "# GALERA saved state",
+  "version: 2.1",
+  `uuid:    ${GALERA_STATE_UUID}`,
+  "seqno:   1234",
+  "safe_to_bootstrap: 1",
+].join("\n");
+const GVWSTATE_PASTE = [
+  `my_uuid: ${GALERA_STATE_UUID}`,
+  "#vwbeg",
+  `view_id: 3 ${GALERA_STATE_UUID} 47`,
+  "bootstrap: 0",
+  `member: ${GALERA_STATE_UUID} 0`,
+  "member: 8c3f2a10-cc93-11f1-9c44-1a2b3c4d5e6f 0",
+  "member: a57a5d64-cc92-11f1-9569-7fa5350ac23b 0",
+  "#vwend",
+].join("\n");
+GUIDE_MOCKS.set("galera-recovery", () => ({
+  ...groupMocks(),
+  "/api/profiles/list": () => ok({ items: GALERA_PROFILES,
+    secret_store: { backend: "vault", label: "myflames encrypted vault", available: true } }),
+  "/api/connect": (body) => {
+    const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
+    if (name !== "galera") return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+    const members = GALERA_PROFILES.filter((p) => p.group === "galera");
+    const active = members.find((m) => m.id === body.active_member_profile_id) || members[0];
+    return ok({
+      version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB",
+      databases: [], schemas: [],
+      group_connection: {
+        group_name: "galera",
+        effective_safety: { type: "production", read_only: false },
+        active_member_profile_id: active.id,
+        primary_profile_id: null,
+        members: members.map((m) => ({
+          profile_id: m.id, profile_name: m.name, host: m.host, port: m.port,
+          safety: { type: m.type, read_only: false }, server_uuid: null,
+          role: null, state: null, reachable: true,
+        })),
+      },
+    });
+  },
+  "/api/live/cluster": () => ok({ ...galeraClusterReport,
+    connection_group: { name: "galera", read: [], suggestions: [], join: [] } }),
+  // The whole-cluster read on Cluster open: the other nodes are down.
+  "/api/live/cluster/peers": () => ok({
+    schema: "galera-peers-1.0", available: true, read_at: "2026-10-14T16:25:40Z", kind: "galera",
+    active_profile_id: "g-1",
+    peers: [
+      { profile_id: "g-1", profile_name: "galera-1", member_key: null, member_name: null, node_uuid: null,
+        duplicate_of: null, outcome: "skipped_active", message: "This saved connection is the connection in use; its state is in the report above.",
+        state: null, cluster_status: null, last_committed: null, metrics: null, version: null, provider_version: null, desync: null,
+        read_at: null, behind: null, incomplete: [], findings: [], notes: [] },
+      ...[["g-2", "galera-2"], ["g-3", "galera-3"]].map(([id, name]) => ({
+        profile_id: id, profile_name: name, member_key: null, member_name: null, node_uuid: null,
+        duplicate_of: null, outcome: "failed", message: "This saved connection could not be read.",
+        state: null, cluster_status: null, last_committed: null, metrics: null, version: null, provider_version: null, desync: null,
+        read_at: null, behind: null, incomplete: [], findings: [], notes: [] })),
+    ],
+    findings: [], notes: ["Each node's state read through its own saved connection."] }),
+  // The health window cannot be measured on a non-Primary component.
+  "/api/live/cluster/window": { status: 400, body: { error: "The health window could not be measured: this node is not in the Primary component." } },
+  "/api/ssh/connections/list": () => ok({ connections: [], known_hosts_file: "/tmp/known_hosts" }),
+  "/api/live/cluster/recovery/collect": () => ok(galeraCollectReport),
+  "/api/live/cluster/recovery/evidence": (body) => {
+    if (body.kind === "grastate_paste") return ok(galeraGrastateReport);
+    if (body.kind === "gvwstate_paste") return ok(galeraComparedReport);
+    if (body.kind === "inventory_complete") return ok(galeraReadyReport);
+    if (body.kind === "ack") return ok({ ...galeraReadyReport, acknowledged: true });
+    return ok(galeraReadyReport);
+  },
+  "/api/live/cluster/recovery/commands": () => ok(GALERA_COMMANDS),
+}));
+/** Set a React-controlled textarea's value as one paste. */
+async function pasteEvidenceText(page, selector, text) {
+  await page.$eval(selector, (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }, text);
+}
+GUIDES.push(
+  ["galera-recovery", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/ClusterRecovery.tsx", "apps/workspace/src/cluster.css", "apps/workspace/src/clusterApi.ts"], async (h, rec) => {
+    const { page } = h;
+    await page.click('.main-nav button[data-place="query"]');
+    await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
+    await openConnectionPicker(page);
+    await page.waitForSelector('.picker-panel .group-connection-row[data-group="galera"]', { visible: true });
+    await rec.caption("Open group connection galera");
+    await page.click('button[aria-label="Open group connection galera"]');
+    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection galera · 3 servers"));
+    await rec.caption("");
+    await rec.restart();
+    await rec.hold(1200);
+    await rec.caption("Cluster");
+    await openPlace(h, "cluster");
+    const view = '.server-view[data-view="cluster"]';
+    await page.waitForSelector(`${view} .cluster-recovery-open`, { visible: true, timeout: 15000 });
+    await rec.caption("");
+    await rec.hold(1800);
+    await rec.caption("Recovery advisor…");
+    await page.click(`${view} .cluster-recovery-open`);
+    await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes", { timeout: 15000 });
+    await rec.caption("Collect evidence");
+    await rec.hold(3000);
+    await rec.caption("galera-2: Paste… grastate.dat");
+    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button', "Paste…");
+    await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-paste textarea");
+    await pasteEvidenceText(page, "dialog.cluster-recovery[open] .cluster-recovery-paste textarea", GRASTATE_PASTE);
+    await rec.hold(1600);
+    await rec.caption("Send");
+    await clickText(page, "dialog.cluster-recovery[open] .cluster-recovery-paste button", "Send");
+    await page.waitForFunction(() => document.querySelector('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-position')?.textContent.includes("1234"));
+    await rec.hold(1500);
+    await rec.caption("galera-2: Paste… gvwstate.dat");
+    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button', "Paste…");
+    await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-paste select");
+    await page.select("dialog.cluster-recovery[open] .cluster-recovery-paste select", "gvwstate_paste");
+    await pasteEvidenceText(page, "dialog.cluster-recovery[open] .cluster-recovery-paste textarea", GVWSTATE_PASTE);
+    await rec.hold(1400);
+    await rec.caption("Send");
+    await clickText(page, "dialog.cluster-recovery[open] .cluster-recovery-paste button", "Send");
+    await page.waitForFunction(() => document.querySelector('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-verdict')?.textContent.startsWith("Most advanced"));
+    await rec.hold(1800);
+    await rec.caption("These are all the nodes of this cluster");
+    await page.click("dialog.cluster-recovery[open] .cluster-recovery-inventory input");
+    await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready", { timeout: 10000 });
+    await rec.caption("");
+    await rec.hold(3000);
+    await rec.caption("galera-2: Show commands");
+    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button', "Show commands");
+    await page.waitForSelector("dialog.cluster-recovery-chooser[open]", { timeout: 10000 });
+    await rec.hold(1800);
+    await rec.caption("Apply");
+    await page.click("dialog.cluster-recovery-chooser[open] .sheet-buttons button.primary");
+    await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands", { timeout: 10000 });
+    await page.evaluate(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-commands")?.scrollIntoView({ block: "start" }));
+    await rec.caption("");
+    await rec.hold(2600);
+    await rec.caption("acknowledge: no separate bootstrap");
+    await page.click("dialog.cluster-recovery[open] .cluster-recovery-ack input");
+    await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-ack input")?.checked === true);
+    await rec.caption("");
+    await rec.hold(1800);
+  }],
+);
 // ==== slot G5 end ====
 
 // ==== slot G6 start: server: automatic capture, Full analysis ====
+// Capture when… (guide: health-capture-when): the watch of health.mjs, one
+// calm check then a tripped one (a 47 s InnoDB row lock wait), then the
+// capture's three reads. The save and the Investigations place go to the real
+// store-backed server, as in health.mjs.
+const g6Sessions = await load("sessions-mysql-8.4.json");
+const g6Innodb = await load("innodb-mysql-8.4.json");
+const g6Locks = await load("locks-mysql-8.4.json");
+const G6_WATCH_CALM = {
+  schema_version: "watch-1.0", engine: "mysql", server_version: "8.4.11",
+  threads_running: 4,
+  longest_statement: { id: 42, seconds: 2, user: "app", db: "shop" },
+  longest_lock_wait: null,
+  read_at: "2026-10-14T16:26:05Z", reason: null, errors: {}, notes: [],
+};
+const G6_WATCH_TRIP = {
+  ...G6_WATCH_CALM,
+  longest_lock_wait: { id: 87, seconds: 47 },
+  read_at: "2026-10-14T16:26:12Z",
+};
+GUIDE_MOCKS.set("health-capture-when", () => {
+  const watchQueue = [{ ...G6_WATCH_CALM }, { ...G6_WATCH_TRIP }];
+  return {
+    "/api/live/watch": () => ok(watchQueue.shift() || G6_WATCH_CALM),
+    "/api/live/sessions": ok(g6Sessions),
+    "/api/live/innodb": ok(g6Innodb),
+    "/api/live/locks": ok(g6Locks),
+  };
+});
+// Full analysis (guide: server-full-analysis): the report replay of
+// tuning-browser.mjs, with the no-password account check a problem so the
+// grade caps at C, as its capped case does.
+const g6Report = await load("report-mysql-8.4.json");
+Object.assign(g6Report.findings.find((f) => f.id === "checks.no_password"), { status: "problem", headline: "1" });
+GUIDE_MOCKS.set("server-full-analysis", () => ({
+  "/api/live/report": ok(g6Report),
+}));
+GUIDES.push(
+  ["health-capture-when", ["apps/workspace/src/Health.tsx", "apps/workspace/src/health.css", "apps/workspace/src/Library.tsx"], async (h, rec) => {
+    const { page } = h;
+    const view = '.server-view[data-view="health"]';
+    await rec.caption("Server > Health");
+    await h.server();
+    await useDev(h, rec);
+    await refreshForConnection(h, "health");
+    await page.waitForSelector(`${view} .summary-line`, { visible: true });
+    await rec.caption("");
+    await rec.hold(1200);
+    await rec.caption("Capture when…");
+    await page.locator(`${view} button ::-p-text(Capture when…)`).click();
+    await page.waitForSelector(`${view} .capture-when-form`, { visible: true });
+    await rec.caption("");
+    await rec.hold(1600);
+    await rec.caption("tick A row lock wait older than 10 s");
+    await page.click(`${view} .capture-when-conditions .capture-when-row:nth-child(2) input[type=checkbox]`);
+    await rec.hold(900);
+    await rec.caption("check every 5 s");
+    await page.select(`${view} .capture-when-form select[aria-label="Check interval"]`, "5");
+    await rec.hold(900);
+    await rec.caption("Start");
+    await page.locator(`${view} .capture-when-form button ::-p-text(Start)`).click();
+    await page.waitForFunction((sel) => /Watching: checked [1-9]/.test(document.querySelector(sel)?.textContent || ""),
+      {}, `${view} .health-watch-status`);
+    await rec.caption("watching while Health is on screen");
+    await rec.hold(2400);
+    await rec.caption("a row lock wait of 47 s fires the capture");
+    await page.waitForFunction((sel) => /Saved capture\./.test(document.querySelector(sel)?.textContent || ""),
+      { timeout: 25000 }, `${view} .health-watch-status`);
+    await rec.caption("");
+    await rec.hold(2200);
+    await rec.caption("Open investigation");
+    await page.locator(`${view} .health-watch-status button ::-p-text(Open investigation)`).click();
+    await page.waitForSelector(".library-detail h2", { visible: true });
+    await page.waitForSelector(".library-evidence [data-evidence-id]", { visible: true });
+    assert.match(await page.$eval(".library-detail h2", (e) => e.textContent), /^Capture: row lock wait 47 s on Dev MySQL/);
+    await rec.caption("");
+    await rec.hold(3200);
+  }],
+  ["server-full-analysis", ["apps/workspace/src/Tuning.tsx", "apps/workspace/src/tuningRules.ts", "apps/workspace/src/Report.tsx",
+    "apps/workspace/src/tuning.css", "apps/workspace/src/report.css"], async (h, rec) => {
+    const { page } = h;
+    // Setup: a Health read on the connection, so the Scorecard opens with
+    // measured checks; the grade itself comes from the run recorded below.
+    await h.server();
+    await useDev(h, rec);
+    await refreshForConnection(h, "health");
+    await page.waitForSelector('.server-view[data-view="health"] .summary-line', { visible: true });
+    await rec.restart();
+    await rec.caption("Tuning");
+    await page.click('.main-nav button[data-place="tuning"]');
+    await page.waitForSelector(".server-view[data-view=tuning] .tuning", { visible: true });
+    await page.waitForFunction(() => /^\d+$/.test(document.querySelector(".tuning-score-number")?.firstChild?.textContent || ""));
+    await rec.caption("");
+    await rec.hold(2400);
+    await rec.caption("filter: Not measured");
+    await page.click('.tuning-filters .segmented button[data-value="unknown"]');
+    await page.waitForSelector('.tuning-check[data-check="no_password"]', { visible: true });
+    await rec.hold(1800);
+    await rec.caption("filter: Needs attention");
+    await page.click('.tuning-filters .segmented button[data-value="attention"]');
+    await page.waitForSelector('.tuning-check[data-check="buffer_pool"]', { visible: true });
+    await rec.hold(1200);
+    await rec.caption("select the buffer pool check");
+    await h.select('.tuning-check[data-check="buffer_pool"]');
+    await rec.caption("");
+    await rec.hold(2600);
+    await rec.caption("Full analysis");
+    await h.fullAnalysis();
+    await rec.hold(900);
+    await rec.caption("Run full analysis");
+    await page.click('.server-view[data-view=tuning] [data-action=run-analysis]');
+    await page.waitForSelector("#tuning-panel-analysis .report-look", { visible: true, timeout: 25000 });
+    await rec.caption("Look at first");
+    await rec.hold(3000);
+    await rec.caption("Export > HTML");
+    await page.click('.server-view[data-view=tuning] button[aria-label="Export the full analysis"]');
+    await page.waitForSelector('.export-menu-items [role="menuitem"][data-format="html"]', { visible: true });
+    await rec.hold(800);
+    await page.click('.export-menu-items [role="menuitem"][data-format="html"]');
+    await page.waitForFunction(() => [...document.querySelectorAll('.server-view[data-view=tuning] [role="status"]')]
+      .some((e) => /^Saved \S/.test(e.textContent || "")), { timeout: 15000 });
+    await rec.caption("");
+    await rec.hold(1600);
+    await rec.caption("the grade once the report is measured");
+    await page.click("#tuning-tab-scorecard");
+    await page.waitForFunction(() => /^Grade [A-F]$/.test(document.querySelector(".tuning-grade")?.textContent || ""));
+    await rec.caption("");
+    await rec.hold(3200);
+  }],
+);
 // ==== slot G6 end ====
 
 // ==== slot G7 start: server: upgrade check, dump and restore, Get MySQL Shell ====
+// maintenance-upgrade-dump mirrors maintenance.mjs: the lifecycle tools, the
+// MySQL Shell upgrade report (upgrade-shell-8.0.46-to-8.4.0.json), the release
+// targets, the dump plan with its review token, and the job running then done.
+// get-mysql-shell mirrors client-tools.mjs's managed Shell section: nothing
+// usable found, a download job steered by its status polls, done, and the
+// re-read client tools list naming the copy Downloaded by myflames. The
+// download job endpoints are mocked; nothing is ever downloaded.
+const g7Tools = await load("lifecycle-tools-mysql.json");
+g7Tools.default_dump_parent = "/Users/dba/maintenance";
+const g7Upgrade = await load("upgrade-shell-8.0.46-to-8.4.0.json");
+const g7Targets = await load("lifecycle-upgrade-targets-mysql-8.4.json");
+const g7DumpPlan = await load("lifecycle-plan-dump.json");
+g7DumpPlan.review_token = "review-dump";
+const g7JobRunning = await load("lifecycle-job-dump-running.json");
+const g7JobDone = await load("lifecycle-job-dump-done.json");
+const g7Job = (base, extraFields = {}) => ({ ...structuredClone(base), id: "job-1",
+  started_on: { host: "dev.example", port: 3306 }, owner_match: "endpoint", ...extraFields });
+GUIDE_MOCKS.set("maintenance-upgrade-dump", () => {
+  let statusPolls = 0;
+  return {
+    "/api/lifecycle/tools": ok(g7Tools),
+    "/api/lifecycle/jobs": ok({ schema_version: "lifecycle-jobs-1.0", jobs: [], scope_denied: false }),
+    "/api/lifecycle/upgrade-targets": { ...ok(g7Targets), delay: 50 },
+    "/api/lifecycle/upgrade-check": { ...ok(g7Upgrade), delay: 400 },
+    "/api/files/local/list": (body) => ok({ path: body.path || "/Users/dba", home: "/Users/dba", entries: [], transfers: false }),
+    "/api/files/local/reveal": (body) => ok({ revealed: body.path }),
+    // The plan answers the request: a Whole instance dump (no schemas) reads
+    // as --all-databases, as lifecycle.py's _dump_args builds it.
+    "/api/lifecycle/prepare": (body) => {
+      const plan = structuredClone(g7DumpPlan);
+      if (!body.schemas?.length) {
+        plan.request = { ...plan.request, directory: body.directory, schemas: [], tables: [] };
+        plan.target = body.directory;
+        plan.commands = ["mysqldump --defaults-file=<0600 file> --single-transaction --quick --routines --events --triggers --hex-blob --add-drop-table --set-gtid-purged=OFF --all-databases > " + body.directory + "/dump.sql"];
+      }
+      return { ...ok(plan), delay: 300 };
+    },
+    "/api/lifecycle/start": { ...ok(g7Job(g7JobRunning)), delay: 200 },
+    // Two running polls (25%), then the done snapshot with its verification.
+    "/api/lifecycle/status": () => {
+      statusPolls += 1;
+      return ok(statusPolls < 3
+        ? g7Job(g7JobRunning, { elapsed_s: 20 + statusPolls * 30 })
+        : g7Job(g7JobDone, { elapsed_s: 91 }));
+    },
+    "/api/lifecycle/cancel": ok(g7Job(g7JobRunning, { state: "cancelled" })),
+  };
+});
+const G7_PINNED = { version: "9.7.0", size: 157547585, license: "GPL-2.0-only WITH Universal-FOSS-exception-1.0",
+  license_url: "https://www.mysql.com/about/legal/licensing/oem/", downloads_url: "https://dev.mysql.com/downloads/shell/9.7.html" };
+const G7_INSTALLED = { path: "/Users/dba/Library/Application Support/myflames/tools/mysqlsh/bin/mysqlsh", version: "9.7.0",
+  origin: "managed", origin_label: "Downloaded by myflames" };
+GUIDE_MOCKS.set("get-mysql-shell", () => {
+  let job = null;
+  let polls = 0;
+  const snapshot = () => ok({ schema_version: "managed-shell-status-1.0", supported: true, unsupported_reason: null,
+    platform: "darwin-arm64", pinned: G7_PINNED, installed: job?.state === "done" ? G7_INSTALLED : null, job });
+  // The status poll advances the mocked job: 12%, 33%, 58%, 81%, then the
+  // checksum step (four polls) and the install step (three), then done. No
+  // bytes are ever downloaded.
+  const advance = () => {
+    if (!job) return;
+    if (job.state === "downloading") {
+      polls += 1;
+      if (polls >= 6) { job = { ...job, state: "verifying" }; polls = 0; }
+      else job = { ...job, received: Math.round((G7_PINNED.size * [0, 12, 33, 58, 81][Math.min(polls, 4)]) / 100), elapsed_s: 0.4 * polls };
+    } else if (job.state === "verifying") {
+      polls += 1;
+      if (polls >= 4) { job = { ...job, state: "installing" }; polls = 0; }
+    } else if (job.state === "installing") {
+      polls += 1;
+      if (polls >= 3) { job = { ...job, state: "done" }; polls = 0; }
+    }
+  };
+  return {
+    // Nothing usable on this computer: no installations, no shells.
+    "/api/client/tools": () => ok({ schema_version: "client-tools-1.0", installations: [], skipped: [],
+      shells: job?.state === "done" ? [G7_INSTALLED] : [],
+      choice: { mysql: { path: null, installation: null, error: null }, mariadb: { path: null, installation: null, error: null } } }),
+    "/api/client/shell/status": () => { advance(); return snapshot(); },
+    "/api/client/shell/install": () => {
+      if (!job || !["downloading", "verifying", "installing"].includes(job.state)) {
+        job = { id: "0".repeat(31) + "1", state: "downloading", version: "9.7.0", received: 0,
+          total: G7_PINNED.size, elapsed_s: 0.2, error: null, cleaning: false };
+        polls = 0;
+      }
+      return snapshot();
+    },
+    "/api/client/shell/cancel": () => { if (job) job = { ...job, state: "cancelled" }; return snapshot(); },
+  };
+});
+/** Set the Maintenance form field whose label is *label* to *value*. */
+async function g7Field(page, view, label, value) {
+  const handle = await page.waitForSelector(`${view} .ops-field label ::-p-text(${label}), ${view} label.ops-field ::-p-text(${label}), ${view} .form-row > label ::-p-text(${label})`);
+  const input = await handle.evaluateHandle((span) => span.closest("label").control || span.closest("label").querySelector("input"));
+  await input.click({ count: 3 });
+  await page.keyboard.press("Backspace");
+  if (value) await input.type(value, { delay: 30 });
+  await handle.dispose();
+  await input.dispose();
+}
+GUIDES.push(
+  ["maintenance-upgrade-dump", ["apps/workspace/src/Maintenance.tsx", "apps/workspace/src/OpsShared.tsx", "apps/workspace/src/ops.css", "apps/workspace/src/opsApi.ts"], async (h, rec) => {
+    const { page } = h;
+    const view = '.server-view[data-view="maintenance"]';
+    const sheet = "dialog.ops-confirm[open]";
+    await rec.caption("Server > Maintenance");
+    await h.server();
+    await useDev(h, rec);
+    await h.view("maintenance");
+    await page.waitForSelector(`${view} [data-row-key^="tool:"]`, { visible: true });
+    await rec.restart();
+    await rec.caption("Tools on this computer");
+    await rec.hold(2800);
+    await rec.caption("Upgrade check");
+    await clickText(page, `${view} .segmented button`, "Upgrade check");
+    await page.waitForSelector(`${view} select[aria-label="Target version"]`);
+    await rec.hold(1200);
+    await rec.caption("Target version: Other version…");
+    await page.select(`${view} select[aria-label="Target version"]`, "custom");
+    await rec.caption("Exact version: 8.4.0");
+    await g7Field(page, view, "Exact version", "8.4.0");
+    await rec.hold(900);
+    await rec.caption("Check upgrade");
+    await clickText(page, `${view} .ops-actions button`, "Check upgrade");
+    await page.waitForSelector(`${view} [data-row-key^="finding:"]`, { timeout: 15000 });
+    await rec.caption("");
+    await rec.hold(3000);
+    await rec.caption("select the first finding");
+    await h.select(`${view} [data-row-key="finding:0"]`);
+    await rec.hold(2200);
+    // The finding opens its detail page; go back before switching section.
+    if (await page.$(`${view} .detail-back`)) await page.click(`${view} .detail-back`);
+    await page.evaluate(() => window.scrollTo({ top: 0, left: 0, behavior: "instant" }));
+    await page.waitForFunction((v) => [...document.querySelectorAll(`${v} .segmented button`)]
+      .some((b) => b.textContent.trim() === "Dump" && b.getClientRects().length), {}, view);
+    await rec.caption("Dump");
+    await clickText(page, `${view} .segmented button`, "Dump");
+    await page.waitForFunction((v) => !!document.querySelector(`${v} .ops-folder-input input`)?.value, {}, view);
+    await rec.hold(1000);
+    await rec.caption("Scope: Whole instance; the output folder");
+    await page.click(`${view} .ops-folder-input input`, { count: 3 });
+    await page.keyboard.type("/Users/dba/maintenance/backup", { delay: 12 });
+    await rec.hold(1200);
+    await rec.caption("Start dump…");
+    await page.$eval(`${view} .ops-actions button`, (e) => e.scrollIntoView({ block: "center" }));
+    await clickText(page, `${view} .ops-actions button`, "Start dump");
+    await page.waitForSelector(sheet);
+    await page.waitForFunction((s) => /mysqldump /.test(document.querySelector(`${s} .ops-commands code`)?.textContent || ""), {}, sheet);
+    await rec.caption("the reviewed command");
+    await rec.hold(3800);
+    await rec.caption("confirm");
+    await page.click(`${sheet} .sheet-actions button:last-of-type`);
+    await page.waitForSelector(`${view} .ops-job[data-job=job-1][data-state=running]`, { timeout: 10000 });
+    await rec.caption("the job's progress");
+    await rec.hold(2000);
+    await page.waitForSelector(`${view} .ops-job[data-job=job-1][data-state=done]`, { timeout: 15000 });
+    await rec.caption("Completed; the folder was opened");
+    await rec.hold(2800);
+    await rec.caption("");
+  }],
+  ["get-mysql-shell", ["apps/workspace/src/ClientTools.tsx", "apps/workspace/src/clientToolsApi.ts", "apps/workspace/src/clientToolsText.ts", "apps/workspace/src/client-missing.css", "apps/workspace/src/SettingsPage.tsx"], async (h, rec) => {
+    const { page } = h;
+    const dialog = "dialog.client-tools-dialog";
+    const shellSection = `${dialog} [data-shell-section]`;
+    await rec.restart();
+    await rec.hold(1000);
+    await rec.caption("⌘,");
+    await press(page, "Meta", ",");
+    await page.waitForSelector(".settings-page .source-item", { visible: true });
+    await rec.hold(1200);
+    await rec.caption("Client tools");
+    await page.locator(".settings-page .source-item ::-p-text(Client tools)").click();
+    await page.waitForFunction(() => [...document.querySelectorAll(".settings-panel button")]
+      .some((b) => b.textContent.trim() === "Client tools…" && b.getClientRects().length));
+    await rec.hold(1000);
+    await rec.caption("Client tools…");
+    await clickButton(page, "Client tools…", ".settings-panel ");
+    await page.waitForSelector(`${dialog}[open]`);
+    await page.waitForSelector(`${shellSection} .managed-shell-actions .action-button`);
+    await page.$eval(shellSection, (e) => {
+      const d = e.closest("dialog");
+      if (d) d.scrollTop = Math.max(0, e.offsetTop - 120);
+    });
+    await rec.caption("");
+    await rec.hold(3000);
+    await rec.caption("Get MySQL Shell");
+    await clickButton(page, "Get MySQL Shell", `${shellSection} `);
+    await page.waitForSelector(`${shellSection} progress`);
+    await page.waitForFunction(() => /from Oracle: 33%/.test(document.querySelector("[data-shell-section]")?.textContent || ""), { timeout: 10000 });
+    await rec.caption("downloading; Stop cancels");
+    await rec.hold(1200);
+    await page.waitForFunction(() => /Checking the SHA-256 checksum/.test(document.querySelector("[data-shell-section]")?.textContent || ""), { timeout: 10000 });
+    await rec.caption("checksum and archive verified");
+    await rec.hold(1800);
+    await page.waitForFunction(() => /MySQL Shell 9\.7\.0 is ready\./.test(document.querySelector("[data-shell-section]")?.textContent || ""), { timeout: 10000 });
+    await rec.caption("MySQL Shell 9.7.0 is ready.");
+    await rec.hold(2600);
+    // The install re-read the tools list: the copy shows under Found on this computer.
+    await page.$eval(`${dialog} .client-tools-shells`, (e) => e.scrollIntoView({ block: "center" })).catch(() => {});
+    await rec.hold(2000);
+    await rec.caption("close the dialog");
+    await page.click(`${dialog} button[aria-label="Close dialog"]`);
+    await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog"));
+    await rec.caption("");
+    await rec.hold(1200);
+  }],
+);
 // ==== slot G7 end ====
 
 // ==== slot G8 start: plans and files: hidden literals report, schema version, file transfer ====
+
+// Schema versions (guide: schema-version-save): the saved version of the shop
+// database on Dev MySQL, built by the Python package (validate_snapshot and
+// version_summary), so counts, checksum and coverage are real.
+let g8SchemaMade = null;
+const g8SchemaFixtures = () => {
+  if (!g8SchemaMade) {
+    g8SchemaMade = JSON.parse(execFileSync(process.env.PYTHON || "python3", ["-c", `
+import json
+from myflames import schema_versions as sv
+
+def table(name, ddl, cols):
+    return {'type': 'table', 'name': name, 'ddl': ddl,
+            'columns': {c: [None, None] for c in cols}}
+
+snap = {
+    'schema_version': 'schema-snapshot-1.0',
+    'taken_at': '2026-10-14T16:26:00Z',
+    'database': 'shop',
+    'server': {'engine': 'mysql', 'flavor': 'mysql', 'server_product': 'MySQL',
+               'server_version': '8.4.11', 'hostname': 'dev.example', 'host': 'dev.example',
+               'port': 3306, 'lower_case_table_names': '0'},
+    'connection': {'profile_name': 'Dev MySQL'},
+    'coverage': {kind: {'state': 'complete', 'reason': ''} for kind in ('tables', 'routines', 'triggers', 'events')},
+    'objects': [
+        {'type': 'database', 'name': 'shop', 'ddl': 'CREATE DATABASE shop DEFAULT CHARACTER SET utf8mb4'},
+        table('customers', """CREATE TABLE customers (
+  id bigint unsigned NOT NULL AUTO_INCREMENT,
+  name varchar(100) NOT NULL,
+  email varchar(255) DEFAULT NULL,
+  PRIMARY KEY (id)
+) ENGINE=InnoDB""", ['id', 'name', 'email']),
+        table('orders', """CREATE TABLE orders (
+  id bigint unsigned NOT NULL AUTO_INCREMENT,
+  customer_id bigint unsigned NOT NULL,
+  status varchar(20) NOT NULL,
+  total decimal(10,2) NOT NULL,
+  created_at datetime NOT NULL,
+  PRIMARY KEY (id),
+  KEY customer_id (customer_id)
+) ENGINE=InnoDB""", ['id', 'customer_id', 'status', 'total', 'created_at']),
+        table('order_items', """CREATE TABLE order_items (
+  order_id bigint unsigned NOT NULL,
+  product_id bigint unsigned NOT NULL,
+  quantity int NOT NULL,
+  price decimal(10,2) NOT NULL,
+  PRIMARY KEY (order_id, product_id)
+) ENGINE=InnoDB""", ['order_id', 'product_id', 'quantity', 'price']),
+        table('products', """CREATE TABLE products (
+  id bigint unsigned NOT NULL AUTO_INCREMENT,
+  name varchar(100) NOT NULL,
+  price decimal(10,2) NOT NULL,
+  PRIMARY KEY (id)
+) ENGINE=InnoDB""", ['id', 'name', 'price']),
+    ],
+    'notes': [],
+}
+snap = sv.validate_snapshot(snap)
+item = {'id': 'b' * 32, 'saved_at': '2026-10-14T16:26:00Z', 'source_key': sv.source_key(snap),
+        'number': 1, 'name': 'release 42', 'note': ''}
+item.update(sv.version_summary(snap))
+print(json.dumps({'item': item, 'snapshot': snap}))
+`], { cwd: root, maxBuffer: 64 * 1024 * 1024 }).toString());
+  }
+  return g8SchemaMade;
+};
+
+GUIDE_MOCKS.set("schema-version-save", () => {
+  let saved = [];
+  return {
+    "/api/schema-versions/list": () => ok({ schema_version: "schema-version-list-1.0", items: saved }),
+    "/api/schema-versions/save": (body) => {
+      const made = g8SchemaFixtures();
+      const item = { ...made.item, database: body.database, name: body.name || made.item.name, note: body.note || "" };
+      saved = [item];
+      return { ...ok(item), delay: 400 };
+    },
+    "/api/schema-versions/get": (body) => {
+      const found = saved.find((v) => v.id === body.id) || saved[0];
+      return ok({ ...found, snapshot: g8SchemaFixtures().snapshot });
+    },
+  };
+});
+
+// File transfer (guide: file-transfer): every SFTP endpoint is mocked (the
+// listing trees, the host-key scan and trust, the download job and its
+// progress), as files-browser.mjs keeps its in-memory backend. The download
+// lands mysql-error.log in This computer when the job finishes.
+const G8_T = Math.floor(Date.parse(CLOCK) / 1000);
+const g8Dir = (name, mtime = G8_T - 86400) => ({ name, kind: "dir", is_dir: true, size: 4096, mtime, mode: 0o40755 });
+const g8File = (name, size, mtime = G8_T - 3600) => ({ name, kind: "file", is_dir: false, size, mtime, mode: 0o100644 });
+const G8_ERROR_LOG = 96 * 1024 * 1024;
+
+GUIDE_MOCKS.set("file-transfer", () => {
+  let saved = null;
+  let trusted = false;
+  let landed = false;
+  let job = null;
+  const steps = [
+    { state: "running", phase: "transferring", started_at: CLOCK, bytes_done: 24 * 1024 * 1024, rate_bps: 12 * 1024 * 1024, eta_s: 6 },
+    { state: "running", phase: "transferring", bytes_done: 65 * 1024 * 1024, rate_bps: 12 * 1024 * 1024, eta_s: 3 },
+    { state: "finished", phase: null, bytes_done: G8_ERROR_LOG, files_done: 1, rate_bps: 0, eta_s: null, finished_at: CLOCK,
+      items: [{ source: "/home/dba/mysql-error.log", target: "/Users/lab/mysql-error.log", bytes: G8_ERROR_LOG, done: G8_ERROR_LOG, state: "finished", error: null }] },
+  ];
+  return {
+    "/api/ssh/connections/list": () => ok({ connections: saved ? [saved] : [], known_hosts_file: "/Users/lab/.myflames/known_hosts" }),
+    "/api/ssh/hosts": ok({ hosts: [], ssh_found: true, message: "" }),
+    "/api/ssh/keys": ok({ keys: [] }),
+    "/api/ssh/connections/test": () => ({ ...ok({ ok: true, home: "/home/dba", elapsed_ms: 240 }), delay: 300 }),
+    "/api/ssh/connections/save": (body) => {
+      saved = { id: "ssh-1", key_path: "", remote_dir: "", local_dir: "", has_secret: false, updated: CLOCK, ...body.connection };
+      return ok({ connection: saved });
+    },
+    "/api/ssh/hostkey/scan": () => ({ ...ok({ host: "dev.example", token: "hk-1", warning: null,
+      keys: [{ type: "ssh-ed25519", bits: 256, fingerprint: "SHA256:2o7Kk9Qz1Y0yYd2o8Jt3y5c0m8s1vN6p0r4x7a2b9c1d" }] }), delay: 300 }),
+    "/api/ssh/hostkey/trust": () => { trusted = true; return ok({ trusted: true, host: "dev.example" }); },
+    "/api/files/remote/list": () => trusted
+      ? ok({ path: "/home/dba", home: "/home/dba", entries: [
+          g8Dir("backups"), g8Dir("logs"), g8File("my.cnf", 1820, G8_T - 7200),
+          g8File("mysql-error.log", G8_ERROR_LOG, G8_T - 60), g8File("slow-queries.log", 12 * 1024 * 1024, G8_T - 1800)] })
+      : { status: 400, body: { error: "dev.example is not a trusted host yet.", code: "host_key_unknown" } },
+    "/api/files/local/list": () => ok({ path: "/Users/lab", home: "/Users/lab", transfers: true, entries: [
+      g8Dir("Desktop"), g8Dir("Documents"), g8Dir("Downloads"),
+      ...(landed ? [g8File("mysql-error.log", G8_ERROR_LOG, G8_T)] : []),
+      g8File("notes.txt", 2048, G8_T - 86400)] }),
+    "/api/files/download": (body) => {
+      job = { id: "job-1", ssh: body.ssh, ssh_name: saved?.name || "dba@dev.example", direction: "download",
+        state: "queued", phase: null, on_exists: body.on_exists, target_dir: body.local_dir, sources: body.remote_paths,
+        files_total: 1, files_done: 0, files_skipped: 0, files_failed: 0, bytes_total: G8_ERROR_LOG, bytes_done: 0,
+        rate_bps: 0, eta_s: null, started_at: null, finished_at: null, error: null, error_code: null, current: null,
+        items: [{ source: body.remote_paths[0], target: `${body.local_dir}/mysql-error.log`, bytes: G8_ERROR_LOG, done: 0, state: "queued", error: null }],
+        items_more: 0, failed_items: [] };
+      return ok({ job: structuredClone(job) });
+    },
+    "/api/files/jobs": () => {
+      if (job && steps.length) {
+        Object.assign(job, steps.shift());
+        if (job.state === "finished") landed = true;
+      }
+      return ok({ jobs: job ? [structuredClone(job)] : [] });
+    },
+  };
+});
+
+GUIDES.push(
+  ["report-hide-literals", ["apps/workspace/src/PlanScreen.tsx", "apps/workspace/src/perf.css", "apps/workspace/src/planDisplay.ts"], async (h, rec) => {
+    const { page } = h;
+    await openSamplePlan(h);
+    await rec.restart();
+    await rec.hold(1500);
+    await rec.caption("Export in the plan header");
+    await page.click('button[aria-label="Export plan"]');
+    await page.waitForSelector('.export-menu [data-option="hide-literals"]', { visible: true });
+    await page.waitForFunction(() => document.querySelector('.export-menu [data-option="hide-literals"]')?.getAttribute("aria-checked") === "true");
+    await rec.caption("Hide literal values: on");
+    await rec.hold(2500);
+    await rec.caption("choose HTML report");
+    await clickButton(page, "HTML report", ".export-menu-items ");
+    await page.waitForFunction(() => /Saved sample-plan-report\.html/.test(document.querySelector(".plan-export-status")?.textContent || ""), { timeout: 20000 });
+    const files = await fs.readdir(h.downloads);
+    const report = files.find((f) => f.endsWith("-report.html"));
+    assert.ok(report, "the report was downloaded");
+    const html = await fs.readFile(path.join(h.downloads, report), "utf8");
+    assert.ok(html.includes("limit ?"), "literals are hidden in the exported report");
+    assert.ok(!html.includes("limit 20"), "no literal values in the exported report");
+    // The export menu stays open while the report builds; close it for the final frame.
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".export-menu [data-option]"));
+    await rec.caption("Saved sample-plan-report.html");
+    await rec.hold(3000);
+    await rec.caption("");
+  }],
+  ["schema-version-save", ["apps/workspace/src/SchemaVersions.tsx", "apps/workspace/src/schema-versions.css", "apps/workspace/src/schemaVersionsApi.ts"], async (h, rec) => {
+    const { page } = h;
+    await page.click('.main-nav button[data-place="schema"]');
+    await page.waitForSelector(".schema-versions-view .view-empty", { visible: true });
+    await chooseConnection(h.page, h.seeded["Dev MySQL"]);
+    await page.waitForSelector('.schema-database-filter select option[value="shop"]', { timeout: 10000 });
+    await rec.restart();
+    await rec.hold(1500);
+    await rec.caption("Save version…");
+    await clickButton(page, "Save version…", ".schema-versions-view ");
+    await page.waitForSelector("dialog[open] select#schema-save-database", { visible: true });
+    await rec.hold(1500);
+    await rec.caption("Database: shop");
+    await page.select("dialog[open] select#schema-save-database", "shop");
+    await rec.hold(800);
+    await rec.caption("name: release 42");
+    await page.click("dialog[open] #schema-save-name");
+    await page.keyboard.type("release 42", { delay: 60 });
+    await rec.hold(1200);
+    await rec.caption("click Save version");
+    await clickButton(page, "Save version", "dialog[open] .sheet-actions ");
+    await page.waitForFunction(() => !document.querySelector("dialog[open]"), { timeout: 15000 });
+    await page.waitForSelector(".schema-versions-view tbody tr", { visible: true });
+    await page.waitForFunction(() => /Saved version 1 of shop/.test(document.querySelector(".schema-versions-line")?.textContent || ""), { timeout: 15000 });
+    await page.waitForSelector(".view-inspector .schema-inspector-actions", { visible: true, timeout: 10000 });
+    await rec.caption("");
+    await rec.hold(3500);
+  }],
+  ["file-transfer", ["apps/workspace/src/FilesPlace.tsx", "apps/workspace/src/SshConnections.tsx", "apps/workspace/src/FileBrowser.tsx",
+    "apps/workspace/src/FilePane.tsx", "apps/workspace/src/Transfers.tsx", "apps/workspace/src/filesApi.ts",
+    "apps/workspace/src/files-place.css", "apps/workspace/src/files.css"], async (h, rec) => {
+    const { page } = h;
+    await rec.caption("File transfer");
+    await page.click('.main-nav button[data-place="files"]');
+    await page.waitForFunction(() => /No SSH connections/.test(document.querySelector(".files-place")?.textContent || ""));
+    await rec.restart();
+    await rec.hold(1500);
+    await rec.caption("New SSH connection");
+    await clickButton(page, "New SSH connection", ".files-place ");
+    await page.waitForSelector("dialog.ssh-sheet[open]", { visible: true });
+    await rec.hold(1200);
+    await rec.caption("Start from: Dev MySQL");
+    await page.select("dialog.ssh-sheet #ssh-conn-start", `profile:${h.seeded["Dev MySQL"]}`);
+    await rec.hold(1000);
+    await rec.caption("User: dba");
+    await page.click("dialog.ssh-sheet #ssh-conn-user");
+    await page.keyboard.type("dba", { delay: 90 });
+    await rec.hold(1000);
+    await rec.caption("Authentication: SSH agent or keys");
+    await rec.hold(1200);
+    await rec.caption("Test connection");
+    await page.click("dialog.ssh-sheet .ssh-test-button");
+    await page.waitForFunction(() => /Connected in/.test(document.querySelector("dialog.ssh-sheet .ssh-sheet-status")?.textContent || ""), { timeout: 10000 });
+    await rec.hold(1500);
+    await rec.caption("Save");
+    await page.click("dialog.ssh-sheet .ssh-save-button");
+    await page.waitForSelector("dialog.hostkey-sheet[open] .hostkey-fingerprint", { visible: true, timeout: 10000 });
+    await rec.caption("Trust this server? Compare the fingerprint");
+    await rec.hold(3000);
+    await rec.caption("Trust and connect");
+    await clickButton(page, "Trust and connect", "dialog.hostkey-sheet ");
+    await page.waitForFunction(() => !document.querySelector("dialog.hostkey-sheet[open]"));
+    await page.waitForSelector('[data-side="remote"] [data-name="mysql-error.log"]', { visible: true, timeout: 10000 });
+    await page.waitForFunction(() => document.querySelector(".files-identity .status-indicator")?.textContent === "Connected");
+    await rec.hold(1500);
+    await rec.caption("select mysql-error.log");
+    await page.click('[data-side="remote"] .files-grid-body [data-name="mysql-error.log"]');
+    await rec.hold(1200);
+    await rec.caption("click Download");
+    await clickButton(page, "Download", '[data-side="remote"] ');
+    await page.waitForSelector('.files-job[data-job="job-1"]', { visible: true });
+    await rec.caption("Transfers: the download runs");
+    await rec.hold(1800);
+    await page.waitForSelector('.files-job[data-job="job-1"][data-state="finished"]', { timeout: 15000 });
+    await page.waitForSelector('[data-side="local"] [data-name="mysql-error.log"]', { visible: true });
+    await rec.caption("Done: 1 file, 96.0 MiB");
+    await rec.hold(3000);
+    await rec.caption("");
+  }],
+);
 // ==== slot G8 end ====
 
 // ==== slot G9 start: VillageSQL: Extensions and KNN plans ====
+// VillageSQL fixtures: the recorded 0.0.8 extensions report (the .report of
+// the perf recording, read the way extensions.mjs reads it) and the recorded
+// released 0.0.8 distance-scan plan. explain-knn-8.4-q1-analyze-json-v2.json
+// is the same KNN query without the custom index (Limit over Sort over a
+// table scan, so no KNN SCAN operator); the guide records
+// explain-cidx-8.4-s1-analyze-json-v2.json, whose finite Limit sits directly
+// above the custom-index distance scan, so the card shows K=10 inherited.
+const villageExtensions = JSON.parse(await fs.readFile(
+  path.join(root, "test/fixtures/perf/extensions-villagesql-8.4.json"), "utf8")).report;
+// Identity the way extensions.mjs and villagesql-identity-unit.mjs establish
+// it: the connection check's readiness carries the validated villagesql
+// flavor; product or version labels alone never open the Extensions view.
+const VILLAGE_READINESS = { engine: "mysql", flavor: "villagesql", product: "VillageSQL",
+  version: "8.4.11-villagesql-0.0.8", read_only: false, super_read_only: false,
+  performance_schema: true, replica: false, group_member: false, galera_member: false,
+  privileges: {}, actions: {}, notes: [], checked_at: CLOCK };
+GUIDE_MOCKS.set("villagesql-extensions", () => ({
+  "/api/live/readiness": ok(VILLAGE_READINESS),
+  "/api/live/extensions": () => ok(structuredClone(villageExtensions)),
+}));
+GUIDES.push(
+  ["villagesql-extensions", ["apps/workspace/src/Extensions.tsx", "apps/workspace/src/extensions.css", "apps/workspace/src/extensionsApi.ts", "apps/workspace/src/serverIdentity.ts"], async (h, rec) => {
+    const { page } = h;
+    const view = '.server-view[data-view="extensions"]';
+    await rec.caption("Server");
+    await h.server();
+    await rec.caption("choose the VillageSQL connection");
+    await chooseConnection(page, h.seeded["Dev MySQL"]);
+    // The connection check stores the validated identity; only then does
+    // Setup gain Extensions (extensions.mjs waits on the same record).
+    await page.waitForFunction(() => Object.values(JSON.parse(localStorage.getItem("myflames.connectionReadiness.v1") || "{}"))
+      .some((entry) => entry && !entry.stale && entry.facts && entry.facts.flavor === "villagesql"));
+    await rec.caption("Setup > Extensions");
+    await h.view("extensions");
+    await page.waitForSelector(`${view} table[aria-label="Extensions"] tbody tr[data-row-key]`, { visible: true, timeout: 15000 });
+    await rec.caption("");
+    await rec.hold(3000);
+    await rec.caption("select vsql_vector");
+    await h.select(`${view} tbody tr[data-row-key="vsql_vector"]`);
+    await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
+      .some((e) => e.getClientRects().length && /Protocol 6 · Current/.test(e.textContent) && /l2_distance/.test(e.textContent)));
+    await rec.caption("");
+    await rec.hold(3500);
+  }],
+  ["villagesql-knn-plan", ["apps/workspace/src/PlanScreen.tsx", "apps/workspace/src/PlanChart.tsx", "apps/workspace/src/ImportPlanDialog.tsx", "apps/workspace/src/perf.css", "apps/workspace/src/planDisplay.ts"], async (h, rec) => {
+    const { page } = h;
+    await rec.caption("Plans");
+    await clickButton(page, "Plans", ".main-nav ");
+    await rec.hold(1000);
+    await rec.caption("Import plan");
+    await clickButton(page, "Import plan", ".plans-bar ");
+    await page.waitForSelector("dialog[open] input[type=file]");
+    await rec.hold(800);
+    await rec.caption("choose the plan file");
+    await (await page.$("dialog[open] input[type=file]")).uploadFile(
+      path.join(root, "test/fixtures/villagesql/explain-cidx-8.4-s1-analyze-json-v2.json"));
+    await page.waitForSelector(".plan-screen svg", { visible: true, timeout: 15000 });
+    await page.waitForFunction(() => [...document.querySelectorAll(".plan-screen svg")]
+      .map((svg) => svg.textContent).join(" ").includes("KNN SCAN"));
+    await rec.caption("");
+    await rec.hold(2500);
+    await rec.caption("select the KNN SCAN card");
+    const card = await page.waitForFunction(() =>
+      [...document.querySelectorAll(".plan-screen svg text")].find((t) => /KNN SCAN/.test(t.textContent)) || false);
+    await card.asElement().click();
+    await card.dispose();
+    await page.waitForFunction(() => /Up to 10 nearest rows requested/.test(document.body.textContent));
+    await rec.caption("");
+    await rec.hold(3000);
+    await rec.caption("Chart view: Flame graph");
+    await page.click('.segmented[aria-label="Chart view"] button[data-value="flamegraph"]');
+    await page.waitForFunction(() => [...document.querySelectorAll(".plan-screen svg")]
+      .map((svg) => svg.textContent).join(" ").includes("KNN SCAN"));
+    await rec.caption("");
+    await rec.hold(2500);
+  }],
+);
 // ==== slot G9 end ====
 
 // ---- driver -------------------------------------------------------------------

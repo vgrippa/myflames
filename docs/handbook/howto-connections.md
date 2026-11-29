@@ -84,6 +84,8 @@ Use this to copy logs, dumps or configuration files between this computer and a 
 6. Select files in **This computer** or in the server pane and click **Upload** or **Download**, or drag rows from one pane to the other.
 7. Watch progress in the **Transfers** panel below the panes.
 
+![Open File transfer, click New SSH connection, fill Host and User from a saved database connection with Start from and keep the SSH agent sign-in, click Test connection and then Save, compare the fingerprint under Trust this server? and click Trust and connect, select mysql-error.log in the server pane and click Download, then watch the transfer finish in the Transfers panel.](../screenshots/howto-file-transfer.gif)
+
 What you see: the two panes show this computer and the server side by side; each transfer lists its progress, rate and time left when known, with **Cancel** while it runs and **Retry** after a failure.
 
 Good to know:

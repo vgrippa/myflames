@@ -4,6 +4,7 @@ Use these guides to compare execution plans, keep investigations and inspect or 
 
 - [Compare before and after execution plans](howto-plans.md#compare-before-and-after-execution-plans)
 - [Find the slowest operator in a plan](howto-plans.md#find-the-slowest-operator-in-a-plan)
+- [Read a VillageSQL nearest-neighbor (KNN) scan](howto-plans.md#read-a-villagesql-nearest-neighbor-knn-scan)
 - [Save and reopen an investigation](howto-plans.md#save-and-reopen-an-investigation)
 - [Export a plan report with literal values hidden](howto-plans.md#export-a-plan-report-with-literal-values-hidden)
 - [Import a CSV file into a table](howto-plans.md#import-a-csv-file-into-a-table)
@@ -51,6 +52,17 @@ Good to know:
 - An estimated plan cannot identify the slowest measured operator. Its missing timings stay unavailable.
 - Stats covers the whole original plan even when a chart branch is focused or collapsed.
 
+## Read a VillageSQL nearest-neighbor (KNN) scan
+
+Use this when a VillageSQL plan uses a custom-index nearest-neighbor scan and you want to read its requested K against the measured rows.
+
+1. Open **Plans** in the sidebar.
+2. Choose **Import plan** and pick the plan file. The plan opens in **Visual Explain**.
+3. Find the **KNN SCAN** card: the requested K is part of its label (K=10 here, inherited from the Limit directly above the scan), while **Rows/loop** under the card keeps the measured rows apart from it.
+4. Select the card to inspect its measurements, then switch **Chart view** to **Flame graph** to place the scan's time in the plan.
+
+![Open Plans, click Import plan and choose the recorded VillageSQL plan file, see the KNN SCAN card with K=10 in its label and the measured rows below it in Visual Explain, select the card to inspect its measurements, then switch Chart view to Flame graph with the KNN SCAN frame selected.](../screenshots/howto-villagesql-knn-plan.gif)
+
 ## Save and reopen an investigation
 
 Use this when you want to keep open plans, notes and a baseline together for later work.
@@ -81,6 +93,8 @@ Use this when you need to share a plan while hiding its SQL literal values.
 2. Open **Export** in the plan header.
 3. Turn on **Hide literal values**.
 4. Choose **HTML report** for a readable report, or **JSON** for a data file.
+
+![With the sample plan open in Plans > Explore, open Export in the plan header, check that Hide literal values is on, and choose HTML report: the status line confirms the report was saved with the literal values hidden.](../screenshots/howto-report-hide-literals.gif)
 
 What you see: the app downloads a copy with literal values hidden while keeping the open plan unchanged.
 
@@ -145,6 +159,8 @@ Use this before a schema change when you want to keep the current definitions fo
 3. Select **Database** in **Save the schema of a database**.
 4. Enter a useful **Name**, such as the release the schema belongs to.
 5. Choose **Save version**.
+
+![Open Schema versions > Saved versions, click Save version…, keep shop in Database, type release 42 as the Name, and click Save version: the new version appears in Saved versions and its inspector opens.](../screenshots/howto-schema-version-save.gif)
 
 What you see: a new version appears in **Saved versions**, with the database's definitions saved on this computer. Reading the definitions does not change the server or copy its table rows.
 
