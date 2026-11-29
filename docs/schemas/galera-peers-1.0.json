@@ -162,6 +162,7 @@
             "duplicate_of",
             "unproved",
             "mismatch",
+            "invalid_identity",
             "no_password",
             "not_galera",
             "failed"

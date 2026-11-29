@@ -715,7 +715,7 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
         except _Unproved:
             entry.update(outcome='unproved', message='This saved connection did not report a node UUID; membership is unproved.')
         except _InvalidIdentity:
-            entry.update(outcome='failed', message='This server reported an identity myflames cannot check safely '
+            entry.update(outcome='invalid_identity', message='This server reported an identity myflames cannot check safely '
                          '(for example an invalid version or an unusual host name), so nothing from it is shown.')
         except Exception as exc:
             if not isinstance(exc, (ConnectorError, ValueError, OSError)):

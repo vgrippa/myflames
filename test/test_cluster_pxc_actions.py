@@ -314,7 +314,8 @@ class TestBootstrapPeerConsumption(Home):
     def test_guard_receives_bound_local_identity_rows_and_component_members(self):
         conn = PxcConnection(non_primary=True)
         state_uuid = 'a1234567-1111-2222-3333-444444444444'
-        conn.status.update(wsrep_local_state_uuid=state_uuid, wsrep_last_committed='9007199254740993')
+        conn.status.update(wsrep_local_state_uuid=state_uuid, wsrep_last_committed='9007199254740993',
+                           wsrep_local_recv_queue='3')
         rows = [{'profile_id': 'peer', 'outcome': 'read', 'gcomm_uuid': 'b1234567-1111-2222-3333-444444444444'}]
         provider = mock.Mock(return_value=rows)
         guard = self.guard(comparison())
@@ -323,11 +324,34 @@ class TestBootstrapPeerConsumption(Home):
         guard.assert_called_once()
         own, supplied_rows, members = guard.call_args[0]
         self.assertEqual(own, {'state_uuid': state_uuid, 'last_committed': '9007199254740993',
+                               'recv_queue': 3,
                                'gcomm_uuid': report['galera']['gcomm_uuid']})
         self.assertEqual(supplied_rows, rows)
         self.assertEqual({(member['name'], member['uuid']) for member in members},
                          {(member['name'], member['uuid']) for member in report['members']})
         self.assertTrue(all('profile_id' in member for member in members))
+
+    def test_bound_local_receive_queue_refuses_bootstrap_until_drained(self):
+        reason = ('This node is still applying 3 queued write sets; '
+                  'wait until it reaches 0, then review again.')
+        for queued in (3, 0):
+            with self.subTest(queued=queued):
+                conn = PxcConnection(non_primary=True)
+                conn.status['wsrep_local_recv_queue'] = str(queued)
+                report, checks = m.prepare_action(conn, 'bootstrap_pc',
+                    group_checks=lambda: {'bootstrap_peers': lambda: []})
+                self.assertTrue(report._galera_bound)
+                self.assertEqual(report['galera']['metrics']['local_recv_queue'], queued)
+                action = catalog(report, checks)['bootstrap_pc']
+                self.assertEqual(action['enabled'], queued == 0, action)
+                if queued:
+                    self.assertEqual(action['why_not'], reason)
+                    with self.assertRaisesRegex(ValueError, 'still applying 3 queued write sets'):
+                        m.plan_action(report, 'bootstrap_pc', local(report)['key'], checks)
+                else:
+                    plan = m.plan_action(report, 'bootstrap_pc', local(report)['key'], checks)
+                    self.assertEqual(plan['action'], 'bootstrap_pc')
+                self.assertEqual(conn.writes, [])
 
     def test_ahead_peer_first_refusal_disables_bootstrap(self):
         reason = 'pxc-2 is ahead: seqno 42, this node 41. Bootstrap pxc-2 instead.'

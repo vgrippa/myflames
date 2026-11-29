@@ -895,7 +895,7 @@ def _collect_into(session, workspace, connection=None, preserve=False):
             components.extend(facts.get('component_members') or [])
         else:
             node['sql_reason'] = peer.get('message') or 'The database connection could not be read.'
-            if peer.get('outcome') not in ('unproved', 'mismatch', 'not_galera'):
+            if peer.get('outcome') not in ('unproved', 'mismatch', 'not_galera', 'invalid_identity'):
                 node['sql_reason'] += (' Its position is unknown until it answers, '
                                        'or until you read its files over SSH.')
         previous = old_nodes.get(node['node'])

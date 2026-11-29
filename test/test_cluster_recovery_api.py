@@ -846,7 +846,7 @@ class ClusterRecoveryAPITests(GroupCase):
             observed.update((row['profile_id'], row) for row in result['peers'])
             return result
 
-        for outcome in ('unproved', 'mismatch', 'not_galera'):
+        for outcome in ('unproved', 'mismatch', 'not_galera', 'invalid_identity'):
             with self.subTest(outcome=outcome):
                 self.answers[host] = copy.deepcopy(original)
                 self.clients.failures[host] = connector.ConnectorError('Connection refused')
@@ -861,6 +861,8 @@ class ClusterRecoveryAPITests(GroupCase):
                     answer['status'].pop('wsrep_gcomm_uuid')
                 elif outcome == 'mismatch':
                     answer['status']['wsrep_gcomm_uuid'] = 'unrelated-server'
+                elif outcome == 'invalid_identity':
+                    answer['variables']['hostname'] = 'unsafe host</script>'
                 else:
                     answer['variables'].update(wsrep_on='OFF', wsrep_provider='none')
                     answer['status'].update(wsrep_connected='OFF', wsrep_cluster_size='0')

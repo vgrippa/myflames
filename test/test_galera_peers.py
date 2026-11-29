@@ -1202,7 +1202,10 @@ class GaleraPeerTests(unittest.TestCase):
 
     def assert_invalid_identity(self, result):
         peer = self.rows(result)[self.names[1]]
-        self.assertEqual(peer['outcome'], 'failed')
+        self.assertEqual(peer['outcome'], 'invalid_identity')
+        schema = json.loads((Path(__file__).resolve().parent.parent /
+                             'docs/schemas/galera-peers-1.0.json').read_text(encoding='utf-8'))
+        self.assertIn(peer['outcome'], schema['$defs']['peer']['properties']['outcome']['enum'])
         self.assertEqual(peer['message'],
                          'This server reported an identity myflames cannot check safely '
                          '(for example an invalid version or an unusual host name), so nothing from it is shown.')

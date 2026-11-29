@@ -5320,6 +5320,7 @@ def _bootstrap_comparison(report, checks):
     position = (galera.get("metrics") or {}).get("last_committed")
     local = {"state_uuid": galera.get("local_state_uuid"),
              "last_committed": None if position is None else str(position),
+             "recv_queue": (galera.get("metrics") or {}).get("local_recv_queue"),
              "gcomm_uuid": galera.get("gcomm_uuid")}
     members = []
     for member in _members(report):
