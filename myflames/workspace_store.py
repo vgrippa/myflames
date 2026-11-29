@@ -151,7 +151,8 @@ def _valid_ui_preference(key, value):
 
 
 GALERA_NODE_KIND = 'galera_node'
-_GALERA_INSTALL_FIELDS = ('kind', 'unit', 'os_user', 'datadir', 'state_dir', 'config')
+_GALERA_INSTALL_IDENTITY_FIELDS = ('engine', 'product', 'version')
+_GALERA_INSTALL_FIELDS = ('kind', 'unit', 'os_user', 'datadir', 'state_dir', 'config') + _GALERA_INSTALL_IDENTITY_FIELDS
 _GALERA_CONFIG_BOOLEANS = ('wsrep_new_cluster', 'pc.ignore_sb', 'pc.ignore_quorum', 'pc.recovery',
                            'bootstrap_address', 'bootstrap_matches', 'bootstrap_enabled')
 _GALERA_CONFIG_FIELDS = _GALERA_CONFIG_BOOLEANS + ('wsrep_cluster_address', 'defaults_file', 'bootstrap_unit',
@@ -193,6 +194,12 @@ def _galera_installation(value):
         return None
     if not isinstance(value, dict) or set(value) - set(_GALERA_INSTALL_FIELDS):
         raise ValueError('An installation must contain only Galera installation fields.')
+    if 'engine' in value or 'product' in value:
+        if (value.get('engine'), value.get('product')) not in (
+                ('mariadb', 'galera'), ('mysql', 'pxc'), ('mysql', 'galera')):
+            raise ValueError('Use engine mariadb with product galera, or engine mysql with product pxc or galera.')
+    if 'version' in value:
+        _galera_text(value['version'], 'Server version', 128)
     result = _installation(value)
     for field in ('datadir', 'state_dir'):
         result[field] = _galera_path(result[field], field)
@@ -231,26 +238,27 @@ def _galera_installation(value):
 
 
 def _galera_provenance(value):
-    """Flat field-to-source map plus ISO-8601 at and optional gcomm_uuid.
+    """Flat field-to-source map, observation times and optional gcomm_uuid.
 
     Sources describe install fields (or config.<setting> for individual
     facts). This is provenance only, never proof of a current host identity.
     """
     fields = set(_GALERA_INSTALL_FIELDS) | {'config.' + key for key in _GALERA_CONFIG_FIELDS}
-    if not isinstance(value, dict) or set(value) - (fields | {'at', 'gcomm_uuid'}):
-        raise ValueError('Installation provenance must contain only field sources, at and gcomm_uuid.')
+    if not isinstance(value, dict) or set(value) - (fields | {'at', 'sql_at', 'gcomm_uuid'}):
+        raise ValueError('Installation provenance must contain only field sources, at, sql_at and gcomm_uuid.')
     if not value:
         return {}
     for field in fields & set(value):
         if not isinstance(value[field], str) or value[field] not in ('sql', 'user'):
             raise ValueError('Installation provenance sources must be sql or user.')
-    at = _galera_text(value.get('at'), 'Provenance time', 64)
-    try:
-        parsed = datetime.datetime.fromisoformat(at[:-1] + '+00:00' if at.endswith('Z') else at)
-        if parsed.tzinfo is None:
-            raise ValueError()
-    except ValueError:
-        raise ValueError('Provenance time must be an ISO-8601 timestamp with a timezone.') from None
+    for field in ('at', 'sql_at') if 'sql_at' in value else ('at',):
+        at = _galera_text(value.get(field), 'Provenance time', 64)
+        try:
+            parsed = datetime.datetime.fromisoformat(at[:-1] + '+00:00' if at.endswith('Z') else at)
+            if parsed.tzinfo is None:
+                raise ValueError()
+        except ValueError:
+            raise ValueError('Provenance time must be an ISO-8601 timestamp with a timezone.') from None
     gcomm = value.get('gcomm_uuid')
     if gcomm is not None and (not isinstance(gcomm, str) or _GALERA_UUID.fullmatch(gcomm) is None):
         raise ValueError('Provenance gcomm_uuid must be a UUID or null.')

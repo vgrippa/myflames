@@ -1410,6 +1410,8 @@ class TestGaleraNodeStore(unittest.TestCase):
                    dict(provenance, gcomm_uuid='not-a-uuid'),
                    dict(provenance, gcomm_uuid=True),
                    dict(provenance, password='never-save-me')]
+        invalid.extend(dict(provenance, sql_at=bad) for bad in
+                       (None, 1, True, [], 'not-a-time', '2026-11-29T00:00:00', 'x' * 65))
         for value in invalid:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.store.galera_node_save('p1', self.value(install_provenance=value))
@@ -1417,6 +1419,44 @@ class TestGaleraNodeStore(unittest.TestCase):
         manual = self.value(install_provenance=dict(provenance, state_dir='user', gcomm_uuid=None))
         result = self.store.galera_node_save('p1', manual)
         self.assertEqual(result['install_provenance'], manual['install_provenance'])
+        dated = self.value(install_provenance=dict(provenance, at='2026-11-30T01:02:03Z',
+                                                  sql_at='2026-11-29T00:00:00Z'))
+        result = self.store.galera_node_save('p1', dated)
+        self.assertEqual(WorkspaceStore(self.path).galera_node_effective('p1')['install_provenance'],
+                         dated['install_provenance'])
+
+    def test_node_install_identity_round_trips_with_sql_and_user_provenance(self):
+        self.profile()
+        for engine, product, version in (('mariadb', 'galera', '11.8.3-MariaDB'),
+                                         ('mysql', 'pxc', '8.4.6-6'),
+                                         ('mysql', 'galera', '8.0.42')):
+            for source in ('sql', 'user'):
+                with self.subTest(engine=engine, product=product, source=source):
+                    install = dict(self.installation(), engine=engine, product=product, version=version)
+                    provenance = dict(self.value()['install_provenance'], engine=source,
+                                      product=source, version=source)
+                    saved = self.store.galera_node_save('p1', self.value(
+                        install=install, install_provenance=provenance))
+                    reopened = WorkspaceStore(self.path).galera_node_effective('p1')
+                    self.assertEqual(reopened, saved)
+                    self.assertEqual(reopened['install'], install)
+                    self.assertEqual(reopened['install_provenance'], provenance)
+
+    def test_node_install_identity_rejects_unknown_pairs_and_unbounded_version(self):
+        self.profile()
+        saved = self.store.galera_node_save('p1', self.value())
+        invalid = [{'engine': 'postgres', 'product': 'galera'},
+                   {'engine': 'mariadb', 'product': 'pxc'},
+                   {'engine': 'mysql', 'product': 'unrecognized'},
+                   {'engine': True, 'product': 'galera'},
+                   {'engine': 'mariadb', 'product': []},
+                   {'engine': 'mariadb'}, {'product': 'galera'}]
+        invalid.extend({'engine': 'mariadb', 'product': 'galera', 'version': value}
+                       for value in ('', 'x' * 129, '11.8\n', '11.8\x00', 11.8, [], True))
+        for fields in invalid:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.store.galera_node_save('p1', self.value(install=dict(self.installation(), **fields)))
+            self.assertEqual(self.store.galera_node_get('p1'), saved)
 
     def test_node_requires_current_group_member_and_valid_generation(self):
         with self.assertRaises(ValueError):

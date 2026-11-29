@@ -65,7 +65,8 @@ _ACKNOWLEDGEMENT = (
 )
 # Run-mode argv rules (see argv_problem). Every element is shell-neutral, so
 # the remote login shell needs no quoting for any of them.
-RUNNABLE = re.compile(r"[A-Za-z0-9_./=:,@+-]{1,4096}")
+# zsh expands a leading =word before executing the remote command.
+RUNNABLE = re.compile(r"(?![=])[A-Za-z0-9_./=:,@+-]{1,4096}")
 ALLOWED_PROGRAMS = ("mysqld", "mariadbd", "systemctl", "galera_new_cluster")
 SUDO_PREFIX = ("sudo", "-n", "--")
 _ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -955,6 +956,8 @@ def argv_problem(argv):
     """
     if not isinstance(argv, (list, tuple)) or not argv or any(not isinstance(part, str) for part in argv):
         return "There is no command to run."
+    if any(part.startswith("=") for part in argv):
+        return "An argument starts with =, which a remote shell can expand, so it is not run over SSH."
     if any(RUNNABLE.fullmatch(part) is None for part in argv):
         return "An argument contains characters that would need shell quoting, so it is not run over SSH."
     program = list(argv)

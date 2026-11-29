@@ -1465,6 +1465,14 @@ class CommandRowTests(unittest.TestCase):
                 self.assertIsInstance(problem, str)
                 self.assertTrue(problem.endswith("."))
 
+    def test_leading_equals_is_never_shell_neutral(self):
+        for value in ("=", "=mysqld", "=root/bin/program"):
+            with self.subTest(value=value):
+                self.assertIsNone(recovery.RUNNABLE.fullmatch(value))
+                self.assertIn("starts with =", recovery.argv_problem(["mysqld", value]))
+                self.assertIn("starts with =", recovery.argv_problem(["sudo", "-n", "--", "mysqld", value]))
+        self.assertIsNone(recovery.argv_problem(["mysqld", "--datadir=/var/lib/mysql"]))
+
 
 PRINTED_OPTIONS = (
     # Synthetic, in gu::Config::print's "key = value; " form (not a live capture).

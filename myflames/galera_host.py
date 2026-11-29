@@ -23,7 +23,8 @@ import time
 from . import dbops, sftp, ssh_tunnel
 from .connector import terminal_text
 
-RUNNABLE = re.compile(r'[A-Za-z0-9_./=:,@+-]{1,4096}')
+# zsh expands a leading =word before executing the remote command.
+RUNNABLE = re.compile(r'(?![=])[A-Za-z0-9_./=:,@+-]{1,4096}')
 ALLOWED_PROGRAMS = ('mysqld', 'mariadbd', 'systemctl', 'galera_new_cluster')
 _SUDO = ('sudo', '-n', '--')
 _CLEANUP_SECONDS = 2.0
@@ -36,7 +37,8 @@ def _command(argv):
         raise ValueError('Expected a nonempty list of reviewed command arguments.')
     args = tuple(argv)
     if any(not isinstance(arg, str) or RUNNABLE.fullmatch(arg) is None for arg in args):
-        raise ValueError('Command arguments must use only letters, digits, _ . / = : , @ + or - (1 to 4096 characters).')
+        raise ValueError('Command arguments must use only letters, digits, _ . / = : , @ + or - '
+                         '(1 to 4096 characters), and must not start with =.')
     at = 0
     if args[0] == 'sudo':
         if args[:3] != _SUDO or len(args) < 4:

@@ -78,16 +78,35 @@ class TestRouteTables(unittest.TestCase):
                 self.assertTrue(callable(getattr(module, 'response', None)), module_name)
                 self.assertEqual(getattr(module, attr), expected)
 
-    def test_write_paths_unchanged(self):
-        # The write-path list guards server writes; it must stay exactly as in
-        # the base release (content and order).
+    def test_write_paths_are_deliberately_classified(self):
+        # Pin every server write so a new route cannot silently bypass policy.
         from myflames import ui
         self.assertEqual(ui._WRITE_PATHS, (
             '/api/live/kill', '/api/live/kill/bulk', '/api/editor/run', '/api/editor/commit',
             '/api/lifecycle/start', '/api/live/replication/skip', '/api/live/replication/skip-loop/start',
             '/api/live/variable/apply', '/api/live/topology/variable/apply', '/api/accounts/apply',
             '/api/live/cluster/action', '/api/live/proxysql/action', '/api/live/readyset/action',
+            '/api/live/cluster/recovery/run',  # Host commands change server state: policy and audit apply.
             '/api/import/csv/apply'))
+
+    def test_recovery_routes_own_consent_without_active_login_precheck(self):
+        from myflames import ui
+        base = '/api/live/cluster/recovery/'
+        self.assertEqual(set(ui._CLUSTER_RECOVERY_PATHS), {
+            base + name for name in ('node', 'collect', 'evidence', 'commands', 'review', 'run', 'cancel')})
+        for path in ui._CLUSTER_RECOVERY_PATHS:
+            # Stopped-node evidence needs group consent, but no successful active SQL login.
+            self.assertNotIn(path, ui._CONNECTION_PATHS)
+        # Node saves only local access metadata, like SSH connection saves.
+        self.assertNotIn(base + 'node', ui._WRITE_PATHS)
+        self.assertNotIn('/api/ssh/connections/save', ui._WRITE_PATHS)
+        # Collection reads SQL/files; evidence, commands and review only change session state.
+        for name in ('collect', 'evidence', 'commands', 'review'):
+            self.assertNotIn(base + name, ui._WRITE_PATHS)
+            self.assertNotIn(base + name, ui._SQL_OUTCOME_PATHS)
+        # Cancellation can interrupt an in-flight command with an unknown outcome.
+        self.assertIn(base + 'cancel', ui._SQL_OUTCOME_PATHS)
+        self.assertNotIn(base + 'cancel', ui._WRITE_PATHS)
 
 
 class TestWarmupClose(unittest.TestCase):

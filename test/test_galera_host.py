@@ -114,6 +114,8 @@ class HostRunnerTests(unittest.TestCase):
         self.assertIsNotNone(galera_host.RUNNABLE.fullmatch('x' * 4096))
         self.assertIsNone(galera_host.RUNNABLE.fullmatch('systemctl\n'))
         self.assertIsNone(galera_host.RUNNABLE.fullmatch('x' * 4097))
+        self.assertIsNone(galera_host.RUNNABLE.fullmatch('=mysqld'))
+        self.assertIsNotNone(galera_host.RUNNABLE.fullmatch('--datadir=/var/lib/mysql'))
 
     def test_invalid_argv_is_refused_before_any_spawn(self):
         bad_argv = [None, '', 'systemctl start mariadb.service', b'mysqld', {}, [], (),
@@ -127,7 +129,8 @@ class HostRunnerTests(unittest.TestCase):
         bad_elements = ['', None, True, 1, b'argument', 'x' * 4097, 'a b', 'a\tb',
                         'a\nb', 'a\rb', 'a\x00b', 'a;b', 'a&b', 'a|b', 'a>b', 'a<b',
                         '$(id)', '`id`', '"quoted"', "'quoted'", 'a\\x20b', 'a*b',
-                        'a?b', '[abc]', '{abc}', '(abc)', '#comment', '~root', 'é']
+                        'a?b', '[abc]', '{abc}', '(abc)', '#comment', '~root', 'é',
+                        '=', '=mysqld', '=root/bin/program']
         bad_argv += [['mysqld', element] for element in bad_elements]
         with mock.patch.object(subprocess, 'Popen') as spawn, \
                 mock.patch.object(subprocess, 'run') as command:

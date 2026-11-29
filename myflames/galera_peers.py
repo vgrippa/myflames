@@ -23,7 +23,7 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
-from . import cluster, connection_groups, dbops, read_cancel
+from . import cluster, connection_groups, dbops, galera_recovery, read_cancel, request_secrets
 from .connector import ConnectorError, unescape_mysql
 from .group_members import open_group_member
 from .param_compare import BoundedConnection
@@ -37,6 +37,7 @@ VARIABLE_NAMES = (
     'version', 'version_comment', 'server_id', 'server_uuid', 'server_uid', 'hostname', 'port',
     'wsrep_on', 'wsrep_provider', 'wsrep_node_name', 'wsrep_desync', 'pxc_maint_mode',
     'wsrep_cluster_address', 'wsrep_node_address', 'wsrep_node_incoming_address', 'report_host',
+    'datadir', 'wsrep_data_home_dir', 'wsrep_provider_options',
 )
 VARIABLES_SQL = 'SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s)' % ', '.join(
     "'%s'" % name for name in VARIABLE_NAMES)
@@ -51,7 +52,9 @@ _EXTRA_TEXT = (
 )
 _EXTRA_NUMBERS = ('flow_control_paused_ns', 'local_cached_downto', 'gmcast_segment')
 _LONG_TEXT = ('wsrep_evs_delayed', 'wsrep_evs_repl_latency',
-              'wsrep_cluster_address', 'wsrep_incoming_addresses')
+              'wsrep_cluster_address', 'wsrep_incoming_addresses',
+              'datadir', 'wsrep_data_home_dir', 'wsrep_provider_options')
+_PROVIDER_BYTES = 16 * 1024
 _STATUS_NAMES = frozenset('wsrep_' + name for name in (
     'local_state', 'local_state_comment', 'ready', 'connected', 'evs_state',
     'local_recv_queue', 'local_recv_queue_avg', 'local_send_queue', 'local_send_queue_avg',
@@ -111,9 +114,71 @@ def _seqno(value):
 def _valid_values(values):
     """Keep original SHOW values for judgment; cleanup must not repair data."""
     return {key: value if isinstance(value, str)
-            and len(value) <= (4096 if key in _LONG_TEXT else 128)
+            and len(value) <= (_PROVIDER_BYTES if key == 'wsrep_provider_options'
+                               else 4096 if key in _LONG_TEXT else 128)
             and not any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value)
+            and (key != 'wsrep_provider_options' or len(value.encode('utf-8')) <= _PROVIDER_BYTES)
             else None for key, value in values.items()}
+
+
+def _recovery_report(variables, status):
+    """A local view from this packet, without a separate Cluster read.
+
+    Incoming addresses describe inventory only. Without the membership table
+    only this sample's own gcomm UUID is proved; other UUIDs remain unknown.
+    Provider options are parsed here and never retained in the report.
+    """
+    checked = _valid_values(variables)
+    checked.pop('wsrep_provider_options', None)
+    return cluster.galera_status(Server(checked, {}), _valid_values(status))
+
+
+def _recovery_facts(variables, report):
+    """Only checked paths and the four provider facts cross this boundary."""
+    checked = _valid_values(variables)
+    facts = dict(datadir=None, wsrep_data_home_dir=None,
+                 provider_facts=galera_recovery.provider_facts(checked.get('wsrep_provider_options')),
+                 engine=report.get('engine'), product=report.get('kind'),
+                 name=_text(checked.get('wsrep_node_name')), address=None,
+                 component_members=[])
+    for name in ('datadir', 'wsrep_data_home_dir'):
+        try:
+            facts[name] = galera_recovery._path(checked.get(name), name)
+        except ValueError:
+            pass  # A hostile or unsupported path never becomes a command.
+    for member in report.get('members') or ():
+        value = dict(name=_text(member.get('name')), address=_text(member.get('address'), 4096),
+                     uuid=_uuid(member.get('uuid')), local=bool(member.get('local')))
+        facts['component_members'].append(value)
+        if value['local']:
+            facts['address'] = value['address']
+    return facts
+
+
+def _recovery_client_hint(conn, report):
+    """Choose a local query client without a separate server discovery login.
+
+    The fallback hint describes a trusted installed client, not a guessed
+    server version. It is request-local and cannot establish node identity.
+    The bound sample still verifies the actual server's engine and version.
+    """
+    from . import client_tools, connector
+    if not hasattr(conn, '_client_selection_hint') or conn._client_selection_hint is not None:
+        return
+    hint = client_tools._server(dict(engine=(report or {}).get('engine'),
+                                    version=(report or {}).get('server_version')))
+    if hint is None:
+        choices = connector.client_choices()
+        discovered = client_tools.discover_choices(choices, names=client_tools.QUERY_DISCOVERY_NAMES)
+        keys, errors = client_tools.choice_keys(discovered, choices)
+        # A bad explicit choice must not silently fall back to another client.
+        if any(errors.values()):
+            raise connector.ClientMissingError(next(error for error in errors.values() if error))
+        selected = client_tools.first_contact_client(discovered, keys)
+        if selected is None:
+            raise connector.ClientMissingError()
+        hint = dict(engine=selected['engine'], version=selected['version'])
+    conn._client_selection_hint = hint
 
 
 def _current_uuid_view(report, status):
@@ -505,12 +570,22 @@ def _sequence_notes(report, peers):
 
 
 def read_peers(store, group_name, active_member_profile_id, expected_current,
-               expected_generation, report, active_guard, active_conn):
-    """Read one bound sample per consenting route; caller owns active_conn."""
+               expected_generation, report, active_guard, active_conn, recovery=False):
+    """Read one bound sample per consenting route; caller owns active_conn.
+
+    ``recovery=True`` permits ``report=None`` and ``active_conn=None``: a
+    stopped active node cannot prevent the rest of the inventory being read.
+    Without active_conn its saved route is opened once, subject to the same
+    saved-password and group consent checks as every other member. Recovery
+    rows include checked installation facts and address-only inventory from
+    their own packet. They never map a member_key onto an external report.
+    """
     from .workspace_store import ENDPOINT_FIELDS, _same_endpoint
-    if (not isinstance(report, dict) or report.get('available') is False
+    if not recovery and (not isinstance(report, dict) or report.get('available') is False
             or report.get('kind') not in ('galera', 'pxc')):
         raise ValueError('Read an available Galera cluster from the active connection first.')
+    if report is None and recovery:
+        report = {}
     if not callable(active_guard):
         raise ValueError('A current connection group guard is required.')
     group_name, _profiles, members, _active = connection_groups.read_group_members(
@@ -534,6 +609,7 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
 
     def retain_password(password):
         if isinstance(password, str) and password:
+            request_secrets.capture(password)
             with password_lock:
                 passwords.append({'password': password})
 
@@ -559,12 +635,13 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
         nonlocal current_view
         entry = _entry(profile)
         active = profile['id'] == active_member_profile_id
-        password = getattr(active_conn, 'password', None) if active else None
+        reuse_active = active and active_conn is not None
+        password = getattr(active_conn, 'password', None) if reuse_active else None
         retain_password(password)
 
         def log_member_error():
             log_unexpected(redact_captured=password is not None)
-        if not active and not profile.get('remember_password'):
+        if not reuse_active and not profile.get('remember_password'):
             entry.update(outcome='no_password', message='This saved connection has no saved password.')
             return entry
         try:
@@ -572,15 +649,18 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
             guard()
             if deadline - time.monotonic() < QUERY_SECONDS:
                 raise _NotReached()
-            if active:
+            if reuse_active:
+                if recovery:
+                    _recovery_client_hint(active_conn, report)
                 variables, status, proved = _read_sample(active_conn, deadline, log_member_error)
                 guard()
             else:
                 remaining = min(QUERY_SECONDS, deadline - time.monotonic())
                 with open_group_member(store, group_name, profile, guard,
                                        {'query_timeout': remaining, 'connect_timeout': remaining},
-                                       client_selection_hint={'engine': report.get('engine'),
-                                                              'version': report.get('server_version')}) as opened:
+                                       client_selection_hint=(None if recovery else
+                                                              {'engine': report.get('engine'),
+                                                               'version': report.get('server_version')})) as opened:
                     conn, options = opened
                     password = options.get('password')
                     retain_password(password)
@@ -601,11 +681,20 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
 
                     conn._login_guard = login_guard
                     login_guard()
+                    if recovery:
+                        _recovery_client_hint(conn, report)
                     variables, status, proved = _read_sample(conn, deadline, log_member_error)
                     consent_guard()
-            _fill_sample(entry, variables, status, report, active=active, proved=proved,
+            sample_report = _recovery_report(variables, status) if recovery else report
+            _fill_sample(entry, variables, status, sample_report, active=active or recovery, proved=proved,
                          current_view=current_view)
-            if active:
+            if recovery and proved and entry['outcome'] == 'skipped_active':
+                entry.update(outcome='skipped_active' if active else 'read', member_key=None,
+                             recovery=_recovery_facts(variables, sample_report))
+                entry['message'] = _text(_label(entry) + ': read from one backend.', 512)
+                for finding in entry['findings']:
+                    finding.pop('member', None)
+            elif active and not recovery:
                 current_view = (entry['outcome'] == 'skipped_active' and not entry['incomplete']
                                 and _current_uuid_view(report, status))
         except _NoPassword:
@@ -629,9 +718,10 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
     # up its password again. It is the sole local comparison sample.
     active = read_one(_active)
     request_cancel, request_guard = read_cancel.current(), read_cancel.current_guard()
+    secret_context = request_secrets.current()
 
     def read_member(profile):
-        with read_cancel.scope(request_cancel, request_guard):
+        with read_cancel.scope(request_cancel, request_guard), request_secrets.scope(secret_context):
             return read_one(profile)
 
     with ThreadPoolExecutor(max_workers=MAX_CONCURRENCY) as pool:
@@ -649,7 +739,7 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
                     or current.get('group_generation') != profile.get('group_generation')
                     or not _same_endpoint(current, profile)):
                 by_id[profile['id']] = _entry(profile)
-            elif profile['id'] != active_member_profile_id and not current.get('remember_password'):
+            elif (profile['id'] != active_member_profile_id or active_conn is None) and not current.get('remember_password'):
                 entry = _entry(profile)
                 entry.update(outcome='no_password', message='This saved connection has no saved password.')
                 by_id[profile['id']] = entry

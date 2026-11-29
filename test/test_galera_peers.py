@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from myflames import client_tools, cluster, connection_groups, connector, dbops, galera_peers, group_members, read_cancel, topology_group, ui
+from myflames import client_tools, cluster, connection_groups, connector, dbops, galera_peers, group_members, read_cancel, request_secrets, topology_group, ui
 from myflames.perf_common import Server
 from myflames.accounts_api import _group_login_guard
 from _perf_replay import batch
@@ -1254,6 +1254,126 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertIsNone(peer['version'])
         self.assertNotIn('</script>', json.dumps(result))
         self.assertNotIn('private-password', json.dumps(result))
+
+    def test_recovery_reads_active_once_without_a_cluster_report(self):
+        result = self.read(report=None, recovery=True)
+        self.assertEqual([peer['outcome'] for peer in result['peers']], ['skipped_active', 'read', 'read'])
+        self.assertEqual(len(self.clients.calls), 3)
+        self.assertEqual(len(self.clients.instances), 2)
+        self.assertEqual([fill['profile_id'] for fill in self.store.fills], self.names[1:])
+        for peer in result['peers']:
+            self.assertIsNone(peer['member_key'])
+            facts = peer['recovery']
+            self.assertEqual(facts['engine'], 'mariadb')
+            self.assertEqual(facts['product'], 'galera')
+            own = [member for member in facts['component_members'] if member['local']]
+            self.assertEqual(len(own), 1)
+            self.assertEqual(own[0]['uuid'], peer['node_uuid'])
+            self.assertEqual(own[0]['address'], facts['address'])
+            self.assertEqual(len(facts['component_members']), 3)
+            self.assertTrue(all(member['uuid'] is None for member in facts['component_members']
+                                if not member['local']))
+            self.assertFalse(any('member' in item for item in peer['findings']))
+
+    def test_peer_workers_share_only_captured_passwords_with_request_redaction(self):
+        active_secret = 'active-request-password'
+        self.active_conn.password = active_secret
+        peer_secret = self.store.secrets[self.names[1]]
+        self.answers[self.names[1] + '.example']['variables']['datadir'] = '/data/' + peer_secret
+        contexts = []
+        self.clients.before_query = lambda conn, sql: contexts.append(request_secrets.current())
+        with request_secrets.scope() as registry:
+            result = self.read(report=None, recovery=True)
+            expected = {active_secret} | {self.store.secrets[name] for name in self.names[1:]}
+            self.assertEqual(request_secrets.values(), expected)
+            self.assertEqual(len(contexts), 3)
+            self.assertTrue(all(context is registry for context in contexts))
+            # This is the endpoint's redaction step, using only the credentials
+            # captured during authorized reads, never another secret lookup.
+            for password in request_secrets.values():
+                result = dbops.redact_value(result, password)
+            self.assertNotIn(peer_secret, json.dumps(result))
+            self.assertIn('[redacted]', json.dumps(result))
+        self.assertEqual(registry.values(), set())
+
+    def test_recovery_can_open_active_saved_route_once_and_keep_failed_inventory(self):
+        self.clients.failures[self.names[0] + '.example'] = connector.ConnectorError('server stopped')
+        result = self.read(report=None, recovery=True, active_conn=None)
+        self.assertEqual([peer['outcome'] for peer in result['peers']], ['failed', 'read', 'read'])
+        self.assertEqual(len(self.clients.calls), 3)
+        self.assertEqual(len(self.clients.instances), 3)
+        self.assertEqual({fill['profile_id'] for fill in self.store.fills}, set(self.names))
+        self.assertNotIn('recovery', result['peers'][0])
+        self.assertIsNone(result['peers'][0]['node_uuid'])
+
+    def test_recovery_keeps_all_failed_or_unsaved_profiles_without_stopped_inference(self):
+        self.store.profiles[1]['remember_password'] = False
+        for name in (self.names[0], self.names[2]):
+            self.clients.failures[name + '.example'] = connector.ConnectorError('access denied')
+        result = self.read(report=None, recovery=True, active_conn=None)
+        self.assertEqual([peer['outcome'] for peer in result['peers']], ['failed', 'no_password', 'failed'])
+        self.assertEqual(len(result['peers']), 3)
+        self.assertEqual(len(self.clients.calls), 2)
+        self.assertTrue(all('running' not in peer and 'recovery' not in peer for peer in result['peers']))
+
+    def test_recovery_provider_facts_and_paths_are_read_in_same_packet_without_raw_options(self):
+        options = ('base_dir = /srv/provider; pc.ignore_quorum = false; pc.ignore_sb = false; '
+                   'pc.recovery = true; zz.private = do-not-return-this-provider-option; ')
+        for answer in self.answers.values():
+            answer['variables'].update(datadir='/srv/database/', wsrep_data_home_dir='/srv/state/',
+                                       wsrep_provider_options=options)
+        result = self.read(report=None, recovery=True)
+        for peer in result['peers']:
+            facts = peer['recovery']
+            self.assertEqual(facts['datadir'], '/srv/database')
+            self.assertEqual(facts['wsrep_data_home_dir'], '/srv/state')
+            self.assertEqual(facts['provider_facts'], {'base_dir': '/srv/provider', 'pc.recovery': True,
+                                                     'pc.ignore_sb': False, 'pc.ignore_quorum': False})
+        self.assertNotIn(options, json.dumps(result))
+        self.assertNotIn('do-not-return-this-provider-option', json.dumps(result))
+        self.assertNotIn('wsrep_provider_options', json.dumps(result))
+        for unused_host, sql, unused_flags, unused_timeout in self.clients.calls:
+            for name in ('datadir', 'wsrep_data_home_dir', 'wsrep_provider_options'):
+                self.assertIn("'%s'" % name, sql)
+
+    def test_recovery_provider_text_cap_is_16_kib_without_partial_fact_acceptance(self):
+        prefix = ('base_dir = /srv/provider; pc.ignore_quorum = false; pc.ignore_sb = false; '
+                  'pc.recovery = true; zz.fill = ')
+        for extra, fill in ((0, 'x'), (1, 'x'), (0, 'é')):
+            with self.subTest(extra=extra, fill=fill):
+                self.configure('galera')
+                options = prefix + fill * (16384 - len(prefix) - 1 + extra) + ';'
+                self.answers[self.active['host']]['variables']['wsrep_provider_options'] = options
+                result = self.read(report=None, recovery=True)
+                facts = result['peers'][0]['recovery']['provider_facts']
+                if extra or fill != 'x':
+                    self.assertTrue(all(value is None for value in facts.values()))
+                else:
+                    self.assertEqual(facts['base_dir'], '/srv/provider')
+                    self.assertIs(facts['pc.ignore_sb'], False)
+                self.assertNotIn(options, json.dumps(result))
+
+    def test_recovery_hostile_paths_are_unknown_without_cleaning(self):
+        for path in ('/srv/database;id', '/srv/../database', '/srv/database\n', '/srv/$(id)', '=mysqld'):
+            with self.subTest(path=path):
+                self.configure('galera')
+                self.answers[self.active['host']]['variables'].update(
+                    datadir=path, wsrep_data_home_dir=path, wsrep_provider_options='base_dir = %s;' % path)
+                facts = self.read(report=None, recovery=True)['peers'][0]['recovery']
+                self.assertIsNone(facts['datadir'])
+                self.assertIsNone(facts['wsrep_data_home_dir'])
+                self.assertIsNone(facts['provider_facts']['base_dir'])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable trust fixture')
+    def test_recovery_uses_one_login_per_member_when_no_server_facts_are_cached(self):
+        with self.installed_client_boundary() as (calls, unused_binaries):
+            result = galera_peers.read_peers(
+                self.store, 'G', self.active['id'], self.active, 'generation-one',
+                None, self.guard, None, recovery=True)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual({call[0] for call in calls}, {profile['host'] for profile in self.profiles})
+        self.assertTrue(all(call[2].startswith('DELIMITER ') for call in calls))
+        self.assertEqual([peer['outcome'] for peer in result['peers']], ['skipped_active', 'read', 'read'])
 
     def test_unavailable_report_refuses_before_any_open_or_secret_lookup(self):
         self.report['available'] = False
