@@ -42,6 +42,15 @@ TTL = 600
 ATTEMPT_TTL = 1800
 RUN_TIMEOUT = 900
 PENDING_MARGIN = 60
+TRUST_COMMAND_TIMEOUT = 10
+MAX_TRUST_FILES = 32
+# After claiming, three final guards each prepare trust: at most four 10 s
+# sftp configuration reads, one 5 s Keychain capability read, and two ssh -G
+# plus 32 files * two ssh-keygen lookups. Each bounded command also gets
+# 1 s process cleanup and, on Windows, 1 s taskkill. Runner preparation can
+# repeat a 10 s capability read and a 5 s Keychain read. Do not assume caches
+# are warm. The last spawn guard enforces this ceiling even if local I/O stalls.
+PRE_SPAWN_TIMEOUT = 3 * (4 * 10 + 5 + (2 + MAX_TRUST_FILES * 2) * (TRUST_COMMAND_TIMEOUT + 2)) + 10 + 5
 MAX_SESSIONS = 64
 MAX_SFTP = 15
 MAX_COMPONENT_MEMBERS = 16
@@ -346,7 +355,7 @@ def _transport_trust(record, explicit):
     def local(argv):
         try:
             result = connector._run_bounded(
-                argv, 10, env=ssh_tunnel.ssh_environment(),
+                argv, TRUST_COMMAND_TIMEOUT, env=ssh_tunnel.ssh_environment(),
                 stdout_limit=1 << 20, stderr_limit=65536, kill_tree=True)
         except (OSError, subprocess.SubprocessError, connector.ConnectorError):
             raise ValueError('The effective SSH configuration or trusted keys could not be checked. Nothing was run.') from None
@@ -420,7 +429,7 @@ def _transport_trust(record, explicit):
         if value != 'none':
             paths.extend(sftp._paths_of(value))
     paths = sorted(set(paths))
-    if len(paths) > 32 or record['_known_hosts'] not in paths:
+    if len(paths) > MAX_TRUST_FILES or record['_known_hosts'] not in paths:
         raise ValueError('SSH did not retain the workspace trusted-key file. Nothing was run.')
 
     # Inspect the actual pinned command configuration too. The unpinned read
@@ -1455,9 +1464,9 @@ def _acknowledge_unknown(session, node, workspace):
 
     A live in-process run can never be released. Across processes, allow this
     only after the recorded spawn plus the runner's ceiling and a margin,
-    under the same SQLite write lock used by claims. Preparation has no hard
-    ceiling, so a missing spawn time cannot safely age out. Preserve the
-    command audit with an unknown outcome.
+    under the same SQLite write lock used by claims. Without a spawn record,
+    wait from creation plus the enforced preparation ceiling as well.
+    Preserve the command audit with an unknown outcome.
     """
     with _RUN_LOCK:
         if _run_key(workspace, node) in _RUNS:
@@ -1472,19 +1481,22 @@ def _acknowledge_unknown(session, node, workspace):
             now = datetime.datetime.now(datetime.timezone.utc)
             for row in rows:
                 spawned_at = row['target'].get('spawned_at')
+                wait = RUN_TIMEOUT + PENDING_MARGIN
                 if spawned_at is None:
-                    raise ValueError('The command has no recorded spawn time. Its pending claim cannot be released safely.')
+                    wait += PRE_SPAWN_TIMEOUT
                 try:
                     created = datetime.datetime.fromisoformat(row['attempted_at'].replace('Z', '+00:00'))
-                    started = datetime.datetime.fromisoformat(spawned_at.replace('Z', '+00:00'))
+                    started = (created if spawned_at is None else
+                               datetime.datetime.fromisoformat(spawned_at.replace('Z', '+00:00')))
                     old_enough = (created.utcoffset() is not None and started.utcoffset() is not None
                                   and created <= started
-                                  and (now - started).total_seconds() > RUN_TIMEOUT + PENDING_MARGIN)
+                                  and (now - started).total_seconds() > wait)
                 except (TypeError, ValueError, AttributeError, OverflowError):
                     old_enough = False
                 if not old_enough:
-                    raise ValueError('Wait at least %s seconds after the command started before acknowledging an unknown outcome.'
-                                     % (RUN_TIMEOUT + PENDING_MARGIN))
+                    origin = 'claim was created' if spawned_at is None else 'command started'
+                    raise ValueError('Wait at least %s seconds after the %s before acknowledging an unknown outcome.'
+                                     % (wait, origin))
             fields = dbops._finish_fields('unknown', outcome='unknown',
                 message='The operator acknowledged that this abandoned host command has an unknown outcome. It may have run.',
                 after={'acknowledged_outcome_unknown': True, 'session': session['id'], 'node': node['node']})
@@ -1543,9 +1555,9 @@ def _record_spawn(audit):
     """Durably date the send boundary without replacing the claim identity.
 
     A backend can die during preparation or between spawn and this write.
-    Without this timestamp the pending claim stays locked, however old its
-    creation time is. The callback runs after Popen, so dating it here can
-    only extend the minimum wait, never shorten the runner's ceiling.
+    Without this timestamp acknowledgement must also allow the preparation
+    ceiling from claim creation. The callback runs after Popen, so dating it
+    here can only extend the minimum wait, never shorten the runner's ceiling.
     """
     connection = audit.store._transaction()
     try:
@@ -1787,6 +1799,7 @@ def _run_locked(payload, workspace, session):
             progress.cancel = event
             progress.set('checking')
             target = {'node': node['node'], 'gcomm_uuid': node.get('last_proved_gcomm_uuid'), 'ssh_id': ssh['id']}
+            preparation_started = time.monotonic()
             _claim_attempt(audit, session, node, workspace, row['command'], target,
                            {'host_proof': proof, 'evidence_hash': details['evidence_hash']})
             def final_check():
@@ -1797,6 +1810,8 @@ def _run_locked(payload, workspace, session):
                 # Revalidate consent after that work, not only before it.
                 _login_guard(session, workspace)
                 _guard(session, workspace)
+                if time.monotonic() - preparation_started > PRE_SPAWN_TIMEOUT:
+                    raise ValueError('Host-command preparation timed out. Review again. Nothing was run.')
 
             final_check()
             run_host = _transport_function(galera_host, 'run', ('host_key_alias', 'on_spawn'))

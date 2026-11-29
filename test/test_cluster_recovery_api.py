@@ -2651,11 +2651,13 @@ class ClusterRecoveryAPITests(GroupCase):
         """Persist a real pending audit with controlled creation and spawn ages."""
         created = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)
         attempted_at = created.isoformat()
-        spawned_at = (created + datetime.timedelta(seconds=spawn_delay)).isoformat()
+        target = {'node': node}
+        if spawn_delay is not None:
+            target['spawned_at'] = (created + datetime.timedelta(seconds=spawn_delay)).isoformat()
         profile = self.store.get('profile', node)
         audit = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui', connection=self.request(profile))
         with mock.patch.object(dbops, '_now', return_value=attempted_at):
-            audit.attempt(['mariadbd --wsrep-recover'], target={'node': node, 'spawned_at': spawned_at})
+            audit.attempt(['mariadbd --wsrep-recover'], target=target)
         return audit.id
 
     def test_old_pending_claim_requires_explicit_unknown_acknowledgement_and_keeps_audit(self):
@@ -2692,7 +2694,8 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.assertRaisesRegex(ValueError, 'Wait|wait'):
             self.evidence(report, self.names[0], 'outcome_unknown')
         self.assertEqual(self.store.audit_records(record_id=young)[0]['status'], 'pending')
-        old = self.pending_host_claim(self.names[1], cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 1)
+        old = self.pending_host_claim(self.names[1], cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN
+                                     + cluster_recovery.PRE_SPAWN_TIMEOUT + 1, spawn_delay=None)
         key = cluster_recovery._run_key(self.workspace, session['nodes'][self.names[1]])
         with cluster_recovery._RUN_LOCK:
             cluster_recovery._RUNS[key] = {'session': session['id'], 'event': threading.Event()}
@@ -2707,7 +2710,8 @@ class ClusterRecoveryAPITests(GroupCase):
     def test_pending_claim_ages_from_late_spawn_not_creation(self):
         report = self.prepare_stopped()
         interval = cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN
-        claim = self.pending_host_claim(self.names[0], interval + 1, spawn_delay=90)
+        claim = self.pending_host_claim(self.names[0], interval + cluster_recovery.PRE_SPAWN_TIMEOUT + 1,
+                                       spawn_delay=cluster_recovery.PRE_SPAWN_TIMEOUT + 90)
         row = self.store.audit_records(record_id=claim)[0]
         spawned_at = datetime.datetime.fromisoformat(row['target']['spawned_at'])
         session = cluster_recovery._registry(self.workspace).sessions[report['session']]
@@ -2727,21 +2731,88 @@ class ClusterRecoveryAPITests(GroupCase):
             self.evidence(report, self.names[0], 'outcome_unknown')
         self.assertEqual(self.store.audit_records(record_id=claim)[0]['status'], 'unknown')
 
-    def test_pending_claim_without_valid_spawn_time_never_ages_from_creation(self):
+    def test_pending_claim_without_spawn_time_waits_for_creation_and_preparation_bound(self):
+        report = self.prepare_stopped()
+        interval = cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + cluster_recovery.PRE_SPAWN_TIMEOUT
+        claim = self.pending_host_claim(self.names[0], interval + 1, spawn_delay=None)
+        row = self.store.audit_records(record_id=claim)[0]
+        created = datetime.datetime.fromisoformat(row['attempted_at'])
+        # The backend may have died after SSH started but before recording it.
+        # Neither the spawn-only wait nor the exact fallback boundary releases it.
+        for elapsed in (cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN, interval - 1, interval):
+            with self.subTest(elapsed=elapsed), \
+                    mock.patch.object(cluster_recovery.datetime, 'datetime', wraps=datetime.datetime) as clock:
+                clock.now.return_value = created + datetime.timedelta(seconds=elapsed)
+                with self.assertRaisesRegex(ValueError, 'Wait'):
+                    self.evidence(report, self.names[0], 'outcome_unknown')
+            self.assertEqual(self.store.audit_records(record_id=claim)[0], row)
+        with mock.patch.object(cluster_recovery.datetime, 'datetime', wraps=datetime.datetime) as clock, \
+                self.host_run() as runner:
+            clock.now.return_value = created + datetime.timedelta(seconds=interval, microseconds=1)
+            with self.assertRaisesRegex(ValueError, 'pending host-command audit'):
+                self.review(report, self.names[0])
+            result = self.evidence(report, self.names[0], 'outcome_unknown')
+            runner.assert_not_called()
+        finished = self.store.audit_records(record_id=claim)[0]
+        self.assertEqual(finished['status'], 'unknown')
+        self.assertEqual(finished['outcome'], 'unknown')
+        self.assertIs(finished['after']['acknowledged_outcome_unknown'], True)
+        self.assertIn('may have run', finished['message'].lower())
+        for field in ('id', 'attempted_at', 'target', 'statements', 'verified'):
+            self.assertEqual(finished[field], row[field])
+        self.assertFalse(result['inventory_complete'])
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        node = session['nodes'][self.names[0]]
+        self.assertIsNone(node['running'])
+        self.assertIsNone(node['seqno'])
+
+    def test_pending_claim_without_spawn_time_requires_valid_creation_time(self):
+        report = self.prepare_stopped()
+        claim = self.pending_host_claim(self.names[0], 86400, spawn_delay=None)
+        future = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)).isoformat()
+        for value in ('', 'not-a-time', '2026-01-01T00:00:00', future):
+            with self.subTest(attempted_at=value):
+                self.assertTrue(self.store.audit_complete(claim, {'attempted_at': value}))
+                row = self.store.audit_records(record_id=claim)[0]
+                with self.assertRaisesRegex(ValueError, 'Wait'):
+                    self.evidence(report, self.names[0], 'outcome_unknown')
+                self.assertEqual(self.store.audit_records(record_id=claim)[0], row)
+
+    def test_pending_claim_with_invalid_spawn_time_never_ages_from_creation(self):
         report = self.prepare_stopped()
         claim = self.pending_host_claim(self.names[0], 86400)
         row = self.store.audit_records(record_id=claim)[0]
         future = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)).isoformat()
         earlier = (datetime.datetime.fromisoformat(row['attempted_at']) - datetime.timedelta(seconds=1)).isoformat()
-        for value in (None, '', 'not-a-time', '2026-01-01T00:00:00', future, earlier, 123, {}):
+        for value in ('', 'not-a-time', '2026-01-01T00:00:00', future, earlier, 123, {}):
             with self.subTest(spawned_at=value):
                 target = dict(row['target'], spawned_at=value)
-                if value is None:
-                    target.pop('spawned_at')  # Legacy claim or crash before the callback was persisted.
                 self.assertTrue(self.store.audit_complete(claim, {'target': json.dumps(target)}))
                 with self.assertRaises(ValueError):
                     self.evidence(report, self.names[0], 'outcome_unknown')
                 self.assertEqual(self.store.audit_records(record_id=claim)[0]['status'], 'pending')
+
+    def test_preparation_ceiling_refuses_a_delayed_final_spawn_guard(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        now = cluster_recovery.time.monotonic()
+        clock = types.SimpleNamespace(monotonic=mock.Mock(return_value=now))
+        def runner(*args, **kwargs):
+            self.assertFalse(kwargs['cancel'].is_set())
+            clock.monotonic.return_value = now + cluster_recovery.PRE_SPAWN_TIMEOUT + 1
+            kwargs['cancel'].is_set()
+            raise AssertionError('Expired preparation must refuse before spawning SSH.')
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with mock.patch.object(cluster_recovery, 'time', clock), \
+                    self.host_run(side_effect=runner, spawned=False), \
+                    self.assertRaisesRegex(ValueError, 'preparation timed out.*Nothing was run'):
+                self.run_review(report, self.names[0], review)
+        rows = [row for row in self.store.audit_records() if row['operation'] == cluster_recovery.OPERATION]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['status'], 'refused')
+        self.assertNotIn('spawned_at', rows[0]['target'])
+        self.assertFalse(self.store.audit_records(status='pending'))
 
     def test_runner_records_actual_spawn_time_and_preserves_claim_identity(self):
         report = self.prepare_stopped()
