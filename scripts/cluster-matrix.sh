@@ -168,7 +168,7 @@ GALERA_VERSIONS="10.11 11.4 11.8 12.3"
 GALERA_DEFAULT_VERSION="11.8"
 PXC_VERSIONS="8.0 8.4"
 PXC_DEFAULT_VERSION="8.4"
-SSHD_IMAGE="mf-cluster-sshd"
+SSHD_IMAGE="mf-cluster-sshd:2"
 
 log() { echo "[cluster-matrix] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -532,14 +532,39 @@ arb_up() {
     -a "gcomm://$a" -g "$( [ "$c" = galera ] && echo mf_galera || echo mf_pxc)" -n "$cn" "$@" > /dev/null
 }
 
+# wait_arb CLUSTER [SECONDS]: until a data node sees the arbitrator in the
+# cluster (wsrep_cluster_size = data nodes + 1, status Primary). garbd counts
+# as a member once it joins; the health gate checks that size, so the up has
+# to wait for the join before the gate runs.
+wait_arb() {
+  local c="$1" limit="${2:-90}" i line want n
+  want=$(( $(data_nodes "$c" | wc -w | tr -d ' ') + 1 ))
+  for i in $(seq 1 "$limit"); do
+    for n in $(data_nodes "$c"); do
+      is_up "$n" || continue
+      line="$(wsrep_line "$n")"
+      case "$line" in
+        "$want Primary "*) log "$c: arbitrator $(arb_name "$c") joined ($n sees size $want, ${i}s)"; return 0 ;;
+      esac
+    done
+    sleep 1
+  done
+  log "$c: arbitrator $(arb_name "$c") did not join within ${limit}s (no data node reports size $want and Primary)"
+  return 1
+}
+
 # --- SSH sidecars (--ssh) ---------------------------------------------------
 # sshd_image: a small sshd for the sidecars. Neither the MariaDB nor the PXC
 # images ship an sshd, so it is built locally from alpine:3 (Docker library),
-# with the mflab user logins run as.
+# with the mflab user logins run as. adduser -D leaves the shadow password as
+# "!" (locked), and OpenSSH refuses even key logins for a locked account, so
+# the build unlocks the account without a usable password ("*": no password
+# login is possible). The image tag carries a version: bumping it makes a
+# cached image from before the account fix get rebuilt.
 sshd_image() {
   if ! docker image inspect "$SSHD_IMAGE" > /dev/null 2>&1; then
     log "building $SSHD_IMAGE (alpine:3 + openssh, user mflab)"
-    printf 'FROM alpine:3\nRUN apk add --no-cache openssh && adduser -D -s /bin/sh mflab\n' \
+    printf 'FROM alpine:3\nRUN apk add --no-cache openssh && adduser -D -s /bin/sh mflab && sed -i "s/^mflab:!:/mflab:*:/" /etc/shadow\n' \
       | docker build -q -t "$SSHD_IMAGE" - > /dev/null 2> "$LOGS/sshd-build.log" \
       || { log "sshd image build failed: $(tail -3 "$LOGS/sshd-build.log")"; return 1; }
   fi
@@ -602,7 +627,10 @@ wsrep_up() {
     run_wsrep_node "$n" join
     wait_ready "$n" 400 && wait_synced "$n" 400 || die "$n did not join"
   done
-  if [ -f "$STATE/$c.arbitrator" ]; then arb_up "$c" || die "$c: arbitrator did not start"; fi
+  if [ -f "$STATE/$c.arbitrator" ]; then
+    arb_up "$c" || die "$c: arbitrator did not start"
+    wait_arb "$c" 90 || die "$c: arbitrator $(arb_name "$c") did not join the cluster"
+  fi
   if [ -f "$STATE/$c.ssh" ]; then
     for n in $(data_nodes "$c"); do ssh_up "$n" || die "$n: sshd sidecar did not start"; done
   fi
