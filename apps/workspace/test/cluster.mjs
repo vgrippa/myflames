@@ -36,6 +36,8 @@ const l5Shots = fileURLToPath(new URL("../../../local/galera/int2/shots-l5/", im
 mkdirSync(l5Shots, { recursive: true });
 const l5bShots = fileURLToPath(new URL("../../../local/galera/int2/shots-l5b/", import.meta.url));
 mkdirSync(l5bShots, { recursive: true });
+const fx5Shots = fileURLToPath(new URL("../../../local/galera/int2/shots-fx5/", import.meta.url));
+mkdirSync(fx5Shots, { recursive: true });
 
 const R = {};
 for (const name of ["galera-11.8-healthy", "galera-11.8-donor", "galera-11.8-two-of-three", "galera-11.8-non-primary", "pxc-8.4-healthy",
@@ -65,7 +67,7 @@ const windowMock = { body: null, delay: 0 };
 // the backend; mocked here from the shared contract. Every call is recorded:
 // none must happen on Cluster open (collect only on a click).
 const recoveryCalls = [];
-const recoveryMock = { collect: null, collectDelay: 0, evidence: null, commands: null, review: null, run: null, runDelay: 0 };
+const recoveryMock = { collect: null, collectDelay: 0, evidence: null, evidenceDelay: 0, commands: null, review: null, run: null, runDelay: 0 };
 // The reviewed action's result, armed per case (body, delay).
 const actionMock = { body: null, delay: 1500 };
 // Filled with the saved ids of the galera group profiles before they connect.
@@ -110,7 +112,7 @@ const h = await open("/api/live/cluster", "cluster", {
   "/api/live/cluster/recovery/evidence": (body) => {
     recoveryCalls.push({ kind: "evidence", body });
     return recoveryMock.evidence
-      ? { status: 200, body: recoveryMock.evidence }
+      ? { status: 200, body: recoveryMock.evidence, delay: recoveryMock.evidenceDelay }
       : { status: 400, body: { error: "The recovery evidence answer is not armed in this case." } };
   },
   "/api/live/cluster/recovery/commands": (body) => {
@@ -3291,7 +3293,10 @@ try {
   const recoveryNode = (name, over = {}) => ({
     node: galeraIds[name] || name, profile_id: galeraIds[name] || null, name,
     ssh_connection_id: null, sftp_state_dir: null, sudo: false, revision: 0,
-    sql: "none", sql_reason: null, ssh: "none", ssh_reason: null, limits: [],
+    // The real server reads sql "none" only on a component member without a
+    // saved connection in the group; a saved node it could not read is
+    // "failed" (cluster_recovery.py _empty_node).
+    sql: "failed", sql_reason: "The database connection has not been read.", ssh: "none", ssh_reason: null, limits: [],
     running: null, running_source: null,
     evidence: recoveryEvidence(null, { source: null }), install: recoveryInstall(),
     verdict: "unknown", why: "", needs: [], ...over,
@@ -3492,6 +3497,73 @@ try {
   await page.evaluate(() => { delete document.documentElement.dataset.theme; });
   await page.setViewport({ width: 1440, height: 1000 });
   await pause(250);
+
+  // FX-5: the Needs evidence state in its fixed form (1440 light), then the
+  // three display fixes. Start from a fresh collection of the needs report.
+  recoveryMock.collect = needsReport;
+  await closeRecovery();
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "light";
+    try { localStorage.setItem("myflames.theme", "light"); } catch {}
+  });
+  await pause(300);
+  await page.screenshot({ path: path.join(fx5Shots, "recovery-needs-evidence-1440-light.png") });
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+
+  // UI-R3: the Refused reasons read like the node notes (the same computed
+  // size and line height), not the dialog's default list font.
+  const refusedStyle = await page.evaluate(() => {
+    const read = (el) => { const s = getComputedStyle(el); return [s.fontSize, s.lineHeight]; };
+    return { li: read(document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-refused li")),
+      need: read(document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-need")) };
+  });
+  assert.deepEqual(refusedStyle.li, refusedStyle.need, "UI-R3: the Refused reasons read like the node notes");
+  assert.equal(refusedStyle.li[0], "12px", "UI-R3: the small recovery text, not the default list font");
+
+  // UI-R1: the inventory checkbox follows the server's inventory_complete.
+  // A failed send reverts it and says why; in flight the control shows its
+  // busy state and still reads the server state.
+  recoveryMock.evidence = null;
+  recoveryMock.evidenceDelay = 0;
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-inventory input");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-evidence-error", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-evidence-error"), /not armed/);
+  assert.equal(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-inventory input", (i) => i.checked), false,
+    "UI-R1: a failed confirmation reverts to the server report");
+  recoveryMock.evidence = recoveryAnswer({ ...needsReport, inventory_complete: true });
+  recoveryMock.evidenceDelay = 800;
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-inventory input");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-inventory.is-busy");
+  assert.equal(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-inventory input", (i) => i.checked), false,
+    "UI-R1: in flight the checkbox still shows the server state");
+  assert.equal(await page.$("dialog.cluster-recovery[open] .cluster-recovery-evidence-error"), null,
+    "UI-R1: a new send clears the error");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory input")?.checked === true);
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory.is-busy"));
+  recoveryMock.evidence = null;
+  recoveryMock.evidenceDelay = 0;
+
+  // UI-R2: the node card and the Node access table read one source, the
+  // server node row. A saved connection never reads as "No database
+  // connection" on the card while the table lists it; a component member
+  // without one says "None in this group".
+  recoveryMock.collect = recoveryAnswer({ nodes: [...needsReport.nodes,
+    recoveryNode("galera-4", { node: "member:unsaved-g4", profile_id: null, sql: "none",
+      sql_reason: "No database connection: myflames cannot read this node's state, position or flow control, and cannot desync, resync or bootstrap it." })] });
+  await closeRecovery();
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  const cardAccess = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node", (els) => els.map((e) => ({
+    node: e.dataset.node, access: e.querySelector(".cluster-recovery-node-access")?.textContent || "" })));
+  assert.ok(cardAccess.find((r) => r.node === "galera-2").access.startsWith("Database not read"),
+    "UI-R2: a saved connection the server could not read is Database not read, on card and table alike");
+  assert.ok(cardAccess.find((r) => r.node === "galera-4").access.startsWith("No database connection"),
+    "UI-R2: a member without a saved connection in the group says so");
+  const accessDb = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-access tbody tr", (els) => els.map((tr) => [tr.dataset.node, tr.cells[1].textContent]));
+  assert.deepEqual(accessDb, [["galera-1", "galera-1"], ["galera-2", "galera-2"], ["galera-3", "galera-3"], ["galera-4", "None in this group"]],
+    "UI-R2: the table reads the server node rows, never the profiles list");
 
   // Ready: most advanced, the acknowledgement with its exact text, then
   // commands. The first use asks the mode; "Don't ask again" stores it.

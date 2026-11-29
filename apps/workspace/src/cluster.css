@@ -1190,6 +1190,19 @@ dialog.cluster-recovery-chooser {
   padding: 0 0 0 var(--space-4);
 }
 
+/* The Refused reasons read like the node notes (the small recovery text),
+   not the dialog's default list font. */
+.cluster-recovery-refused li {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-evidence-error {
+  margin: calc(-1 * var(--space-2)) 0 var(--space-3);
+}
+
 .cluster-recovery-nodes > ul {
   padding-left: 0;
   list-style: none;
@@ -1229,6 +1242,7 @@ dialog.cluster-recovery-chooser {
 .cluster-recovery-limit {
   margin: var(--space-1) 0 0;
   font-size: var(--text-sm);
+  line-height: var(--leading-sm);
   overflow-wrap: anywhere;
 }
 

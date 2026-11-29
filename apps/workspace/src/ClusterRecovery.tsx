@@ -243,10 +243,12 @@ const VERDICT_LABEL: Record<RecoveryNode["verdict"], string> = {
   behind: "Behind",
 };
 
-export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
+export function ClusterRecovery({ connection, groupName, onClose }: {
   connection: Connection;
   /** The active connection group ("" outside one: the panel says why). */
   groupName: string;
+  /** Accepted for callers; the panel shows only the server's node rows,
+   * never a derivation from the saved profiles list. */
   profiles?: Profile[];
   onClose: () => void;
 }) {
@@ -270,6 +272,7 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
   const [chooser, setChooser] = useState<{ pending: (mode: "show" | "ssh_after_review") => void } | null>(null);
   const [sessionMode, setSessionMode] = useState<"show" | "ssh_after_review" | null>(null);
   const [busyEvidence, setBusyEvidence] = useState(false);
+  const [evidenceError, setEvidenceError] = useState("");
   const report = collect.phase === "report" ? collect.report : null;
   const mode: "show" | "ssh_after_review" = sessionMode || report?.mode || currentUiPreferences().galera_host_commands;
 
@@ -295,6 +298,7 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
     const controller = new AbortController();
     collectAbort.current = controller;
     setCollect({ phase: "collecting", session });
+    setEvidenceError("");
     collectClusterRecovery(connection, session, controller.signal).then((next) => {
       if (collectAbort.current !== controller) return;
       collectAbort.current = null;
@@ -314,10 +318,13 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
   async function evidence(node: string, kind: RecoveryEvidenceKind, body?: { text?: string; facts?: Record<string, unknown> }) {
     if (!report || busyEvidence) return;
     setBusyEvidence(true);
+    setEvidenceError("");
     try {
       adopt(await sendClusterRecoveryEvidence(report.session, node, kind, body));
-    } catch {
-      /* The panel keeps the last report; a failed send is visible in the status. */
+    } catch (e) {
+      // The panel keeps the last report, so a failed send reverts the control
+      // to it; the error line says why.
+      setEvidenceError((e as Error).message || "The evidence was not accepted.");
     } finally {
       setBusyEvidence(false);
     }
@@ -402,7 +409,9 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
         <div className="cluster-recovery-node-head">
           <span className="cluster-recovery-node-name">{node.name}</span>
           <span className="cluster-recovery-node-access">
-            {node.sql === "read" ? "Database read" : node.sql === "failed" ? `Database not read${node.sql_reason ? `: ${node.sql_reason}` : ""}` : "No database connection"}
+            {!node.profile_id ? "No database connection"
+              : node.sql === "read" ? "Database read"
+              : `Database not read${node.sql_reason ? `: ${node.sql_reason}` : ""}`}
             {" · "}
             {node.ssh === "linked" ? `SSH${sshName ? ` ${sshName}` : " linked"}` : node.ssh === "failed" ? `SSH failed${node.ssh_reason ? `: ${node.ssh_reason}` : ""}` : "No SSH connection"}
           </span>
@@ -507,7 +516,10 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
             const sshId = `${base}-ssh-${node.name}`;
             const sudoId = `${base}-sudo-${node.name}`;
             const stateDir = typeof node.install?.state_dir === "string" ? node.install.state_dir : null;
-            const dbName = node.profile_id ? profiles?.find((p) => p.id === node.profile_id)?.name || node.name : null;
+            // One source for the card and this table: the server's node row.
+            // Its name is the saved connection's name in the group; a node
+            // without one reads "None in this group", never a profiles lookup.
+            const dbName = node.profile_id ? node.name : null;
             return (
               <tr key={node.node} data-node={node.name}>
                 <th scope="row">{node.name}</th>
@@ -567,10 +579,11 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
                 <ToolbarButton primary onClick={() => startCollect(report.session)}>Collect again</ToolbarButton>
               </div>
             )}
-            <Checkbox className="cluster-recovery-inventory" checked={report.inventory_complete} disabled={busyEvidence}
+            <Checkbox className="cluster-recovery-inventory" checked={report.inventory_complete} busy={busyEvidence}
               onChange={(on) => { if (on && firstNodeKey) void evidence(firstNodeKey, "inventory_complete"); }}>
               These are all the nodes of this cluster
             </Checkbox>
+            {evidenceError && <p className="hint error cluster-recovery-evidence-error" role="alert">{evidenceError}</p>}
             {decisionBlock}
             <section className="cluster-recovery-nodes" aria-label="Nodes">
               <span className="cluster-row-label">Nodes</span>
