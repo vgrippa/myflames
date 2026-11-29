@@ -1,0 +1,527 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Galera active-node health window",
+  "description": "POST /api/live/cluster/window accepts connection and optional integer interval_s (default 5; clamped to 1 through 60). Other top-level fields are ignored; non-integer intervals use the default. Two server-built samples bind the same active node, with no peer logins or persisted topology identity. No provider or unbound identity returns only schema, available and a fixed message.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/available"
+    },
+    {
+      "$ref": "#/$defs/unavailable"
+    }
+  ],
+  "$defs": {
+    "available": {
+      "type": "object",
+      "required": [
+        "schema",
+        "interval_s",
+        "rates",
+        "now",
+        "since_reset",
+        "ist",
+        "latency",
+        "delayed",
+        "findings",
+        "notes",
+        "available",
+        "supersedes"
+      ],
+      "properties": {
+        "schema": {
+          "const": "galera-window-1.0"
+        },
+        "interval_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Measured seconds between samples, including the second query. May exceed the requested wait of 1 to 60 seconds. Null if elapsed time is unavailable."
+        },
+        "rates": {
+          "type": "object",
+          "required": [
+            "replicated",
+            "replicated_bytes",
+            "received",
+            "received_bytes",
+            "local_commits",
+            "local_cert_failures",
+            "local_bf_aborts",
+            "local_replays",
+            "last_committed",
+            "flow_control_paused_ns",
+            "flow_control_sent",
+            "flow_control_recv",
+            "flow_control_paused"
+          ],
+          "properties": {
+            "replicated": {
+              "$ref": "#/$defs/rate"
+            },
+            "replicated_bytes": {
+              "$ref": "#/$defs/rate"
+            },
+            "received": {
+              "$ref": "#/$defs/rate"
+            },
+            "received_bytes": {
+              "$ref": "#/$defs/rate"
+            },
+            "local_commits": {
+              "$ref": "#/$defs/rate"
+            },
+            "local_cert_failures": {
+              "$ref": "#/$defs/rate"
+            },
+            "local_bf_aborts": {
+              "$ref": "#/$defs/rate"
+            },
+            "local_replays": {
+              "$ref": "#/$defs/rate"
+            },
+            "last_committed": {
+              "$ref": "#/$defs/rate"
+            },
+            "flow_control_paused_ns": {
+              "$ref": "#/$defs/rate"
+            },
+            "flow_control_sent": {
+              "$ref": "#/$defs/rate"
+            },
+            "flow_control_recv": {
+              "$ref": "#/$defs/rate"
+            },
+            "flow_control_paused": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "now": {
+          "type": "object",
+          "required": [
+            "local_recv_queue",
+            "local_send_queue",
+            "applier_thread_count",
+            "thread_count",
+            "open_transactions",
+            "last_committed",
+            "uptime_s",
+            "flow_control_active",
+            "flow_control_requested"
+          ],
+          "properties": {
+            "local_recv_queue": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "local_send_queue": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "applier_thread_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "thread_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "open_transactions": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "last_committed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "uptime_s": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "flow_control_active": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "flow_control_requested": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "since_reset": {
+          "type": "object",
+          "required": [
+            "scope",
+            "label",
+            "flow_control_paused",
+            "local_recv_queue_min",
+            "local_recv_queue_max",
+            "local_recv_queue_avg",
+            "local_send_queue_min",
+            "local_send_queue_max",
+            "local_send_queue_avg",
+            "cert_deps_distance",
+            "apply_window",
+            "commit_window"
+          ],
+          "properties": {
+            "scope": {
+              "const": "since_last_flush_status"
+            },
+            "label": {
+              "type": "string"
+            },
+            "flow_control_paused": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "local_recv_queue_min": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "local_recv_queue_max": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "local_recv_queue_avg": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "local_send_queue_min": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "local_send_queue_max": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "local_send_queue_avg": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "cert_deps_distance": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "apply_window": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "commit_window": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "ist": {
+          "type": "object",
+          "required": [
+            "local_cached_downto",
+            "last_committed",
+            "cached_seqnos",
+            "safety_gap",
+            "safe_ist_seqno",
+            "safe_seqnos",
+            "applied_per_s",
+            "scope",
+            "donor_coverage_estimate_s",
+            "summary"
+          ],
+          "properties": {
+            "local_cached_downto": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "last_committed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cached_seqnos": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "safety_gap": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "safe_ist_seqno": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "safe_seqnos": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "applied_per_s": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "scope": {
+              "const": "this_node_as_donor"
+            },
+            "donor_coverage_estimate_s": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "summary": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "latency": {
+          "type": "object",
+          "required": [
+            "raw",
+            "min_s",
+            "avg_s",
+            "max_s",
+            "stddev_s",
+            "count",
+            "scope",
+            "note"
+          ],
+          "properties": {
+            "raw": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "min_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "avg_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "max_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "stddev_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "scope": {
+              "const": "evs_stats_report_period"
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "delayed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "uuid",
+              "addr",
+              "count"
+            ],
+            "properties": {
+              "uuid": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+              },
+              "addr": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "status",
+              "title",
+              "text"
+            ],
+            "properties": {
+              "id": {
+                "enum": [
+                  "flow_control_now",
+                  "cert_failures_now",
+                  "bf_aborts_now",
+                  "recv_queue_growing",
+                  "evs_delayed"
+                ]
+              },
+              "status": {
+                "enum": [
+                  "watch",
+                  "problem"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "available": {
+          "const": true
+        },
+        "supersedes": {
+          "const": [
+            "flow_control",
+            "cert_failures"
+          ],
+          "description": "Since-start Cluster finding IDs replaced by this window. Never present on an unavailable result."
+        }
+      },
+      "additionalProperties": false
+    },
+    "unavailable": {
+      "type": "object",
+      "required": [
+        "schema",
+        "available",
+        "message"
+      ],
+      "properties": {
+        "schema": {
+          "const": "galera-window-1.0"
+        },
+        "available": {
+          "const": false
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rate": {
+      "type": "object",
+      "required": [
+        "delta",
+        "rate"
+      ],
+      "properties": {
+        "delta": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

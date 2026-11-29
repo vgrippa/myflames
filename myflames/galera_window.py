@@ -82,6 +82,8 @@ SCHEMA_VERSION = "galera-window-1.0"
 TAG = "/*myflames:cluster*/ "
 DEFAULT_INTERVAL = 5
 MIN_INTERVAL, MAX_INTERVAL = 1, 60
+NO_PROVIDER = "This connection has no loaded Galera or Percona XtraDB Cluster provider."
+IDENTITY_UNAVAILABLE = "The Galera health window could not verify the same node for both samples."
 
 STATUS_SQL = (
     "SHOW GLOBAL STATUS WHERE Variable_name LIKE 'wsrep!_%' ESCAPE '!' "
@@ -852,6 +854,19 @@ def window(first, second, elapsed_s):
 
 # ---- live sampling (read-only) ----------------------------------------------
 
+class _SampleReport(dict):
+    """Keep live identity proof outside the pure window report's JSON fields.
+
+    Only sample_window can establish this proof. The HTTP handler must never
+    infer availability from client input, rates or a diagnostic sentence.
+    """
+
+    def __init__(self, report, available=False, message=IDENTITY_UNAVAILABLE):
+        super(_SampleReport, self).__init__(report)
+        self._available = available
+        self._unavailable_message = None if available else message
+
+
 # Verified error numbers from MySQL/PXC share/messages_to_clients.txt,
 # include/errmsg.h and MariaDB sql/share/errmsg-utf8.txt (1969).
 _AUTH_ERROR_CODES = frozenset((1045, 1129, 1130, 1698, 1820, 1862, 3118, 3955))
@@ -990,17 +1005,20 @@ def sample_window(conn, interval_s=DEFAULT_INTERVAL, sleep=None, clock=None):
             if orig is not None:
                 if (getattr(exc, "identity_outcome", None) == "identity_unavailable"
                         and _partial_completed_prefix(probe, orig)):
-                    return {}, False
+                    return {}, False, IDENTITY_UNAVAILABLE
                 if not isinstance(orig, (ConnectorError, OSError)):
                     raise orig from None
                 raise _sample_error(orig) from None
             if getattr(exc, "identity_outcome", None) != "identity_unavailable":
                 raise _sample_error(exc) from None
-            return {}, False
+            return {}, False, IDENTITY_UNAVAILABLE
+        if not cluster.provider_loaded(bound.variables):
+            return {}, False, NO_PROVIDER
         node_uuid = _uuid(sample.get("wsrep_gcomm_uuid"))
-        return sample, bool(node_uuid and node_uuid == _uuid((bound.variables or {}).get("wsrep_gcomm_uuid")))
+        proved = bool(node_uuid and node_uuid == _uuid((bound.variables or {}).get("wsrep_gcomm_uuid")))
+        return sample, proved, IDENTITY_UNAVAILABLE
 
-    first, first_proved = read_sample()
+    first, first_proved, message = read_sample()
     t1 = clock()
     if not first_proved:
         report = window({}, {}, None)
@@ -1008,10 +1026,10 @@ def sample_window(conn, interval_s=DEFAULT_INTERVAL, sleep=None, clock=None):
             "The first sample's server identity and wsrep_gcomm_uuid could not be verified. "
             "Window rates and deltas were not computed."
         )
-        return report
+        return _SampleReport(report, message=message)
     read_cancel.wait(interval_s, sleep)
     read_cancel.check()
-    second, second_proved = read_sample()
+    second, second_proved, message = read_sample()
     t2 = clock()
     if not second_proved:
         # Do not publish unbound second-sample gauges or cache estimates.
@@ -1020,5 +1038,5 @@ def sample_window(conn, interval_s=DEFAULT_INTERVAL, sleep=None, clock=None):
             "The two samples could not be verified as the same server identity and wsrep_gcomm_uuid. "
             "Window rates and deltas were not computed."
         )
-        return report
-    return window(first, second, t2 - t1)
+        return _SampleReport(report, message=message)
+    return _SampleReport(window(first, second, t2 - t1), available=True)

@@ -422,11 +422,12 @@ class ClusterPeersAPITests(GroupCase):
         self.assertNotIn('rotated-password', repr(keys))
         self.assertNotIn('test-password', repr(keys))
 
-    def test_no_cli_subcommand_or_mcp_tool_reaches_peer_reader(self):
+    def test_no_cli_subcommand_or_mcp_tool_reaches_peer_or_window_reader(self):
         paths = [ROOT / 'myflames/cli.py', ROOT / 'myflames/workspace_cli.py'] + sorted(
             (ROOT / 'myflames').glob('mcp*.py'))
         self.assertGreater(len(paths), 1)
         for path in paths:
             with self.subTest(path=path.name):
                 source = path.read_text(encoding='utf-8')
-                self.assertNotRegex(source, r'galera_peers|cluster/peers|\bread_peers\b')
+                self.assertNotRegex(source, r'galera_peers|cluster/peers|\bread_peers\b|'
+                                           r'galera_window|cluster/window|\bsample_window\b')

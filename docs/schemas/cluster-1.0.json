@@ -1746,6 +1746,10 @@
         "member": {
           "type": "string",
           "description": "key of the member the finding is about."
+        },
+        "setting": {
+          "type": "string",
+          "description": "Variable name for a configuration finding from the bound Galera or PXC node."
         }
       }
     },

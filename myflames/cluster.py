@@ -240,6 +240,11 @@ GALERA_VARIABLES = (
 #: Variables read with the initial preflight. A name the server does not
 #: have is simply absent from the answer (SHOW GLOBAL VARIABLES WHERE ... IN).
 EXTRA_VARIABLES = GALERA_VARIABLES + (
+    # Configuration findings share this preflight, including its bound reread.
+    # Keep GALERA_VARIABLES as the shared membership projection; Full analysis
+    # already extends it with these configuration names in server_checks.py.
+    "binlog_format", "innodb_autoinc_lock_mode", "wsrep_applier_threads",
+    "wsrep_certify_nonpk", "wsrep_mode", "wsrep_slave_threads", "wsrep_sst_method",
     "report_port", "server_uuid", "server_id", "partial_revokes",
     "group_replication_group_name", "group_replication_single_primary_mode", "group_replication_local_address",
     "group_replication_group_seeds", "group_replication_bootstrap_group",
@@ -400,8 +405,9 @@ PORT_ZERO_NOTE = ("%s reports port 0 for %s, so only the host is shown: with wsr
 #: Certification failures: one rule and one sentence for the Cluster place
 #: and the Full analysis (checks.wsrep). The counter is the provider's.
 CERT_FAILURES_TEXT = ("wsrep_local_cert_failures is %s: transactions from this node that certification rolled "
-                      "back because they conflicted with a write from another node. It is a cumulative count kept "
-                      "by the Galera provider, not a current rate, and applications may have retried them.")
+                      "back because they conflicted with a write from another node since the Galera provider "
+                      "started. Statistics resets do not clear this counter. It is not a current rate, and "
+                      "applications may have retried them.")
 CERT_FAILURES_CAVEAT = ("Certification failures count this node's transactions that certification rolled back, "
                         "cumulative since the Galera provider started; the server asks the provider to reset its "
                         "statistics on FLUSH GLOBAL STATUS (also on FLUSH STATUS before MariaDB 11.5 and on MySQL), "
@@ -1128,6 +1134,14 @@ def _read_galera_in_scope(evidence, server, report):
     if report.get("kind") in ("galera", "pxc"):
         if report.get("available"):
             _bind_galera_identity(evidence, server, report, status)
+            if report._galera_bound:
+                from . import galera_checks
+                # Judge only variables read through this bound scope. Table
+                # checks belong to the Full analysis, not this view's reads.
+                checked = galera_checks.config_findings(
+                    server.engine, server.product, server.version, server.variables,
+                    tables=None, status=status)
+                report["findings"].extend(checked["findings"])
         else:
             report._galera_bound = False
             report._galera_identity = {}
@@ -1523,8 +1537,8 @@ def _judge_galera(report, metrics, membership, wsrep_off=False):
     paused = metrics["flow_control_paused"]
     if paused is not None and FLOW_CONTROL_WATCH <= paused <= 1:
         _finding(report, "watch", "flow_control", "Flow control paused replication",
-                 "wsrep_flow_control_paused is %s: replication waited for slow nodes %s of the time since the "
-                 "provider's statistics were last reset (%s) or since start." % (
+                 "wsrep_flow_control_paused is %s: replication waited for slow nodes %s of the time "
+                 "since start or the last statistics reset (%s). This is not a current-window rate." % (
                      paused, flow_percent(paused), reset_statement(report)))
     failures = metrics["local_cert_failures"]
     if failures:

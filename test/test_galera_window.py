@@ -5,6 +5,7 @@ XtraDB Cluster recordings in test/fixtures/cluster/ (building second samples by
 applying explicit deltas). No live server or Docker container is required.
 """
 import ast
+import copy
 import json
 import re
 import threading
@@ -14,6 +15,7 @@ from unittest import mock
 
 from myflames import cluster, connection_groups, connector, dbops, galera_window, health, read_cancel
 from _perf_replay import FakeTime, batch
+from test_chart_data import validate
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "cluster"
 ROOT = Path(__file__).resolve().parent.parent
@@ -667,6 +669,35 @@ class FindingsThresholdEdgeTests(unittest.TestCase):
 
 
 class SampleWindowTests(unittest.TestCase):
+    def test_first_unbound_sample_refuses_before_wait_or_second_read(self):
+        first = load_fixture_status("galera-healthy-galera-1", uptime=100)
+        clock = FakeTime(query_s=0)
+        conn = FakeConn([first], clock=clock, identities=[{}])
+        result = galera_window.sample_window(conn, sleep=clock.sleep, clock=clock.monotonic)
+        self.assertIs(result._available, False)
+        self.assertEqual(result._unavailable_message, galera_window.IDENTITY_UNAVAILABLE)
+        self.assertEqual(len(conn.calls), 1)
+        self.assertEqual(clock.slept, [])
+        self.assertNotIn("_available", json.dumps(result))
+
+    def test_no_provider_with_stale_status_uuid_refuses_before_second_read(self):
+        # An identity UUID alone does not establish a loaded wsrep provider.
+        first = load_fixture_status("galera-healthy-galera-1", uptime=100)
+        for provider in (None, "", "none"):
+            with self.subTest(provider=provider):
+                clock = FakeTime(query_s=0)
+                identity = {"server_id": "1", "hostname": "galera-1", "port": "3306",
+                            "version": "11.8.9-MariaDB", "wsrep_provider": provider,
+                            "wsrep_gcomm_uuid": first["wsrep_gcomm_uuid"]}
+                if provider is None:
+                    identity.pop("wsrep_provider")
+                conn = FakeConn([first], clock=clock, identities=[identity])
+                result = galera_window.sample_window(conn, sleep=clock.sleep, clock=clock.monotonic)
+                self.assertIs(result._available, False)
+                self.assertEqual(result._unavailable_message, galera_window.NO_PROVIDER)
+                self.assertEqual(len(conn.calls), 1)
+                self.assertEqual(clock.slept, [])
+
     def test_sample_window_reads_two_tagged_read_only_statements_and_sleeps(self):
         first = load_fixture_status("galera-healthy-galera-1", uptime=1000)
         second = apply_deltas(
@@ -677,6 +708,8 @@ class SampleWindowTests(unittest.TestCase):
         conn = FakeConn([first, second], clock=clock)
         report = galera_window.sample_window(conn, interval_s=5, sleep=clock.sleep, clock=clock.monotonic)
         assert_clean_report(self, report)
+        self.assertIs(report._available, True)
+        self.assertIsNone(report._unavailable_message)
         self.assertEqual(len(conn.calls), 2)
         self.assertEqual(clock.slept, [5])
         # Elapsed = 5.0 (sleep) + 0.05 (second query) = 5.05 s.
@@ -972,6 +1005,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 clock = FakeTime(query_s=0)
                 conn = FakeConn([first, second], clock=clock, identities=[identity, other])
                 report = galera_window.sample_window(conn, sleep=clock.sleep, clock=clock.monotonic)
+                self.assertIs(report._available, False)
                 self.assert_no_deltas(report)
                 self.assertTrue(any("identity" in note.lower() for note in report["notes"]))
 
@@ -986,6 +1020,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 clock = FakeTime(query_s=0)
                 conn = FakeConn([first, second], clock=clock, identities=[identity, identity])
                 report = galera_window.sample_window(conn, sleep=clock.sleep, clock=clock.monotonic)
+                self.assertIs(report._available, False)
                 self.assert_no_deltas(report)
                 self.assertTrue(any("identity" in note.lower() for note in report["notes"]))
 
@@ -1248,6 +1283,49 @@ class SamplingErrorClassificationTests(unittest.TestCase):
         )
         with self.assertRaises(connection_groups.ProfileReadError):
             galera_window.sample_window(conn, sleep=clock.sleep, clock=clock.monotonic)
+
+
+class WindowSchemaTests(unittest.TestCase):
+    def setUp(self):
+        self.schema = json.loads((ROOT / "docs/schemas/galera-window-1.0.json").read_text(encoding="utf-8"))
+
+    def response(self, first, second, elapsed):
+        result = galera_window.window(first, second, elapsed)
+        result.update(available=True, supersedes=["flow_control", "cert_failures"])
+        return result
+
+    def test_real_reports_with_findings_and_unknown_measurements_match_schema(self):
+        for name in ("galera-healthy-galera-1", "pxc-healthy-pxc-1"):
+            first = load_fixture_status(name, uptime=100)
+            second = apply_deltas(first, deltas={
+                "Uptime": 5, "wsrep_replicated": 10, "wsrep_local_cert_failures": 5,
+                "wsrep_local_bf_aborts": 2, "wsrep_flow_control_paused_ns": 3000000000,
+            }, overrides={"wsrep_local_recv_queue": 3})
+            first["wsrep_local_recv_queue"] = "1"
+            second["wsrep_evs_delayed"] = first["wsrep_gcomm_uuid"] + ":tcp://node:4567:2"
+            with self.subTest(fixture=name):
+                result = self.response(first, second, 5)
+                validate(result, self.schema)
+                self.assertEqual({item["id"] for item in result["findings"]}, set(galera_window.RULES))
+                self.assertFalse({item["id"] for item in result["findings"]} & set(result["supersedes"]))
+        for elapsed in (None, 0.00001, 60.25):
+            with self.subTest(elapsed=elapsed):
+                validate(self.response({}, {}, elapsed), self.schema)
+
+    def test_unavailable_contract_and_bad_field_shapes(self):
+        result = {"schema": galera_window.SCHEMA_VERSION, "available": False,
+                  "message": galera_window.IDENTITY_UNAVAILABLE}
+        validate(result, self.schema)
+        for field, value in (("supersedes", ["flow_control", "cert_failures"]), ("rates", {})):
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                validate(dict(result, **{field: value}), self.schema)
+        valid = self.response({}, {}, 5)
+        for field, value in (("available", False), ("supersedes", ["flow_control_now"]),
+                             ("rates", {}), ("now", {}), ("latency", None)):
+            invalid = copy.deepcopy(valid)
+            invalid[field] = value
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                validate(invalid, self.schema)
 
 
 class Python37SyntaxTests(unittest.TestCase):
