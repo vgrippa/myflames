@@ -877,13 +877,12 @@ class TestApply(unittest.TestCase):
                 if refusal in ('confirmation', 'read_only'):
                     read.assert_not_called()
                 else:
-                    # The read goes through an evidence scope over a transport
-                    # that keeps the raw login result (variables._VariableReadTransport).
+                    # The evidence scope retains any original read failure.
                     read.assert_called_once()
                     scope, read_name = read.call_args[0]
                     self.assertEqual(read_name, plan['name'])
                     self.assertIsInstance(scope, dbops.TargetEvidenceConnection)
-                    self.assertIs(scope.connection.connection, conn)
+                    self.assertIs(scope.connection, conn)
                 record = next(row for row in self.records() if row['id'] == result['audit_id'])
                 self.assertEqual((record['status'], record['outcome']), ('refused', outcome))
                 self.assertEqual(record['statements'], [TAG + expect['statement']] if expect['statement'] else [])
