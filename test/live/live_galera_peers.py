@@ -31,8 +31,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _lab import (Lab, LabError, check_lab, conn_for, lane_labs, make_home,  # noqa: E402
-                  matrix, member_named, redact, require_live, save_group,
-                  wait_for)
+                  matrix, redact, require_live, save_group, wait_for)
 
 LAB = "galera"
 GROUP = "GAL-peers-lab"
@@ -127,13 +126,18 @@ class GaleraPeersReadTest(unittest.TestCase):
                     return row.get("Value")
         return None
 
-    def _member_synced(self, needle):
+    def _member_synced(self, node):
+        # Read the node's own report: on MariaDB the active node's report has
+        # no state for other members (wsrep_cluster_members carries none), so
+        # only the recovered node's own local member state is reliable.
         def check():
             try:
-                member = member_named(self.read_cluster(), needle)
+                report = self.lab.api("/api/live/cluster",
+                                      {"connection": conn_for(node, GROUP)})
             except LabError:
                 return False
-            return member.get("state") == "Synced"
+            local = next((m for m in report.get("members") or () if m.get("local")), {})
+            return local.get("state") == "Synced"
         return check
 
     def _window(self, connection, interval_s=2):
@@ -141,7 +145,8 @@ class GaleraPeersReadTest(unittest.TestCase):
             return self.lab.api("/api/live/cluster/window",
                                 {"connection": connection, "interval_s": interval_s})
         except LabError as exc:
-            if "Unknown API endpoint" in str(exc):
+            if ("Unknown API endpoint" in str(exc) or
+                    "Unknown workspace operation" in str(exc)):
                 self.skipTest("window endpoint not in this build")
             raise
 
@@ -217,7 +222,7 @@ class GaleraPeersReadTest(unittest.TestCase):
                                      redact(peers[other["id"]].get("message")))
         finally:
             matrix("recover", name)
-            wait_for(self._member_synced(name), until=bool, timeout=300,
+            wait_for(self._member_synced(node), until=bool, timeout=300,
                      what="%s back to Synced" % name)
 
     def test_04_desync_shows_in_the_peer_row(self):
