@@ -5720,6 +5720,8 @@ class TestRedaction(unittest.TestCase):
 
 
 class OverlappingSpansStayLinear(unittest.TestCase):
+    # Bounds: about 0.2 to 0.9 s locally and up to 3.4 s on CI runners for the
+    # fixed filter; the quadratic filter took 9.5 to 14.8 s locally.
     """P1c abuse cases: many credential clauses inside one string literal end
     at the same enclosing-string end, so their spans overlap; with a top-level
     comment in the text the span filter (_without_commented_values) must not
@@ -5742,7 +5744,7 @@ class OverlappingSpansStayLinear(unittest.TestCase):
                 dbops.redact(text)
                 elapsed = time.monotonic() - began
                 print('SPAN_FILTER_TIMING %s %d chars %.3fs' % (name, len(text), elapsed), flush=True)
-                self.assertLess(elapsed, _budget(2.0))
+                self.assertLess(elapsed, _budget(6.0))
 
     def test_autosave_validation_stays_within_budget(self):
         text = self.SHAPES['clauses_in_one_literal']
@@ -5750,7 +5752,7 @@ class OverlappingSpansStayLinear(unittest.TestCase):
         validate_session_state({"tabs": [{"tab_id": "autosave", "sql": text}]})
         elapsed = time.monotonic() - began
         print('SPAN_FILTER_AUTOSAVE_TIMING %.3fs' % elapsed, flush=True)
-        self.assertLess(elapsed, _budget(2.0))
+        self.assertLess(elapsed, _budget(6.0))
 
     def test_filter_results_are_unchanged(self):
         # The values the filter keeps and drops, as on fd295314 (O2 cases of the second re-check).
