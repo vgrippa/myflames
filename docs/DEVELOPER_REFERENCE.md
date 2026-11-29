@@ -13381,7 +13381,12 @@ trusted under the bare host name of a non-default port never matches the
 `[host]:port` lookup (a bastion or a forward on port 22 of the same name),
 so the scan answers it in the `warning` field for the user to confirm
 instead of refusing; markers (`@cert-authority`, `@revoked`) refuse under
-any name. When nothing was captured the error carries ssh's first line
+any name. In the trust step (`HostKeyReview` in `SshConnections.tsx`) a
+warning shows above the fingerprint, and **Trust and connect** stays
+disabled until the checkbox "I checked that this key belongs to
+host:port" is checked; a scan without a warning adds no extra step
+(`trustReady` in `useHostKey`, browser test
+`apps/workspace/test/files-connections.mjs`). When nothing was captured the error carries ssh's first line
 (refused, unknown host) or the 15 s timeout. The lines wait under a random
 token for 5 minutes (at most 256 pending); `hostkey/trust` appends exactly
 those lines (identical lines once) and consumes the token.

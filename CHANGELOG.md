@@ -104,7 +104,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 - Live **MySQL Shell progress** now hides every line of a saved password that contains line breaks.
 - **Run over SSH after review** and the Recovery advisor's SSH reads now pin every host-key lookup shortcut off beside the reviewed trust file (`NoHostAuthenticationForLocalhost`, `VerifyHostKeyDNS` and `CheckHostIP`, plus `KnownHostsCommand` and `NoHostAuthenticationForProxyCommand` where the ssh client knows them), so an ssh_config setting such as `NoHostAuthenticationForLocalhost yes` on a forwarded loopback port can no longer switch the reviewed host-key check off.
 - Cluster recovery and peer reads now treat a node whose login fails after the server already answered (TLS or authentication-plugin errors 2007, 2026, 2059, 2061, and a lost connection while reading the login answer) as running, so it cannot be marked stopped and recovered while it is up.
-- The SSH host key scan no longer refuses a node whose name is already trusted with a different key for port 22 while the node itself listens on another port (a bastion or a forwarded port); the scan now shows that difference as a warning to confirm.
+- The SSH host key scan no longer refuses a node whose name is already trusted with a different key for port 22 while the node itself listens on another port (a bastion or a forwarded port); the scan now shows that difference as a warning to confirm. The trust step shows the warning above the fingerprint and enables **Trust and connect** only after you check that the key belongs to that host and port.
 
 ### Known issues
 
