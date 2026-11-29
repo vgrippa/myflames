@@ -141,14 +141,10 @@ class ClusterRecoveryAPITests(GroupCase):
     def ssh_options(self, record, has_secret=False, binary=None, host_key_alias=None,
                     pin_known_hosts=False):
         """Replay the sibling transport lane's pinning interface, without SSH."""
-        options = self.original_ssh_options(record, has_secret=has_secret, binary=binary)
-        if host_key_alias is not None:
-            options = ['-o', 'HostKeyAlias=' + host_key_alias] + options
-        if pin_known_hosts:
-            path = sftp.quoted_path(record['_known_hosts'])
-            options = ['-o', 'UserKnownHostsFile=' + path,
-                       '-o', 'GlobalKnownHostsFile=' + path] + options
-        return options
+        # The real transport options, so the trust check is tested against the
+        # exact pins the runner uses (GlobalKnownHostsFile is the null device).
+        return self.original_ssh_options(record, has_secret=has_secret, binary=binary,
+                                         host_key_alias=host_key_alias, pin_known_hosts=pin_known_hosts)
 
     @contextlib.contextmanager
     def host_run(self, return_value=None, side_effect=None, spawned=True):

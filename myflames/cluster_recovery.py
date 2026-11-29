@@ -437,9 +437,15 @@ def _transport_trust(record, explicit):
             if not separator or not key:
                 raise ValueError('The pinned SSH configuration is incomplete. Nothing was run.')
             pinned_config.setdefault(key, []).append(value.strip())
+        # sftp.ssh_options pins UserKnownHostsFile to the workspace file and
+        # GlobalKnownHostsFile to the null device (no global trust at all).
+        empty = ('NUL',) if os.name == 'nt' else ('/dev/null',)
         for key in ('userknownhostsfile', 'globalknownhostsfile'):
             values = pinned_config.get(key, [])
-            if len(values) != 1 or sftp._paths_of(values[0]) != [record['_known_hosts']]:
+            paths = sftp._paths_of(values[0]) if len(values) == 1 else None
+            pinned_ok = paths == [record['_known_hosts']] or (
+                key == 'globalknownhostsfile' and paths is not None and len(paths) == 1 and paths[0] in empty)
+            if not pinned_ok:
                 raise ValueError('SSH did not pin its trusted-key files to the reviewed workspace file. Nothing was run.')
         for key in ('hostkeyalias', 'hostname', 'port', 'user'):
             if pinned_config.get(key) != config.get(key):
@@ -452,6 +458,10 @@ def _transport_trust(record, explicit):
 
     def contents(path):
         sftp.quoted_path(path)
+        if path in ('/dev/null', 'NUL', os.devnull):
+            # A null-device trust file holds no keys (the runner pins
+            # GlobalKnownHostsFile to it); treat it like an absent file.
+            return None
         try:
             with open(path, 'rb') as stream:
                 info = os.fstat(stream.fileno())
