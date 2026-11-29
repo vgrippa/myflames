@@ -1,0 +1,377 @@
+{
+  "guides": {
+    "cluster-grant": {
+      "app_version": "3.6.0",
+      "file": "howto-cluster-grant.gif",
+      "recorded_at": "2026-11-29T23:13:59Z",
+      "sources": {
+        "apps/workspace/src/ClusterPlace.tsx": "5a05805d15642b54d797c6efd30123860ebdec7592b637bbec2f5c1f60e1bf06",
+        "apps/workspace/src/cluster.css": "5cd92dffb652d98319dd93c194bdb80048e9460c8f82fd52267155d9fba405c8",
+        "apps/workspace/src/clusterApi.ts": "5c79565491f9db0e8cb009e433e121f79195a1aebc4496a68ff264a9a05f5f25"
+      }
+    },
+    "cluster-primary": {
+      "app_version": "3.6.0",
+      "file": "howto-cluster-primary.gif",
+      "recorded_at": "2026-11-29T23:13:32Z",
+      "sources": {
+        "apps/workspace/src/ClusterPlace.tsx": "5a05805d15642b54d797c6efd30123860ebdec7592b637bbec2f5c1f60e1bf06",
+        "apps/workspace/src/cluster.css": "5cd92dffb652d98319dd93c194bdb80048e9460c8f82fd52267155d9fba405c8",
+        "apps/workspace/src/clusterApi.ts": "5c79565491f9db0e8cb009e433e121f79195a1aebc4496a68ff264a9a05f5f25"
+      }
+    },
+    "cluster-reasons": {
+      "app_version": "3.6.0",
+      "file": "howto-cluster-reasons.gif",
+      "recorded_at": "2026-11-29T23:13:46Z",
+      "sources": {
+        "apps/workspace/src/ClusterPlace.tsx": "5a05805d15642b54d797c6efd30123860ebdec7592b637bbec2f5c1f60e1bf06",
+        "apps/workspace/src/cluster.css": "5cd92dffb652d98319dd93c194bdb80048e9460c8f82fd52267155d9fba405c8",
+        "apps/workspace/src/clusterApi.ts": "5c79565491f9db0e8cb009e433e121f79195a1aebc4496a68ff264a9a05f5f25"
+      }
+    },
+    "compare-plans": {
+      "app_version": "3.6.0",
+      "file": "howto-compare-plans.gif",
+      "recorded_at": "2026-11-29T23:08:30Z",
+      "sources": {
+        "apps/workspace/src/PlanScreen.tsx": "14e3398544cf769e3cbec9fa0950e771b74dc8605ab038957774fa3c4910d780",
+        "apps/workspace/src/perf.css": "8eb5217b41dd1ad0eaab77849365c304caa8de2bf7edd4032a1fe8440ae9a7ff",
+        "apps/workspace/src/planDisplay.ts": "f183e02149a4031df6bf18799e63ab3549fe9d21ad975bed65208ecb1ff989b9"
+      }
+    },
+    "connection-group": {
+      "app_version": "3.6.0",
+      "file": "howto-connection-group.gif",
+      "recorded_at": "2026-11-29T23:12:18Z",
+      "sources": {
+        "apps/workspace/src/ClusterPlace.tsx": "5a05805d15642b54d797c6efd30123860ebdec7592b637bbec2f5c1f60e1bf06",
+        "apps/workspace/src/ConnectionGroupBar.tsx": "5441f27539b86452a56da4eca4afe64ff816c39e573cf6918b5d637d21904aee",
+        "apps/workspace/src/cluster.css": "5cd92dffb652d98319dd93c194bdb80048e9460c8f82fd52267155d9fba405c8",
+        "apps/workspace/src/topology-presentation.css": "75819e18d34f2bee7fb8646295fdfc5e2c4be1c8968c23a25a400015589faf3c"
+      }
+    },
+    "diagram": {
+      "app_version": "3.6.0",
+      "file": "howto-diagram.gif",
+      "recorded_at": "2026-11-29T23:09:36Z",
+      "sources": {
+        "apps/workspace/src/SchemaDiagram.tsx": "4e64e46e0da2b280e2f866993a6a71fca1c26fb8d941ee3c5f78aa979b890cdb",
+        "apps/workspace/src/schema-diagram.css": "ac165a20d495fbef530e8bb023694d08ccf31e6ad6b30d57def427696c2e1dd8",
+        "apps/workspace/src/schemaDiagramModel.ts": "50e408d9af8c5bdc7d5c39f925933f46aca47524729befaac8822a83560a6acc"
+      }
+    },
+    "digest-baseline": {
+      "app_version": "3.6.0",
+      "file": "howto-digest-baseline.gif",
+      "recorded_at": "2026-11-29T23:08:17Z",
+      "sources": {
+        "apps/workspace/src/Baselines.tsx": "8c335d410514bf54bf4a91e3c95cf2b4efdcd93cf9ea97a8e7cdcacd3f9afdf0",
+        "apps/workspace/src/QueryDigest.tsx": "f2b3f7d67435b9435ac6ddba0acfedbdf7c32087f331fcd88f8789a3cfce0a25",
+        "apps/workspace/src/baselines.css": "7509be36548f6c6419bdb3fd7e81426c48aae294b4c5799d335d0bbf23c72ccf",
+        "apps/workspace/src/baselinesApi.ts": "b36d8537160dc32c5057e0eef17a1d9a675898e65d49e4c7ed7dd952af16be8e",
+        "apps/workspace/src/query-digest.css": "a77bfcd00e1c205c0e637621bb347c6b0dca1dd32705c3376a776636403c8def"
+      }
+    },
+    "edit-table-rows": {
+      "app_version": "3.6.0",
+      "file": "howto-edit-table-rows.gif",
+      "recorded_at": "2026-11-29T23:06:53Z",
+      "sources": {
+        "apps/workspace/src/SchemaBrowser.tsx": "fc6de4ed256bb0f7bd4974222571a6cfc6cc29eb935b2e82301c6886488e3dd0",
+        "apps/workspace/src/TableData.tsx": "d47bd0e6b37655a333b7eb7de01cb43f56386f75375e74a6adf4ff9f006240ff",
+        "apps/workspace/src/table-data.css": "5f570e1b90bc1cab5afd249e6f2e15b4e02b6c4b6172a304ce33f283533bdd69",
+        "apps/workspace/src/tableDataApi.ts": "e4760fe0aba69cda7fa4e4a38453098962e3fd9c60ead9e1a527c8cf62e3a971"
+      }
+    },
+    "explain-plans": {
+      "app_version": "3.6.0",
+      "file": "howto-explain-plans.gif",
+      "recorded_at": "2026-11-29T23:07:27Z",
+      "sources": {
+        "apps/workspace/src/PlanChart.tsx": "31c9be10d0938136a6a97d497a2a70f43ddfe614afd18c13580d13b1f9dae1d5",
+        "apps/workspace/src/PlanScreen.tsx": "14e3398544cf769e3cbec9fa0950e771b74dc8605ab038957774fa3c4910d780",
+        "apps/workspace/src/QueryLab.tsx": "dd24248e633708125e338e37eb3e2950ac5883435028272d984c0973313be93d",
+        "apps/workspace/src/perf.css": "8eb5217b41dd1ad0eaab77849365c304caa8de2bf7edd4032a1fe8440ae9a7ff"
+      }
+    },
+    "find-replace": {
+      "app_version": "3.6.0",
+      "file": "howto-find-replace.gif",
+      "recorded_at": "2026-11-29T23:06:07Z",
+      "sources": {
+        "apps/workspace/src/QueryLab.tsx": "dd24248e633708125e338e37eb3e2950ac5883435028272d984c0973313be93d",
+        "apps/workspace/src/editor-find.css": "fd839bc3ac580f74c97528650a2dbc1734d76f221190bb9257d57455cbfdc0a4",
+        "apps/workspace/src/editor/FindBar.tsx": "c16ea444e9feacb140142cf8673ac3d6826b18e3b0b29e9e3162dccb1e960d7c",
+        "apps/workspace/src/editor/find.ts": "222465260227f68f4d7d4fa1c4355f8fdfb7485dc3918d26f00689478b535b70"
+      }
+    },
+    "group-edit": {
+      "app_version": "3.6.0",
+      "file": "howto-group-edit.gif",
+      "recorded_at": "2026-11-29T23:12:45Z",
+      "sources": {
+        "apps/workspace/src/Connections.tsx": "6f93f380255160ac8efe1cb8ba825687b19fd349a4a559e3fc06acddc3ae5bca",
+        "apps/workspace/src/GroupEditorSheet.tsx": "82ea7fed40c9a7b2d125191103dc10bd81fca9deba5ff6564afebfcbeb640ad2",
+        "apps/workspace/src/group-connections.css": "406d4bb2859db45676e46dbe6b7b9b11aa8f8d6739c92585c11b77cc96e59e6f"
+      }
+    },
+    "group-open": {
+      "app_version": "3.6.0",
+      "file": "howto-group-open.gif",
+      "recorded_at": "2026-11-29T23:12:32Z",
+      "sources": {
+        "apps/workspace/src/Connections.tsx": "6f93f380255160ac8efe1cb8ba825687b19fd349a4a559e3fc06acddc3ae5bca",
+        "apps/workspace/src/GroupServerPicker.tsx": "c1359505bd8e46f98969ee20ffa2fc66c0bf98436096601320608f79f98b2b52",
+        "apps/workspace/src/group-connections.css": "406d4bb2859db45676e46dbe6b7b9b11aa8f8d6739c92585c11b77cc96e59e6f"
+      }
+    },
+    "hide-index": {
+      "app_version": "3.6.0",
+      "file": "howto-hide-index.gif",
+      "recorded_at": "2026-11-29T23:10:54Z",
+      "sources": {
+        "apps/workspace/src/Indexes.tsx": "699ec8bba530528fb50492bb90fe5da77b0363908a8be917539647ece7c3f622",
+        "apps/workspace/src/ReviewedSqlAction.tsx": "6a95a8bbd11db4d825dddcf7bd02f1549bb69f56b3b4b2e8912fec3ea8bd080f",
+        "apps/workspace/src/indexes.css": "eaf11f1730af8f299d2a0d52ae56feccdbbe9abba8bc2ec688604d44ca79c71e"
+      }
+    },
+    "import-connections": {
+      "app_version": "3.6.0",
+      "file": "howto-import-connections.gif",
+      "recorded_at": "2026-11-29T23:12:58Z",
+      "sources": {
+        "apps/workspace/src/Connections.tsx": "6f93f380255160ac8efe1cb8ba825687b19fd349a4a559e3fc06acddc3ae5bca",
+        "apps/workspace/src/ImportConnections.tsx": "ce96a276f70110bd97d53b5c51b3dd133eaa9b03fa3f7c4ffd940ad438528bda"
+      }
+    },
+    "import-csv": {
+      "app_version": "3.6.0",
+      "file": "howto-import-csv.gif",
+      "recorded_at": "2026-11-29T23:09:22Z",
+      "sources": {
+        "apps/workspace/src/ImportCsv.tsx": "ef3922e7a37365289065f9ac2fc21cdf764f0bc3fef0e08a8b1c44cdef444a46",
+        "apps/workspace/src/import-csv.css": "2e1e33503d3eef87ebb057a6364ad83d0823cbc350499bcb0277667eb24d07e8",
+        "apps/workspace/src/importCsvApi.ts": "2daa36c2c44c1f6272cf5c7dd13bf482800d75632b303073657a4d2b674dd6f6"
+      }
+    },
+    "instruments-preset": {
+      "app_version": "3.6.0",
+      "file": "howto-instruments-preset.gif",
+      "recorded_at": "2026-11-29T23:11:45Z",
+      "sources": {
+        "apps/workspace/src/Instruments.tsx": "c8b5cb6992d3e4e63125f20cd1f28ba8e395a3de307787e1794ea503c7a343ae",
+        "apps/workspace/src/ReviewedSqlAction.tsx": "6a95a8bbd11db4d825dddcf7bd02f1549bb69f56b3b4b2e8912fec3ea8bd080f",
+        "apps/workspace/src/instruments.css": "afd36474f2139a9b7b98d3a978beed82cd56e40b21a5bf0ea277f18905acb1a6"
+      }
+    },
+    "investigation": {
+      "app_version": "3.6.0",
+      "file": "howto-investigation.gif",
+      "recorded_at": "2026-11-29T23:09:02Z",
+      "sources": {
+        "apps/workspace/src/Library.tsx": "e95b4f69896ecbe5bdf32ce037ec1fef7265225edc8b1687b616332a9a5b3c89",
+        "apps/workspace/src/PlanScreen.tsx": "14e3398544cf769e3cbec9fa0950e771b74dc8605ab038957774fa3c4910d780"
+      }
+    },
+    "kill-blocking": {
+      "app_version": "3.6.0",
+      "file": "howto-kill-blocking.gif",
+      "recorded_at": "2026-11-29T23:10:06Z",
+      "sources": {
+        "apps/workspace/src/Locks.tsx": "c7f3072a2f8a0cdf6b8f3d9da626ada8b58c6e12176600c84aadc8674543afc2",
+        "apps/workspace/src/locks.css": "294ada0bb95eaff216e8f5a4098977c1b7db2447e2921736623ad48b7052455e"
+      }
+    },
+    "kill-sessions": {
+      "app_version": "3.6.0",
+      "file": "howto-kill-sessions.gif",
+      "recorded_at": "2026-11-29T23:10:39Z",
+      "sources": {
+        "apps/workspace/src/MassKillDialog.tsx": "55658f39c8f8b64cb8c587f0fd9ee3d0c539c9efeb6abe46d237ecb32315871e",
+        "apps/workspace/src/Sessions.tsx": "87e9cb51247c0dccf583f43fb419138095e6cdb14f50026131f0d95d530b7760",
+        "apps/workspace/src/sessions.css": "653b7695b6fa5be2a8587d455f8be7f8ffb947b89e901effd321ef2769ca9db7"
+      }
+    },
+    "layout": {
+      "app_version": "3.6.0",
+      "file": "howto-layout.gif",
+      "recorded_at": "2026-11-29T23:06:36Z",
+      "sources": {
+        "apps/workspace/src/QueryLab.tsx": "dd24248e633708125e338e37eb3e2950ac5883435028272d984c0973313be93d",
+        "apps/workspace/src/Sidebar.tsx": "7e07bbec6fc66450201abbe392896d831a07b4d19cb4ffcbddd4dd853dd28be2",
+        "apps/workspace/src/editor.css": "db6adff4d1313be7ca9697c53c13d8c8c6c75a6e242f737267f6bd0e27b8aa8b"
+      }
+    },
+    "multi-cursor": {
+      "app_version": "3.6.0",
+      "file": "howto-multi-cursor.gif",
+      "recorded_at": "2026-11-29T23:05:22Z",
+      "sources": {
+        "apps/workspace/src/QueryLab.tsx": "dd24248e633708125e338e37eb3e2950ac5883435028272d984c0973313be93d",
+        "apps/workspace/src/editor-cm.css": "30378bebd74e51c5b2d5ac53fb1be78c8a0ffa1d15a8ff348738302cedf1448e",
+        "apps/workspace/src/editor.css": "db6adff4d1313be7ca9697c53c13d8c8c6c75a6e242f737267f6bd0e27b8aa8b",
+        "apps/workspace/src/editor/SqlEditor.tsx": "83af1be1042ea833977d11a13c26c0913c30b906e67b3d552c75d6306705e3aa",
+        "apps/workspace/src/editor/keymap.ts": "6cec4daf194b7b3ad0bef8d6f17b57dcf0eda0479bfb6dd4c98de27193251b5a"
+      }
+    },
+    "named-parameters": {
+      "app_version": "3.6.0",
+      "file": "howto-named-parameters.gif",
+      "recorded_at": "2026-11-29T23:07:53Z",
+      "sources": {
+        "apps/workspace/src/FillParameters.tsx": "97db130385188c307f6083dd22efdac19442481be06bfd6971ec90e029194b89",
+        "apps/workspace/src/QueryLab.tsx": "dd24248e633708125e338e37eb3e2950ac5883435028272d984c0973313be93d",
+        "apps/workspace/src/editor-panels.css": "40973cb9539ddcce2916e46bf4632ed02cd14c3cc25caabf5bb7fa0943b59859",
+        "apps/workspace/src/fillValues.ts": "ebdd988b924fabdddef0ba5bb809c7147f62affc18c0f110ff462c10419ebfa1"
+      }
+    },
+    "optimize-table": {
+      "app_version": "3.6.0",
+      "file": "howto-optimize-table.gif",
+      "recorded_at": "2026-11-29T23:11:12Z",
+      "sources": {
+        "apps/workspace/src/TableStructure.tsx": "48e4b3dc256604b35c474740cb0d50f3f10e8629c35a56a7b11d0942b39eefb4",
+        "apps/workspace/src/Tables.tsx": "fc87ce2d30e1f56fa9cd6c4934679cf13624c21d971b64efa2ccfee62c210a79",
+        "apps/workspace/src/table-structure.css": "257a9e2a906739d2788ed0bd7bdcae35db990f8f4c45ea011f1f26a80e18d0db",
+        "apps/workspace/src/tables.css": "edad0e3091bc0c6eaad0b17a971f7219cfea4654c5710c3a3fbc6d86f2730487"
+      }
+    },
+    "parameters-compare": {
+      "app_version": "3.6.0",
+      "file": "howto-parameters-compare.gif",
+      "recorded_at": "2026-11-29T23:11:31Z",
+      "sources": {
+        "apps/workspace/src/Config.tsx": "07625d3fdfbd36eb18c2b3e852e49b72d25fbcd3fa2f8816469dab0e2b2177db",
+        "apps/workspace/src/ServerCompare.tsx": "3a8d707a3e0ef977f7422afe080fa3b56ff554b0af453e31797cf3d6f6e34a15",
+        "apps/workspace/src/config.css": "e3b5cb367ce02e3cb53b80b04241f36933d7ea644e473ca89d0aadc2afae80c4",
+        "apps/workspace/src/server-compare.css": "f5ffcaad1d71ea42c98a2e964c89e7aa48b8e5c798757a28a442a8539f6709eb"
+      }
+    },
+    "proxysql-offline": {
+      "app_version": "3.6.0",
+      "file": "howto-proxysql-offline.gif",
+      "recorded_at": "2026-11-29T23:14:17Z",
+      "sources": {
+        "apps/workspace/src/ProxySqlPlace.tsx": "95c3509a6a1acd5ec0f37c5f442b538dade61d9f7d152d0e2bf0f7550157fc55",
+        "apps/workspace/src/proxysql.css": "a3d4182f584fe31b8f34fdf1fffcc4e871d167cf42a8ea1cb9d8352260cf7c53",
+        "apps/workspace/src/proxysqlApi.ts": "8c144f678170b2e1ab2f39828cd83e4caedaed6c95e2af1560471eb9afd51f23"
+      }
+    },
+    "readyset-cache": {
+      "app_version": "3.6.0",
+      "file": "howto-readyset-cache.gif",
+      "recorded_at": "2026-11-29T23:14:37Z",
+      "sources": {
+        "apps/workspace/src/ReadysetPlace.tsx": "6a1bea46200fe1c2ef9e35fbf8924676d9d9148762c6376fec6252c4d3d696f5",
+        "apps/workspace/src/readyset.css": "83af195e88b6994a9f106013b02b722d7c0b964bef39523cf6e264055be03031",
+        "apps/workspace/src/readysetApi.ts": "4aeabeb3eb47f244a755b63950b2e281aa3bf34c6462ad11113be221abfaf10e"
+      }
+    },
+    "replication-skip": {
+      "app_version": "3.6.0",
+      "file": "howto-replication-skip.gif",
+      "recorded_at": "2026-11-29T23:13:15Z",
+      "sources": {
+        "apps/workspace/src/Replication.tsx": "75191f1ab374e7f2d8697fae3b8f4af7c9fe7076614f304904f2587b235ad0d0",
+        "apps/workspace/src/ReplicationPlace.tsx": "6b43f47de5dbeae36edec77cf4b8aa8d23684c7015b1ece998d915d499c6921d",
+        "apps/workspace/src/opsApi.ts": "8242766aae4a1a899db9867485734fd5870830135d0f8f56ef9e3b907566d189",
+        "apps/workspace/src/replication.css": "1397dda3b7c0c9070539bf5a1be3078f66aeb809a4c3cb9220d6aee9688eecfd"
+      }
+    },
+    "results-export": {
+      "app_version": "3.6.0",
+      "file": "howto-results-export.gif",
+      "recorded_at": "2026-11-29T23:07:39Z",
+      "sources": {
+        "apps/workspace/src/ResultsPane.tsx": "6fd003124cd8e5815e3b120421eb9fff1859fcdd0d869c0cf7d621cd121045f7",
+        "apps/workspace/src/reportTableExport.ts": "f398a3df5d41b1ae63e27bcf70d8000b1d4e00f2dfbccdec7e3c2befcc7d2332",
+        "apps/workspace/src/result-grid.css": "5f037c54a2757f005d7e45a796e14bfa399b265d6f810194b8a3ebff18c8e2f8",
+        "apps/workspace/src/resultFilter.ts": "0b1790a8ef7fae3f5ac283157cdea4d6d997ecdeb761b1d9b2631fb6b1a5eadb"
+      }
+    },
+    "run-explain": {
+      "app_version": "3.6.0",
+      "file": "howto-run-explain.gif",
+      "recorded_at": "2026-11-29T23:05:51Z",
+      "sources": {
+        "apps/workspace/src/PlanScreen.tsx": "14e3398544cf769e3cbec9fa0950e771b74dc8605ab038957774fa3c4910d780",
+        "apps/workspace/src/QueryLab.tsx": "dd24248e633708125e338e37eb3e2950ac5883435028272d984c0973313be93d",
+        "apps/workspace/src/ResultsPane.tsx": "6fd003124cd8e5815e3b120421eb9fff1859fcdd0d869c0cf7d621cd121045f7",
+        "apps/workspace/src/result-grid.css": "5f037c54a2757f005d7e45a796e14bfa399b265d6f810194b8a3ebff18c8e2f8"
+      }
+    },
+    "schema-compare": {
+      "app_version": "3.6.0",
+      "file": "howto-schema-compare.gif",
+      "recorded_at": "2026-11-29T23:09:52Z",
+      "sources": {
+        "apps/workspace/src/SchemaVersions.tsx": "fbfced6a0ebd48c0705b01deb852c0f6635f1453c18b8bde70f27102a25c32ef",
+        "apps/workspace/src/schema-versions.css": "277f6b514adcb877530fcb9537926cf6c18684aa6ddb7d53cdaedfa68285b73d",
+        "apps/workspace/src/schemaVersionsApi.ts": "54ecbcff6e929944325c6a76e25ea6a6d9ed37d7e9624bb9f6db309ac47245ad"
+      }
+    },
+    "settings-theme": {
+      "app_version": "3.6.0",
+      "file": "howto-settings-theme.gif",
+      "recorded_at": "2026-11-29T23:06:22Z",
+      "sources": {
+        "apps/workspace/src/QueryEditorSettings.tsx": "0fdbe760adf545f004e603b4e64745ca72e9ccf18b5cef24d2e813da4e27ee11",
+        "apps/workspace/src/SettingsPage.tsx": "9f023274e0c5c645dd18eca862d96e37c9a2767888e421521d3f38b0989539a7",
+        "apps/workspace/src/settings.css": "d47b84cefcd00b7113980e962f7dcc57bbb612f931cb2852c58e67894c90fbb5",
+        "apps/workspace/src/theme-picker.ts": "33c633cb67b9af8864f9497eac78600b7d2986c46a2b134c886de12bf74de1d5"
+      }
+    },
+    "slowest-operator": {
+      "app_version": "3.6.0",
+      "file": "howto-slowest-operator.gif",
+      "recorded_at": "2026-11-29T23:08:43Z",
+      "sources": {
+        "apps/workspace/src/PlanScreen.tsx": "14e3398544cf769e3cbec9fa0950e771b74dc8605ab038957774fa3c4910d780",
+        "apps/workspace/src/PlanStats.tsx": "b14100b9628e920ad6128263e3458f5a8842011bc169b64e5b80ab4aea6162fe",
+        "apps/workspace/src/perf.css": "8eb5217b41dd1ad0eaab77849365c304caa8de2bf7edd4032a1fe8440ae9a7ff"
+      }
+    },
+    "suggestions": {
+      "app_version": "3.6.0",
+      "file": "howto-suggestions.gif",
+      "recorded_at": "2026-11-29T23:05:38Z",
+      "sources": {
+        "apps/workspace/src/QueryLab.tsx": "dd24248e633708125e338e37eb3e2950ac5883435028272d984c0973313be93d",
+        "apps/workspace/src/completion.css": "b273f1b69ef20d62c2907fc110736a62ec8a917c6b9fda7a469439d9970e9281",
+        "apps/workspace/src/editor/completion.ts": "0c86af21a8b54246935c39731b0c584e0b04927e2d0e1c9a3a8e972089419424",
+        "apps/workspace/src/sqlCompletion.ts": "5d0dedacfa8a38da69dca639e4566fd2211cee3ac87ea559747f9efc54b17357"
+      }
+    },
+    "top-statements": {
+      "app_version": "3.6.0",
+      "file": "howto-top-statements.gif",
+      "recorded_at": "2026-11-29T23:10:24Z",
+      "sources": {
+        "apps/workspace/src/SlowQueries.tsx": "f80cf5b334daad6ac10711d05b49c23ff1885b928c3e6bce484bd8105a6b0732",
+        "apps/workspace/src/digest.css": "6a9e0913c2771a27865ac531139c32fd89d782989dc5ef7cee1900989801257d"
+      }
+    },
+    "transaction": {
+      "app_version": "3.6.0",
+      "file": "howto-transaction.gif",
+      "recorded_at": "2026-11-29T23:07:13Z",
+      "sources": {
+        "apps/workspace/src/QueryLab.tsx": "dd24248e633708125e338e37eb3e2950ac5883435028272d984c0973313be93d",
+        "apps/workspace/src/editor-insights.css": "920972d2742d2af5f5a91143293da7a12d81e67fdc302bcc8f5e8797341e8f8e",
+        "apps/workspace/src/editor.css": "db6adff4d1313be7ca9697c53c13d8c8c6c75a6e242f737267f6bd0e27b8aa8b"
+      }
+    },
+    "users-grants": {
+      "app_version": "3.6.0",
+      "file": "howto-users-grants.gif",
+      "recorded_at": "2026-11-29T23:12:03Z",
+      "sources": {
+        "apps/workspace/src/Accounts.tsx": "e2c36d4ea0a4693518c61d6ab0b3975ff6debbef0b5036c7c2df1b527c7f0a9e",
+        "apps/workspace/src/accounts.css": "7caa68879c9abe768cc4ad90528be6e5462947168b78f26ea15826708903e773",
+        "apps/workspace/src/accountsApi.ts": "4f2b35618997c26cb3a9e22d7ddf8a88551e524d3801b7ac3467bad3b0b841d0"
+      }
+    }
+  },
+  "schema_version": "howto-manifest-1.0"
+}

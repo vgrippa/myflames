@@ -17,13 +17,20 @@ Checks, all reported at once:
   the four README images exist;
 - docs/handbook/manifest.json parses and every chapter file it lists exists
   (the website renders it);
-- README.md and docs/DESKTOP.md name only VERSION's DMG, Windows installer
-  and update zip download files.
+- README.md, docs/DESKTOP.md, ROADMAP.md and every docs/handbook/*.md name
+  only VERSION's DMG, Windows installer and update zip download files;
+- every '## ' section of docs/handbook/howto.md and docs/handbook/howto-*.md
+  embeds a ../screenshots/howto-<id>.gif (except HOWTO_SECTIONS_WITHOUT_GIF),
+  every embedded GIF exists in docs/screenshots and has an entry in
+  docs/screenshots/howto-manifest.json (the howto-manifest-1.0 contract), and
+  every entry's GIF exists, lists 1 to 8 sources (repo-relative POSIX paths,
+  resolved inside the repository) and is not stale.
 
 Exit status 0 when in sync, 1 otherwise. Stdlib only, Python 3.7+.
 """
 import argparse
 import ast
+import hashlib
 import json
 import re
 import sys
@@ -132,9 +139,18 @@ def release_notes_problems(root, version):
 
 
 def download_problems(root, version):
-    """Check filenames in links, prose and examples, including checksum names."""
+    """Check filenames in links, prose and examples, including checksum names.
+
+    README.md and docs/DESKTOP.md are required; ROADMAP.md and every
+    docs/handbook/*.md are checked when present."""
     problems = []
-    for name in ("README.md", "docs/DESKTOP.md"):
+    names = ["README.md", "docs/DESKTOP.md"]
+    if (root / "ROADMAP.md").is_file():
+        names.append("ROADMAP.md")
+    handbook = root / "docs/handbook"
+    if handbook.is_dir():
+        names.extend("docs/handbook/" + path.name for path in sorted(handbook.glob("*.md")))
+    for name in names:
         try:
             lines = _read(root / name).splitlines()
         except (OSError, ValueError) as exc:
@@ -146,6 +162,147 @@ def download_problems(root, version):
                 if found != version:
                     problems.append("%s:%d: download file %s names version %r, not %r."
                                     % (name, number, match.group(0), found, version))
+    return problems
+
+
+# '## ' sections that legitimately have no recording: exact (file, heading).
+HOWTO_SECTIONS_WITHOUT_GIF = (
+    ("docs/handbook/howto.md", "Connect to a server and run a query"),
+)
+# An embedded how-to recording: ![...](../screenshots/howto-<id>.gif).
+HOWTO_GIF_RE = re.compile(r"\]\(\.\./screenshots/(?P<file>howto-(?P<id>[0-9A-Za-z-]+)\.gif)\)")
+HOWTO_MANIFEST_SCHEMA = "howto-manifest-1.0"
+HOWTO_RECORD = "cd apps/workspace && npm run build && node test/howto-recordings.mjs"
+
+
+def _howto_sections(text):
+    """[(line, heading, [(gif file, embed line)])] of each '## ' section.
+
+    A line-based scan: '## ' inside a fenced code block is not a section, and
+    an embed inside one is not an image."""
+    sections = []
+    current = None
+    for index, line in release_notes._prose(text.splitlines()):
+        heading = release_notes.HEADING_RE.match(line)
+        if heading and len(heading.group("marks")) == 2:
+            current = [index + 1, heading.group("text"), []]
+            sections.append(current)
+        elif current is not None:
+            current[2].extend((match.group("file"), index + 1) for match in HOWTO_GIF_RE.finditer(line))
+    return [(line, heading, gifs) for line, heading, gifs in sections]
+
+
+def _bad_source_reason(source):
+    """Why *source* is not a repo-relative POSIX path, or None when it is."""
+    if not isinstance(source, str) or not source:
+        return "not a non-empty string"
+    if source.startswith("/") or re.match(r"^[A-Za-z]:", source):
+        return "an absolute path"
+    if "\\" in source:
+        return "a backslash"
+    if "\0" in source:
+        return "a NUL byte"
+    if any(segment in ("", ".", "..") for segment in source.split("/")):
+        return "a '.', '..' or empty segment"
+    return None
+
+
+def howto_problems(root):
+    """Problems with the how-to GIFs and docs/screenshots/howto-manifest.json."""
+    problems = []
+    shots = root / "docs/screenshots"
+    guides = None
+    try:
+        manifest = json.loads(_read(shots / "howto-manifest.json"))
+    except (OSError, ValueError) as exc:
+        problems.append("docs/screenshots/howto-manifest.json: cannot read (%s). Re-record the how-to GIFs: %s."
+                        % (exc, HOWTO_RECORD))
+    else:
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != HOWTO_MANIFEST_SCHEMA:
+            problems.append("docs/screenshots/howto-manifest.json: schema_version must be %r."
+                            % HOWTO_MANIFEST_SCHEMA)
+        elif not isinstance(manifest.get("guides"), dict):
+            problems.append("docs/screenshots/howto-manifest.json: 'guides' must be an object of guide entries.")
+        else:
+            guides = manifest["guides"]
+
+    handbook = root / "docs/handbook"
+    docs = []
+    if handbook.is_dir():
+        docs = sorted(path for path in handbook.glob("howto*.md")
+                      if path.name == "howto.md" or path.name.startswith("howto-"))
+    for path in docs:
+        name = "docs/handbook/" + path.name
+        try:
+            text = _read(path)
+        except (OSError, ValueError) as exc:
+            problems.append("%s: cannot read (%s)." % (name, exc))
+            continue
+        for line, heading, gifs in _howto_sections(text):
+            if (name, heading) in HOWTO_SECTIONS_WITHOUT_GIF:
+                continue
+            if not gifs:
+                problems.append("%s:%d: section '## %s' embeds no how-to GIF: record one with %s and embed "
+                                "![...](../screenshots/howto-<id>.gif)." % (name, line, heading, HOWTO_RECORD))
+            for gif, embed_line in gifs:
+                if not (shots / gif).is_file():
+                    problems.append("%s:%d: ../screenshots/%s does not exist: record it with %s."
+                                    % (name, embed_line, gif, HOWTO_RECORD))
+                elif guides is not None and gif[len("howto-"):-len(".gif")] not in guides:
+                    problems.append("%s:%d: ../screenshots/%s has no entry in docs/screenshots/howto-manifest.json: "
+                                    "re-record it with %s." % (name, embed_line, gif, HOWTO_RECORD))
+
+    if guides is not None:
+        for guide_id in sorted(guides):
+            entry = guides[guide_id]
+            expected = "howto-%s.gif" % guide_id
+            if not isinstance(entry, dict):
+                problems.append("docs/screenshots/howto-manifest.json: guide %r must be an object." % (guide_id,))
+                continue
+            gif = entry.get("file")
+            if gif != expected:
+                problems.append("docs/screenshots/howto-manifest.json: guide %r must use file %r, not %r."
+                                % (guide_id, expected, gif))
+            elif not (shots / gif).is_file():
+                problems.append("docs/screenshots/howto-manifest.json: guide %r GIF docs/screenshots/%s is "
+                                "missing: re-record it with %s --only %s." % (guide_id, gif, HOWTO_RECORD, guide_id))
+            sources = entry.get("sources")
+            if not isinstance(sources, dict) or not 1 <= len(sources) <= 8:
+                found = len(sources) if isinstance(sources, dict) else sources
+                problems.append("docs/screenshots/howto-manifest.json: guide %r must list 1 to 8 sources "
+                                "(found %r)." % (guide_id, found))
+                continue
+            stale = []
+            base = root.resolve()
+            checked = []
+            for source in sources:
+                reason = _bad_source_reason(source)
+                if reason is None:
+                    try:
+                        (base / source).resolve().relative_to(base)
+                    except (OSError, RuntimeError, ValueError):
+                        reason = "resolves outside the repository"
+                if reason is None:
+                    checked.append(source)
+                else:
+                    problems.append("docs/screenshots/howto-manifest.json: guide %r source %r is not a "
+                                    "repo-relative POSIX path (%s)." % (guide_id, source, reason))
+            for source in sorted(checked):
+                recorded = sources[source]
+                path = base / source
+                if not path.is_file():
+                    stale.append("%s is missing" % source)
+                    continue
+                try:
+                    data = path.read_bytes()
+                except OSError:
+                    stale.append("%s cannot be read" % source)
+                else:
+                    if hashlib.sha256(data).hexdigest() != recorded:
+                        stale.append("%s changed" % source)
+            if stale:
+                problems.append("how-to guide %r (%s) is stale: %s. Re-record it: %s --only %s."
+                                % (guide_id, expected, "; ".join(stale), HOWTO_RECORD, guide_id))
     return problems
 
 
@@ -170,6 +327,7 @@ def check(root, version):
 
     problems.extend(release_notes_problems(root, version))
     problems.extend(download_problems(root, version))
+    problems.extend(howto_problems(root))
 
     shots = root / "docs/screenshots"
     try:
@@ -212,8 +370,8 @@ def main(argv=None):
         for problem in problems:
             print("- " + problem, file=sys.stderr)
         return 1
-    print("Release %s is in sync: versions, release notes, download names, README screenshots and handbook manifest."
-          % release_notes.normalize_version(args.version))
+    print("Release %s is in sync: versions, release notes, download names, README screenshots, handbook manifest "
+          "and how-to GIFs." % release_notes.normalize_version(args.version))
     return 0
 
 

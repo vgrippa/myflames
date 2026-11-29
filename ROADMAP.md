@@ -14,11 +14,11 @@ It stays a single project: pure-Python stdlib core, with heavy integrations behi
 
 The shell remembers theme, sidebar width, Server navigation and Health auto-refresh in the workspace store across desktop restarts. The sidebar has pointer and keyboard resizing, and every place shares the window version and update bar.
 
-The workspace ships as the macOS desktop app (3.3.0): an Apple Silicon
+The workspace ships as the macOS desktop app: an Apple Silicon
 `.app` that bundles Python and opens directly from Finder, signed with a
 Developer ID, notarized by Apple and attached to the GitHub release as
-`myflames-3.3.0-macos-arm64.dmg`. A Windows x64 installer
-(`myflames-3.3.0-windows-x64-setup.exe`) ships beside it as an unsigned preview.
+`myflames-3.6.0-macos-arm64.dmg`. A Windows x64 installer
+(`myflames-3.6.0-windows-x64-setup.exe`) ships beside it as an unsigned preview.
 Both bundle the official MySQL 8.4 LTS client (`mysql`, `mysqldump`) as the
 last place the app looks for one, so a computer with no client installed can
 connect; installed clients keep precedence.

@@ -13,8 +13,19 @@
 //   npm run build && npm run docs:howtos      (writes docs/screenshots)
 //   node test/howto-recordings.mjs --only multi-cursor
 //   node test/howto-recordings.mjs --out DIR  (writes DIR instead)
+//   node test/howto-recordings.mjs --stale    (records only guides whose
+//     sources changed since the manifest entry; prints their ids, or
+//     "No stale how-to GIFs." and exits without starting a browser)
+//   --dry-run (with --stale): print the stale ids without recording.
+//
+// Each guide declares its sources (1 to 8 repo-relative files: the place
+// components it drives, their CSS, the feature's client module; never shared
+// kit files). After a guide records, its entry in howto-manifest.json (in the
+// output folder) is updated: sha256 of each source, the app version and the
+// recording time (contract: docs/screenshots/howto-manifest.json).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +37,9 @@ import { load, open, pause } from "./perf-harness.mjs";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const onlyFlag = process.argv.indexOf("--only");
 const only = onlyFlag > 0 ? process.argv[onlyFlag + 1] : "";
+const staleFlag = process.argv.includes("--stale");
+const dryRun = process.argv.includes("--dry-run");
+if (staleFlag && only) throw new Error("--stale and --only cannot be used together.");
 const outFlag = process.argv.indexOf("--out");
 const out = path.resolve(outFlag > 0 ? process.argv[outFlag + 1] : path.join(root, "docs/screenshots"));
 const GIFSKI = "/opt/homebrew/bin/gifski";
@@ -559,9 +573,15 @@ async function pickCompletion(page, text) {
 // Guides that need the connection group (and, for the cluster pair, the grant
 // report): their mocks sit on top of the shared extra, fresh per boot.
 const GROUP_GUIDES = new Set(["group-open", "group-edit", "cluster-reasons", "cluster-grant"]);
+// Mocks a single guide needs beyond `extra`, keyed by guide id. Each value
+// is a function returning a route map, so fixtures are built per recording;
+// the guide slots near the end of this file register theirs with
+// GUIDE_MOCKS.set(id, () => ({ ... })).
+const GUIDE_MOCKS = new Map();
 async function boot(id) {
   const mocks = { ...extra };
   if (GROUP_GUIDES.has(id)) Object.assign(mocks, groupMocks());
+  if (GUIDE_MOCKS.has(id)) Object.assign(mocks, GUIDE_MOCKS.get(id)());
   if (id === "cluster-reasons" || id === "cluster-grant") mocks["/api/live/cluster"] = ok(clusterGrant);
   const h = await open("/api/live/health", "howto-recordings", mocks, {
     fallback: ok(health), seed, beforeGoto: fixPage, viewport: SIZE,
@@ -612,7 +632,7 @@ const TX_SQL = [
 ].join("\n");
 
 const GUIDES = [
-  ["multi-cursor", async (h, rec) => {
+  ["multi-cursor", ["apps/workspace/src/QueryLab.tsx", "apps/workspace/src/editor/SqlEditor.tsx", "apps/workspace/src/editor/keymap.ts", "apps/workspace/src/editor.css", "apps/workspace/src/editor-cm.css"], async (h, rec) => {
     const { page } = h;
     await openEditor(h);
     await setEditorText(page, MULTI_SQL);
@@ -675,7 +695,7 @@ const GUIDES = [
     await rec.hold(1500);
     await rec.caption("");
   }],
-  ["suggestions", async (h, rec) => {
+  ["suggestions", ["apps/workspace/src/QueryLab.tsx", "apps/workspace/src/editor/completion.ts", "apps/workspace/src/sqlCompletion.ts", "apps/workspace/src/completion.css"], async (h, rec) => {
     const { page } = h;
     await openEditor(h);
     await setEditorText(page, "");
@@ -730,7 +750,7 @@ const GUIDES = [
     assert.equal(await page.$eval(".sql-editor", (e) => e.value), "SELECT o.status FROM orders o");
     await rec.caption("");
   }],
-  ["run-explain", async (h, rec) => {
+  ["run-explain", ["apps/workspace/src/QueryLab.tsx", "apps/workspace/src/ResultsPane.tsx", "apps/workspace/src/result-grid.css", "apps/workspace/src/PlanScreen.tsx"], async (h, rec) => {
     const { page } = h;
     await openEditor(h);
     await setEditorText(page, RUN_SQL);
@@ -757,7 +777,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(3000);
   }],
-  ["find-replace", async (h, rec) => {
+  ["find-replace", ["apps/workspace/src/QueryLab.tsx", "apps/workspace/src/editor/FindBar.tsx", "apps/workspace/src/editor/find.ts", "apps/workspace/src/editor-find.css"], async (h, rec) => {
     const { page } = h;
     await openEditor(h);
     await setEditorText(page, MULTI_SQL.replace(/FROM orders/g, "FROM orders"));
@@ -793,7 +813,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(2000);
   }],
-  ["settings-theme", async (h, rec) => {
+  ["settings-theme", ["apps/workspace/src/SettingsPage.tsx", "apps/workspace/src/QueryEditorSettings.tsx", "apps/workspace/src/settings.css", "apps/workspace/src/theme-picker.ts"], async (h, rec) => {
     const { page } = h;
     await rec.hold(800);
     await rec.caption("⌘,");
@@ -828,7 +848,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(2000);
   }],
-  ["layout", async (h, rec) => {
+  ["layout", ["apps/workspace/src/QueryLab.tsx", "apps/workspace/src/Sidebar.tsx", "apps/workspace/src/editor.css"], async (h, rec) => {
     const { page } = h;
     await openEditor(h);
     await setEditorText(page, RUN_SQL);
@@ -865,7 +885,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(2200);
   }],
-  ["edit-table-rows", async (h, rec) => {
+  ["edit-table-rows", ["apps/workspace/src/TableData.tsx", "apps/workspace/src/table-data.css", "apps/workspace/src/tableDataApi.ts", "apps/workspace/src/SchemaBrowser.tsx"], async (h, rec) => {
     const { page } = h;
     tableApplied = false;
     await openSchemaTree(h);
@@ -896,7 +916,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(1500);
   }],
-  ["transaction", async (h, rec) => {
+  ["transaction", ["apps/workspace/src/QueryLab.tsx", "apps/workspace/src/editor.css", "apps/workspace/src/editor-insights.css"], async (h, rec) => {
     const { page } = h;
     txOpen = false;
     await openEditor(h);
@@ -937,7 +957,7 @@ const GUIDES = [
     await rec.hold(2500);
     await rec.caption("");
   }],
-  ["explain-plans", async (h, rec) => {
+  ["explain-plans", ["apps/workspace/src/QueryLab.tsx", "apps/workspace/src/PlanScreen.tsx", "apps/workspace/src/PlanChart.tsx", "apps/workspace/src/perf.css"], async (h, rec) => {
     const { page } = h;
     await openEditor(h);
     await setEditorText(page, RUN_SQL);
@@ -967,7 +987,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(2000);
   }],
-  ["results-export", async (h, rec) => {
+  ["results-export", ["apps/workspace/src/ResultsPane.tsx", "apps/workspace/src/result-grid.css", "apps/workspace/src/resultFilter.ts", "apps/workspace/src/reportTableExport.ts"], async (h, rec) => {
     const { page } = h;
     await openEditor(h);
     await setEditorText(page, RUN_SQL);
@@ -994,7 +1014,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(2000);
   }],
-  ["named-parameters", async (h, rec) => {
+  ["named-parameters", ["apps/workspace/src/QueryLab.tsx", "apps/workspace/src/FillParameters.tsx", "apps/workspace/src/fillValues.ts", "apps/workspace/src/editor-panels.css"], async (h, rec) => {
     const { page } = h;
     await openEditor(h);
     await setEditorText(page, "SELECT id FROM orders WHERE id = :id;");
@@ -1032,7 +1052,7 @@ const GUIDES = [
     await rec.hold(3000);
     await rec.caption("");
   }],
-  ["digest-baseline", async (h, rec) => {
+  ["digest-baseline", ["apps/workspace/src/QueryDigest.tsx", "apps/workspace/src/Baselines.tsx", "apps/workspace/src/query-digest.css", "apps/workspace/src/baselines.css", "apps/workspace/src/baselinesApi.ts"], async (h, rec) => {
     const { page } = h;
     digestReport = digestTop;
     digestBaselines.length = 0;
@@ -1087,7 +1107,7 @@ const GUIDES = [
     await rec.hold(3500);
     await rec.caption("");
   }],
-  ["compare-plans", async (h, rec) => {
+  ["compare-plans", ["apps/workspace/src/PlanScreen.tsx", "apps/workspace/src/perf.css", "apps/workspace/src/planDisplay.ts"], async (h, rec) => {
     const { page } = h;
     await clickButton(page, "Plans", ".main-nav ");
     await rec.caption("Explore sample plan");
@@ -1117,7 +1137,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(3000);
   }],
-  ["slowest-operator", async (h, rec) => {
+  ["slowest-operator", ["apps/workspace/src/PlanScreen.tsx", "apps/workspace/src/PlanStats.tsx", "apps/workspace/src/perf.css"], async (h, rec) => {
     const { page } = h;
     await openSamplePlan(h);
     await rec.hold(2000);
@@ -1136,7 +1156,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(3000);
   }],
-  ["investigation", async (h, rec) => {
+  ["investigation", ["apps/workspace/src/Library.tsx", "apps/workspace/src/PlanScreen.tsx"], async (h, rec) => {
     const { page } = h;
     await openSamplePlan(h);
     await rec.hold(1200);
@@ -1173,7 +1193,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(2000);
   }],
-  ["import-csv", async (h, rec) => {
+  ["import-csv", ["apps/workspace/src/ImportCsv.tsx", "apps/workspace/src/import-csv.css", "apps/workspace/src/importCsvApi.ts"], async (h, rec) => {
     const { page } = h;
     csvApplying = false;
     const sheet = "dialog.import-csv-sheet";
@@ -1215,7 +1235,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(2500);
   }],
-  ["diagram", async (h, rec) => {
+  ["diagram", ["apps/workspace/src/SchemaDiagram.tsx", "apps/workspace/src/schema-diagram.css", "apps/workspace/src/schemaDiagramModel.ts"], async (h, rec) => {
     const { page } = h;
     await page.click('.main-nav button[data-place="diagram"]');
     await page.waitForSelector('.server-view[data-view="diagram"]', { visible: true });
@@ -1252,7 +1272,7 @@ const GUIDES = [
     await rec.caption("");
     await rec.hold(1000);
   }],
-  ["schema-compare", async (h, rec) => {
+  ["schema-compare", ["apps/workspace/src/SchemaVersions.tsx", "apps/workspace/src/schema-versions.css", "apps/workspace/src/schemaVersionsApi.ts"], async (h, rec) => {
     const { page } = h;
     schemasReply = SV_CATALOG;
     await page.click('.main-nav button[data-place="schema"]');
@@ -1688,7 +1708,7 @@ async function refreshForConnection(h, place) {
 
 GUIDES.push(
   // ---- docs/handbook/howto-server.md ----
-  ["kill-blocking", async (h, rec) => {
+  ["kill-blocking", ["apps/workspace/src/Locks.tsx", "apps/workspace/src/locks.css"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Server > Locks");
     await h.server();
@@ -1718,7 +1738,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2800);
   }],
-  ["top-statements", async (h, rec) => {
+  ["top-statements", ["apps/workspace/src/SlowQueries.tsx", "apps/workspace/src/digest.css"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Workload > Top statements");
     await h.workload();
@@ -1749,7 +1769,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2500);
   }],
-  ["kill-sessions", async (h, rec) => {
+  ["kill-sessions", ["apps/workspace/src/Sessions.tsx", "apps/workspace/src/MassKillDialog.tsx", "apps/workspace/src/sessions.css"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Workload > Processlist");
     await h.workload();
@@ -1789,7 +1809,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2000);
   }],
-  ["hide-index", async (h, rec) => {
+  ["hide-index", ["apps/workspace/src/Indexes.tsx", "apps/workspace/src/indexes.css", "apps/workspace/src/ReviewedSqlAction.tsx"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Server > Indexes");
     await h.server();
@@ -1822,7 +1842,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2500);
   }],
-  ["optimize-table", async (h, rec) => {
+  ["optimize-table", ["apps/workspace/src/Tables.tsx", "apps/workspace/src/tables.css", "apps/workspace/src/TableStructure.tsx", "apps/workspace/src/table-structure.css"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Server > Tables");
     await h.server();
@@ -1863,7 +1883,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2500);
   }],
-  ["parameters-compare", async (h, rec) => {
+  ["parameters-compare", ["apps/workspace/src/Config.tsx", "apps/workspace/src/config.css", "apps/workspace/src/ServerCompare.tsx", "apps/workspace/src/server-compare.css"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Server > Parameters");
     await h.server();
@@ -1927,7 +1947,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2800);
   }],
-  ["instruments-preset", async (h, rec) => {
+  ["instruments-preset", ["apps/workspace/src/Instruments.tsx", "apps/workspace/src/instruments.css", "apps/workspace/src/ReviewedSqlAction.tsx"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Server > Instruments");
     await h.server();
@@ -1957,7 +1977,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2000);
   }],
-  ["users-grants", async (h, rec) => {
+  ["users-grants", ["apps/workspace/src/Accounts.tsx", "apps/workspace/src/accounts.css", "apps/workspace/src/accountsApi.ts"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Server > Users and roles");
     await h.server();
@@ -2007,7 +2027,7 @@ GUIDES.push(
   }],
   // ---- docs/handbook/howto-connections.md ----
   // The group bar is the same in the four topology places; this one uses Cluster.
-  ["connection-group", async (h, rec) => {
+  ["connection-group", ["apps/workspace/src/ConnectionGroupBar.tsx", "apps/workspace/src/topology-presentation.css", "apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/cluster.css"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Cluster");
     await openPlace(h, "cluster");
@@ -2043,7 +2063,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2600);
   }],
-  ["group-open", async (h, rec) => {
+  ["group-open", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/group-connections.css", "apps/workspace/src/GroupServerPicker.tsx"], async (h, rec) => {
     const { page } = h;
     await page.click('.main-nav button[data-place="query"]');
     await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
@@ -2066,7 +2086,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(3400);
   }],
-  ["group-edit", async (h, rec) => {
+  ["group-edit", ["apps/workspace/src/GroupEditorSheet.tsx", "apps/workspace/src/group-connections.css", "apps/workspace/src/Connections.tsx"], async (h, rec) => {
     const { page } = h;
     await page.click('.main-nav button[data-place="query"]');
     await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
@@ -2096,7 +2116,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(3600);
   }],
-  ["import-connections", async (h, rec) => {
+  ["import-connections", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/ImportConnections.tsx"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Home: Connections menu");
     await page.click('.connections-header-actions button[aria-label="Connections menu"]');
@@ -2117,7 +2137,7 @@ GUIDES.push(
     await rec.hold(2800);
   }],
   // ---- docs/handbook/howto-topology.md ----
-  ["replication-skip", async (h, rec) => {
+  ["replication-skip", ["apps/workspace/src/ReplicationPlace.tsx", "apps/workspace/src/Replication.tsx", "apps/workspace/src/replication.css", "apps/workspace/src/opsApi.ts"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Replication");
     await openPlace(h, "replication");
@@ -2151,7 +2171,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2400);
   }],
-  ["cluster-primary", async (h, rec) => {
+  ["cluster-primary", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/cluster.css", "apps/workspace/src/clusterApi.ts"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Cluster");
     await openPlace(h, "cluster");
@@ -2185,7 +2205,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(1600);
   }],
-  ["cluster-reasons", async (h, rec) => {
+  ["cluster-reasons", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/cluster.css", "apps/workspace/src/clusterApi.ts"], async (h, rec) => {
     const { page } = h;
     await page.click('.main-nav button[data-place="query"]');
     await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
@@ -2211,7 +2231,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(3200);
   }],
-  ["cluster-grant", async (h, rec) => {
+  ["cluster-grant", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/cluster.css", "apps/workspace/src/clusterApi.ts"], async (h, rec) => {
     const { page } = h;
     // The clipboard permission a desktop browser grants on a click, so Copy
     // shows "Copied." instead of the fallback (misestimates.mjs does the same).
@@ -2238,7 +2258,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(4600);
   }],
-  ["proxysql-offline", async (h, rec) => {
+  ["proxysql-offline", ["apps/workspace/src/ProxySqlPlace.tsx", "apps/workspace/src/proxysql.css", "apps/workspace/src/proxysqlApi.ts"], async (h, rec) => {
     const { page } = h;
     await rec.caption("ProxySQL");
     await openPlace(h, "proxysql");
@@ -2272,7 +2292,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(1600);
   }],
-  ["readyset-cache", async (h, rec) => {
+  ["readyset-cache", ["apps/workspace/src/ReadysetPlace.tsx", "apps/workspace/src/readyset.css", "apps/workspace/src/readysetApi.ts"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Readyset");
     await openPlace(h, "readyset");
@@ -2318,11 +2338,104 @@ GUIDES.push(
 // END server / connections / topology how-to recordings
 // ============================================================================
 
+// Guide slots: each lane adds its fixtures, GUIDE_MOCKS.set(...) calls and one
+// GUIDES.push(...) only between its own start and end markers.
+
+// ==== slot G1 start: topology: groups and the Topology map ====
+// ==== slot G1 end ====
+
+// ==== slot G2 start: topology: change on every member, cluster action on another member ====
+// ==== slot G2 end ====
+
+// ==== slot G3 start: InnoDB ClusterSet ====
+// ==== slot G3 end ====
+
+// ==== slot G4 start: Galera and PXC: inspect, desync, resync and maintenance ====
+// ==== slot G4 end ====
+
+// ==== slot G5 start: Galera and PXC: recovery advisor ====
+// ==== slot G5 end ====
+
+// ==== slot G6 start: server: automatic capture, Full analysis ====
+// ==== slot G6 end ====
+
+// ==== slot G7 start: server: upgrade check, dump and restore, Get MySQL Shell ====
+// ==== slot G7 end ====
+
+// ==== slot G8 start: plans and files: hidden literals report, schema version, file transfer ====
+// ==== slot G8 end ====
+
+// ==== slot G9 start: VillageSQL: Extensions and KNN plans ====
+// ==== slot G9 end ====
+
 // ---- driver -------------------------------------------------------------------
-const chosen = GUIDES.filter(([id]) => !only || id === only);
+// The manifest (howto-manifest.json in the output folder) records which
+// feature files each GIF shows, per the howto-manifest-1.0 contract: 2-space
+// indent, keys sorted at every level, trailing newline.
+const MANIFEST_SCHEMA = "howto-manifest-1.0";
+const manifestPath = path.join(out, "howto-manifest.json");
+const APP_VERSION = JSON.parse(await fs.readFile(path.join(root, "apps/desktop/package.json"), "utf8")).version;
+const hashSource = async (rel) => createHash("sha256").update(await fs.readFile(path.join(root, rel))).digest("hex");
+const sortDeep = (value) => Array.isArray(value)
+  ? value.map(sortDeep)
+  : value && typeof value === "object"
+    ? Object.fromEntries(Object.keys(value).sort().map((k) => [k, sortDeep(value[k])]))
+    : value;
+const readManifest = async () => {
+  try {
+    const parsed = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+    if (parsed && parsed.schema_version === MANIFEST_SCHEMA && parsed.guides && typeof parsed.guides === "object")
+      return { schema_version: MANIFEST_SCHEMA, guides: parsed.guides };
+  } catch { /* missing or unparseable: start from an empty manifest */ }
+  return { schema_version: MANIFEST_SCHEMA, guides: {} };
+};
+const writeManifest = (manifest) =>
+  fs.writeFile(manifestPath, JSON.stringify(sortDeep({ schema_version: MANIFEST_SCHEMA, guides: manifest.guides }), null, 2) + "\n");
+
+// Fail fast, before any browser starts: every guide declares 1 to 8 sources
+// and each of them exists.
+const guideById = new Map();
+for (const [id, sources] of GUIDES) {
+  if (!Array.isArray(sources) || sources.length < 1 || sources.length > 8)
+    throw new Error(`${id}: declare 1 to 8 sources (got ${Array.isArray(sources) ? sources.length : "none"}).`);
+  for (const rel of sources)
+    await fs.access(path.join(root, rel)).catch(() => { throw new Error(`${id}: source not found: ${rel}`); });
+  guideById.set(id, sources);
+}
+// A guide is stale when its entry is missing, or a listed source is missing
+// or its sha256 changed since the recording.
+const staleGuides = async (manifest) => {
+  const ids = [];
+  for (const [id, sources] of GUIDES) {
+    const entry = manifest.guides[id];
+    if (!entry || !entry.sources) { ids.push(id); continue; }
+    for (const rel of sources) {
+      const current = await hashSource(rel).catch(() => null);
+      if (!current || entry.sources[rel] !== current) { ids.push(id); break; }
+    }
+  }
+  return ids;
+};
+
+let chosen;
+if (staleFlag) {
+  const manifest = await readManifest();
+  const ids = await staleGuides(manifest);
+  if (!ids.length) {
+    console.log("No stale how-to GIFs.");
+    process.exit(0);
+  }
+  console.log(`Stale how-to GIFs: ${ids.join(", ")}`);
+  if (dryRun) process.exit(0);
+  const staleSet = new Set(ids);
+  chosen = GUIDES.filter(([id]) => staleSet.has(id));
+} else {
+  chosen = GUIDES.filter(([id]) => !only || id === only);
+}
 if (!chosen.length) throw new Error(`Unknown guide "${only}". Known: ${GUIDES.map(([id]) => id).join(", ")}`);
+const manifest = await readManifest();
 const results = [];
-for (const [id, steps] of chosen) {
+for (const [id, sources, steps] of chosen) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), `myflames-howto-${id}-`));
   const h = await boot(id);
   const rec = new Recorder(h.page, directory);
@@ -2369,5 +2482,17 @@ for (const [id, steps] of chosen) {
   results.push({ id, file, ...encoded, gifFrames: probedFrames, seconds });
   console.log(`howto-${id}.gif  ${(encoded.size / 1024).toFixed(0)} KB  ${probedFrames} frames  ${seconds.toFixed(1)} s  (${encoded.fps} fps q${encoded.quality} ${encoded.width}px)`);
   assert.ok(encoded.size <= MAX_BYTES, `${id}: still over 1.5 MB after re-encoding`);
+  // The guide recorded: update its manifest entry (a guide that throws above
+  // keeps its old entry) and drop entries of guides that no longer exist.
+  const hashed = {};
+  for (const rel of sources) hashed[rel] = await hashSource(rel);
+  manifest.guides[id] = {
+    app_version: APP_VERSION,
+    file: `howto-${id}.gif`,
+    recorded_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    sources: hashed,
+  };
+  for (const key of Object.keys(manifest.guides)) if (!guideById.has(key)) delete manifest.guides[key];
+  await writeManifest(manifest);
 }
 console.log(`recorded ${results.length} guide(s) into ${path.relative(root, out)}`);
