@@ -342,8 +342,10 @@ class GaleraPeerTests(unittest.TestCase):
                 self.store, 'G', self.active['id'], self.active, 'generation-one',
                 self.report, self.guard, self.active_conn)
         self.assertEqual(len(calls), 2)
+        # 2059 is raised only after the server greeting was read: the node
+        # answered (R2), even though the plugin negotiation failed.
         self.assertEqual([peer['outcome'] for peer in result['peers']],
-                         ['skipped_active', 'failed', 'failed'])
+                         ['skipped_active', 'refused', 'refused'])
 
     @unittest.skipIf(os.name == 'nt', 'POSIX executable trust fixture')
     def test_client_hint_preserves_known_endpoint_facts_and_client_settings(self):
@@ -1319,6 +1321,64 @@ class GaleraPeerTests(unittest.TestCase):
         for code in (True, False, 0, -1045, '1045'):
             wrapper.server_error_code = code
             self.assertFalse(galera_peers._server_answered(wrapper))
+
+    def test_handshake_errors_after_the_server_greeting_count_as_answered(self):
+        # mysql-server sql-common/client.cc reads the initial packet (:7043)
+        # before the client can raise 2007 (:7069), 2026 (:4516-4818), 2059
+        # (:5693) or 2061 (client_authentication.cc:526), and before it reads
+        # the authorization packet (:6076): each proves the server answered.
+        answered = {
+            2007: 'ERROR 2007 (HY000): protocol mismatch; server version = 11, client version = 10',
+            2026: 'ERROR 2026 (HY000): TLS/SSL error: certificate verify failed',
+            2059: "ERROR 2059 (HY000): Authentication plugin 'auth_test_plugin' cannot be loaded",
+            2061: 'ERROR 2061 (HY000): Authentication plugin reported an error',
+            2013: "ERROR 2013 (HY000): Lost connection to MySQL server at "
+                  "'reading authorization packet', system error: 32",
+        }
+        for typed in (False, True):
+            for code, text in answered.items():
+                with self.subTest(code=code, typed=typed):
+                    error = connector.ConnectorError('The connection timed out.' if typed else text)
+                    if typed:
+                        error.server_error_code = code
+                    # Only the message text can place a 2013 past the greeting.
+                    self.assertEqual(galera_peers._server_answered(error), not (typed and code == 2013))
+        # 2013 while reading the initial communication packet, the ordinary
+        # connect failures and time-outs still do not prove an answer.
+        silent = (
+            'ERROR 2002 (HY000): connection refused',
+            'ERROR 2003 (HY000): no route to host',
+            'ERROR 2005 (HY000): unknown host',
+            "ERROR 2013 (HY000): Lost connection to MySQL server at "
+            "'reading initial communication packet', system error: 32",
+            'The connection timed out.',
+        )
+        for text in silent:
+            with self.subTest(text=text):
+                self.assertFalse(galera_peers._server_answered(connector.ConnectorError(text)))
+
+    def test_redacted_reraise_keeps_the_classification_attributes(self):
+        # A one-character password changes the redacted text, so the group
+        # context rebuilds the error (ui._reraise_redacted); the rebuilt
+        # error must still classify as answered (hardening 4).
+        from myflames import ui
+        binder = connector.ConnectorError('The server identity could not be checked for R')
+        binder.read_failure = connector.ConnectorError(
+            "ERROR 2026 (HY000): TLS/SSL error: the certificate of R expired")
+        binder.read_failure.server_error_code = 2026
+        with self.assertRaises(connector.ConnectorError) as caught:
+            ui._reraise_redacted(binder, 'R')
+        rebuilt = caught.exception
+        self.assertNotIn(' for R', str(rebuilt))
+        self.assertFalse(hasattr(rebuilt, 'server_error_code'))
+        self.assertIs(rebuilt.read_failure, binder.read_failure)
+        self.assertTrue(galera_peers._server_answered(rebuilt))
+        # Without the attribute the same rebuilt error does not classify.
+        binder.read_failure = None
+        with self.assertRaises(connector.ConnectorError) as caught:
+            ui._reraise_redacted(binder, 'R')
+        self.assertIsNone(caught.exception.read_failure)
+        self.assertFalse(galera_peers._server_answered(caught.exception))
 
     def test_recovery_reads_active_once_without_a_cluster_report(self):
         result = self.read(report=None, recovery=True)

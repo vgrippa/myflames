@@ -315,6 +315,28 @@ def _knows_use_keychain(binary):
     return _KEYCHAIN_OPTION[binary]
 
 
+_TRANSPORT_OPTION_PROBES = {}
+
+
+def _knows_transport_option(binary, assignment):
+    """Whether this ssh accepts one option, probed without connecting.
+
+    ``ssh -G`` omits keywords it accepts but never prints a default for
+    (KnownHostsCommand on OpenSSH 10.5), so presence in the dump cannot be
+    the only check. A completed answer is cached; a missing binary is not.
+    """
+    key = (binary, assignment)
+    if key not in _TRANSPORT_OPTION_PROBES:
+        try:
+            known = subprocess.run([binary, '-o', assignment, '-G', 'localhost'],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env=ssh_tunnel.ssh_environment(), timeout=5).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+        _TRANSPORT_OPTION_PROBES[key] = known
+    return _TRANSPORT_OPTION_PROBES[key]
+
+
 def _session_config(binary, spec, clean=False):
     """Read local configuration once, without opening an SSH connection.
 
@@ -435,6 +457,15 @@ def ssh_options(record, has_secret=False, binary=None, host_key_alias=None, pin_
     if host_key_alias is not None:
         options += ['-o', 'HostKeyAlias=' + host_key_alias]
     if pin_known_hosts:
+        # Pinned files alone do not decide the accepted key: loopback and
+        # proxy host authentication skip the check, and DNS or command lookup
+        # adds names outside them. Pin every shortcut off (R1).
+        options += ['-o', 'NoHostAuthenticationForLocalhost=no', '-o', 'VerifyHostKeyDNS=no',
+                    '-o', 'CheckHostIP=no']
+        for assignment in ('KnownHostsCommand=none', 'NoHostAuthenticationForProxyCommand=no'):
+            if (assignment.split('=', 1)[0].lower() in keys
+                    or _knows_transport_option(binary, assignment)):
+                options += ['-o', assignment]
         options += ['-o', 'UserKnownHostsFile=' + quoted_path(known_hosts),
                     '-o', 'GlobalKnownHostsFile=' + ('NUL' if os.name == 'nt' else '/dev/null')]
     elif known_hosts is not None:

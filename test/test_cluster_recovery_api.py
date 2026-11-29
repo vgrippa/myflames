@@ -106,7 +106,7 @@ class ClusterRecoveryAPITests(GroupCase):
 
     def local_ssh(self, argv, *args, **kwargs):
         if '-G' in argv:
-            host = argv[-1]
+            host = argv[argv.index('--') + 1] if '--' in argv else argv[-1]
             port = argv[argv.index('-p') + 1] if '-p' in argv else '22'
             user = argv[argv.index('-l') + 1] if '-l' in argv else 'operator'
             options = {}
@@ -125,6 +125,9 @@ class ClusterRecoveryAPITests(GroupCase):
                 if key in options:
                     values[key] = (' '.join(shlex.split(options[key]))
                                    if key.endswith('knownhostsfile') else options[key])
+            if 'hostkeyalias' in values:
+                # OpenSSH prints the effective HostKeyAlias in lower case.
+                values['hostkeyalias'] = values['hostkeyalias'].lower()
             config = ''.join('%s %s\n' % item for item in values.items())
             return types.SimpleNamespace(returncode=0, stdout=config.encode('utf-8'), stderr=b'')
         if '-F' in argv:
@@ -1081,8 +1084,8 @@ class ClusterRecoveryAPITests(GroupCase):
         prepare = cluster_recovery._transport_trust
         revoked = []
 
-        def prepare_then_revoke(record, explicit):
-            result = prepare(record, explicit)
+        def prepare_then_revoke(record, explicit, argv):
+            result = prepare(record, explicit, argv)
             # The last reconstruction follows the pending audit and prepares
             # SSH options. Consent must still be checked after it returns.
             if self.store.audit_records(status='pending') and not revoked:
@@ -1803,8 +1806,8 @@ class ClusterRecoveryAPITests(GroupCase):
                 session['nodes'][self.names[0]]['revision'] = self.store.galera_node_effective(self.names[0])['revision']
                 review = self.review(report, self.names[0])
                 changed = []
-                def inspect_then_change(record, explicit):
-                    result = original(record, explicit)
+                def inspect_then_change(record, explicit, argv):
+                    result = original(record, explicit, argv)
                     if self.store.audit_records(status='pending') and not changed:
                         changed.append(change)
                         if change == 'mode':
@@ -2129,6 +2132,61 @@ class ClusterRecoveryAPITests(GroupCase):
             'base_dir=/srv/provider; pc.ignore_quorum=TRUE; pc.ignore_sb=FALSE; pc.recovery=TRUE;',
             variable=True)
 
+    def test_restart_continuation_tolerates_started_node_login_refusal(self):
+        report, review = self._restart_after_first_start()
+        # The node this continuation started is expected to run; a refused
+        # SQL login there must not block the remaining starts.
+        self.clients.failures[self.active['host']] = connector.ConnectorError(
+            'ERROR 1045 (28000): Access denied for user')
+        with self.transport(), self.host_run(return_value=dict(
+                exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
+            self.run_review(report, self.names[1], review)
+        runner.assert_called_once()
+
+    def test_restart_continuation_still_refuses_other_answering_node(self):
+        report, review = self._restart_after_first_start()
+        self.clients.failures[self.names[2] + '.example'] = connector.ConnectorError(
+            'ERROR 1045 (28000): Access denied for user')
+        with self.transport(), self.host_run() as runner:
+            with self.assertRaisesRegex(ValueError, self.names[2] + ' is running now[.] Nothing was run[.]'):
+                self.run_review(report, self.names[1], review)
+        runner.assert_not_called()
+
+    def test_answered_but_typed_states_refuse_stopped_attestation(self):
+        self.link(self.names[1])
+        host = self.names[1] + '.example'
+        with self.transport():
+            report = self.collect()
+        original = copy.deepcopy(self.answers[host])
+        reader = galera_peers.read_peers
+        observed = {}
+        def read(*args, **kwargs):
+            result = reader(*args, **kwargs)
+            observed.update((row['profile_id'], row) for row in result['peers'])
+            return result
+        for outcome in ('not_galera', 'unproved', 'mismatch'):
+            with self.subTest(outcome=outcome):
+                answer = self.answers[host] = copy.deepcopy(original)
+                if outcome == 'unproved':
+                    answer['variables']['wsrep_on'] = 'OFF'
+                    answer['status'].pop('wsrep_gcomm_uuid')
+                elif outcome == 'mismatch':
+                    answer['status']['wsrep_gcomm_uuid'] = 'unrelated-server'
+                else:
+                    answer['variables'].update(wsrep_on='OFF', wsrep_provider='none')
+                    answer['status'].update(wsrep_connected='OFF', wsrep_cluster_size='0')
+                with self.transport(), mock.patch.object(galera_peers, 'read_peers', side_effect=read):
+                    report = self.collect(report['session'])
+                self.assertEqual(observed[self.names[1]]['outcome'], outcome)
+                # The session keeps the typed answered state; the 1.0 report
+                # contract still shows sql 'failed' for it.
+                session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+                self.assertEqual(session['nodes'][self.names[1]]['sql'], outcome)
+                row = next(row for row in report['nodes'] if row['node'] == self.names[1])
+                self.assertEqual(row['sql'], 'failed')
+                with self.assertRaisesRegex(ValueError, 'answered over SQL'):
+                    self.evidence(report, self.names[1], 'stopped')
+
     def test_failed_recovery_paste_clears_previous_position_and_reviews(self):
         report = self.prepare_stopped()
         self.enable_runs()
@@ -2274,13 +2332,14 @@ class ClusterRecoveryAPITests(GroupCase):
                 session['lock'] = lock
         self.assertEqual(released, [(None, {})])
 
-    def test_nondefault_ssh_port_rejects_bare_host_keys_and_markers_in_every_file(self):
+    def test_nondefault_ssh_port_audits_only_workspace_alias_entries(self):
         saved = self.link(self.names[0])
         record = ssh_connections.get(self.store, saved['id'])
         record['port'] = 2222
+        alias = '[%s]:2222' % record['host']
         workspace_file = Path(record['_known_hosts'])
         trusted = workspace_file.read_text(encoding='ascii').replace(
-            record['host'] + ' ', '[%s]:2222 ' % record['host'])
+            record['host'] + ' ', '%s ' % alias)
         user_file = Path.home() / '.ssh' / 'known_hosts'
         user_file.parent.mkdir(parents=True, exist_ok=True)
         second_user_file = user_file.with_name('known_hosts2')
@@ -2289,7 +2348,9 @@ class ClusterRecoveryAPITests(GroupCase):
                  'user2': second_user_file, 'global': global_file}
         algorithm = b'ssh-ed25519'
         blob = struct.pack('>I', len(algorithm)) + algorithm + struct.pack('>I', 32) + bytes(reversed(range(32)))
-        other = '%s ssh-ed25519 %s\n' % (record['host'], base64.b64encode(blob).decode('ascii'))
+        encoded = base64.b64encode(blob).decode('ascii')
+        bare = '%s ssh-ed25519 %s\n' % (record['host'], encoded)
+        aliased = '%s ssh-ed25519 %s\n' % (alias, encoded)
         original = self.local_ssh
         searched = []
         def configured(argv, *args, **kwargs):
@@ -2297,26 +2358,47 @@ class ClusterRecoveryAPITests(GroupCase):
             if '-F' in argv:
                 searched.append((argv[argv.index('-F') + 1], argv[argv.index('-f') + 1]))
             return result
-        for where in files:
-            for marker in ('', '@cert-authority ', '@revoked '):
-                with self.subTest(where=where, marker=marker):
-                    for name, path in files.items():
-                        path.write_text((trusted if name == 'workspace' else '') +
-                                        (marker + other if where == name else ''), encoding='ascii')
-                    explicit = cluster_recovery._host_keys(record)
-                    searched[:] = []
-                    with mock.patch.object(connector, '_run_bounded', side_effect=configured), \
-                            mock.patch.object(sftp, 'known_hosts_config',
-                                              return_value=([], [str(global_file)])):
-                        with self.assertRaises(ValueError):
-                            cluster_recovery._transport_trust(record, explicit)
-                    self.assertIn((record['host'], str(files[where])), searched)
+
+        def write(where, extra):
+            for name, path in files.items():
+                path.write_text((trusted if name == 'workspace' else '') +
+                                (extra if where == name else ''), encoding='ascii')
+
+        def trust():
+            explicit = cluster_recovery._host_keys(record)
+            searched[:] = []
+            with mock.patch.object(connector, '_run_bounded', side_effect=configured), \
+                    mock.patch.object(sftp, 'known_hosts_config',
+                                      return_value=([], [str(global_file)])):
+                return cluster_recovery._transport_trust(record, explicit, ['galera_new_cluster'])
+
+        # The pinned run reads only the workspace file and looks up only the
+        # alias, so a bare-host key or marker in an ambient file is accepted.
+        for where in ('user', 'user2', 'global'):
+            for extra in (bare, '@cert-authority ' + bare, '@revoked ' + bare):
+                with self.subTest(where=where, extra=extra.strip()):
+                    write(where, extra)
+                    trust()
+                    self.assertEqual(searched, [(alias, str(workspace_file))])
+        # A bare-host entry in the workspace file is never looked up either,
+        # while a second plain key for the alias is part of the reviewed set.
+        for extra in (bare, aliased):
+            with self.subTest(where='workspace', extra=extra.strip()):
+                write('workspace', extra)
+                trust()
+        # The workspace file still refuses markers matched by the alias.
+        for extra in ('@cert-authority ' + aliased, '@revoked ' + aliased):
+            with self.subTest(where='workspace', extra=extra.strip()):
+                write('workspace', extra)
+                with self.assertRaises(ValueError):
+                    trust()
+                self.assertEqual(searched, [(alias, str(workspace_file))])
 
     def test_real_ssh_options_keep_ambient_trust_files_in_review_snapshot(self):
         saved = self.link(self.names[0])
         record = ssh_connections.get(self.store, saved['id'])
         explicit = cluster_recovery._host_keys(record)
-        trust = cluster_recovery._transport_trust(record, explicit)
+        trust = cluster_recovery._transport_trust(record, explicit, ['galera_new_cluster'])
         files = {row['path']: row['sha256'] for row in trust['trust_files']}
         self.assertEqual(files, {record['_known_hosts']: explicit['file_hash'],
                                 str(Path.home() / '.ssh' / 'known_hosts'): None,
@@ -2352,7 +2434,93 @@ class ClusterRecoveryAPITests(GroupCase):
             return result
         with mock.patch.object(connector, '_run_bounded', side_effect=changed):
             with self.assertRaisesRegex(ValueError, 'hostkeyalias|host.key alias|HostKeyAlias'):
-                cluster_recovery._transport_trust(record, explicit)
+                cluster_recovery._transport_trust(record, explicit, ['galera_new_cluster'])
+
+    def test_recovery_transport_host_key_alias_compare_ignores_case(self):
+        saved = self.link(self.names[0])
+        record = ssh_connections.get(self.store, saved['id'])
+        record['host'] = 'DB1.Example'
+        path = Path(record['_known_hosts'])
+        path.write_text(path.read_text(encoding='ascii').replace(
+            saved['host'] + ' ', 'DB1.Example '), encoding='ascii')
+        explicit = cluster_recovery._host_keys(record)
+        # The fake ssh -G prints the alias in lower case, like OpenSSH.
+        trust = cluster_recovery._transport_trust(record, explicit, ['galera_new_cluster'])
+        self.assertEqual(trust['host'], 'DB1.Example')
+
+    def test_trust_check_reads_effective_configuration_with_reviewed_command(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        reads = []
+        original = self.local_ssh
+        def capture(argv, *args, **kwargs):
+            if '-G' in argv:
+                reads.append(list(argv))
+            return original(argv, *args, **kwargs)
+        with self.transport(), mock.patch.object(connector, '_run_bounded', side_effect=capture):
+            review = self.review(report, self.names[0])
+        self.assertEqual(len(reads), 2)
+        command = ' '.join(review['argv'])
+        for argv in reads:
+            self.assertEqual(argv[-1], command)
+            self.assertEqual(argv[argv.index('--') + 1], self.ssh_records[self.names[0]]['host'])
+
+    def test_pinned_ssh_configuration_refuses_host_key_lookup_bypasses(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        original = self.local_ssh
+        null_global = 'GlobalKnownHostsFile=' + ('NUL' if os.name == 'nt' else '/dev/null')
+        for extra in ('nohostauthenticationforlocalhost yes', 'nohostauthenticationforproxycommand yes',
+                      'verifyhostkeydns yes', 'checkhostip yes', 'canonicalizehostname yes',
+                      'knownhostscommand external-command'):
+            def changed(argv, *args, **kwargs):
+                result = original(argv, *args, **kwargs)
+                # Only the pinned read (the one the run uses) reports the bypass.
+                if '-G' in argv and null_global in argv:
+                    result.stdout += (extra + '\n').encode('ascii')
+                return result
+            with self.subTest(extra=extra), self.transport(), \
+                    mock.patch.object(connector, '_run_bounded', side_effect=changed), \
+                    self.host_run() as runner, self.assertRaises(ValueError):
+                self.review(report, self.names[0])
+            runner.assert_not_called()
+
+    def test_unpinned_localhost_authentication_bypass_is_overridden_by_the_pin(self):
+        # A user ssh_config with NoHostAuthenticationForLocalhost yes shows up
+        # only in the unpinned read; the run pins it to no on its command line
+        # (OpenSSH keeps the first value), so the pinned read decides.
+        report = self.prepare_stopped()
+        self.enable_runs()
+        original = self.local_ssh
+        null_global = 'GlobalKnownHostsFile=' + ('NUL' if os.name == 'nt' else '/dev/null')
+        pinned_reads = []
+        def changed(argv, *args, **kwargs):
+            result = original(argv, *args, **kwargs)
+            if '-G' in argv and null_global not in argv:
+                result.stdout += b'nohostauthenticationforlocalhost yes\n'
+            elif '-G' in argv:
+                pinned_reads.append(list(argv))
+            return result
+        with self.transport(), mock.patch.object(connector, '_run_bounded', side_effect=changed):
+            self.review(report, self.names[0])
+        self.assertTrue(pinned_reads)
+        self.assertTrue(all('NoHostAuthenticationForLocalhost=no' in argv for argv in pinned_reads))
+
+    def test_pinned_read_still_refuses_localhost_authentication_bypass(self):
+        # If a client ignored the pin, the pinned read would show yes: refuse.
+        report = self.prepare_stopped()
+        self.enable_runs()
+        original = self.local_ssh
+        def changed(argv, *args, **kwargs):
+            result = original(argv, *args, **kwargs)
+            if '-G' in argv:
+                result.stdout = result.stdout.replace(b'nohostauthenticationforlocalhost no\n', b'')
+                result.stdout += b'nohostauthenticationforlocalhost yes\n'
+            return result
+        with self.transport(), mock.patch.object(connector, '_run_bounded', side_effect=changed), \
+                self.host_run() as runner, self.assertRaises(ValueError):
+            self.review(report, self.names[0])
+        runner.assert_not_called()
 
     def test_recovery_sftp_and_host_command_receive_exact_alias_and_pinned_trust(self):
         report = self.prepare_stopped()
@@ -2985,3 +3153,13 @@ class OverrideCheckContractTest(unittest.TestCase):
         self.assertEqual(params[:2], ['binary', 'record'])
         source = inspect.getsource(cluster_recovery)
         self.assertIn('override_check(binary, record)', source)
+
+
+class UnpinnedKeywordCheckTest(unittest.TestCase):
+    """Pinnable host-key keywords are judged on the pinned read only."""
+
+    def test_unpinned_read_checks_only_unpinnable_keywords(self):
+        import inspect
+        source = inspect.getsource(cluster_recovery._transport_trust)
+        self.assertIn('check_keywords(one, pinned=False)', source)
+        self.assertEqual(source.count('check_keywords('), 3)

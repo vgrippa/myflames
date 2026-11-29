@@ -61,6 +61,10 @@ NO_DB = ('No database connection: myflames cannot read this node\'s state, posit
          'and cannot desync, resync or bootstrap it.')
 NO_SSH = ('No SSH connection: while this server is stopped, myflames cannot read its grastate.dat or '
           'gvwstate.dat, and cannot run recovery or start commands on it. You can paste their output instead.')
+# The server answered but did not prove Galera membership. These typed states
+# stay internal: the 1.0 response contract reports them as sql 'failed', while
+# the session uses them to refuse a stopped attestation over a live answer.
+_ANSWERED_UNPROVED = ('not_galera', 'unproved', 'mismatch')
 TRUST = "Trust this host's key in Files > SSH connections first."
 HOST_WARNING = 'Host identity not proved: grastate UUID only. Type the node name to continue.'
 _INIT_LOCK = threading.Lock()
@@ -340,14 +344,17 @@ def _transport_function(module, name, keywords):
     return function
 
 
-def _transport_trust(record, explicit):
+def _transport_trust(record, explicit, argv):
     """Bind the actual SSH configuration and every accepted trust-file snapshot.
 
     This does not connect. It deliberately refuses unreviewed aliases, proxies, dynamic
     trust and certificate authorities that cannot be tied to the exact host
-    fingerprints on this review. SSH configuration is trusted local input:
-    OpenSSH may evaluate Match exec even while printing configuration with -G.
+    fingerprints on this review. Both configuration reads carry the reviewed remote
+    command, so Match sessiontype exec blocks apply to the check as to the run.
+    SSH configuration is trusted local input: OpenSSH may evaluate Match exec
+    even while printing configuration with -G.
     """
+    command = galera_host._command(argv)
     import stat
     import subprocess
     from . import connector, ssh_tunnel
@@ -375,7 +382,7 @@ def _transport_trust(record, explicit):
     alias = _host_key_alias(record)
     options = options_for(record, has_secret=bool(record.get('secret_ref')), binary=binary,
                           host_key_alias=alias, pin_known_hosts=False)
-    result = local([binary, '-G', '-T'] + options + ['-o', 'RequestTTY=no', '--', record['host']])
+    result = local([binary, '-G', '-T'] + options + ['-o', 'RequestTTY=no', '--', record['host'], command])
     if result.returncode:
         raise ValueError('The effective SSH configuration could not be checked. Nothing was run.')
     try:
@@ -399,14 +406,29 @@ def _transport_trust(record, explicit):
             raise ValueError('The effective SSH configuration repeats %s. Nothing was run.' % key)
         return values[0]
 
-    if one('hostkeyalias') != alias:
-        raise ValueError('SSH hostkeyalias must equal exactly %s. Nothing was run.' % alias)
-    for key in ('proxycommand', 'proxyjump', 'knownhostscommand', 'remotecommand'):
-        if one(key, 'none') not in ('none', ''):
-            raise ValueError('Run over SSH does not support %s. Use a direct SSH connection or show commands.' % key)
-    for key in ('canonicalizehostname', 'verifyhostkeydns', 'checkhostip'):
-        if one(key, 'no') not in ('no', 'false'):
-            raise ValueError('Run over SSH requires %s=no so its reviewed host key stays explicit.' % key)
+    def check_keywords(read_one, pinned=True):
+        for key in ('proxycommand', 'proxyjump', 'knownhostscommand', 'remotecommand'):
+            if read_one(key, 'none') not in ('none', ''):
+                raise ValueError('Run over SSH does not support %s. Use a direct SSH connection or show commands.' % key)
+        if not pinned:
+            # The run pins the keywords below on its command line, which wins
+            # over the user's files; only the pinned read decides them.
+            return
+        # NoHostAuthenticationForLocalhost and its ProxyCommand variant switch
+        # the host-key check off; the other keywords can replace or widen the
+        # reviewed key lookup. The run pins its own file and alias, so the
+        # effective values must keep the explicit verification intact.
+        for key in ('canonicalizehostname', 'verifyhostkeydns', 'checkhostip',
+                    'nohostauthenticationforlocalhost', 'nohostauthenticationforproxycommand'):
+            if read_one(key, 'no') not in ('no', 'false'):
+                raise ValueError('Run over SSH requires %s=no so its reviewed host key stays explicit.' % key)
+
+    reported_alias = one('hostkeyalias')
+    # OpenSSH lowercases the alias it prints; a host saved with capitals is
+    # still the same reviewed lookup name.
+    if reported_alias is None or reported_alias.lower() != alias.lower():
+        raise ValueError('SSH hostkeyalias must equal %s. Nothing was run.' % alias)
+    check_keywords(one, pinned=False)
     host, port, user = one('hostname'), one('port'), one('user')
     if (not host or host.lower() != record['host'].lower()
             or port != str(record.get('port') or 22)
@@ -433,10 +455,11 @@ def _transport_trust(record, explicit):
         raise ValueError('SSH did not retain the workspace trusted-key file. Nothing was run.')
 
     # Inspect the actual pinned command configuration too. The unpinned read
-    # above retains every ambient trust file for the conservative key audit.
+    # above retains every ambient trust file for the hashed review snapshot;
+    # the pinned run reads only the workspace file, audited below.
     pinned_options = options_for(record, has_secret=bool(record.get('secret_ref')), binary=binary,
                                 host_key_alias=alias, pin_known_hosts=True)
-    pinned = local([binary, '-G', '-T'] + pinned_options + ['-o', 'RequestTTY=no', '--', record['host']])
+    pinned = local([binary, '-G', '-T'] + pinned_options + ['-o', 'RequestTTY=no', '--', record['host'], command])
     if pinned.returncode:
         raise ValueError('The pinned SSH configuration could not be checked. Nothing was run.')
     try:
@@ -446,6 +469,16 @@ def _transport_trust(record, explicit):
             if not separator or not key:
                 raise ValueError('The pinned SSH configuration is incomplete. Nothing was run.')
             pinned_config.setdefault(key, []).append(value.strip())
+
+        def pinned_one(key, default=None):
+            values = pinned_config.get(key)
+            if values is None:
+                return default
+            if len(values) != 1:
+                raise ValueError('The pinned SSH configuration repeats %s. Nothing was run.' % key)
+            return values[0]
+
+        check_keywords(pinned_one)
         # sftp.ssh_options pins UserKnownHostsFile to the workspace file and
         # GlobalKnownHostsFile to the null device (no global trust at all).
         empty = ('NUL',) if os.name == 'nt' else ('/dev/null',)
@@ -489,24 +522,23 @@ def _transport_trust(record, explicit):
             raise ValueError('An SSH trusted-key file could not be read. Nothing was run.') from None
 
     keygen = os.path.join(os.path.dirname(binary), 'ssh-keygen.exe' if os.name == 'nt' else 'ssh-keygen')
-    lookups = [alias, host] if port != '22' else [host]
     permitted = set(explicit['fingerprint'].split(', '))
     trusted_files = []
     for path in paths:
         raw = contents(path)
         trusted_files.append({'path': path, 'sha256': hashlib.sha256(raw).hexdigest() if raw is not None else None})
-        if raw is None:
-            continue
-        found_lines = []
-        for lookup in lookups:
-            found = local([keygen, '-F', lookup, '-f', path])
-            if found.returncode not in (0, 1):
-                raise ValueError('A configured SSH trusted-key file could not be searched. Nothing was run.')
-            found_lines.append(found.stdout)
-        if contents(path) != raw:
+    # The pinned run reads only the workspace trust file and looks up only the
+    # reviewed alias, so only that file's alias entries are audited. Ambient
+    # files above are hashed into the review but cannot widen what SSH accepts.
+    raw = contents(record['_known_hosts'])
+    if raw is not None:
+        found = local([keygen, '-F', alias, '-f', record['_known_hosts']])
+        if found.returncode not in (0, 1):
+            raise ValueError('A configured SSH trusted-key file could not be searched. Nothing was run.')
+        if contents(record['_known_hosts']) != raw:
             raise ValueError('A configured SSH trusted-key file changed during review. Nothing was run.')
         try:
-            for line in b'\n'.join(found_lines).decode('ascii').splitlines():
+            for line in found.stdout.decode('ascii').splitlines():
                 if not line or line.startswith('#'):
                     continue
                 fields = line.split()
@@ -515,7 +547,8 @@ def _transport_trust(record, explicit):
                 blob = base64.b64decode(fields[2], validate=True)
                 fingerprint = 'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).decode('ascii').rstrip('=')
                 if fingerprint not in permitted:
-                    raise ValueError('Another host key is trusted outside the workspace. Reconcile the host keys before running this command.')
+                    raise ValueError('The workspace trusted-key file holds an unreviewed key for this host. '
+                                     'Reconcile the host keys before running this command.')
         except (UnicodeError, TypeError):
             raise ValueError('A configured SSH trusted-key entry could not be checked. Nothing was run.') from None
     return {'configuration_hash': _hash([result.stdout.decode('utf-8'), pinned.stdout.decode('utf-8')]),
@@ -881,6 +914,12 @@ def _restart_context(session, node, workspace):
                     for field in ('state_uuid', 'gcomm_uuid'):
                         if fixed[field] is None:
                             fixed[field] = continuation['fixed'][key][field]
+                    # Without a fresh SQL read the started node offers no new
+                    # installation or engine facts; the record revision above
+                    # already refuses a changed saved installation, so only
+                    # the reviewed snapshot can supply these.
+                    for field in ('engine', 'product', 'install', 'pc_recovery'):
+                        fixed[field] = continuation['fixed'][key][field]
                 unchanged = fixed == continuation['fixed'][key]
             if not unchanged:
                 valid = False
@@ -900,6 +939,10 @@ def _public(session, workspace):
         row = {field: copy.deepcopy(node.get(field)) for field in
                ('profile_id', 'name', 'sql', 'sql_reason', 'ssh', 'ssh_reason', 'limits',
                 'running', 'running_source', 'ssh_connection_id', 'sftp_state_dir', 'sudo', 'revision')}
+        if row['sql'] in _ANSWERED_UNPROVED:
+            # The typed answered states drive the stopped-attestation refusal
+            # inside the session; the 1.0 contract reports them as 'failed'.
+            row['sql'] = 'failed'
         view = copy.deepcopy(node.get('gvwstate'))
         if view:
             view['view_id']['seq'] = str(view['view_id']['seq'])
@@ -1023,6 +1066,10 @@ def _collect_nodes(session, workspace, connection=None, preserve=False):
         else:
             if peer.get('outcome') in ('refused', 'invalid_identity'):
                 node.update(sql=peer['outcome'], running=True, running_source='sql')
+            elif peer.get('outcome') in _ANSWERED_UNPROVED:
+                # The server answered, so a generic 'failed' would wrongly
+                # allow a stopped attestation over it. Keep the typed state.
+                node['sql'] = peer['outcome']
             node['sql_reason'] = peer.get('message') or 'The database connection could not be read.'
             if peer.get('outcome') not in ('unproved', 'mismatch', 'not_galera', 'invalid_identity', 'refused'):
                 node['sql_reason'] += (' Its position is unknown until it answers, '
@@ -1261,7 +1308,7 @@ def _evidence(payload, workspace):
             node.update(state_uuid=parsed['uuid'], seqno=parsed['seqno'], gtid=parsed['gtid'], source='pasted',
                         safe_to_bootstrap=(node.get('grastate') or {}).get('safe_to_bootstrap'))
         elif kind == 'stopped':
-            if node['sql'] in ('read', 'refused', 'invalid_identity'):
+            if node['sql'] in ('read', 'refused', 'invalid_identity') + _ANSWERED_UNPROVED:
                 raise ValueError('This node answered over SQL. Stop it and collect again before marking it stopped.')
             node.update(running=False, running_source='attested', cluster_status=None, local_state=None)
         elif kind == 'still_off':
@@ -1388,7 +1435,7 @@ def _authority(session, node, row_id, workspace):
         raise ValueError(NO_SSH)
     ssh = ssh_connections.get(workspace.store, record['ssh_connection_id'])
     trust = _host_keys(ssh)
-    trust['transport'] = _transport_trust(ssh, trust)
+    trust['transport'] = _transport_trust(ssh, trust, row['argv'])
     # Finish trust-file I/O before rereading mutable local authority.
     latest_keys = _host_keys(ssh)
     _login_guard(session, workspace)
@@ -1768,8 +1815,15 @@ def _run_locked(payload, workspace, session):
                 old_binding = copy.deepcopy(details)
                 _collect_into(session, workspace, preserve=True)
                 node = _node(session, payload['node'])
-                answered = next((value for value in session['nodes'].values()
-                                 if value['sql'] in ('refused', 'invalid_identity')), None)
+                # Nodes this continuation started are expected to answer now;
+                # a failed or refused SQL login there must not block the
+                # remaining starts. Every other node keeps the refusal.
+                continuation = session.get('restart_continuation')
+                started = set()
+                if row['id'] == 'start' and continuation is not None and node['node'] in continuation['remaining']:
+                    started = set(continuation['inventory']) - set(continuation['remaining'])
+                answered = next((value for key, value in session['nodes'].items()
+                                 if key not in started and value['sql'] in ('refused', 'invalid_identity')), None)
                 if answered is not None:
                     _changed(session)
                     raise ValueError('%s is running now. Nothing was run.' % answered['name'])

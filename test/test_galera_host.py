@@ -47,6 +47,8 @@ class CompletedProcess(object):
 
 
 class HostRunnerTests(unittest.TestCase):
+    ALIAS = '[galera.test]:2222'
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='myflames-host-test-')
         self.addCleanup(self.temp.cleanup)
@@ -64,6 +66,7 @@ class HostRunnerTests(unittest.TestCase):
             mock.patch.object(sftp, 'known_hosts_config', return_value=([], [])),
             mock.patch.object(sftp, '_session_option_keys',
                               return_value=frozenset(('forkafterauthentication', 'sessiontype', 'stdinnull'))),
+            mock.patch.object(sftp, '_knows_transport_option', return_value=False),
             mock.patch.object(sftp, '_knows_use_keychain', return_value=True),
         ]
         for patch in patches:
@@ -88,7 +91,7 @@ class HostRunnerTests(unittest.TestCase):
                     stream.close()
 
     def local_run(self, code, argv=None, record=None, secret=None, timeout_s=3,
-                  cancel=None, cap=1 << 20, after_spawn=None, host_key_alias=None, on_spawn=None):
+                  cancel=None, cap=1 << 20, after_spawn=None, host_key_alias=ALIAS, on_spawn=None):
         """Capture the actual SSH invocation, but run bounded local Python."""
         def spawn(args, **kwargs):
             self.spawns.append((list(args), dict(kwargs)))
@@ -138,7 +141,17 @@ class HostRunnerTests(unittest.TestCase):
                 mock.patch.object(subprocess, 'run') as command:
             for argv in bad_argv:
                 with self.subTest(argv=repr(argv)), self.assertRaises(ValueError):
-                    galera_host.run(argv, self.record, None, 1)
+                    galera_host.run(argv, self.record, None, 1, host_key_alias=self.ALIAS)
+            spawn.assert_not_called()
+            command.assert_not_called()
+
+    def test_missing_host_key_alias_is_refused_before_any_spawn_or_read(self):
+        with mock.patch.object(subprocess, 'Popen') as spawn, \
+                mock.patch.object(subprocess, 'run') as command:
+            for alias in (None, '', 123, ['[galera.test]:2222']):
+                with self.subTest(alias=repr(alias)), self.assertRaises(ValueError) as caught:
+                    galera_host.run(['mysqld'], self.record, None, 1, host_key_alias=alias)
+                self.assertIn('host-key alias', str(caught.exception))
             spawn.assert_not_called()
             command.assert_not_called()
 
@@ -147,10 +160,10 @@ class HostRunnerTests(unittest.TestCase):
                 mock.patch.object(subprocess, 'run') as command:
             for timeout in (None, True, False, 0, -1, '1', float('nan'), float('inf')):
                 with self.subTest(timeout=timeout), self.assertRaises(ValueError):
-                    galera_host.run(['mysqld'], self.record, None, timeout)
+                    galera_host.run(['mysqld'], self.record, None, timeout, host_key_alias=self.ALIAS)
             for cap in (None, True, False, -1, '1', 1.5):
                 with self.subTest(cap=cap), self.assertRaises(ValueError):
-                    galera_host.run(['mysqld'], self.record, None, 1, cap=cap)
+                    galera_host.run(['mysqld'], self.record, None, 1, cap=cap, host_key_alias=self.ALIAS)
             spawn.assert_not_called()
             command.assert_not_called()
 
@@ -167,7 +180,8 @@ class HostRunnerTests(unittest.TestCase):
 
         with mock.patch.object(subprocess, 'Popen', side_effect=refuse) as spawn:
             result = galera_host.run(['mysqld', '--wsrep-recover'],
-                                     dict(self.record, auth='password'), secret, 1, on_spawn=signal_spawn)
+                                     dict(self.record, auth='password'), secret, 1,
+                                     host_key_alias=self.ALIAS, on_spawn=signal_spawn)
         self.assertEqual(result['outcome'], 'error')
         self.assertIsNone(result['exit_code'])
         self.assertFalse(result['truncated'])
@@ -181,7 +195,8 @@ class HostRunnerTests(unittest.TestCase):
         with mock.patch.object(sftp, 'find_ssh', side_effect=sftp.SftpSshMissing('ssh missing')), \
                 mock.patch.object(subprocess, 'Popen') as spawn:
             with self.assertRaises(sftp.SftpSshMissing):
-                galera_host.run(['mysqld'], self.record, None, 1, on_spawn=signal_spawn)
+                galera_host.run(['mysqld'], self.record, None, 1,
+                                host_key_alias=self.ALIAS, on_spawn=signal_spawn)
         signal_spawn.assert_not_called()
         spawn.assert_not_called()
 
@@ -192,7 +207,7 @@ class HostRunnerTests(unittest.TestCase):
                 mock.patch.object(subprocess, 'Popen') as spawn:
             with self.assertRaises(sftp.SftpAuthError):
                 galera_host.run(['mysqld'], dict(self.record, auth='password'), 'secret', 1,
-                                on_spawn=signal_spawn)
+                                host_key_alias=self.ALIAS, on_spawn=signal_spawn)
         signal_spawn.assert_not_called()
         spawn.assert_not_called()
 
@@ -201,10 +216,11 @@ class HostRunnerTests(unittest.TestCase):
         cancel = threading.Event()
         cancel.set()
         with mock.patch.object(subprocess, 'Popen') as spawn:
-            result = galera_host.run(['mysqld'], self.record, None, 1, cancel=cancel, on_spawn=signal_spawn)
+            result = galera_host.run(['mysqld'], self.record, None, 1, cancel=cancel,
+                                     host_key_alias=self.ALIAS, on_spawn=signal_spawn)
             self.assertEqual(result['outcome'], 'error')
             with self.assertRaises(ValueError):
-                galera_host.run(['mysqld'], self.record, None, 1, on_spawn=True)
+                galera_host.run(['mysqld'], self.record, None, 1, host_key_alias=self.ALIAS, on_spawn=True)
         signal_spawn.assert_not_called()
         spawn.assert_not_called()
 
@@ -321,8 +337,12 @@ class HostRunnerTests(unittest.TestCase):
                        'ControlMaster=no', 'ControlPath=none', 'ClearAllForwardings=yes',
                        'ForwardAgent=no', 'ForwardX11=no', 'ConnectTimeout=10',
                        'ServerAliveInterval=15', 'ServerAliveCountMax=2', 'RequestTTY=no', 'BatchMode=yes',
-                       'ForkAfterAuthentication=no', 'SessionType=default', 'StdinNull=no'):
+                       'ForkAfterAuthentication=no', 'SessionType=default', 'StdinNull=no',
+                       'NoHostAuthenticationForLocalhost=no', 'VerifyHostKeyDNS=no', 'CheckHostIP=no'):
             self.assertIn(option, argv)
+        # The capability probe of this fixture knows no newer keyword.
+        self.assertNotIn('KnownHostsCommand=none', argv)
+        self.assertNotIn('NoHostAuthenticationForProxyCommand=no', argv)
         self.assertIn('HostKeyAlias=[galera.test]:2222', argv)
         self.assertIn('UserKnownHostsFile="%s"' % self.record['_known_hosts'], argv)
         self.assertIn('GlobalKnownHostsFile=/dev/null', argv)
@@ -493,7 +513,8 @@ class HostRunnerTests(unittest.TestCase):
                 mock.patch.object(ssh_tunnel, '_join_job') as join, \
                 mock.patch.object(subprocess, 'run', return_value=mock.Mock(returncode=0)), \
                 mock.patch.object(subprocess, 'Popen', return_value=process) as spawn:
-            result = galera_host.run(['systemctl', 'start', '--', 'mariadb.service'], self.record, None, 1)
+            result = galera_host.run(['systemctl', 'start', '--', 'mariadb.service'], self.record, None, 1,
+                                     host_key_alias=self.ALIAS)
         self.assertEqual(result['outcome'], 'ok')
         join.assert_called_once_with(process)
         self.assertTrue(spawn.call_args[1]['creationflags'] & win_job.CREATE_SUSPENDED)
@@ -505,7 +526,8 @@ class HostRunnerTests(unittest.TestCase):
             with self.subTest(auth=auth), mock.patch.object(os, 'name', 'nt'), \
                     mock.patch.object(subprocess, 'Popen') as spawn:
                 with self.assertRaises(sftp.SftpAuthError):
-                    galera_host.run(['mysqld', '--wsrep-recover'], record, 'secret', 1)
+                    galera_host.run(['mysqld', '--wsrep-recover'], record, 'secret', 1,
+                                    host_key_alias=self.ALIAS)
                 spawn.assert_not_called()
 
 

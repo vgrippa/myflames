@@ -412,7 +412,7 @@ class TestHostKeys(Isolated):
         self.assertEqual(files, ['/u/known_hosts', '/g/custom', '/m/ssh_known_hosts'])
         self.assertEqual(config.call_args[0][1]['ssh_host'], self.draft['host'])
 
-    def test_nondefault_port_refuses_bare_host_keys_in_user_and_workspace_files_and_ca(self):
+    def test_nondefault_port_warns_for_bare_host_keys_and_refuses_markers(self):
         keygen = shutil.which('ssh-keygen')
         if keygen is None:
             self.skipTest('ssh-keygen is required for local known_hosts lookup coverage')
@@ -427,16 +427,32 @@ class TestHostKeys(Isolated):
         workspace_file = self.local('workspace_known_hosts', b'')
         record = dict(self.draft, port=2222, _known_hosts=workspace_file)
         captured = ['[example.test]:2222 ' + offered]
-        cases = (
+        # A different key under the bare host name never matches the pinned
+        # [host]:port lookup (a bastion on port 22 of the same name): warn
+        # and let the user confirm, instead of refusing the scan (N5).
+        warnings = (
             ('user file', captured, ['example.test ' + other]),
             ('workspace file', captured + ['example.test ' + other], []),
+        )
+        # Markers stay refusals, as does a different key under the exact name.
+        refusals = (
+            ('exact name in the workspace file', ['[example.test]:2222 ' + other], []),
             ('bare-host certificate authority', captured, ['@cert-authority example.test ' + other]),
             ('wildcard certificate authority with offered key', captured, ['@cert-authority *.test ' + offered]),
             ('revoked offered key', captured, ['@revoked example.test ' + offered]),
         )
         with mock.patch.object(sftp, 'known_hosts_config', return_value=([user_file], [])), \
                 mock.patch.object(ssh.subprocess, 'run', side_effect=_LOCAL_RUN):
-            for label, workspace_lines, user_lines in cases:
+            for label, workspace_lines, user_lines in warnings:
+                with self.subTest(case=label):
+                    for path, lines in ((workspace_file, workspace_lines), (user_file, user_lines)):
+                        with open(path, 'w', encoding='ascii') as stream:
+                            stream.write('\n'.join(lines) + '\n')
+                    said = ssh._refuse_other_trusted_key('/safe/ssh', keygen, record, captured,
+                                                         sftp.ssh_tunnel.ssh_environment())
+                    self.assertEqual(len(said), 1)
+                    self.assertIn('example.test is already trusted with a different host key', said[0])
+            for label, workspace_lines, user_lines in refusals:
                 with self.subTest(case=label):
                     for path, lines in ((workspace_file, workspace_lines), (user_file, user_lines)):
                         with open(path, 'w', encoding='ascii') as stream:
@@ -449,7 +465,19 @@ class TestHostKeys(Isolated):
             for path, lines in ((workspace_file, captured), (user_file, ['example.test ' + offered])):
                 with open(path, 'w', encoding='ascii') as stream:
                     stream.write('\n'.join(lines) + '\n')
-            ssh._refuse_other_trusted_key('/safe/ssh', keygen, record, captured, sftp.ssh_tunnel.ssh_environment())
+            self.assertEqual(ssh._refuse_other_trusted_key('/safe/ssh', keygen, record, captured,
+                                                           sftp.ssh_tunnel.ssh_environment()), [])
+
+    def test_scan_carries_the_bare_name_difference_as_a_warning(self):
+        offered = '[example.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'
+        bastion = 'example.test ssh-rsa AAAAB3NzaC1yc2EAAAADAQABBastion'
+        result, _ = self.scan(lines=offered, user_known=bastion)
+        self.assertIn('example.test is already trusted with a different host key', result['warning'])
+        self.assertRegex(result['token'], r'^[0-9a-f]{32}$')
+        # The same key already trusted under the bare name is no difference.
+        result, _ = self.scan(lines=offered,
+                              user_known='example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey')
+        self.assertIsNone(result['warning'])
 
     def test_scan_checks_captured_nondefault_port_even_when_saved_port_is_unspecified(self):
         record = dict(self.draft, _known_hosts=self.local('workspace_known_hosts', b''))

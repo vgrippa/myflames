@@ -13376,7 +13376,12 @@ files and the global files of `known_hosts_config`, and the myflames file) are
 searched with `ssh-keygen -F` (a file it cannot search refuses the scan): a host already trusted with other keys is
 `host_key_changed` (file and line named), not a first contact, because ssh
 calls a key of a new type for a known host "unknown" (an impersonator
-offering RSA where ED25519 is trusted). When nothing was captured the error carries ssh's first line
+offering RSA where ED25519 is trusted). One exception: a different key
+trusted under the bare host name of a non-default port never matches the
+`[host]:port` lookup (a bastion or a forward on port 22 of the same name),
+so the scan answers it in the `warning` field for the user to confirm
+instead of refusing; markers (`@cert-authority`, `@revoked`) refuse under
+any name. When nothing was captured the error carries ssh's first line
 (refused, unknown host) or the 15 s timeout. The lines wait under a random
 token for 5 minutes (at most 256 pending); `hostkey/trust` appends exactly
 those lines (identical lines once) and consumes the token.

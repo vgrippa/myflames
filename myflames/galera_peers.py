@@ -33,7 +33,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 from . import cluster, connection_groups, dbops, galera_recovery, read_cancel, request_secrets
-from .connector import ConnectorError, unescape_mysql
+from .connector import ClientAuthPluginError, ConnectorError, unescape_mysql
 from .group_members import open_group_member
 from .param_compare import BoundedConnection
 from .perf_common import Reader, Server, _number, now
@@ -104,16 +104,27 @@ def _server_answered(error):
 
     The binder keeps the original error in read_failure without chaining
     raw client stderr. Client errors in 2000 through 2999 and unnumbered
-    transport failures do not establish an answering server.
+    transport failures do not establish an answering server, except the
+    handshake failures the client raises only after it has read the server
+    greeting: 2007, 2026, 2059, 2061 and 2013 while reading the
+    authorization packet (mysql-server sql-common/client.cc:7043 reads the
+    initial packet before :7069, :4516-4818, :5693 and :6076 raise them;
+    client_authentication.cc:526 raises 2061). A ClientAuthPluginError is a
+    reworded 2059 (connector._auth_plugin_error).
     """
     seen = set()
     while isinstance(error, ConnectorError) and id(error) not in seen:
         seen.add(id(error))
+        if isinstance(error, ClientAuthPluginError):
+            return True
         code = getattr(error, 'server_error_code', None)
         if type(code) is not int or code <= 0:
             code = dbops.error_code(str(error))
-        if code is not None and code > 0 and not 2000 <= code <= 2999:
-            return True
+        if code is not None and code > 0:
+            if not 2000 <= code <= 2999 or code in (2007, 2026, 2059, 2061):
+                return True
+            if code == 2013 and 'reading authorization packet' in str(error).lower():
+                return True
         error = getattr(error, 'read_failure', None)
     return False
 

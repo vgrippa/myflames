@@ -67,7 +67,9 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
 
     ``ssh_record`` comes from ssh_connections.get and includes its private
     ``_known_hosts`` path. ``secret`` is explicitly supplied, never fetched
-    here. ``cancel`` is a threading.Event or another object with is_set().
+    here. ``host_key_alias`` is required: the reviewed lookup name the pinned
+    trust file is searched under. ``cancel`` is a threading.Event or another
+    object with is_set().
     Invalid arguments and authentication setup raise before the remote SSH
     spawn. A failed spawn is error; any interruption after spawn is unknown.
     ``on_spawn()`` runs immediately after Popen succeeds, before helper binding
@@ -90,6 +92,10 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
     record = dict(ssh_record)
     # A host command may never omit the workspace's explicit host-key trust.
     sftp.quoted_path(record.get('_known_hosts'))
+    # The pinned trust file binds to this node only through the reviewed
+    # lookup name; without it the run must not reach any spawn.
+    if not isinstance(host_key_alias, str) or not host_key_alias:
+        raise ValueError('A host command requires the reviewed SSH host-key alias.')
     spec = ssh_tunnel.ssh_fields({'ssh_host': record.get('host'), 'ssh_user': record.get('user'),
                                   'ssh_port': record.get('port')})
     if not spec:

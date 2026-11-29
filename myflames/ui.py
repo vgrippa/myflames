@@ -431,7 +431,13 @@ def _reraise_redacted(exc, password):
     text = str(exc)
     scrubbed = redact(text, password)
     if scrubbed != text:
-        raise type(exc)(scrubbed)
+        rebuilt = type(exc)(scrubbed)
+        # Classifiers read these from the raised error (for example
+        # galera_peers._server_answered); rebuilding must not drop them.
+        for name in ('read_failure', 'server_error_code'):
+            if hasattr(exc, name):
+                setattr(rebuilt, name, getattr(exc, name))
+        raise rebuilt
     raise exc
 
 

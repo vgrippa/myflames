@@ -721,8 +721,9 @@ class TestSessionOptions(Isolated):
                               (b'hostname localhost\nsessiontype default\n', ('SessionType=default',))):
             with self.subTest(raw=raw):
                 sftp._SESSION_OPTION_KEYS.clear()
-                with mock.patch.object(sftp.subprocess, 'run', return_value=
-                                       subprocess.CompletedProcess([], 0, raw, b'')) as probe:
+                with mock.patch.object(sftp, '_knows_transport_option', return_value=False), \
+                        mock.patch.object(sftp.subprocess, 'run', return_value=
+                                          subprocess.CompletedProcess([], 0, raw, b'')) as probe:
                     options = sftp.ssh_options(self.record, binary='/safe/ssh', pin_known_hosts=True)
                     self.assertEqual(sftp.ssh_options(self.record, binary='/safe/ssh', pin_known_hosts=True), options)
                 probe.assert_called_once()
@@ -747,11 +748,74 @@ class TestSessionOptions(Isolated):
                     options = sftp.ssh_options(self.record, binary='/safe/ssh',
                                                host_key_alias='[example.test]:2222', pin_known_hosts=True)
                     self.assertIn('HostKeyAlias=[example.test]:2222', options)
+                    # R1: pinned files alone do not decide the accepted key;
+                    # every lookup shortcut is pinned off with them.
+                    for pin in ('NoHostAuthenticationForLocalhost=no', 'VerifyHostKeyDNS=no', 'CheckHostIP=no'):
+                        self.assertIn(pin, options)
+                    # This client knows no newer keyword: nothing unknown is passed.
+                    self.assertNotIn('KnownHostsCommand=none', options)
+                    self.assertNotIn('NoHostAuthenticationForProxyCommand=no', options)
                     self.assertEqual([v for v in options if v.startswith('UserKnownHostsFile=')],
                                      ['UserKnownHostsFile="%s"' % self.record['_known_hosts']])
                     self.assertEqual([v for v in options if v.startswith('GlobalKnownHostsFile=')],
                                      ['GlobalKnownHostsFile=' + null])
             configured.assert_not_called()
+
+    def test_pinned_trust_adds_keyword_gated_pins_only_when_the_client_knows_them(self):
+        # A keyword counts as known when the clean ssh -G dump lists it or a
+        # direct probe accepts it (ssh -G omits KnownHostsCommand's default).
+        for keys, probed, expected in (
+                (frozenset(('knownhostscommand', 'nohostauthenticationforproxycommand')), (),
+                 ('KnownHostsCommand=none', 'NoHostAuthenticationForProxyCommand=no')),
+                (frozenset(('knownhostscommand',)), (), ('KnownHostsCommand=none',)),
+                (frozenset(('nohostauthenticationforproxycommand',)), (),
+                 ('NoHostAuthenticationForProxyCommand=no',)),
+                (frozenset(), ('KnownHostsCommand=none', 'NoHostAuthenticationForProxyCommand=no'),
+                 ('KnownHostsCommand=none', 'NoHostAuthenticationForProxyCommand=no')),
+                (frozenset(), ('KnownHostsCommand=none',), ('KnownHostsCommand=none',)),
+                (frozenset(), (), ())):
+            with self.subTest(keys=sorted(keys), probed=probed), \
+                    mock.patch.object(sftp, '_session_option_keys', return_value=keys), \
+                    mock.patch.object(sftp, '_knows_transport_option',
+                                      side_effect=lambda b, a: a in probed):
+                options = sftp.ssh_options(self.record, binary='/safe/ssh',
+                                           host_key_alias='[example.test]:2222', pin_known_hosts=True)
+                for pin in ('KnownHostsCommand=none', 'NoHostAuthenticationForProxyCommand=no'):
+                    self.assertEqual(pin in options, pin in expected)
+                for pin in ('NoHostAuthenticationForLocalhost=no', 'VerifyHostKeyDNS=no', 'CheckHostIP=no'):
+                    self.assertIn(pin, options)
+
+    def test_transport_option_probe_runs_without_a_connection_and_caches_success_only(self):
+        sftp._TRANSPORT_OPTION_PROBES.clear()
+        self.addCleanup(sftp._TRANSPORT_OPTION_PROBES.clear)
+        answer = subprocess.CompletedProcess([], 0, b'', b'')
+        with mock.patch.object(sftp.subprocess, 'run', return_value=answer) as run:
+            self.assertTrue(sftp._knows_transport_option('/safe/ssh', 'KnownHostsCommand=none'))
+            self.assertTrue(sftp._knows_transport_option('/safe/ssh', 'KnownHostsCommand=none'))
+            run.assert_called_once()
+            self.assertEqual(run.call_args[0][0],
+                             ['/safe/ssh', '-o', 'KnownHostsCommand=none', '-G', 'localhost'])
+        for failure in (OSError('no ssh'), subprocess.TimeoutExpired('ssh', 5)):
+            with self.subTest(failure=type(failure).__name__), \
+                    mock.patch.object(sftp.subprocess, 'run', side_effect=failure):
+                self.assertFalse(sftp._knows_transport_option('/safe/ssh', 'KnownHostsCommand=other'))
+                self.assertNotIn(('/safe/ssh', 'KnownHostsCommand=other'), sftp._TRANSPORT_OPTION_PROBES)
+        # A completed rejection (an old client's "Bad configuration option")
+        # is a definitive answer for this binary and is cached.
+        with mock.patch.object(sftp.subprocess, 'run',
+                               return_value=subprocess.CompletedProcess([], 255, b'', b'')):
+            self.assertFalse(sftp._knows_transport_option('/safe/ssh', 'NoHostAuthenticationForProxyCommand=no'))
+            self.assertEqual(sftp._TRANSPORT_OPTION_PROBES[('/safe/ssh', 'NoHostAuthenticationForProxyCommand=no')],
+                             False)
+
+    def test_unpinned_sessions_follow_the_users_host_key_policy(self):
+        known = frozenset(('knownhostscommand', 'nohostauthenticationforproxycommand'))
+        with mock.patch.object(sftp, '_session_option_keys', return_value=known), \
+                mock.patch.object(sftp, 'known_hosts_config', return_value=([], [])):
+            options = sftp.ssh_options(self.record, binary='/safe/ssh')
+        for pin in ('NoHostAuthenticationForLocalhost=no', 'VerifyHostKeyDNS=no', 'CheckHostIP=no',
+                    'KnownHostsCommand=none', 'NoHostAuthenticationForProxyCommand=no'):
+            self.assertNotIn(pin, options)
 
     def test_invalid_trust_pins_refuse_before_reading_configuration(self):
         with mock.patch.object(sftp.subprocess, 'run') as probe:
@@ -809,10 +873,12 @@ class TestAuthentication(Isolated):
         super(TestAuthentication, self).setUp()
         # Configuration reads have their own subprocess-boundary tests above.
         # Popen in this class represents only the SFTP protocol transport.
-        patch = mock.patch.object(sftp, '_session_option_keys',
-                                  return_value=frozenset(('forkafterauthentication', 'sessiontype', 'stdinnull')))
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(sftp, '_session_option_keys',
+                                        return_value=frozenset(('forkafterauthentication', 'sessiontype',
+                                                                'stdinnull'))),
+                      mock.patch.object(sftp, '_knows_transport_option', return_value=False)):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def test_recovery_session_passes_alias_and_workspace_pins_to_transport(self):
         server = PipeServer()
@@ -829,6 +895,8 @@ class TestAuthentication(Isolated):
         self.assertIn('HostKeyAlias=[example.test]:2222', argv)
         self.assertIn('UserKnownHostsFile="%s"' % hosts, argv)
         self.assertIn('GlobalKnownHostsFile=' + ('NUL' if os.name == 'nt' else '/dev/null'), argv)
+        for pin in ('NoHostAuthenticationForLocalhost=no', 'VerifyHostKeyDNS=no', 'CheckHostIP=no'):
+            self.assertIn(pin, argv)
         configured.assert_not_called()
 
     def test_before_login_refuses_consent_revoked_during_option_preparation(self):
