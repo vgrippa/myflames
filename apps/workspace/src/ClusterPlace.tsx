@@ -1454,7 +1454,7 @@ function clusterTiles(report: ClusterReport, stale: boolean, peersRead = 0, wind
     );
   }
   return (
-    <section className="cluster-tiles" aria-label="Cluster summary">
+    <section className="cluster-tiles cluster-place-tiles" aria-label="Cluster summary">
       <TileGrid label="Cluster summary">
         {galera ? (
           <MetricTile rowKey="component" label="Component" value={c.component ? c.component.replace(/^non-/, "Non-") : "Unknown"}

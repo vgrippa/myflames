@@ -560,33 +560,24 @@
 /* The icon rail leaves more than 640 px of view at a 720 px window, but
    three 212 px cards plus gaps and frame padding still cannot fit. */
 @container view (max-width: 760px) {
-  /* These places render their view without the compact server-layout wrapper
-     whose sticky toolbar rule (server.css) keeps it under the window bar: a
-     scrolled report can park the toolbar under the fixed window bar, covering
-     Refresh. Stick it the same way. */
-  .cluster-view.server-view > .view-toolbar {
-    position: sticky;
-    top: var(--topbar-height);
-    z-index: 3;
-    background: var(--surface);
-  }
   /* The kit's narrow tiles form a sideways scrolling strip of 44 px rows,
      which clips a tile mid-word ("This node S"). The Cluster summary wraps to
      two short rows instead; they stay shorter than the default tiles so the
      first tab's content still starts above the fold. The selectors outrank the
-     kit's narrow-row rules. */
-  .cluster-view .cluster-tiles .tile-grid {
+     kit's narrow-row rules. Readyset and ProxySQL share .cluster-tiles but keep
+     the kit strip: the class below is the Cluster place's own. */
+  .cluster-view .cluster-place-tiles .tile-grid {
     flex-wrap: wrap;
     overflow-x: visible;
   }
-  .cluster-view .cluster-tiles .tile-item {
+  .cluster-view .cluster-place-tiles .tile-item {
     flex: 1 1 240px;
   }
-  .cluster-view .cluster-tiles .tile-grid .metric-tile {
+  .cluster-view .cluster-place-tiles .tile-grid .metric-tile {
     min-height: 0;
     padding-block: var(--space-1-5);
   }
-  .cluster-view .cluster-tiles .tile-grid .tile-value {
+  .cluster-view .cluster-place-tiles .tile-grid .tile-value {
     font-size: var(--text-lg);
     line-height: var(--leading-lg);
   }
