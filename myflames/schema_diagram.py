@@ -884,6 +884,13 @@ def _mermaid_unescape(text):
     def decode(match):
         token = match.group(0)
         if token.startswith('#'):
+            if token[1].isdigit():
+                # Mermaid's decimal form is what export writes for every
+                # character outside its allowlist: decode it to that exact
+                # code point (HTML would remap or drop C1 and control codes).
+                code = int(token[1:-1])
+                if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+                    return chr(code)
             token = '&' + token if token[1].isdigit() else '&' + token[1:]
         return html.unescape(token)
     return _MERMAID_TEXT_ENTITY.sub(decode, text)
@@ -1009,14 +1016,29 @@ def import_mermaid(text):
     return validate_diagram(out)
 
 
+# Mermaid's diagram detectors and lexers match these anywhere in a line, even
+# inside a quoted label: "direction TB" switches the layout direction and a C4
+# keyword makes the whole text a C4 diagram.
+_MERMAID_KEYWORDS = re.compile(
+    r'direction(?=\s+(?:TB|BT|RL|LR|TD))|C4(?:Context|Container|Component|Dynamic|Deployment)', re.I)
+_MERMAID_C4 = re.compile(r'(C)(4(?:Context|Container|Component|Dynamic|Deployment))', re.I)
+
+
 def _mermaid_escape(text):
-    escapes = {'#': '#35;', '$': '#36;', '&': '#amp;', '"': '#quot;', "'": '#39;',
-               '<': '#lt;', '>': '#gt;', '\n': '#10;', '\r': '#13;'}
-    return ''.join(escapes.get(c, '#%d;' % ord(c) if ord(c) < 32 or 127 <= ord(c) <= 159 else c)
-                   for c in text)
+    # Allowlist: letters, digits, space, '_', '.' and '-' stay literal; every
+    # other character becomes Mermaid's '#<decimal code point>;' entity, and the
+    # first letter of each keyword match is encoded so no detector sees it.
+    keyword_starts = {m.start() for m in _MERMAID_KEYWORDS.finditer(text)}
+    return ''.join('#%d;' % ord(c) if i in keyword_starts or not (c.isalnum() or c in ' _.-') else c
+                   for i, c in enumerate(text))
 
 
 def _mermaid_attribute_type(dtype):
+    # A C4 keyword anywhere in the text makes Mermaid read a C4 diagram.
+    return _MERMAID_C4.sub(r'\1_\2', _mermaid_display_type(dtype))
+
+
+def _mermaid_display_type(dtype):
     if re.fullmatch(r'[A-Za-z][A-Za-z0-9_()\[\]-]*', dtype):
         return dtype
     value = re.sub(r'\s*([(),])\s*', r'\1', dtype.strip())
@@ -1030,7 +1052,7 @@ def _mermaid_attribute_type(dtype):
     return value
 
 
-def _mermaid_attribute_name(name, index, occupied):
+def _mermaid_attribute_name(name, index, occupied, dtype=''):
     if re.fullmatch(r'[^\W\d][\w-]*', name):
         candidate = name
     else:
@@ -1041,6 +1063,12 @@ def _mermaid_attribute_name(name, index, occupied):
             candidate = 'column_%d' % (index + 1)
         if not re.match(r'[A-Za-z_]', candidate):
             candidate = '_' + candidate
+    # Keep Mermaid's keyword detectors off attribute lines: a C4 keyword
+    # anywhere, or a type ending in "direction" followed by TB, BT, RL, LR or
+    # TD. The original name then travels in the attribute comment.
+    candidate = _MERMAID_C4.sub(r'\1_\2', candidate)
+    if re.search(r'direction$', dtype, re.I) and re.match(r'(?:TB|BT|RL|LR|TD)', candidate, re.I):
+        candidate = '_' + candidate
     base, suffix = candidate, 2
     while candidate in occupied:
         candidate = '%s_%d' % (base, suffix)
@@ -1076,10 +1104,10 @@ def _mermaid_enum_values(dtype):
 
 
 def _mermaid_comment_value(value):
-    # Escape separators before joining so names and enum values round-trip even
-    # when their rendered text contains the delimiters used by these comments.
-    return ''.join(
-        '#59;' if c == ';' else '#44;' if c == ',' else '#58;' if c == ':' else _mermaid_escape(c) for c in value)
+    # The allowlist escape encodes ';', ',' and ':' (#59;, #44;, #58;), so names
+    # and enum values round-trip even when their text contains the delimiters
+    # used by these comments. Escape the whole value so keyword breaking sees it.
+    return _mermaid_escape(value)
 
 
 def _mermaid_attribute_comment(col, name, values):
@@ -1117,7 +1145,7 @@ def export_mermaid(diagram):
         for i, col in enumerate(table['columns']):
             values = _mermaid_enum_values(col['data_type'])
             dtype = col['data_type'].split('(', 1)[0].strip() if values is not None else _mermaid_attribute_type(col['data_type'])
-            name = _mermaid_attribute_name(col['name'], i, occupied)
+            name = _mermaid_attribute_name(col['name'], i, occupied, dtype)
             simplified_types = simplified_types or dtype != col['data_type']
             aliased_names = aliased_names or name != col['name']
             unknown_nullability = unknown_nullability or col['nullable'] is None

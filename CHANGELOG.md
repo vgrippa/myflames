@@ -28,6 +28,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Bug fixes
 
+- Fixed an issue where the **Database diagram** Mermaid view could fail to draw a schema whose table, column or relationship names contain characters such as `%`, `~` or `\`.
 - Dump, restore and clone jobs record lost connection-group consent accurately in the Audit view: refused when nothing ran, unknown once the tool had started.
 - Fixed an issue where **Rejoin to the cluster…** stayed disabled in a healthy ClusterSet primary cluster. It can now use complete SQL evidence from that primary to establish the required `OK` status; replica clusters still require additional status checks in MySQL Shell.
 - Fixed MySQL Shell dumps, restores and dry runs failing on their first step with MySQL Shell 8.0 and 8.4.
@@ -72,6 +73,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Security fixes
 
+- Updated mermaid to 12.4.0 for the **Database diagram** Mermaid view, which brings KaTeX 0.18.10 (GHSA-238p-pmpm-9mq7); the diagram layout and look are unchanged.
 - Fixed a pre-existing exposure of known secret variables in Parameters and the variable inspector, including server passwords, authentication credentials and telemetry headers. Current, default and persisted secret values are now redacted wherever shown.
 - Fixed secret variable changes returning values in results, messages and Audit log details. Reviews now detect changes to secret values before applying them; restarting the backend requires a fresh review.
 - Fixed shared KNN plans and charts retaining query-point literals or shortened previews when **Hide literal values** was selected.
