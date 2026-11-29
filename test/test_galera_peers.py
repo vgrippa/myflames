@@ -1339,6 +1339,22 @@ class GaleraPeerTests(unittest.TestCase):
             for name in ('datadir', 'wsrep_data_home_dir', 'wsrep_provider_options'):
                 self.assertIn("'%s'" % name, sql)
 
+    def test_recovery_bootstrap_capability_is_each_nodes_variable_presence(self):
+        for answer in self.answers.values():
+            answer['variables'].pop('wsrep_provider_pc_bootstrap', None)
+        for name, value in zip(self.names[:2], ('OFF', 'ON')):
+            self.answers[name + '.example']['variables']['wsrep_provider_pc_bootstrap'] = value
+        result = self.read(report=None, recovery=True)
+        self.assertEqual([peer['recovery']['provider_bootstrap'] for peer in result['peers']],
+                         [True, True, False])
+        self.assertEqual(len(self.clients.calls), 3)
+        self.assertEqual(len(self.clients.instances), 2)
+        for unused_host, sql, flags, unused_timeout in self.clients.calls:
+            self.assertIn("'wsrep_provider_pc_bootstrap'", sql)
+            self.assertTrue(sql.startswith('DELIMITER '))
+            self.assertIn('--skip-reconnect', flags)
+        self.assertNotIn('wsrep_provider_pc_bootstrap', json.dumps(result))
+
     def test_recovery_provider_text_cap_is_16_kib_without_partial_fact_acceptance(self):
         prefix = ('base_dir = /srv/provider; pc.ignore_quorum = false; pc.ignore_sb = false; '
                   'pc.recovery = true; zz.fill = ')

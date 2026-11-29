@@ -46,7 +46,7 @@ VARIABLE_NAMES = (
     'version', 'version_comment', 'server_id', 'server_uuid', 'server_uid', 'hostname', 'port',
     'wsrep_on', 'wsrep_provider', 'wsrep_node_name', 'wsrep_desync', 'pxc_maint_mode',
     'wsrep_cluster_address', 'wsrep_node_address', 'wsrep_node_incoming_address', 'report_host',
-    'datadir', 'wsrep_data_home_dir', 'wsrep_provider_options',
+    'datadir', 'wsrep_data_home_dir', 'wsrep_provider_options', 'wsrep_provider_pc_bootstrap',
 )
 VARIABLES_SQL = 'SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s)' % ', '.join(
     "'%s'" % name for name in VARIABLE_NAMES)
@@ -143,10 +143,11 @@ def _recovery_report(variables, status):
 
 
 def _recovery_facts(variables, report):
-    """Only checked paths and the four provider facts cross this boundary."""
+    """Only checked paths, provider facts and the bootstrap capability cross here."""
     checked = _valid_values(variables)
     facts = dict(datadir=None, wsrep_data_home_dir=None,
                  provider_facts=galera_recovery.provider_facts(checked.get('wsrep_provider_options')),
+                 provider_bootstrap='wsrep_provider_pc_bootstrap' in variables,
                  engine=report.get('engine'), product=report.get('kind'),
                  name=_text(checked.get('wsrep_node_name')), address=None,
                  component_members=[])

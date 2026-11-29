@@ -241,6 +241,8 @@ GALERA_VARIABLES = (
 #: Variables read with the initial preflight. A name the server does not
 #: have is simply absent from the answer (SHOW GLOBAL VARIABLES WHERE ... IN).
 EXTRA_VARIABLES = GALERA_VARIABLES + (
+    # Bootstrap's provider-plugin capability uses this same bound read.
+    "wsrep_provider_pc_bootstrap",
     # Only Cluster actions need this send limit. Keep the Full analysis
     # membership projection unchanged while reusing Cluster's variable read.
     "pxc_maint_transition_period",
@@ -3694,6 +3696,13 @@ def check_in_text(router):
 #     Galera 4.x/gcomm/src/pc_proto.cpp:1704-1716 handles the bootstrap key.
 #     MariaDB 11.0.1+ with the wsrep_provider plugin ACTIVE makes the options
 #     variable read-only (Ma/sql/wsrep_plugin.cc:278-294, wsrep_var.cc:534-538).
+#     When SHOW exposes wsrep_provider_pc_bootstrap, SET that variable ON.
+#     Option names replace dots with underscores before registration
+#     (Ma/wsrep-lib/src/provider_options.cpp:40-48,84;
+#     sql/wsrep_server_state.cc:112-117; sql/sql_plugin.cc:4251,4262).
+#     The plugin registers Boolean variables and passes updates to options->set
+#     (Ma/sql/wsrep_plugin.cc:119-143,179-198,330-332). Presence selects this path;
+#     the variable's ON/OFF value does not describe component membership.
 #   - PXC maintenance: DISABLED to MAINTENANCE and back, never SHUTDOWN
 #     (PXC/sql/wsrep_var.cc:1046-1076). Entering maintenance sleeps after
 #     setting the value for pxc_maint_transition_period seconds
@@ -3766,6 +3775,7 @@ class _ActionReport(dict):
         # a Galera report; other cluster kinds do not consult this flag.
         self._galera_bound = False
         self._galera_unbound_reason = None
+        self._galera_provider_bootstrap = "wsrep_provider_pc_bootstrap" in variables
 
     def __deepcopy__(self, memo):
         import copy
@@ -3777,6 +3787,7 @@ class _ActionReport(dict):
         copied._galera_identity = copy.deepcopy(self._galera_identity, memo)
         copied._galera_bound = self._galera_bound
         copied._galera_unbound_reason = self._galera_unbound_reason
+        copied._galera_provider_bootstrap = self._galera_provider_bootstrap
         for key, value in self.__dict__.items():
             if key not in copied.__dict__:
                 copied.__dict__[key] = copy.deepcopy(value, memo)
@@ -3929,15 +3940,14 @@ MYSQL_SHELL_SCHEMA_PRIVILEGES = (
 
 # MariaDB: sys_vars.cc Sys_wsrep_desync / Sys_wsrep_provider_options and
 # set_var.cc on_check_access_global -> privilege.h SUPER_ACL (review D1/E1).
+# Plugin variables use the same global access check: wsrep_plugin.cc:148-155,
+# sql_plugin.cc:3495-3510, set_var.cc:763-765,792-793, privilege.h:340.
 # PXC 8.4: sql/set_var.cc:207-217,1674-1679 accepts SUPER or
 # SYSTEM_VARIABLES_ADMIN for SET GLOBAL, including these wsrep variables.
 # Resolve through the existing variable-specific dbops table, not a new rule.
 GALERA_ACTION_VARIABLES = {"desync_node": "wsrep_desync", "resync_node": "wsrep_desync",
                            "bootstrap_pc": "wsrep_provider_options",
                            "maint_on": "pxc_maint_mode", "maint_off": "pxc_maint_mode"}
-_WSREP_PROVIDER_PLUGIN_SQL = ("SELECT PLUGIN_STATUS FROM information_schema.PLUGINS "
-                              "WHERE PLUGIN_NAME = 'wsrep_provider'")
-_WSREP_PROVIDER_PLUGIN_REASON = ("The wsrep_provider plugin makes wsrep_provider_options read-only on this server.")
 _PXC_MIXED_MAJOR_ERROR = "pxc_maint_mode cannot be changed while using of multiple major versions"
 _PXC_MIXED_MAJOR_DIAGNOSTIC = re.compile(
     r"(?:mysql client exited [0-9]+: )?ERROR 1105(?: \([A-Z0-9]{5}\))? at line [0-9]+: " +
@@ -4000,6 +4010,14 @@ def _catalog_grants(report, checks):
     return report.action_grants() if isinstance(report, _ActionReport) else None
 
 
+def _galera_action_variable(report, action):
+    """Select the reviewed variable from this node's server-read capabilities."""
+    if (action == "bootstrap_pc" and report.get("engine") == "mariadb" and
+            report.get("kind") != "pxc" and getattr(report, "_galera_provider_bootstrap", False)):
+        return "wsrep_provider_pc_bootstrap"
+    return GALERA_ACTION_VARIABLES.get(action)
+
+
 def _privilege_requirements(report, action):
     """(requirements, Shell-runtime-only). Specs retain scope/grant option.
 
@@ -4010,7 +4028,7 @@ def _privilege_requirements(report, action):
     base, _ = _action_name(action["id"])
     version = _version_of(report)
     if report.get("engine") == "mariadb" or report.get("kind") in ("galera", "pxc"):
-        variable = GALERA_ACTION_VARIABLES.get(base)
+        variable = _galera_action_variable(report, base)
         if not variable:
             return [], False
         need = dbops.required_privileges("set_global", report.get("engine"), version, variable)
@@ -4392,11 +4410,6 @@ def _member_issue(report, action, member, checks):
         elif mode != "MAINTENANCE":
             return "This node is not in maintenance.", "Start maintenance before ending it."
     elif base == "bootstrap_pc":
-        if checks.get("wsrep_provider_plugin_active") is True:
-            return _WSREP_PROVIDER_PLUGIN_REASON, "Use the provider's supported recovery procedure."
-        if "wsrep_provider_plugin_active" in checks and checks["wsrep_provider_plugin_active"] is None:
-            return ("The wsrep_provider plugin status could not be read.",
-                    "Read the plugin status on this node, then review Bootstrap again.")
         if (report.get("cluster") or {}).get("component") != "non-Primary":
             return "This node is not in a non-Primary component.", "Bootstrap only after verifying this component has lost its Primary status."
         if metrics.get("connected") is not True:
@@ -5355,7 +5368,6 @@ def action_checks(conn, report, action, check_grants=True, checks=None):
     # lazy grants read during send or when Shell validates the privileges.
     out = dict(checks or {}, grants=None)
     out.pop("bootstrap_guard", None)
-    out.pop("wsrep_provider_plugin_active", None)
     if check_grants and requirements:
         raw_grants = dbops.read_grants(conn, CLUSTER_TAG)
         if galera:
@@ -5387,28 +5399,6 @@ def action_checks(conn, report, action, check_grants=True, checks=None):
         except ConnectorError:
             out["bootstrap_group"] = None
     if base == "bootstrap_pc":
-        from .server_info import parse_version_tuple
-        if ((report or {}).get("engine") == "mariadb" and
-                (report.get("cluster") or {}).get("component") == "non-Primary" and
-                parse_version_tuple(re.sub(r"^\s*5\.5\.5-", "", report.get("server_version") or ""),
-                                    leading=True) >= (11, 0, 1)):
-            # This optional plugin exists from MariaDB 11.0.1. Its ACTIVE
-            # state makes SET GLOBAL wsrep_provider_options read-only. Keep
-            # the read inside Bootstrap's own evidence scope, including its
-            # execution recheck. Already-ineligible Primary nodes, ordinary
-            # reports and other actions do not need this query.
-            try:
-                rows = Reader(conn, CLUSTER_TAG).rows(_WSREP_PROVIDER_PLUGIN_SQL)
-                statuses = [str(row[0]).upper() for row in rows if len(row) == 1 and row[0] is not None]
-                out["wsrep_provider_plugin_active"] = (
-                    "ACTIVE" in statuses if len(statuses) == len(rows) and len(rows) <= 1 else None)
-                if statuses and statuses[0] not in ("ACTIVE", "DISABLED", "INACTIVE", "DELETED", "NOT INSTALLED"):
-                    out["wsrep_provider_plugin_active"] = None
-            except ConnectorError:
-                out["wsrep_provider_plugin_active"] = None
-            conn.check()
-            if not _evidence_matches_identity(conn.variables, _server_identity(report)):
-                raise ValueError("This connection now reaches another server or cluster.")
         out["bootstrap_guard"] = _bootstrap_comparison(report, out)
     return out
 
@@ -6467,7 +6457,13 @@ def _plan_galera(report, plan, action, member, expect, checks, server_name=None)
                                 "Primary component and that this node has the highest wsrep_last_committed of all "
                                 "nodes. Otherwise two components take writes (split brain) and one side's writes "
                                 "are lost.")
-        plan["statements"] = ["SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"]
+        variable = _galera_action_variable(report, action)
+        expect["bootstrap_variable"] = variable
+        statement = ("SET GLOBAL wsrep_provider_pc_bootstrap = ON;"
+                     if variable == "wsrep_provider_pc_bootstrap" else
+                     "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';")
+        plan["statements"] = [statement]
+        plan["facts"].append(["Bootstrap statement", statement])
         plan["facts"] += [["wsrep_cluster_status", cluster.get("component") or "Not reported"],
                           ["Nodes this node sees", str(cluster.get("size")) if cluster.get("size") is not None
                            else "Not reported"],

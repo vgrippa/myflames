@@ -509,7 +509,7 @@ def _empty_node(profile, session, workspace):
                   last_proved_gcomm_uuid=provenance.get('gcomm_uuid'),
                   install=install, provenance=provenance, engine=install.get('engine'), product=install.get('product'),
                   grastate=None, gvwstate=None, pc_recovery=(install.get('config') or {}).get('pc.recovery'), gtid=None,
-                  read_on=None, collected_at=session['collected_at'], file_problems=[],
+                  read_on=None, collected_at=session['collected_at'], file_problems=[], provider_bootstrap=False,
                   access={'sql': True, 'ssh': access['ssh'] == 'linked'})
     return access
 
@@ -887,7 +887,8 @@ def _collect_into(session, workspace, connection=None, preserve=False):
                         cluster_status=peer.get('cluster_status'), local_state=metrics.get('local_state_comment'),
                         recv_queue=metrics.get('local_recv_queue'),
                         gcomm_uuid=peer['node_uuid'], last_proved_gcomm_uuid=peer['node_uuid'],
-                        conf_id=metrics.get('cluster_conf_id'), engine=facts.get('engine'), product=facts.get('product'))
+                        conf_id=metrics.get('cluster_conf_id'), engine=facts.get('engine'), product=facts.get('product'),
+                        provider_bootstrap=facts.get('provider_bootstrap') is True)
             _save_sql_install(session, node, dict(facts, version=peer.get('version')), workspace)
             proved_uuids.add(recovery._fixed_uuid(node['gcomm_uuid']))
             if facts.get('address'):
@@ -1160,7 +1161,8 @@ def _command_rows(session, node, workspace):
             ssh_user = ssh_connections.get(workspace.store, record['ssh_connection_id']).get('user') or None
         except ValueError:
             pass  # A missing linked account cannot authorize unprivileged recovery.
-    command_access = {'ssh_user': ssh_user, 'sudo': (record or {}).get('sudo', False)}
+    command_access = {'ssh_user': ssh_user, 'sudo': (record or {}).get('sudo', False),
+                      'provider_bootstrap': node.get('provider_bootstrap') is True}
     rows = recovery.commands(target, node['engine'], node['product'], node['install'], **command_access)
     continuation = _restart_context(session, node, workspace)
     if continuation is not None:

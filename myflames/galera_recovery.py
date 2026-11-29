@@ -992,7 +992,7 @@ def argv_problem(argv):
     return None
 
 
-def commands(node, engine, product, install, ssh_user=None, sudo=False):
+def commands(node, engine, product, install, ssh_user=None, sudo=False, provider_bootstrap=False):
     """Return display-only command/needs rows. Never execute a command.
 
     ``install`` is verified effective installation evidence, also retained as
@@ -1160,8 +1160,13 @@ def commands(node, engine, product, install, ssh_user=None, sudo=False):
     acknowledgement = {"requires_ack": "no_separate_bootstrap", "acknowledgement": _ACKNOWLEDGEMENT}
     if current.get("running") is True:
         if plan["decision"] == "bootstrap" and plan["recommended"] == name and current.get("cluster_status") == "non-Primary":
+            # MariaDB's provider plugin exposes a separate bootstrap variable.
+            # PXC and absent capability evidence keep the classic statement.
+            statement = ("SET GLOBAL wsrep_provider_pc_bootstrap = ON;"
+                         if engine == "mariadb" and product != "pxc" and provider_bootstrap is True else
+                         "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';")
             add("Bootstrap the selected running non-Primary node through its database connection after refreshing every node's evidence.",
-                "bootstrap_sql", sql="SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';",
+                "bootstrap_sql", sql=statement,
                 writes=True, privileged=True, **acknowledgement)
         return output
     # A supposedly normal start anywhere must not create another Primary.

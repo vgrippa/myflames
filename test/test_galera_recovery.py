@@ -908,7 +908,8 @@ class RecoverySafetyRegressions(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
-    def commands(self, target, engine="mariadb", product="galera", install=None, ssh_user=None, sudo=False):
+    def commands(self, target, engine="mariadb", product="galera", install=None, ssh_user=None, sudo=False,
+                 provider_bootstrap=False):
         if install is None:
             current = next((item for item in target.get("recovery_nodes", []) if item["name"] == target["name"]), target)
             install = current.get("install") or installation(engine)
@@ -916,7 +917,8 @@ class CommandTests(unittest.TestCase):
             # Raw command cases explicitly choose the installation to inspect.
             # Ranked snapshots retain their original binding for mismatch tests.
             target = dict(target, install=install)
-        return recovery.commands(target, engine, product, install, ssh_user=ssh_user, sudo=sudo)
+        return recovery.commands(target, engine, product, install, ssh_user=ssh_user, sudo=sudo,
+                                 provider_bootstrap=provider_bootstrap)
 
     def selected(self, nodes, install=None):
         nodes = copy.deepcopy(nodes)
@@ -1451,6 +1453,26 @@ class CommandRowTests(unittest.TestCase):
         self.assertFalse(item["runnable"])
         self.assertIn("database connection", item["runnable_reason"])
         self.assertEqual(item["requires_ack"], "no_separate_bootstrap")
+
+    def test_bootstrap_sql_uses_only_mariadb_provider_variable_presence(self):
+        for engine, product in (("mariadb", "galera"), ("mysql", "pxc")):
+            for exposed in (False, True):
+                with self.subTest(engine=engine, exposed=exposed):
+                    target = self.selected([node("db-1", 150, running=True),
+                                            node("db-2", 100, running=True)], installation(engine))
+                    rows = self.commands(target, engine, product, provider_bootstrap=exposed)
+                    item = self.row(rows, "bootstrap_sql")
+                    expected = ("SET GLOBAL wsrep_provider_pc_bootstrap = ON;"
+                                if engine == "mariadb" and exposed else
+                                "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';")
+                    self.assertEqual(item["command"], expected)
+                    self.assertTrue(item["sql"])
+                    self.assertIsNone(item["argv"])
+                    self.assertFalse(item["runnable"])
+                    self.assertEqual(item["requires_ack"], "no_separate_bootstrap")
+                    if not exposed:
+                        default = recovery.commands(target, engine, product, installation(engine))
+                        self.assertEqual(self.row(default, "bootstrap_sql")["command"], expected)
 
     def test_needs_manual_edits_and_read_only_checks_are_never_runnable(self):
         found = self.scenarios()

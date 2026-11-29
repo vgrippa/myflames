@@ -1,8 +1,9 @@
-"""FX-2a regressions at the real evidence, execution and audit boundaries.
+"""Galera regressions at the real evidence, execution and audit boundaries.
 
 Server replies are derived from the recorded cluster fixtures. No server is
 started and no write reaches a database; policy and identity checks stay real.
 """
+import copy
 import os
 import subprocess
 from unittest import mock
@@ -14,12 +15,14 @@ from myflames.connector import ConnectorError
 from myflames.workspace_store import WorkspaceStore
 from test_cluster_actions import Home, Writes, local
 from test_cluster_pxc_actions import PxcConnection, catalog, comparison, connector_timeout, prepare
+from test_cluster_privileges import GrantsClient, statement
 
 
 FOLLOWUP_UNKNOWN = "The change was sent but the follow-up read could not confirm this node."
 PLUGIN_SQL = (m.CLUSTER_TAG + "SELECT PLUGIN_STATUS FROM information_schema.PLUGINS "
               "WHERE PLUGIN_NAME = 'wsrep_provider'")
-PLUGIN_REASON = "The wsrep_provider plugin makes wsrep_provider_options read-only on this server."
+PLUGIN_STATEMENT = "SET GLOBAL wsrep_provider_pc_bootstrap = ON;"
+CLASSIC_STATEMENT = "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"
 GROUP_LIMIT = ("Only this component and the saved connections in this group were compared. "
                "A node outside this component with no saved connection here was not checked.")
 MIXED_MAJOR_WARNING = ("If PXC set MAINTENANCE itself because nodes run different major versions, "
@@ -28,11 +31,22 @@ MIXED_MAJOR_WARNING = ("If PXC set MAINTENANCE itself because nodes run differen
 MIXED_MAJOR_ERROR = ("pxc_maint_mode cannot be changed while using of multiple major versions")
 
 
-def maria_connection(plugin='ACTIVE', version='11.8.9-MariaDB'):
-    changes = {'version': version}
-    conn, _ = F.recorded('galera-11.8-non-primary', edit=F.editor((F.VARIABLES, F.pairs(**changes))))
-    conn.answers[PLUGIN_SQL] = [plugin + '\n' if plugin else '']
-    return Writes(conn)
+def maria_connection(bootstrap='OFF', version='11.8.9-MariaDB'):
+    """Replay a variable capability and mutable post-send state, not plugin metadata."""
+    variables = {'version': version, 'wsrep_provider_pc_bootstrap': bootstrap}
+    status = {}
+
+    def edit(sql, text, count):
+        if F.VARIABLES in sql:
+            return F.set_pairs(text, variables)
+        if F.WSREP in sql:
+            return F.set_pairs(text, status)
+        return text
+
+    conn, _ = F.recorded('galera-11.8-non-primary', edit=edit)
+    result = Writes(conn)
+    result.variables, result.status = variables, status
+    return result
 
 
 def group_checks(**extra):
@@ -195,82 +209,120 @@ class TestMaintenanceFailures(Home):
 
 
 class TestMariaProviderPlugin(Home):
-    def test_active_plugin_disables_bootstrap_from_bound_planning_read(self):
+    def test_bound_variable_presence_selects_statement_privilege_and_expect(self):
         for version in ('11.0.1-MariaDB', '11.8.9-MariaDB', '5.5.5-11.8.9-MariaDB'):
-            with self.subTest(version=version):
-                conn = maria_connection(version=version)
-                report, checks = m.prepare_action(conn, 'bootstrap_pc')
-                action = catalog(report, checks)['bootstrap_pc']
-                self.assertFalse(action['enabled'])
-                self.assertEqual(action['why_not'], PLUGIN_REASON)
-                with self.assertRaisesRegex(ValueError, 'read-only'):
-                    m.plan_action(report, 'bootstrap_pc', local(report)['key'], checks)
-                reads = [(sql, flags) for sql, flags in conn.conn.calls if PLUGIN_SQL in sql]
-                self.assertEqual(len(reads), 1)
-                self.assertTrue(reads[0][0].startswith('DELIMITER '))
-                self.assertIn('--skip-reconnect', reads[0][1])
-                self.assertEqual(conn.writes, [])
+            for value in (None, 'OFF', 'ON'):
+                with self.subTest(version=version, value=value):
+                    conn = maria_connection(bootstrap=value, version=version)
+                    report, checks, plan = prepare(conn, 'bootstrap_pc')
+                    variable = 'wsrep_provider_options' if value is None else 'wsrep_provider_pc_bootstrap'
+                    sql = CLASSIC_STATEMENT if value is None else PLUGIN_STATEMENT
+                    self.assertTrue(catalog(report, checks)['bootstrap_pc']['enabled'])
+                    self.assertEqual(plan['statements'], ['/*myflames:cluster_op*/ ' + sql])
+                    self.assertEqual(plan['expect']['bootstrap_variable'], variable)
+                    self.assertEqual(dict(plan['facts'])['Bootstrap statement'], sql)
+                    self.assertEqual(dict(plan['facts'])['Privilege'], 'Needs SUPER')
+                    self.assertEqual(dbops.required_privileges('set_global', 'mariadb', (11, 8, 9), variable)
+                                     ['any_of'], [['SUPER']])
+                    reads = [(query, flags) for query, flags in conn.conn.calls
+                             if "'wsrep_provider_pc_bootstrap'" in query]
+                    self.assertTrue(reads)
+                    self.assertTrue(all(query.startswith('DELIMITER ') and
+                                        "'wsrep_provider_pc_bootstrap'" in query and '--skip-reconnect' in flags
+                                        for query, flags in reads))
+                    self.assertFalse(any(PLUGIN_SQL in query for query, _ in conn.conn.calls))
+                    copied = copy.deepcopy(report)
+                    self.assertEqual(m.plan_action(copied, 'bootstrap_pc', local(copied)['key'], checks)
+                                     ['expect']['bootstrap_variable'], variable)
+                    self.assertEqual(conn.writes, [])
 
-    def test_plugin_query_is_only_for_bootstrap_on_supported_mariadb(self):
-        conn = maria_connection()
-        m.read_status(conn)
-        m.prepare_action(conn, 'desync_node')
-        m.prepare_action(conn, 'resync_node')
-        self.assertFalse(any(PLUGIN_SQL in sql for sql, _ in conn.conn.calls))
-        for conn in (maria_connection(version='10.11.9-MariaDB'), PxcConnection(non_primary=True)):
-            prepare(conn, 'bootstrap_pc')
-            self.assertFalse(any(PLUGIN_SQL in sql for sql, _ in conn.conn.calls))
+    def test_both_paths_require_real_super_grant(self):
+        for value in (None, 'OFF'):
+            for privilege, enabled in (('USAGE', False), ('BINLOG ADMIN', False), ('SUPER', True)):
+                with self.subTest(value=value, privilege=privilege):
+                    conn = GrantsClient('galera-11.8-non-primary', grants=[statement([privilege])],
+                                        variables={'wsrep_provider_pc_bootstrap': value})
+                    report, checks = m.prepare_action(conn, 'bootstrap_pc')
+                    action = catalog(report, checks)['bootstrap_pc']
+                    self.assertEqual(action['enabled'], enabled)
+                    self.assertEqual(action['missing_privileges'], [] if enabled else [['SUPER']])
+                    if enabled:
+                        m.plan_action(report, 'bootstrap_pc', local(report)['key'], checks)
+                    else:
+                        with self.assertRaises(ValueError):
+                            m.plan_action(report, 'bootstrap_pc', local(report)['key'], checks)
+                    self.assertEqual(conn.writes, [])
+
+    def test_pxc_uses_classic_path_even_if_variable_is_exposed(self):
+        conn = PxcConnection(non_primary=True)
+        conn.variables['wsrep_provider_pc_bootstrap'] = 'ON'
+        report, checks, plan = prepare(conn, 'bootstrap_pc')
+        self.assertTrue(catalog(report, checks)['bootstrap_pc']['enabled'])
+        self.assertEqual(plan['statements'], ['/*myflames:cluster_op*/ ' + CLASSIC_STATEMENT])
+        self.assertEqual(plan['expect']['bootstrap_variable'], 'wsrep_provider_options')
+        self.assertEqual(dict(plan['facts'])['Privilege'], 'Needs SYSTEM_VARIABLES_ADMIN or SUPER')
+        self.assertFalse(any(PLUGIN_SQL in query for query, _ in conn.conn.calls))
 
     def test_primary_node_keeps_bootstrap_refusal_without_plugin_query(self):
         conn = Writes(F.conn('galera-11.8-healthy'))
         report, checks = m.prepare_action(conn, 'bootstrap_pc')
-        self.assertFalse(any(PLUGIN_SQL in sql for sql, _ in conn.conn.calls))
+        self.assertFalse(any(PLUGIN_SQL in query for query, _ in conn.conn.calls))
         action = catalog(report, checks)['bootstrap_pc']
         self.assertFalse(action['enabled'])
         self.assertEqual(action['why_not'], 'This node is not in a non-Primary component.')
 
-    def test_absent_or_disabled_plugin_allows_bootstrap(self):
-        for plugin in ('', 'DISABLED'):
-            with self.subTest(plugin=plugin):
-                conn = maria_connection(plugin=plugin)
-                report, checks, _ = prepare(conn, 'bootstrap_pc')
-                self.assertTrue(catalog(report, checks)['bootstrap_pc']['enabled'])
-                self.assertTrue(any(PLUGIN_SQL in sql for sql, _ in conn.conn.calls))
-
-    def test_plugin_enabled_after_review_refuses_before_send(self):
-        conn = maria_connection(plugin='DISABLED')
-        _, _, plan = prepare(conn, 'bootstrap_pc')
-        conn.conn.answers[PLUGIN_SQL] = ['ACTIVE\n']
-        result = m.execute_action(conn, plan, typed=plan['typed_guard'])
-        self.assertEqual(result['status'], 'refused', result)
-        self.assertIn(PLUGIN_REASON, result['message'])
-        self.assertEqual(conn.writes, [])
-
-    def test_unreadable_or_malformed_plugin_rows_do_not_allow_bootstrap(self):
-        for response in (F.refused('ERROR 1142 (42000) at line 1: SELECT command denied'),
-                         'NULL\n', 'ACTIVE\nDISABLED\n', 'DISABLED\textra\n', 'unrecognized\n'):
-            with self.subTest(response=response):
-                conn = maria_connection(plugin='DISABLED')
-                conn.conn.answers[PLUGIN_SQL] = [response]
-                report, checks = m.prepare_action(conn, 'bootstrap_pc')
-                action = catalog(report, checks)['bootstrap_pc']
-                self.assertFalse(action['enabled'])
-                self.assertIn('plugin status could not be read', action['why_not'])
-                with self.assertRaises(ValueError):
-                    m.plan_action(report, 'bootstrap_pc', local(report)['key'], checks)
+    def test_path_change_in_either_direction_refuses_before_send(self):
+        for before, after in ((None, 'OFF'), ('OFF', None)):
+            with self.subTest(before=before, after=after):
+                conn = maria_connection(bootstrap=before)
+                _, _, plan = prepare(conn, 'bootstrap_pc')
+                conn.variables['wsrep_provider_pc_bootstrap'] = after
+                result = m.execute_action(conn, plan, typed=plan['typed_guard'])
+                self.assertEqual(result['status'], 'refused', result)
+                self.assertEqual(result['not_sent'], plan['statements'])
                 self.assertEqual(conn.writes, [])
 
-    def test_plugin_packet_from_another_node_refuses_without_sending(self):
-        conn = maria_connection(plugin='DISABLED')
+    def test_bootstrap_variable_expectation_cannot_be_changed_without_review(self):
+        conn = maria_connection()
         _, _, plan = prepare(conn, 'bootstrap_pc')
-        other, _ = F.recorded('galera-11.8-non-primary', edit=F.editor(
-            (F.VARIABLES, F.pairs(version='11.8.9-MariaDB')),
-            (F.WSREP, F.pairs(wsrep_gcomm_uuid='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'))))
-        other.answers[PLUGIN_SQL] = ['DISABLED\n']
+        plan['expect']['bootstrap_variable'] = 'wsrep_provider_options'
+        result = m.execute_action(conn, plan, typed=plan['typed_guard'])
+        self.assertEqual(result['status'], 'refused', result)
+        self.assertEqual(conn.writes, [])
+
+    def test_both_statements_send_once_and_verify_primary(self):
+        for value in (None, 'OFF', 'ON'):
+            with self.subTest(value=value):
+                conn = maria_connection(bootstrap=value)
+                _, _, plan = prepare(conn, 'bootstrap_pc')
+                if value is not None:
+                    # Value changes do not change which variable is exposed.
+                    conn.variables['wsrep_provider_pc_bootstrap'] = 'ON' if value == 'OFF' else 'OFF'
+                send = conn.run_write
+
+                def become_primary(sql, extra_flags=None, timeout=None):
+                    result = send(sql, extra_flags=extra_flags, timeout=timeout)
+                    conn.status.update(wsrep_cluster_status='Primary', wsrep_ready='ON')
+                    return result
+
+                conn.run_write = become_primary
+                result = m.execute_action(conn, plan, typed=plan['typed_guard'])
+                self.assertEqual(result['status'], 'done', result)
+                self.assertEqual(result['after']['component'], 'Primary')
+                self.assertEqual(result['sent'], plan['statements'])
+                self.assertEqual(len(conn.writes), 1)
+                self.assertEqual([sql for _, sql, _ in guarded_packets(conn.writes[0])],
+                                 [dbops.split_statements(plan['statements'][0])[0]['text']])
+
+    def test_variable_packet_from_another_node_refuses_without_sending(self):
+        conn = maria_connection()
+        _, _, plan = prepare(conn, 'bootstrap_pc')
+        other = maria_connection()
+        other.status['wsrep_gcomm_uuid'] = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
         original_read = conn.run
 
         def rotate(sql, extra_flags=None, timeout=None, **kwargs):
-            if PLUGIN_SQL in sql:
+            if F.VARIABLES in sql:
                 return other.run(sql, extra_flags=extra_flags, timeout=timeout, **kwargs)
             return original_read(sql, extra_flags=extra_flags, timeout=timeout, **kwargs)
 

@@ -509,6 +509,34 @@ class ClusterRecoveryAPITests(GroupCase):
                 report = self.evidence(report, name, 'inventory_complete')
                 self.assertEqual(report['plan']['decision'], 'bootstrap', report['plan'])
 
+    def test_bootstrap_sql_advice_uses_the_selected_nodes_fresh_variable_presence(self):
+        for answer in self.answers.values():
+            answer['status'].update(wsrep_cluster_status='non-Primary', wsrep_local_recv_queue='0')
+            answer['variables'].pop('wsrep_provider_pc_bootstrap', None)
+        for name, value in zip(self.names[:2], ('OFF', 'ON')):
+            self.answers[name + '.example']['variables']['wsrep_provider_pc_bootstrap'] = value
+        report = None
+        for selected in self.names + [self.names[0]]:
+            if report is not None and selected == self.names[0]:
+                # The capability is fresh SQL evidence, never retained in the installation.
+                self.answers[selected + '.example']['variables'].pop('wsrep_provider_pc_bootstrap')
+            for name in self.names:
+                self.answers[name + '.example']['status']['wsrep_last_committed'] = (
+                    '150' if name == selected else '100')
+            with self.subTest(selected=selected), self.transport():
+                report = self.collect(report['session'] if report else None)
+                report = self.evidence(report, selected, 'inventory_complete')
+                self.assertEqual(report['plan']['recommended'], selected)
+                report = self.evidence(report, selected, 'ack')
+                row = next(row for row in self.command_rows(report, selected) if row['id'] == 'bootstrap_sql')
+                exposed = 'wsrep_provider_pc_bootstrap' in self.answers[selected + '.example']['variables']
+                expected = ("SET GLOBAL wsrep_provider_pc_bootstrap = ON;" if exposed else
+                            "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';")
+                self.assertEqual(row['command'], expected)
+                self.assertFalse(row['runnable'])
+                self.assertTrue(row['sql'])
+                self.assertNotIn('provider_bootstrap', json.dumps(self.store.galera_node_effective(selected)))
+
     def test_run_requires_consumed_token_and_audit_attempt_before_transport(self):
         report = self.prepare_stopped()
         self.enable_runs()
