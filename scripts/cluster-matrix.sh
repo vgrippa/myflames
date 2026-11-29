@@ -438,8 +438,10 @@ EOF
     chmod 644 /conf/custom.cnf'
 }
 
-# galera_args NAME: the server options of a Galera node (no spaces in any), also
-# used for InnoDB recovery of its volume. The provider path and rsync SST hold
+# galera_args NAME: the server options of a Galera node (no spaces in any): the
+# list run_wsrep_node starts the node with, recovered_seqno uses for InnoDB
+# recovery of its volume and exec_wsrep_cnf writes into the exec container's
+# option file, so the three cannot drift. The provider path and rsync SST hold
 # for every supported version: the debian galera-4 package installs
 # /usr/lib/galera/libgalera_smm.so in 10.11 through 12.3 (the commented
 # wsrep_provider line in debian/additions/mariadb.conf.d/60-galera.cnf, and
@@ -463,10 +465,23 @@ galera_args() {
     --log-bin=mysql-bin --log-slave-updates=ON --server-id=4100 $seg_opt
 }
 
+# pxc_args NAME: the server options of a PXC node (no spaces in any): the list
+# run_wsrep_node starts the node with and exec_wsrep_cnf writes into the exec
+# container's option file, so the two cannot drift. The provider path, the
+# cluster name and the SST method are not here: the node gets them from the
+# image's own config (/etc/mysql/node.cnf) and the entrypoint's CLUSTER_NAME.
+pxc_args() {
+  local n="$1" seg_opt=""
+  [ -f "$STATE/pxc.segments" ] && seg_opt="--wsrep-provider-options=gmcast.segment=$(gmcast_segment "$n")"
+  # shellcheck disable=SC2086   # $seg_opt is one token, empty when unset
+  echo --wsrep-node-name="$n" --wsrep-cluster-address="$(cluster_address pxc)" \
+    --innodb-buffer-pool-size=128M --server-id=$((4200 + $(idx "$n"))) $seg_opt
+}
+
 # run_wsrep_node NAME bootstrap|join: (re)create the container on its data volume.
 run_wsrep_node() {
-  local n="$1" mode="$2" c cn i others="" o
-  c="$(cluster_of "$n")"; cn="$(cname "$n")"; i="$(idx "$n")"
+  local n="$1" mode="$2" c cn others="" o
+  c="$(cluster_of "$n")"; cn="$(cname "$n")"
   for o in $(data_nodes "$c"); do [ "$o" = "$n" ] || others="${others:+$others,}$(cname "$o")"; done
   ensure_network "$c"
   exec_stop "$n"   # --ssh-exec: never two servers on one datadir
@@ -502,16 +517,13 @@ run_wsrep_node() {
     # custom.cnf, for 8.0 as for 8.4.
     local join="" boot=""
     if [ "$mode" = join ]; then join="$others"; else boot=--wsrep-new-cluster; fi
-    local seg_opt=""
-    [ -f "$STATE/pxc.segments" ] && seg_opt="--wsrep-provider-options=gmcast.segment=$(gmcast_segment "$n")"
-    # shellcheck disable=SC2086   # $boot and $seg_opt are single tokens, empty when unset
+    # shellcheck disable=SC2046   # $boot is one token, empty on join
     ( export MYSQL_ROOT_PASSWORD="$ROOT_PASSWORD" CLUSTER_JOIN="$join"
       docker run -d --name "$cn" --hostname "$cn" --network "$(network pxc)" -p "127.0.0.1:$(port "$n"):3306" \
         -v "$(volume "$n"):/var/lib/mysql" -v mf-pxc-certs:/cert:ro -v mf-pxc-conf:/etc/percona-xtradb-cluster.conf.d:ro \
         -e MYSQL_ROOT_PASSWORD -e CLUSTER_JOIN -e CLUSTER_NAME=mf_pxc -e PERCONA_TELEMETRY_DISABLE=1 \
         --label myflames-cluster=pxc "$(wsrep_image pxc)" \
-        --wsrep-node-name="$n" --wsrep-cluster-address="$(cluster_address pxc)" $boot \
-        --innodb-buffer-pool-size=128M --server-id=$((4200 + i)) $seg_opt > /dev/null )
+        $(pxc_args "$n") $boot > /dev/null )
   fi
 }
 
@@ -726,48 +738,54 @@ exec_stop() {
   docker rm -fv "$cn" > /dev/null 2>&1 && log "$1: removed $cn" || true
 }
 
-# exec_wsrep_cnf NODE: the wsrep option file the exec container needs. The lab
-# passes a node's wsrep options on the server command line, so the container's
-# option files carry none of them and `mariadbd/mysqld --wsrep-recover` (the
-# product's recovery command, default option files) aborts ("rsync SST method
-# requires wsrep_cluster_address"). exec-up writes this file into the option
-# file directory the image's my.cnf includes (MariaDB: /etc/mysql/mariadb.conf.d;
-# PXC: /etc/percona-xtradb-cluster.conf.d, included by /etc/my.cnf next to
-# /etc/mysql/node.cnf in both 8.0 and 8.4), so the recovery command finds the
-# node's own wsrep settings. PXC also gets the shared cluster-traffic
-# certificates (the exec container mounts mf-pxc-certs at /cert): with
-# pxc-encrypt-cluster-traffic=ON (the default) the server aborts a wsrep start
-# that finds no SSL artifacts.
+# args_to_cnf OPTION...: server command-line options as [mysqld] option-file
+# lines: the leading dashes stripped, the names kept as the server accepts them
+# in files (dashes and underscores are interchangeable there). --wsrep-new-cluster
+# is dropped: it is a bootstrap-only switch, never a file option.
+args_to_cnf() {
+  local o
+  for o in "$@"; do
+    case "$o" in --wsrep-new-cluster) continue ;; esac
+    echo "${o#--}"
+  done
+}
+
+# exec_wsrep_cnf NODE: the option file the exec container needs. The lab passes
+# a node's server options on the command line, so the container's option files
+# carry none of them and `mariadbd/mysqld --wsrep-recover` (the product's
+# recovery command, default option files) aborts ("rsync SST method requires
+# wsrep_cluster_address"; with only the wsrep options it aborts again:
+# "Only binlog_format= 'ROW' is currently supported"). This file is built from
+# the same option list run_wsrep_node starts the node with (galera_args /
+# pxc_args, minus --wsrep-new-cluster), so the recovery command runs with the
+# node's whole configuration and the two cannot drift. exec-up writes this file
+# into the option file directory the image's my.cnf includes (MariaDB:
+# /etc/mysql/mariadb.conf.d; PXC: /etc/percona-xtradb-cluster.conf.d, included
+# by /etc/my.cnf next to /etc/mysql/node.cnf in both 8.0 and 8.4). PXC also
+# gets the settings the node container reads from the mounted mf-pxc-conf
+# volume (custom.cnf: the shared cluster-traffic certificates) and the
+# entrypoint's CLUSTER_NAME: the exec container mounts only mf-pxc-certs at
+# /cert, and with pxc-encrypt-cluster-traffic=ON (the default) the server
+# aborts a wsrep start that finds no SSL artifacts.
 exec_wsrep_cnf() {
-  local n="$1" c seg=""
-  c="$(cluster_of "$n")"
-  [ -f "$STATE/$c.segments" ] && seg="wsrep_provider_options=gmcast.segment=$(gmcast_segment "$n")"
-  if [ "$c" = galera ]; then
-    cat <<EOF
-[mysqld]
-wsrep_on=ON
-wsrep_provider=/usr/lib/galera/libgalera_smm.so
-wsrep_cluster_address=$(cluster_address galera)
-wsrep_cluster_name=mf_galera
-wsrep_node_name=$n
-wsrep_sst_method=rsync
-$seg
-EOF
+  local n="$1"
+  echo "[mysqld]"
+  if [ "$(cluster_of "$n")" = galera ]; then
+    # shellcheck disable=SC2046   # galera_args prints one option per word
+    args_to_cnf $(galera_args "$n")
   else
-    # No wsrep_on here: on PXC 8.0/8.4 wsrep_on is session-only and the node
-    # sets it nowhere (the provider path in the image's node.cnf enables wsrep).
-    cat <<EOF
-[mysqld]
+    # shellcheck disable=SC2046   # pxc_args prints one option per word
+    args_to_cnf $(pxc_args "$n")
+    # Not on the run line: from the image's node.cnf, the CLUSTER_NAME
+    # environment and the mounted custom.cnf the node container has instead.
+    cat <<'EOF'
 wsrep_provider=/usr/lib64/galera4/libgalera_smm.so
-wsrep_cluster_address=$(cluster_address pxc)
 wsrep_cluster_name=mf_pxc
-wsrep_node_name=$n
 wsrep_sst_method=xtrabackup-v2
 pxc-encrypt-cluster-traffic=ON
 ssl-ca=/cert/ca.pem
 ssl-cert=/cert/server-cert.pem
 ssl-key=/cert/server-key.pem
-$seg
 EOF
   fi
 }
