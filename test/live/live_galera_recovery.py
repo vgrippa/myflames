@@ -27,7 +27,8 @@ before the last collect; and a collect rebuilds node evidence from disk
 bootstrap or start row), so the recommendation is read from the session after
 the recover runs, not from a fresh collect that would read seqno -1 again.
 Bootstrap and start rows are never run. Finally the lab is restored with
-matrix down/up and the preference returns to show.
+matrix recover per node (the most advanced recovered node first), never
+down/up, and the preference returns to show.
 
 Every wait has a timeout; lab passwords never print (redact()).
 Run: scripts/live-tests.sh galera   (lab up with --ssh --ssh-exec)
@@ -181,6 +182,8 @@ class GaleraRecoveryTest(unittest.TestCase):
                                        "kind": "install", "facts": dict(INSTALL)})
         crashed = False
         preference_set = False
+        recovered = {}
+        names = {}
         try:
             for name in NODES:
                 matrix("crash", name)
@@ -229,8 +232,6 @@ class GaleraRecoveryTest(unittest.TestCase):
             # The inventory statement: the three saved nodes are the cluster.
             self.recovery("evidence", {"session": session, "node": self.nodes[0]["id"],
                                        "kind": "inventory_complete"})
-            recovered = {}
-            names = {}
             for profile in self.nodes:
                 with self.subTest(node=profile["name"]):
                     commands = self.recovery("commands", {"session": session,
@@ -287,8 +288,18 @@ class GaleraRecoveryTest(unittest.TestCase):
             if preference_set:
                 self.lab.api("/api/settings/ui", {"set": {"galera_host_commands": "show"}})
             if crashed:
-                matrix("down", LAB)
-                matrix("up", LAB, "--ssh", "--ssh-exec")
+                # Never down/up here: under the runner's shadow lab dir they
+                # would record lab state in the throwaway dir. recover starts
+                # each crashed node on its own data volume; with no peer
+                # running the first recover brings the cluster up through
+                # pick_bootstrap (grastate safe_to_bootstrap, else the highest
+                # seqno InnoDB recovery reports), so the node with the highest
+                # recovered seqno goes first and the rest join through IST or
+                # SST (they report "already running" when the first recover
+                # already started them).
+                seqnos = dict((names.get(pid, pid), seq) for pid, seq in recovered.items())
+                for name in sorted(NODES, key=lambda n: (-(seqnos.get(n, -1)), n)):
+                    matrix("recover", name)
             self.wait_all_synced()
 
 
