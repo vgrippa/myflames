@@ -1,0 +1,6 @@
+# GALERA saved state
+version: 2.1
+uuid:    5f09dce9-e401-11f1-8370-8b870225b6fc
+seqno:   -1
+safe_to_bootstrap: 0
+ 

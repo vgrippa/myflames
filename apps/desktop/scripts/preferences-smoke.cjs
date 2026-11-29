@@ -15,6 +15,7 @@ const SPLITTER = '.query-lab .editor-splitter';
 const DEFAULTS = { theme: 'system', sidebar_width: 208, server_nav_collapsed: true,
   health_auto_production: -1, health_auto_development: -1, inspector_width: 340,
   explain_format: 'table', files_show_hidden: false, files_transfers_open: true, diagram_zoom_speed: 100,
+  galera_host_commands: 'show',
   ui_font: 'system', ui_text_size: 13, code_font: 'system', code_text_size: 13 };
 const DEFAULT_HEIGHT = 260;
 let stage = 'preflight', active = null, interrupted = null, check = 0;

@@ -202,6 +202,20 @@ class TestGroupStore(GroupCase):
 
 
 class TestEvidence(GroupCase):
+    def test_unbound_galera_report_cannot_supply_any_persisted_identity(self):
+        for fixture in ('galera-11.8-healthy', 'pxc-8.4-healthy'):
+            with self.subTest(fixture=fixture):
+                report = cluster.read_status(CF.conn(fixture))
+                self.assertIs(report._galera_bound, True)
+                self.assertTrue(cg.identity_from_report(report).get('wsrep_node_uuid'))
+                report._galera_bound = False
+                self.assertEqual(cg.identity_from_report(report), {})
+                self.assertEqual(cg.identity_from_report(report, {
+                    'server_uuid': '11111111-2222-3333-4444-555555555555',
+                    'wsrep_node_uuid': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'}), {})
+                # Serialization cannot turn an unproved report into evidence.
+                self.assertEqual(cg.identity_from_report(dict(report)), {})
+
     def test_all_evidence_types_ranked_with_join_without_logins(self):
         current = self.save('current', 'mine')
         report = {'kind': 'innodb_cluster', 'server': {'server_uuid': 'uuid-current'},

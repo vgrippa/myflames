@@ -1805,21 +1805,12 @@ def _comparison_inputs(results, section):
 def read_group(store, group_name, section, active_member_profile_id,
                expected_current, expected_generation):
     """Read only the stored members, once each, on an explicit tab request."""
-    from .workspace_store import ENDPOINT_FIELDS, _same_endpoint
+    from .workspace_store import ENDPOINT_FIELDS
     from . import param_compare, account_compare
     if not isinstance(section, str) or section not in SECTIONS:
         raise ValueError('Choose a topology section: map, members, parameters, accounts or plugins.')
-    group_name = connection_groups.validate_group(group_name)
-    profiles = [p for p in store.list('profile') if isinstance(p, dict) and isinstance(p.get('id'), str)]
-    members = [p for p in profiles if group_name and p.get('group') == group_name]
-    active = next((p for p in members if p['id'] == active_member_profile_id), None)
-    if (active is None or not isinstance(expected_current, dict) or
-            not isinstance(expected_generation, str) or not expected_generation or
-            not _same_endpoint(active, expected_current) or
-            any(p.get('group_generation') != expected_generation for p in members)):
-        raise ValueError('This saved connection is outside the current connection group.')
-    if len(members) > connection_groups.GROUP_MAX_MEMBERS:
-        raise ValueError('A topology read supports at most 16 saved group members.')
+    group_name, profiles, members, active = connection_groups.read_group_members(
+        store, group_name, active_member_profile_id, expected_current, expected_generation)
     # The endpoint's validated snapshot remains the authority, including if a
     # group is deleted and recreated before this helper or a queued login.
     route = dict({key: expected_current.get(key) for key in ENDPOINT_FIELDS},

@@ -25,12 +25,13 @@ import "./settings.css";
 
 /** The sections with controls, in list order. Audit log and About myflames
  * are actions at the bottom of the list, not sections. */
-export type SettingsSection = "appearance" | "editor" | "workspace" | "updates" | "clients";
+export type SettingsSection = "appearance" | "editor" | "workspace" | "clusters" | "updates" | "clients";
 
 const SECTIONS: { id: SettingsSection; label: string; icon: IconName }[] = [
   { id: "appearance", label: "Appearance", icon: "view" },
   { id: "editor", label: "Query editor", icon: "query" },
   { id: "workspace", label: "Workspace", icon: "home" },
+  { id: "clusters", label: "Clusters", icon: "cluster" },
   { id: "updates", label: "Updates and news", icon: "refresh" },
   { id: "clients", label: "Client tools", icon: "wrench" },
 ];
@@ -146,6 +147,46 @@ function TextSettings() {
         </button>
       </div>
       <p className={error ? "hint error" : "visually-hidden"} id="text-settings-error" role="alert">{error}</p>
+    </div>
+  );
+}
+
+/** Clusters: how the Cluster place offers Galera host commands. The stored
+ * preference (galera_host_commands) is the same one the Recovery advisor's
+ * first-use chooser writes; "Run over SSH after review" still asks for the
+ * node's typed name before every run. */
+function ClusterSettings() {
+  const preferences = useUiPreferences();
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState("");
+  const requests = useRef(0);
+  useEffect(() => {
+    let active = true;
+    void loadUiPreferences().then(() => { if (active) setReady(true); }, () => {
+      if (active) setError("Could not load the host commands setting. Reopen Settings to try again.");
+    });
+    return () => { active = false; requests.current++; };
+  }, []);
+  function save(write: Promise<unknown>) {
+    const request = ++requests.current;
+    setError("");
+    void write.catch(() => {
+      if (request === requests.current) setError("Could not save the host commands setting. Try again.");
+    });
+  }
+  return (
+    <div className="settings-clusters-group">
+      <div className="settings-option-row settings-select-row">
+        <label htmlFor="galera-host-commands">Host commands</label>
+        <Select id="galera-host-commands" value={preferences.galera_host_commands}
+          options={[["show", "Show commands"], ["ssh_after_review", "Run over SSH after review"]]}
+          disabled={!ready} onChange={(value) => save(setUiPreference("galera_host_commands", value as UiPreferences["galera_host_commands"]))}
+          describedBy="galera-host-commands-hint galera-host-commands-error" />
+      </div>
+      <p className="hint" id="galera-host-commands-hint">
+        Show commands lists each host command with Copy. Run over SSH after review runs it on the node after a review that requires typing the node name.
+      </p>
+      <p className={error ? "hint error" : "visually-hidden"} id="galera-host-commands-error" role="alert">{error}</p>
     </div>
   );
 }
@@ -314,6 +355,7 @@ export function SettingsPage({
         </h2>
         {section === "appearance" && <AppearanceSettings />}
         {section === "editor" && <QueryEditorSettings />}
+        {section === "clusters" && <ClusterSettings />}
         {section === "workspace" && (
           <>
             <div className="settings-option-row">

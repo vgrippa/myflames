@@ -117,6 +117,7 @@ UI_PREFERENCE_DEFAULTS = {'theme': 'system', 'inspector_width': 340, 'explain_fo
                           'files_show_hidden': False, 'files_transfers_open': True, 'sidebar_width': 208,
                           'server_nav_collapsed': True, 'health_auto_production': -1,
                           'health_auto_development': -1, 'diagram_zoom_speed': 100,
+                          'galera_host_commands': 'show',
                           'ui_font': 'system', 'ui_text_size': 13,
                           'code_font': 'system', 'code_text_size': 13}
 
@@ -130,6 +131,8 @@ def _valid_ui_preference(key, value):
         return type(value) is int and UI_INSPECTOR_MIN <= value <= UI_INSPECTOR_MAX
     if key == 'explain_format':
         return isinstance(value, str) and value in ('table', 'tree', 'json')
+    if key == 'galera_host_commands':
+        return isinstance(value, str) and value in ('show', 'ssh_after_review')
     if key in ('server_nav_collapsed', 'files_show_hidden', 'files_transfers_open'):
         return isinstance(value, bool)
     if key in ('health_auto_production', 'health_auto_development'):
@@ -145,6 +148,173 @@ def _valid_ui_preference(key, value):
     if key == 'code_text_size':
         return type(value) is int and UI_CODE_TEXT_SIZE_MIN <= value <= UI_CODE_TEXT_SIZE_MAX
     return False
+
+
+GALERA_NODE_KIND = 'galera_node'
+_GALERA_INSTALL_IDENTITY_FIELDS = ('engine', 'product', 'version')
+_GALERA_INSTALL_FIELDS = ('kind', 'unit', 'os_user', 'datadir', 'state_dir', 'config') + _GALERA_INSTALL_IDENTITY_FIELDS
+_GALERA_CONFIG_BOOLEANS = ('wsrep_new_cluster', 'pc.ignore_sb', 'pc.ignore_quorum', 'pc.recovery',
+                           'bootstrap_address', 'bootstrap_matches', 'bootstrap_enabled')
+_GALERA_CONFIG_FIELDS = _GALERA_CONFIG_BOOLEANS + ('wsrep_cluster_address', 'defaults_file', 'bootstrap_unit',
+                                                'systemd_helpers')
+_GALERA_NODE_FIELDS = ('profile_id', 'ssh_connection_id', 'sftp_state_dir', 'sudo', 'install',
+                       'install_provenance', 'bound', 'revision')
+_GALERA_UUID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+
+
+def _galera_text(value, field, limit):
+    if (not isinstance(value, str) or not value or len(value) > limit
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
+        raise ValueError('%s must be nonempty text of at most %d characters without controls.' % (field, limit))
+    try:
+        value.encode('utf-8')
+    except UnicodeError:
+        raise ValueError('%s must contain valid Unicode characters.' % field) from None
+    return value
+
+
+def _galera_key(profile_id):
+    _galera_text(profile_id, 'Profile ID', 200)
+    # records.id is globally unique across kinds. A derived key keeps the
+    # profile intact, including older profiles with non-UUID or long IDs.
+    return GALERA_NODE_KIND + '.' + hashlib.sha256(profile_id.encode('utf-8')).hexdigest()
+
+
+def _galera_path(value, field):
+    from .galera_recovery import _path
+    if value is not None and (not isinstance(value, str) or len(value) > 4096):
+        raise ValueError('%s must be an absolute path of at most 4096 characters.' % field)
+    return _path(value, field)
+
+
+def _galera_installation(value):
+    """Only named installation facts, never arbitrary JSON or credentials."""
+    from .galera_recovery import _config_problem, _installation, _unit
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - set(_GALERA_INSTALL_FIELDS):
+        raise ValueError('An installation must contain only Galera installation fields.')
+    if 'engine' in value or 'product' in value:
+        if (value.get('engine'), value.get('product')) not in (
+                ('mariadb', 'galera'), ('mysql', 'pxc'), ('mysql', 'galera')):
+            raise ValueError('Use engine mariadb with product galera, or engine mysql with product pxc or galera.')
+    if 'version' in value:
+        _galera_text(value['version'], 'Server version', 128)
+    result = _installation(value)
+    for field in ('datadir', 'state_dir'):
+        result[field] = _galera_path(result[field], field)
+    config = result.get('config')
+    if config is None:
+        return result
+    if set(config) - set(_GALERA_CONFIG_FIELDS):
+        raise ValueError('The installation config contains an unknown field.')
+    for field in _GALERA_CONFIG_BOOLEANS:
+        if field in config and config[field] is not None and type(config[field]) is not bool:
+            raise ValueError('%s must be a boolean or null.' % field)
+    if config.get('wsrep_cluster_address') is not None:
+        _galera_text(config['wsrep_cluster_address'], 'wsrep_cluster_address', 4096)
+        # Validate the address with the planner's peer-list rules. Other
+        # startup facts remain independent: a true bootstrap flag is valid
+        # evidence of an unsafe configuration, which the planner must refuse.
+        problem = _config_problem({'config': {'wsrep_new_cluster': False,
+                                              'wsrep_cluster_address': config['wsrep_cluster_address']}})
+        if problem:
+            raise ValueError(problem)
+    if 'defaults_file' in config:
+        config['defaults_file'] = _galera_path(config['defaults_file'], 'defaults_file')
+    helpers = config.get('systemd_helpers')
+    if helpers is not None:
+        if not isinstance(helpers, dict) or set(helpers) - {'unit', 'pre_start', 'recovery'}:
+            raise ValueError('systemd_helpers must contain only unit, pre_start and recovery.')
+        if 'unit' in helpers:
+            helpers['unit'] = _unit(helpers['unit'])
+        for phase in ('pre_start', 'recovery'):
+            facts = helpers.get(phase)
+            if facts is None:
+                continue
+            if not isinstance(facts, dict) or set(facts) - {'datadir', 'state_dir', 'os_user'}:
+                raise ValueError('Each systemd helper must contain only datadir, state_dir and os_user.')
+            # Reuse the installation's account/path rules for each helper.
+            checked = _installation(dict(facts, kind='unknown'))
+            for field in ('datadir', 'state_dir'):
+                if field in facts:
+                    facts[field] = _galera_path(checked[field], field)
+            if 'os_user' in facts:
+                facts['os_user'] = checked['os_user']
+    return result
+
+
+def _galera_provenance(value):
+    """Flat field-to-source map, observation times and optional gcomm_uuid.
+
+    Sources describe install fields (or config.<setting> for individual
+    facts). This is provenance only, never proof of a current host identity.
+    """
+    fields = set(_GALERA_INSTALL_FIELDS) | {'config.' + key for key in _GALERA_CONFIG_FIELDS}
+    if not isinstance(value, dict) or set(value) - (fields | {'at', 'sql_at', 'gcomm_uuid'}):
+        raise ValueError('Installation provenance must contain only field sources, at, sql_at and gcomm_uuid.')
+    if not value:
+        return {}
+    for field in fields & set(value):
+        if not isinstance(value[field], str) or value[field] not in ('sql', 'user'):
+            raise ValueError('Installation provenance sources must be sql or user.')
+    for field in ('at', 'sql_at') if 'sql_at' in value else ('at',):
+        at = _galera_text(value.get(field), 'Provenance time', 64)
+        try:
+            parsed = datetime.datetime.fromisoformat(at[:-1] + '+00:00' if at.endswith('Z') else at)
+            if parsed.tzinfo is None:
+                raise ValueError()
+        except ValueError:
+            raise ValueError('Provenance time must be an ISO-8601 timestamp with a timezone.') from None
+    gcomm = value.get('gcomm_uuid')
+    if gcomm is not None and (not isinstance(gcomm, str) or _GALERA_UUID.fullmatch(gcomm) is None):
+        raise ValueError('Provenance gcomm_uuid must be a UUID or null.')
+    return dict(value)
+
+
+def _galera_bound(value):
+    from .connection_groups import validate_group
+    if not isinstance(value, dict) or set(value) != {'endpoint_fingerprint', 'group', 'group_generation'}:
+        raise ValueError('Node access must be bound to a saved endpoint and connection group.')
+    fingerprint, generation = value['endpoint_fingerprint'], value['group_generation']
+    if (not isinstance(fingerprint, str) or re.fullmatch(r'[0-9a-f]{24}', fingerprint) is None
+            or not isinstance(generation, str) or re.fullmatch(r'[0-9a-f]{32}', generation) is None):
+        raise ValueError('Node access has an invalid endpoint fingerprint or group generation.')
+    group = validate_group(value['group'])
+    if not group or group != value['group']:
+        raise ValueError('Node access requires a named connection group.')
+    return dict(value)
+
+
+def _galera_value(profile_id, value):
+    from .ssh_connections import identifier
+    if not isinstance(value, dict) or set(value) - set(_GALERA_NODE_FIELDS):
+        raise ValueError('Node access must contain only Galera node fields.')
+    if 'profile_id' in value and value['profile_id'] != profile_id:
+        raise ValueError('The Galera node belongs to a different saved profile.')
+    ssh_id = value.get('ssh_connection_id')
+    if ssh_id is not None:
+        identifier(ssh_id)
+    sudo = value.get('sudo', False)
+    if type(sudo) is not bool:
+        raise ValueError('Use sudo must be a boolean.')
+    if 'revision' in value and (type(value['revision']) is not int or value['revision'] < 0):
+        raise ValueError('Node access revision must be a non-negative integer.')
+    if 'bound' in value:
+        _galera_bound(value['bound'])
+    return {'profile_id': profile_id, 'ssh_connection_id': ssh_id,
+            'sftp_state_dir': _galera_path(value.get('sftp_state_dir'), 'sftp_state_dir'),
+            'sudo': sudo, 'install': _galera_installation(value.get('install')),
+            'install_provenance': _galera_provenance(value.get('install_provenance', {}))}
+
+
+def _galera_stored(profile_id, value):
+    """Validate persisted facts too; malformed state cannot become effective."""
+    clean = _galera_value(profile_id, value)
+    if set(value) != set(_GALERA_NODE_FIELDS) or value['revision'] < 1:
+        raise ValueError('The saved Galera node record is incomplete.')
+    clean.update(bound=_galera_bound(value['bound']), revision=value['revision'])
+    return clean
 
 
 class SessionConflict(ValueError):
@@ -1146,6 +1316,15 @@ class WorkspaceStore:
             value = None
             if delete_record:
                 conn.execute("DELETE FROM records WHERE id=? AND kind='profile'", (key,))
+                # Delete node access in the same transaction so recreating a
+                # profile cannot restore its SSH link or sudo opt-in. Legacy
+                # profile IDs outside the node ID rules never had node access.
+                try:
+                    node_key = _galera_key(key)
+                except ValueError:
+                    node_key = None
+                if node_key is not None:
+                    self._remove_galera_node(conn, node_key)
             else:
                 value = {field: existing[field] for field in PROFILE_FIELDS if field in existing}
                 value.update(_safety_fields(existing, existing))
@@ -1492,6 +1671,8 @@ class WorkspaceStore:
         return self.get('profile', key)
 
     def delete(self, kind, key):
+        if kind == 'ssh_connection':
+            return self._delete_ssh_connection(key)
         if self.path.exists():
             if kind == 'profile':
                 self._remove_profile_secret(str(key), delete_record=True)
@@ -1502,6 +1683,200 @@ class WorkspaceStore:
                     _reset_scrub_source(conn, 'history_')
                 if kind == 'investigation':
                     conn.execute('DELETE FROM investigation_summaries WHERE id=?', (str(key),))
+        return {'deleted': True}
+
+    # -- Galera node access --------------------------------------------------
+
+    def galera_node_get(self, profile_id):
+        """Saved node access, including stale bindings; no login or secret read.
+
+        Use galera_node_effective for current access. Reads never create the
+        store, and malformed persisted records are treated as absent.
+        """
+        key = _galera_key(profile_id)
+        if not self.path.exists():
+            return None
+        with closing(self._connect()) as conn:
+            return self._galera_node_read(conn, key, profile_id)
+
+    @staticmethod
+    def _galera_node_read(conn, key, profile_id):
+        row = conn.execute('SELECT payload FROM records WHERE id=? AND kind=?',
+                           (key, GALERA_NODE_KIND)).fetchone()
+        if row is None:
+            return None
+        try:
+            return _galera_stored(profile_id, json.loads(row[0]))
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    @staticmethod
+    def _galera_profile_bound(profile):
+        if not isinstance(profile, dict):
+            raise ValueError('Node access requires a saved database connection in a group.')
+        return _galera_bound({'endpoint_fingerprint': _endpoint_fingerprint(profile),
+                              'group': profile.get('group'), 'group_generation': profile.get('group_generation')})
+
+    def galera_node_effective(self, profile_id):
+        """Access only while endpoint, group and generation still match.
+
+        Both records are read in one SQLite snapshot. This is not permission
+        to log in later: callers recheck group consent immediately at login.
+        """
+        key = _galera_key(profile_id)
+        if not self.path.exists():
+            return None
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN')
+            record = self._galera_node_read(conn, key, profile_id)
+            if record is None:
+                return None
+            kind, profile = self._record(conn, profile_id)
+            if kind != 'profile':
+                return None
+            try:
+                current = self._galera_profile_bound(profile)
+            except (ValueError, TypeError):
+                return None
+            return record if record['bound'] == current else None
+
+    @staticmethod
+    def _galera_revision(conn, key, previous=None):
+        # Keep the clock outside the record so delete/recreate never makes an
+        # earlier review's revision usable again. BEGIN IMMEDIATE serializes
+        # save, delete and SSH-delete cascades across all store instances.
+        row = conn.execute('SELECT value FROM settings WHERE key=?', (key + '.revision',)).fetchone()
+        try:
+            revision = int(row[0]) if row else 0
+        except (TypeError, ValueError):
+            raise ValueError('The saved Galera node revision is invalid.') from None
+        if revision < 0:
+            raise ValueError('The saved Galera node revision is invalid.')
+        if previous is not None:
+            prior = previous.get('revision')
+            if type(prior) is not int or prior < 1:
+                raise ValueError('The saved Galera node revision is invalid.')
+            revision = max(revision, prior)
+        return revision
+
+    @staticmethod
+    def _write_galera_node(conn, key, value):
+        conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
+                     (key, GALERA_NODE_KIND, _now(), json.dumps(value, allow_nan=False)))
+        conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                     (key + '.revision', str(value['revision'])))
+
+    def galera_node_save(self, profile_id, value):
+        """Replace node access with validated facts and bump its revision.
+
+        Missing fields use safe defaults (including sudo=False). The binding
+        is derived from the saved profile in this transaction. Optional bound
+        and revision fields are compare-and-save guards, never overrides.
+        Saving links reads only local records and never retrieves credentials.
+        """
+        key = _galera_key(profile_id)
+        clean = _galera_value(profile_id, value)
+        conn = self._transaction()
+        try:
+            kind, profile = self._record(conn, profile_id)
+            if kind != 'profile':
+                raise ValueError('No saved database connection has that profile ID.')
+            bound = self._galera_profile_bound(profile)
+            if 'bound' in value and value['bound'] != bound:
+                raise ValueError('This node access belongs to an earlier endpoint or group; link it again.')
+            old_kind, previous = self._record(conn, key)
+            if old_kind not in (None, GALERA_NODE_KIND):
+                raise ValueError('Record type does not match.')
+            revision = self._galera_revision(conn, key, previous)
+            if 'revision' in value and value['revision'] != revision:
+                raise ValueError('Node access changed; read it again before saving.')
+            ssh_id = clean['ssh_connection_id']
+            if ssh_id is not None:
+                ssh_kind, _ssh_record = self._record(conn, ssh_id)
+                if ssh_kind != 'ssh_connection':
+                    raise ValueError('No saved SSH connection has that ID.')
+            clean.update(bound=bound, revision=revision + 1)
+            self._write_galera_node(conn, key, clean)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return clean
+
+    def _remove_galera_node(self, conn, key):
+        """Remove node access inside the caller's transaction and retire its revision."""
+        kind, previous = self._record(conn, key)
+        if kind not in (None, GALERA_NODE_KIND):
+            raise ValueError('Record type does not match.')
+        revision = self._galera_revision(conn, key, previous)
+        if kind == GALERA_NODE_KIND:
+            revision += 1
+            conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, GALERA_NODE_KIND))
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))
+        return revision
+
+    def galera_node_delete(self, profile_id):
+        """Remove access and advance its durable revision, without a login."""
+        key = _galera_key(profile_id)
+        if not self.path.exists():
+            return {'deleted': True, 'revision': 0}
+        conn = self._transaction()
+        try:
+            revision = self._remove_galera_node(conn, key)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return {'deleted': True, 'revision': revision}
+
+    @staticmethod
+    def _galera_nodes_for_ssh(conn, ssh_connection_id):
+        result = []
+        for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (GALERA_NODE_KIND,)):
+            value = json.loads(payload)
+            if isinstance(value, dict) and value.get('ssh_connection_id') == ssh_connection_id:
+                profile_id = value.get('profile_id')
+                if key != _galera_key(profile_id):
+                    raise ValueError('The saved Galera node has an invalid profile binding.')
+                result.append((key, _galera_stored(profile_id, value)))
+        return result
+
+    def galera_nodes_by_ssh_connection(self, ssh_connection_id):
+        """All links to an SSH connection, including stale group bindings."""
+        from .ssh_connections import identifier
+        identifier(ssh_connection_id)
+        if not self.path.exists():
+            return []
+        with closing(self._connect()) as conn:
+            rows = self._galera_nodes_for_ssh(conn, ssh_connection_id)
+        return sorted((value for _key, value in rows), key=lambda value: value['profile_id'])
+
+    def _delete_ssh_connection(self, ssh_connection_id):
+        """Delete the SSH record and clear every Galera link in one commit."""
+        from .ssh_connections import identifier
+        identifier(ssh_connection_id)
+        if not self.path.exists():
+            return {'deleted': True}
+        conn = self._transaction()
+        try:
+            conn.execute("DELETE FROM records WHERE id=? AND kind='ssh_connection'", (ssh_connection_id,))
+            for key, value in self._galera_nodes_for_ssh(conn, ssh_connection_id):
+                value.update(ssh_connection_id=None, sudo=False,
+                             revision=self._galera_revision(conn, key, value) + 1)
+                self._write_galera_node(conn, key, value)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
         return {'deleted': True}
 
     # -- Application update checks (app_update.py) ----------------------------

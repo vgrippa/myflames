@@ -47,6 +47,9 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
   - [Server lifecycle: upgrade-check, dump, restore, clone](#server-lifecycle-upgrade-check-dump-restore-clone)
   - [Replication: status, skip, skip-loop](#replication-status-skip-skip-loop)
   - [Cluster: Galera, Percona XtraDB Cluster, InnoDB Cluster](#cluster-galera-percona-xtradb-cluster-innodb-cluster)
+    - [Galera peer read and configuration findings](#galera-peer-read-and-configuration-findings)
+    - [Galera health window endpoint](#galera-health-window-endpoint)
+    - [Galera recovery endpoints and host commands](#galera-recovery-endpoints-and-host-commands)
   - [ProxySQL](#proxysql)
   - [Readyset](#readyset)
   - [Users and roles: privileges, accounts](#users-and-roles-privileges-accounts)
@@ -8126,15 +8129,256 @@ The Cluster place and `myflames cluster` show the cluster the connected server b
 - Envelope: `schema_version, engine, server_version, version_comment, captured_at, uptime_s, performance_schema, available, message, grant_sql?, kind, server {hostname, port, report_host, server_uuid}, cluster {name, uuid, size, expected_size, expected_source, component, quorum, failures_tolerated, topology, provider}, status, status_why, local, members[] {key, name, address, host, port, uuid, state, state_source, role, version, local, status, status_why, metrics, label?, endpoint?, in_metadata?, instance_type?, communication_stack?, pxc_status?, segment?}, galera {..., wsrep_on, address_nodes, address_names_this_node, missing, incomplete}, group_replication, metadata {..., local_copy}, routers[] {id, name, product, address, version, last_check_in, last_check_in_age_s, last_check_in_utc, from_local_copy, ports}, findings[] {id, status, title, text, member?}, topology_tiers, connection_group, summary, statements, notes`. Members are sorted by name; `member.host` and `port` are separate (an IPv6 host is bracketed only in `address`).
 - Denied reads (`available: false`): when a Group Replication read of `performance_schema.replication_group_members` (`_read_group_replication`) or a Galera `SHOW GLOBAL STATUS` read (`_read_galera`, `_read_galera_off`) is denied, the report sets the additive field `grant_sql` (`string | null`). For a denied table read (`performance_schema.replication_group_members`), `_denied_read_grant_sql` uses the `CURRENT_USER()` value that `read_status` reads in its first client invocation together with the server variables (no extra login; when it was not read, or the account has no `@`, `grant_sql` is null) and builds `GRANT SELECT ON ...` through `privileges.grant_sql` using the server's `partial_revokes` matching rules and printable-ASCII allowlist (no backslash). Galera `SHOW GLOBAL STATUS` has no denied table schema, so `grant_sql` is `null`. Neither the backend nor the workspace ever derives an account, table or `GRANT` statement from error text; `ClusterPlace.tsx` (`deniedText`) shows only the one-sentence reason in `PrerequisiteGate` and renders `report.grant_sql` in the shared `Commands` block only when present.
 - Severity, one scale for every kind (CLI, JSON, MCP, the place, the sidebar, `--fail-on`): `ok` with quorum and every expected member present and healthy; `watch` while quorum holds but a member is missing (a Galera node not in the component, an InnoDB Cluster member MISSING or UNREACHABLE), in a transitional state (Donor/Desynced, Joiner, Joined, Joining, RECOVERING), or one more failure would lose the majority (`no_tolerance`, "Cannot survive another failure"); `problem` without quorum or outside a Primary component, for a member in ERROR, when the connected member is OFFLINE or in ERROR, or a Galera node that does not replicate (`wsrep_off`).
-- Members as this server sees them: on Galera only the connected node has a state (`wsrep_local_state_comment`); the others have `state: null`, status `unknown` and read In the component (state and queues are read on that node), never a guess. On PXC the other nodes' states come from `pxc_cluster_view`, shown in the node's own words (DONOR as Donor/Desynced, JOINER Joiner, JOINED Joined, PRIMARY Joining, NON-PRIMARY Non-Primary, SYNCED Synced; SYNCED is ok, the others watch, each with its own sentence) and the raw STATUS in `pxc_status`. Group Replication members carry MEMBER_STATE and MEMBER_ROLE; an UNREACHABLE member keeps the role of its status (`ps_information.cc` overrides only the state). A group instance in the metadata but not in the group is `MISSING` (as MySQL Shell calls it) unless the connected member is OFFLINE or in ERROR, which sees no group: then `cluster.size` is null (it lists only itself), the other instances read Not visible here with a reason that names the connected member, `metadata.local_copy` is `left_group` and each router's `from_local_copy` marks its check-in as this member's frozen copy. Galera port 0 in an incoming address (`wsrep_node_incoming_address` AUTO) is `port: null` and every surface shows the host alone, with one note (names in member order). When `mysql.wsrep_cluster_members` cannot be used, PXC's `pxc_cluster_view` rows are matched to the incoming addresses by `LOCAL_INDEX` (the same view order). This node keeps the key `node:<gcomm uuid>` and its UUID in Primary and non-Primary components.
+- Base-report members as this server sees them (the separate peer endpoint adds own-node readings in Group connections): on Galera only the connected node has a state (`wsrep_local_state_comment`); the others have `state: null`, status `unknown` and read In the component (state and queues are read on that node), never a guess. On PXC the other nodes' states come from `pxc_cluster_view`, shown in the node's own words (DONOR as Donor/Desynced, JOINER Joiner, JOINED Joined, PRIMARY Joining, NON-PRIMARY Non-Primary, SYNCED Synced; SYNCED is ok, the others watch, each with its own sentence) and the raw STATUS in `pxc_status`. Group Replication members carry MEMBER_STATE and MEMBER_ROLE; an UNREACHABLE member keeps the role of its status (`ps_information.cc` overrides only the state). A group instance in the metadata but not in the group is `MISSING` (as MySQL Shell calls it) unless the connected member is OFFLINE or in ERROR, which sees no group: then `cluster.size` is null (it lists only itself), the other instances read Not visible here with a reason that names the connected member, `metadata.local_copy` is `left_group` and each router's `from_local_copy` marks its check-in as this member's frozen copy. Galera port 0 in an incoming address (`wsrep_node_incoming_address` AUTO) is `port: null` and every surface shows the host alone, with one note (names in member order). When `mysql.wsrep_cluster_members` cannot be used, PXC's `pxc_cluster_view` rows are matched to the incoming addresses by `LOCAL_INDEX` (the same view order). This node keeps the key `node:<gcomm uuid>` and its UUID in Primary and non-Primary components.
 - Expected Galera size (`cluster.galera_membership`, shared with checks.wsrep): the distinct entries of `wsrep_cluster_address` (host and port), used only when this node is identified: named by one entry (by `wsrep_node_address` host and port when both carry a port, else by a host or name that matches only one entry, a short name matching an FQDN's first label and two different domains never matching: `@@hostname` and its first DNS label against FQDN entries, `report_host`, `wsrep_node_name`, `wsrep_node_incoming_address` when not AUTO, and the host of this node's own `wsrep_cluster_members` row or of `wsrep_incoming_addresses[wsrep_local_index]`), or proved absent (every entry is another member, or on this host with another port), which counts it once more. Otherwise `expected_size` is null and a note says the list is a lower bound; it never raises a watch. A component larger than the list (a partial seed list, an arbitrator) keeps its size alone with a note, never "3 of 2".
-- Completeness (`cluster.galera_incomplete`, shared with checks.wsrep): without `wsrep_cluster_status`, `wsrep_connected`, `wsrep_ready` or `wsrep_cluster_size`, with a size that is not a node count, or with `wsrep_flow_control_paused` outside 0 to 1, nothing is judged (no finding, no member verdict, nothing for `--fail-on`): `galera.incomplete` names them, a note says so and `status` is `unknown`.
+- Completeness (`cluster.galera_incomplete`, shared with checks.wsrep): without `wsrep_cluster_status`, `wsrep_connected`, `wsrep_ready` or `wsrep_cluster_size`, with a size that is not a node count, or with `wsrep_flow_control_paused` outside 0 to 1, status-based findings and member verdicts are withheld: `galera.incomplete` names them and a note explains why. Independently bound configuration findings can still determine the summary and `--fail-on`; otherwise `status` is `unknown`.
 - Findings (`watch` or `problem`): `non_primary` (problem; the text lists what still runs on both engines: SET, SHOW, SELECT without tables, reads of only information_schema or performance_schema tables, reads with wsrep_dirty_reads), `state_transfer` (watch: non-Primary while connected and Joining, which is how MariaDB reports a joiner), `wsrep_off` (problem), `not_connected`, `not_ready` (watch while joining, else problem), `local_state` (this node not Synced: Donor/Desynced and Joined watch, Initialized problem; with `wsrep_desync` ON the text says so and that it lasts until set OFF, otherwise it names a state transfer, FLUSH TABLES WITH READ LOCK, BACKUP STAGE BLOCK_DDL and RSU schema changes), `member_state` (another member not Synced or not ONLINE), `size_below_configured` (Galera: fewer nodes than the expected size above, naming the entries not in the component when they match the missing nodes one for one (`galera.missing`, drawn as dashed placeholders), else saying how many; InnoDB Cluster: fewer than the metadata), `no_tolerance` (Galera (size - 1) / 2 is 0 in a Primary component, equal `pc.weight` assumed and nothing computed when `wsrep_cluster_weight` differs from the size; Group Replication (members - UNREACHABLE) - (members / 2 + 1) is 0, null without quorum), `flow_control` (`wsrep_flow_control_paused` at or above 0.1, `FLOW_CONTROL_WATCH`; the fraction covers the time since the provider's statistics were reset, FLUSH GLOBAL STATUS from MariaDB 11.5.1, `cluster.reset_statement`), `cert_failures` (any `wsrep_local_cert_failures`, `CERT_FAILURES_TEXT`, the Full analysis's rule), `pxc_maint_mode`, `no_quorum` (members minus UNREACHABLE at most half, `member_info.cc`), `local_not_in_group`, `read_replica`, `version_mismatch`, `primary_count` (single-primary mode with no or several PRIMARY members, while the group has quorum). A finding's text never repeats the state word its title carries. `status` is the worst finding, `ok` when a member was judged and nothing was found, `unknown` otherwise. An `ok` report's `status_why` says what was measured (`_ok_text`): "the cluster has quorum" only when `cluster.quorum` is true; from a read replica, which is not a group member, quorum and `failures_tolerated` stay null and the sentence says they are not visible there (the CLI text adds "quorum and failures tolerated unknown (not a group member)"); otherwise that quorum could not be measured from this server. Router check-ins are shown with their age and UTC time (`check_in_text`, the same in the CLI, MCP and the workspace), never judged (MySQL Router writes them on the writable member every tenth metadata refresh by default, about every 5 s, never by default in a ClusterSet, or as `stats_updates_frequency` sets; the metadata schema's comment says hourly).
 - Text (`format_text`, also the MCP core digest): one line per member with the name once (an address equal to it is not repeated), "(this connection)" in words, the address as on every surface, and a state this server cannot read said in words; `wsrep_cluster_address` and named missing entries; flow control as a percent (`flow_percent`: one decimal, cut, "<0.1%"); the group size as "not visible from this member (N in the metadata)" when this member left the group.
 - API: `POST /api/live/cluster` (`_SERVER_VIEW_PATHS`, saved password filled on the server, query timeout 30 s) calls `read_status(conn, _identity=identity)`, `@grouped_read` `attach_topology_tiers(conn, report, ...)` (scoped to `connection_groups.members(profiles, current)` so only consenting saved connections in the same group are probed for upstream ProxySQL and Readyset tiers), `with_actions`, and `finish_read(workspace.store, report, connection, profiles, current, identity=identity)` to attach `connection_group` and record `topology_identity` for the connection in use. MCP: `cluster_status(profile, detail)` (saved profile only; `detail="core"` is `format_text` with the notes, `"full"` the report).
 - Workspace (`ClusterPlace.tsx`, `ClusterTopology.tsx`, `UpstreamTopologyTiers.tsx`, `TopologyTiers.tsx`, `CatalogActions.tsx`, `ConnectionGroupBar.tsx`, `clusterApi.ts`, `cluster.css`): a place of its own after Replication. It reads when opened on screen (`useOpenRead`, once per connection; Refresh reads again) and Server's Refresh all reads it too (`refreshTasks`, view id `cluster`, label Cluster). `ConnectionGroupBar` renders above `ClusterTopology` on the Topology tab and above the `kind: "none"` empty state when `report.connection_group` is present, re-reading `/api/live/cluster` when the group changes. `ClusterTopology` renders `report.topology_tiers` above the ClusterSet/group diagram via `UpstreamTopologyTiers.tsx` on the shared `TopologyTiers.tsx` tier module (`ProxySQL routing tier` and `Readyset cache tier` labelled rows with `Open ProxySQL` / `Open Readyset` jumps, Cluster card anatomy, `Use <connection>` only when the backend set `profile_id` under group consent, vertical stem links with accessible label plates beside the line; ProxySQL cards show `"Matched by address"` from `evidence: "mysql_servers"` when no QueryPilot rules exist, and read `"Not read"` with an `"unread"` link because this view reads only the database tier; Readyset tier items carry `database_connection` and `replication_error`, marking `"problem"` with detached cards, broken stems, and `"error"` links (`"Replication error or upstream unreachable · query fallback"`) when `replication_error` is true, `database_connection` is `"Unreachable"`, `status` contains `"unavail"`, or `replication_status` is `"Error"`, `"watch"` with `"stopped"` links (`"Replication stopped · query fallback"` / `"Replication disabled · query fallback"`) on `"Stopped"` or `"Disabled"`, `"running"` (`"CDC binlog stream & query fallback"`) only when every Readyset tier reports `"Running"` without a problem, and `"unread"` (`"Replication not read · query fallback"`) when unreported or `"Unknown"`). Toolbar with Refresh, the ⓘ (the severity scale, and that changes ask first and are audited) and the Segmented sections Topology, Members (Nodes on Galera and PXC) and, for InnoDB Cluster, Routers, which stay in the title row while they fit; the summary line (its OK has the same shape and word as Watch and Problem, and stays beside the text at 720 px); when the status is not OK the findings come first, one compact line each (the state's shape and word, the title in foreground text with only the member name linked, the reason on demand stacked under it; Details stay open by the finding's identity, `findingKeys`: its id and member, never its position, and `Findings` remounts per connection, so nothing opens on another finding after a refresh or on another cluster), then four tiles (Component or Quorum with failures tolerated, watch when it tolerates 0 and problem without quorum, "Not visible" with "Failures tolerated unknown" and the reason in its title on a read replica or a member out of the group; Nodes "3 in component · 1 inspected here" or Members "2 of 3 ONLINE", "Not visible" with "3 in metadata" when this member left the group or on a read replica, with the worst member's tone; This node or This member with the role as a hint; Flow control paused or Mode). Cards, the Members table, the inspector and findings share the status dot plus a word (`ClusterMark`); navigation uses a compact `NavMarker` with a neutral count or the state in its tooltip and accessible name. Topology uses a dimensional presentation: member cards (role badge, name, the address when it differs from the name, engine and version (PXC as "PXC 8.4.11-11.1", the full name on hover; nothing for another Galera node), the state, queues or flow control as text, and last the "This connection" chip, so every card's lines line up) on stems to one group line labelled with the component or the group mode, quorum and failures tolerated; a configured Galera node not in the component as a dashed placeholder; read replicas below the group on dashed neutral links ("Read replicas · asynchronous, not group members"); routers under them. A member that is UNREACHABLE, MISSING, OFFLINE, in ERROR or judged a problem has a dashed edge in its tone, a cut stem and its shape; a watch member has a heavier left edge. Only reported healthy membership may animate, and stops under the reduced-motion setting. At a view under 640 px the cards wrap in a grid inside a frame that stands for the group (dashed without quorum), and the tiles are shorter, so the first tab's content starts above the fold at 720×520. Members (`cluster.members` on Group Replication and InnoDB Cluster, `cluster.nodes` on Galera and PXC, whose columns differ; the name column starting at 150 px so nine columns fit at 1440 px) and Routers (`cluster.routers`) are DataTables, each its own instance (`key`) with its own column layout: the shell owns one record of layouts by table id (`main.tsx` `columnLayouts` through `useColumnStore`, given to Server as `columns`/`onColumns` and to the Cluster place through `ColumnStoreContext`) and saves it as `slow.columns_v1` (`TABLE_IDS` in `session.ts`), so a layout survives Topology, a restart and Server not being mounted; the inspector shows a member's state and where it was read (and the raw `pxc_cluster_view` STATUS), its counters (flow control as a percent and its fraction), and this node's Galera settings, or a router's ports and check-in (age and UTC, and a note when it is this member's frozen copy). Terms carry short glossary tooltips (Primary component, flow control, failures tolerated, queues, router ports). A report of another connection (`otherConnection`), or the last report after a failed read of this one, by the place's Refresh or by Refresh all (the shell keeps the failure with the report it failed over, `ClusterFailure`, until a read through either path succeeds; `is-stale`, with "Last read 14:40 (5 min ago)"), stays greyed and marks its member "Read here" (title: where and when it was read), never "This connection"; a failed read shows one short sentence (`failureText`: connection refused, lost, timed out, access denied), never the client's dump, and without a report a "Could not read the cluster" state with Retry instead of the first-run Load. The shell derives the sidebar item from the shared report of the connection in use (`clusterNav`): nothing before the first read; `NavMarker compact` with a status dot and neutral count for problem members, and the state word in the tooltip and accessible name; for `kind: "none"` the item gets `is-muted` (faint text and icon), `data-muted`, the tooltip and hidden text "This connection is not part of a cluster", stays focusable and clickable, and keeps the disabled look while open (a neutral gray fill, never the accent). The palette lists Cluster among the places. Browser suite `apps/workspace/test/cluster.mjs` (reports from `apps/workspace/test/cluster-fixtures.py`).
 - Tests: `test/test_cluster.py` replays `test/fixtures/cluster/cluster-*.json` (live recordings: healthy, donor, a node down, an isolated node, a member with Group Replication stopped read from the primary and from itself, an UNREACHABLE member; the recorded `v2_routers` answers carry the `UNIX_TIMESTAMP` column derived from the recorded check-in, the lab servers running in UTC) plus states derived from them (another PXC node Joiner or Joining, the address list as IPs, IP:port, FQDNs, one seed or a DNS service name, two nodes, wsrep_on OFF, a joiner, Galera Cluster for MySQL) and synthetic servers (a read replica connected to, an IPv6 group) in `test/_cluster_fixtures.py`, and checks the schema, read-only SQL, the CLI exit codes, the API and the MCP tool; `test/test_report.py` checks that checks.wsrep and the Cluster place give the same status on the Galera and PXC recordings.
 - ClusterSet zoom map and forms (`ClusterSetMap.tsx`, `ClusterSetActionForm.tsx`, `ShellOutput.tsx`, `ActionReview.tsx`, `ClusterPlace.tsx`, `main.tsx`): when `report.available && report.kind === "innodb_cluster"` and `report.clusterset` is present, `ClusterPlace` opens at the ClusterSet level (`zoom === null`) and leads with the ClusterSet (`showClusterSummary` hides single-cluster `SummaryLine`, `identityText`, `Findings` and `clusterTiles` at the set level), displaying `ConnectionGroupBar`, `Changes · the ClusterSet` (`mergeRemoveChoices` collapsing `remove_cluster:<name>` and `remove_cluster_keep:<name>` into `remove_cluster_choice:<name>`; `gateUngroupedRoutes` disabling actions routed to another saved connection and peer-dependent ClusterSet changes outside a Group connection, even when `target.self` is true; `readBlock` vs `changeBlock` permitting `check_clusterset` on Read-only connections), and `ClusterSetMap`. `ClusterSetMap` renders the set status line (`Healthy`, `Available`, `Unavailable`, `Unknown`, `Details`, `metadata_read_on`, `from_local_copy` note), per-cluster cards (role word with `Invalidated` taking precedence, name, plain-word status alongside the MySQL Shell `globalStatus` term only when the observed SQL facts establish it: **OK**/`OK` for a primary cluster, **Not checked** (no Shell term or green status for an SQL-only replica read, which does not check GTID consistency), **Misconfigured**/`OK_MISCONFIGURED`, **Connecting** (no Shell term), **Not replicating**/`OK_NOT_REPLICATING` when stopped or errored and `OK_MISCONFIGURED` when channel missing (no Shell term when ambiguous), **Writes fenced**/`OK_FENCED_WRITES` (omitting Shell term if primary channel is also misconfigured), **Not OK**/`NOT_OK` (omitting Shell term when primary has quorum, ONLINE primary and `super_read_only` ON without confirmed fencing), **Invalidated**/`INVALIDATED`, **Not read** (no Shell term: a missing workspace route does not establish Shell `UNKNOWN`); member count and primary when read; provenance `This connection`, `Read through <member>`, `Metadata only`, or `read_error`; `Details` toggle; **Open** button), `clusterset_replication` arrows (`setLinkText`: showing `missing` or `misconfigured` and never drawing broken or misconfigured links green), and plain stored Router / routing lists (`routingTargetLabel` resolving stored `target_cluster` Group Replication UUIDs to cluster names via unique `clusters[].uuid` matches). Clicking **Open**, double-clicking, or pressing `Enter` or `Space` on a focused card switches to the `topology` tab and zooms in (`clusterset-zoom` 200 ms animation, disabled under `prefers-reduced-motion`): local cluster zooms immediately; another cluster with a verified `route` calls `onZoomCluster(route.profile_id)` (`chooseMember("cluster", id)` in `main.tsx`), reads that saved group member (`Reading <cluster> through <profile>…` while pending, `Using <server> from group <group>.` in the top bar); an unrouted cluster shows `Metadata only` (or `read_error`), metadata instances, every action disabled, and `Use <connection>` or `Add a saved connection for a <cluster> member to this group.` with **Edit group…**. Breadcrumb `.clusterset-breadcrumb` shows `ClusterSet <name> › <cluster>` and **Zoom out** (`shortcut("↑")`: `⌘↑` on macOS, `Ctrl+↑` elsewhere; ignored while a modal dialog or text input/select/contentEditable is active), switching back to the `topology` tab and restoring `.cluster-view .view-main` scrollTop and focus on the cluster card; a fresh available report that no longer records the ClusterSet (after dissolve or removal) clears zoom navigation automatically. `Changes · the whole cluster` renders only outside a ClusterSet or inside a non-metadata, non-pending zoomed cluster. `ClusterSetActionForm` provides pre-review sheets for `remove_cluster_choice` (both removal choices with `WhyDisabled` on disabled choices, plus a **Force** checkbox shown only when `c.read === "failed"`, while `remove_cluster_keep` stays disabled when unreachable), `create_replica_cluster` (saved group target select, `CLUSTER_NAME` validated name with `suggestClusterName`, explicit `clone` or `incremental`), `set_routing_option` (`ROUTING_VALUES`: `target_cluster` mapping stored Group Replication UUIDs back to cluster names via `clusters[].uuid` or starting empty with an unmapped hint so raw UUIDs are never sent, `invalidated_cluster_policy`, `stats_updates_frequency`, `use_replica_primary_as_rw`, `read_only_targets`, filtered by catalog option gates; `tags` and `guideline` stay in MySQL Shell), `PromoteForm` (switchover/failover, shown only when another non-invalidated replica has `c.read === "failed"`, to select `invalidateReplicaClusters`), and `DissolveForm` (shown only when any cluster has `c.read === "failed"`, to select `force: true`).
+
+#### Galera peer read and configuration findings
+
+`POST /api/live/cluster/peers` accepts `{connection}` and returns
+`galera-peers-1.0` (`myflames/galera_peers.py`). It is a workspace-only,
+read-only, cancellable single-flight endpoint, separate from the base Cluster
+report and from `_SERVER_VIEW_PATHS`. It requires an unchanged saved active
+profile in a non-empty Group connection. Group membership, endpoint fields
+and group generation are checked before secrets and before every login.
+Changed consent refuses or discards the affected answer. Nothing in this
+read writes topology identity records or grants consent from a server address.
+
+A group may contain at most 16 saved members. The active route is read through
+the request connection; up to 15 other saved routes are opened once each,
+with four workers, a 30 s query/connect limit and a shared 120 s peer-read
+budget. A queued route needs a complete 30 s window to start. Peers require
+a saved password; the active route can use its typed password. Every read
+trigger starts fresh, without the topology probe cache. Identity, variables
+and status share a framed evidence packet with reconnect disabled. This
+binds a backend, not a transactional snapshot of changing status.
+
+The endpoint builds its own bound Galera/PXC Cluster report from the active
+connection. An unavailable report or unbound identity returns
+`{schema, available: false, message}`. A successful envelope is
+`{schema, available: true, kind, active_profile_id, read_at, peers, findings, notes}`.
+Rows remain in saved group order with `profile_id, profile_name, member_key,
+member_name, node_uuid, duplicate_of, outcome, message, state, cluster_status,
+last_committed, metrics, version, provider_version, desync, read_at, behind,
+incomplete, findings, notes`. `outcome` distinguishes `skipped_active`,
+`read`, `no_password`, `failed`, `mismatch`, `not_galera`, `outside_view`,
+`unproved_membership`, `unproved` and `duplicate_of`. The active sample is
+`skipped_active`, meaning it reused the request connection, not stale data.
+
+Only a valid proved gcomm UUID maps a row onto a current component member.
+Duplicate routes do not become extra nodes or claim another member key.
+Incomplete or unproved samples do not receive a healthy verdict. Sequence
+positions are comparable only within a valid shared local state history.
+Cross-node findings cover conflicting observations of one UUID, Primary
+nodes with different histories, membership changing during the read,
+different server or provider versions, and multiple Donor/Desynced nodes.
+Per-node findings use Cluster's own rules. `ClusterPlace.tsx` uses these rows
+for Nodes, cards, the inspector and the group summary, retaining reasons for
+unread nodes. A single connection retains the base report's local-only view.
+
+Triggers are Cluster first opening on screen for a connection, its own
+Refresh or Retry, and once after a **completed** `desync_node`, `resync_node`
+or `bootstrap_pc`. Refused, failed, unknown and partial actions do not start
+a peer read. Server's Refresh all updates the base report but never starts
+this endpoint. A connection change discards in-flight results.
+
+`galera_checks.config_findings(engine, product, version, variables,
+tables=None, status=None)` returns `{findings, notes}`. Findings add the
+`setting` name to Cluster's `{id, status, title, text}` shape. The bound
+Cluster read appends configuration findings from its variables without a
+table scan. Rules judge MariaDB `wsrep_on` OFF with a connected provider,
+`wsrep_sst_method` rsync/rsync_wan donor blocking, PXC `pxc_strict_mode`
+DISABLED/PERMISSIVE, unsafe `innodb_autoinc_lock_mode` with parallel appliers
+or PXC strict checks, and global `binlog_format` other than ROW. Informational
+notes cover applier count, MariaDB `wsrep_mode` without REQUIRED_PRIMARY_KEY,
+MASTER strict mode and unread settings. Missing facts withhold judgment.
+`server_checks._galera_config` uses the same rules for the Full analysis's
+`galera_config` check and names settings in its evidence. Both callers pass
+no table inventory: non-InnoDB and missing-primary-key table checks are not
+judged here. Runtime global values are observed defaults, not proof of each
+existing session's settings or of valid startup configuration.
+
+#### Galera health window endpoint
+
+`POST /api/live/cluster/window` accepts `{connection, interval_s?}` and returns
+`galera-window-1.0` (`myflames/galera_window.py`). A missing, boolean or
+non-integer interval defaults to 5 s; integer values clamp to 1–60 s. It is
+a read-only, cancellable single-flight endpoint, separate from Refresh all.
+It samples the connected node only, including on a single or unsaved
+connection. Group requests still validate current group consent before
+secrets and login; it never opens peers.
+
+Two `SHOW GLOBAL STATUS` samples include wsrep counters and uptime, bound
+to the same server identity and valid `wsrep_gcomm_uuid`. No provider or no
+identity proof returns `{schema, available: false, message}`. Transport,
+authentication, timeout and privilege errors retain their own plain reason.
+The successful envelope has `schema, available, interval_s, rates, now,
+since_reset, ist, latency, delayed, findings, notes, supersedes`.
+`interval_s` is measured elapsed time. `rates` carries deltas and per-second
+rates for commits, replicated/received write sets and bytes, conflicts,
+replays, last committed position and flow-control counters. `now` holds
+second-sample queues, pause flags, thread counts, open transactions,
+last committed position and uptime. Restarts, resets, changed histories,
+missing or invalid counters leave affected measurements unknown.
+
+Flow-control paused time is the delta of `wsrep_flow_control_paused_ns`
+divided by elapsed nanoseconds. Rules of thumb are watch at 10% and problem
+at 50% of the window; the provider defines no severity threshold. Conflict
+findings watch any certification failure or brute-force abort, and become
+problem at at least one per second with at least five events. Receive queue
+growth and retained EVS delay evidence have separate findings. EVS latency
+uses the provider's own statistics period; delayed peers are retained
+evidence, not proof of a current delay. `since_reset` remains labelled as
+context rather than a measurement of this window.
+
+`ist` estimates this node's write-set cache coverage as a donor. It uses
+last committed minus lowest cached position, subtracts GCS's safety gap
+`min(range >> 7, 1 << 20)`, and divides the remaining range by the measured
+applied rate. Empty caches, unknown counters or no applied writes give no
+duration. Eviction is by bytes; changing write sizes, donor availability,
+history, protocol and transfer progress can invalidate the estimate. It
+never guarantees incremental state transfer.
+
+The server sets `supersedes` only for judgments it computed: `flow_control`
+requires a valid paused-nanosecond delta and rate; `cert_failures` requires
+both certification-failure and brute-force-abort deltas. The workspace
+replaces only those older findings and retains other since-start judgments.
+On Cluster open and its own Refresh/Retry, the connected node's window runs
+once after the base report. It never runs on a timer, after an action or
+because Server's Refresh all replaced the report.
+
+#### Galera recovery endpoints and host commands
+
+`myflames/cluster_recovery.py` serves the authenticated POST family
+`/api/live/cluster/recovery/`. All endpoints require a saved **Group
+connection** and current consent; none is a CLI command or MCP tool.
+The advisor is reached through **Recovery advisor…** or, after a failed
+Cluster read, **Recover a stopped cluster…**. Without a group, the UI explains
+that recovery compares every node; evidence command guidance does not enable
+a recovery session. Response envelopes use `galera-recovery-1.0`.
+
+| Suffix | Request fields | Result |
+| --- | --- | --- |
+| `node` | `connection, profile_id, ssh_connection_id, sftp_state_dir, sudo` | Saved Node access record under `node`; no SQL or host command |
+| `collect` | `connection`, optional `session` | New or refreshed recovery report |
+| `evidence` | `session, node, kind`; exactly `text` for pastes or `facts` for installation evidence | Updated recovery report |
+| `commands` | `session, node` | Server-built command rows, with an identified recovery paste envelope |
+| `review` | `session, node, row_id` | One-use `token`, exact `command`/`argv`, SSH target, trusted host fingerprint, run account, typed node name, warnings and progress id |
+| `run` | `session, node, row_id, token, typed` | `status`/`outcome`, audit/progress ids, bounded result and updated report |
+| `cancel` | `session, node` | `cancelled` flag for that session's run |
+
+Reports carry `schema, session, expires_in, group_name, collected_at, mode,
+inventory_complete, acknowledged, nodes, plan`. Sessions expire 600 s after
+collection, with at most 64 retained sessions; recovery paste attempts expire
+in 1,800 s. Nodes name database and SSH access independently and carry typed
+`evidence`, installation facts/provenance, limits, revision, verdict and needs.
+Position and view sequence numbers are decimal text. The plan chooses
+`refuse`, `bootstrap` or `restart_all`, with a recommendation, reasons and
+any acknowledgement. Node verdicts include `unknown`, `primary`,
+`other_history`, `most_advanced` and `behind`. Internal ranking snapshots,
+passwords and raw provider options are not serialized.
+
+Node access is set only in Cluster, not the Connections form. A `galera_node`
+record links one saved database profile to a saved SSH connection and an
+optional absolute `sftp_state_dir` override for the provider directory as
+seen over SSH. `sudo` is false by default and opts into `sudo -n --` only;
+there is no sudo password or `-S`. Every edit bumps `revision`; changed
+profile endpoints, group or group generation invalidate its binding. SSH
+connection deletion clears its links. Collection may read SQL even while
+the active node is down. It makes a separate SFTP phase for saved nodes that
+did not answer SQL, with at most 15 SFTP logins and four workers. Up to 16
+advertised unsaved component members can be listed without opening their
+addresses; they stay unread until a consenting saved route is supplied.
+
+Provider files are `grastate.dat` and `gvwstate.dat` under the effective
+`wsrep_data_home_dir` / provider `base_dir`, not an assumed datadir. SFTP
+reads only regular, unchanged UTF-8 files of at most 65,536 bytes. A missing
+saved view after clean shutdown is distinct from an unreadable file.
+Permission denial names the path: `The SSH user cannot read <path> (permission
+denied). Add it to the group that owns the data directory, often mysql, then
+read again.` SFTP never falls back to sudo. No remote host status command
+proves stopped state in this release; the user explicitly marks it stopped.
+A failed SQL login alone cannot establish that it stopped.
+
+Evidence `kind` is `grastate_paste`, `gvwstate_paste`, `recovery_paste`,
+`stopped`, `install`, `still_off`, `inventory_complete` or `ack`. Pasted text
+is bounded to 1 MiB. Recovery output must come from the command row's
+identified complete attempt, with its output envelope and verified zero exit
+status. A shared error-log fragment cannot prove a recovered position.
+Re-collection preserves a recovered position only while the node remains
+explicitly stopped, its saved access revision agrees, SQL still cannot read
+it and a fresh SFTP read confirms the same original saved state. A new SQL
+answer or changed files removes that authority. Every collect clears the
+inventory-complete confirmation and acknowledgement.
+
+Ranking requires every node, including unreachable nodes, a known running
+state, reconciled current SQL or saved/recovered position, common non-nil
+history, compatible saved views, and explicit OFF values for `pc.ignore_sb`
+and `pc.ignore_quorum`. Any Primary, another history, unknown evidence,
+invalid local state, or positive receive queue refuses. Highest exact seqno
+wins; ties prefer `safe_to_bootstrap: 1`, then node name. A complete saved
+Primary view with every node stopped and `pc.recovery` enabled advises normal
+starts on every node before a new bootstrap. A safe flag cannot outweigh a
+more advanced node. A selected stopped node with `safe_to_bootstrap: 0` needs
+a manual edit to that file and a new read; the app does not edit it.
+
+Bootstrap additionally requires acknowledging: `Confirm that no node or
+partition was bootstrapped separately and both quorum overrides, pc.ignore_sb
+and pc.ignore_quorum, remained OFF on every node since all nodes last shared
+a Primary view.` Matching UUIDs alone cannot exclude divergent writes from
+separate bootstraps or overrides. Evidence changes invalidate the acknowledgement.
+
+The default UI preference `galera_host_commands` is `show` (**Show commands**);
+`ssh_after_review` selects **Run over SSH after review** under **Settings >
+Clusters > Host commands**. Remembering the choice remembers only the mode.
+Show commands copies the recovery invocation with its paste envelope, not an
+extra bare recovery invocation. Every host write still requires typed review.
+Unknown installation facts withhold commands. Direct recovery needs the exact
+defaults selection, account, datadir, provider directory and native stderr
+capture. Service starts require the exact normal unit and non-bootstrap
+configuration on every node. PXC systemd starts also need independently
+checked pre-start/recovery helper targets. Packaged bootstrap requires verified
+matching bootstrap helpers; PXC requires a disabled `mysql@bootstrap.service`
+and its conditional transition back to the normal unit. Foreground starts,
+manual edits, read-only host checks and SQL rows never run over SSH.
+
+Run mode requires a proved SQL communication UUID from this node, trusted
+host key, unchanged SSH transport, group consent, effective write policy,
+Node access revision, installation, evidence, recommendation and any required
+acknowledgement. The one-use review token binds all of these and the exact
+server-built argv; callers never send command text or argv to execute.
+Recovery is runnable only as the installation's server account or with its
+explicit sudo opt-in. Host proof re-reads provider files and matches the saved
+view's `my_uuid` to the last proved communication UUID. A missing saved view
+allows the named warning `Host identity not proved: grastate UUID only. Type
+the node name to continue.` A mismatched or unreadable view refuses.
+Bootstrap/start re-collect and compare evidence before sending; recovery
+checks that the node is still stopped. Final checks run again after secret
+and host-trust reads and immediately before spawn.
+
+Only allowlisted argv programs `mysqld`, `mariadbd`, `systemctl` and
+`galera_new_cluster` may run, optionally prefixed with `sudo -n --`. Elements
+are 1–4,096 shell-neutral characters matching the module's `RUNNABLE` pattern;
+no leading `=` is accepted. Each run has a 900 s ceiling and at most 1 MiB
+sanitized retained output. One command per session/node may run, with a
+cross-process pending audit claim before spawn. Audit records the reviewed
+command, target and outcome. Timeout, cancellation, disconnect, truncated
+output or any post-spawn failure leaves outcome unknown and invalidates
+stale recovery authority. A post-spawn local exception returns HTTP 500 with
+`status: unknown`, audit id and progress id. Only a proven pre-spawn refusal
+can say nothing ran. Run mode still needs live proof on systemd hosts.
+
+Galera JSON schemas:
+
+- [galera-peers-1.0.json](schemas/galera-peers-1.0.json)
+- [galera-window-1.0.json](schemas/galera-window-1.0.json)
+- [galera-recovery-1.0.json](schemas/galera-recovery-1.0.json)
 
 #### Cluster changes
 
@@ -8148,7 +8392,8 @@ ids and labels as eligibility changes:
 - Group Replication: overview `switch_to_single_primary`, `switch_to_multi_primary`; each member `switchover`, `stop_member`, `start_member`.
 - InnoDB Cluster: the same two overview actions, plus the `clusterset`-scope families below; each member keeps `switchover`, `stop_member`, `start_member`, `rejoin_instance`. Read replicas keep their disabled member actions. Every ClusterSet family remains listed, with a disabled bare id when there is no qualifying target.
 - MariaDB Galera: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`.
-- PXC, Galera for MySQL, and servers outside a cluster: no actions.
+- PXC: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`.
+- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` stay listed disabled, with `Not checked against Galera Cluster for MySQL 8 sources yet.` No actions on servers outside a cluster.
 
 Each `cluster-action-1.1` entry has `schema_version, id, label, scope, kind,
 via, danger, description, member_key, member_name, member_uuid, cluster_name,
@@ -8234,8 +8479,9 @@ actions default to the active member.
 For a Group connection's remote Galera node, both `desync_node` and
 `resync_node` remain eligible when their route is available, with the note
 "Review checks wsrep_desync and the state on this node's own connection."
-The active node's desync or donor state cannot judge a peer. Review must
-open that node's saved connection and evaluate its own `wsrep_desync` and
+Remote PXC maintenance actions likewise say "Review checks pxc_maint_mode
+on this node's own connection." The active node's state cannot judge a peer.
+Review opens that node's saved connection and evaluates its own settings and
 local state; planning from a remote row in the active node's report refuses.
 
 `POST /api/live/cluster/plan` and `/api/live/cluster/action` accept the optional
@@ -8334,7 +8580,9 @@ recorded with the tables, separate from fixture or live-test evidence.
 | `desync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `resync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `bootstrap_pc`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_provider_options` | `myflames/cluster.py:3635`; `myflames/dbops.py:3294` |
-| All actions | PXC / Galera for MySQL | No actions offered; no privilege list inferred | `myflames/cluster.py:4774` (MySQL kinds); `myflames/cluster.py:4783` (MariaDB-only Galera branch) |
+| `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`, SQL | PXC 8.0 and 8.4 | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_action_privileges`; `myflames/dbops.py` variable requirements |
+| Same five actions, SQL | PXC 5.7 | `SUPER` | Same variable requirements; server-side checks only for Galera 3 |
+| All listed Galera actions | Galera Cluster for MySQL | Disabled; no privilege list inferred | `myflames/cluster.py` `_evaluate_action` |
 
 For the three Shell topology actions, the global list is cumulative by
 **server** version, with `WITH GRANT OPTION` for every required privilege:
@@ -8484,9 +8732,55 @@ actions" comment in `cluster.py`:
 | `stop_member` Stop Group Replication… | `STOP GROUP_REPLICATION;` | the connected member (or in a Group connection a member with a confirmed saved connection in the group), ONLINE, RECOVERING or ERROR | when it is the primary or the last ONLINE member (`target.profile_name` on a routed Group member plan) |
 | `start_member` Start Group Replication… | `START GROUP_REPLICATION;` | the connected member (or in a Group connection a member with a confirmed saved connection in the group), OFFLINE, and `@@global.group_replication_bootstrap_group` OFF (read in preflight and again at plan and send time; ON or unreadable refuses); ERROR requires stopping Group Replication first | no |
 | `switch_to_multi_primary`, `switch_to_single_primary` | `SELECT group_replication_switch_to_multi_primary_mode();` / `..._single_primary_mode();` | plain Group Replication (InnoDB Cluster uses MySQL Shell below), from the connected member, group ready as for switchover; the other mode is active; multi-primary is disabled while `group_replication_preemptive_garbage_collection` is ON (read in preflight when present, absent variables tolerated) | the connected member's name |
-| `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera, the connected node (or in a Group connection a node with a confirmed saved connection in the group), `wsrep_on` ON, `wsrep_desync` OFF and Synced | no |
-| `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera, the connected node (or in a Group connection a node with a confirmed saved connection in the group), `wsrep_desync` ON | no |
-| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` | MariaDB Galera, the connected node (or in a Group connection a node with a confirmed saved connection in the group), `wsrep_on` ON, component `non-Primary`, `wsrep_connected` ON, not joining; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed Group member plan) |
+| `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera or PXC, the connected node (or in a Group connection a node with a confirmed saved connection in the group), `wsrep_desync` OFF and Synced, and on MariaDB global `wsrep_on` ON | no |
+| `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera or PXC, the connected node (or in a Group connection a node with a confirmed saved connection in the group), `wsrep_desync` ON | no |
+| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (on MariaDB when the bound read exposes `wsrep_provider_pc_bootstrap`: `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`) | MariaDB Galera or PXC, the connected node (or in a Group connection a node with a confirmed saved connection in the group), component `non-Primary`, `wsrep_connected` ON, not joining, and on MariaDB global `wsrep_on` ON; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed Group member plan) |
+| `maint_on` Start maintenance… | `SET GLOBAL pxc_maint_mode = 'MAINTENANCE';` | PXC, local or confirmed saved group route, current mode DISABLED, readable nonnegative `pxc_maint_transition_period` at most 600 s | no |
+| `maint_off` End maintenance… | `SET GLOBAL pxc_maint_mode = 'DISABLED';` | PXC, local or confirmed saved group route, current mode MAINTENANCE | no |
+
+Desync leaves the node receiving and applying writes, outside flow control;
+reads can be stale. A proxy that routes by state can remove Donor/Desynced
+nodes from traffic (observed with ProxySQL's Galera monitor on 3.0.11).
+Resync returns after requesting to rejoin flow control. The node can show
+Joined until its receive queue reaches the flow-control lower limit, then
+Synced. A state transfer or backup holding another desync can keep it
+Donor/Desynced. A returned statement does not prove Synced.
+
+PXC maintenance is a status signal. A ProxySQL monitoring through
+`mysql_galera_hostgroups` stops new traffic when `pxc_maint_mode` is not
+DISABLED; this does not prove existing work drained. Entering maintenance
+sets the value, then sleeps for `pxc_maint_transition_period`. The review
+binds the period and sends with a timeout of period plus 30 s. Periods over
+600 s refuse with `Lower it to 600 or less, then Refresh.` SHUTDOWN is never
+offered or changed. Under ENFORCING/MASTER, PXC 8.0/8.4 can force MAINTENANCE
+for mixed major versions and refuse End maintenance until they agree; PXC
+then restores DISABLED itself. After a typed send timeout, a bound readback
+can confirm the mode; an unread or mismatched follow-up leaves the outcome
+unknown. Any Galera action whose follow-up cannot be bound to the reviewed
+node remains unknown rather than reporting a confirmed success.
+
+On MariaDB 11.0.1+ the `wsrep_provider` plugin makes `wsrep_provider_options`
+read-only and registers each provider option as its own variable. When the
+bound variable read exposes `wsrep_provider_pc_bootstrap` (its presence is the
+signal, never its ON/OFF value), Bootstrap and the Recovery advisor's SQL row
+send `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`; otherwise they send
+`SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (PXC always the
+latter). `expect.bootstrap_variable` binds the chosen variable, so a server
+whose capability changed needs another review. In a Group connection, `bootstrap_guard`
+compares peers during planning and again at execution, binding
+`expect.peer_positions`. The comparison uses exact integer sequence numbers,
+serialized as decimal text, within a non-nil shared local state history.
+It refuses a peer ahead, another history, any reported Primary (even on an
+unproved or duplicate route), or a positive `wsrep_local_recv_queue` on this
+node or any compared node. Only `read` and `skipped_active` rows supply
+positions. Unread nodes, unknown positions and component members without a
+saved route are warnings. The review shows how many known nodes were
+compared and warns that nodes outside this component without a saved
+connection here were not checked. Outside a Group connection, it warns that
+other nodes were not compared. Peers never select the write target.
+
+The Galera-side action behavior was checked against Galera 4.x. PXC 5.7
+uses Galera 3 and its actions are checked on the server side only.
 
 MySQL Shell actions stay in the catalog when `mysqlsh` is missing, too old,
 or the connection uses SSH; each condition has its own reason and fix.
@@ -8919,10 +9213,12 @@ the current verifier does not inventory these UDFs. Even with genuine
 `unknown or partial`. A matching server error number or input line alone
 cannot establish an internal precondition stage.
 
-Never use "GCache" wording. There are no catalog actions for `SET GLOBAL
-wsrep_on` (sessions opened later stop replicating their writes), PXC, Galera
-for MySQL, or direct SQL mode switches on InnoDB Cluster. Start remains visible
-but disabled on an ERROR member because the plugin still runs.
+Use "write-set cache" in user-facing text. There are no catalog actions for
+`SET GLOBAL wsrep_on` (sessions opened later stop replicating their writes)
+or direct SQL mode switches on InnoDB Cluster. Galera Cluster for MySQL
+actions remain listed disabled until checked against Codership 8.x sources.
+Start remains visible but disabled on an ERROR Group Replication member
+because the plugin still runs.
 
 `expect` binds the server identity (engine, version, `server`), kind, member
 and connected member (key, UUID, name, role, state), component, quorum,
@@ -10103,6 +10399,16 @@ fixture page, `COMPARE_SHOTS` keeps screenshots), with
 export functions.
 
 ### Topology: Group connection reads and rolling changes
+
+Galera's Cluster place uses this same saved-group consent boundary for its
+[peer read](#galera-peer-read-and-configuration-findings) and
+[Recovery advisor](#galera-recovery-endpoints-and-host-commands). These have
+separate endpoints and schemas: `galera-peers-1.0`, `galera-window-1.0` and
+`galera-recovery-1.0` (files listed under the recovery contract). Opening
+Topology or refreshing all Server views does not start Cluster's peer read
+or health window. Recovery is Group-only. The health window reads only the
+connected node; it is not a per-node group sample. Node access stores SSH
+links per saved member without expanding group consent to discovered hosts.
 
 Whole-group read-only topology inspection (`map`, `members`, `parameters`,
 `accounts`, `plugins`) and sequential rolling global parameter changes over
@@ -11974,6 +12280,46 @@ KNN plans are identified separately in `test/fixtures/villagesql/SYNTHETIC.md`.
 
 **ClusterSet lab** (`scripts/clusterset-matrix.sh`, MySQL 8.4 by default). MySQL 8.0 runs with `MYSQL_IMAGE=mysql:8.0.32 RUNNER_BASE_IMAGE=mysql:8.0.32 RUNNER_IMAGE=<a new tag>`; use a different runner tag, because an existing `mf-cs-runner` image is reused as is; `RUNNER_IMAGE` applies to both `scripts/clusterset-matrix.sh` and `scripts/clusterset-live.py` (the live script accepts letters, digits, `.`, `_`, `-`, `/` and `:` with no leading `-`, and refuses anything else). The script uses `RESET MASTER` below MySQL 8.2.0, and the runner build installs the system `python3` and, only when it is below 3.7 (Oracle Linux 8, Python 3.6), installs `python39` and points `python3` at it.
 
+**Galera and PXC cluster lab** (`scripts/cluster-matrix.sh`).
+`up galera --version V` accepts MariaDB 10.11, 11.4, 11.8 (default) and
+12.3; `up pxc --version V` accepts PXC 8.0 and 8.4 (default). The existing
+node, volume, network and loopback-port names are reused, so a different
+recorded version refuses until `down` removes that lab's volumes. `env`,
+`status`, `check`, `profiles` and `fixtures` report the selected version.
+Options are retained in lab state across plain `up`; `down` clears them.
+
+- `--arbitrator`: two data nodes plus a garbd container; startup waits for
+  the arbitrator to join.
+- `--segments`: nodes 1–2 in gmcast segment 0, node 3 in segment 1.
+- `--ssh`: read-only SFTP sidecar per node, provider volume at `/data`,
+  loopback SSH port node-port plus 10. Its key-only user joins the data
+  directory's owning group to read provider files. Profiles save one SSH
+  connection per node and reuse the lab's key when writing another isolated
+  home.
+- `--ssh-exec`: builds an sshd image from the chosen server image for
+  recovery of stopped nodes. `up` starts no exec container. `exec-up NAME`
+  starts one only while its database node is stopped, with the data volume
+  writable at `/var/lib/mysql` and loopback port node-port plus 20. The login
+  user has the server account's UID/GID without sudo. `exec-down NAME`
+  removes that container while retaining the data volume. `recover` and `up`
+  remove exec containers before starting a database on the same volume.
+- `crash NAME`: unclean SIGKILL on a Galera/PXC node, retaining seqno -1 in
+  `grastate.dat`; `recover NAME` performs position recovery before rejoin.
+  `fail NAME` is the clean-stop scenario. Exec containers include a wsrep
+  option file so direct recovery has the intended provider and cluster
+  address. These are throwaway lab operations, not workspace actions.
+
+Live modules added for these contracts: `live_galera_peers` and
+`live_pxc_peers` check peer reads, own-node UUIDs, unavailable peers,
+desync state, health-window measurements and configuration findings;
+`live_pxc_actions` runs routed Desync/Resync and Start/End maintenance with
+restored transition settings; `live_galera_recovery` checks runtime Bootstrap
+after isolation and full-outage position recovery with `--ssh --ssh-exec`.
+That recovery suite skips when SSH profiles are absent. It recovers positions
+over SSH and checks advice; it does not run Bootstrap/start host commands.
+Normal and bootstrap service starts on systemd hosts remain unproved.
+The `galera` and `pxc` lanes of `scripts/live-tests.sh` select these modules.
+
 **Live lab suites** (`test/live/`, run by `scripts/live-tests.sh`). The
 cluster lab checks are repeatable unittest suites in the spirit of mtr:
 `scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|all] [--record]` brings up
@@ -12025,10 +12371,10 @@ re-reading `parameters` also in `tearDownClass` on failure), `live_pxc`
 Cluster read on Percona XtraDB Cluster 8.4 `cluster-pxc-1..3` in group
 `PXC-lab`, verifying `kind` `pxc`, size 3, peers' `Synced` / `SYNCED` state
 from `performance_schema.pxc_cluster_view`, local `wsrep_node_uuid` recorded
-as topology identity, readiness `galera_member` `True`, empty overview and
-member `actions`, refusal of forged `/api/live/cluster/plan` requests for
-`desync_node`, `resync_node` and `bootstrap_pc`, and `wsrep_desync` remaining
-`OFF` on every node), `live_topology_pxc` (`test/live/live_topology_pxc.py`,
+as topology identity, readiness `galera_member` `True`, empty overview actions,
+and the five node actions with healthy-state eligibility (Bootstrap disabled
+outside a non-Primary component); mutations run separately in
+`live_pxc_actions`), `live_topology_pxc` (`test/live/live_topology_pxc.py`,
 run in the `pxc` lane by `pxc`, `topology` and `all`: Topology place on PXC
 8.4 `cluster-pxc-1..3` in group `PXC-topology-lab`, verifying `map` with one
 `pxc` cluster box and all three nodes self-attested and linked by wsrep node
@@ -13030,7 +13376,17 @@ files and the global files of `known_hosts_config`, and the myflames file) are
 searched with `ssh-keygen -F` (a file it cannot search refuses the scan): a host already trusted with other keys is
 `host_key_changed` (file and line named), not a first contact, because ssh
 calls a key of a new type for a known host "unknown" (an impersonator
-offering RSA where ED25519 is trusted). When nothing was captured the error carries ssh's first line
+offering RSA where ED25519 is trusted). One exception: a different key
+trusted under the bare host name of a non-default port never matches the
+`[host]:port` lookup (a bastion or a forward on port 22 of the same name),
+so the scan answers it in the `warning` field for the user to confirm
+instead of refusing; markers (`@cert-authority`, `@revoked`) refuse under
+any name. In the trust step (`HostKeyReview` in `SshConnections.tsx`) a
+warning shows above the fingerprint, and **Trust and connect** stays
+disabled until the checkbox "I checked that this key belongs to
+host:port" is checked; a scan without a warning adds no extra step
+(`trustReady` in `useHostKey`, browser test
+`apps/workspace/test/files-connections.mjs`). When nothing was captured the error carries ssh's first line
 (refused, unknown host) or the 15 s timeout. The lines wait under a random
 token for 5 minutes (at most 256 pending); `hostkey/trust` appends exactly
 those lines (identical lines once) and consumes the token.

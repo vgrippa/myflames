@@ -1,0 +1,1122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Galera recovery evidence, node access and reviewed host commands",
+  "description": "Server-built recovery evidence for a saved Group connection. Positions and view sequence numbers are decimal text. Internal recovery_nodes snapshots, passwords and raw provider options never leave the server. The collect and evidence endpoints return a report; node, commands, review, run and cancel return the corresponding response envelope.",
+  "$defs": {
+    "report": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "galera-recovery-1.0"
+        },
+        "session": {
+          "type": "string"
+        },
+        "expires_in": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600
+        },
+        "group_name": {
+          "type": "string"
+        },
+        "collected_at": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "show",
+            "ssh_after_review"
+          ]
+        },
+        "inventory_complete": {
+          "type": "boolean"
+        },
+        "acknowledged": {
+          "type": "boolean"
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        },
+        "plan": {
+          "$ref": "#/$defs/plan"
+        }
+      },
+      "required": [
+        "schema",
+        "session",
+        "expires_in",
+        "group_name",
+        "collected_at",
+        "mode",
+        "inventory_complete",
+        "acknowledged",
+        "nodes",
+        "plan"
+      ],
+      "additionalProperties": false
+    },
+    "node": {
+      "type": "object",
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "ssh_connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sftp_state_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^/[A-Za-z0-9_./-]*$"
+        },
+        "sudo": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ssh": {
+          "enum": [
+            "linked",
+            "none",
+            "failed"
+          ]
+        },
+        "ssh_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sql": {
+          "enum": [
+            "read",
+            "failed",
+            "refused",
+            "invalid_identity",
+            "none"
+          ]
+        },
+        "sql_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "running": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "running_source": {
+          "enum": [
+            null,
+            "sql",
+            "attested"
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidence"
+        },
+        "install": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "systemd",
+                "mysqld",
+                "unknown"
+              ]
+            },
+            "unit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "os_user": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "datadir": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^/[A-Za-z0-9_./-]*$"
+            },
+            "state_dir": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^/[A-Za-z0-9_./-]*$"
+            },
+            "config": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "wsrep_new_cluster": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "pc.ignore_sb": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "pc.ignore_quorum": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "pc.recovery": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "bootstrap_address": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "bootstrap_matches": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "bootstrap_enabled": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "wsrep_cluster_address": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "defaults_file": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                    },
+                    "bootstrap_unit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "systemd_helpers": {
+                      "oneOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "unit": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "pre_start": {
+                              "oneOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "datadir": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                                    },
+                                    "state_dir": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                                    },
+                                    "os_user": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    }
+                                  },
+                                  "required": [],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            },
+                            "recovery": {
+                              "oneOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "datadir": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                                    },
+                                    "state_dir": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                                    },
+                                    "os_user": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    }
+                                  },
+                                  "required": [],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            }
+                          },
+                          "required": [],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "required": [],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "provenance": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "unit": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "os_user": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "datadir": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "state_dir": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.wsrep_new_cluster": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.pc.ignore_sb": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.pc.ignore_quorum": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.pc.recovery": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.bootstrap_address": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.bootstrap_matches": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.bootstrap_enabled": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.wsrep_cluster_address": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.defaults_file": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.bootstrap_unit": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "config.systemd_helpers": {
+                  "enum": [
+                    "sql",
+                    "user"
+                  ]
+                },
+                "at": {
+                  "type": "string"
+                },
+                "gcomm_uuid": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "kind",
+            "unit",
+            "os_user",
+            "datadir",
+            "state_dir",
+            "provenance"
+          ],
+          "additionalProperties": false
+        },
+        "verdict": {
+          "enum": [
+            "unknown",
+            "primary",
+            "other_history",
+            "most_advanced",
+            "behind"
+          ]
+        },
+        "why": {
+          "type": "string"
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "node",
+        "profile_id",
+        "name",
+        "ssh_connection_id",
+        "sftp_state_dir",
+        "sudo",
+        "revision",
+        "ssh",
+        "ssh_reason",
+        "limits",
+        "sql",
+        "sql_reason",
+        "running",
+        "running_source",
+        "evidence",
+        "install",
+        "verdict",
+        "why",
+        "needs"
+      ],
+      "additionalProperties": false
+    },
+    "access": {
+      "type": "object",
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "ssh_connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sftp_state_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^/[A-Za-z0-9_./-]*$"
+        },
+        "sudo": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ssh": {
+          "enum": [
+            "linked",
+            "none",
+            "failed"
+          ]
+        },
+        "ssh_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "node",
+        "profile_id",
+        "name",
+        "ssh_connection_id",
+        "sftp_state_dir",
+        "sudo",
+        "revision",
+        "ssh",
+        "ssh_reason",
+        "limits"
+      ],
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "enum": [
+            null,
+            "sql",
+            "grastate",
+            "recovered",
+            "pasted"
+          ]
+        },
+        "state_uuid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seqno": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^-?[0-9]+$"
+        },
+        "conf_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^-?[0-9]+$"
+        },
+        "safe_to_bootstrap": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cluster_status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local_state": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "gcomm_uuid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "view": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/view"
+            }
+          ]
+        },
+        "read_on": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "collected_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "state_uuid",
+        "seqno",
+        "conf_id",
+        "safe_to_bootstrap",
+        "cluster_status",
+        "local_state",
+        "gcomm_uuid",
+        "view",
+        "read_on",
+        "collected_at"
+      ],
+      "additionalProperties": false
+    },
+    "view": {
+      "type": "object",
+      "properties": {
+        "my_uuid": {
+          "type": "string"
+        },
+        "view_id": {
+          "type": "object",
+          "properties": {
+            "uuid": {
+              "type": "string"
+            },
+            "seq": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          },
+          "required": [
+            "uuid",
+            "seq"
+          ],
+          "additionalProperties": false
+        },
+        "bootstrap": {
+          "type": "boolean"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "uuid": {
+                "type": "string"
+              },
+              "segment": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            "required": [
+              "uuid",
+              "segment"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "my_uuid",
+        "view_id",
+        "bootstrap",
+        "members",
+        "problems"
+      ],
+      "additionalProperties": false
+    },
+    "plan": {
+      "type": "object",
+      "properties": {
+        "decision": {
+          "enum": [
+            "refuse",
+            "bootstrap",
+            "restart_all"
+          ]
+        },
+        "recommended": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requires_ack": {
+          "const": "no_separate_bootstrap"
+        },
+        "acknowledgement": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "decision",
+        "recommended",
+        "reasons"
+      ],
+      "additionalProperties": false
+    },
+    "command": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "argv": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "sql": {
+          "type": "boolean"
+        },
+        "runs_on": {
+          "type": "string"
+        },
+        "writes": {
+          "type": "boolean"
+        },
+        "privileged": {
+          "type": "boolean"
+        },
+        "needs": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runnable": {
+          "type": "boolean"
+        },
+        "runnable_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requires_ack": {
+          "const": "no_separate_bootstrap"
+        },
+        "acknowledgement": {
+          "type": "string"
+        },
+        "requires": {
+          "type": "string"
+        },
+        "after": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}$"
+        },
+        "paste_envelope": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "purpose",
+        "command",
+        "argv",
+        "sql",
+        "runs_on",
+        "writes",
+        "privileged",
+        "needs",
+        "runnable",
+        "runnable_reason"
+      ],
+      "additionalProperties": false
+    },
+    "commands_response": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "galera-recovery-1.0"
+        },
+        "session": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "session",
+        "node",
+        "commands"
+      ],
+      "additionalProperties": false
+    },
+    "node_response": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "galera-recovery-1.0"
+        },
+        "node": {
+          "$ref": "#/$defs/access"
+        }
+      },
+      "required": [
+        "schema",
+        "node"
+      ],
+      "additionalProperties": false
+    },
+    "review_response": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "galera-recovery-1.0"
+        },
+        "session": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "row_id": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ssh_target": {
+          "type": "string"
+        },
+        "host_key_fingerprint": {
+          "type": "string"
+        },
+        "runs_as": {
+          "type": "string"
+        },
+        "typed": {
+          "type": "string"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "progress_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "session",
+        "node",
+        "row_id",
+        "token",
+        "command",
+        "argv",
+        "ssh_target",
+        "host_key_fingerprint",
+        "runs_as",
+        "typed",
+        "warnings",
+        "progress_id"
+      ],
+      "additionalProperties": false
+    },
+    "host_result": {
+      "type": "object",
+      "properties": {
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "enum": [
+            "ok",
+            "error",
+            "unknown"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "exit_code",
+        "output",
+        "truncated",
+        "outcome",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "run_response": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "galera-recovery-1.0"
+        },
+        "session": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "row_id": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "error",
+            "unknown"
+          ]
+        },
+        "outcome": {
+          "enum": [
+            "ok",
+            "error",
+            "unknown"
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "audit_id": {
+          "type": "string"
+        },
+        "progress_id": {
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/host_result"
+        },
+        "report": {
+          "$ref": "#/$defs/report"
+        }
+      },
+      "required": [
+        "schema",
+        "session",
+        "node",
+        "row_id",
+        "status",
+        "outcome",
+        "message",
+        "audit_id",
+        "progress_id",
+        "result",
+        "report"
+      ],
+      "additionalProperties": false
+    },
+    "cancel_response": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "galera-recovery-1.0"
+        },
+        "session": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "cancelled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "session",
+        "node",
+        "cancelled"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/report"
+    },
+    {
+      "$ref": "#/$defs/node_response"
+    },
+    {
+      "$ref": "#/$defs/commands_response"
+    },
+    {
+      "$ref": "#/$defs/review_response"
+    },
+    {
+      "$ref": "#/$defs/run_response"
+    },
+    {
+      "$ref": "#/$defs/cancel_response"
+    }
+  ]
+}

@@ -111,8 +111,8 @@ writes_labs=""
 kill_labs=""
 case "$selection" in
   ic)       labs="ic";                  ic_lane="live_ic_group_routing live_topology_ic"; ic_labs="ic" ;;
-  galera)   labs="galera";              galera_lane="live_galera live_topology_galera"; galera_labs="galera" ;;
-  pxc)      labs="pxc";                 pxc_lane="live_pxc live_topology_pxc"; pxc_labs="pxc" ;;
+  galera)   labs="galera";              galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera"; galera_labs="galera" ;;
+  pxc)      labs="pxc";                 pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc" ;;
   proxysql) labs="ic galera proxysql";  ic_lane="live_editor_proxysql"; ic_labs="ic proxysql" ;;
   shell)    labs="ic";                  ic_lane="live_shell"; ic_labs="ic" ;;
   writes)   labs="ic galera";           writes_lane="live_writes"; writes_labs="ic galera" ;;
@@ -125,8 +125,8 @@ case "$selection" in
   all)      labs="ic galera pxc proxysql"
             ic_lane="live_ic_group_routing live_topology_ic live_shell live_editor_proxysql"
             ic_labs="ic proxysql"
-            galera_lane="live_galera live_topology_galera"; galera_labs="galera"
-            pxc_lane="live_pxc live_topology_pxc"; pxc_labs="pxc"
+            galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera"; galera_labs="galera"
+            pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
             writes_lane="live_writes"; writes_labs="ic galera"
             kill_lane="live_kill"; kill_labs="galera pxc"
             ga_up && ga_lane="live_writes_ga" ;;
@@ -159,19 +159,35 @@ trap 'rm -r "$tmp" 2>/dev/null || true' EXIT
 # The evidence record is the only file a run writes under the repository.
 # cluster-matrix.sh profiles smokes each saved connection into
 # $CLUSTER_LAB/state/smoke, so each lane and the evidence env read work against
-# its own shadow lab dir in the throwaway tmp whose only content is a symlink
-# to the real credentials; the labs themselves live in docker, so check and
-# the suites read the same servers through the shadow. Per-lane shadows keep
-# one lane's smoke results from being rewritten by another lane running
-# profiles at the same time. The ga selection has no cluster lab, so no shadow.
+# its own shadow lab dir in the throwaway tmp: a symlink to the real
+# credentials, symlinks to the real lab's recorded up-option markers (the
+# state/*.ssh, *.sshexec, *.arbitrator, *.segments and *.version files
+# cluster-matrix.sh reads; only their existence and the version text are read)
+# and a symlink to the real lab home's ssh directory (the lab key profiles
+# copies into each throwaway home, so the shadow saves the SSH and exec
+# connections with a key the sidecars authorize). No credentials value is
+# copied; the labs themselves live in docker, so check and the suites read the
+# same servers through the shadow. Per-lane shadows keep one lane's smoke
+# results from being rewritten by another lane running profiles at the same
+# time. The ga selection has no cluster lab, so no shadow.
 shadow="$tmp/cluster-lab"
-make_shadow() {  # NAME: a shadow lab dir whose only content is the credentials symlink
-  mkdir -p "$tmp/cluster-lab-$1"
-  ln -s "$CREDS" "$tmp/cluster-lab-$1/credentials.env"
+shadow_dir() {  # DIR: a shadow lab dir with the credentials, option markers and lab key symlinks
+  local dir="$1" real f
+  real="$(dirname "$CREDS")"
+  mkdir -p "$dir/state" "$dir/home"
+  ln -s "$CREDS" "$dir/credentials.env"
+  for f in "$real"/state/*.ssh "$real"/state/*.sshexec "$real"/state/*.arbitrator \
+           "$real"/state/*.segments "$real"/state/*.version; do
+    [ -e "$f" ] || continue
+    ln -s "$f" "$dir/state/$(basename "$f")"
+  done
+  [ ! -d "$real/home/ssh" ] || ln -s "$real/home/ssh" "$dir/home/ssh"
+}
+make_shadow() {  # NAME: a shadow lab dir for one lane
+  shadow_dir "$tmp/cluster-lab-$1"
 }
 if [ -n "$labs" ]; then
-  mkdir -p "$shadow"
-  ln -s "$CREDS" "$shadow/credentials.env"
+  shadow_dir "$shadow"
   export CLUSTER_LAB="$shadow"
 fi
 

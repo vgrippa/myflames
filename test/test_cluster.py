@@ -89,12 +89,26 @@ def install_clusterset_batch_replay():
 install_clusterset_batch_replay()
 
 
+# Kept for existing callers; the fixture module installs this itself.
+install_galera_evidence_replay = F.install_galera_evidence_replay
+
+
 def assert_cluster_read_only(case, conn, tag):
     """Permit the bound identity and read-only snapshot while checking facts."""
+    from _reviewed_replay import evidence_body, read_statements
     prefix = tag + 'SELECT @@GLOBAL.server_uuid; '
     checked = copy.copy(conn)
     checked.calls = []
     for sql, flags in conn.calls:
+        if sql.startswith('DELIMITER '):
+            _, marker = evidence_body(sql)
+            case.assertIsNotNone(marker, sql)
+            case.assertIn('--skip-reconnect', flags, sql)
+            for statement in read_statements(sql):
+                stmt = statement.strip()
+                case.assertTrue(stmt.startswith(tag), stmt)
+                checked.calls.append((stmt, flags))
+            continue
         case.assertTrue(sql.startswith(tag), sql)
         body = sql[len(prefix):] if sql.startswith(prefix) else sql[len(tag):]
         statements = [statement.strip() for statement in body.split(';')]
@@ -169,6 +183,15 @@ class TestEveryScenario(unittest.TestCase):
                 expected['schema_version'] = m.SCHEMA_VERSION
                 expected['connection_group'] = {'name': '', 'read': [], 'suggestions': [], 'join': [],
                     'suggested_name': expected['cluster']['name'] if expected['kind'] in ('innodb_cluster', 'galera', 'pxc') else ''}
+                if expected.get('galera') is not None:
+                    # These additive fields were not in the historical report.
+                    # Derive their expected values from the original captured
+                    # SQL replies, retaining equality for every existing field.
+                    recorded_values = {row[0]: row[1] for sql, output in data['calls']
+                                       if 'SHOW GLOBAL VARIABLES' in sql or 'SHOW GLOBAL STATUS' in sql
+                                       for row in F.parse(output) if len(row) == 2}
+                    expected['galera']['local_state_uuid'] = recorded_values.get('wsrep_local_state_uuid')
+                    expected['galera']['pxc_maint_transition_period'] = recorded_values.get('pxc_maint_transition_period')
                 for key in volatile:
                     report.pop(key)
                     expected.pop(key)
@@ -2578,6 +2601,7 @@ class TestActionCatalog(unittest.TestCase):
         'group_replication': {'switchover', 'stop_member', 'start_member'},
         'innodb_cluster': {'switchover', 'stop_member', 'start_member', 'rejoin_instance'},
         'galera': {'desync_node', 'resync_node', 'bootstrap_pc'},
+        'pxc': {'desync_node', 'resync_node', 'bootstrap_pc', 'maint_on', 'maint_off'},
     }
     MODES = {'switch_to_single_primary', 'switch_to_multi_primary'}
     CLUSTERSET = {'set_primary_cluster', 'force_primary_cluster', 'rejoin_cluster', 'repair_cluster',
@@ -2613,8 +2637,6 @@ class TestActionCatalog(unittest.TestCase):
                 validate(report, SCHEMA)
                 kind = report['kind']
                 expected = self.MEMBER_IDS.get(kind, set())
-                if kind == 'galera' and report['engine'] != 'mariadb':
-                    expected = set()
                 overview = self.MODES | self.CLUSTERSET if kind == 'innodb_cluster' else (
                     self.MODES if kind == 'group_replication' else set())
                 self.assertEqual({a['id'].split(':')[0] for a in report['actions']}, overview)
@@ -2627,6 +2649,10 @@ class TestActionCatalog(unittest.TestCase):
                         self.assertEqual(action['scope'], 'member')
                         self.assertEqual((action['member_key'], action['member_name'], action['member_uuid']),
                                          (target['key'], target['name'], target['uuid']))
+                        if kind == 'galera' and report['engine'] == 'mysql':
+                            self.assertFalse(action['enabled'])
+                            self.assertEqual(action['why_not'],
+                                             'Not checked against Galera Cluster for MySQL 8 sources yet.')
                     all_actions.extend(target['actions'])
                 for action in report['actions']:
                     base = action['id'].split(':', 1)[0]
@@ -3061,7 +3087,7 @@ class TestGalera(unittest.TestCase):
         class ProxyAdminConn(FakeAdmin):
             def run(self, sql, extra_flags=None, timeout=None):
                 if 'SHOW GLOBAL VARIABLES' in sql:
-                    raise ConnectorError('ERROR 1045 (28000) at line 1: near "SHOW": syntax error')
+                    raise ConnectorError('ERROR 1045 (28000) at line 1: ProxySQL Admin Error: near "SHOW": syntax error')
                 return super(ProxyAdminConn, self).run(sql, extra_flags=extra_flags, timeout=timeout)
         conn = ProxyAdminConn()
         report = m.read_status(conn)
@@ -4041,6 +4067,273 @@ class TestAttachTopologyTiers(unittest.TestCase):
         with mock.patch('myflames.topology_links.discover_database_tiers', return_value={'readyset': [], 'proxysql': []}) as disc:
             m.attach_topology_tiers(conn, self._report('shared-box'), profiles=[current], current_profile_id='p-cur')
         self.assertIsNone(disc.call_args[0][1]['ssh_host'])
+
+
+class TestGaleraBindingAndStatusSql(unittest.TestCase):
+    def test_unbound_by_default_when_galera_binding_is_skipped(self):
+        for name in ('galera-11.8-healthy', 'pxc-8.4-healthy'):
+            with self.subTest(fixture=name), mock.patch.object(m, '_bind_galera_identity'):
+                report = m.read_status(F.conn(name))
+                self.assertIs(report._galera_bound, False)
+                catalog = m.with_actions(report)
+                self.assertFalse(any(action['enabled'] for member in catalog['members']
+                                     for action in member['actions']))
+                self.assertIsNone(m.target_server_identity(report)['wsrep_node_uuid'])
+
+    def test_nil_gcomm_with_duplicate_fallback_identity_cannot_bind_a_rotating_route(self):
+        from _reviewed_replay import evidence_body, evidence_options
+        nil = '00000000-0000-0000-0000-000000000000'
+        # These two routes deliberately share every fallback identifier.
+        same = F.editor((F.WSREP, F.pairs(wsrep_gcomm_uuid=nil)),
+                        (F.VARIABLES, F.pairs(server_uid=None)))
+        node_a = F.recorded('galera-11.8-healthy', edit=same)[0]
+        node_b = F.recorded('galera-11.8-healthy', edit=same)[0]
+        class Rotating(object):
+            @evidence_options
+            def run(self, sql, extra_flags=None, timeout=None):
+                body, marker = evidence_body(sql)
+                target = node_b if m.WSREP_STATUS_SQL in body else node_a
+                return target.run(sql, extra_flags=extra_flags, timeout=timeout)
+        report = m.read_status(Rotating())
+        self.assertIs(report._galera_bound, False)
+        self.assertIn(m._GALERA_UNBOUND_NOTE, report['notes'])
+        self.assertFalse(any(a['enabled'] for member in m.with_actions(report)['members'] for a in member['actions']))
+        with self.assertRaises(ValueError):
+            m.plan_action(report, 'desync_node', local(report)['key'])
+        # The binder itself must reject nil even if a caller supplied evidence.
+        values = F.galera_evidence_values(node_a)
+        server = m.Server(values, {})
+        self.assertFalse(m._galera_evidence_agrees(values, server, {'wsrep_gcomm_uuid': nil}))
+
+    def test_account_login_refusals_after_unbound_preflight_stop_without_fallback(self):
+        from _reviewed_replay import evidence_body, evidence_options
+        from myflames.connector import PartialReadError
+        for code in (1698, 3118, 3955, 4151):
+            with self.subTest(code=code):
+                base = F.conn('galera-11.8-healthy')
+                calls = []
+                class Locked(object):
+                    @evidence_options
+                    def run(self, sql, extra_flags=None, timeout=None):
+                        body, marker = evidence_body(sql)
+                        calls.append(marker is not None)
+                        if marker is not None:
+                            raise PartialReadError('mysql client exited 1: ERROR %d (HY000): Access denied; account locked' % code, '')
+                        return base.run(sql, extra_flags=extra_flags, timeout=timeout)
+                with self.assertRaises(ConnectorError) as caught:
+                    m.read_status(Locked())
+                self.assertNotIn('cannot read the wsrep status variables', str(caught.exception))
+                self.assertEqual(calls.count(True), 1)
+                self.assertTrue(calls[-1])
+
+    def test_first_preflight_login_refusals_never_attempt_product_identification(self):
+        from myflames.connector import PartialReadError
+        for code in (1130, 1129, 1040, 4150):
+            for partial in (False, True):
+                with self.subTest(code=code, partial=partial):
+                    error = 'mysql client exited 1: ERROR %d (HY000): Connection refused' % code
+                    exc = PartialReadError(error, '') if partial else ConnectorError(error)
+                    conn = mock.Mock()
+                    conn.run.side_effect = exc
+                    with self.assertRaises(ConnectorError) as caught:
+                        m.read_status(conn)
+                    self.assertIs(caught.exception, exc)
+                    self.assertEqual(conn.run.call_count, 1)
+
+    def test_replay_never_fabricates_evidence_for_login_refusals(self):
+        from _reviewed_replay import evidence_call, evidence_options
+        from myflames.connector import PartialReadError
+        for code in (1698, 3118, 3955, 4151, 1040, 1130):
+            for partial in (False, True):
+                with self.subTest(code=code, partial=partial):
+                    message = 'ERROR %d (HY000): Access denied' % code
+                    exc = PartialReadError(message, '') if partial else ConnectorError(message)
+                    @evidence_options
+                    def replay():
+                        return evidence_call(mock.Mock(side_effect=exc), 'marker', {'server_id': '1'},
+                                             preserve_login_errors=True)
+                    with self.assertRaises(ConnectorError) as caught:
+                        replay(retain_partial_stdout=True)
+                    self.assertIs(caught.exception, exc)
+                    if partial:
+                        self.assertEqual(caught.exception.stdout, '')
+                    self.assertNotIn('at line', str(caught.exception))
+
+    def test_replay_keeps_legacy_statement_errors_without_login_opt_in(self):
+        from _reviewed_replay import evidence_call, evidence_options, evidence_output
+        from myflames.connector import PartialReadError
+        for partial in (False, True):
+            for preserve in (False, True, False):
+                with self.subTest(partial=partial, preserve=preserve):
+                    message = 'ERROR 1045: recorded statement failure'
+                    exc = PartialReadError(message, '') if partial else ConnectorError(message)
+                    @evidence_options
+                    def replay():
+                        # Omit the option in the legacy case to verify its default.
+                        options = {'preserve_login_errors': True} if preserve else {}
+                        return evidence_call(mock.Mock(side_effect=exc), 'marker', {'server_id': '1'}, **options)
+                    with self.assertRaises(ConnectorError) as caught:
+                        replay(retain_partial_stdout=True)
+                    if preserve:
+                        self.assertIs(caught.exception, exc)
+                    else:
+                        self.assertIsInstance(caught.exception, PartialReadError)
+                        self.assertEqual(str(caught.exception), 'ERROR 1045 at line 2: recorded statement failure')
+                        self.assertEqual(caught.exception.stdout, evidence_output('', 'marker', {'server_id': '1'}))
+
+    def test_wsrep_status_sql_has_no_backslash_and_uses_explicit_escape(self):
+        from myflames import dbops
+        self.assertNotIn('\\', m.WSREP_STATUS_SQL)
+        self.assertEqual(m.WSREP_STATUS_SQL,
+                         "SHOW GLOBAL STATUS WHERE Variable_name LIKE 'wsrep!_%' ESCAPE '!'")
+        tagged = m.CLUSTER_TAG + m.WSREP_STATUS_SQL
+        self.assertEqual(dbops.classify(tagged)['kind'], 'read')
+        for reading in dbops.lexer_readings(sql=tagged):
+            units = dbops.split_statements(tagged, **reading)
+            self.assertEqual(len(units), 1)
+            self.assertFalse(units[0]['issues'])
+            self.assertFalse(units[0]['unclosed'])
+        dbops._target_statement_span(tagged)
+
+    def test_galera_and_pxc_read_status_bind_evidence_in_one_scope(self):
+        from _reviewed_replay import evidence_body
+        for name, expected_tables in (
+                ('galera-11.8-healthy', ('mysql.wsrep_cluster_members',)),
+                ('galera-11.8-non-primary', ('mysql.wsrep_cluster_members',)),
+                ('pxc-8.4-healthy', ('mysql.wsrep_cluster_members', 'performance_schema.pxc_cluster_view'))):
+            with self.subTest(fixture=name):
+                conn = F.conn(name)
+                report = m.read_status(conn)
+                self.assertTrue(getattr(report, '_galera_bound', False))
+                bound_bodies = []
+                for sql, flags in conn.calls:
+                    if sql.startswith('DELIMITER '):
+                        body, marker = evidence_body(sql)
+                        self.assertIsNotNone(marker)
+                        self.assertIn('--skip-reconnect', flags)
+                        self.assertIn('--comments', flags)
+                        bound_bodies.append(body)
+                self.assertTrue(any('SHOW GLOBAL VARIABLES WHERE Variable_name IN' in b for b in bound_bodies))
+                self.assertTrue(any(m.WSREP_STATUS_SQL in b for b in bound_bodies))
+                for table in expected_tables:
+                    self.assertTrue(any(table in b for b in bound_bodies), (name, table))
+                assert_read_only(self, conn, m.CLUSTER_TAG)
+
+    def test_non_galera_paths_do_not_use_target_evidence_packets(self):
+        for name in ('ic-8.4-healthy', 'gr-8.4-two-members', 'ic-8.4-clusterset-primary',
+                     'mariadb-11.8-standalone', 'mysql-8.4-standalone'):
+            with self.subTest(fixture=name):
+                conn = F.conn(name)
+                m.read_status(conn)
+                self.assertFalse(any(sql.startswith('DELIMITER ') for sql, _ in conn.calls), name)
+
+    def test_rotating_proxy_mid_read_shows_unbound_report_with_note_and_disables_actions(self):
+        from myflames import dbops
+        from _reviewed_replay import evidence_body, evidence_options
+
+        other_gcomm = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        other_server_uuid = '99999999-8888-7777-6666-555555555555'
+        cases = (
+            ('galera-11.8-healthy', m.WSREP_STATUS_SQL,
+             F.editor((F.WSREP, F.pairs(wsrep_gcomm_uuid=other_gcomm)))),
+            ('galera-11.8-healthy', m.WSREP_MEMBERS_SQL,
+             F.editor((F.WSREP, F.pairs(wsrep_gcomm_uuid=other_gcomm)))),
+            ('pxc-8.4-healthy', m.PXC_VIEW_SQL,
+             F.editor((F.VARIABLES, F.pairs(server_uuid=other_server_uuid)),
+                      (F.WSREP, F.pairs(wsrep_gcomm_uuid=other_gcomm)))),
+        )
+        for fixture, switch_on, other_edit in cases:
+            with self.subTest(fixture=fixture, switch_on=switch_on):
+                node_a = F.recorded(fixture)[0]
+                node_b = F.recorded(fixture, edit=other_edit)[0]
+
+                class RotatingProxy(object):
+                    @evidence_options
+                    def run(self, sql, extra_flags=None, timeout=None):
+                        body, marker = evidence_body(sql)
+                        target = node_b if (marker is not None and switch_on in body) else node_a
+                        return target.run(sql, extra_flags=extra_flags, timeout=timeout)
+
+                report = m.read_status(RotatingProxy())
+                self.assertTrue(report['available'])
+                self.assertIn(report['kind'], ('galera', 'pxc'))
+                self.assertIs(report._galera_bound, False)
+                self.assertTrue(any('could not be bound to one identified node' in n for n in report['notes']),
+                                report['notes'])
+                ident = m._server_identity(report)
+                self.assertIsNone(ident['server']['wsrep_gcomm_uuid'])
+                self.assertEqual(m.target_server_identity(report), {'wsrep_node_uuid': None})
+                with self.assertRaises(ValueError):
+                    dbops.target_session_guard(ident['engine'], ident['server'])
+                if report['kind'] == 'galera':
+                    with_acts = m.with_actions(report)
+                    for mem in with_acts['members']:
+                        self.assertFalse(any(a['enabled'] for a in mem['actions']))
+                    with self.assertRaises(ValueError):
+                        m.plan_action(report, 'desync_node', local(report)['key'])
+                    with self.assertRaises(ValueError):
+                        m.action_checks(node_a, report, 'desync_node', check_grants=False)
+
+    def test_wsrep_off_connected_shows_report_with_unbound_note_and_fails_closed(self):
+        from myflames import dbops
+        report = F.report('galera-11.8-wsrep-off')
+        self.assertEqual((report['kind'], report['status'], report['available']), ('galera', 'problem', True))
+        self.assertEqual(ids(report), ['wsrep_off'])
+        self.assertIs(report._galera_bound, False)
+        self.assertTrue(any('wsrep_gcomm_uuid' in n and 'wsrep_on is OFF' in n for n in report['notes']),
+                        report['notes'])
+        ident = m._server_identity(report)
+        self.assertIsNone(ident['server']['wsrep_gcomm_uuid'])
+        with self.assertRaises(ValueError):
+            dbops.target_session_guard(ident['engine'], ident['server'])
+        with self.assertRaises(ValueError):
+            m.plan_action(report, 'desync_node', local(report)['key'])
+
+    def test_bound_galera_read_propagates_connection_and_timeout_errors(self):
+        from _reviewed_replay import evidence_body, evidence_options
+        for error in (
+                ConnectorError('mysql client exited 1: ERROR 2013 (HY000) at line 1: Lost connection'),
+                ConnectorError('Query timed out after 15s')):
+            with self.subTest(error=str(error)):
+                base = F.conn('galera-11.8-healthy')
+
+                class DroppingConn(object):
+                    @evidence_options
+                    def run(self, sql, extra_flags=None, timeout=None):
+                        body, marker = evidence_body(sql)
+                        if marker is not None and m.WSREP_STATUS_SQL in body:
+                            raise error
+                        return base.run(sql, extra_flags=extra_flags, timeout=timeout)
+
+                with self.assertRaises(ConnectorError):
+                    m.read_status(DroppingConn())
+
+    def test_body_gcomm_uuid_contradicting_packet_prefix_fails_closed(self):
+        from myflames import dbops
+        from _reviewed_replay import evidence_body, evidence_options
+
+        base = F.conn('galera-11.8-healthy')
+        other = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+
+        class ContradictingConn(object):
+            @evidence_options
+            def run(self, sql, extra_flags=None, timeout=None):
+                out = base.run(sql, extra_flags=extra_flags, timeout=timeout)
+                body, marker = evidence_body(sql)
+                if marker is not None and m.WSREP_STATUS_SQL in body:
+                    prefix, sep, rest = out.partition(marker + '\n')
+                    rest = F.set_pairs(rest, {'wsrep_gcomm_uuid': other})
+                    return prefix + sep + rest
+                return out
+
+        # Plain read_status shows the report with an unbound note and disables actions.
+        report = m.read_status(ContradictingConn())
+        self.assertIs(report._galera_bound, False)
+        self.assertTrue(any('could not be bound to one identified node' in n for n in report['notes']))
+        # An already-bound caller (prepare_action) fails closed without falling back.
+        with self.assertRaises(ConnectorError) as caught:
+            m.read_status(dbops.TargetEvidenceConnection(ContradictingConn()))
+        self.assertEqual(getattr(caught.exception, 'identity_outcome', None), 'identity_unavailable')
 
 
 class TestRecorder(unittest.TestCase):

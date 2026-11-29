@@ -473,6 +473,8 @@ export function SshConnectionSheet(props: {
               scanError={hostKey.scanError}
               onRetry={hostKey.scanNow}
               trust={hostKey.trust}
+              warningChecked={hostKey.warningChecked}
+              onWarningChecked={hostKey.setWarningChecked}
             />
           </div>
           <div className="dialog-actions sheet-actions">
@@ -484,7 +486,7 @@ export function SshConnectionSheet(props: {
               className="hostkey-trust-button"
               busy={hostKey.trust.pending}
               busyLabel="Trusting…"
-              disabled={!hostKey.scan}
+              disabled={!hostKey.trustReady}
               onClick={() =>
                 void hostKey.runTrust(() => {
                   setHostKeyTarget(null);
@@ -751,6 +753,8 @@ function useHostKey(target: SshTarget | null) {
   const [scan, setScan] = useState<HostKeyScan | null>(null);
   const [scanError, setScanError] = useState("");
   const [scanning, setScanning] = useState(true);
+  // A scan with a warning keeps Trust disabled until this box is checked.
+  const [warningChecked, setWarningChecked] = useState(false);
   // Only the latest scan of the current target may answer: a late answer for
   // an earlier target (Back, then another host) never offers its keys here.
   const scanSeq = useRef(0);
@@ -762,6 +766,7 @@ function useHostKey(target: SshTarget | null) {
     setScan(null);
     setScanning(true);
     setScanError("");
+    setWarningChecked(false);
     sshHostKeyScan(target).then(
       (result) => { if (scanSeq.current === seq) setScan(result); },
       (error) => { if (scanSeq.current === seq) setScanError(errorText(error)); },
@@ -775,6 +780,7 @@ function useHostKey(target: SshTarget | null) {
       setScan(null);
       setScanError("");
       setScanning(false);
+      setWarningChecked(false);
       return;
     }
     scanNow();
@@ -784,14 +790,24 @@ function useHostKey(target: SshTarget | null) {
   /** Trust the scanned keys, then run *onTrusted* (a retried test or listing). */
   const runTrust = useCallback(
     async (onTrusted: () => void) => {
-      if (!scan) return;
+      if (!scan || (scan.warning != null && !warningChecked)) return;
       const result = await trust.run(() => sshHostKeyTrust(scan.token), { pending: "Trusting…", write: true, done: "" });
       if (result.ok) onTrusted();
     },
-    [scan, trust],
+    [scan, warningChecked, trust],
   );
 
-  return { scan, scanError, scanning, scanNow, trust, runTrust };
+  /** A warning blocks Trust until its box is checked; without one, a scan is enough. */
+  const trustReady = !!scan && (scan.warning == null || warningChecked);
+
+  return { scan, scanError, scanning, scanNow, trust, runTrust, warningChecked, setWarningChecked, trustReady };
+}
+
+/** "[host]:port" (the known_hosts spelling of a non-default port) as
+ * "host:port" for the confirmation line; a bare host name stays as it is. */
+function scanHostLabel(host: string): string {
+  const match = /^\[(.+)]:(\d+)$/.exec(host);
+  return match ? `${match[1]}:${match[2]}` : host;
 }
 
 /** What both host-key prompts show: the scan progress, the scan error with
@@ -802,8 +818,10 @@ export function HostKeyReview(props: {
   scanError: string;
   onRetry: () => void;
   trust: ActionState & { pending: boolean };
+  warningChecked: boolean;
+  onWarningChecked: (checked: boolean) => void;
 }): JSX.Element {
-  const { scan, scanning, scanError, onRetry, trust } = props;
+  const { scan, scanning, scanError, onRetry, trust, warningChecked, onWarningChecked } = props;
   const [copied, setCopied] = useState("");
   useEffect(() => setCopied(""), [scan]);
   return (
@@ -827,6 +845,19 @@ export function HostKeyReview(props: {
             This is the first connection to {scan.host} from myflames. Compare the fingerprint with the one your server
             administrator gives you.
           </p>
+          {scan.warning && (
+            <>
+              <Notice variant="note" role="alert" className="notice hostkey-warning">{scan.warning}</Notice>
+              <label className="hostkey-warning-check">
+                <input
+                  type="checkbox"
+                  checked={warningChecked}
+                  onChange={(e) => onWarningChecked(e.target.checked)}
+                />
+                I checked that this key belongs to {scanHostLabel(scan.host)}
+              </label>
+            </>
+          )}
           <ul className="hostkey-list">
             {scan.keys.map((key) => (
               <li key={`${key.type}-${key.fingerprint}`}>
@@ -887,6 +918,8 @@ export function HostKeySheet(props: { target: SshTarget; onTrusted: () => void; 
           scanError={hostKey.scanError}
           onRetry={hostKey.scanNow}
           trust={hostKey.trust}
+          warningChecked={hostKey.warningChecked}
+          onWarningChecked={hostKey.setWarningChecked}
         />
       </div>
       <div className="dialog-actions sheet-actions">
@@ -896,7 +929,7 @@ export function HostKeySheet(props: { target: SshTarget; onTrusted: () => void; 
           className="hostkey-trust-button"
           busy={hostKey.trust.pending}
           busyLabel="Trusting…"
-          disabled={!hostKey.scan}
+          disabled={!hostKey.trustReady}
           onClick={() => void hostKey.runTrust(onTrusted)}
         >
           Trust and connect

@@ -89,6 +89,16 @@ def expanded_preflight_sql(sql, response='', version=''):
         return (prefix + '(' + ', '.join("'%s'" % name for name in
                                        sorted(names + ['villagesql_server_version'])) + ')'
                 if sql == original else sql)
+    # The Full analysis reads the Galera configuration variables in the same
+    # SHOW as the Galera membership variables since checks.galera_config.
+    # SHOW omits unknown names, so the recorded response answers the expanded
+    # request unchanged; accept only that exact statement.
+    checks_galera = '/*myflames:checks*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s)'
+    from myflames import cluster, server_checks
+    original = checks_galera % ', '.join("'%s'" % n for n in sorted(set(cluster.GALERA_VARIABLES)))
+    if sql == original:
+        return checks_galera % ', '.join(
+            "'%s'" % n for n in sorted(set(cluster.GALERA_VARIABLES + server_checks.GALERA_CONFIG_VARIABLES)))
     match = re.fullmatch(
         r"(/\*myflames:[^\r\n]*?\*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN )\(([^)]+)\)", sql)
     if not match:

@@ -29,9 +29,9 @@ class MemberClient(Writes):
         if guard is not None:
             guard()
 
-    def run(self, sql, extra_flags=None, timeout=None):
+    def run(self, sql, extra_flags=None, timeout=None, **kwargs):
         self.check_consent()
-        return super().run(sql, extra_flags, timeout)
+        return super().run(sql, extra_flags, timeout, **kwargs)
 
     def run_write(self, sql, extra_flags=None, timeout=None):
         self.check_consent()
@@ -54,7 +54,7 @@ CLUSTER_ACTION_IDS = (
     'switch_to_single_primary', 'switch_to_multi_primary',
     'set_primary_cluster', 'set_primary_cluster:east', 'force_primary_cluster',
     'rejoin_cluster', 'rejoin_cluster:east',
-    'desync_node', 'resync_node', 'bootstrap_pc',
+    'desync_node', 'resync_node', 'bootstrap_pc', 'maint_on', 'maint_off',
 )
 
 
@@ -130,7 +130,9 @@ class GroupActionTests(unittest.TestCase):
                 if sql.startswith(cluster.CLUSTER_TAG + 'SHOW GLOBAL VARIABLES WHERE'):
                     return F.set_pairs(text, {'hostname': node['host'], 'report_host': node['host'],
                         'server_uuid': F.SERVER_UUIDS[index], 'wsrep_node_name': node['name'],
-                        'wsrep_node_incoming_address': node['address']})
+                        'wsrep_node_incoming_address': node['address'],
+                        # Explicit synthetic addition to the historical recording.
+                        'pxc_maint_transition_period': '10'})
                 if sql.startswith(cluster.CLUSTER_TAG + 'SHOW GLOBAL STATUS WHERE Variable_name LIKE'):
                     return F.set_pairs(text, {'wsrep_gcomm_uuid': node['uuid']})
                 return text
@@ -152,10 +154,12 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(len(report['members']), 3)
         return report
 
-    def test_pxc_group_refuses_every_action_member_and_target_without_recording_identity(self):
+    def test_pxc_group_refuses_other_cluster_families_without_recording_identity(self):
         report = self.pxc_group()
         refusal = 'That change is not offered for this member now. Refresh and try again.'
         for action in CLUSTER_ACTION_IDS:
+            if action in ('desync_node', 'resync_node', 'bootstrap_pc', 'maint_on', 'maint_off'):
+                continue
             for member in report['members']:
                 for target in (None, self.active, self.target):
                     with self.subTest(action=action, member=member['name'],
@@ -174,6 +178,70 @@ class GroupActionTests(unittest.TestCase):
                                          [(target or self.active)['host']])
                         self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
                         self.assert_no_writes()
+
+    def test_pxc_group_routes_review_and_guarded_write_to_the_saved_member(self):
+        report = self.pxc_group()
+        member = next(row for row in report['members'] if row['name'] == 'pxc-2')
+        for action in ('desync_node', 'maint_on'):
+            with self.subTest(action=action):
+                self.opened.clear()
+                client = self.clients[self.target['host']]
+                before = len(client.writes)
+                plan = self.plan(action=action, member_key=member['key'])
+                self.assertEqual(plan['expect']['target']['profile_id'], self.target['id'])
+                self.assertEqual(plan['expect']['target']['server_identity'], {'wsrep_node_uuid': member['uuid']})
+                self.assertEqual(plan['expect']['server']['server_uuid'], F.SERVER_UUIDS[1])
+                self.assertEqual(plan['expect']['server']['wsrep_gcomm_uuid'], member['uuid'])
+                result = self.apply(plan, action=action, member_key=member['key'])
+                self.assertEqual(result['status'], 'done', result)
+                self.assertEqual([options['host'] for options in self.opened], [self.target['host']] * 2)
+                self.assertEqual([options['password'] for options in self.opened], ['secret-db-2'] * 2)
+                self.assertEqual(self.clients[self.active['host']].writes, [])
+                self.assertEqual(len(client.writes), before + 1)
+                packet = guarded_packets(client.writes[-1])[0]
+                self.assertEqual(packet[0], plan['session_guard'][0])
+                self.assertIn(F.SERVER_UUIDS[1], packet[0])
+                self.assertIn(member['uuid'], packet[0])
+                record = next(row for row in self.records() if row['id'] == result['audit_id'])
+                self.assertEqual((record['status'], record['connection']['profile_id']), ('ok', self.target['id']))
+                self.assertEqual(record['target']['target'], plan['expect']['target'])
+
+    def test_pxc_group_wrong_target_refuses_review_without_identity_recording(self):
+        report = self.pxc_group()
+        member = next(row for row in report['members'] if row['name'] == 'pxc-2')
+        with mock.patch.object(self.store, 'record_topology_identity',
+                               wraps=self.store.record_topology_identity) as record:
+            with self.assertRaisesRegex(ValueError, 'it reports a different server'):
+                self.plan(action='desync_node', member_key=member['key'], target_profile_id=self.active['id'])
+        record.assert_not_called()
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+    def test_pxc_group_target_read_only_refuses_before_login(self):
+        report = self.pxc_group()
+        member = next(row for row in report['members'] if row['name'] == 'pxc-2')
+        plan = self.plan(action='maint_on', member_key=member['key'])
+        self.store.set_profile_safety(self.target['id'], read_only=True)
+        self.opened.clear()
+        with mock.patch.object(secret_store, 'get_secret') as lookup:
+            result = self.apply(plan, action='maint_on', member_key=member['key'])
+        self.assertEqual(result['status'], 'refused')
+        lookup.assert_not_called()
+        self.assertEqual(self.opened, [])
+        self.assert_no_writes()
+
+    def test_pxc_group_last_login_identity_guard_refuses_write(self):
+        report = self.pxc_group()
+        member = next(row for row in report['members'] if row['name'] == 'pxc-2')
+        plan = self.plan(action='desync_node', member_key=member['key'])
+        client = self.clients[self.target['host']]
+        client.fail = ConnectorError('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row')
+        result = self.apply(plan, action='desync_node', member_key=member['key'])
+        self.assertEqual((result['status'], result['outcome'], result['sent']), ('refused', 'identity_mismatch', []))
+        guard = guarded_packets(client.writes[0])[0][0]
+        self.assertIn(F.SERVER_UUIDS[1], guard)
+        self.assertIn(member['uuid'], guard)
+        self.assertEqual(self.records()[0]['outcome'], 'identity_mismatch')
 
     def test_pxc_group_forged_actions_refuse_before_login_or_identity_recording(self):
         report = self.pxc_group()
@@ -962,11 +1030,17 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(self.records()[0]['connection']['profile_name'], 'prod-db-2')
 
     def test_galera_local_flag_and_node_name_do_not_replace_wsrep_uuid(self):
-        report = cluster.read_status(MemberClient(F.conn('galera-11.8-healthy')))
+        client = self.clients['db-2'] = MemberClient(F.conn('galera-11.8-healthy'))
+        report = cluster.read_status(client)
         local = next(m for m in report['members'] if m['local'])
         report['galera']['gcomm_uuid'] = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-        with mock.patch.object(cluster, 'read_status', return_value=report), self.assertRaises(ValueError):
+        tokens = ui._review_tokens(self.workspace)
+        with mock.patch.object(cluster, 'read_status', return_value=report), \
+                mock.patch.object(tokens, 'issue', wraps=tokens.issue) as issue, \
+                self.assertRaisesRegex(ConnectorError, 'server identity changed while checking action privileges') as caught:
             self.plan(action='desync_node', member_key=local['key'])
+        self.assertEqual(caught.exception.identity_outcome, 'identity_unavailable')
+        issue.assert_not_called()
         self.assert_no_writes()
 
     def test_first_server_uuid_record_after_galera_review_still_sends(self):

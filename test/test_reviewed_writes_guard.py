@@ -905,8 +905,10 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn('server_id', report['server'])
         self.assertEqual(plan['expect']['server']['server_id'], 1)
         writer = Writer(MISMATCH)
-        with mock.patch.object(cluster, 'read_status', return_value=report):
-            out = cluster.execute_action(writer, plan, audit=self.audit())
+        # A fresh evidence scope is mandatory before reaching the write
+        # guard. Replay the read transport instead of bypassing read_status.
+        writer.run = fixtures.conn('galera-11.8-healthy').run
+        out = cluster.execute_action(writer, plan, audit=self.audit())
         self.assert_mismatch(out, writer)
         line = guarded_packets(writer.writes[0])[0][0]
         self.assertIn("@@global.hostname <> 'mf-galera-1'", line)

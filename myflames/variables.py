@@ -1892,26 +1892,6 @@ def apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None,
         raise safe from None
 
 
-class _VariableReadTransport(object):
-    """Keep the raw login result before evidence checks replace its error."""
-
-    def __init__(self, conn):
-        self.connection = conn
-        self.failed = False
-
-    def __getattr__(self, name):
-        return getattr(self.connection, name)
-
-    def run(self, *args, **kwargs):
-        from .reviewed_writes import failed_read_login
-        self.failed = False
-        try:
-            return self.connection.run(*args, **kwargs)
-        except BaseException as exc:
-            self.failed = failed_read_login(exc)
-            raise
-
-
 def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None, before_send=None):
     """Internal execution and verification; public copies are redacted last."""
     if not isinstance(plan, dict):
@@ -1931,15 +1911,23 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
     if blocked:
         return _unsent(stub, audit, "refused" if blocked[0] == "refused" else "needs_confirmation",
                        "read_only" if blocked[0] == "refused" else "needs_confirmation", blocked[1], expect)
-    transport = _VariableReadTransport(conn)
-    evidence = dbops.TargetEvidenceConnection(transport)
+    evidence = dbops.TargetEvidenceConnection(conn)
     try:
         v = read_variable(evidence, name)
     except ConnectorError as exc:
-        # Judge the raw client error, not the binder's rebuilt diagnostic.
-        # A validated packet or statement error keeps the identity refusal.
+        from .reviewed_writes import failed_read_login
+        # Sensitive-variable reads replace public errors to hide their text.
+        # Recover the binder's sticky error for private classification only.
+        identity_error = exc
+        try:
+            evidence.check()
+        except ConnectorError as error:
+            identity_error = error
+        # Only an original login failure before any validated packet keeps
+        # its login outcome. A statement error keeps the identity refusal.
+        read_failure = getattr(identity_error, "read_failure", None)
         if (getattr(exc, "identity_outcome", None) == "identity_unavailable" and
-                transport.failed and evidence.variables is None):
+                read_failure is not None and failed_read_login(read_failure) and evidence.variables is None):
             raise
         if getattr(exc, "identity_outcome", None):
             return _unsent(stub, audit, "refused", exc.identity_outcome, str(exc), expect)

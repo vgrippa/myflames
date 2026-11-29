@@ -33,6 +33,26 @@ class TestBackendReadLimits(unittest.TestCase):
         self.assertNotIn('Zq9/S3cr3t', str(caught.exception))
         self.assertIn('mysql://fed:[redacted]@remote:3306/db/t', str(caught.exception))
 
+    def test_reraise_redacted_keeps_classification_attributes_on_a_rebuild(self):
+        from myflames import ui
+        from myflames.connector import ConnectorError
+        # A one-character password still forces a rebuild of the exception.
+        error = ConnectorError("ERROR 1045 (28000): Access denied for user 'reader'@'h' (password R)")
+        error.server_error_code = 1045
+        error.read_failure = ConnectorError('ERROR 1045 (28000): denied')
+        with self.assertRaises(ConnectorError) as caught:
+            ui._reraise_redacted(error, 'R')
+        rebuilt = caught.exception
+        self.assertIsNot(rebuilt, error)
+        self.assertNotIn('password R', str(rebuilt))
+        self.assertEqual(rebuilt.server_error_code, 1045)
+        self.assertIs(rebuilt.read_failure, error.read_failure)
+        # An unchanged text raises the original object, attributes and all.
+        plain = ConnectorError('ERROR 1045 (28000): Access denied')
+        with self.assertRaises(ConnectorError) as caught:
+            ui._reraise_redacted(plain, 'a password that does not appear')
+        self.assertIs(caught.exception, plain)
+
     def call(self, path, payload, target):
         from myflames import ui
         with mock.patch('myflames.connector.MySQLConnection') as factory, mock.patch(target) as collect:

@@ -2829,6 +2829,20 @@ class TestTerminalText(unittest.TestCase):
         self.assertIsNone(re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", safe))
         self.assertEqual(json.loads(safe), value)
 
+    def test_directional_format_controls_are_visible_and_json_preserves_values(self):
+        import json
+        from myflames.connector import terminal_text
+        controls = '\u061c\u200e\u200f' + ''.join(chr(n) for n in range(0x202a, 0x202f))
+        controls += ''.join(chr(n) for n in range(0x2066, 0x206a))
+        value = 'start ' + controls + '/srv/database\n\tend é ☃'
+        safe = terminal_text(value)
+        self.assertEqual(safe, 'start ' + ''.join('\\u%04x' % ord(c) for c in controls) +
+                         '/srv/database\n\tend é ☃')
+        self.assertEqual(terminal_text(safe), safe)
+        self.assertFalse(any(c in safe for c in controls))
+        self.assertEqual(json.loads(terminal_text(json.dumps({'output': value}, ensure_ascii=False))),
+                         {'output': value})
+
 
 class TestRowSplitting(unittest.TestCase):
     """Only \\n separates rows in batch output; a raw \\r (CRLF statement

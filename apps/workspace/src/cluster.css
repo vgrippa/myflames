@@ -560,12 +560,24 @@
 /* The icon rail leaves more than 640 px of view at a 720 px window, but
    three 212 px cards plus gaps and frame padding still cannot fit. */
 @container view (max-width: 760px) {
-  /* Shorter tiles, so the first tab's content starts above the fold. */
-  .cluster-tiles .metric-tile {
+  /* The kit's narrow tiles form a sideways scrolling strip of 44 px rows,
+     which clips a tile mid-word ("This node S"). The Cluster summary wraps to
+     two short rows instead; they stay shorter than the default tiles so the
+     first tab's content still starts above the fold. The selectors outrank the
+     kit's narrow-row rules. Readyset and ProxySQL share .cluster-tiles but keep
+     the kit strip: the class below is the Cluster place's own. */
+  .cluster-view .cluster-place-tiles .tile-grid {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+  .cluster-view .cluster-place-tiles .tile-item {
+    flex: 1 1 240px;
+  }
+  .cluster-view .cluster-place-tiles .tile-grid .metric-tile {
     min-height: 0;
     padding-block: var(--space-1-5);
   }
-  .cluster-tiles .tile-value {
+  .cluster-view .cluster-place-tiles .tile-grid .tile-value {
     font-size: var(--text-lg);
     line-height: var(--leading-lg);
   }
@@ -966,4 +978,475 @@
 
 .clusterset-form .clusterset-field input {
   font: inherit;
+}
+
+/* The whole-cluster read of a Group connection: the busy line with its Stop
+   control (in the status area) and the per-connection list under the map. */
+.cluster-peers-status {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+}
+
+.cluster-peers {
+  margin-top: var(--space-3);
+}
+
+.cluster-peers > .cluster-row-label {
+  display: block;
+}
+
+.cluster-peers ul {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--space-1) / 2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cluster-peers li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.cluster-peer-name {
+  flex: none;
+  font-weight: 600;
+}
+
+.cluster-peer-message {
+  min-width: 0;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.cluster-peer-findings {
+  margin: 0 0 var(--space-3);
+}
+
+.cluster-peer-findings > .cluster-row-label {
+  display: block;
+}
+
+/* The health window: the busy line while it measures (in the status area)
+   and the compact "Last N s" block under the tiles. */
+.cluster-window-status {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+}
+
+.cluster-window-busy {
+  align-self: center;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: cluster-window-pulse 1s ease-in-out infinite;
+}
+
+@keyframes cluster-window-pulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cluster-window-busy {
+    animation: none;
+  }
+}
+
+.cluster-window {
+  margin-top: var(--space-3);
+}
+
+.cluster-window > .cluster-row-label {
+  display: block;
+}
+
+.cluster-window-ist,
+.cluster-window-latency {
+  margin: var(--space-1-5) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.cluster-window-findings {
+  margin: 0 0 var(--space-3);
+}
+
+.cluster-window-findings > .cluster-row-label {
+  display: block;
+}
+
+/* U-3: at 720 px the "Last N s" block stays a two-column definition grid
+   (label, value) instead of one value per row. */
+@media (max-width: 900px) {
+  .cluster-window .inspector-fields {
+    grid-template-columns: fit-content(40%) minmax(0, 1fr);
+    gap: 4px var(--space-3);
+  }
+  .cluster-window .inspector-fields dd {
+    padding-left: 0;
+    margin-bottom: 0;
+  }
+}
+
+/* The Recovery advisor panel (galera-recovery-1.0): a dialog with the
+   collecting state, per-node evidence rows, host commands and the Node
+   access table. All server text renders as text (overflow-wrap anywhere). */
+dialog.cluster-recovery,
+dialog.cluster-recovery-review,
+dialog.cluster-recovery-chooser {
+  max-width: min(880px, calc(100vw - 2 * var(--space-4)));
+  max-height: calc(100vh - 2 * var(--space-4));
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-dialog);
+}
+dialog.cluster-recovery::backdrop,
+dialog.cluster-recovery-review::backdrop,
+dialog.cluster-recovery-chooser::backdrop {
+  background: var(--scrim);
+}
+dialog.cluster-recovery-review,
+dialog.cluster-recovery-chooser {
+  max-width: min(640px, calc(100vw - 2 * var(--space-4)));
+}
+
+.cluster-recovery .eyebrow,
+.cluster-recovery-review .eyebrow,
+.cluster-recovery-chooser .eyebrow {
+  display: block;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: var(--space-2);
+}
+
+.cluster-recovery-header {
+  margin: 0 0 var(--space-3);
+}
+
+.cluster-recovery-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+
+.cluster-recovery-intro {
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-stale {
+  border: 1px solid var(--line-warning, var(--line));
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-inventory,
+.cluster-recovery-ack {
+  margin-bottom: var(--space-3);
+}
+
+/* The acknowledgement is a full sentence: it wraps like the system-ack one
+   (ops.css .ops-system-ack) instead of stretching the dialog. */
+.cluster-recovery-ack {
+  align-items: flex-start;
+  white-space: normal;
+}
+
+.cluster-recovery-lead {
+  font-weight: 500;
+  margin: var(--space-2) 0;
+}
+
+.cluster-recovery-refused ul,
+.cluster-recovery-nodes ul,
+.cluster-recovery-commands ul {
+  margin: 0;
+  padding: 0 0 0 var(--space-4);
+}
+
+/* The Refused reasons read like the node notes (the small recovery text),
+   not the dialog's default list font. */
+.cluster-recovery-refused li {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-evidence-error {
+  margin: calc(-1 * var(--space-2)) 0 var(--space-3);
+}
+
+.cluster-recovery-nodes > ul {
+  padding-left: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.cluster-recovery-node {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+
+.cluster-recovery-node-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.cluster-recovery-node-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-node-access {
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-running,
+.cluster-recovery-position,
+.cluster-recovery-verdict,
+.cluster-recovery-need,
+.cluster-recovery-limit {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-need {
+  color: var(--ink);
+}
+
+.cluster-recovery-node-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-paste {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-paste textarea {
+  font-family: var(--font-code, monospace);
+  font-size: var(--text-sm);
+  resize: vertical;
+}
+
+/* The still-off confirmation: the exact quorum-override needs of the server
+ * with the per-node attestation control. */
+.cluster-recovery-stilloff {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-stilloff .hint {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+/* The installation form: labels in one fixed column and the inputs aligned in
+ * the second column, collapsing to one column at 720 px. */
+.cluster-recovery-install {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-install-provenance {
+  margin: 0;
+}
+
+.cluster-recovery-install-grid {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
+  align-items: baseline;
+}
+
+.cluster-recovery-install-grid > label {
+  font-size: var(--text-sm);
+  color: var(--ink);
+}
+
+.cluster-recovery-install-grid input,
+.cluster-recovery-install-grid .select {
+  font: inherit;
+  min-width: 0;
+  width: 100%;
+}
+
+.cluster-recovery-install-grid input[type="checkbox"] {
+  width: auto;
+  justify-self: start;
+}
+
+@media (max-width: 720px) {
+  .cluster-recovery-install-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* The stuck-claim acknowledgement in the review sheet: the confirmation
+ * sentence and its control beside the refusal. */
+.cluster-recovery-ack-unknown {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-ack-unknown .hint {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-access-error {
+  margin: var(--space-2) 0;
+}
+
+.cluster-recovery-command {
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-purpose {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-disabled button[aria-disabled] {
+  color: var(--ink-faint);
+}
+
+.cluster-recovery-why {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-access {
+  margin-top: var(--space-4);
+}
+
+.cluster-recovery-access table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+.cluster-recovery-access th,
+.cluster-recovery-access td {
+  text-align: left;
+  padding: var(--space-1) var(--space-2);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-review .cluster-recovery-output {
+  max-height: 16em;
+  overflow: auto;
+}
+
+.cluster-recovery-outcome {
+  margin: var(--space-3) 0;
+}
+
+.cluster-recovery-outcome-label {
+  font-weight: 500;
+}
+
+.cluster-recovery-warning {
+  margin: var(--space-1) 0;
+}
+
+.cluster-recovery-typed {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+}
+
+.cluster-recovery-typed input {
+  font: inherit;
+}
+
+.cluster-recovery-choices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-choice {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0 var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+}
+
+.cluster-recovery-choice .hint {
+  grid-column: 2;
+}
+
+dialog.cluster-recovery .sheet-buttons,
+dialog.cluster-recovery-review .sheet-buttons,
+dialog.cluster-recovery-chooser .sheet-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+/* A configuration finding's variable name, as code after the title. */
+.cluster-finding-setting {
+  margin-left: var(--space-1-5);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
 }

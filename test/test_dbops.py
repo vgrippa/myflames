@@ -41,6 +41,15 @@ def _budget(seconds):
 class TargetGaleraIdentityTests(unittest.TestCase):
     """A configured but disconnected MariaDB provider has no provider UUID."""
 
+    def test_nil_galera_node_uuid_is_not_a_session_identity(self):
+        for engine, identity in (
+                ('mariadb', dict(server_id='1', hostname='node', port='3306')),
+                ('mysql', dict(server_uuid='11111111-2222-3333-4444-555555555555'))):
+            with self.subTest(engine=engine):
+                with self.assertRaisesRegex(ValueError, 'Galera node UUID is missing or invalid'):
+                    dbops.target_session_guard(engine, dict(identity,
+                        wsrep_gcomm_uuid='00000000-0000-0000-0000-000000000000'))
+
     class Connection(object):
         def __init__(self, status=None, status_error=None, read_error=None):
             self.variables = dict(server_id='1', hostname='maria-standalone', port='3306',
@@ -351,6 +360,167 @@ class TargetGaleraIdentityTests(unittest.TestCase):
             with self.subTest(bad_version=repr(bad_version)):
                 with self.assertRaisesRegex(ValueError, 'server version is missing or invalid'):
                     dbops.target_session_guard('mariadb', dict(base, version=bad_version))
+
+
+class EvidenceReadFailureTests(unittest.TestCase):
+    REFUSAL = ("Review evidence did not come from one identified server. Nothing was sent. "
+               "Refresh and review again.")
+
+    def assert_read_failure(self, raw, original, detail=""):
+        from myflames.connector import ConnectorError
+        conn = dbops.TargetEvidenceConnection(raw)
+        self.assertIsNone(conn.read_failure)
+        message = "The identity check could not run: " + detail + self.REFUSAL
+        for read in (lambda: conn.run("SELECT 1"), conn.check, lambda: conn.run("SELECT 2")):
+            with self.assertRaises(ConnectorError) as caught:
+                read()
+            error = caught.exception
+            self.assertEqual(error.identity_outcome, "identity_unavailable")
+            self.assertIs(conn.read_failure, original)
+            self.assertIs(error.read_failure, original)
+            # The raw client error stays on the attribute only: chaining it
+            # as __cause__ would put client stderr into logged tracebacks.
+            self.assertIsNone(error.__cause__)
+            self.assertEqual(str(error), message)
+            self.assertEqual(error.args, (message,))
+            for private in ("private-password", "private stderr", "private_column"):
+                self.assertNotIn(private, str(error))
+        raw.run.assert_called_once()
+        self.assertTrue(raw.run.call_args[1]["retain_partial_stdout"])
+
+    def test_line_less_login_refusals_keep_original_cause_and_safe_message(self):
+        from myflames.connector import ConnectorError, PartialReadError
+        from myflames.reviewed_writes import failed_read_login
+        for code in (1045, 1698, 3118, 3955, 4151):
+            for error_type in (ConnectorError, PartialReadError):
+                with self.subTest(code=code, error_type=error_type.__name__):
+                    diagnostic = "ERROR %s (28000): Access denied for user 'private-password'" % code
+                    text = "mysql client exited 1: " + diagnostic + "\nprivate stderr: SELECT private_column"
+                    original = error_type(text, "") if error_type is PartialReadError else error_type(text)
+                    raw = mock.Mock(password="private-password")
+                    raw.run.side_effect = original
+                    self.assertTrue(failed_read_login(original))
+                    self.assert_read_failure(raw, original,
+                        "ERROR %s (28000): Access denied for user '[redacted]'. " % code)
+
+    def test_statement_denial_keeps_partial_error_instead_of_parser_error(self):
+        from myflames.connector import PartialReadError
+        from myflames.reviewed_writes import failed_read_login
+        for line in (2, 7):
+            with self.subTest(line=line):
+                diagnostic = ("ERROR 1142 (42000) at line %s: SHOW command denied to user "
+                              "'private-password'" % line)
+                original = PartialReadError("mysql client exited 1: " + diagnostic + "\nprivate stderr",
+                                            "incomplete identity output\n")
+                raw = mock.Mock(password="private-password")
+                raw.run.side_effect = original
+                self.assertFalse(failed_read_login(original))
+                self.assert_read_failure(raw, original,
+                    "ERROR 1142 (42000) at line %s: SHOW command denied to user '[redacted]'. " % line)
+
+    def test_transport_failure_without_a_safe_diagnostic_stays_private(self):
+        from myflames.connector import ConnectorError
+        for error_type in (ConnectorError, OSError, TimeoutError):
+            with self.subTest(error_type=error_type.__name__):
+                original = error_type("private stderr: private-password SELECT private_column")
+                raw = mock.Mock(password="private-password")
+                raw.run.side_effect = original
+                self.assert_read_failure(raw, original)
+
+    @staticmethod
+    def answer(values):
+        def reply(sql, extra_flags=None, **kwargs):
+            from _reviewed_replay import evidence_output
+            marker = re.search(r"SELECT '(myflames_evidence_[0-9a-f]{32})';\n", sql).group(1)
+            return evidence_output("1\n", marker, values, xml="--xml" in (extra_flags or []))
+        return reply
+
+    def test_invalid_identity_has_no_read_failure(self):
+        from myflames.connector import ConnectorError
+        for values in ({}, {"server_uuid": "invalid-uuid"}):
+            for flags in ([], ["--xml"]):
+                with self.subTest(values=values, flags=flags):
+                    raw = mock.Mock(password="private-password")
+                    raw.run.side_effect = self.answer(values)
+                    conn = dbops.TargetEvidenceConnection(raw)
+                    with self.assertRaises(ConnectorError) as caught:
+                        conn.run("SELECT 1", extra_flags=flags)
+                    self.assertEqual(str(caught.exception), "The identity check could not run: " + self.REFUSAL)
+                    self.assertIsNone(conn.read_failure)
+                    self.assertIsNone(caught.exception.read_failure)
+                    self.assertIsNone(caught.exception.__cause__)
+
+    def test_changed_identity_between_packets_has_no_read_failure(self):
+        from myflames.connector import ConnectorError
+        for flags in ([], ["--xml"]):
+            with self.subTest(flags=flags):
+                values = {"server_uuid": "11111111-2222-3333-4444-555555555555"}
+                raw = mock.Mock(password="private-password")
+                raw.run.side_effect = self.answer(values)
+                conn = dbops.TargetEvidenceConnection(raw)
+                self.assertEqual(conn.run("SELECT 1", extra_flags=flags), "1\n")
+                values["server_uuid"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                with self.assertRaises(ConnectorError) as caught:
+                    conn.run("SELECT 1", extra_flags=flags)
+                self.assertEqual(str(caught.exception), "The identity check could not run: " + self.REFUSAL)
+                self.assertIsNone(conn.read_failure)
+                self.assertIsNone(caught.exception.read_failure)
+                self.assertEqual(conn.variables["server_uuid"], "11111111-2222-3333-4444-555555555555")
+                self.assertEqual(raw.run.call_count, 2)
+
+    def test_profile_refusal_is_rethrown_unchanged_without_a_read_failure(self):
+        from myflames.connection_groups import ProfileReadError
+        original = ProfileReadError("The saved connection left this group. Nothing was sent.")
+        raw = mock.Mock(password="private-password")
+        raw.run.side_effect = original
+        conn = dbops.TargetEvidenceConnection(raw)
+        for read in (lambda: conn.run("SELECT 1"), conn.check, lambda: conn.run("SELECT 2")):
+            with self.assertRaises(ProfileReadError) as caught:
+                read()
+            self.assertIs(caught.exception, original)
+            self.assertEqual(conn.problem, str(original))
+            self.assertIsNone(conn.read_failure)
+            self.assertFalse(hasattr(caught.exception, "read_failure"))
+        raw.run.assert_called_once()
+
+    def test_cancellation_propagates_and_keeps_the_scope_unusable(self):
+        from myflames.connector import ConnectorError
+        for error_type in (KeyboardInterrupt, SystemExit):
+            with self.subTest(error_type=error_type.__name__):
+                original = error_type()
+                raw = mock.Mock(password="private-password")
+                raw.run.side_effect = original
+                conn = dbops.TargetEvidenceConnection(raw)
+                with self.assertRaises(error_type) as caught:
+                    conn.run("SELECT 1")
+                self.assertIs(caught.exception, original)
+                with self.assertRaises(ConnectorError) as sticky:
+                    conn.check()
+                self.assertEqual(sticky.exception.identity_outcome, "identity_unavailable")
+                self.assertEqual(str(sticky.exception), "The identity check could not run: " + self.REFUSAL)
+                raw.run.assert_called_once()
+
+    def test_validated_statement_error_keeps_optional_read_fallback(self):
+        from myflames.connector import ConnectorError, PartialReadError
+        values = {"server_uuid": "11111111-2222-3333-4444-555555555555"}
+        answer = self.answer(values)
+
+        def denied(sql, **kwargs):
+            raise PartialReadError("mysql client exited 1: ERROR 1142 (42000) at line 2: SHOW command denied\n"
+                                   "private stderr", answer(sql, **kwargs))
+
+        raw = mock.Mock(password="private-password")
+        raw.run.side_effect = denied
+        conn = dbops.TargetEvidenceConnection(raw)
+        with self.assertRaises(ConnectorError) as caught:
+            conn.run("SHOW GLOBAL STATUS")
+        self.assertEqual(str(caught.exception), "ERROR 1142 (42000) at line 2: SHOW command denied")
+        self.assertFalse(hasattr(caught.exception, "identity_outcome"))
+        self.assertIsNone(conn.read_failure)
+        self.assertIsNone(conn.problem)
+        self.assertEqual(conn.variables, values)
+        conn.check()
+        raw.run.assert_called_once()
 
 
 class EvidenceTransportErrorTests(unittest.TestCase):

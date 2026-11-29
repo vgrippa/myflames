@@ -372,7 +372,8 @@ def _single_flight_read(path, payload, workspace, work, options=None, exclusive=
         guard()
     peers = members(profiles, current)
     credentials = []
-    if path == "/api/live/topology":
+    if path in ("/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
+                "/api/live/cluster/recovery/collect") and current is not None:
         from .workspace_store import _same_endpoint, _stored_ref
         # Public profile projections deliberately omit secret_ref. Read only
         # private metadata here, never the vault/keychain password. A save
@@ -430,7 +431,13 @@ def _reraise_redacted(exc, password):
     text = str(exc)
     scrubbed = redact(text, password)
     if scrubbed != text:
-        raise type(exc)(scrubbed)
+        rebuilt = type(exc)(scrubbed)
+        # Classifiers read these from the raised error (for example
+        # galera_peers._server_answered); rebuilding must not drop them.
+        for name in ('read_failure', 'server_error_code'):
+            if hasattr(exc, name):
+                setattr(rebuilt, name, getattr(exc, name))
+        raise rebuilt
     raise exc
 
 
@@ -1854,6 +1861,16 @@ _ACTION_WRITE_PATHS = ("/api/live/cluster/action",
 _ACTION_PATHS = tuple(_ACTION_KINDS)
 _WRITE_PATHS = _WRITE_PATHS + _ACTION_WRITE_PATHS
 _CONNECTION_PATHS = _CONNECTION_PATHS + _ACTION_PATHS
+# Recovery bypasses _CONNECTION_PATHS: stopped-node evidence must work while
+# the active SQL node is down. Saved endpoint, group generation and complete
+# consent-scope checks replace the active-login pre-check, including at login.
+_CLUSTER_RECOVERY_PATHS = tuple("/api/live/cluster/recovery/" + operation for operation in
+                                ("node", "collect", "evidence", "commands", "review", "run", "cancel"))
+# run changes server state and owns risky policy, review-token and audit checks.
+_WRITE_PATHS = _WRITE_PATHS + ("/api/live/cluster/recovery/run",)
+# node saves only local metadata, like SSH connection saves. collect reads;
+# evidence, commands and review change only the local recovery session/store.
+# cancel is an outcome path below: interrupting a command cannot prove it stopped.
 #: Import CSV (csv_import_api.py): choose or open a file, inspect it, plan
 #: and apply an import, its progress and Stop. Plan reads the server with the
 #: saved password; apply is a write: the policy runs first (Read-only refuses,
@@ -1882,7 +1899,9 @@ _ACTION_PROGRESS_PATH = "/api/live/action/progress"
 # their existing lifetime. The handler also checks _WRITE_PATHS defensively.
 _CANCELLABLE_READ_PATHS = (_SERVER_VIEW_PATHS + _REPLICATION_READ_PATHS + _CATALOG_PATHS
                          + _TABLE_COLUMNS_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_READ_PATHS
-                         + ("/api/live/topology", "/api/live/readiness"))
+                         + ("/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
+                            "/api/live/cluster/recovery/collect",
+                            "/api/live/readiness"))
 _ACTION_PROGRESS_LOCK = threading.Lock()
 #: Maximum database names returned by /api/connection/test.
 _TEST_DATABASES_LIMIT = 1000
@@ -2728,15 +2747,16 @@ def _action_response(path, payload, workspace):
     progress = None
     if reviewed is not None:
         timeout, idle_timeout = module.ACTION_TIMEOUT, None
-        if kind == "cluster" and reviewed.get("via") == "mysqlsh":
-            # Clone reviews carry longer limits than ordinary Shell actions.
+        if kind == "cluster":
+            # Maintenance and clone reviews carry their own send limits.
             # Progress starts before token validation, so accept only integer
             # durations here; execution still uses the fresh, bound plan.
-            timeout = reviewed.get("timeout_s", module.SHELL_TIMEOUT)
+            default_timeout = module.SHELL_TIMEOUT if reviewed.get("via") == "mysqlsh" else module.ACTION_TIMEOUT
+            timeout = reviewed.get("timeout_s", default_timeout)
             if type(timeout) is not int or timeout <= 0:
-                timeout = module.SHELL_TIMEOUT
+                timeout = default_timeout
             proposed_idle = reviewed.get("idle_timeout_s")
-            if type(proposed_idle) is int and 0 < proposed_idle <= timeout:
+            if reviewed.get("via") == "mysqlsh" and type(proposed_idle) is int and 0 < proposed_idle <= timeout:
                 idle_timeout = proposed_idle
         progress = _action_progress(workspace).start(payload.get("progress_id"), len(statements),
                                                      timeout, idle_timeout=idle_timeout)
@@ -2786,19 +2806,55 @@ def _action_response(path, payload, workspace):
         safety = dbops.connection_safety(target_profile if routed else _request_profile(connection, workspace.store), route,
                                          store=workspace.store)
         identity = dbops.connection_identity(plain, safety)
+        requested_action = payload.get("action") if planning else reviewed["action"]
+        bootstrap_group = (kind == "cluster" and isinstance(requested_action, str)
+                           and requested_action.split(":", 1)[0] == "bootstrap_pc"
+                           and bool(route.get("group_name")))
+        action_connection = None
 
         def group_checks():
+            from . import connection_groups
             from .connection_groups import GroupScope
             from .replication import profile_opener
-            current = workspace.store.get("profile", target_profile["id"])
-            profiles = workspace.store.list("profile")
+            if bootstrap_group:
+                _group, profiles, _members, current = connection_groups.read_group_members(
+                    workspace.store, route["group_name"], target_profile["id"], target_profile,
+                    target_profile.get("group_generation"), read_name="Cluster")
+            else:
+                current = workspace.store.get("profile", target_profile["id"])
+                profiles = workspace.store.list("profile")
             scope = GroupScope(profiles, current)
             opener = profile_opener(workspace.store, current["id"], current,
                                     group_name=route["group_name"], connection=route)
-            return {"group_name": route["group_name"], "group_profiles": profiles,
-                    "current_profile": current, "read_options": {
-                        "profiles": scope.profiles, "open_profile": scope.opener(opener),
-                        "current_profile_id": current["id"], "current_profile": current}}
+            checks = {"group_name": route["group_name"], "group_profiles": profiles,
+                      "current_profile": current, "read_options": {
+                          "profiles": scope.profiles, "open_profile": scope.opener(opener),
+                          "current_profile_id": current["id"], "current_profile": current}}
+            if bootstrap_group:
+                # The callable is invoked once while planning and again by
+                # execution's fresh plan. It cannot join an earlier view read
+                # or borrow that view's active connection or observations.
+                def bootstrap_peers():
+                    from . import galera_peers
+                    if action_connection is None:
+                        raise ValueError("The Cluster action has no active connection for its peer comparison.")
+
+                    def consent():
+                        current_target()
+                        connection_groups.read_group_members(
+                            workspace.store, route["group_name"], target_profile["id"], target_profile,
+                            target_profile.get("group_generation"), read_name="Cluster")
+
+                    consent()
+                    result = galera_peers.read_peers(
+                        workspace.store, route["group_name"], target_profile["id"], target_profile,
+                        target_profile.get("group_generation"), None, consent, action_connection,
+                        recovery=True)
+                    consent()
+                    return result["peers"]
+
+                checks["bootstrap_peers"] = bootstrap_peers
+            return checks
 
         candidate_expected = (expect or {}).get("replica_candidate")
         candidate_action = payload.get("action") if planning else reviewed["action"]
@@ -2884,8 +2940,10 @@ def _action_response(path, payload, workspace):
                 from .clusterset_execution import supervise_shell
                 supervisor = getattr(workspace, "lifecycle", None) if kind == "cluster" else None
                 with guarded_connection(options) as conn, supervise_shell(conn, supervisor, None):
+                    action_connection = conn
                     plan = _action_plan(kind, module, conn, payload, target=binding,
-                                        group_checks=group_checks if routed else None)
+                                        group_checks=group_checks if routed or bootstrap_group else None)
+                action_connection = None
                 candidate_expected = (plan.get("expect") or {}).get("replica_candidate")
                 if routed:
                     current_target()
@@ -2948,7 +3006,10 @@ def _action_response(path, payload, workspace):
             password = audit.password = options.get("password")
             audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
             with guarded_connection(options) as conn:
-                extra = {"target": current_target, "group_checks": group_checks} if routed else {}
+                action_connection = conn
+                extra = {"target": current_target} if routed else {}
+                if routed or bootstrap_group:
+                    extra["group_checks"] = group_checks
                 from .clusterset_execution import supervise_shell
                 supervisor = (getattr(workspace, "lifecycle", None)
                               if kind == "cluster" and (
@@ -2958,6 +3019,7 @@ def _action_response(path, payload, workspace):
                 with supervise_shell(conn, supervisor, audit):
                     result = module.execute_action(conn, reviewed, audit=audit, typed=typed, before_send=before_send,
                                                    progress=progress, **extra)
+            action_connection = None
             result["policy"] = out["policy"]
             return result
         except KeyboardInterrupt as exc:
@@ -3153,6 +3215,104 @@ def api_response(path, payload, workspace=None):
         return _single_flight_read(path, payload, workspace, lambda: topology_group.read_group(
             workspace.store, connection["group_name"], section, current["id"],
             expected_current=current, expected_generation=current.get("group_generation")))
+    if path in _CLUSTER_RECOVERY_PATHS:
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        from . import cluster_recovery
+        return cluster_recovery.response(path, payload, workspace)
+    if path == "/api/live/cluster/peers":
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        from . import cluster, connection_groups, galera_peers, replication
+        from .editor_session import _connection_facts
+        from .live import connection_options
+        connection = payload.get("connection")
+        if not isinstance(connection, dict) or not connection.get("group_name"):
+            raise ValueError("This saved connection is outside the current connection group.")
+        # Group consent precedes credentials, including the active password.
+        _connection_facts(payload, workspace.store)
+        _profiles, current = connection_groups.request_profiles(workspace.store, connection)
+        if current is None:
+            raise ValueError("This saved connection is outside the current connection group.")
+        request = {"connection": connection}
+
+        def read_cluster_peers():
+            # Retain the dispatch snapshot across the single-flight boundary.
+            connection_groups.read_group_members(
+                workspace.store, connection["group_name"], current["id"], current,
+                current.get("group_generation"), read_name="Cluster")
+            filled = _with_saved_password(request, workspace)
+            options = connection_options(filled["connection"])
+            options.update(query_timeout=galera_peers.QUERY_SECONDS,
+                           connect_timeout=galera_peers.QUERY_SECONDS)
+            try:
+                with _group_guarded_connection(options, connection, workspace.store) as conn:
+                    # No saved-profile opener and no observation token: the
+                    # active report is built here from this connection alone
+                    # and never persisted or routed.
+                    report = cluster.read_status(
+                        conn, reached_host=replication.reached_host(options),
+                        current_profile_id=current["id"])
+                    if not report.get("available") or report.get("kind") not in ("galera", "pxc"):
+                        return {"schema": galera_peers.SCHEMA_VERSION, "available": False,
+                                "message":
+                                "This connection has no available Galera or Percona XtraDB Cluster report."}
+                    if getattr(report, "_galera_bound", False) is not True:
+                        return {"schema": galera_peers.SCHEMA_VERSION, "available": False,
+                                "message": getattr(report, "_galera_unbound_reason", None) or
+                                cluster._GALERA_UNBOUND_NOTE}
+                    result = galera_peers.read_peers(
+                        workspace.store, connection["group_name"], current["id"], current,
+                        current.get("group_generation"), report, conn._login_guard, conn)
+                    result.update(available=True, kind=report["kind"], active_profile_id=current["id"])
+                    return result
+            except (ValueError, ConnectorError) as exc:
+                _reraise_redacted(exc, options.get("password"))
+
+        return _single_flight_read(path, request, workspace, read_cluster_peers)
+    if path == "/api/live/cluster/window":
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        from . import connection_groups, galera_window
+        from .editor_session import _connection_facts
+        from .live import connection_options
+        # Validate group consent before secret lookup, while allowing an
+        # ordinary saved or unsaved connection to sample its active node.
+        _connection_facts(payload, workspace.store)
+        connection = payload["connection"]
+        _profiles, current = connection_groups.request_profiles(workspace.store, connection)
+        grouped = connection.get("group_name") is not None
+        if grouped and current is None:
+            raise ValueError("This saved connection is outside the current connection group.")
+        interval = payload.get("interval_s", galera_window.DEFAULT_INTERVAL)
+        if isinstance(interval, bool) or not isinstance(interval, int):
+            interval = galera_window.DEFAULT_INTERVAL
+        interval = max(galera_window.MIN_INTERVAL, min(galera_window.MAX_INTERVAL, interval))
+        request = {"connection": connection, "interval_s": interval}
+
+        def read_cluster_window():
+            if grouped:
+                # Carry the dispatch snapshot across the single-flight boundary.
+                # This reads saved metadata only; it never opens another member.
+                connection_groups.read_group_members(
+                    workspace.store, connection["group_name"], current["id"], current,
+                    current.get("group_generation"), read_name="Cluster")
+            filled = _with_saved_password(request, workspace)
+            options = connection_options(filled["connection"])
+            try:
+                with _group_guarded_connection(options, connection, workspace.store) as conn:
+                    result = galera_window.sample_window(conn, interval)
+                    if getattr(result, "_available", False) is not True:
+                        return {"schema": galera_window.SCHEMA_VERSION, "available": False,
+                                "message": getattr(result, "_unavailable_message", None) or
+                                galera_window.IDENTITY_UNAVAILABLE}
+                    superseded = getattr(galera_window, "superseded_findings", None)
+                    result.update(available=True, supersedes=superseded(result) if superseded is not None else [])
+                    return result
+            except (ValueError, ConnectorError) as exc:
+                _reraise_redacted(exc, options.get("password"))
+
+        return _single_flight_read(path, request, workspace, read_cluster_window)
     if path in _TOPOLOGY_CHANGE_PATHS:
         if workspace is None:
             raise ValueError("This operation requires a running workspace.")
@@ -3778,6 +3938,7 @@ _PLAN_PATHS = ("/api/analyze", "/api/render", "/api/report", "/api/compare")
 _SQL_OUTCOME_PATHS = _WRITE_PATHS + ("/api/table-data/apply", "/api/table-data/cancel", "/api/table-data/close",
                                      "/api/editor/rollback", "/api/editor/stop", "/api/editor/close",
                                      "/api/editor/use", "/api/lifecycle/cancel", "/api/live/cancel",
+                                     "/api/live/cluster/recovery/cancel",
                                      "/api/import/csv/stop")
 
 
@@ -4098,7 +4259,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/profiles/forget-password", "/api/ssh/hosts",
                              "/api/live/start", "/api/live/status", "/api/live/cancel", "/api/connection/test",
                              "/api/connect",
-                             "/api/live/topology", "/api/live/index-suggestion", "/api/live/top", "/api/live/slow-log", "/api/live/digest-histogram", "/api/live/digest-tables",
+                             "/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
+                             "/api/live/index-suggestion", "/api/live/top", "/api/live/slow-log", "/api/live/digest-histogram", "/api/live/digest-tables",
                              "/api/live/running", "/api/live/sessions", "/api/live/sessions/history", "/api/live/ddl-progress",
                              "/api/live/locks", "/api/live/innodb", "/api/live/error-log", "/api/live/cluster", "/api/live/proxysql",
                              "/api/live/kill", "/api/live/kill/prepare",
@@ -4125,7 +4287,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/analysis/prepare-query") + _LIFECYCLE_PATHS \
                 + _REPLICATION_PATHS + _CATALOG_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_PATHS + _TOPOLOGY_CHANGE_PATHS + _ACTION_PATHS + _ACCOUNT_PATHS + _DIAGRAM_PATHS + _SCHEMA_VERSION_PATHS + _COMPARE_PATHS + _APP_UPDATE_PATHS \
                 + _CLIENT_PATHS + _MANAGED_SHELL_PATHS + _NEWS_PATHS + _SETTINGS_PATHS + _PARAM_VERSION_PATHS + _CSV_IMPORT_PATHS + _SLOW_LOG_PATHS \
-                + _SSH_CONNECTION_PATHS + _FILES_PATHS + ("/api/live/readiness", "/api/connections/import") \
+                + _SSH_CONNECTION_PATHS + _FILES_PATHS + _CLUSTER_RECOVERY_PATHS + ("/api/live/readiness", "/api/connections/import") \
                 + _BASELINE_PATHS \
                 + (_ACTION_PROGRESS_PATH, "/api/live/proxysql/digests", "/api/live/readyset",
                    "/api/live/readyset/explain-cache", "/api/live/readyset/export-caches"):
@@ -4174,6 +4336,12 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self._send(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
                        {"error": str(exc), "code": exc.code})
         except Exception as exc:
+            if self.path == '/api/live/cluster/recovery/run':
+                from .cluster_recovery import RunOutcomeUnknown
+                if isinstance(exc, RunOutcomeUnknown):
+                    self._send(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',
+                                     'audit_id': exc.audit_id, 'progress_id': exc.progress_id})
+                    return
             if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                 TimeoutError, socket.timeout)) and (sending or payload is None):
                 # The 200 response send already began, or the client went away

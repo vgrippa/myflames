@@ -2324,6 +2324,7 @@ class TargetEvidenceConnection(object):
         self.connection = conn
         self.variables = None
         self.problem = None
+        self.read_failure = None
         self._consent_error = None
 
     def __getattr__(self, name):
@@ -2373,7 +2374,11 @@ class TargetEvidenceConnection(object):
         if self.problem:
             error = ConnectorError(self.problem)
             error.identity_outcome = "identity_unavailable"
-            raise error
+            # Callers classify the original read failure from this attribute.
+            # It is never chained: a __cause__ would put raw client stderr
+            # into any traceback a log prints.
+            error.read_failure = self.read_failure
+            raise error from None
 
     def run_write(self, *args, **kwargs):
         self.check()
@@ -2430,10 +2435,14 @@ class TargetEvidenceConnection(object):
                 text = self.connection.run("DELIMITER %s\n%s%s\n" % (delimiter, body, delimiter),
                                            extra_flags=flags, **kwargs)
             except PartialReadError as exc:
+                failure = exc
                 match = _target_error_match(str(exc))
                 if not match or int(match.group(2)) != 2 or 2000 <= int(match.group(1)) <= 2999:
                     raise
                 text, failure = exc.stdout, exc
+            except BaseException as exc:
+                failure = exc
+                raise
             if "--xml" in flags:
                 # mysql prints one XML document per result set. Preserve the
                 # original result document exactly for Reader.named().
@@ -2492,6 +2501,9 @@ class TargetEvidenceConnection(object):
                 self.problem = str(exc)
                 raise
             cause = failure if failure is not None else exc
+            # Keep the original transport result private for classification.
+            # Locally rejected identity data has no failed read to retain.
+            self.read_failure = failure
             detail = (_evidence_error_text(cause, getattr(self.connection, "password", None))
                       if isinstance(cause, ConnectorError) else
                       str(cause) if isinstance(cause, _TargetIdentityError) else "")
@@ -2643,7 +2655,8 @@ def target_session_guard(engine, identity):
         raise ValueError("This server has no supported reviewed identity guard. Nothing was sent.")
     if "wsrep_gcomm_uuid" in identity or target_has_galera(identity, engine):
         uuid = identity.get("wsrep_gcomm_uuid")
-        if not isinstance(uuid, str) or not _TARGET_UUID.fullmatch(uuid):
+        if (not isinstance(uuid, str) or not _TARGET_UUID.fullmatch(uuid) or
+                uuid == "00000000-0000-0000-0000-000000000000"):
             raise ValueError("The identity check could not run: the reviewed Galera node UUID is missing or invalid. Nothing was sent. "
                              "Refresh and review again.")
         # MariaDB 10.11/11.4/11.8 sql/sql_show.cc: GLOBAL_STATUS uses

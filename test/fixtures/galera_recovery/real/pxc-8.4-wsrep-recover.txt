@@ -1,0 +1,23 @@
+2026-11-27T17:54:30.845705Z 0 [System] [MY-015015] [Server] MySQL Server - start.
+2026-11-27T17:54:31.011364Z 0 [Warning] [MY-011070] [Server] 'binlog_format' is deprecated and will be removed in a future release.
+2026-11-27T17:54:31.011386Z 0 [Warning] [MY-011068] [Server] The syntax 'wsrep_slave_threads' is deprecated and will be removed in a future release. Please use wsrep_applier_threads instead.
+2026-11-27T17:54:31.012316Z 0 [Warning] [MY-010097] [Server] Insecure configuration for --secure-log-path: Current value does not restrict location of generated files. Consider setting it to a valid, non-empty path.
+2026-11-27T17:54:31.012330Z 0 [Warning] [MY-000000] [WSREP] Setting sql_require_primary_key=ON because pxc_strict_mode is ENFORCING or MASTER.
+2026-11-27T17:54:31.013458Z 0 [System] [MY-010116] [Server] /usr/sbin/mysqld (mysqld 8.4.11-12.1) starting as process 1
+2026-11-27T17:54:31.020031Z 1 [System] [MY-013576] [InnoDB] InnoDB initialization has started.
+get_mempolicy: Operation not permitted
+2026-11-27T17:54:31.033699Z 1 [Warning] [MY-011873] [InnoDB] Failed to set NUMA memory policy to MPOL_INTERLEAVE: Operation not permitted
+get_mempolicy: Operation not permitted
+2026-11-27T17:54:31.048867Z 0 [Warning] [MY-011879] [InnoDB] Failed to set NUMA memory policy of buffer pool page frames with mbind(0xffff8fd1f000,137236480,MPOL_INTERLEAVE,...,...,MPOL_MF_MOVE) failed with Operation not permitted
+2026-11-27T17:54:31.052688Z 1 [Warning] [MY-011875] [InnoDB] Failed to set NUMA memory policy to MPOL_DEFAULT: Operation not permitted
+2026-11-27T17:54:31.371703Z 1 [System] [MY-013577] [InnoDB] InnoDB initialization has ended.
+2026-11-27T17:54:31.444099Z 1 [Note] [MY-000000] [WSREP] wsrep_init_schema_and_SR (nil)
+2026-11-27T17:54:31.456196Z 1 [System] [MY-000000] [WSREP] PXC upgrade completed successfully
+2026-11-27T17:54:31.477329Z 0 [Note] [MY-000000] [WSREP] Before binlog recovery (wsrep position: a9ba9617-ea73-11f1-9750-620d7aed1bfb:35)
+2026-11-27T17:54:31.477358Z 0 [Note] [MY-000000] [WSREP] After binlog recovery (wsrep position: a9ba9617-ea73-11f1-9750-620d7aed1bfb:35)
+2026-11-27T17:54:31.477361Z 0 [System] [MY-010229] [Server] Starting XA crash recovery...
+2026-11-27T17:54:31.481249Z 0 [System] [MY-010232] [Server] XA crash recovery finished.
+2026-11-27T17:54:31.482122Z 0 [Warning] [MY-011825] [InnoDB] Skipping buffer pool dump/restore during wsrep recovery.
+2026-11-27T17:54:31.541697Z 0 [Note] [MY-000000] [WSREP] Recovered position: a9ba9617-ea73-11f1-9750-620d7aed1bfb:35
+2026-11-27T17:54:33.018650Z 0 [System] [MY-010910] [Server] /usr/sbin/mysqld: Shutdown complete (mysqld 8.4.11-12.1)  Percona XtraDB Cluster (GPL), Release rel12, Revision dca75e8, WSREP version 26.1.4.3.
+2026-11-27T17:54:33.018666Z 0 [System] [MY-015016] [Server] MySQL Server - end.

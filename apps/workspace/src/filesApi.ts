@@ -90,6 +90,9 @@ export type HostKeyScan = {
   host: string;
   keys: { type: string; bits: number; fingerprint: string }[];
   token: string;
+  /** A sentence to show above the fingerprint, or null: set when a different
+   * key is already trusted for the bare host name of a non-default port. */
+  warning: string | null;
 };
 /** A saved connection by id, or a draft from the connection sheet. */
 export type SshTarget = { id: string } | { connection: SshConnectionDraft; secret?: string };

@@ -535,6 +535,9 @@ try {
   assert.equal(await page.$eval('.hostkey-kind', (el) => el.textContent), 'ED25519 (256 bits)');
   assert.equal(await page.$eval('code.hostkey-fingerprint', (el) => el.textContent), 'SHA256:abcdef123456');
   assert.ok(await page.$('.hostkey-copy[aria-label="Copy the ED25519 fingerprint"]'), 'each fingerprint has a Copy button');
+  assert.equal(await page.$('.hostkey-warning'), null, 'no warning notice when the scan carries no warning');
+  assert.equal(await page.$('.hostkey-warning-check'), null, 'no confirmation step when the scan carries no warning');
+  assert.equal(await page.$eval('.hostkey-trust-button', (el) => el.disabled), false, 'Trust is enabled without a warning');
   assert.ok(!requestsTo('/api/ssh/hostkey/scan')[0].body.secret, 'the host-key scan never carries a secret');
 
   // Back returns to the form with its typed values, focus on Test connection.
@@ -636,6 +639,44 @@ try {
   assert.ok((await events()).some((e) => e[0] === 'hostkey-cancel'), 'Cancel calls onCancel');
   assert.equal(await page.evaluate(() => (document.activeElement && document.activeElement.id) || ''), 'open-hostkey',
     'Escape returns focus to the control that opened the host-key sheet');
+
+  // ---- Scan warning: an explicit confirmation before Trust -------------------
+  // A non-default port whose bare host name is trusted with a different key
+  // gets a warning; Trust stays disabled until the box is checked.
+  route('/api/ssh/hostkey/scan', { body: {
+    host: '[127.0.0.1]:2222',
+    keys: [{ type: 'ED25519', bits: 256, fingerprint: 'SHA256:warn' }],
+    token: 'tok-warn',
+    warning: '127.0.0.1 is already trusted with a different host key (/x/ssh_known_hosts, line 1). ' +
+      'The server now offers another key: verify the change with the host administrator before trusting it.',
+  }, delay: 60 });
+  route('/api/ssh/hostkey/trust', { body: { trusted: true, host: '[127.0.0.1]:2222' }, delay: 60 });
+  await page.click('#open-hostkey');
+  await page.waitForSelector('dialog.hostkey-sheet code.hostkey-fingerprint');
+  assert.match(await page.$eval('.hostkey-warning', (el) => el.textContent || ''),
+    /already trusted with a different host key/, 'the scan warning shows in the trust step');
+  const warnFirst = await page.evaluate(() => {
+    const warn = document.querySelector('.hostkey-warning');
+    const list = document.querySelector('.hostkey-list');
+    return !!warn && !!list && !!(warn.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+  assert.ok(warnFirst, 'the warning sits above the fingerprint');
+  assert.equal(await page.$eval('.hostkey-warning-check', (el) => el.textContent || ''),
+    'I checked that this key belongs to 127.0.0.1:2222', 'the confirmation names host and port');
+  assert.equal(await page.$eval('.hostkey-trust-button', (el) => el.disabled), true,
+    'Trust is disabled until the warning is confirmed');
+  const trustsBeforeWarn = requestsTo('/api/ssh/hostkey/trust').length;
+  await page.click('.hostkey-trust-button').catch(() => {});
+  await sleep(300);
+  assert.equal(requestsTo('/api/ssh/hostkey/trust').length, trustsBeforeWarn, 'a disabled Trust sends nothing');
+  await page.click('.hostkey-warning-check input');
+  assert.equal(await page.$eval('.hostkey-trust-button', (el) => el.disabled), false, 'the confirmation enables Trust');
+  await page.click('.hostkey-trust-button');
+  await waitFor(() => requestsTo('/api/ssh/hostkey/trust').length > trustsBeforeWarn);
+  assert.deepEqual(requestsTo('/api/ssh/hostkey/trust').pop().body, { token: 'tok-warn' },
+    'Trust sends the token after the confirmation');
+  await page.waitForSelector('dialog.hostkey-sheet', { hidden: true });
+  assert.ok((await events()).some((e) => e[0] === 'trusted'), 'Trust and connect runs onTrusted after the confirmation');
 
   // ---- Deleting the connection the fallback opened opens no other ----------
   // No remembered selection: the first connection opens on its own; deleting

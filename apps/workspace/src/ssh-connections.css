@@ -194,3 +194,20 @@
 .hostkey-retry {
   margin-top: var(--space-2);
 }
+/* The non-default-port warning and its confirmation: Trust stays disabled
+   until the box is checked (SshConnections.tsx). */
+.hostkey-warning {
+  margin: 0 0 var(--space-2);
+}
+.hostkey-warning-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-md);
+  line-height: var(--leading-md);
+}
+.hostkey-warning-check input {
+  flex: none;
+  margin-top: 3px;
+}
