@@ -58,12 +58,15 @@
 #                 openssh-server. The node's data volume is mounted READ-WRITE
 #                 at /var/lib/mysql (the path the server uses), sshd listens on
 #                 127.0.0.1 at node port + 20 (galera-1 34121, pxc-1 34221),
-#                 key-only login as user mflab with the lab key. mflab has the
-#                 server user's uid and gid (useradd -o), not a sudo rule: the
-#                 datadir files are owned by that uid, so the recovery command
-#                 (mariadbd/mysqld --wsrep-recover --datadir=/var/lib/mysql
-#                 ...) runs as the file owner with no sudo, tty or PATH
-#                 problem, and mflab gets no root. The server binaries are
+#                 key-only login as the image's own server account (mysql in
+#                 both the MariaDB and the PXC image) with the lab key. The
+#                 login IS the server account, not a mflab alias with a shared
+#                 uid and not a sudo rule: mysqld uses --user only when started
+#                 as root, and the product's recovery row runs over SSH as this
+#                 login, so the recovery command (mariadbd/mysqld
+#                 --wsrep-recover --datadir=/var/lib/mysql ...) runs as the
+#                 owner of the datadir files with no sudo, tty or PATH problem,
+#                 and the login gets no root. The server binaries are
 #                 linked into /usr/local/bin for non-interactive logins. up
 #                 starts no exec container; recover, up and exec-down remove
 #                 it before a node starts again. profiles saves a connection
@@ -676,40 +679,42 @@ ssh_up() {
 }
 
 # --- exec containers (--ssh-exec) --------------------------------------------
-# exec_image CLUSTER: the cluster's own server image plus openssh-server, and
-# the login user mflab with the SERVER USER'S uid and gid (useradd -o: the
-# number is shared with mysql, so mflab owns the datadir files and runs the
-# recovery command as that owner, no sudo needed). The account is unlocked
-# without a password ("*"), the server binaries are linked into
-# /usr/local/bin (a non-interactive ssh command has a short PATH without
-# /usr/sbin). galera: Ubuntu (apt-get); pxc: UBI (microdnf), like arb_image.
+# exec_image CLUSTER: the cluster's own server image plus openssh-server, with
+# key login for the image's own SERVER ACCOUNT (mysql in both the MariaDB and
+# the PXC image; the build asserts it exists). The account gets a login shell
+# and a real home (/home/mysql, created when the image has none) so sshd
+# accepts the login and has a place for authorized_keys, and it is unlocked
+# without a usable password ("*": no password login is possible, like the
+# sidecar account). The server binaries are linked into /usr/local/bin (a
+# non-interactive ssh command has a short PATH without /usr/sbin). galera:
+# Ubuntu (apt-get); pxc: UBI (microdnf), like arb_image.
 exec_image() {
   local c="$1" img tag pkg
-  img="$(wsrep_image "$c")"; tag="mf-$c-exec:$(cluster_version "$c")-1"
+  img="$(wsrep_image "$c")"; tag="mf-$c-exec:$(cluster_version "$c")-2"
   if docker image inspect "$tag" > /dev/null 2>&1; then echo "$tag"; return 0; fi
-  log "$c: building $tag ($img + openssh-server, user mflab with the mysql uid and gid)"
+  log "$c: building $tag ($img + openssh-server, key login as the server account mysql)"
   if [ "$c" = galera ]; then
     pkg='apt-get update && apt-get install -y --no-install-recommends openssh-server && rm -rf /var/lib/apt/lists/*'
   else
     pkg='microdnf install -y openssh-server && microdnf clean all'
   fi
-  printf 'FROM %s\nUSER root\nRUN %s \\\n && useradd -o -u "$(id -u mysql)" -g "$(id -g mysql)" -m -d /home/mflab -s /bin/bash mflab \\\n && sed -i "s/^mflab:!:/mflab:*:/;s/^mflab:!!:/mflab:*:/" /etc/shadow \\\n && for b in mysqld mariadbd mysqld_safe mariadbd-safe; do p="$(command -v "$b" 2>/dev/null || true)"; [ -z "$p" ] || ln -sf "$p" "/usr/local/bin/$b"; done\n' \
+  printf 'FROM %s\nUSER root\nRUN %s \\\n && id mysql \\\n && usermod -s /bin/bash mysql \\\n && mkdir -p /home/mysql \\\n && usermod -d /home/mysql mysql \\\n && chown mysql:mysql /home/mysql \\\n && sed -i "s/^mysql:[^:]*:/mysql:*:/" /etc/shadow \\\n && for b in mysqld mariadbd mysqld_safe mariadbd-safe; do p="$(command -v "$b" 2>/dev/null || true)"; [ -z "$p" ] || ln -sf "$p" "/usr/local/bin/$b"; done\n' \
     "$img" "$pkg" \
     | docker build -q -t "$tag" - > /dev/null 2> "$LOGS/$c-exec-build.log" \
     || { log "$c: exec image build failed: $(tail -3 "$LOGS/$c-exec-build.log")"; return 1; }
   echo "$tag"
 }
 
-# exec_ssh PORT COMMAND: key-only login as mflab with the lab key (the known
+# exec_ssh PORT COMMAND: key-only login as mysql with the lab key (the known
 # hosts file stays in the isolated home).
 exec_ssh() {
   ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
       -o UserKnownHostsFile="$(ssh_key).known_hosts" -o ConnectTimeout=5 \
-      -i "$(ssh_key)" -p "$1" mflab@127.0.0.1 "$2" < /dev/null 2> /dev/null
+      -i "$(ssh_key)" -p "$1" mysql@127.0.0.1 "$2" < /dev/null 2> /dev/null
 }
 
-# exec_smoke NODE: sshd answers, the datadir is writable by mflab and the
-# server binary is on its PATH.
+# exec_smoke NODE: sshd answers, the datadir is writable by the mysql login
+# and the server binary is on its PATH.
 exec_smoke() {
   exec_ssh "$(exec_port "$1")" 'test -d /var/lib/mysql && test -w /var/lib/mysql && { command -v mariadbd || command -v mysqld; } > /dev/null'
 }
@@ -768,7 +773,7 @@ EOF
 }
 
 # write_exec_wsrep_cnf NODE: write exec_wsrep_cnf into the exec container's
-# option file directory, readable by the mflab login (the mysql uid).
+# option file directory, readable by the mysql login.
 write_exec_wsrep_cnf() {
   local n="$1" dir
   case "$(cluster_of "$n")" in
@@ -809,17 +814,17 @@ cmd_exec_up() {
     -v "$(volume "$n"):/var/lib/mysql" -v "$(lab_ssh_key).pub:/key.pub:ro" $certvol \
     --label myflames-cluster="$c" --user root --entrypoint sh "$img" -c '
       ssh-keygen -A > /dev/null
-      mkdir -p /run/sshd /var/empty/sshd /home/mflab/.ssh
-      cp /key.pub /home/mflab/.ssh/authorized_keys
-      chown -R mflab: /home/mflab/.ssh
-      chmod 700 /home/mflab/.ssh
-      chmod 600 /home/mflab/.ssh/authorized_keys
+      mkdir -p /run/sshd /var/empty/sshd /home/mysql/.ssh
+      cp /key.pub /home/mysql/.ssh/authorized_keys
+      chown -R mysql: /home/mysql/.ssh
+      chmod 700 /home/mysql/.ssh
+      chmod 600 /home/mysql/.ssh/authorized_keys
       exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o PubkeyAuthentication=yes \
-        -o PermitRootLogin=no -o AllowUsers=mflab -o UsePAM=no
+        -o PermitRootLogin=no -o AllowUsers=mysql -o UsePAM=no
     ' > /dev/null || die "$n: $cn did not start"
   write_exec_wsrep_cnf "$n"
   for i in $(seq 1 30); do
-    exec_smoke "$n" && { log "$n: $cn ready: ssh -i $(ssh_key) -p $(exec_port "$n") mflab@127.0.0.1 (datadir /var/lib/mysql); stop it with: $0 exec-down $n"; return 0; }
+    exec_smoke "$n" && { log "$n: $cn ready: ssh -i $(ssh_key) -p $(exec_port "$n") mysql@127.0.0.1 (datadir /var/lib/mysql); stop it with: $0 exec-down $n"; return 0; }
     sleep 1
   done
   log "$cn logs: $(docker logs --tail 5 "$cn" 2>&1 | tr '\n' ' ')"
@@ -1967,20 +1972,21 @@ PY
 # save_ssh_profile NAME NODE [exec]: a saved SSH connection (kind
 # ssh_connection) to the node's sshd sidecar, key-only as mflab, with the
 # read-only data volume as the starting folder (--ssh scenario); with exec, to
-# the node's exec container (port + 20, starting folder /var/lib/mysql).
+# the node's exec container (port + 20, starting folder /var/lib/mysql),
+# key-only as the server account mysql.
 save_ssh_profile() {
-  local port dir
-  if [ "${3:-}" = exec ]; then port="$(exec_port "$2")"; dir=/var/lib/mysql
-  else port="$(sshd_port "$2")"; dir=/data; fi
+  local port dir user
+  if [ "${3:-}" = exec ]; then port="$(exec_port "$2")"; dir=/var/lib/mysql; user=mysql
+  else port="$(sshd_port "$2")"; dir=/data; user=mflab; fi
   ( cd "$MYFLAMES_SRC" && HOME="$MYFLAMES_HOME" MYFLAMES_SECRET_BACKEND=vault PYTHONPATH="$MYFLAMES_SRC" \
-    python3 - "$1" "$port" "$(ssh_key)" "$dir" <<'PY'
+    python3 - "$1" "$port" "$user" "$(ssh_key)" "$dir" <<'PY'
 import sys
 from myflames.workspace_store import WorkspaceStore
 from myflames import ssh_connections
-name, port, key_path, remote_dir = sys.argv[1:5]
+name, port, user, key_path, remote_dir = sys.argv[1:6]
 store = WorkspaceStore()
 existing = [p for p in store.list('ssh_connection') if p['name'] == name]
-payload = {'name': name, 'host': '127.0.0.1', 'port': int(port), 'user': 'mflab',
+payload = {'name': name, 'host': '127.0.0.1', 'port': int(port), 'user': user,
            'auth': 'key', 'key_path': key_path, 'remote_dir': remote_dir, 'local_dir': ''}
 if existing:
     payload['id'] = existing[0]['id']
@@ -2092,7 +2098,7 @@ cmd_profiles() {
     ensure_ssh_key
     for n in $(data_nodes "$c"); do
       if save_ssh_profile "cluster-$n-exec" "$n" exec; then
-        log "profile cluster-$n-exec saved (127.0.0.1:$(exec_port "$n"), user mflab, key $(ssh_key))"
+        log "profile cluster-$n-exec saved (127.0.0.1:$(exec_port "$n"), user mysql, key $(ssh_key))"
       else
         log "profile cluster-$n-exec NOT saved"; save_fails=$((save_fails + 1))
       fi
@@ -2230,7 +2236,7 @@ for line in os.environ["ROWS"].splitlines():
         entry["sshd"] = {"host": "127.0.0.1", "port": int(sshd[node]), "user": "mflab", "auth": "key",
                          "profile": profile + "-ssh", "data": "/data (read-only)"}
     if node in sshexec:
-        entry["ssh_exec"] = {"host": "127.0.0.1", "port": int(sshexec[node]), "user": "mflab", "auth": "key",
+        entry["ssh_exec"] = {"host": "127.0.0.1", "port": int(sshexec[node]), "user": "mysql", "auth": "key",
                              "profile": profile + "-exec", "container": container + "-exec",
                              "data": "/var/lib/mysql (read-write)", "on_demand": "exec-up while the node is stopped"}
     c["nodes"].append(entry)

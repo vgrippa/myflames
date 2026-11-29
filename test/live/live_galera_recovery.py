@@ -47,9 +47,9 @@ LAB = "galera"
 GROUP = "GAL-recovery-lab"
 NODES = tuple("galera-%d" % i for i in (1, 2, 3))
 RECOVERY = "/api/live/cluster/recovery/"
-# The exec container runs the server binaries as the login user mflab, which
-# useradd -o gives the server account's uid and gid (cluster-matrix.sh
-# exec-up), so the datadir files are owned by that account.
+# The exec container's SSH login is the image's own server account mysql
+# (cluster-matrix.sh exec-up), so the server binaries run as the owner of the
+# datadir files with no sudo.
 INSTALL = {"kind": "mysqld", "os_user": "mysql", "datadir": "/var/lib/mysql",
            "state_dir": "/var/lib/mysql", "config": {"defaults_file": None}}
 
