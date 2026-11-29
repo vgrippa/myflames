@@ -10,6 +10,7 @@ import contextlib
 import copy
 from email.message import Message
 import json
+import multiprocessing
 from pathlib import Path
 import re
 import struct
@@ -81,6 +82,10 @@ class ClusterRecoveryAPITests(GroupCase):
                 wsrep_provider_options='base_dir=/srv/provider; pc.ignore_quorum=FALSE; '
                                        'pc.ignore_sb=FALSE; pc.recovery=TRUE;')
         self.clients = ClusterPeerClients(self.answers)
+        # The stopped-node guard adds one literal read. Replay its successful
+        # answer explicitly; the peer fixture's fallback is a statement denial.
+        self.clients.response = lambda conn, sql, answer: ('1\n' if sql == '/*myflames:cluster*/ SELECT 1'
+            else ClusterPeerClients.answer(conn, sql, answer))
         self.files, self.file_sessions, self.ssh_records = {}, [], {}
         self.secret = None
         # Replay local ssh configuration/key lookup subprocesses too. Trust
@@ -572,7 +577,7 @@ class ClusterRecoveryAPITests(GroupCase):
             review = self.review(report, self.names[0])
             with mock.patch.object(galera_host, 'run', side_effect=ValueError(
                     'SSH failed: ' + SECRET + ' test-password')):
-                with self.assertRaises(ValueError) as caught:
+                with self.assertRaises(cluster_recovery.RunOutcomeUnknown) as caught:
                     self.run_review(report, self.names[0], review)
         for value in (str(caught.exception), json.dumps(self.store.audit_records())):
             self.assertNotIn(SECRET, value)
@@ -1010,16 +1015,17 @@ class ClusterRecoveryAPITests(GroupCase):
     def test_ssh_edit_during_audit_insert_cannot_reach_runner(self):
         report = self.prepare_stopped()
         self.enable_runs()
-        original = self.store.audit_insert
-        def insert_then_edit(row):
-            result = original(row)
+        store_type = type(self.store)
+        original = store_type.audit_insert
+        def insert_then_edit(store, row):
+            result = original(store, row)
             saved = self.ssh_records[self.names[0]]
             draft = {key: saved[key] for key in ssh_connections._FIELDS}
             ssh_connections.save(self.store, {'connection': dict(draft, id=saved['id'], name='Edited during audit')})
             return result
         with self.transport():
             review = self.review(report, self.names[0])
-            with mock.patch.object(self.store, 'audit_insert', side_effect=insert_then_edit), \
+            with mock.patch.object(store_type, 'audit_insert', insert_then_edit), \
                     mock.patch.object(galera_host, 'run') as runner:
                 with self.assertRaisesRegex(ValueError, 'Nothing was run|nothing was run'):
                     self.run_review(report, self.names[0], review)
@@ -1111,6 +1117,10 @@ class ClusterRecoveryAPITests(GroupCase):
         entered, release = threading.Event(), threading.Event()
         outcomes, errors = [], []
         def runner(argv, record, secret, timeout_s, **kwargs):
+            # Match galera_host's two pre-spawn checks before the test marks
+            # this command in flight and expires the evidence session.
+            self.assertFalse(kwargs['cancel'].is_set())
+            self.assertFalse(kwargs['cancel'].is_set())
             entered.set()
             if not release.wait(5):
                 raise AssertionError('Test did not release the fake host command.')
@@ -1322,7 +1332,7 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertNotIn('bootstrap_matches', active['install']['config'])
         self.assertNotIn('defaults_file', active['install']['config'])
 
-    def test_unsaved_members_survive_an_outage_without_recreating_resolved_members(self):
+    def test_unsaved_members_require_current_live_advertisement_after_outage(self):
         self.answers[self.active['host']]['status']['wsrep_incoming_addresses'] += ',unlinked.example:3306'
         with self.transport():
             report = self.collect()
@@ -1334,8 +1344,9 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport():
             report = self.collect(report['session'])
         missing_after = {row['node'] for row in report['nodes'] if row['profile_id'] is None}
-        self.assertEqual(missing_after, missing_before)
-        self.assertEqual(len(report['nodes']), len(self.names) + len(missing_before))
+        self.assertEqual(missing_after, set())
+        self.assertEqual(len(report['nodes']), len(self.names))
+        self.assertFalse(report['inventory_complete'])
 
     def test_peer_database_secret_in_sql_path_never_leaves_as_a_path_or_argv(self):
         profile = self.store.get('profile', self.names[1])
@@ -1349,3 +1360,492 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertFalse(any(row['runnable'] for row in self.command_rows(report, profile['id'])))
         record = self.store.galera_node_effective(profile['id'])
         self.assertNotIn(SECRET, json.dumps(record))
+
+    def test_reused_session_applies_requested_read_only_policy_and_audits_refusal(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            report = self.request_api('collect', {'connection': dict(self.connection, read_only=True),
+                                                  'session': report['session']})
+        for name in self.names:
+            report = self.evidence(report, name, 'stopped')
+        with mock.patch.object(galera_host, 'run') as runner:
+            with self.assertRaisesRegex(ValueError, 'Read-only'):
+                self.review(report, self.names[0])
+        runner.assert_not_called()
+        rows = self.store.audit_records()
+        self.assertTrue(any(row['status'] == 'refused' and row['outcome'] == 'read_only' for row in rows))
+
+    def test_final_trust_inspection_cannot_outlive_authority(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        original = cluster_recovery._transport_trust
+        for change in ('mode', 'revision', 'ssh', 'expiry', 'host_key'):
+            with self.subTest(change=change), self.transport():
+                self.enable_runs()
+                session['window'].expired = False
+                session['nodes'][self.names[0]]['revision'] = self.store.galera_node_effective(self.names[0])['revision']
+                review = self.review(report, self.names[0])
+                changed = []
+                def inspect_then_change(record, explicit):
+                    result = original(record, explicit)
+                    if self.store.audit_records(status='pending') and not changed:
+                        changed.append(change)
+                        if change == 'mode':
+                            self.store.set_ui_preferences({'galera_host_commands': 'show'})
+                        elif change == 'revision':
+                            self.store.galera_node_save(self.names[0], self.store.galera_node_effective(self.names[0]))
+                        elif change == 'ssh':
+                            saved = self.ssh_records[self.names[0]]
+                            draft = {key: saved[key] for key in ssh_connections._FIELDS}
+                            ssh_connections.save(self.store, {'connection': dict(draft, id=saved['id'], name='Changed trust')})
+                        elif change == 'expiry':
+                            session['window'].expired = True
+                        else:
+                            with open(ssh_connections.known_hosts_file(self.store), 'a') as output:
+                                output.write('# changed after inspection\n')
+                    return result
+                with mock.patch.object(cluster_recovery, '_transport_trust', side_effect=inspect_then_change), \
+                        mock.patch.object(galera_host, 'run') as runner:
+                    with self.assertRaises(ValueError):
+                        self.run_review(report, self.names[0], review)
+                    runner.assert_not_called()
+                self.assertEqual(changed, [change])
+                self.assertFalse(self.store.audit_records(status='pending'))
+
+    def test_sftp_consent_hook_is_passed_and_refuses_after_option_preparation(self):
+        self.link(self.names[0])
+        self.clients.failures[self.active['host']] = connector.ConnectorError('Connection refused')
+        logins = []
+        def prepare_then_login(**kwargs):
+            self.store.assign_profile_group([self.active['id']], 'Other')
+            hook = kwargs.get('before_login')
+            if hook is not None:
+                hook()
+            logins.append(True)
+            return FileTransport(self, {'host': kwargs['spec']['ssh_host']})
+        with self.transport(), mock.patch.object(sftp, 'SftpSession', side_effect=prepare_then_login):
+            with self.assertRaises(ValueError):
+                self.collect()
+        self.assertEqual(logins, [])
+
+    def test_failed_recovery_replaces_prior_position_and_invalidates_reviews(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        for result in ({'exit_code': 1, 'outcome': 'error', 'output': 'failed'},
+                       {'exit_code': 0, 'outcome': 'ok', 'output': 'no position'},
+                       {'exit_code': None, 'outcome': 'unknown', 'output': 'lost'}):
+            with self.subTest(result=result), self.transport():
+                report = self.evidence(report, self.names[0], 'stopped')
+                review = self.review(report, self.names[0])
+                success = dict(exit_code=0, outcome='ok', truncated=False, reason=None,
+                               output=recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':777'))
+                with mock.patch.object(galera_host, 'run', return_value=success):
+                    report = self.run_review(report, self.names[0], review)['report']
+                unrelated = self.review(report, self.names[1])
+                review = self.review(report, self.names[0])
+                with mock.patch.object(galera_host, 'run', return_value=dict(result, truncated=False, reason=None)):
+                    report = self.run_review(report, self.names[0], review)['report']
+                node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+                self.assertIsNone(node['evidence']['seqno'])
+                self.assertIsNone(node['evidence']['state_uuid'])
+                session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+                self.assertNotIn(unrelated['token'], session['reviews'])
+
+    def test_recover_checks_stopped_node_sql_once_and_refuses_if_it_answers(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+            self.clients.failures.pop(self.active['host'])
+            before = len(self.clients.calls)
+            with mock.patch.object(galera_host, 'run') as runner:
+                with self.assertRaisesRegex(ValueError, self.names[0] + ' is running now[.] Nothing was run[.]'):
+                    self.run_review(report, self.names[0], review)
+            runner.assert_not_called()
+            self.assertEqual(len(self.clients.calls) - before, 1)
+        node = cluster_recovery._registry(self.workspace).sessions[report['session']]['nodes'][self.names[0]]
+        self.assertIsNot(node['running'], False)
+        self.assertNotEqual(node['running_source'], 'attested')
+
+    def test_restart_all_keeps_remaining_starts_and_reviews_after_each_success(self):
+        report = self.prepare_start_plan(restart_all=True)
+        with self.transport():
+            reviews = {name: self.review(report, name, 'start') for name in self.names}
+            for index, name in enumerate(self.names):
+                with mock.patch.object(galera_host, 'run', return_value=dict(
+                        exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
+                    report = self.run_review(report, name, reviews[name])['report']
+                runner.assert_called_once()
+                current = next(row for row in report['nodes'] if row['node'] == name)
+                self.assertIsNone(current['running'])
+                for remaining in self.names[index + 1:]:
+                    rows = self.command_rows(report, remaining)
+                    self.assertTrue(any(row['id'] == 'start' and row['runnable'] for row in rows))
+                    pending = next(row for row in report['nodes'] if row['node'] == remaining)
+                    self.assertIs(pending['running'], False)
+                    session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+                    self.assertIn(reviews[remaining]['token'], session['reviews'])
+
+    def test_post_send_parsing_error_reports_unknown_with_audit(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+            output = 'x' * ((1 << 20) + 1)
+            with mock.patch.object(galera_host, 'run', return_value=dict(
+                    exit_code=0, outcome='ok', output=output, truncated=False, reason=None)) as runner:
+                status, result = self.post('run', dict(session=report['session'], node=self.names[0],
+                    row_id='recover', token=review['token'], typed=self.names[0]))
+            runner.assert_called_once()
+        self.assertEqual(status, 500, result)
+        self.assertEqual(result['outcome'], 'unknown')
+        self.assertIn('It may have run.', result['error'])
+        rows = self.store.audit_records()
+        self.assertEqual(rows[0]['status'], 'unknown')
+        self.assertIn('It may have run.', rows[0]['message'])
+
+    def test_output_error_after_public_report_build_still_audits_unknown(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with mock.patch.object(galera_host, 'run', return_value=dict(
+                    exit_code=0, outcome='ok', output='', truncated=False, reason=None)), \
+                    mock.patch.object(cluster_recovery, '_public', side_effect=ValueError('cannot construct report')):
+                status, result = self.post('run', dict(session=report['session'], node=self.names[0],
+                    row_id='recover', token=review['token'], typed=self.names[0]))
+        self.assertEqual(status, 500, result)
+        self.assertIn('It may have run.', result['error'])
+        self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
+
+    def test_password_matching_peer_outcome_does_not_change_collection_logic(self):
+        target = self.profiles[1]
+        self.store.save('profile', target, target['id'], password='read', remember=True)
+        with self.transport():
+            report = self.collect()
+        row = next(row for row in report['nodes'] if row['profile_id'] == target['id'])
+        self.assertEqual(row['sql'], 'read')
+        self.assertIs(row['running'], True)
+        self.assertEqual(row['evidence']['source'], 'sql')
+
+    def test_password_matching_runner_outcome_does_not_change_run_result(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        for word in ('ok', 'error', 'unknown'):
+            with self.subTest(word=word), self.transport():
+                self.store.save('profile', self.profiles[0], self.active['id'], password=word, remember=True)
+                report = self.evidence(report, self.names[0], 'stopped')
+                review = self.review(report, self.names[0])
+                with mock.patch.object(galera_host, 'run', return_value=dict(exit_code=1, outcome=word,
+                        output='private diagnostic: ' + word, truncated=False, reason='result: ' + word)):
+                    result = self.run_review(report, self.names[0], review)
+                self.assertEqual(result['outcome'], word)
+                self.assertEqual(result['result']['outcome'], word)
+                self.assertIn('[redacted]', result['result']['output'])
+
+    def test_component_inventory_is_bounded_and_drops_extras_with_named_note(self):
+        self.answers[self.active['host']]['status']['wsrep_incoming_addresses'] += ',' + ','.join(
+            'unsaved-%03d.example:3306' % index for index in range(100))
+        with self.transport(), mock.patch.object(self.store, 'galera_node_effective', wraps=self.store.galera_node_effective) as lookup:
+            report = self.collect()
+        missing = [row for row in report['nodes'] if row['profile_id'] is None]
+        self.assertEqual(len(missing), 16)
+        self.assertLessEqual(len(report['nodes']), 32)
+        self.assertIn('16', json.dumps(report))
+        self.assertTrue(any('component member limit' in text.lower()
+                            for row in report['nodes'] for text in row['limits']))
+        self.assertLess(lookup.call_count, 80)
+
+    def test_component_inventory_does_not_carry_removed_advertisements(self):
+        self.answers[self.active['host']]['status']['wsrep_incoming_addresses'] += ',old-unsaved.example:3306'
+        with self.transport():
+            report = self.collect()
+            self.assertIn('old-unsaved.example', json.dumps(report))
+            for answer in self.answers.values():
+                answer['status']['wsrep_incoming_addresses'] = answer['status']['wsrep_incoming_addresses'].replace(',old-unsaved.example:3306', '')
+            report = self.collect(report['session'])
+        self.assertNotIn('old-unsaved.example', json.dumps(report))
+
+    def test_node_audit_claim_is_exclusive_across_processes(self):
+        if 'fork' not in multiprocessing.get_all_start_methods():
+            self.skipTest('This process-isolation regression requires fork.')
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+        context = multiprocessing.get_context('fork')
+        ready = context.Barrier(2)
+        release = context.Event()
+        store_type = type(self.store)
+        original_insert = store_type.audit_insert
+
+        def send_in_process(channel):
+            # Both backends have checked the old pending rows before either
+            # inserts. The claim must therefore live inside the store's write
+            # transaction, not in a process-local lock or an earlier read.
+            def simultaneous_insert(store, row):
+                if row['operation'] == cluster_recovery.OPERATION and row['status'] == 'pending':
+                    ready.wait(10)
+                return original_insert(store, row)
+
+            def run(argv, record, secret, timeout_s, **kwargs):
+                channel.send(('spawn', None))
+                if not release.wait(10):
+                    raise AssertionError('Test did not release the host runner.')
+                return dict(exit_code=0, output='', truncated=False, outcome='ok', reason=None)
+
+            try:
+                with self.transport(), mock.patch.object(store_type, 'audit_insert', simultaneous_insert), \
+                        mock.patch.object(galera_host, 'run', side_effect=run):
+                    result = self.run_review(report, self.names[0], review)
+                channel.send(('result', result['status']))
+            except ValueError as exc:
+                channel.send(('refused', str(exc)))
+            except BaseException as exc:
+                channel.send(('exception', '%s: %s' % (type(exc).__name__, exc)))
+            finally:
+                channel.close()
+
+        workers, channels = [], []
+        try:
+            for _ in range(2):
+                receiver, sender = context.Pipe(duplex=False)
+                worker = context.Process(target=send_in_process, args=(sender,))
+                worker.start()
+                sender.close()
+                workers.append(worker)
+                channels.append(receiver)
+            outcomes = []
+            for channel in channels:
+                self.assertTrue(channel.poll(10), 'A recovery backend did not reach the claim or runner.')
+                outcomes.append(channel.recv())
+            self.assertEqual([kind for kind, _ in outcomes].count('spawn'), 1, outcomes)
+            self.assertEqual([kind for kind, _ in outcomes].count('refused'), 1, outcomes)
+            self.assertIn('pending host-command audit', next(text for kind, text in outcomes if kind == 'refused'))
+        finally:
+            release.set()
+            for worker in workers:
+                worker.join(10)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(5)
+            for channel in channels:
+                channel.close()
+        self.assertTrue(all(worker.exitcode == 0 for worker in workers))
+        self.assertFalse(self.store.audit_records(status='pending'))
+
+    def _restart_after_first_start(self, answering=False, outcome='ok', raise_after_start=False):
+        report = self.prepare_start_plan(restart_all=True)
+        with self.transport():
+            first = self.review(report, self.names[0], 'start')
+            second = self.review(report, self.names[1], 'start')
+            with mock.patch.object(galera_host, 'run', return_value=dict(
+                    exit_code=0 if outcome == 'ok' else 1, outcome=outcome, output='', truncated=False, reason=None),
+                    side_effect=ValueError('result processing failed') if raise_after_start else None):
+                if raise_after_start:
+                    with self.assertRaises(cluster_recovery.RunOutcomeUnknown):
+                        self.run_review(report, self.names[0], first)
+                else:
+                    report = self.run_review(report, self.names[0], first)['report']
+        if answering:
+            self.clients.failures.pop(self.active['host'])
+            answer = self.answers[self.active['host']]
+            answer['status']['wsrep_local_state_uuid'] = recovery_fixtures.HISTORY
+            answer['status']['wsrep_last_committed'] = '200'
+            # The first normal start waits for the other saved-view members.
+            # Advertising a healthy three-node Primary while they are stopped
+            # would be contradictory evidence, not normal restart progress.
+            status = answer['status']
+            address = status['wsrep_incoming_addresses'].split(',')[int(status['wsrep_local_index'])]
+            status.update(wsrep_incoming_addresses=address, wsrep_local_index='0',
+                          wsrep_cluster_size='1', wsrep_cluster_status='non-Primary')
+        return report, second
+
+    def test_restart_continuation_refuses_changed_remaining_node_revision(self):
+        report, review = self._restart_after_first_start()
+        record = self.store.galera_node_effective(self.names[2])
+        record['sudo'] = not record['sudo']
+        self.store.galera_node_save(self.names[2], record)
+        with self.transport(), mock.patch.object(galera_host, 'run') as runner:
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                self.run_review(report, self.names[1], review)
+        runner.assert_not_called()
+
+    def test_restart_continuation_allows_started_node_sql_progress(self):
+        report, review = self._restart_after_first_start(answering=True)
+        uuid = self.answers[self.active['host']]['status']['wsrep_gcomm_uuid']
+        self.answers[self.active['host']]['status']['wsrep_gcomm_uuid'] = uuid[:19] + 'abcd' + uuid[23:]
+        with self.transport(), mock.patch.object(galera_host, 'run', return_value=dict(
+                exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
+            result = self.run_review(report, self.names[1], review)
+        runner.assert_called_once()
+        started = next(row for row in result['report']['nodes'] if row['node'] == self.names[0])
+        self.assertIs(started['running'], True)
+        self.assertEqual(started['evidence']['seqno'], '200')
+
+    def _assert_restart_refuses_started_change(self, field, value, variable=False):
+        report, review = self._restart_after_first_start(answering=True)
+        section = 'variables' if variable else 'status'
+        self.answers[self.active['host']][section][field] = value
+        with self.transport(), mock.patch.object(galera_host, 'run') as runner:
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                self.run_review(report, self.names[1], review)
+        runner.assert_not_called()
+
+    def test_restart_continuation_refuses_started_node_history_change(self):
+        self._assert_restart_refuses_started_change(
+            'wsrep_local_state_uuid', '11111111-2222-3333-4444-555555555555')
+
+    def test_restart_continuation_refuses_started_node_communication_uuid_change(self):
+        self._assert_restart_refuses_started_change(
+            'wsrep_gcomm_uuid', '11111111-2222-3333-4444-555555555555')
+
+    def test_restart_continuation_refuses_started_node_installation_change(self):
+        self._assert_restart_refuses_started_change('datadir', '/srv/replaced', variable=True)
+
+    def test_restart_continuation_refuses_started_node_quorum_override_change(self):
+        self._assert_restart_refuses_started_change('wsrep_provider_options',
+            'base_dir=/srv/provider; pc.ignore_quorum=TRUE; pc.ignore_sb=FALSE; pc.recovery=TRUE;',
+            variable=True)
+
+    def test_failed_recovery_paste_clears_previous_position_and_reviews(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        row = next(row for row in self.command_rows(report, self.names[0]) if row['id'] == 'recover')
+        text = recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':777')
+        text += 'myflames-attempt %s exit=0\n' % row['attempt_id']
+        report = self.evidence(report, self.names[0], 'recovery_paste', text=text)
+        unrelated = self.review(report, self.names[1])
+        row = next(row for row in self.command_rows(report, self.names[0]) if row['id'] == 'recover')
+        text = 'recovery failed\nmyflames-attempt %s exit=1\n' % row['attempt_id']
+        with self.assertRaisesRegex(ValueError, 'did not prove a position'):
+            self.evidence(report, self.names[0], 'recovery_paste', text=text)
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        self.assertIsNone(session['nodes'][self.names[0]]['seqno'])
+        self.assertIsNone(session['nodes'][self.names[0]]['state_uuid'])
+        self.assertNotIn(unrelated['token'], session['reviews'])
+
+    def test_final_key_file_read_cannot_outlive_session_or_node_link(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        original = cluster_recovery._host_keys
+        for change in ('revision', 'expiry'):
+            with self.subTest(change=change), self.transport():
+                session['window'].expired = False
+                session['nodes'][self.names[0]]['revision'] = self.store.galera_node_effective(self.names[0])['revision']
+                review = self.review(report, self.names[0])
+                calls = []
+                def key_read(record):
+                    result = original(record)
+                    if self.store.audit_records(status='pending'):
+                        calls.append(True)
+                        if len(calls) == 2:
+                            if change == 'revision':
+                                self.store.galera_node_save(self.names[0], self.store.galera_node_effective(self.names[0]))
+                            else:
+                                session['window'].expired = True
+                    return result
+                with mock.patch.object(cluster_recovery, '_host_keys', side_effect=key_read), \
+                        mock.patch.object(galera_host, 'run', return_value=dict(
+                            exit_code=1, outcome='error', output='', truncated=False, reason=None)) as runner:
+                    with self.assertRaises(ValueError):
+                        self.run_review(report, self.names[0], review)
+                    runner.assert_not_called()
+                self.assertGreaterEqual(len(calls), 2)
+
+    def test_post_send_progress_failure_reports_and_audits_unknown(self):
+        from myflames.reviewed_writes import Progress
+        report = self.prepare_stopped()
+        self.enable_runs()
+        original = Progress.set
+        def fail_completion(progress, phase, *args, **kwargs):
+            if phase == 'finished':
+                raise ValueError('progress result failed')
+            return original(progress, phase, *args, **kwargs)
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with mock.patch.object(galera_host, 'run', return_value=dict(
+                    exit_code=0, outcome='ok', output='', truncated=False, reason=None)), \
+                    mock.patch.object(Progress, 'set', fail_completion):
+                status, result = self.post('run', dict(session=report['session'], node=self.names[0],
+                    row_id='recover', token=review['token'], typed=self.names[0]))
+        self.assertEqual(status, 500, result)
+        self.assertEqual(result['outcome'], 'unknown')
+        self.assertIn('It may have run.', result['error'])
+        self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
+
+    def test_stopped_check_preserves_server_refusal_as_answer(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        original = peers.FakeConnection.run
+        def read(conn, sql, *args, **kwargs):
+            if sql == '/*myflames:cluster*/ SELECT 1':
+                # Mirror connector.run: statement failures are only typed as
+                # PartialReadError when the caller asks for partial stdout.
+                if not kwargs.get('retain_partial_stdout'):
+                    raise connector.ConnectorError('ERROR 1047 (08S01): WSREP has not yet prepared node')
+                self.assertIn('--skip-reconnect', kwargs.get('extra_flags') or [])
+                raise connector.PartialReadError('ERROR 1047 (08S01): WSREP has not yet prepared node', '')
+            return original(conn, sql, *args, **kwargs)
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with mock.patch.object(peers.FakeConnection, 'run', read), \
+                    mock.patch.object(galera_host, 'run', return_value=dict(
+                        exit_code=1, outcome='error', output='', truncated=False, reason=None)) as runner:
+                with self.assertRaisesRegex(ValueError, 'is running now[.] Nothing was run[.]'):
+                    self.run_review(report, self.names[0], review)
+            runner.assert_not_called()
+
+    def _assert_remaining_restart_survives(self, outcome='ok', raise_after_start=False):
+        report, review = self._restart_after_first_start(outcome=outcome, raise_after_start=raise_after_start)
+        rows = self.command_rows(report, self.names[1])
+        self.assertTrue(any(row['id'] == 'start' and row['runnable'] for row in rows))
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        self.assertIn(review['token'], session['reviews'])
+        self.assertIsNone(session['nodes'][self.names[0]]['running'])
+        self.assertIs(session['nodes'][self.names[1]]['running'], False)
+        with self.transport(), mock.patch.object(galera_host, 'run', return_value=dict(
+                exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
+            self.run_review(report, self.names[1], review)
+        runner.assert_called_once()
+
+    def test_restart_all_preserves_remaining_starts_after_command_error(self):
+        self._assert_remaining_restart_survives(outcome='error')
+
+    def test_restart_all_preserves_remaining_starts_after_unknown_result(self):
+        self._assert_remaining_restart_survives(outcome='unknown')
+
+    def test_restart_all_preserves_remaining_starts_after_runner_exception(self):
+        self._assert_remaining_restart_survives(raise_after_start=True)
+
+    def test_runner_exception_clears_stale_authority_before_unlocking_session(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with mock.patch.object(galera_host, 'run', return_value=dict(exit_code=0, outcome='ok',
+                    output=recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':777'),
+                    truncated=False, reason=None)):
+                report = self.run_review(report, self.names[0], review)['report']
+            self.review(report, self.names[1])
+            review = self.review(report, self.names[0])
+            session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+            lock, released = session['lock'], []
+            class ObservedLock:
+                def __enter__(inner):
+                    return lock.__enter__()
+                def __exit__(inner, kind, value, traceback):
+                    if kind is not None:
+                        released.append((session['nodes'][self.names[0]]['seqno'], dict(session['reviews'])))
+                    return lock.__exit__(kind, value, traceback)
+            session['lock'] = ObservedLock()
+            try:
+                with mock.patch.object(galera_host, 'run', side_effect=ValueError('transport lost')):
+                    with self.assertRaises(cluster_recovery.RunOutcomeUnknown):
+                        self.run_review(report, self.names[0], review)
+            finally:
+                session['lock'] = lock
+        self.assertEqual(released, [(None, {})])

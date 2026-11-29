@@ -44,6 +44,7 @@ ATTEMPT_TTL = 1800
 RUN_TIMEOUT = 900
 MAX_SESSIONS = 64
 MAX_SFTP = 15
+MAX_COMPONENT_MEMBERS = 16
 OPERATION = 'galera_host_command'
 NO_GROUP = 'This saved connection is outside the current connection group.'
 NO_DB = ('No database connection: myflames cannot read this node\'s state, position or flow control, '
@@ -57,6 +58,14 @@ _RUN_LOCK = threading.Lock()
 _RUNS = {}
 _CONNECTION_FIELDS = set(ENDPOINT_FIELDS) | {'profile_id', 'group_name', 'database', 'type',
                                                    'read_only', 'name', 'password'}
+
+
+class RunOutcomeUnknown(RuntimeError):
+    """A host command crossed the send boundary before local handling failed."""
+
+    def __init__(self, message, audit_id=None, progress_id=None):
+        super(RunOutcomeUnknown, self).__init__(message)
+        self.audit_id, self.progress_id = audit_id, progress_id
 
 
 def _now():
@@ -74,6 +83,36 @@ def _safe(value, *passwords):
     for password in passwords:
         value = dbops.redact_value(value, password)
     return dbops.redact_value(value)
+
+
+def _safe_peers(report, passwords):
+    """Redact display text and paths without rewriting parsed control fields.
+
+    These controls come from the peer reader's checked packet, not text the
+    renderer supplied. In particular a password such as 'read' or 'Primary'
+    must never alter the outcome or the recovery policy.
+    """
+    clean = _safe(report, *passwords)
+    for raw, peer in zip(report['peers'], clean['peers']):
+        for field in ('profile_id', 'node_uuid', 'outcome', 'last_committed'):
+            if field in raw:
+                peer[field] = raw[field]
+        if raw.get('cluster_status') in ('Primary', 'non-Primary', 'Disconnected'):
+            peer['cluster_status'] = raw['cluster_status']
+        metrics = raw.get('metrics') or {}
+        for field in ('local_state_uuid', 'cluster_conf_id'):
+            if field in metrics:
+                peer.setdefault('metrics', {})[field] = metrics[field]
+        if metrics.get('local_state_comment') in ('Initialized', 'Joining', 'Joined', 'Synced', 'Donor/Desynced'):
+            peer.setdefault('metrics', {})['local_state_comment'] = metrics['local_state_comment']
+        facts = raw.get('recovery') or {}
+        for field, values in (('engine', ('mysql', 'mariadb')), ('product', ('galera', 'pxc'))):
+            if facts.get(field) in values:
+                peer.setdefault('recovery', {})[field] = facts[field]
+        for original, component in zip(facts.get('component_members') or [],
+                                       (peer.get('recovery') or {}).get('component_members') or []):
+            component['uuid'] = original.get('uuid')
+    return clean
 
 
 def _fields(payload, required, optional=()):
@@ -134,6 +173,8 @@ def _scope(members):
 
 def _guard(session, workspace):
     read_cancel.check()
+    if not session['window'].valid():
+        raise ValueError('This recovery session expired. Collect again. Nothing was run.')
     connection, active, members = _connection({'connection': session['connection']}, workspace)
     if (not _same_endpoint(active, session['active'])
             or active.get('group_generation') != session['generation']
@@ -561,10 +602,10 @@ def _read_files(session, node, workspace, require=False, database_password=None)
             raise ValueError('The SSH connection changed before its file read. Collect again.')
         result = {'grastate': None, 'gvwstate': None, 'missing_view': False, 'problems': [], 'read_on': path}
         spec = ssh_connections.session_spec(ssh)
-        # session_spec and credentials are ready; consent is the final operation
-        # before constructing the SFTP session, whose constructor logs in.
+        # Check now and again inside SFTP after options and authentication
+        # preparation, immediately before the login process is created.
         _login_guard(session, workspace)
-        with sftp.SftpSession(secret=secret, **spec) as remote:
+        with sftp.SftpSession(secret=secret, before_login=lambda: _login_guard(session, workspace), **spec) as remote:
             _node_record(session, node, workspace)
             try:
                 resolved = remote.realpath(path)
@@ -592,7 +633,11 @@ def _read_files(session, node, workspace, require=False, database_password=None)
                 except UnicodeError:
                     result['problems'].append('%s is not valid UTF-8 text.' % filename)
         _node_record(session, node, workspace)
-        return _safe(result, secret, database_password)
+        # File parsers have already typed the UUIDs, positions and booleans.
+        # Only paths and diagnostics are display text requiring redaction.
+        result['problems'] = _safe(result['problems'], secret, database_password)
+        result['read_on'] = _safe(result.get('read_on'), secret, database_password)
+        return result
     except (ValueError, sftp.SftpError) as exc:
         from . import ui
         # Preserve refusal types and sanitize before a worker retains the error.
@@ -633,10 +678,104 @@ def _rank(session):
 
 
 def _changed(session):
+    session.pop('restart_continuation', None)
     session['ack'] = None
     session['attempts'].clear()
     session['reviews'].clear()
     _rank(session)
+
+
+def _restart_node_evidence(node):
+    """Evidence and routing metadata that must stay fixed for an unstarted node."""
+    return {key: copy.deepcopy(node.get(key)) for key in recovery._EVIDENCE_FIELDS +
+            ('profile_id', 'revision', 'last_proved_gcomm_uuid', 'engine', 'product')}
+
+
+def _restart_fixed_facts(node):
+    """Identity, installation and links stay fixed even after a normal start."""
+    facts = {key: copy.deepcopy(node.get(key)) for key in (
+        'name', 'profile_id', 'last_proved_gcomm_uuid', 'engine', 'product',
+        'install', 'pc_recovery', 'ssh_connection_id', 'sftp_state_dir', 'sudo',
+        'state_uuid', 'gcomm_uuid')}
+    # A normal restart advances the communication UUID's incarnation bytes,
+    # while its fixed member identity and complete history UUID stay bound.
+    for field in ('gcomm_uuid', 'last_proved_gcomm_uuid'):
+        uuid = recovery._uuid(facts[field])
+        if uuid is not None:
+            facts[field] = recovery._fixed_uuid(uuid)
+    return facts
+
+
+def _restart_started(session, node):
+    """Keep only normal-start authority after an attempted restart_all step.
+
+    Call before marking the started node unknown. The public inventory keeps
+    its actual observations; this private snapshot only reconstructs normal
+    starts for the as-yet unstarted nodes. Other evidence changes discard it.
+    """
+    continuation = session.get('restart_continuation')
+    if continuation is None:
+        plan = _rank(session)
+        if plan['decision'] != 'restart_all' or not session['inventory_complete']:
+            return False
+        continuation = {
+            'plan': copy.deepcopy(plan), 'evidence_hash': _evidence_hash(session),
+            'ack': session['ack'], 'inventory': tuple(session['nodes']),
+            'fixed': {key: _restart_fixed_facts(value)
+                      for key, value in session['nodes'].items()},
+            'remaining': {key: _restart_node_evidence(value)
+                          for key, value in session['nodes'].items()},
+        }
+        session['restart_continuation'] = continuation
+    if node['node'] not in continuation['remaining']:
+        # A later report/progress exception can revisit the same attempted
+        # node. It must not discard the other nodes' start-only authority.
+        return node['node'] in continuation['inventory']
+    del continuation['remaining'][node['node']]
+    session['attempts'].pop(node['node'], None)
+    for token, review in list(session['reviews'].items()):
+        if review['node'] == node['node']:
+            del session['reviews'][token]
+    return True
+
+
+def _restart_context(session, node, workspace):
+    """Validate outstanding nodes before using the start-only snapshot.
+
+    Every run still recollects before sending. That fresh collection may
+    observe earlier started nodes differently, but must preserve all evidence
+    for every remaining node. Started nodes may advance position and status,
+    but may not change identity, installation or quorum safeguards. Current
+    SSH credentials and trust are bound independently by _authority and the
+    original one-use review token.
+    """
+    continuation = session.get('restart_continuation')
+    if continuation is None or node['node'] not in continuation['remaining']:
+        return None
+    valid = session['inventory_complete'] and tuple(session['nodes']) == continuation['inventory']
+    if valid:
+        for key in continuation['inventory']:
+            current = session['nodes'][key]
+            _node_record(session, current, workspace)
+            if key in continuation['remaining']:
+                unchanged = _restart_node_evidence(current) == continuation['remaining'][key]
+            else:
+                fixed = _restart_fixed_facts(current)
+                # A failed SQL read is expected while pc.recovery waits for
+                # the other members. Missing positions do not become facts;
+                # a fresh answering node must prove its original identities.
+                if current.get('sql') != 'read':
+                    for field in ('state_uuid', 'gcomm_uuid'):
+                        if fixed[field] is None:
+                            fixed[field] = continuation['fixed'][key][field]
+                unchanged = fixed == continuation['fixed'][key]
+            if not unchanged:
+                valid = False
+                break
+    if not valid:
+        _changed(session)
+        raise ValueError('The remaining restart evidence changed. Collect and review again. Nothing was run.')
+    return continuation
 
 
 def _public(session, workspace):
@@ -719,12 +858,12 @@ def _collect_into(session, workspace, connection=None, preserve=False):
             # Credentials can occur inside hostile server text. Sanitize once
             # before retaining any evidence, rather than just when presenting
             # this response: later requests no longer own those passwords.
-            peers = _safe(peers, *passwords)
+            peers = _safe_peers(peers, passwords)
     except (ValueError, sftp.SftpError) as exc:
         ui._reraise_redacted(exc, options.get('password'))
-    # Previously observed participants stay in this session even when all SQL
-    # reads fail. Disappearing from a read is not evidence of removal.
-    components = list(session.get('components') or [])
+    # Only this collection's live advertisements contribute unsaved members.
+    # The user must confirm inventory completeness after every collection.
+    components = []
     proved_addresses = set()
     proved_uuids = set()
     for peer in peers['peers']:
@@ -763,6 +902,8 @@ def _collect_into(session, workspace, connection=None, preserve=False):
     # A live member may name an unsaved node. Such entries stay unread and
     # cannot acquire SSH or SQL routes through addresses from a server.
     seen, unresolved = set(), []
+    names = {node['name'] for node in nodes.values()}
+    component_limit = False
     for component in components:
         uuid = recovery._uuid(component.get('uuid'))
         address = component.get('address')
@@ -773,17 +914,24 @@ def _collect_into(session, workspace, connection=None, preserve=False):
         if not identity or identity in seen:
             continue
         seen.add(identity)
+        if len(unresolved) >= MAX_COMPONENT_MEMBERS:
+            component_limit = True
+            break
         unresolved.append(copy.deepcopy(component))
         key = 'member:' + hashlib.sha256(identity.encode('utf-8')).hexdigest()[:24]
         name = terminal_text(str(component.get('name') or address or uuid))[:128]
-        if name in {node['name'] for node in nodes.values()}:
+        if name in names:
             name += ' (no saved connection)'
-        node = _empty_node({'id': key, 'name': name}, session, workspace)
+        names.add(name)
+        node = _empty_node({'id': None, 'name': name}, session, workspace)
         node.update(node=key, profile_id=None, sql='none', sql_reason=NO_DB,
                     gcomm_uuid=uuid, last_proved_gcomm_uuid=None,
                     access={'sql': False, 'ssh': False}, limits=[NO_DB, NO_SSH])
         nodes[key] = node
     session['components'] = unresolved
+    if component_limit:
+        nodes[session['active']['id']]['limits'].append(
+            'The unsaved component member limit of 16 was reached. Extra members were omitted; verify the complete inventory.')
     candidates = [node for node in nodes.values() if node['profile_id'] and node['sql'] != 'read'
                   and node['ssh'] == 'linked']
     cancel, consent, secrets_context = read_cancel.current(), read_cancel.current_guard(), request_secrets.current()
@@ -839,6 +987,9 @@ def _collect(payload, workspace):
         with session['lock']:
             if session['busy']:
                 raise ValueError('A command is running in this recovery session.')
+            # A reused session belongs to this request's safety choice. Never
+            # retain a prior read-write choice after a Read-only collection.
+            session['connection'] = {k: copy.deepcopy(v) for k, v in connection.items() if k != 'password'}
             session.update(born=time.monotonic(), window=ExpiryWindow(TTL), collected_at=_now())
             _collect_into(session, workspace, connection=connection)
             session['inventory_complete'] = False
@@ -937,6 +1088,7 @@ def _evidence(payload, workspace):
             attempt = _attempt(session, node, row)
             body, exit_code = recovery.parse_envelope(payload['text'], attempt['id'])
             attempt['used'] = True
+            _discard_position(session, node)
             program = row['argv'][3] if row['argv'][0] == 'sudo' else row['argv'][0]
             parsed = recovery.parse_recovered_position(body, {'id': attempt['id'], 'program': program,
                                                              'complete': True, 'exit_code': exit_code})
@@ -982,6 +1134,14 @@ def _command_rows(session, node, workspace):
     # the user's inventory statement is absent.
     target = ranked if session['inventory_complete'] else {key: node.get(key) for key in recovery._EVIDENCE_FIELDS}
     rows = recovery.commands(target, node['engine'], node['product'], node['install'])
+    continuation = _restart_context(session, node, workspace)
+    if continuation is not None:
+        remaining = next(row for row in continuation['plan']['nodes'] if row['name'] == node['name'])
+        start_rows = recovery.commands(remaining, node['engine'], node['product'], node['install'])
+        # Only a normal start may use the pre-start snapshot. Bootstrap and
+        # recovery rows always use the current truthful inventory above.
+        rows = [row for row in rows if row['id'] != 'start']
+        rows.extend(row for row in start_rows if row['id'] == 'start')
     result = []
     for original in rows:
         row = copy.deepcopy(original)
@@ -1055,6 +1215,18 @@ def _authority(session, node, row_id, workspace):
     ssh = ssh_connections.get(workspace.store, record['ssh_connection_id'])
     trust = _host_keys(ssh)
     trust['transport'] = _transport_trust(ssh, trust)
+    # Finish trust-file I/O before rereading mutable local authority.
+    latest_keys = _host_keys(ssh)
+    _login_guard(session, workspace)
+    # Trust inspection can run local SSH tools. Everything that can revoke
+    # authority must be read again after that potentially slow work.
+    latest_record = _node_record(session, node, workspace)
+    latest_ssh = ssh_connections.get(workspace.store, record['ssh_connection_id'])
+    if (latest_record != record or _hash(latest_ssh) != _hash(ssh)
+            or latest_keys != {key: value for key, value in trust.items() if key != 'transport'}):
+        raise ValueError('The connection, node access or host trust changed. Review again. Nothing was run.')
+    if workspace.store.ui_preferences()['galera_host_commands'] != 'ssh_after_review':
+        raise ValueError('Host commands are set to Show commands. Nothing was run.')
     _login_guard(session, workspace)
     if not recovery._uuid(node.get('last_proved_gcomm_uuid')):
         raise ValueError('Read this node over SQL to prove its communication UUID before running commands. Nothing was run.')
@@ -1062,6 +1234,10 @@ def _authority(session, node, row_id, workspace):
     if row_id == 'recover':
         attempt_id = _attempt(session, node, row, create=True)['id']
     audit, policy = _audit(session, node, workspace, ssh)
+    if policy['action'] == 'refuse':
+        message = 'This database connection is Read-only. Nothing was run.'
+        audit.outcome([], 'refused', outcome='read_only', message=message, target={'node': node['node']})
+        raise ValueError(message)
     profile = workspace.store.get('profile', node['profile_id'])
     route = {key: profile.get(key) for key in ENDPOINT_FIELDS}
     route.update(profile_id=profile['id'], group_name=session['group'])
@@ -1077,17 +1253,64 @@ def _authority(session, node, row_id, workspace):
                'evidence_hash': _evidence_hash(session), 'plan_decision': session['plan']['decision'],
                'recommended': session['plan'].get('recommended'), 'ack': session['ack'],
                'node': node['node'], 'row_id': row_id, 'attempt_id': attempt_id}
+    continuation = _restart_context(session, node, workspace) if row_id == 'start' else None
+    if continuation is not None:
+        details.update(evidence_hash=continuation['evidence_hash'], plan_decision='restart_all',
+                       recommended=continuation['plan'].get('recommended'), ack=continuation['ack'])
     return row, ssh, trust, identity, details, audit
 
 
-def _pending(node, workspace):
-    for row in workspace.store.audit_records(status='pending'):
+def _pending(node, workspace, connection=None):
+    if connection is None:
+        rows = workspace.store.audit_records(status='pending')
+    else:
+        rows = ({'operation': operation, 'target': json.loads(target or '{}')}
+                for operation, target in connection.execute(
+                    'SELECT operation, target FROM audit WHERE status = ? AND operation = ?',
+                    ('pending', OPERATION)))
+    claim = _hash(_run_key(workspace, node))
+    for row in rows:
         target = row.get('target') or {}
         identity = recovery._uuid(node.get('last_proved_gcomm_uuid'))
         recorded = recovery._uuid(target.get('gcomm_uuid'))
         same_host = identity and recorded and recovery._fixed_uuid(identity) == recovery._fixed_uuid(recorded)
-        if row.get('operation') == OPERATION and (target.get('node') == node['node'] or same_host):
+        if row.get('operation') == OPERATION and (target.get('node') == node['node'] or same_host
+                                                  or target.get('host_claim') == claim):
             raise ValueError('This node has a pending host-command audit. Check its outcome before another run. Nothing was run.')
+
+
+def _claim_attempt(audit, session, node, workspace, statement, target, verified):
+    """Claim the node and insert its pending audit under one SQLite write lock."""
+    store = audit.store
+    writer = copy.copy(store)
+
+    def transaction():
+        connection = store._transaction()  # BEGIN IMMEDIATE spans processes.
+        try:
+            _pending(node, workspace, connection)
+            return connection
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute('ROLLBACK')
+            connection.close()
+            raise
+
+    def insert(row):
+        # The claim is an opaque server-derived identity, not display text.
+        # Password redaction must not change it or permit a second claimant.
+        row = dict(row)
+        clean_target = json.loads(row['target'])
+        clean_target['host_claim'] = _hash(_run_key(workspace, node))
+        row['target'] = json.dumps(clean_target)
+        return type(store).audit_insert(writer, row)
+
+    writer._transaction, writer.audit_insert = transaction, insert
+    audit.store = writer
+    try:
+        return audit.attempt([statement], target=target, verified=verified)
+    finally:
+        # Refusals and completion are ordinary audit writes, not new claims.
+        audit.store = store
 
 
 def _review(payload, workspace):
@@ -1133,6 +1356,50 @@ def _secret(record):
             raise ValueError('The saved SSH secret is missing. Save it again or forget the saved secret.')
     request_secrets.capture(value)
     return value
+
+
+def _discard_position(session, node):
+    """An unsuccessful new recovery attempt cannot leave older authority."""
+    node.update(state_uuid=None, seqno=None, safe_to_bootstrap=None, source=None, gtid=None)
+    _changed(session)
+
+
+def _check_stopped(session, node, workspace):
+    """One consented SQL login checks an attested stop before recovery runs."""
+    from .connector import ConnectorError, PartialReadError
+    from .group_members import open_group_member
+    if node.get('running') is not False or node.get('running_source') != 'attested':
+        raise ValueError('Mark this node stopped before recovery. Nothing was run.')
+    members = _guard(session, workspace)
+    profile = next(member for member in members if member['id'] == node['profile_id'])
+    if not profile.get('remember_password'):
+        raise ValueError('Save this node\'s database password before checking that it is stopped. Nothing was run.')
+    answered = False
+    try:
+        with open_group_member(workspace.store, session['group'], profile,
+                lambda: _login_guard(session, workspace),
+                {'query_timeout': galera_peers.QUERY_SECONDS, 'connect_timeout': galera_peers.QUERY_SECONDS},
+                client_selection_hint={'engine': node.get('engine'), 'version': node['install'].get('version')}) as opened:
+            conn, options = opened
+            if options.get('password') is None:
+                raise ValueError('Save this node\'s database password before checking that it is stopped. Nothing was run.')
+            # A literal, read-only query also works outside a Primary component.
+            try:
+                conn.run('/*myflames:cluster*/ SELECT 1', extra_flags=['--skip-reconnect'],
+                         retain_partial_stdout=True)
+                answered = True
+            except PartialReadError:
+                # Interpret the typed refusal before a display redactor can
+                # wrap it. A server refusal proves a responding server too.
+                answered = True
+    except ConnectorError:
+        pass  # A failed login never creates or strengthens an attestation.
+    _guard(session, workspace)
+    if answered:
+        node.update(running=True, running_source='sql', sql='read', sql_reason=None,
+                    cluster_status=None, local_state=None)
+        _discard_position(session, node)
+        raise ValueError('%s is running now. Nothing was run.' % node['name'])
 
 
 def _host_proof(session, node, workspace, row_id, database_password=None):
@@ -1227,6 +1494,8 @@ def _run(payload, workspace):
                         _changed(session)
                         raise ValueError('The recovery evidence, decision or command changed. Collect and review again. Nothing was run.')
                     consume = ui._review_tokens(workspace).consumer(token, OPERATION, identity, details)
+                else:
+                    _check_stopped(session, node, workspace)
                 database_password = ui._with_saved_password(
                     {'connection': session['connection']}, workspace)['connection'].get('password')
                 proof = _host_proof(session, node, workspace, row['id'], database_password)
@@ -1246,8 +1515,8 @@ def _run(payload, workspace):
                 progress.cancel = event
                 progress.set('checking')
                 target = {'node': node['node'], 'gcomm_uuid': node.get('last_proved_gcomm_uuid'), 'ssh_id': ssh['id']}
-                audit.attempt([row['command']], target=target,
-                              verified={'host_proof': proof, 'evidence_hash': details['evidence_hash']})
+                _claim_attempt(audit, session, node, workspace, row['command'], target,
+                               {'host_proof': proof, 'evidence_hash': details['evidence_hash']})
                 def final_check():
                     checked = _authority(session, node, row['id'], workspace)
                     if checked[3] != identity or checked[4] != details:
@@ -1255,6 +1524,7 @@ def _run(payload, workspace):
                     # _authority prepares SSH options and inspects local trust.
                     # Revalidate consent after that work, not only before it.
                     _login_guard(session, workspace)
+                    _guard(session, workspace)
 
                 final_check()
                 # The only remote-command sink. The pending audit and one-use
@@ -1267,9 +1537,12 @@ def _run(payload, workspace):
                 result = galera_host.run(row['argv'], ssh, secret, RUN_TIMEOUT, cancel=boundary, cap=1 << 20)
                 if row['id'] == 'recover':
                     session['attempts'][node['node']]['used'] = True
-                result = _safe(result, secret, database_password)
+                    _discard_position(session, node)
+                # Interpret typed transport fields before redacting display
+                # text. A password equal to an outcome cannot change control.
+                outcome = result['outcome'] if result['outcome'] in ('ok', 'error', 'unknown') else 'unknown'
                 parsed = None
-                if (row['id'] == 'recover' and result['outcome'] == 'ok' and result['exit_code'] == 0
+                if (row['id'] == 'recover' and outcome == 'ok' and result['exit_code'] == 0
                         and not result.get('truncated')):
                     program = row['argv'][3] if row['argv'][0] == 'sudo' else row['argv'][0]
                     parsed = recovery.parse_recovered_position(result['output'], {
@@ -1278,38 +1551,70 @@ def _run(payload, workspace):
                         node.update(state_uuid=parsed['uuid'], seqno=parsed['seqno'], gtid=parsed['gtid'],
                                     source='recovered', collected_at=_now())
                         _changed(session)
-                if row['id'] != 'recover' or result['outcome'] == 'unknown':
+                if row['id'] != 'recover' or outcome == 'unknown':
+                    keep_starts = row['id'] == 'start' and _restart_started(session, node)
                     node.update(running=None, running_source=None, cluster_status=None, local_state=None)
-                    _changed(session)
+                    if not keep_starts:
+                        _changed(session)
                 # Sanitize before slicing so a secret split by the preview cap
                 # cannot escape either the audit or the HTTP response.
-                output = terminal_text(result.get('output') or '')
+                output = terminal_text(_safe(result.get('output') or '', secret, database_password))
+                encoded_output = output.encode('utf-8')
+                result = dict(result, outcome=outcome,
+                              reason=_safe(result.get('reason'), secret, database_password),
+                              output=encoded_output[:1 << 20].decode('utf-8', 'ignore'),
+                              truncated=bool(result.get('truncated') or len(encoded_output) > 1 << 20))
                 after = {'exit_code': result['exit_code'], 'output_sha256': hashlib.sha256(output.encode('utf-8')).hexdigest(),
                          'output_preview': output.encode('utf-8')[:4096].decode('utf-8', 'ignore'),
                          'parsed_position': dict(parsed, seqno=str(parsed['seqno']) if parsed['seqno'] is not None else None)
                          if parsed else None}
-                outcome = result['outcome'] if result['outcome'] in ('ok', 'error', 'unknown') else 'unknown'
-                audit.complete(outcome, outcome=outcome, message=result.get('reason'), after=after)
+                # Build the report before finishing the audit. If any local
+                # result processing fails, the pending attempt is unknown.
+                response = {'schema': SCHEMA, 'session': session['id'], 'node': node['node'], 'row_id': row['id'],
+                            'status': outcome, 'outcome': outcome, 'message': result.get('reason'),
+                            'audit_id': audit.id, 'progress_id': review['progress_id'],
+                            'result': result, 'report': _public(session, workspace)}
                 progress.set('finished', [{'ok': 'done', 'error': 'failed', 'unknown': 'unknown'}[outcome]], outcome)
-                return {'schema': SCHEMA, 'session': session['id'], 'node': node['node'], 'row_id': row['id'],
-                        'status': outcome, 'outcome': outcome, 'message': result.get('reason'),
-                        'audit_id': audit.id, 'progress_id': review['progress_id'],
-                        'result': result, 'report': _public(session, workspace)}
+                audit.complete(outcome, outcome=outcome, message=result.get('reason'), after=after)
+                return response
+            except BaseException:
+                if spawned and not (boundary and boundary.failed_before_spawn):
+                    # Invalidate before releasing the session lock. Otherwise
+                    # a different-node request could use stale recovery
+                    # authority between this failure and the HTTP handler.
+                    if row['id'] == 'recover':
+                        _discard_position(session, node)
+                    keep_starts = row['id'] == 'start' and _restart_started(session, node)
+                    node.update(running=None, running_source=None, cluster_status=None, local_state=None)
+                    if not keep_starts:
+                        _changed(session)
+                raise
             finally:
                 session['busy'] = False
     except BaseException as exc:
+        uncertain = spawned and not (boundary and boundary.failed_before_spawn)
+        message = _safe(str(exc), secret, database_password)
+        if uncertain:
+            message = 'The host command outcome is unknown. It may have run. ' + message
         if audit is not None:
-            message = _safe(str(exc), secret, database_password)
-            if spawned and not (boundary and boundary.failed_before_spawn):
+            if uncertain:
                 audit.complete('unknown', outcome='unknown', message=message)
             elif audit.pending:
                 audit.complete_unsent('refused', [row['command']], outcome='refused', message=message)
             else:
                 audit.outcome([], 'refused', outcome='refused', message=message, target={'node': node['node']})
         if progress is not None:
-            progress.fail()
+            try:
+                if uncertain:
+                    progress.set('finished', ['unknown'], 'unknown')
+                else:
+                    progress.fail()
+            except Exception:
+                pass  # Progress failure must not replace the audited outcome.
         if isinstance(exc, Exception):
-            raise ValueError(_safe(str(exc), secret, database_password)) from None
+            if uncertain:
+                raise RunOutcomeUnknown(message, audit.id if audit else None, review['progress_id']) from None
+            raise ValueError(message) from None
         raise
     finally:
         with _RUN_LOCK:

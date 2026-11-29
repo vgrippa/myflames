@@ -2741,15 +2741,16 @@ def _action_response(path, payload, workspace):
     progress = None
     if reviewed is not None:
         timeout, idle_timeout = module.ACTION_TIMEOUT, None
-        if kind == "cluster" and reviewed.get("via") == "mysqlsh":
-            # Clone reviews carry longer limits than ordinary Shell actions.
+        if kind == "cluster":
+            # Maintenance and clone reviews carry their own send limits.
             # Progress starts before token validation, so accept only integer
             # durations here; execution still uses the fresh, bound plan.
-            timeout = reviewed.get("timeout_s", module.SHELL_TIMEOUT)
+            default_timeout = module.SHELL_TIMEOUT if reviewed.get("via") == "mysqlsh" else module.ACTION_TIMEOUT
+            timeout = reviewed.get("timeout_s", default_timeout)
             if type(timeout) is not int or timeout <= 0:
-                timeout = module.SHELL_TIMEOUT
+                timeout = default_timeout
             proposed_idle = reviewed.get("idle_timeout_s")
-            if type(proposed_idle) is int and 0 < proposed_idle <= timeout:
+            if reviewed.get("via") == "mysqlsh" and type(proposed_idle) is int and 0 < proposed_idle <= timeout:
                 idle_timeout = proposed_idle
         progress = _action_progress(workspace).start(payload.get("progress_id"), len(statements),
                                                      timeout, idle_timeout=idle_timeout)
@@ -3299,7 +3300,8 @@ def api_response(path, payload, workspace=None):
                         return {"schema": galera_window.SCHEMA_VERSION, "available": False,
                                 "message": getattr(result, "_unavailable_message", None) or
                                 galera_window.IDENTITY_UNAVAILABLE}
-                    result.update(available=True, supersedes=["flow_control", "cert_failures"])
+                    superseded = getattr(galera_window, "superseded_findings", None)
+                    result.update(available=True, supersedes=superseded(result) if superseded is not None else [])
                     return result
             except (ValueError, ConnectorError) as exc:
                 _reraise_redacted(exc, options.get("password"))
@@ -4328,6 +4330,12 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self._send(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
                        {"error": str(exc), "code": exc.code})
         except Exception as exc:
+            if self.path == '/api/live/cluster/recovery/run':
+                from .cluster_recovery import RunOutcomeUnknown
+                if isinstance(exc, RunOutcomeUnknown):
+                    self._send(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',
+                                     'audit_id': exc.audit_id, 'progress_id': exc.progress_id})
+                    return
             if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                 TimeoutError, socket.timeout)) and (sending or payload is None):
                 # The 200 response send already began, or the client went away

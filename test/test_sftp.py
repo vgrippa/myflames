@@ -704,6 +704,64 @@ class TestSmallReads(Isolated):
 
 
 class TestAuthentication(Isolated):
+    def test_before_login_refuses_consent_revoked_during_option_preparation(self):
+        consent = [True]
+        events = []
+        helper = mock.Mock()
+
+        def options(*args, **kwargs):
+            consent[0] = False
+            events.append('options')
+            return []
+
+        def process_options():
+            events.append('process_options')
+            return {}
+
+        def guard():
+            events.append('guard')
+            if not consent[0]:
+                raise PermissionError('Group consent was revoked.')
+
+        with mock.patch.object(sftp, 'find_ssh', return_value='/usr/bin/ssh'), \
+                mock.patch.object(sftp, 'ssh_options', side_effect=options), \
+                mock.patch.object(sftp, '_ssh_environment', return_value=({}, helper)), \
+                mock.patch.object(sftp, '_ssh_process_options', side_effect=process_options), \
+                mock.patch.object(sftp.subprocess, 'Popen') as spawn:
+            with self.assertRaisesRegex(PermissionError, 'Group consent was revoked'):
+                sftp.SftpSession(SPEC, before_login=guard)
+        self.assertEqual(events, ['options', 'process_options', 'guard'])
+        spawn.assert_not_called()
+        helper.close.assert_called_once_with()
+
+    def test_before_login_runs_once_immediately_before_spawn(self):
+        events = []
+        server = PipeServer()
+        self.addCleanup(self.check_server, server)
+
+        def spawn(*args, **kwargs):
+            self.assertEqual(events, ['options', 'process_options', 'guard'])
+            events.append('spawn')
+            return server
+
+        def options(*args, **kwargs):
+            events.append('options')
+            return []
+
+        def process_options():
+            events.append('process_options')
+            return {}
+
+        with mock.patch.object(sftp, 'find_ssh', return_value='/usr/bin/ssh'), \
+                mock.patch.object(sftp, 'ssh_options', side_effect=options), \
+                mock.patch.object(sftp, '_ssh_environment', return_value=({}, None)), \
+                mock.patch.object(sftp, '_ssh_process_options', side_effect=process_options), \
+                mock.patch.object(sftp.subprocess, 'Popen', side_effect=spawn):
+            session = sftp.SftpSession(SPEC, before_login=lambda: events.append('guard'))
+        session._owns_group = False
+        self.addCleanup(session.close)
+        self.assertEqual(events, ['options', 'process_options', 'guard', 'spawn'])
+
     def test_askpass_modes_exclusive_creation_single_read_and_cleanup(self):
         helper = sftp._Askpass('one-use-123')
         self.addCleanup(helper.close)

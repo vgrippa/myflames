@@ -413,10 +413,13 @@ def _ssh_process_options():
 
 
 class SftpSession(object):
-    """One SSH subprocess. ``_process`` is the pipe-based test transport seam."""
+    """One SSH subprocess. ``before_login`` rechecks consent just before spawn.
+
+    ``_process`` is the pipe-based test transport seam, with no login to guard.
+    """
 
     def __init__(self, spec, auth='agent', key_path='', secret=None, known_hosts=None,
-                 _process=None, packet_timeout=PACKET_TIMEOUT):
+                 _process=None, packet_timeout=PACKET_TIMEOUT, before_login=None):
         self.spec = ssh_tunnel.ssh_fields(spec)
         if not self.spec:
             raise ValueError('An SSH host is required for file transfer.')
@@ -438,6 +441,7 @@ class SftpSession(object):
             raise SftpAuthError('SSH password and key passphrase sign-in are unavailable on Windows in this build. '
                                 'Use SSH keys without a passphrase or an agent.')
         self.packet_timeout = packet_timeout
+        self._before_login = before_login
         self.lock = threading.RLock()
         self._close_lock = threading.Lock()
         self._closed = threading.Event()
@@ -503,6 +507,8 @@ class SftpSession(object):
         argv += ['--', self.spec['ssh_host'], 'sftp']
         kwargs = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, bufsize=0)
         kwargs.update(_ssh_process_options())
+        if self._before_login is not None:
+            self._before_login()
         try:
             process = subprocess.Popen(argv, **kwargs)
             self.process = process
