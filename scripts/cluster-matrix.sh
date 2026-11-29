@@ -1512,6 +1512,13 @@ cmd_up() {
     if [ -f "$STATE/$vc.version" ] && [ "$recorded" != "$version" ]; then
       die "$vc is version $recorded; one version at a time under the existing names. Start over with: $0 down $vc"
     fi
+    # The recorded state alone is not enough: a data volume that survived down
+    # (or a lost state file) would make version $version open a datadir from
+    # another version, an unsupported downgrade. Refuse on the actual volumes.
+    if [ ! -f "$STATE/$vc.version" ]; then
+      local old_vols; old_vols="$(docker volume ls --format '{{.Name}}' | grep -E "^mf-$vc-[0-9]+-data$" || true)"
+      [ -z "$old_vols" ] || die "$vc has data volumes but no recorded version (a previous down could not remove them): $(echo $old_vols). Start over with: $0 down $vc"
+    fi
     echo "$version" > "$STATE/$vc.version"
   fi
   for c in $wsrep_sel; do
@@ -1537,27 +1544,40 @@ cmd_down() {
   local cs c n; cs="$(selected_clusters "$@")"
   # ProxySQL first: it is attached to the Galera and InnoDB Cluster networks.
   case " $cs " in *" proxysql "*) proxysql_down ;; esac
+  local failed=0 v
   for c in $cs; do
     [ "$c" = proxysql ] && continue
-    for n in $(nodes "$c") $( [ "$c" = ic ] && echo ic-router ); do
-      docker rm -fv "$(cname "$n")" > /dev/null 2>&1 && log "removed $(cname "$n")" || true
-      docker volume rm "$(volume "$n")" > /dev/null 2>&1 || true
-    done
-    # The arbitrator, the sshd sidecars and the exec containers of the Galera and PXC scenarios
-    # (silent when they never existed).
+    # Galera and PXC: every container that mounts a cluster data volume goes
+    # first (the sshd sidecars, the exec containers running or stopped, the
+    # arbitrator), else the volume removal below fails "volume is in use" and
+    # a following up reuses the datadir (silent when they never existed).
     if [ "$c" = galera ] || [ "$c" = pxc ]; then
       for n in $(nodes "$c"); do
-        docker rm -fv "$(cname "$n")-sshd" > /dev/null 2>&1 && log "removed $(cname "$n")-sshd" || true
-        docker rm -fv "$(exec_cname "$n")" > /dev/null 2>&1 && log "removed $(exec_cname "$n")" || true
+        docker rm -f "$(cname "$n")-sshd" > /dev/null 2>&1 && log "removed $(cname "$n")-sshd" || true
+        docker rm -f "$(exec_cname "$n")" > /dev/null 2>&1 && log "removed $(exec_cname "$n")" || true
       done
-      docker rm -fv "$(arb_name "$c")" > /dev/null 2>&1 && log "removed $(arb_name "$c")" || true
+      docker rm -f "$(arb_name "$c")" > /dev/null 2>&1 && log "removed $(arb_name "$c")" || true
     fi
+    for n in $(nodes "$c") $( [ "$c" = ic ] && echo ic-router ); do
+      docker rm -fv "$(cname "$n")" > /dev/null 2>&1 && log "removed $(cname "$n")" || true
+    done
+    for n in $(nodes "$c") $( [ "$c" = ic ] && echo ic-router ); do
+      docker volume rm "$(volume "$n")" > /dev/null 2>&1 || true
+    done
     [ "$c" = pxc ] && docker volume rm mf-pxc-certs mf-pxc-conf > /dev/null 2>&1 || true
+    # A data volume that survives means a container still mounts it; say which
+    # one and fail, or a following up would silently reuse the datadir.
+    for v in $(docker volume ls --format '{{.Name}}' | grep -E "^mf-$c-.+-data$" || true); do
+      log "ERROR: volume $v still exists; container(s) still using it:"
+      docker ps -a --filter "volume=$v" --format '  {{.Names}} ({{.Image}}, {{.Status}})' >&2
+      failed=1
+    done
     # A ProxySQL that stays leaves the network (up proxysql attaches it again).
     if exists proxysql; then docker network disconnect -f "$(network "$c")" "$(cname proxysql)" > /dev/null 2>&1 || true; fi
     docker network rm "$(network "$c")" > /dev/null 2>&1 || true
     rm -f "$STATE/$c".*
   done
+  [ "$failed" -eq 0 ] || die "down $cs: data volume(s) left behind; remove the container(s) above and run '$0 down $cs' again"
 }
 
 cmd_status() {
