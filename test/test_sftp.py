@@ -703,7 +703,134 @@ class TestSmallReads(Isolated):
             self.assertEqual(server.calls, [])
 
 
+class TestSessionOptions(Isolated):
+    CONFIG = (b'hostname example.test\nuser reader\nport 2222\n'
+              b'forkafterauthentication no\nsessiontype default\nstdinnull no\nremotecommand none\n')
+
+    def setUp(self):
+        super(TestSessionOptions, self).setUp()
+        patch = mock.patch.dict(sftp._SESSION_OPTION_KEYS, {}, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.record = dict(host='example.test', user='reader', port=2222, auth='agent',
+                           _known_hosts=self.local('trusted hosts', b''))
+
+    def test_session_pins_are_only_added_for_supported_keys(self):
+        for raw, expected in ((self.CONFIG, ('ForkAfterAuthentication=no', 'SessionType=default', 'StdinNull=no')),
+                              (b'hostname localhost\n', ()),
+                              (b'hostname localhost\nsessiontype default\n', ('SessionType=default',))):
+            with self.subTest(raw=raw):
+                sftp._SESSION_OPTION_KEYS.clear()
+                with mock.patch.object(sftp.subprocess, 'run', return_value=
+                                       subprocess.CompletedProcess([], 0, raw, b'')) as probe:
+                    options = sftp.ssh_options(self.record, binary='/safe/ssh', pin_known_hosts=True)
+                    self.assertEqual(sftp.ssh_options(self.record, binary='/safe/ssh', pin_known_hosts=True), options)
+                probe.assert_called_once()
+                argv = probe.call_args[0][0]
+                self.assertEqual(argv, ['/safe/ssh', '-G', '-F', 'NUL' if os.name == 'nt' else '/dev/null',
+                                        '--', 'localhost'])
+                for setting in ('ForkAfterAuthentication=no', 'SessionType=default', 'StdinNull=no'):
+                    self.assertEqual(setting in options, setting in expected)
+
+    def test_capability_probe_failure_is_not_cached(self):
+        for failure in (OSError('no ssh'), subprocess.TimeoutExpired('ssh', 10)):
+            with self.subTest(failure=type(failure).__name__), \
+                    mock.patch.object(sftp.subprocess, 'run', side_effect=failure):
+                self.assertEqual(sftp._session_option_keys('/safe/ssh'), frozenset())
+                self.assertNotIn('/safe/ssh', sftp._SESSION_OPTION_KEYS)
+
+    def test_pinned_trust_is_exclusive_and_uses_the_reviewed_lookup_name(self):
+        with mock.patch.object(sftp, '_session_option_keys', return_value=frozenset()), \
+                mock.patch.object(sftp, 'known_hosts_config') as configured:
+            for platform, null in (('posix', '/dev/null'), ('nt', 'NUL')):
+                with self.subTest(platform=platform), mock.patch.object(os, 'name', platform):
+                    options = sftp.ssh_options(self.record, binary='/safe/ssh',
+                                               host_key_alias='[example.test]:2222', pin_known_hosts=True)
+                    self.assertIn('HostKeyAlias=[example.test]:2222', options)
+                    self.assertEqual([v for v in options if v.startswith('UserKnownHostsFile=')],
+                                     ['UserKnownHostsFile="%s"' % self.record['_known_hosts']])
+                    self.assertEqual([v for v in options if v.startswith('GlobalKnownHostsFile=')],
+                                     ['GlobalKnownHostsFile=' + null])
+            configured.assert_not_called()
+
+    def test_invalid_trust_pins_refuse_before_reading_configuration(self):
+        with mock.patch.object(sftp.subprocess, 'run') as probe:
+            with self.assertRaises(ValueError):
+                sftp.ssh_options(dict(self.record, _known_hosts=None), pin_known_hosts=True)
+            for alias in ('', 1, 'a\nHostKeyAlias=b', 'a b', 'a\x1bb', 'a"b', 'a%b', 'a$b', 'a' * 4097):
+                with self.subTest(alias=repr(alias)), self.assertRaises(ValueError):
+                    sftp.ssh_options(self.record, host_key_alias=alias)
+            with self.assertRaises(ValueError):
+                sftp.ssh_options(self.record, pin_known_hosts=1)
+            probe.assert_not_called()
+
+    def test_session_guard_reads_the_saved_endpoint_once_without_pins(self):
+        for raw in (self.CONFIG, b'hostname example.test\nport 2222\nuser reader\n',
+                    self.CONFIG.replace(b' no\n', b' false\n')):
+            with self.subTest(raw=raw), mock.patch.object(sftp.subprocess, 'run', return_value=
+                    subprocess.CompletedProcess([], 0, raw, b'')) as probe:
+                self.assertEqual(sftp.session_overrides_ok('/safe/ssh', self.record), (True, None))
+                probe.assert_called_once()
+                self.assertEqual(probe.call_args[0][0],
+                                 ['/safe/ssh', '-G', '-p', '2222', '-l', 'reader', '--', 'example.test'])
+                self.assertEqual(probe.call_args[1]['stdin'], subprocess.DEVNULL)
+                self.assertEqual(probe.call_args[1]['env']['HOME'], self.root)
+
+    def test_session_guard_refuses_each_override_without_echoing_a_command(self):
+        for before, after, option in ((b'forkafterauthentication no', b'forkafterauthentication yes', 'ForkAfterAuthentication'),
+                                       (b'sessiontype default', b'sessiontype none', 'SessionType'),
+                                       (b'sessiontype default', b'sessiontype subsystem', 'SessionType'),
+                                       (b'stdinnull no', b'stdinnull yes', 'StdinNull'),
+                                       (b'remotecommand none', b'remotecommand private-command', 'RemoteCommand')):
+            with self.subTest(option=option, after=after), mock.patch.object(sftp.subprocess, 'run', return_value=
+                    subprocess.CompletedProcess([], 0, self.CONFIG.replace(before, after), b'')) as probe:
+                ok, reason = sftp.session_overrides_ok('/safe/ssh', self.record)
+                self.assertFalse(ok)
+                self.assertIn(option, reason)
+                self.assertNotIn('private-command', reason)
+                probe.assert_called_once()
+
+    def test_session_guard_fails_closed_for_unreadable_or_ambiguous_configuration(self):
+        for status, raw in ((255, self.CONFIG), (0, b''), (0, b'broken-line'), (0, b'\xff'),
+                            (0, self.CONFIG + b'stdinnull yes\n')):
+            with self.subTest(status=status, raw=raw), mock.patch.object(sftp.subprocess, 'run', return_value=
+                    subprocess.CompletedProcess([], status, raw, b'')) as probe:
+                ok, reason = sftp.session_overrides_ok('/safe/ssh', self.record)
+                self.assertFalse(ok)
+                self.assertIn('could not be checked', reason)
+                probe.assert_called_once()
+        with mock.patch.object(sftp.subprocess, 'run', side_effect=OSError('private details')):
+            self.assertEqual(sftp.session_overrides_ok('/safe/ssh', self.record),
+                             (False, 'The SSH session configuration could not be checked. Nothing was run.'))
+
+
 class TestAuthentication(Isolated):
+    def setUp(self):
+        super(TestAuthentication, self).setUp()
+        # Configuration reads have their own subprocess-boundary tests above.
+        # Popen in this class represents only the SFTP protocol transport.
+        patch = mock.patch.object(sftp, '_session_option_keys',
+                                  return_value=frozenset(('forkafterauthentication', 'sessiontype', 'stdinnull')))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_recovery_session_passes_alias_and_workspace_pins_to_transport(self):
+        server = PipeServer()
+        self.addCleanup(self.check_server, server)
+        hosts = self.local('recovery hosts', b'')
+        with mock.patch.object(sftp, 'find_ssh', return_value='/safe/ssh'), \
+                mock.patch.object(sftp.subprocess, 'Popen', return_value=server) as spawn, \
+                mock.patch.object(sftp, 'known_hosts_config') as configured:
+            session = sftp.SftpSession(SPEC, known_hosts=hosts, host_key_alias='[example.test]:2222',
+                                       pin_known_hosts=True)
+        session._owns_group = False
+        self.addCleanup(session.close)
+        argv = spawn.call_args[0][0]
+        self.assertIn('HostKeyAlias=[example.test]:2222', argv)
+        self.assertIn('UserKnownHostsFile="%s"' % hosts, argv)
+        self.assertIn('GlobalKnownHostsFile=' + ('NUL' if os.name == 'nt' else '/dev/null'), argv)
+        configured.assert_not_called()
+
     def test_before_login_refuses_consent_revoked_during_option_preparation(self):
         consent = [True]
         events = []

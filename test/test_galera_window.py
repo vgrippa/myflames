@@ -456,6 +456,43 @@ class IstEstimateTests(unittest.TestCase):
 
 
 class EvsParsingTests(unittest.TestCase):
+    def test_hostile_window_text_is_bounded_and_controls_are_escaped(self):
+        import unicodedata
+        uuid = '11111111-2222-3333-4444-555555555555'
+        controls = '\x1b\x07\x9b\u061c\u200e\u202e\u2069\u200b\ud800'
+        address = 'tcp://a' + controls + 'A' * 50000 + ':4567'
+        malformed = 'not-a-peer' + controls + 'B' * 50000
+        report = galera_window.window({}, {
+            'wsrep_evs_repl_latency': controls + 'C' * 50000,
+            'wsrep_evs_delayed': uuid + ':' + address + ':3,' + ','.join([malformed] * 6),
+        }, 5)
+        self.assertLessEqual(len(report['latency']['raw']), 128)
+        self.assertIn('\\u001b', report['latency']['raw'])
+        self.assertIn('\\u202e', report['latency']['raw'])
+        self.assertEqual(len(report['delayed']), 1)
+        self.assertLessEqual(len(report['delayed'][0]['addr']), 128)
+        self.assertIn('\\u001b', report['delayed'][0]['addr'])
+        bad_note = next(note for note in report['notes'] if note.startswith('wsrep_evs_delayed contained'))
+        self.assertLess(len(bad_note), 750)
+        self.assertIn('\\u001b', bad_note)
+        for value in [report['latency']['raw'], report['delayed'][0]['addr']] + report['notes']:
+            self.assertFalse(any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value), repr(value))
+        self.assertLess(len(json.dumps(report)), 15000)
+
+    def test_cleaned_or_truncated_display_values_never_change_parse_evidence(self):
+        for value in ('0/0/0/0/\u202e1', '0/0/0/0/' + '1' * 50000):
+            parsed, error = galera_window.parse_evs_latency(value)
+            self.assertIsNone(parsed['count'])
+            self.assertIsNotNone(error)
+            self.assertLessEqual(len(parsed['raw']), 128)
+        uuid = '11111111-2222-3333-4444-555555555555'
+        entries, malformed = galera_window.parse_evs_delayed(uuid + '\u202e:tcp://host:4567:2')
+        self.assertEqual(entries, [])
+        self.assertIn('\\u202e', malformed[0])
+        self.assertEqual(galera_window._text('a' * 127 + '\x1b'), 'a' * 127,
+                         'The cap never splits a visible escape')
+        self.assertEqual(galera_window._text('\n\t\U000e0001'), '\\u000a\\u0009\\U000e0001')
+
     def test_latency_zero_and_scientific_and_empty_and_malformed(self):
         zero, err = galera_window.parse_evs_latency("0/0/0/0/0")
         self.assertIsNone(err)

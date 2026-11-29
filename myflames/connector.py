@@ -396,8 +396,9 @@ _EXPIRED_PASSWORD_HINT = ("Please use --connect-expired-password option or invok
 EXPIRED_PASSWORD_MESSAGE = ("ERROR 1862 (HY000): Your password has expired. To log in "
                             "you must change it using a client that supports expired passwords.")
 
-# C0 controls except tab and newline, DEL, and C1 controls (U+0080-U+009F).
-_TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# C0 except tab/newline, DEL, C1, and directional format controls that can
+# reorder displayed server output or confirmation text.
+_TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 def terminal_text(text):
@@ -408,6 +409,8 @@ def terminal_text(text):
     and OSC characters, which a terminal runs as commands: move the cursor,
     rewrite a confirmation prompt, or set the clipboard (OSC 52). Each such
     character becomes a visible ``\\uXXXX`` escape; newline and tab stay.
+    Directional format characters use the same escapes so server text cannot
+    reorder its own display or conceal the direction of a command or path.
     JSON from ``json.dumps`` keeps its meaning: it already escapes C0
     characters, and ``\\u007f`` and ``\\u0080``-``\\u009f`` are JSON escapes
     for the same characters, so a JSON parser reads the original values.

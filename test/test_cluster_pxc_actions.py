@@ -156,6 +156,27 @@ class TestPxcActionCatalog(Home):
             with self.assertRaises(ValueError):
                 m.plan_action(report, aid, local(report)['key'])
 
+    def test_missing_or_nonboolean_binding_enables_no_galera_action_or_route_identity(self):
+        for fixture in ('pxc-8.4-healthy', 'pxc-8.4-donor', 'galera-11.8-healthy', 'galera-11.8-donor',
+                        'galera-11.8-non-primary'):
+            bound = F.report(fixture)
+            for binding in ('missing', None, False, 0, 1, 'true'):
+                with self.subTest(fixture=fixture, binding=binding):
+                    report = dict(bound) if binding == 'missing' else copy.deepcopy(bound)
+                    if binding != 'missing':
+                        report._galera_bound = binding
+                    actions = catalog(report)
+                    self.assertTrue(actions)
+                    self.assertFalse(any(entry['enabled'] for entry in actions.values()))
+                    self.assertEqual(m.target_server_identity(report), {'wsrep_node_uuid': None})
+                    self.assertIsNone(m._server_identity(report)['server']['wsrep_gcomm_uuid'])
+                    for aid in actions:
+                        with self.assertRaises(ValueError):
+                            m.plan_action(report, aid, local(report)['key'])
+                        # Refuse before any SQL, including privilege/evidence reads.
+                        with self.assertRaisesRegex(ValueError, 'could not be bound'):
+                            m.action_checks(None, report, aid)
+
     def test_codership_mysql_catalog_is_disabled_with_exact_reason(self):
         report = F.report('galera-mysql-8.4-healthy')
         actions = catalog(report)

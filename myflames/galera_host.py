@@ -61,7 +61,8 @@ def _safe_output(data, secret, incomplete=False):
     return terminal_text(dbops.redact(data.decode('utf-8', 'replace'), secret))
 
 
-def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20):
+def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
+        host_key_alias=None, on_spawn=None):
     """Run once and return exit_code, output, truncated, outcome and reason.
 
     ``ssh_record`` comes from ssh_connections.get and includes its private
@@ -69,6 +70,8 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20):
     here. ``cancel`` is a threading.Event or another object with is_set().
     Invalid arguments and authentication setup raise before the remote SSH
     spawn. A failed spawn is error; any interruption after spawn is unknown.
+    ``on_spawn()`` runs immediately after Popen succeeds, before helper binding
+    or output setup. Failures before that point never signal a possible run.
     Output is capped in bytes before UTF-8 decoding, and the sanitized text
     is capped at the same budget in characters (each control character
     expands to its six-character escape), so the result never exceeds it.
@@ -80,6 +83,8 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20):
         raise ValueError('The SSH command output cap must be a non-negative integer.')
     if cancel is not None and not callable(getattr(cancel, 'is_set', None)):
         raise ValueError('The cancellation flag must provide is_set().')
+    if on_spawn is not None and not callable(on_spawn):
+        raise ValueError('The spawn callback must be callable.')
     if not isinstance(ssh_record, dict):
         raise ValueError('Expected a saved SSH connection.')
     record = dict(ssh_record)
@@ -128,7 +133,8 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20):
     try:
         env, helper = sftp._ssh_environment(secret)
         binary = sftp.find_ssh()
-        options = sftp.ssh_options(record, has_secret=secret is not None, binary=binary)
+        options = sftp.ssh_options(record, has_secret=secret is not None, binary=binary,
+                                   host_key_alias=host_key_alias, pin_known_hosts=True)
         ssh_argv = [binary, '-T'] + options + ['-o', 'RequestTTY=no', '--', spec['ssh_host'], command]
         if cancel is not None and cancel.is_set():
             result['reason'] = 'Cancelled before SSH started; nothing was run.'
@@ -142,6 +148,8 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20):
             return result
         result['outcome'] = 'unknown'
         try:
+            if on_spawn is not None:
+                on_spawn()
             if helper is not None:
                 helper.bind(process.pid)
             if os.name == 'nt':

@@ -243,6 +243,10 @@ def quoted_path(path):
 
 
 _KEYCHAIN_OPTION = {}
+_SESSION_OPTION_KEYS = {}
+_SESSION_PINS = (('forkafterauthentication', 'ForkAfterAuthentication', 'no'),
+                 ('sessiontype', 'SessionType', 'default'),
+                 ('stdinnull', 'StdinNull', 'no'))
 _DEFAULT_GLOBAL = ('/etc/ssh/ssh_known_hosts', '/etc/ssh/ssh_known_hosts2')
 
 
@@ -311,6 +315,70 @@ def _knows_use_keychain(binary):
     return _KEYCHAIN_OPTION[binary]
 
 
+def _session_config(binary, spec, clean=False):
+    """Read local configuration once, without opening an SSH connection.
+
+    A clean read detects keywords the executable supports, independent of the
+    user's settings. Endpoint reads retain those settings for the run guard.
+    Older clients omit newer keywords; a failed read is distinct from that.
+    """
+    argv = [binary, '-G']
+    if clean:
+        argv += ['-F', 'NUL' if os.name == 'nt' else '/dev/null']
+    if spec.get('ssh_port'):
+        argv += ['-p', str(spec['ssh_port'])]
+    if spec.get('ssh_user'):
+        argv += ['-l', spec['ssh_user']]
+    try:
+        result = subprocess.run(argv + ['--', spec['ssh_host']], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=ssh_tunnel.ssh_environment(), timeout=10)
+        if result.returncode:
+            return None
+        config = {}
+        for line in result.stdout.decode('utf-8').splitlines():
+            key, separator, value = line.partition(' ')
+            if not separator or not key:
+                return None
+            if key in config and key in ('forkafterauthentication', 'sessiontype', 'stdinnull', 'remotecommand'):
+                return None
+            config[key] = value.strip()
+        return config or None
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return None
+
+
+def _session_option_keys(binary):
+    """Cache only successful capability reads, never a transient failure."""
+    if binary not in _SESSION_OPTION_KEYS:
+        config = _session_config(binary, {'ssh_host': 'localhost'}, clean=True)
+        if config is None:
+            return frozenset()
+        _SESSION_OPTION_KEYS[binary] = frozenset(config)
+    return _SESSION_OPTION_KEYS[binary]
+
+
+def session_overrides_ok(binary, record):
+    """Return ``(ok, reason)`` for session settings in the user's ssh_config.
+
+    Run review calls this before applying our command-line pins. An unsupported
+    keyword is absent on older clients, while an unreadable configuration or a
+    session-changing setting refuses run mode. No login or secret is needed.
+    """
+    spec = ssh_tunnel.ssh_fields({'ssh_host': record.get('host'), 'ssh_user': record.get('user'),
+                                  'ssh_port': record.get('port')})
+    config = _session_config(binary, spec) if spec else None
+    if config is None:
+        return False, 'The SSH session configuration could not be checked. Nothing was run.'
+    for key, option, value in _SESSION_PINS:
+        allowed = ('no', 'false') if value == 'no' else (value,)
+        if key in config and config[key].lower() not in allowed:
+            return False, 'Run over SSH requires %s=%s in the SSH configuration.' % (option, value)
+    if config.get('remotecommand', 'none').lower() not in ('none', ''):
+        return False, 'Run over SSH requires an SSH connection without RemoteCommand.'
+    return True, None
+
+
 def find_ssh():
     try:
         return ssh_tunnel.find_ssh()
@@ -318,13 +386,15 @@ def find_ssh():
         raise SftpSshMissing('ssh was not found. Install the OpenSSH client and try again.') from None
 
 
-def ssh_options(record, has_secret=False, binary=None):
+def ssh_options(record, has_secret=False, binary=None, host_key_alias=None, pin_known_hosts=False):
     """SSH options shared by SFTP and reviewed host commands, without a target.
 
     ``record`` has the saved SSH fields host/user/port/auth/key_path and the
     server-owned ``_known_hosts`` path (None only for the legacy SFTP seam).
     Local ``ssh -G`` reads configuration, never connects or trusts a key.
     The secret itself is handled only by ``_ssh_environment`` and askpass.
+    Recovery pins its exact reviewed lookup name and the workspace trust file;
+    ordinary Files sessions keep the user's configured trust files by default.
     """
     if not isinstance(record, dict) or type(has_secret) is not bool:
         raise ValueError('Expected SSH connection settings and a secret-presence boolean.')
@@ -346,12 +416,28 @@ def ssh_options(record, has_secret=False, binary=None):
         raise ValueError('A key file is only used with key authentication.')
     if known_hosts is not None:
         quoted_path(known_hosts)
+    if type(pin_known_hosts) is not bool:
+        raise ValueError('Pin known hosts must be a boolean.')
+    if pin_known_hosts:
+        quoted_path(known_hosts)
+    if host_key_alias is not None and (not isinstance(host_key_alias, str)
+            or re.fullmatch(r'[A-Za-z0-9._:\[\]-]{1,4096}', host_key_alias) is None):
+        raise ValueError('The SSH host-key alias must be an explicit host lookup name.')
     binary = binary or find_ssh()
     options = ['-o', 'LogLevel=ERROR', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no',
                '-o', 'PermitLocalCommand=no', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
                '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
                '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2']
-    if known_hosts is not None:
+    keys = _session_option_keys(binary)
+    for key, option, value in _SESSION_PINS:
+        if key in keys:
+            options += ['-o', option + '=' + value]
+    if host_key_alias is not None:
+        options += ['-o', 'HostKeyAlias=' + host_key_alias]
+    if pin_known_hosts:
+        options += ['-o', 'UserKnownHostsFile=' + quoted_path(known_hosts),
+                    '-o', 'GlobalKnownHostsFile=' + ('NUL' if os.name == 'nt' else '/dev/null')]
+    elif known_hosts is not None:
         paths = []
         for path in known_hosts_config(binary, spec)[1]:
             try:
@@ -419,7 +505,8 @@ class SftpSession(object):
     """
 
     def __init__(self, spec, auth='agent', key_path='', secret=None, known_hosts=None,
-                 _process=None, packet_timeout=PACKET_TIMEOUT, before_login=None):
+                 _process=None, packet_timeout=PACKET_TIMEOUT, before_login=None,
+                 host_key_alias=None, pin_known_hosts=False):
         self.spec = ssh_tunnel.ssh_fields(spec)
         if not self.spec:
             raise ValueError('An SSH host is required for file transfer.')
@@ -436,6 +523,7 @@ class SftpSession(object):
         if known_hosts is not None:
             quoted_path(known_hosts)
         self.auth, self.key_path, self.known_hosts = auth, key_path, known_hosts
+        self.host_key_alias, self.pin_known_hosts = host_key_alias, pin_known_hosts
         self._password = check_password(secret) if secret is not None else None
         if self._password is not None and os.name == 'nt':
             raise SftpAuthError('SSH password and key passphrase sign-in are unavailable on Windows in this build. '
@@ -502,7 +590,9 @@ class SftpSession(object):
         binary = find_ssh()
         record = dict(host=self.spec['ssh_host'], user=self.spec.get('ssh_user'), port=self.spec.get('ssh_port'),
                       auth=self.auth, key_path=self.key_path, _known_hosts=self.known_hosts)
-        argv = [binary, '-T', '-s'] + ssh_options(record, has_secret=self._password is not None, binary=binary)
+        argv = [binary, '-T', '-s'] + ssh_options(record, has_secret=self._password is not None, binary=binary,
+                                                host_key_alias=self.host_key_alias,
+                                                pin_known_hosts=self.pin_known_hosts)
         env, self._askpass = _ssh_environment(self._password)
         argv += ['--', self.spec['ssh_host'], 'sftp']
         kwargs = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, bufsize=0)

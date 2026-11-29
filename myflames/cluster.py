@@ -4569,7 +4569,7 @@ def _evaluate_action(report, aid, label, danger, description, scope, checks, mem
         issue = _tool_issue(report, action, checks)
     if issue is None and not report.get("available"):
         issue = ("The cluster could not be read on this connection.", "Refresh with an account that can read the cluster state.")
-    if issue is None and report.get("kind") in ("galera", "pxc") and getattr(report, "_galera_bound", True) is False:
+    if issue is None and report.get("kind") in ("galera", "pxc") and getattr(report, "_galera_bound", False) is not True:
         issue = (getattr(report, "_galera_unbound_reason", None) or
                  "This Galera report could not be bound to one identified node.",
                  "Connect directly to one node, then Refresh.")
@@ -5358,7 +5358,7 @@ def action_checks(conn, report, action, check_grants=True, checks=None):
     base = _action_name(action)[0] if isinstance(action, str) else None
     galera = (report or {}).get("kind") in ("galera", "pxc") or base in GALERA_ACTIONS
     if galera:
-        if getattr(report, "_galera_bound", True) is False:
+        if getattr(report, "_galera_bound", False) is not True:
             raise ValueError(getattr(report, "_galera_unbound_reason", None) or
                              "This Galera report could not be bound to one identified node.")
         conn = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
@@ -5442,7 +5442,7 @@ def prepare_action(conn, action, group_checks=None, check_grants=True, verify_re
 
 def _server_identity(report):
     server = dict(report.get("server") or {})
-    unbound = report.get("kind") in ("galera", "pxc") and getattr(report, "_galera_bound", True) is False
+    unbound = report.get("kind") in ("galera", "pxc") and getattr(report, "_galera_bound", False) is not True
     if not unbound:
         server.update(getattr(report, "_galera_identity", {}))
     if report.get("kind") in ("galera", "pxc"):
@@ -5463,7 +5463,7 @@ def _connected_text(report, local):
 def target_server_identity(report):
     """The node identity persisted as route evidence, without topology labels."""
     if report.get("kind") in ("galera", "pxc"):
-        if getattr(report, "_galera_bound", True) is False:
+        if getattr(report, "_galera_bound", False) is not True:
             return {"wsrep_node_uuid": None}
         return {"wsrep_node_uuid": (report.get("galera") or {}).get("gcomm_uuid")}
     return {"server_uuid": (report.get("server") or {}).get("server_uuid")}
@@ -5565,7 +5565,7 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
                               ("SUPER" if _version_of(report) < (8, 0, 0) else _GR_PRIVILEGE)])
         _plan_group(report, plan, action, member, local, checks, expect, server_name=member_name)
     else:
-        if getattr(report, "_galera_bound", True) is False:
+        if getattr(report, "_galera_bound", False) is not True:
             raise ActionUnavailable(getattr(report, "_galera_unbound_reason", None) or
                                     "This Galera report could not be bound to one identified node. "
                                     "Connect directly to one node, then Refresh.")

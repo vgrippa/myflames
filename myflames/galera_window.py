@@ -72,6 +72,7 @@ Percona XtraDB Cluster 8.4 "P84/", Percona XtraDB Cluster 8.0 "P80/"):
 import math
 import re
 import time
+import unicodedata
 from urllib.parse import urlsplit
 
 from . import cluster, dbops, health, read_cancel
@@ -279,6 +280,27 @@ def _uptime(status):
     return _int(status.get("uptime"))
 
 
+def _text(value, limit=128):
+    """Bound retained display text, escaping controls before applying the cap.
+
+    Parse the original evidence separately: cleaning or truncation must never
+    turn a malformed value into a valid latency or peer identity.
+    """
+    if value is None:
+        return None
+    out, size = [], 0
+    for character in str(value):
+        if unicodedata.category(character) in ('Cc', 'Cf', 'Cs'):
+            character = ('\\u%04x' if ord(character) <= 0xffff else '\\U%08x') % ord(character)
+        if size + len(character) > limit:
+            break
+        out.append(character)
+        size += len(character)
+        if size == limit:
+            break
+    return ''.join(out)
+
+
 def parse_evs_latency(text):
     """Parse ``wsrep_evs_repl_latency`` (``min/avg/max/stddev/count`` in seconds).
 
@@ -287,7 +309,7 @@ def parse_evs_latency(text):
     """
     raw = None if text is None else str(text).strip()
     result = {
-        "raw": raw if raw else None,
+        "raw": _text(raw) if raw else None,
         "min_s": None,
         "avg_s": None,
         "max_s": None,
@@ -300,14 +322,14 @@ def parse_evs_latency(text):
         return result, None
     parts = raw.split("/")
     if len(parts) != 5:
-        return result, "Could not parse wsrep_evs_repl_latency (%r): expected min/avg/max/stddev/count." % raw
+        return result, "Could not parse wsrep_evs_repl_latency (%r): expected min/avg/max/stddev/count." % result["raw"]
     min_s = _finite_nonneg_float(parts[0])
     avg_s = _finite_nonneg_float(parts[1])
     max_s = _finite_nonneg_float(parts[2])
     stddev_s = _finite_nonneg_float(parts[3])
     count = _int(parts[4])
     if None in (min_s, avg_s, max_s, stddev_s) or count is None or count < 0:
-        return result, "Could not parse wsrep_evs_repl_latency (%r): non-numeric or negative field." % raw
+        return result, "Could not parse wsrep_evs_repl_latency (%r): non-numeric or negative field." % result["raw"]
     result.update(min_s=min_s, avg_s=avg_s, max_s=max_s, stddev_s=stddev_s, count=count)
     return result, None
 
@@ -330,11 +352,11 @@ def parse_evs_delayed(text):
         if not item:
             continue
         if ":" not in item:
-            malformed.append(item)
+            malformed.append(_text(item))
             continue
         uuid, rest = item.split(":", 1)
         if ":" not in rest:
-            malformed.append(item)
+            malformed.append(_text(item))
             continue
         addr, count_text = rest.rsplit(":", 1)
         uuid = _uuid(uuid.strip())
@@ -352,9 +374,9 @@ def parse_evs_delayed(text):
             except ValueError:
                 valid_addr = False
         if not uuid or not valid_addr or count is None or count < 0:
-            malformed.append(item)
+            malformed.append(_text(item))
             continue
-        entries.append({"uuid": uuid, "addr": addr or None, "count": count})
+        entries.append({"uuid": uuid, "addr": _text(addr) or None, "count": count})
     return entries, malformed
 
 
@@ -729,7 +751,7 @@ def window(first, second, elapsed_s):
         notes.append(
             "wsrep_evs_delayed contained unrecognized evidence (%s); expected <uuid>:<addr>:<count>. "
             "These entries are unknown and are not counted as identified peers."
-            % ", ".join(delayed_bad[:5])
+            % _text(", ".join(delayed_bad[:5]), 512)
         )
 
     # ---- findings (cluster.py shape and severity scale) ---------------------

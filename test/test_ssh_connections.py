@@ -1,15 +1,18 @@
 """Saved SSH connections and explicit host-key trust, without network access.
 
-All files and vault entries use temporary homes. The ssh and ssh-keygen calls
-are mocked; only the separate askpass tests execute a shell helper.
+All files and vault entries use temporary homes. SSH calls are mocked; the
+bare-host trust regressions use local ssh-keygen on synthetic public keys.
 """
+import base64
 import copy
 import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -19,6 +22,8 @@ from unittest import mock
 
 from myflames import secret_store, sftp, sftp_api, ssh_connections as ssh, ui
 from myflames.workspace_store import WorkspaceStore
+
+_LOCAL_RUN = subprocess.run
 
 
 class Isolated(unittest.TestCase):
@@ -406,6 +411,59 @@ class TestHostKeys(Isolated):
             files = ssh._known_hosts_files('/usr/bin/ssh', dict(ssh.validate(self.draft), _known_hosts='/m/ssh_known_hosts'), {})
         self.assertEqual(files, ['/u/known_hosts', '/g/custom', '/m/ssh_known_hosts'])
         self.assertEqual(config.call_args[0][1]['ssh_host'], self.draft['host'])
+
+    def test_nondefault_port_refuses_bare_host_keys_in_user_and_workspace_files_and_ca(self):
+        keygen = shutil.which('ssh-keygen')
+        if keygen is None:
+            self.skipTest('ssh-keygen is required for local known_hosts lookup coverage')
+
+        def key(byte):
+            # Valid wire-format public-key blobs; no private key or login.
+            blob = struct.pack('>I', 11) + b'ssh-ed25519' + struct.pack('>I', 32) + byte * 32
+            return 'ssh-ed25519 ' + base64.b64encode(blob).decode('ascii')
+
+        offered, other = key(b'\x01'), key(b'\x02')
+        user_file = self.local('user_known_hosts', b'')
+        workspace_file = self.local('workspace_known_hosts', b'')
+        record = dict(self.draft, port=2222, _known_hosts=workspace_file)
+        captured = ['[example.test]:2222 ' + offered]
+        cases = (
+            ('user file', captured, ['example.test ' + other]),
+            ('workspace file', captured + ['example.test ' + other], []),
+            ('bare-host certificate authority', captured, ['@cert-authority example.test ' + other]),
+            ('wildcard certificate authority with offered key', captured, ['@cert-authority *.test ' + offered]),
+            ('revoked offered key', captured, ['@revoked example.test ' + offered]),
+        )
+        with mock.patch.object(sftp, 'known_hosts_config', return_value=([user_file], [])), \
+                mock.patch.object(ssh.subprocess, 'run', side_effect=_LOCAL_RUN):
+            for label, workspace_lines, user_lines in cases:
+                with self.subTest(case=label):
+                    for path, lines in ((workspace_file, workspace_lines), (user_file, user_lines)):
+                        with open(path, 'w', encoding='ascii') as stream:
+                            stream.write('\n'.join(lines) + '\n')
+                    with self.assertRaises(sftp.SftpHostKeyChanged) as refused:
+                        ssh._refuse_other_trusted_key('/safe/ssh', keygen, record, captured,
+                                                       sftp.ssh_tunnel.ssh_environment())
+                    self.assertIn('example.test', str(refused.exception))
+            # An explicit bare-host copy of the offered key is consistent.
+            for path, lines in ((workspace_file, captured), (user_file, ['example.test ' + offered])):
+                with open(path, 'w', encoding='ascii') as stream:
+                    stream.write('\n'.join(lines) + '\n')
+            ssh._refuse_other_trusted_key('/safe/ssh', keygen, record, captured, sftp.ssh_tunnel.ssh_environment())
+
+    def test_scan_checks_captured_nondefault_port_even_when_saved_port_is_unspecified(self):
+        record = dict(self.draft, _known_hosts=self.local('workspace_known_hosts', b''))
+        hits = []
+
+        def search(argv, **kwargs):
+            hits.append(argv[argv.index('-F') + 1])
+            return subprocess.CompletedProcess(argv, 1, b'', b'')
+
+        with mock.patch.object(ssh, '_known_hosts_files', return_value=[record['_known_hosts']]), \
+                mock.patch.object(ssh.subprocess, 'run', side_effect=search):
+            ssh._refuse_other_trusted_key('/safe/ssh', '/safe/ssh-keygen', record,
+                                           ['[real.example.test]:2222 ssh-ed25519 key'], {})
+        self.assertEqual(set(hits), {'[real.example.test]:2222', 'real.example.test'})
 
     def test_scan_refuses_when_a_known_hosts_file_cannot_be_searched(self):
         # Security re-review: a file ssh-keygen cannot search (exit 255) is not

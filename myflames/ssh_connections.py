@@ -344,6 +344,15 @@ def _refuse_other_trusted_key(binary, keygen, record, lines, env):
     it would add the impersonator's key beside the real one."""
     captured = set(tuple(line.split(' ')[1:3]) for line in lines)
     names = set(name for line in lines for name in line.split(' ', 1)[0].split(','))
+    # Check the port-less spelling too: the trust scan must not miss a key
+    # or certificate authority under that name on non-default SSH ports.
+    # Captured names also cover HostName/Port settings from ssh_config.
+    for name in tuple(names):
+        match = re.fullmatch(r'\[(.+)\]:(\d+)', name)
+        if match and int(match.group(2)) != 22:
+            names.add(match.group(1))
+    if (record.get('port') or 22) != 22:
+        names.add(record['host'])
     for path in _known_hosts_files(binary, record, env):
         if not os.path.isfile(path):
             continue
@@ -358,7 +367,7 @@ def _refuse_other_trusted_key(binary, keygen, record, lines, env):
             if found is None or found.returncode not in (0, 1):
                 raise ValueError('The trusted host keys in %s could not be checked, so %s is not offered for '
                                  'trust. Check that the file is readable.' % (path, name))
-            where, known = None, set()
+            where, known, marked = None, set(), False
             for line in found.stdout.decode('utf-8', 'replace').splitlines():
                 mark = re.match(r'# Host .* found: line (\d+)', line)
                 if mark:
@@ -366,9 +375,14 @@ def _refuse_other_trusted_key(binary, keygen, record, lines, env):
                 elif line and not line.startswith('#'):
                     parts = line.split()
                     if parts and parts[0].startswith('@'):
+                        marked = True
                         parts = parts[1:]  # @cert-authority or @revoked marker
                     if len(parts) >= 3:
                         known.add((parts[1], parts[2]))
+            if marked:
+                raise sftp.SftpHostKeyChanged(
+                    '%s has a certificate authority or revoked-key entry (%s, line %s). '
+                    'Verify its host keys with the host administrator before trusting it.' % (name, path, where or '?'))
             if known and not known & captured:
                 raise sftp.SftpHostKeyChanged(
                     '%s is already trusted with a different host key (%s, line %s). The server now offers another '
