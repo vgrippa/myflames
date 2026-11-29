@@ -1849,6 +1849,44 @@ class RedactionPersistenceTests(unittest.TestCase):
         self.assertLess(elapsed, _budget(2.0))
         self.assertEqual(clean["tabs"][0]["sql"], binlog_like)
 
+    def test_comment_marker_larger_shapes_stay_within_autosave_budget(self):
+        # P1c: the shapes above at larger sizes through the autosave
+        # validation: glob_paths at 1 MB and the binlog-like dump at 5 MB.
+        size = 1024 * 1024
+        rows, total, index = [], 0, 0
+        while total < size:
+            row = "(%d,'/var/log/app%d/*.log')" % (index, index)
+            rows.append(row)
+            total += len(row) + 2
+            index += 1
+        glob_paths = ("-- password rotation log paths\nINSERT INTO paths VALUES\n"
+                      + ",\n".join(rows) + ";")
+        size = 5 * 1024 * 1024
+        head = ("/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;\n"
+                "/*!50003 SET @OLD_COMPLETION_TYPE=@@COMPLETION_TYPE,COMPLETION_TYPE=0*/;\n"
+                "DELIMITER /*!*/;\n# at 4\n")
+        parts, total, index = [head], len(head), 0
+        while total < size:
+            block = ("# at %d\n#261129 12:00:%02d server id 1  end_log_pos %d CRC32 0x%08x \t"
+                     "Update_rows: table id 108 flags: STMT_END\n"
+                     "### UPDATE `app`.`user_password_history`\n### WHERE\n###   @1=%d\n"
+                     "###   @2='user%d'\n###   @3='$2y$10$abcdefghijklmnopqrstuv%d'\n"
+                     "### SET\n###   @1=%d\n###   @2='user%d'\n###   @3='$2y$10$zyxwvutsrqponmlkjihgfe%d'\n"
+                     % (200 + index * 310, index % 60, 500 + index * 310,
+                        index * 2654435761 % 2 ** 32, index, index, index, index, index, index))
+            parts.append(block)
+            total += len(block)
+            index += 1
+        binlog_like = "".join(parts)
+        for name, text in (("glob_paths", glob_paths), ("binlog_like", binlog_like)):
+            with self.subTest(shape=name):
+                began = time.monotonic()
+                clean = validate_session_state({"tabs": [{"tab_id": "autosave", "sql": text}]})
+                elapsed = time.monotonic() - began
+                print('AUTOSAVE_TIMING %s %d chars %.6fs' % (name, len(text), elapsed), flush=True)
+                self.assertLess(elapsed, _budget(5.0))
+                self.assertEqual(clean["tabs"][0]["sql"], text)
+
 
 @unittest.skipIf(os.name == "nt", "the fake client is a POSIX script")
 class ProcessTests(unittest.TestCase):
