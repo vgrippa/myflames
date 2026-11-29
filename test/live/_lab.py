@@ -320,6 +320,12 @@ class Lab(object):
                 return entry
         raise LabError("no saved connection named %s in the lab home" % name)
 
+    def ssh_connection(self, name):
+        for entry in self.store.list("ssh_connection"):
+            if entry.get("name") == name:
+                return entry
+        raise LabError("no saved SSH connection named %s in the lab home" % name)
+
     def refresh(self, profile):
         return self.store.get("profile", profile["id"])
 
@@ -373,3 +379,15 @@ def save_group(lab, name, profiles, previous_name=None):
 def result_summary(result):
     return redact(json.dumps({k: result.get(k) for k in
                               ("status", "error", "message", "outcome")}))[:300]
+
+
+def trust_ssh(lab, record):
+    """Trust the saved SSH connection's current host key, as the workspace's
+    Files > SSH connections flow does: scan (one connection, key capture only),
+    then trust the scan's token."""
+    scan = lab.api("/api/ssh/hostkey/scan", {"id": record["id"]})
+    token = scan.get("token")
+    if not token:
+        raise LabError("no host key token for %s" % record.get("name"))
+    lab.api("/api/ssh/hostkey/trust", {"token": token})
+    return scan

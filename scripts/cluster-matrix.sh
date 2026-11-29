@@ -17,7 +17,10 @@
 #   scripts/cluster-matrix.sh profiles [--home DIR] [LAB...]  saved connections with passwords in DIR
 #   scripts/cluster-matrix.sh env                        print the matrix as JSON
 #   scripts/cluster-matrix.sh fail NAME                  docker stop one node (galera-2, ic-1, proxysql, ...)
-#   scripts/cluster-matrix.sh recover NAME               start the node again and rejoin it
+#   scripts/cluster-matrix.sh crash NAME                 docker kill -s KILL one galera/pxc node (no clean
+#                                                        shutdown: grastate.dat keeps seqno -1)
+#   scripts/cluster-matrix.sh recover NAME               start the node again and rejoin it (handles a
+#                                                        crashed node: crash recovery, then IST or SST)
 #   scripts/cluster-matrix.sh exec-up NAME               start the exec container of a STOPPED galera/pxc node
 #                                                        (needs up --ssh-exec; refused while the node runs)
 #   scripts/cluster-matrix.sh exec-down NAME             remove that exec container (the data volume stays)
@@ -718,6 +721,65 @@ exec_stop() {
   docker rm -fv "$cn" > /dev/null 2>&1 && log "$1: removed $cn" || true
 }
 
+# exec_wsrep_cnf NODE: the wsrep option file the exec container needs. The lab
+# passes a node's wsrep options on the server command line, so the container's
+# option files carry none of them and `mariadbd/mysqld --wsrep-recover` (the
+# product's recovery command, default option files) aborts ("rsync SST method
+# requires wsrep_cluster_address"). exec-up writes this file into the option
+# file directory the image's my.cnf includes (MariaDB: /etc/mysql/mariadb.conf.d;
+# PXC: /etc/percona-xtradb-cluster.conf.d, included by /etc/my.cnf next to
+# /etc/mysql/node.cnf in both 8.0 and 8.4), so the recovery command finds the
+# node's own wsrep settings. PXC also gets the shared cluster-traffic
+# certificates (the exec container mounts mf-pxc-certs at /cert): with
+# pxc-encrypt-cluster-traffic=ON (the default) the server aborts a wsrep start
+# that finds no SSL artifacts.
+exec_wsrep_cnf() {
+  local n="$1" c seg=""
+  c="$(cluster_of "$n")"
+  [ -f "$STATE/$c.segments" ] && seg="wsrep_provider_options=gmcast.segment=$(gmcast_segment "$n")"
+  if [ "$c" = galera ]; then
+    cat <<EOF
+[mysqld]
+wsrep_on=ON
+wsrep_provider=/usr/lib/galera/libgalera_smm.so
+wsrep_cluster_address=$(cluster_address galera)
+wsrep_cluster_name=mf_galera
+wsrep_node_name=$n
+wsrep_sst_method=rsync
+$seg
+EOF
+  else
+    # No wsrep_on here: on PXC 8.0/8.4 wsrep_on is session-only and the node
+    # sets it nowhere (the provider path in the image's node.cnf enables wsrep).
+    cat <<EOF
+[mysqld]
+wsrep_provider=/usr/lib64/galera4/libgalera_smm.so
+wsrep_cluster_address=$(cluster_address pxc)
+wsrep_cluster_name=mf_pxc
+wsrep_node_name=$n
+wsrep_sst_method=xtrabackup-v2
+pxc-encrypt-cluster-traffic=ON
+ssl-ca=/cert/ca.pem
+ssl-cert=/cert/server-cert.pem
+ssl-key=/cert/server-key.pem
+$seg
+EOF
+  fi
+}
+
+# write_exec_wsrep_cnf NODE: write exec_wsrep_cnf into the exec container's
+# option file directory, readable by the mflab login (the mysql uid).
+write_exec_wsrep_cnf() {
+  local n="$1" dir
+  case "$(cluster_of "$n")" in
+    galera) dir=/etc/mysql/mariadb.conf.d ;;
+    pxc) dir=/etc/percona-xtradb-cluster.conf.d ;;
+  esac
+  exec_wsrep_cnf "$n" | docker exec -i "$(exec_cname "$n")" sh -c \
+    "mkdir -p '$dir' && cat > '$dir/99-mf-wsrep.cnf' && chmod 644 '$dir/99-mf-wsrep.cnf'" \
+    || die "$n: could not write $dir/99-mf-wsrep.cnf in $(exec_cname "$n")"
+}
+
 cmd_exec_up() {
   local n="$1" c cn img i
   command -v docker > /dev/null || die "docker is required"
@@ -738,8 +800,13 @@ cmd_exec_up() {
   # A new container has new host keys: forget the old ones for this port.
   [ ! -f "$(ssh_key).known_hosts" ] || ssh-keygen -R "[127.0.0.1]:$(exec_port "$n")" -f "$(ssh_key).known_hosts" > /dev/null 2>&1 || true
   log "$n: starting $cn (127.0.0.1:$(exec_port "$n"), $(volume "$n") read-write at /var/lib/mysql)"
+  # PXC: the shared cluster-traffic certificates too, for the wsrep option file
+  # write_exec_wsrep_cnf installs (the recovery command starts the provider).
+  local certvol=""
+  [ "$c" = pxc ] && certvol="-v mf-pxc-certs:/cert:ro"
+  # shellcheck disable=SC2086   # $certvol is one mount, empty for galera
   docker run -d --name "$cn" --hostname "$cn" -p "127.0.0.1:$(exec_port "$n"):22" \
-    -v "$(volume "$n"):/var/lib/mysql" -v "$(lab_ssh_key).pub:/key.pub:ro" \
+    -v "$(volume "$n"):/var/lib/mysql" -v "$(lab_ssh_key).pub:/key.pub:ro" $certvol \
     --label myflames-cluster="$c" --user root --entrypoint sh "$img" -c '
       ssh-keygen -A > /dev/null
       mkdir -p /run/sshd /var/empty/sshd /home/mflab/.ssh
@@ -750,6 +817,7 @@ cmd_exec_up() {
       exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o PubkeyAuthentication=yes \
         -o PermitRootLogin=no -o AllowUsers=mflab -o UsePAM=no
     ' > /dev/null || die "$n: $cn did not start"
+  write_exec_wsrep_cnf "$n"
   for i in $(seq 1 30); do
     exec_smoke "$n" && { log "$n: $cn ready: ssh -i $(ssh_key) -p $(exec_port "$n") mflab@127.0.0.1 (datadir /var/lib/mysql); stop it with: $0 exec-down $n"; return 0; }
     sleep 1
@@ -1519,6 +1587,17 @@ cmd_fail() {
   log "$1 stopped (docker stop); recover with: $0 recover $1"
 }
 
+# crash NAME: an unclean stop (SIGKILL). grastate.dat keeps seqno -1, so a later
+# bootstrap choice has to use InnoDB recovery (pick_bootstrap already does).
+# Galera/PXC nodes only: ic nodes run with --restart unless-stopped, so Docker
+# would start a killed ic node again at once.
+cmd_crash() {
+  valid_node "$1"; is_up "$1" || die "$1 is not running"
+  case "$(cluster_of "$1")" in galera|pxc) ;; *) die "crash applies to galera and pxc nodes" ;; esac
+  docker kill -s KILL "$(cname "$1")" > /dev/null
+  log "$1 killed (docker kill -s KILL; no clean shutdown, grastate.dat keeps seqno -1); recover with: $0 recover $1"
+}
+
 cmd_recover() {
   local n="$1" c o peer=""
   valid_node "$n"; load_creds; mkdir -p "$STATE" "$LOGS"
@@ -2172,6 +2251,7 @@ main() {
     profiles) cmd_profiles "$@" ;;
     env) cmd_env "$@" ;;
     fail) [ "$#" -eq 1 ] || die "usage: fail NAME"; cmd_fail "$1" ;;
+    crash) [ "$#" -eq 1 ] || die "usage: crash NAME"; cmd_crash "$1" ;;
     recover) [ "$#" -eq 1 ] || die "usage: recover NAME"; cmd_recover "$1" ;;
     exec-up) [ "$#" -eq 1 ] || die "usage: exec-up NAME"; cmd_exec_up "$1" ;;
     exec-down) [ "$#" -eq 1 ] || die "usage: exec-down NAME"; cmd_exec_down "$1" ;;
