@@ -1094,6 +1094,258 @@
   display: block;
 }
 
+/* U-3: at 720 px the "Last N s" block stays a two-column definition grid
+   (label, value) instead of one value per row. */
+@media (max-width: 900px) {
+  .cluster-window .inspector-fields {
+    grid-template-columns: fit-content(40%) minmax(0, 1fr);
+    gap: 4px var(--space-3);
+  }
+  .cluster-window .inspector-fields dd {
+    padding-left: 0;
+    margin-bottom: 0;
+  }
+}
+
+/* The Recovery advisor panel (galera-recovery-1.0): a dialog with the
+   collecting state, per-node evidence rows, host commands and the Node
+   access table. All server text renders as text (overflow-wrap anywhere). */
+dialog.cluster-recovery,
+dialog.cluster-recovery-review,
+dialog.cluster-recovery-chooser {
+  max-width: min(880px, calc(100vw - 2 * var(--space-4)));
+  max-height: calc(100vh - 2 * var(--space-4));
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-dialog);
+}
+dialog.cluster-recovery::backdrop,
+dialog.cluster-recovery-review::backdrop,
+dialog.cluster-recovery-chooser::backdrop {
+  background: var(--scrim);
+}
+dialog.cluster-recovery-review,
+dialog.cluster-recovery-chooser {
+  max-width: min(640px, calc(100vw - 2 * var(--space-4)));
+}
+
+.cluster-recovery .eyebrow,
+.cluster-recovery-review .eyebrow,
+.cluster-recovery-chooser .eyebrow {
+  display: block;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: var(--space-2);
+}
+
+.cluster-recovery-header {
+  margin: 0 0 var(--space-3);
+}
+
+.cluster-recovery-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+
+.cluster-recovery-intro {
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-stale {
+  border: 1px solid var(--line-warning, var(--line));
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-inventory,
+.cluster-recovery-ack {
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-lead {
+  font-weight: 500;
+  margin: var(--space-2) 0;
+}
+
+.cluster-recovery-refused ul,
+.cluster-recovery-nodes ul,
+.cluster-recovery-commands ul {
+  margin: 0;
+  padding: 0 0 0 var(--space-4);
+}
+
+.cluster-recovery-nodes > ul {
+  padding-left: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.cluster-recovery-node {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+
+.cluster-recovery-node-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.cluster-recovery-node-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-node-access {
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-running,
+.cluster-recovery-position,
+.cluster-recovery-verdict,
+.cluster-recovery-need,
+.cluster-recovery-limit {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-need {
+  color: var(--ink);
+}
+
+.cluster-recovery-node-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-paste {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-paste textarea {
+  font-family: var(--font-code, monospace);
+  font-size: var(--text-sm);
+  resize: vertical;
+}
+
+.cluster-recovery-command {
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-purpose {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-disabled button[aria-disabled] {
+  color: var(--ink-faint);
+}
+
+.cluster-recovery-why {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-access {
+  margin-top: var(--space-4);
+}
+
+.cluster-recovery-access table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+.cluster-recovery-access th,
+.cluster-recovery-access td {
+  text-align: left;
+  padding: var(--space-1) var(--space-2);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.cluster-recovery-review .cluster-recovery-output {
+  max-height: 16em;
+  overflow: auto;
+}
+
+.cluster-recovery-outcome {
+  margin: var(--space-3) 0;
+}
+
+.cluster-recovery-outcome-label {
+  font-weight: 500;
+}
+
+.cluster-recovery-warning {
+  margin: var(--space-1) 0;
+}
+
+.cluster-recovery-typed {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+}
+
+.cluster-recovery-typed input {
+  font: inherit;
+}
+
+.cluster-recovery-choices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.cluster-recovery-choice {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0 var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+}
+
+.cluster-recovery-choice .hint {
+  grid-column: 2;
+}
+
+dialog.cluster-recovery .sheet-buttons,
+dialog.cluster-recovery-review .sheet-buttons,
+dialog.cluster-recovery-chooser .sheet-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
 /* A configuration finding's variable name, as code after the title. */
 .cluster-finding-setting {
   margin-left: var(--space-1-5);

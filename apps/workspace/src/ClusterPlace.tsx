@@ -37,6 +37,7 @@ import {
 } from "./ClusterTopology";
 import { ClusterSetMap } from "./ClusterSetMap";
 import { ClusterSetActionForm, type ClusterSetFormRequest } from "./ClusterSetActionForm";
+import { ClusterRecovery } from "./ClusterRecovery";
 import { shortcut } from "./platform";
 import "./cluster.css";
 
@@ -347,6 +348,27 @@ function windowRows(w: ClusterWindowReport): [string, ReactNode][] {
   return rows;
 }
 
+/** The incremental-transfer estimate (U-2): the headline is one plain
+ * sentence; the full summary with its assumptions stays behind "How this is
+ * estimated". Without a headline (no duration known) the summary is the line. */
+function WindowIst({ ist }: { ist: NonNullable<ClusterWindowReport["ist"]> | null }) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  if (!ist || !ist.summary) return null;
+  if (!ist.headline) return <p className="cluster-window-ist">{ist.summary}</p>;
+  return (
+    <p className="cluster-window-ist">
+      {ist.headline}
+      {" "}
+      <button type="button" className="text-button cluster-finding-toggle" aria-expanded={open} aria-controls={id}
+        onClick={() => setOpen((o) => !o)}>
+        {open ? "Hide how this is estimated" : "How this is estimated"}
+      </button>
+      <span id={id} className="cluster-window-ist-detail" hidden={!open}>{ist.summary}</span>
+    </p>
+  );
+}
+
 /** One action group (cluster-wide on the overview, or a member's on its
  * page): every action the backend lists, always. A disabled action stays
  * visible, focusable and muted with aria-disabled; its why_not and fix are its
@@ -432,6 +454,10 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
 }) {
   const reads = useConnectionReads(connection);
   const onScreen = useViewOnScreen();
+  // The Recovery advisor panel (galera-recovery-1.0), opened from the failure
+  // state's "Recover a stopped cluster…" or the actions band's "Recovery
+  // advisor…". Nothing is requested before that click; the panel collects.
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [navigation, setNavigation] = useState<ClusterNavigation | null>(null);
   const zoomSequence = useRef(0);
   // Only the connection switch explicitly requested by this zoom can keep
@@ -783,6 +809,10 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   // The health window of this connection, only while it is current.
   const windowHere = healthWindow && healthWindow.key === reads.key ? healthWindow : null;
   const windowReport = windowHere?.phase === "done" && windowHere.report.available ? windowHere.report : null;
+  // The Recovery advisor's entry among the Cluster actions: a non-Primary
+  // component, or peers that were never read (or could not be read).
+  const nonPrimary = galera && !!report?.cluster.component && report.cluster.component !== "Primary";
+  const peersUnread = !!connection.group_name && !peersReport;
   /** A peer-read node's own row (never the local member's: the report has it). */
   const peerOf = (m: ClusterMember): ClusterPeer | undefined => {
     const p = galera && !m.local ? peersByMember.get(m.key) : undefined;
@@ -985,7 +1015,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
         {ageText(r.last_check_in_age_s) || r.last_check_in}{r.from_local_copy ? " · this member's copy" : ""}</span> : "Not recorded" },
   ];
 
-  const tiles = report && isCluster ? clusterTiles(report, stale, peersRead) : null;
+  const tiles = report && isCluster ? clusterTiles(report, stale, peersRead, windowReport) : null;
   // The group's findings and the health window's findings speak for nodes and
   // moments the report's own verdict does not cover: the summary tone folds
   // them in (an OK report with a Watch across the group reads Watch).
@@ -1013,23 +1043,23 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
         selection={selection} label="Findings read across the group" />
     </div>
   ) : null;
-  // The window's own findings, labelled with the window they cover.
-  const windowFindings = isCluster && windowReport && (windowReport.findings || []).length > 0 && shownTab !== "routers" ? (
-    <div className="cluster-window-findings" key={`window-findings:${bound?.key}`}>
-      <span className="cluster-row-label">Last {intervalText(windowReport.interval_s)}</span>
-      <FindingList findings={windowReport.findings || []} names={new Map(report!.members.map((m) => [m.key, m.name]))}
-        selection={selection} label={`Findings of the last ${intervalText(windowReport.interval_s)}`} />
-    </div>
-  ) : null;
-  // The compact "Last N s" block: rates, the incremental-transfer estimate
-  // and latency, with the since-start values kept as context.
+  // The compact "Last N s" block (U-4: one section, metrics then its
+  // findings, not two headings): rates, the incremental-transfer estimate and
+  // latency, with the since-start values kept as context. The headline is one
+  // plain sentence; the full summary stays behind "How this is estimated" (U-2).
   const windowBlock = galera && windowReport && showClusterSummary ? (
     <section className="cluster-window" aria-label={`Last ${intervalText(windowReport.interval_s)}`}>
       <span className="cluster-row-label">Last {intervalText(windowReport.interval_s)}</span>
       <Fields rows={windowRows(windowReport)} />
-      {windowReport.ist?.summary && <p className="cluster-window-ist">{windowReport.ist.summary}</p>}
+      <WindowIst ist={windowReport.ist || null} />
       {latencyText(windowReport) && (
         <p className="cluster-window-latency" title={windowReport.latency?.note}>{latencyText(windowReport)}</p>
+      )}
+      {(windowReport.findings || []).length > 0 && shownTab !== "routers" && (
+        <div className="cluster-window-findings" key={`window-findings:${bound?.key}`}>
+          <FindingList findings={windowReport.findings || []} names={new Map(report!.members.map((m) => [m.key, m.name]))}
+            selection={selection} label={`Findings of the last ${intervalText(windowReport.interval_s)}`} />
+        </div>
       )}
     </section>
   ) : null;
@@ -1048,6 +1078,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   // Routers have different columns, so each has its own id and instance.
   const membersTable = galera ? "cluster.nodes" : "cluster.members";
   return (
+    <>
     <ViewLayout id="cluster" title="Cluster" className={`cluster-view${failedOver ? " is-stale" : ""}`} onRefresh={() => { void load(false, "after-report"); }} refreshDisabled={disabled}
       loading={!!reads.loading} otherConnection={other} inspector={content}
       inspectorEmpty={<p>Select a {noun.toLowerCase()} to see its state, role, queues and where each value comes from.</p>}
@@ -1176,10 +1207,10 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
             </div>
           )}
           {/* Not OK: what is wrong comes first, above the tiles. */}
-          {showClusterSummary && report.status !== "ok" && <>{findings}{peerFindings}{windowFindings}</>}
+          {showClusterSummary && report.status !== "ok" && <>{findings}{peerFindings}</>}
           {showClusterSummary && tiles}
           {windowBlock}
-          {showClusterSummary && report.status === "ok" && <>{findings}{peerFindings}{windowFindings}</>}
+          {showClusterSummary && report.status === "ok" && <>{findings}{peerFindings}</>}
           {shownTab === "topology" ? (
             cs && !zoom ? (
               <div className="clusterset-zoom" key="set-map">
@@ -1294,9 +1325,27 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
                 onEditGroup={stale ? undefined : onEditGroup} />
             </section>
           )}
+          {/* Recovery advice compares every node, so it needs a Group
+              connection. It is offered among the Cluster actions when the
+              component is non-Primary or the group's peers are unread, with
+              the same label as the failure state's entry. */}
+          {galera && !stale && !!connection.group_name && (nonPrimary || peersUnread) && (!cs || (!!zoom && zoomKind !== "metadata" && !zoomPending)) && (
+            <section className="cluster-actions cluster-recovery-entry" aria-label="Recovery advisor">
+              <button type="button" className="button cluster-recovery-open" onClick={() => setRecoveryOpen(true)}>
+                Recovery advisor…
+              </button>
+            </section>
+          )}
         </>}
       </> : reads.loading ? null : failed ? (
-        <EmptyState icon="cluster" title="Could not read the cluster" action={<ToolbarButton primary disabled={disabled} onClick={() => { void load(false, "after-report"); }}>Retry</ToolbarButton>}>
+        <EmptyState icon="cluster" title="Could not read the cluster" action={<>
+          <ToolbarButton primary disabled={disabled} onClick={() => { void load(false, "after-report"); }}>Retry</ToolbarButton>
+          {/* When every node is down the report read fails: the Recovery
+              advisor is the way in. Group connections only. */}
+          {!!connection.group_name && (
+            <ToolbarButton disabled={disabled} className="cluster-recovery-open" onClick={() => setRecoveryOpen(true)}>Recover a stopped cluster…</ToolbarButton>
+          )}
+        </>}>
           {failed}
         </EmptyState>
       ) : (
@@ -1305,6 +1354,11 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
         </EmptyState>
       )}
     </ViewLayout>
+      {recoveryOpen && (
+        <ClusterRecovery connection={connection} groupName={connection.group_name || ""}
+          profiles={stale ? undefined : profiles} onClose={() => setRecoveryOpen(false)} />
+      )}
+    </>
   );
 }
 
@@ -1330,11 +1384,25 @@ function num(value: unknown): number | null {
 function numCell(value: unknown) {
   return typeof value === "number" ? value.toLocaleString() : "—";
 }
+/** The flow-control tile (U-1): the health window's value leads when the
+ * window was measured ("26% last 5 s"), with the since-start value as the
+ * second line; otherwise the since-start value alone, as before. */
+function FlowTile({ report, window }: { report: ClusterReport; window: ClusterWindowReport | null }) {
+  const since = flowPercent(report.galera?.metrics?.flow_control_paused);
+  const windowValue = window && typeof window.rates?.flow_control_paused === "number"
+    ? `${flowPercent(window.rates.flow_control_paused)} last ${intervalText(window.interval_s)}` : null;
+  const queue = report.galera?.metrics?.local_recv_queue ?? "unknown";
+  return (
+    <MetricTile rowKey="flow" label="Flow control paused" value={windowValue || since}
+      attrs={{ title: `${GLOSSARY.flow} wsrep_flow_control_paused on this node.${windowValue ? " The value covers the measured window; the second line is since the last status reset or start." : " Since the last status reset or start."}` }}
+      trend={<span className="tile-hint">{windowValue ? `Since start ${since} · receive queue ${queue}` : `Receive queue ${queue}`}</span>} />
+  );
+}
 function worst(tones: Tone[]): Tone | undefined {
   return tones.includes("problem") ? "problem" : tones.includes("watch") ? "watch" : undefined;
 }
 
-function clusterTiles(report: ClusterReport, stale: boolean, peersRead = 0) {
+function clusterTiles(report: ClusterReport, stale: boolean, peersRead = 0, window: ClusterWindowReport | null = null) {
   const c = report.cluster;
   const me = report.members.find((m) => m.local);
   const galera = isGalera(report);
@@ -1401,9 +1469,7 @@ function clusterTiles(report: ClusterReport, stale: boolean, peersRead = 0) {
           tone={me && me.status !== "ok" && me.status !== "unknown" ? (me.status as Tone) : undefined}
           trend={me && (stale || (!galera && me.role)) ? <span className="tile-hint">{[stale ? me.name : "", !galera && me.role ? ROLE_WORD[me.role] || me.role : ""].filter(Boolean).join(" · ")}</span> : undefined} />
         {galera ? (
-          <MetricTile rowKey="flow" label="Flow control paused" value={flowPercent(report.galera?.metrics?.flow_control_paused)}
-            attrs={{ title: `${GLOSSARY.flow} wsrep_flow_control_paused on this node.` }}
-            trend={<span className="tile-hint">{`Receive queue ${report.galera?.metrics?.local_recv_queue ?? "unknown"}`}</span>} />
+          <FlowTile report={report} window={window} />
         ) : (
           <MetricTile rowKey="topology" label="Mode" value={c.topology === "multi_primary" ? "Multi-primary" : c.topology === "single_primary" ? "Single-primary" : "Unknown"}
             trend={report.kind === "innodb_cluster" ? <span className="tile-hint">{plural(report.routers.length, "router")}</span> : undefined} />

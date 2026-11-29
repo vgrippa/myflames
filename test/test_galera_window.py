@@ -401,6 +401,13 @@ class IstEstimateTests(unittest.TestCase):
         self.assertEqual(ist["donor_coverage_estimate_s"], 446.5)
         self.assertIn("writes at the current rate", ist["summary"].lower())
         self.assertIn("write-set cache", ist["summary"].lower())
+        # The headline is one plain sentence; the summary keeps the detail.
+        self.assertEqual(
+            ist["headline"],
+            "A node that leaves now can rejoin from this node's write-set cache without a full copy "
+            "if it returns within about 7 min 26 s at the current write rate.")
+        self.assertNotIn("GCS", ist["headline"])
+        self.assertNotIn("gcache", ist["headline"].lower())
 
     def test_ist_safety_gap_capped_at_one_mib_seqnos(self):
         first = {"wsrep_last_committed": "200000000", "wsrep_local_cached_downto": "100"}
@@ -422,6 +429,7 @@ class IstEstimateTests(unittest.TestCase):
         self.assertEqual(ist["cached_seqnos"], 17)
         self.assertEqual(ist["applied_per_s"], 0)
         self.assertIsNone(ist["donor_coverage_estimate_s"])
+        self.assertIsNone(ist["headline"])
         self.assertIn("no writes were applied in the window", ist["summary"].lower())
 
     def test_ist_estimate_empty_cache_minus_one(self):

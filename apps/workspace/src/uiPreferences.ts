@@ -29,8 +29,11 @@ export type UiPreferences = {
   ui_text_size: number;
   code_font: string;
   code_text_size: number;
+  /** How the Cluster place offers Galera host commands: shown for the user to
+   * run (default) or run over SSH after a typed review. */
+  galera_host_commands: "show" | "ssh_after_review";
 };
-const defaults: UiPreferences = { theme: "system", inspector_width: INSPECTOR_DEFAULT, explain_format: "table", files_show_hidden: false, files_transfers_open: true, sidebar_width: SIDEBAR_DEFAULT, server_nav_collapsed: true, health_auto_production: -1, health_auto_development: -1, diagram_zoom_speed: 100, ui_font: "system", ui_text_size: 13, code_font: "system", code_text_size: 13 };
+const defaults: UiPreferences = { theme: "system", inspector_width: INSPECTOR_DEFAULT, explain_format: "table", files_show_hidden: false, files_transfers_open: true, sidebar_width: SIDEBAR_DEFAULT, server_nav_collapsed: true, health_auto_production: -1, health_auto_development: -1, diagram_zoom_speed: 100, ui_font: "system", ui_text_size: 13, code_font: "system", code_text_size: 13, galera_host_commands: "show" };
 // Read legacy browser development values once. The server's complete answer
 // always wins, including its defaults. Never copy browser values to the store.
 function legacyPreferences(): UiPreferences {

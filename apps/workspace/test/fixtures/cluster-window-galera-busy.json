@@ -92,6 +92,7 @@
   "applied_per_s": 10,
   "scope": "this_node_as_donor",
   "donor_coverage_estimate_s": 4.7,
+  "headline": "A node that leaves now can rejoin from this node's write-set cache without a full copy if it returns within about 5 s at the current write rate.",
   "summary": "Donor coverage estimate for another node rejoining with this node as its donor: about 5 s of writes at the current rate (10 write sets/s; 47 of 47 cached write sets after GCS's IST safety gap). The write-set cache evicts by byte size, so this assumes similar write-set sizes. IST also requires matching write-set history and an eligible donor. Only this donor is measured."
  },
  "latency": {

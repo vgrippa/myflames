@@ -405,6 +405,7 @@ def _ist_estimate(second, applied_exact, notes):
         "applied_per_s": applied_rounded,
         "scope": "this_node_as_donor",
         "donor_coverage_estimate_s": None,
+        "headline": None,
         "summary": None,
     }
     if cached_downto is None or last_committed is None:
@@ -469,6 +470,10 @@ def _ist_estimate(second, applied_exact, notes):
         dur_text = "%.1f s" % window_s
     else:
         dur_text = _duration_text(int(round(window_s)))
+    out["headline"] = (
+        "A node that leaves now can rejoin from this node's write-set cache without a full copy "
+        "if it returns within about %s at the current write rate." % dur_text
+    )
     out["summary"] = (
         "Donor coverage estimate for another node rejoining with this node as its donor: "
         "about %s of writes at the current rate (%s write sets/s; %s of %s cached write sets "
