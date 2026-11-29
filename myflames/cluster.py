@@ -240,6 +240,9 @@ GALERA_VARIABLES = (
 #: Variables read with the initial preflight. A name the server does not
 #: have is simply absent from the answer (SHOW GLOBAL VARIABLES WHERE ... IN).
 EXTRA_VARIABLES = GALERA_VARIABLES + (
+    # Only Cluster actions need this send limit. Keep the Full analysis
+    # membership projection unchanged while reusing Cluster's variable read.
+    "pxc_maint_transition_period",
     # Configuration findings share this preflight, including its bound reread.
     # Keep GALERA_VARIABLES as the shared membership projection; Full analysis
     # already extends it with these configuration names in server_checks.py.
@@ -976,34 +979,6 @@ _GALERA_UNBOUND_NOTE = (
 )
 
 
-class _GaleraTransportProbe(object):
-    """Observe transport failures before TargetEvidenceConnection wraps them.
-
-    Distinguishes connect, authentication and timeout failures from identity or
-    statement privilege refusals without altering SQL, flags, output or errors.
-    """
-    def __init__(self, conn):
-        self._conn = conn
-        self.failed = False
-        self.last_error = None
-
-    def __getattr__(self, name):
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        return getattr(object.__getattribute__(self, "_conn"), name)
-
-    def run(self, *args, **kwargs):
-        from . import reviewed_writes
-        self.failed = False
-        self.last_error = None
-        try:
-            return self._conn.run(*args, **kwargs)
-        except BaseException as exc:
-            self.last_error = exc
-            self.failed = reviewed_writes.failed_read_login(exc)
-            raise
-
-
 def _normalize_server_uid(value):
     if not isinstance(value, str):
         return None
@@ -1157,11 +1132,10 @@ def _read_galera_scoped(conn, reader, server, current_user, report, existing_evi
     status reads, an identity refusal still shows the unbound report with a note
     and disables actions.
     """
-    from . import dbops
+    from . import dbops, reviewed_writes
     if existing_evidence:
         return _read_galera_in_scope(conn, server, report)
-    probe = _GaleraTransportProbe(conn)
-    evidence = dbops.TargetEvidenceConnection(probe)
+    evidence = dbops.TargetEvidenceConnection(conn)
     try:
         bound_reader = Reader(evidence, CLUSTER_TAG)
         bound_server, bound_user = _preflight(bound_reader)
@@ -1170,7 +1144,9 @@ def _read_galera_scoped(conn, reader, server, current_user, report, existing_evi
         bound_report["statements"].append("SHOW GLOBAL VARIABLES")
         return _read_galera_in_scope(evidence, bound_server, bound_report)
     except ConnectorError as exc:
-        if getattr(exc, "identity_outcome", None) != "identity_unavailable" or probe.failed:
+        failure = getattr(exc, "read_failure", None)
+        if (getattr(exc, "identity_outcome", None) != "identity_unavailable" or
+                failure is not None and reviewed_writes.failed_read_login(failure)):
             raise
     wsrep_on = _on(server.var("wsrep_on"))
     if is_galera_node(server.variables):
@@ -1280,9 +1256,11 @@ def build_galera(report, variables, status, table=None, pxc=None, wsrep_off=Fals
         "cluster_address": _text(variables.get("wsrep_cluster_address")),
         "incoming_addresses": _addresses(status.get("wsrep_incoming_addresses")),
         "gcomm_uuid": _text(status.get("wsrep_gcomm_uuid")),
+        "local_state_uuid": _text(status.get("wsrep_local_state_uuid")),
         "desync": _text(variables.get("wsrep_desync")),
         "pxc_strict_mode": _text(variables.get("pxc_strict_mode")),
         "pxc_maint_mode": _text(variables.get("pxc_maint_mode")),
+        "pxc_maint_transition_period": _text(variables.get("pxc_maint_transition_period")),
         "wsrep_on": _text(variables.get("wsrep_on")),
         "members_source": None,
         "address_nodes": None,
@@ -3687,12 +3665,13 @@ def check_in_text(router):
 #     (remote_clone_handler.cc:285-296).
 #   - START, STOP and the UDFs need SUPER or GROUP_REPLICATION_ADMIN
 #     (M/sql/sql_parse.cc:3560-3564, 3653-3657; udf_utils.cc:66-102).
-# * MariaDB Galera (Ma/; not Percona XtraDB Cluster or Galera for MySQL,
-#   whose sources were not checked):
+# * MariaDB Galera (Ma/) and Percona XtraDB Cluster (PXC 8.4 sources):
 #   - desync and resync: SET GLOBAL wsrep_desync = ON takes the node out of
-#     flow control and OFF puts it back, waiting until it caught up
-#     (Ma/sql/wsrep_var.cc:846-863; sys_vars.cc:6659-6665;
-#     mysql-test/suite/galera/t/galera_var_desync_on.test). A node that is
+#     flow control. OFF returns after the node asks to rejoin flow control;
+#     it shows Joined until it has applied its queue, then Synced
+#     (Ma/sql/wsrep_var.cc:854-856; PXC/sql/wsrep_var.cc:733-741;
+#     Galera 4.x/galera/src/replicator_smm.cpp:3182-3185 and
+#     gcs/src/gcs.cpp:980-1002,2439-2462). A node that is
 #     Donor/Desynced with wsrep_desync OFF is serving a state transfer or
 #     holds a backup lock or an RSU change; neither action applies then
 #     (SET to the current value only warns, wsrep_var.cc:832-844).
@@ -3702,6 +3681,14 @@ def check_in_text(router):
 #     Offered only on a connected, non-joining node whose component is
 #     non-Primary, with a typed name: if another component is Primary, or a
 #     second node is bootstrapped, two components take writes.
+#     PXC passes the option to the provider (sql/wsrep_var.cc:470-486);
+#     Galera 4.x/gcomm/src/pc_proto.cpp:1704-1716 handles the bootstrap key.
+#   - PXC maintenance: DISABLED to MAINTENANCE and back, never SHUTDOWN
+#     (PXC/sql/wsrep_var.cc:1046-1076). Entering maintenance sleeps after
+#     setting the value for pxc_maint_transition_period seconds
+#     (sql/sql_parse.cc:4518-4523; sys_vars.cc:8616-8620, range 0–3600).
+#     The app refuses periods over 600 seconds and allows 30 seconds beyond
+#     the reviewed period for the send. A timeout requires a bound readback.
 #   - SET GLOBAL wsrep_on is not offered: it stops replicating writes from
 #     sessions opened later only (Ma/sql/wsrep_var.cc:112-215), which
 #     silently diverges the data.
@@ -3927,9 +3914,12 @@ MYSQL_SHELL_SCHEMA_PRIVILEGES = (
 
 # MariaDB: sys_vars.cc Sys_wsrep_desync / Sys_wsrep_provider_options and
 # set_var.cc on_check_access_global -> privilege.h SUPER_ACL (review D1/E1).
+# PXC 8.4: sql/set_var.cc:207-217,1674-1679 accepts SUPER or
+# SYSTEM_VARIABLES_ADMIN for SET GLOBAL, including these wsrep variables.
 # Resolve through the existing variable-specific dbops table, not a new rule.
-MARIADB_ACTION_PRIVILEGES = {"desync_node": "wsrep_desync", "resync_node": "wsrep_desync",
-                             "bootstrap_pc": "wsrep_provider_options"}
+GALERA_ACTION_VARIABLES = {"desync_node": "wsrep_desync", "resync_node": "wsrep_desync",
+                           "bootstrap_pc": "wsrep_provider_options",
+                           "maint_on": "pxc_maint_mode", "maint_off": "pxc_maint_mode"}
 _PRIVILEGES_UNREADABLE = ("Privileges could not be read; the server refuses the change if one is missing.")
 _SHELL_RUNTIME_PRIVILEGES = "MySQL Shell checks the privileges it needs when it runs."
 _GRANT_FIX = "Run the statement below as an administrator, then Refresh."
@@ -3996,14 +3986,18 @@ def _privilege_requirements(report, action):
     from . import dbops
     base, _ = _action_name(action["id"])
     version = _version_of(report)
-    if report.get("engine") == "mariadb":
-        variable = MARIADB_ACTION_PRIVILEGES.get(base)
+    if report.get("engine") == "mariadb" or report.get("kind") in ("galera", "pxc"):
+        variable = GALERA_ACTION_VARIABLES.get(base)
         if not variable:
             return [], False
-        need = dbops.required_privileges("set_global", "mariadb", version, variable)
-        # Both wsrep variables have a single-privilege alternative today.
+        need = dbops.required_privileges("set_global", report.get("engine"), version, variable)
+        # These variables have single-privilege alternatives today.
         # Preserve the existing helper's alternatives without parsing grants.
         alternatives = tuple(a[0] for a in need["any_of"])
+        if report.get("engine") == "mysql" and version < (8, 0, 0):
+            # MySQL 5.7 predates dynamic privileges. The shared helper's
+            # MySQL branch does not currently version-gate its alternatives.
+            alternatives = ("SUPER",)
         return [(alternatives, None, False)], False
     rules = MYSQL_ACTION_PRIVILEGES.get(base, {}).get(action["via"], ())
     if rules == "shell_runtime":
@@ -4119,6 +4113,8 @@ _LOCAL_ACTIONS = {
     "desync_node": ("Desync runs on the node it changes", "desync it"),
     "resync_node": ("Resync runs on the node it changes", "resync it"),
     "bootstrap_pc": ("Bootstrap runs on the node it changes", "bootstrap its component"),
+    "maint_on": ("Maintenance runs on the node it changes", "start maintenance on it"),
+    "maint_off": ("Maintenance runs on the node it changes", "end maintenance on it"),
 }
 
 
@@ -4330,13 +4326,16 @@ def _member_issue(report, action, member, checks):
         if action["via"] == "mysqlsh" and not _ADDRESS.fullmatch(member.get("address") or ""):
             return "This member has no valid MySQL Shell address.", "Correct its address in the cluster metadata, then Refresh."
         return _group_issue(report)
-    if checks.get("group_name") and not member.get("local") and base in ("desync_node", "resync_node"):
-        # Peer-local wsrep_desync/state is not part of this node's report.
+    if checks.get("group_name") and not member.get("local") and base in (
+            "desync_node", "resync_node", "maint_on", "maint_off"):
+        # Peer-local settings/state are not part of this node's report.
         # Catalog availability invites Review on the peer's own saved login.
         return None
     galera = report.get("galera") or {}
     metrics = galera.get("metrics") or {}
-    if (galera.get("wsrep_on") or "").upper() != "ON":
+    # PXC 8.0/8.4 wsrep_on is session-only. The bound report already proves
+    # the loaded provider and wsrep identity; a missing global is normal.
+    if kind != "pxc" and (galera.get("wsrep_on") or "").upper() != "ON":
         return "Galera replication is not enabled on this node.", "Enable Galera replication on this node, then Refresh."
     comment = (metrics.get("local_state_comment") or "").strip()
     desync = (galera.get("desync") or "").upper()
@@ -4350,14 +4349,45 @@ def _member_issue(report, action, member, checks):
         if desync != "ON":
             return ("wsrep_desync is not ON on this node.",
                     "Resync only a node desynced with wsrep_desync; let a state transfer or backup finish on its own.")
-    else:
+    elif base in ("maint_on", "maint_off"):
+        mode = (galera.get("pxc_maint_mode") or "").upper()
+        if mode == "SHUTDOWN":
+            return ("pxc_maint_mode is SHUTDOWN; maintenance cannot change it.",
+                    "Wait for the server to finish shutting down, then Refresh after it restarts.")
+        if mode not in ("DISABLED", "MAINTENANCE"):
+            return "pxc_maint_mode could not be read.", "Read pxc_maint_mode on this node, then Refresh."
+        if base == "maint_on":
+            if mode == "MAINTENANCE":
+                return "This node is already in maintenance.", "End maintenance before starting it again."
+            period = _pxc_maint_period(report)
+            if period is None:
+                return ("pxc_maint_transition_period could not be read.",
+                        "Read pxc_maint_transition_period on this node, then Refresh.")
+            if period > 600:
+                return ("pxc_maint_transition_period is %d s." % period,
+                        "Lower it to 600 or less, then Refresh.")
+        elif mode != "MAINTENANCE":
+            return "This node is not in maintenance.", "Start maintenance before ending it."
+    elif base == "bootstrap_pc":
         if (report.get("cluster") or {}).get("component") != "non-Primary":
             return "This node is not in a non-Primary component.", "Bootstrap only after verifying this component has lost its Primary status."
         if metrics.get("connected") is not True:
             return "This node is not connected to its Galera component.", "Restore the node's Galera connection, then Refresh."
         if _joining(metrics):
             return "This node is joining the component.", "Wait for the state transfer to finish, then Refresh."
+        refusals = (checks.get("bootstrap_guard") or {}).get("refuse") or []
+        if refusals:
+            return refusals[0], "Resolve the peer comparison before reviewing Bootstrap again."
     return None
+
+
+def _pxc_maint_period(report):
+    """Only a whole, nonnegative period read from this node sets the limit."""
+    value = (report.get("galera") or {}).get("pxc_maint_transition_period")
+    text = str(value) if isinstance(value, int) and not isinstance(value, bool) else value
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9]{1,10}", text):
+        return None
+    return int(text)
 
 
 def _overview_issue(report, action):
@@ -4510,11 +4540,17 @@ def _evaluate_action(report, aid, label, danger, description, scope, checks, mem
                  _overview_issue(report, action))
     if issue:
         action.update(enabled=False, why_not=issue[0], fix=issue[1])
-    elif grouped and member is not None and not member.get("local") and aid in ("desync_node", "resync_node"):
-        action["why_not"] = "Review checks wsrep_desync and the state on this node's own connection."
+    elif grouped and member is not None and not member.get("local"):
+        if aid in ("desync_node", "resync_node"):
+            action["why_not"] = "Review checks wsrep_desync and the state on this node's own connection."
+        elif aid in ("maint_on", "maint_off"):
+            action["why_not"] = "Review checks pxc_maint_mode on this node's own connection."
     _action_privileges(report, action, checks)
     if grouped and target and profile is None:
         action["why_not"] = issue[0]
+    if report.get("kind") == "galera" and report.get("engine") == "mysql":
+        action.update(enabled=False, why_not="Not checked against Galera Cluster for MySQL 8 sources yet.",
+                      fix="Use the read-only Cluster view for this server.")
     return action
 
 
@@ -5098,12 +5134,19 @@ def available_actions(report, member_key=None, checks=None):
         if kind == "innodb_cluster":
             definitions.append(("rejoin_instance", "Rejoin to the cluster…", True,
                                 "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoin_instance)."))
-    elif kind == "galera" and report.get("engine") == "mariadb":
+    elif kind in ("galera", "pxc"):
         definitions = [
             ("desync_node", "Desync this node…", False, "Takes this node out of flow control (wsrep_desync = ON), for example for a backup."),
             ("resync_node", "Resync this node…", False, "Puts this node back in flow control (wsrep_desync = OFF)."),
             ("bootstrap_pc", "Bootstrap a Primary component…", True, "Makes this node, and the nodes it reaches, a Primary component that accepts writes."),
         ]
+        if kind == "pxc":
+            definitions += [
+                ("maint_on", "Start maintenance…", False,
+                 "Sets pxc_maint_mode to MAINTENANCE so a proxy that reads it stops sending new traffic."),
+                ("maint_off", "End maintenance…", False,
+                 "Sets pxc_maint_mode to DISABLED so a proxy that reads it can send new traffic again."),
+            ]
     return [_evaluate_action(report, aid, label, danger, description, "member", checks or {}, member=member)
             for aid, label, danger, description in definitions]
 
@@ -5229,10 +5272,39 @@ def attach_topology_tiers(conn, report, profiles=(), open_profile=None, reached_
     return report
 
 
-GALERA_ACTIONS = ("desync_node", "resync_node", "bootstrap_pc")
+GALERA_ACTIONS = ("desync_node", "resync_node", "bootstrap_pc", "maint_on", "maint_off")
 
 
-def action_checks(conn, report, action, check_grants=True):
+def _bootstrap_comparison(report, checks):
+    """Compare server-read peers without using them to select a write target.
+
+    The HTTP layer owns consent, cancellation and the peer login budget. Its
+    callback runs only during a Bootstrap review or execution, never while
+    building the ordinary action catalog. Keep unread rows for guard warnings.
+    """
+    read_peers = checks.get("bootstrap_peers")
+    if not callable(read_peers):
+        return None
+    if getattr(report, "_galera_bound", False) is not True:
+        raise ActionUnavailable("This Galera report could not be bound to one identified node.")
+    from .galera_recovery import bootstrap_guard
+    galera = report.get("galera") or {}
+    position = (galera.get("metrics") or {}).get("last_committed")
+    local = {"state_uuid": galera.get("local_state_uuid"),
+             "last_committed": None if position is None else str(position),
+             "gcomm_uuid": galera.get("gcomm_uuid")}
+    members = []
+    for member in _members(report):
+        # IDs come from the report or existing saved connections. Peer
+        # observations never establish topology_identity or a write route.
+        profile = _member_profile(report, member, checks) if checks.get("group_name") else None
+        members.append({"name": member.get("name"), "uuid": member.get("uuid"),
+                        "profile_id": profile.get("id") if profile else member.get("profile_id")})
+    peers = read_peers()
+    return bootstrap_guard(local, peers, members)
+
+
+def action_checks(conn, report, action, check_grants=True, checks=None):
     """Check the bootstrap flag and MySQL Shell, plus fresh grants for planning.
 
     Sending skips grants: the same-session identity guard and the server's
@@ -5252,7 +5324,8 @@ def action_checks(conn, report, action, check_grants=True):
     requirements, _ = _privilege_requirements(report, {"id": action, "via": _action_via(report, action)})
     # An explicit unknown prevents sibling catalog entries from triggering a
     # lazy grants read during send or when Shell validates the privileges.
-    out = {"grants": None}
+    out = dict(checks or {}, grants=None)
+    out.pop("bootstrap_guard", None)
     if check_grants and requirements:
         raw_grants = dbops.read_grants(conn, CLUSTER_TAG)
         if galera:
@@ -5283,6 +5356,8 @@ def action_checks(conn, report, action, check_grants=True):
             out["bootstrap_group"] = _text(rows[0][0]) if rows and rows[0] else None
         except ConnectorError:
             out["bootstrap_group"] = None
+    if base == "bootstrap_pc":
+        out["bootstrap_guard"] = _bootstrap_comparison(report, out)
     return out
 
 
@@ -5304,8 +5379,7 @@ def prepare_action(conn, action, group_checks=None, check_grants=True, verify_re
     report = read_status(conn, **read_options) if base in CLUSTERSET_ACTIONS else read_status(conn)
     if verify_report is not None:
         verify_report(report)
-    checks = action_checks(conn, report, action, check_grants=check_grants)
-    checks.update(group)
+    checks = action_checks(conn, report, action, check_grants=check_grants, checks=group)
     if base == "force_primary_cluster":
         checks["clusterset_reachability"] = _clusterset_failover_evidence(
             report, read_options.get("profiles") or (), read_options.get("open_profile"))
@@ -5378,6 +5452,8 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
     # gate, including when a caller reuses its catalog evaluation context.
     checks = dict(checks or {})
     checks.pop("clusterset_catalog", None)
+    if action == "bootstrap_pc" and "bootstrap_guard" not in checks:
+        checks["bootstrap_guard"] = _bootstrap_comparison(report, checks)
     local = _local_member(report)
     catalog = available_actions(report, member_key, checks)
     # Keep member identity checks for legacy callers that pass a key for an
@@ -5407,8 +5483,8 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
         # saved target and supply its binding; that fresh local identity then
         # replaces the suggestion before any write plan can be produced.
         raise ValueError("Review this action through the member's saved connection to confirm its identity.")
-    if action in ("desync_node", "resync_node") and member_key != (local or {}).get("key"):
-        raise ValueError("Review this action through the node's saved connection to check its own wsrep_desync state.")
+    if action in GALERA_ACTIONS and member_key != (local or {}).get("key"):
+        raise ValueError("Review this action through the node's saved connection to check its own settings and state.")
     if selected["scope"] == "overview":
         member_key = local["key"]
     checks = checks or {}
@@ -5454,8 +5530,10 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
         galera = report.get("galera") or {}
         expect.update(desync=galera.get("desync"), wsrep_on=galera.get("wsrep_on"),
                       local_state=(galera.get("metrics") or {}).get("local_state_comment"))
-        plan["facts"].append(["Privilege", "Needs SUPER"])
-        _plan_galera(report, plan, action, member, expect, server_name=member_name)
+        requirements, _ = _privilege_requirements(report, selected)
+        plan["facts"].append(["Privilege", "Needs " + " and ".join(" or ".join(alternatives)
+                              for alternatives, _, _ in requirements)])
+        _plan_galera(report, plan, action, member, expect, checks, server_name=member_name)
     plan["expect"] = expect
     if target is not None:
         # The caller supplies only a store-built binding. Node identity comes
@@ -5482,7 +5560,7 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
         plan["statements"] = [s + CLUSTER_SHELL_ACTION_TAG for s in plan["statements"]]
     else:
         plan["statements"] = [CLUSTER_ACTION_TAG + s for s in plan["statements"]]
-    plan["timeout_s"] = SHELL_TIMEOUT if plan.get("via") == "mysqlsh" else ACTION_TIMEOUT
+    plan.setdefault("timeout_s", SHELL_TIMEOUT if plan.get("via") == "mysqlsh" else ACTION_TIMEOUT)
     plan["checks"] = _checks(action, member, local)
     return plan
 
@@ -5501,6 +5579,8 @@ def _checks(action, member, local):
                                    "multi-primary.",
         "desync_node": "Refresh the Cluster place: %s's wsrep_desync and state." % here,
         "resync_node": "Refresh the Cluster place: %s's wsrep_desync and state." % here,
+        "maint_on": "Refresh the Cluster place: %s's pxc_maint_mode." % here,
+        "maint_off": "Refresh the Cluster place: %s's pxc_maint_mode." % here,
         "bootstrap_pc": "Refresh the Cluster place: whether %s's component is Primary." % here,
         "rejoin_instance": "Refresh the Cluster place and look at %s's member state." % name,
         "set_primary_cluster": "Refresh the Cluster place on a member of the primary cluster, or run "
@@ -5611,6 +5691,9 @@ def _effect(plan, before, after):
     if action == "bootstrap_pc":
         return [["Component", word(before.get("component"), "Component status not reported"),
                  word(after.get("component"), "Component status not reported")]]
+    if action in ("maint_on", "maint_off"):
+        return [["pxc_maint_mode", word(before.get("pxc_maint_mode"), "No value reported before the action"),
+                 word(after.get("pxc_maint_mode"), "No value reported after the action")]]
     return [["Group mode", word(before.get("topology"), "Mode not reported by the server"),
              word(after.get("topology"), "Mode not reported by the server")]]
 
@@ -6257,7 +6340,7 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
         "dba.get_cluster()", "myflames_cluster") for statement in plan["statements"]]
 
 
-def _plan_galera(report, plan, action, member, expect, server_name=None):
+def _plan_galera(report, plan, action, member, expect, checks, server_name=None):
     name = server_name or member.get("name")
     metrics = (report.get("galera") or {}).get("metrics") or {}
     if action == "desync_node":
@@ -6275,15 +6358,38 @@ def _plan_galera(report, plan, action, member, expect, server_name=None):
     elif action == "resync_node":
         plan.update(eyebrow="SET GLOBAL", title="Resync %s?" % name, confirm_label="Resync this node",
                     target_text=name,
-                    description="Puts this node back in flow control. The statement waits until the node has "
-                                "caught up.")
+                    description="The statement returns after this node asks to rejoin flow control. "
+                                "The node shows Joined until it has applied its queue, then Synced.")
         plan["statements"] = ["SET GLOBAL wsrep_desync = OFF;"]
         plan["undo"] = "SET GLOBAL wsrep_desync = ON; (Desync this node)"
-    else:
+    elif action in ("maint_on", "maint_off"):
+        entering = action == "maint_on"
+        desired = "MAINTENANCE" if entering else "DISABLED"
+        expect["pxc_maint_mode"] = (report.get("galera") or {}).get("pxc_maint_mode")
+        plan.update(eyebrow="SET GLOBAL", title=("Start maintenance on %s?" if entering else
+                                                "End maintenance on %s?") % name,
+                    confirm_label="Start maintenance" if entering else "End maintenance",
+                    target_text=name, description="Sets pxc_maint_mode to %s on this node." % desired)
+        plan["statements"] = ["SET GLOBAL pxc_maint_mode = '%s';" % desired]
+        # ProxySQL v3.0 lib/MySQL_Monitor.cpp:820,2639-2647,2756-2757.
+        # This controls new traffic; it does not promise completed draining.
+        plan["warnings"].append("A ProxySQL that monitors this node through mysql_galera_hostgroups stops "
+                                "sending it new traffic while the value is not DISABLED.")
+        plan["facts"].append(["pxc_maint_mode now", expect["pxc_maint_mode"]])
+        if entering:
+            period = _pxc_maint_period(report)
+            expect["pxc_maint_transition_period"] = period
+            plan["timeout_s"] = period + 30
+            plan["facts"].append(["Transition period", "%d s" % period])
+            plan["description"] += " The statement waits %d s after setting the value." % period
+        plan["undo"] = ("SET GLOBAL pxc_maint_mode = '%s'; (%s maintenance on this node)" %
+                        ("DISABLED" if entering else "MAINTENANCE", "End" if entering else "Start"))
+    elif action == "bootstrap_pc":
         cluster = report.get("cluster") or {}
         last_committed = metrics.get("last_committed")
         conf_id = metrics.get("cluster_conf_id")
         expect["last_committed"] = None if last_committed is None else str(last_committed)
+        expect["local_state_uuid"] = (report.get("galera") or {}).get("local_state_uuid")
         # The component as this node sees it: another node joining or leaving
         # (even while it stays non-Primary) needs another review. Keep 64-bit
         # Galera counters as exact decimal text so JavaScript JSON round-trips
@@ -6308,8 +6414,17 @@ def _plan_galera(report, plan, action, member, expect, server_name=None):
                            else "Not reported"],
                           ["wsrep_last_committed here", str(metrics.get("last_committed"))
                            if metrics.get("last_committed") is not None else "Not reported"]]
-        plan["warnings"].append("Compare wsrep_last_committed on every node first: bootstrap the node with the "
-                                "highest value.")
+        comparison = checks.get("bootstrap_guard")
+        if comparison is None:
+            plan["warnings"].append("Other nodes were not compared: this is not a Group connection. "
+                                    "Bootstrap only the most advanced node.")
+        else:
+            import copy
+            # Preserve decimal text and detach the reviewed evidence from the
+            # callback's mutable result. Execution reads and compares it again.
+            expect["peer_positions"] = copy.deepcopy(comparison["positions"])
+            plan["warnings"].extend(comparison["warn"])
+            plan["verified"].append("peer positions compared")
         plan["typed_guard"] = name
         plan["undo"] = "Cannot be undone."
 
@@ -6322,7 +6437,8 @@ def _after(report, plan):
     out = {"member": _identity(member), "local": _identity(local), "primary": _identity(primary),
            "component": (report.get("cluster") or {}).get("component"),
            "topology": (report.get("cluster") or {}).get("topology"),
-           "desync": galera.get("desync"), "local_state": (galera.get("metrics") or {}).get("local_state_comment")}
+           "desync": galera.get("desync"), "pxc_maint_mode": galera.get("pxc_maint_mode"),
+           "local_state": (galera.get("metrics") or {}).get("local_state_comment")}
     cs = report.get("clusterset")
     out["cs_present"] = bool(cs) if report.get("available") else None
     if (report.get("metadata") or {}).get("schema_version") is not None:
@@ -6368,6 +6484,8 @@ def _done_text(plan, after):
                                                        (after or {}).get("local_state") or "not readable")
     if action == "bootstrap_pc":
         return "Sent. The component is %s." % ((after or {}).get("component") or "not readable")
+    if action in ("maint_on", "maint_off"):
+        return "Sent. pxc_maint_mode is %s." % ((after or {}).get("pxc_maint_mode") or "not readable")
     return "Sent. The group is %s." % ((after or {}).get("topology") or "not readable").replace("_", "-")
 
 
@@ -6381,12 +6499,14 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     expect = reviewed.get("expect") if isinstance(reviewed.get("expect"), dict) else {}
     if audit is not None:
         audit.server(expect.get("engine"), expect.get("server_version"))
-    clusterset = _action_name(reviewed["action"])[0] in CLUSTERSET_ACTIONS
+    base = _action_name(reviewed["action"])[0]
+    clusterset = base in CLUSTERSET_ACTIONS
+    maintenance = base in ("maint_on", "maint_off")
     galera_action = (expect.get("kind") in ("galera", "pxc") or
                      _action_name(reviewed["action"])[0] in GALERA_ACTIONS)
     reviewed_identity = {k: expect.get(k) for k in ("engine", "server_version", "server", "kind")}
     state = {"progress": progress}
-    if clusterset and audit is not None:
+    if (clusterset or maintenance) and audit is not None:
         from .clusterset_execution import DeferredAudit
         audit = DeferredAudit(audit)
 
@@ -6399,12 +6519,7 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
 
     def fresh():
         if galera_action:
-            if isinstance(conn, dbops.TargetEvidenceConnection):
-                probe = None
-                read_conn = conn
-            else:
-                probe = _GaleraTransportProbe(conn)
-                read_conn = dbops.TargetEvidenceConnection(probe)
+            read_conn = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
             try:
                 report, checks = prepare_action(read_conn, reviewed["action"], group_checks=group_checks,
                                                 check_grants=False, verify_report=same_server)
@@ -6412,8 +6527,9 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
                 if not _evidence_matches_identity(read_conn.variables, reviewed_identity):
                     raise ValueError("This connection now reaches another server or cluster.")
             except ConnectorError as exc:
+                failure = getattr(exc, "read_failure", None)
                 if (getattr(exc, "identity_outcome", None) == "identity_unavailable" and
-                        not (probe is not None and probe.failed)):
+                        not (failure is not None and reviewed_writes.failed_read_login(failure))):
                     raise ValueError("The identity check could not run: review evidence did not come from "
                                      "one identified server. Refresh and review again.") from None
                 raise
@@ -6457,7 +6573,16 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
         try:
             with verification_reads(conn, state.get("read_options"), state) as (source, options):
                 if not clusterset:
-                    return _after(read_status(source), reviewed)
+                    if galera_action:
+                        # Post-send values must come from the reviewed node,
+                        # including after a timeout. Never use the ordinary
+                        # unbound status fallback as proof of a write outcome.
+                        source = dbops.TargetEvidenceConnection(source)
+                    report = read_status(source)
+                    if galera_action:
+                        source.check()
+                        same_server(report)
+                    return _after(report, reviewed)
                 from .clusterset_verify import verify
                 verification = verify(source, reviewed, state["before_report"], options)
         except ConnectorError:
@@ -6477,6 +6602,38 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     if clusterset:
         from .clusterset_execution import finish
         return finish(result, reviewed, state, audit=audit, progress=progress)
+    if maintenance:
+        if result["status"] == "unknown" and state.get("maintenance_timeout"):
+            reviewed_writes._set(progress, "reading", result["states"], "unknown")
+            try:
+                result["after"] = read_after()
+            except (ConnectorError, ValueError):
+                result["after"] = None
+            after = result["after"]
+            if after is not None:
+                result["effect"] = effect(state["plan"], after)
+                desired = "MAINTENANCE" if base == "maint_on" else "DISABLED"
+                mode = after.get("pxc_maint_mode")
+                if mode == desired:
+                    result.update(status="done", outcome="applied", states=["done"] * len(result["statements"]),
+                                  sent=list(result["statements"]),
+                                  message="The statement timed out, but a fresh read confirmed pxc_maint_mode "
+                                          "is %s." % desired)
+                elif mode:
+                    # The old value cannot prove that an in-flight packet
+                    # never ran. Report the observation without retrying.
+                    result["message"] = ("The statement timed out. A fresh read found pxc_maint_mode is %s; "
+                                         "whether the statement completed is unknown. Nothing will be sent again." % mode)
+            if audit is not None:
+                audit.complete("ok" if result["status"] == "done" else "unknown",
+                               outcome="applied" if result["status"] == "done" else "timeout",
+                               error=result["error"], message=result["message"], after=after)
+            reviewed_writes._set(progress, "finished", result["states"], result["status"])
+        # AuditTrail completion is immutable. Defer only its completion until
+        # the timeout observation is known; the durable attempt precedes send.
+        if audit is not None and audit.completion is not None:
+            status, completion = audit.completion
+            audit.audit.complete(status, **completion)
     if shell:
         from .clusterset_execution import SHELL_SHUTDOWN_MESSAGE, bounded_output
         if state.get("workspace_shutdown"):
@@ -6533,4 +6690,13 @@ class _Sender(object):
                 if "shell_output" not in self._state:
                     self._state["shell_output"] = writer.stdout
                 self._state["shell_stderr"] = writer.stderr
-        return self._conn.run_write(sql, extra_flags=extra_flags, timeout=timeout)
+        if plan.get("action") == "maint_on":
+            # Never trust a timeout supplied by the client. The freshly read
+            # period is capped and compared in expect before this send.
+            timeout = plan["timeout_s"]
+        try:
+            return self._conn.run_write(sql, extra_flags=extra_flags, timeout=timeout)
+        except ConnectorError as exc:
+            if plan.get("action") in ("maint_on", "maint_off"):
+                self._state["maintenance_timeout"] = "timed out" in str(exc).lower()
+            raise

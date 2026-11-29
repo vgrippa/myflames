@@ -596,10 +596,18 @@ class TestClusterPrivileges(_ClusterPrivilegeCase):
         self.assertIn(UNREADABLE, plan['warnings'])
         self.assertFalse(any('GRANT ' in sql for sql in plan['statements']))
 
-    def test_pxc_still_has_no_actions(self):
+    def test_pxc_actions_require_privileges_and_stay_member_scoped(self):
         report = F.report('pxc-8.4-healthy')
         for target in report['members']:
-            self.assertEqual(m.available_actions(report, target['key'], self.checks([statement(['USAGE'])])), [])
+            actions = m.available_actions(report, target['key'], self.checks([statement(['USAGE'])]))
+            self.assertEqual({a['id'] for a in actions},
+                             {'desync_node', 'resync_node', 'bootstrap_pc', 'maint_on', 'maint_off'})
+            self.assertFalse(any(a['enabled'] for a in actions))
+            for action in actions:
+                self.assertEqual(action['missing_privileges'], [['SYSTEM_VARIABLES_ADMIN', 'SUPER']])
+            if target['local']:
+                desync = next(a for a in actions if a['id'] == 'desync_node')
+                self.assertEqual(desync['why_not'], 'Needs SYSTEM_VARIABLES_ADMIN or SUPER.')
         self.assertEqual(m.overview_actions(report, self.checks([statement(['USAGE'])])), [])
 
 

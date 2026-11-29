@@ -183,6 +183,15 @@ class TestEveryScenario(unittest.TestCase):
                 expected['schema_version'] = m.SCHEMA_VERSION
                 expected['connection_group'] = {'name': '', 'read': [], 'suggestions': [], 'join': [],
                     'suggested_name': expected['cluster']['name'] if expected['kind'] in ('innodb_cluster', 'galera', 'pxc') else ''}
+                if expected.get('galera') is not None:
+                    # These additive fields were not in the historical report.
+                    # Derive their expected values from the original captured
+                    # SQL replies, retaining equality for every existing field.
+                    recorded_values = {row[0]: row[1] for sql, output in data['calls']
+                                       if 'SHOW GLOBAL VARIABLES' in sql or 'SHOW GLOBAL STATUS' in sql
+                                       for row in F.parse(output) if len(row) == 2}
+                    expected['galera']['local_state_uuid'] = recorded_values.get('wsrep_local_state_uuid')
+                    expected['galera']['pxc_maint_transition_period'] = recorded_values.get('pxc_maint_transition_period')
                 for key in volatile:
                     report.pop(key)
                     expected.pop(key)
@@ -2592,6 +2601,7 @@ class TestActionCatalog(unittest.TestCase):
         'group_replication': {'switchover', 'stop_member', 'start_member'},
         'innodb_cluster': {'switchover', 'stop_member', 'start_member', 'rejoin_instance'},
         'galera': {'desync_node', 'resync_node', 'bootstrap_pc'},
+        'pxc': {'desync_node', 'resync_node', 'bootstrap_pc', 'maint_on', 'maint_off'},
     }
     MODES = {'switch_to_single_primary', 'switch_to_multi_primary'}
     CLUSTERSET = {'set_primary_cluster', 'force_primary_cluster', 'rejoin_cluster', 'repair_cluster',
@@ -2627,8 +2637,6 @@ class TestActionCatalog(unittest.TestCase):
                 validate(report, SCHEMA)
                 kind = report['kind']
                 expected = self.MEMBER_IDS.get(kind, set())
-                if kind == 'galera' and report['engine'] != 'mariadb':
-                    expected = set()
                 overview = self.MODES | self.CLUSTERSET if kind == 'innodb_cluster' else (
                     self.MODES if kind == 'group_replication' else set())
                 self.assertEqual({a['id'].split(':')[0] for a in report['actions']}, overview)
@@ -2641,6 +2649,10 @@ class TestActionCatalog(unittest.TestCase):
                         self.assertEqual(action['scope'], 'member')
                         self.assertEqual((action['member_key'], action['member_name'], action['member_uuid']),
                                          (target['key'], target['name'], target['uuid']))
+                        if kind == 'galera' and report['engine'] == 'mysql':
+                            self.assertFalse(action['enabled'])
+                            self.assertEqual(action['why_not'],
+                                             'Not checked against Galera Cluster for MySQL 8 sources yet.')
                     all_actions.extend(target['actions'])
                 for action in report['actions']:
                     base = action['id'].split(':', 1)[0]

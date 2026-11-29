@@ -457,6 +457,10 @@
             "null"
           ]
         },
+        "local_state_uuid": {
+          "type": ["string", "null"],
+          "description": "Raw wsrep_local_state_uuid, identifying the history of the local last committed position. Actions use it only when the report is bound to one identified node."
+        },
         "desync": {
           "type": [
             "string",
@@ -474,6 +478,10 @@
             "string",
             "null"
           ]
+        },
+        "pxc_maint_transition_period": {
+          "type": ["string", "null"],
+          "description": "Raw decimal seconds from the existing variable read. Start maintenance requires 0 to 600 and uses a send limit of this value plus 30 seconds."
         },
         "members_source": {
           "type": [
@@ -1784,7 +1792,7 @@
         "id": {
           "type": "string",
           "description": "Stable action family, optionally followed by the exact cluster name, Router address::name or active-group profile ID.",
-          "pattern": "^(switchover|stop_member|start_member|switch_to_multi_primary|switch_to_single_primary|desync_node|resync_node|bootstrap_pc|rejoin_instance|dissolve_clusterset|check_clusterset|(set_primary_cluster|force_primary_cluster|rejoin_cluster|repair_cluster|remove_cluster|remove_cluster_keep|set_routing_option|create_replica_cluster)(:[\\s\\S]+)?)$"
+          "pattern": "^(switchover|stop_member|start_member|switch_to_multi_primary|switch_to_single_primary|desync_node|resync_node|bootstrap_pc|maint_on|maint_off|rejoin_instance|dissolve_clusterset|check_clusterset|(set_primary_cluster|force_primary_cluster|rejoin_cluster|repair_cluster|remove_cluster|remove_cluster_keep|set_routing_option|create_replica_cluster)(:[\\s\\S]+)?)$"
         },
         "label": {
           "type": "string"
