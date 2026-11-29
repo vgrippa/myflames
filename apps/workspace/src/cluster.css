@@ -1316,6 +1316,11 @@ dialog.cluster-recovery-chooser {
   width: 100%;
 }
 
+.cluster-recovery-install-grid input[type="checkbox"] {
+  width: auto;
+  justify-self: start;
+}
+
 @media (max-width: 720px) {
   .cluster-recovery-install-grid {
     grid-template-columns: minmax(0, 1fr);

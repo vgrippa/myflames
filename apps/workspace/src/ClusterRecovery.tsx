@@ -138,6 +138,16 @@ function ReviewSheet({ session, node, name, rowId, onDone, onClose }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const ready = !!review && typed === review.typed && !running && !result;
+  /** The command may have run but its outcome never arrived: an HTTP 500 with
+   * outcome "unknown" (ui.py's RunOutcomeUnknown answer, for example a parse
+   * failure after SSH started) or a dropped request. It reads "Unknown: it
+   * may have run." with the server's message, never "Refused". */
+  function unknownOutcome(reason: string, message: string | null = null, auditId = "", progressId = "") {
+    setResult({ schema: "galera-recovery-1.0", session, node, row_id: rowId,
+      status: "unknown", outcome: "unknown", message, audit_id: auditId, progress_id: progressId,
+      result: { outcome: "unknown", exit_code: null, output: "", truncated: false, reason },
+      report: null as unknown as ClusterRecoveryReport });
+  }
   function run() {
     if (!review || running) return;
     const controller = new AbortController();
@@ -158,17 +168,21 @@ function ReviewSheet({ session, node, name, rowId, onDone, onClose }: {
       runAbort.current = null;
       setRunning(false);
       if (e.name === "AbortError") { setCancelled(true); return; }
-      // An answered HTTP refusal: the server states nothing was run, so it is
-      // never "unknown". Only an unknown outcome or a dropped request is.
       if (e instanceof ApiError) {
+        // An HTTP 500 with outcome "unknown" is the server's RunOutcomeUnknown
+        // answer: the command may have started, so it is never "Refused".
+        if (e.status === 500 && e.data.outcome === "unknown") {
+          unknownOutcome(e.message || "The command's outcome is unknown.", e.message || null,
+            typeof e.data.audit_id === "string" ? e.data.audit_id : "",
+            typeof e.data.progress_id === "string" ? e.data.progress_id : "");
+          return;
+        }
+        // An answered HTTP refusal: the server states nothing was run, so it is
+        // never "unknown". Only an unknown outcome or a dropped request is.
         setRefused(e.message || "The server refused this command. Nothing was run.");
         return;
       }
-      setResult({ schema: "galera-recovery-1.0", session, node, row_id: rowId,
-        status: "unknown", outcome: "unknown", message: null, audit_id: "", progress_id: "",
-        result: { outcome: "unknown", exit_code: null, output: "", truncated: false,
-          reason: e.message || "The answer did not arrive." },
-        report: null as unknown as ClusterRecoveryReport });
+      unknownOutcome(e.message || "The answer did not arrive.");
     });
   }
   /** The fetch stays: the run's final answer still shows when it arrives. */
@@ -315,9 +329,12 @@ function ModeChooser({ initial, onChoose, onClose }: {
  * install facts so the user edits only what is missing. Engine and product are
  * asked only when no SQL facts exist for the node; otherwise they stay the SQL
  * read's identity and are not offered, and the provenance line dates the
- * pre-filled facts. Every field has a visible label in one aligned grid; a
- * field the user never saw is never sent. Paths are plain text; the server
- * validates them. */
+ * pre-filled facts. The startup facts the advisor's _config_problem requires
+ * are here too: the --wsrep-new-cluster checkbox (unknown until the user
+ * states it either way) and wsrep_cluster_address. Every field has a visible
+ * label in one aligned grid; a field the user never saw is never sent, and the
+ * server merges the sent facts into what it already keeps. Paths are plain
+ * text; the server validates them. */
 function InstallForm({ node, busy, onSend }: {
   node: RecoveryNode;
   busy: boolean;
@@ -337,6 +354,12 @@ function InstallForm({ node, busy, onSend }: {
   const defaultsKnown = Object.prototype.hasOwnProperty.call(config, "defaults_file");
   const [defaultsChoice, setDefaultsChoice] = useState(defaultsKnown ? (config.defaults_file === null ? "none" : "path") : "unknown");
   const [defaultsFile, setDefaultsFile] = useState(typeof config.defaults_file === "string" ? config.defaults_file : "");
+  // The --wsrep-new-cluster fact is unknown until a read or the user states it
+  // either way: checked sends false (starts without it), unchecked then sends
+  // true; an untouched unknown checkbox sends nothing.
+  const [newClusterKnown, setNewClusterKnown] = useState(typeof config.wsrep_new_cluster === "boolean");
+  const [withoutNewCluster, setWithoutNewCluster] = useState(config.wsrep_new_cluster === false);
+  const [clusterAddress, setClusterAddress] = useState(typeof config.wsrep_cluster_address === "string" ? config.wsrep_cluster_address : "");
   const [identity, setIdentity] = useState("mariadb|galera");
   const field = `${base}-defaults`;
   function facts(): Record<string, unknown> {
@@ -348,6 +371,9 @@ function InstallForm({ node, busy, onSend }: {
     const startup: Record<string, unknown> = {};
     if (defaultsChoice === "none") startup.defaults_file = null;
     else if (defaultsChoice === "path" && defaultsFile.trim()) startup.defaults_file = defaultsFile.trim();
+    if (newClusterKnown) startup.wsrep_new_cluster = !withoutNewCluster;
+    const address = clusterAddress.trim();
+    if (address) startup.wsrep_cluster_address = address;
     out.config = startup;
     if (!sqlFacts) {
       const [engine, product] = identity.split("|");
@@ -396,6 +422,13 @@ function InstallForm({ node, busy, onSend }: {
           <input id={`${base}-defaults-path`} type="text" value={defaultsFile} onChange={(e) => setDefaultsFile(e.target.value)}
             aria-label={`Defaults file path for ${node.name}`} autoComplete="off" spellCheck={false} />
         </>}
+        <label htmlFor={`${base}-new-cluster`}>This node starts without --wsrep-new-cluster</label>
+        <input id={`${base}-new-cluster`} type="checkbox" checked={withoutNewCluster}
+          onChange={(e) => { setNewClusterKnown(true); setWithoutNewCluster(e.target.checked); }}
+          aria-label={`This node starts without --wsrep-new-cluster for ${node.name}`} />
+        <label htmlFor={`${base}-cluster-address`}>wsrep_cluster_address</label>
+        <input id={`${base}-cluster-address`} type="text" value={clusterAddress} onChange={(e) => setClusterAddress(e.target.value)}
+          aria-label={`wsrep_cluster_address for ${node.name}`} autoComplete="off" spellCheck={false} placeholder="gcomm://node1,node2" />
       </div>
       <div className="sheet-buttons">
         <button type="button" className="button primary" disabled={busy}

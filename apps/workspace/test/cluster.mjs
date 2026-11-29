@@ -73,7 +73,7 @@ const windowMock = { body: null, delay: 0 };
 // rejects a request field the server does not accept (the accepted sets of
 // myflames/cluster_recovery.py), so a client drift fails this suite.
 const recoveryCalls = [];
-const recoveryMock = { collect: null, collectDelay: 0, evidence: null, evidenceDelay: 0, evidenceError: null, commands: null, review: null, reviewError: null, run: null, runDelay: 0, runError: null, nodeError: null };
+const recoveryMock = { collect: null, collectDelay: 0, evidence: null, evidenceDelay: 0, evidenceError: null, commands: null, review: null, reviewError: null, run: null, runDelay: 0, runError: null, runUnknown: null, nodeError: null };
 // The accepted request fields per endpoint (cluster_recovery.py _fields and
 // _evidence): a drift in the client is refused here like the server refuses it.
 const RECOVERY_ACCEPTED = {
@@ -174,6 +174,10 @@ const h = await open("/api/live/cluster", "cluster", {
     const bad = recoveryFieldError("run", body);
     if (bad) return { status: 400, body: { error: bad } };
     if (recoveryMock.runError) return { status: 400, body: { error: recoveryMock.runError } };
+    // The server's RunOutcomeUnknown answer (myflames/ui.py): HTTP 500 with
+    // outcome "unknown", for example a parse failure after SSH started.
+    if (recoveryMock.runUnknown) return { status: 500, body: { error: recoveryMock.runUnknown, status: "unknown", outcome: "unknown",
+      audit_id: "37e2f9bcf8b24af296799cd5c000f18e", progress_id: "196d7d995666b7765309b0de04ad1ef5" } };
     return recoveryMock.run
       ? { status: 200, body: recoveryMock.run, delay: recoveryMock.runDelay }
       : { status: 400, body: { error: "The run answer is not armed in this case." } };
@@ -3901,6 +3905,25 @@ try {
   await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Close");
   await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
   recoveryMock.runError = null;
+
+  // C2-2: an HTTP 500 answer with outcome "unknown" (ui.py's RunOutcomeUnknown,
+  // for example a parse failure after SSH started) reads "Unknown: it may have
+  // run." with the server's message, never "Refused".
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  recoveryMock.runUnknown = "The run's answer could not be parsed after the command started.";
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-outcome.is-unknown");
+  const unknownRunText = await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-outcome");
+  assert.match(unknownRunText, /Unknown: it may have run\./);
+  assert.match(unknownRunText, /could not be parsed after the command started\./);
+  assert.doesNotMatch(unknownRunText, /Refused/, "C2-2: an unknown outcome never reads Refused");
+  assert.equal(await page.$("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown"), null,
+    "C2-2: an answered unknown outcome offers no stuck-claim acknowledgement");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Close");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+  recoveryMock.runUnknown = null;
   await closeRecovery();
 
   // SEC-F2 stuck claim: a review or a run refused with "This node has a
@@ -3986,9 +4009,11 @@ try {
       recoveryNode("galera-1", { running: false, running_source: "attested",
         install: recoveryInstall({ kind: "systemd", unit: "mariadb.service", os_user: "mysql",
           datadir: "/var/lib/mysql", state_dir: "/var/lib/mysql",
-          config: { "pc.ignore_sb": false, "pc.ignore_quorum": false, defaults_file: "/etc/mysql/my.cnf" },
+          config: { "pc.ignore_sb": false, "pc.ignore_quorum": false, defaults_file: "/etc/mysql/my.cnf",
+            wsrep_new_cluster: false, wsrep_cluster_address: "gcomm://192.168.90.2,192.168.90.3" },
           provenance: { kind: "user", unit: "user", os_user: "user", datadir: "sql", state_dir: "sql",
             "config.pc.ignore_sb": "sql", "config.pc.ignore_quorum": "sql", "config.defaults_file": "sql",
+            "config.wsrep_new_cluster": "sql", "config.wsrep_cluster_address": "sql",
             at: "2026-11-29T05:05:27+00:00" } }),
         evidence: recoveryEvidence("1234", { source: "grastate", safe_to_bootstrap: true }),
         verdict: "most_advanced", why: "This node has the highest sequence number (1234) in the shared history." }),
@@ -4039,8 +4064,9 @@ try {
   await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-stilloff"));
   recoveryMock.evidence = null;
 
-  // The install form: kind, unit, os_user, datadir, state_dir and
-  // config.defaults_file, plus engine and product only without SQL facts.
+  // The install form: kind, unit, os_user, datadir, state_dir and the startup
+  // facts (config.defaults_file, the --wsrep-new-cluster checkbox and
+  // wsrep_cluster_address), plus engine and product only without SQL facts.
   // SEC-F2: every field has a visible label, and labels and inputs sit in one
   // aligned two-column grid that collapses to one column at 720 px.
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-3] .cluster-recovery-node-actions button", "Installation…");
@@ -4081,6 +4107,11 @@ try {
   await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="Provider state directory for galera-3"]', "/var/lib/mysql");
   await page.select('dialog.cluster-recovery[open] .cluster-recovery-install select[aria-label="Defaults file"]', "path");
   await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="Defaults file path for galera-3"]', "/etc/mysql/my.cnf");
+  // C2-3: the startup facts the advisor requires (galera_recovery._config_problem).
+  const newClusterBox = 'dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="This node starts without --wsrep-new-cluster for galera-3"]';
+  assert.equal(await page.$eval(newClusterBox, (c) => c.checked), false, "C2-3: an unknown --wsrep-new-cluster starts unchecked");
+  await page.click(newClusterBox);
+  await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="wsrep_cluster_address for galera-3"]', "gcomm://192.168.90.2,192.168.90.3");
   recoveryMock.evidence = stoppedReport;
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
   await pause(300);
@@ -4089,10 +4120,36 @@ try {
   assert.equal(installCall[0].body.node, galeraIds["galera-3"], "N2: install names the session node key");
   assert.deepEqual(installCall[0].body.facts, {
     kind: "systemd", unit: "mariadb.service", os_user: "mysql", datadir: "/var/lib/mysql",
-    state_dir: "/var/lib/mysql", config: { defaults_file: "/etc/mysql/my.cnf" },
+    state_dir: "/var/lib/mysql",
+    config: { defaults_file: "/etc/mysql/my.cnf", wsrep_new_cluster: false,
+      wsrep_cluster_address: "gcomm://192.168.90.2,192.168.90.3" },
     engine: "mariadb", product: "galera",
   }, "N2: the form sends exactly the typed facts the server accepts");
   assert.ok(!("text" in installCall[0].body), "N2: install carries no text");
+
+  // C2-3: stating the node starts with --wsrep-new-cluster (check, then
+  // uncheck) sends wsrep_new_cluster true; an untouched address sends nothing.
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-3] .cluster-recovery-node-actions button", "Installation…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
+  await page.click(newClusterBox);
+  await page.click(newClusterBox);
+  recoveryMock.evidence = stoppedReport;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
+  await pause(300);
+  const toggledCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "install").at(-1);
+  assert.equal(toggledCall.body.facts.config.wsrep_new_cluster, true, "C2-3: an unchecked stated checkbox sends wsrep_new_cluster true");
+  assert.ok(!("wsrep_cluster_address" in toggledCall.body.facts.config), "C2-3: an untouched address sends nothing");
+
+  // C2-3: an untouched form sends no startup facts at all (unknown stays
+  // unknown); the server keeps what it already has.
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Installation…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
+  recoveryMock.evidence = stoppedReport;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
+  await pause(300);
+  const untouchedCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "install").at(-1);
+  assert.ok(!("wsrep_new_cluster" in untouchedCall.body.facts.config), "C2-3: an untouched checkbox sends nothing");
+  assert.ok(!("wsrep_cluster_address" in untouchedCall.body.facts.config), "C2-3: an empty address sends nothing");
   // With SQL facts the identity stays the SQL read's: no engine/product select.
   // SEC-F2 pre-fill: the form starts from the report node's install facts with
   // the "from the last read at <time>" provenance line, and a save sends
@@ -4112,9 +4169,12 @@ try {
     stateDir: f.querySelector('input[aria-label="Provider state directory for galera-1"]')?.value,
     defaults: f.querySelector('select[aria-label="Defaults file"]')?.value,
     defaultsPath: f.querySelector('input[aria-label="Defaults file path for galera-1"]')?.value ?? null,
+    withoutNewCluster: f.querySelector('input[aria-label="This node starts without --wsrep-new-cluster for galera-1"]')?.checked,
+    clusterAddress: f.querySelector('input[aria-label="wsrep_cluster_address for galera-1"]')?.value,
   }));
   assert.deepEqual(prefilled, { kind: "systemd", unit: "mariadb.service", osUser: "mysql",
-    datadir: "/var/lib/mysql", stateDir: "/var/lib/mysql", defaults: "path", defaultsPath: "/etc/mysql/my.cnf" },
+    datadir: "/var/lib/mysql", stateDir: "/var/lib/mysql", defaults: "path", defaultsPath: "/etc/mysql/my.cnf",
+    withoutNewCluster: true, clusterAddress: "gcomm://192.168.90.2,192.168.90.3" },
     "SEC-F2: the form pre-fills what the server knows for the node");
   recoveryMock.evidence = stoppedReport;
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
@@ -4122,7 +4182,9 @@ try {
   const prefillCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "install").at(-1);
   assert.deepEqual(prefillCall.body.facts, {
     kind: "systemd", unit: "mariadb.service", os_user: "mysql", datadir: "/var/lib/mysql",
-    state_dir: "/var/lib/mysql", config: { defaults_file: "/etc/mysql/my.cnf" },
+    state_dir: "/var/lib/mysql",
+    config: { defaults_file: "/etc/mysql/my.cnf", wsrep_new_cluster: false,
+      wsrep_cluster_address: "gcomm://192.168.90.2,192.168.90.3" },
   }, "SEC-F2: a pre-filled form sends exactly the shown facts, never a hidden field");
   assert.ok(!("engine" in prefillCall.body.facts) && !("product" in prefillCall.body.facts),
     "SEC-F2: engine and product are not sent from a form that never showed them");
