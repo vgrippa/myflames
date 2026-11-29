@@ -9,6 +9,8 @@ import base64
 import contextlib
 import copy
 import datetime
+import hashlib
+import hmac
 from email.message import Message
 import json
 import multiprocessing
@@ -137,7 +139,25 @@ class ClusterRecoveryAPITests(GroupCase):
             for line in raw.splitlines():
                 fields = line.split()
                 index = 1 if fields and fields[0].startswith('@') else 0
-                if len(fields) > index and host in fields[index].split(','):
+                if len(fields) <= index:
+                    continue
+                names = fields[index].split(',')
+                found = host in names
+                if not found:
+                    for name in names:
+                        # OpenSSH hashed names: HMAC-SHA1 of the searched name.
+                        if not name.startswith('|1|'):
+                            continue
+                        try:
+                            _empty, _version, salt, digest = name.split('|')
+                            candidate = hmac.new(base64.b64decode(salt), host.encode('ascii'),
+                                                 hashlib.sha1).digest()
+                            found = hmac.compare_digest(candidate, base64.b64decode(digest))
+                        except (TypeError, ValueError):
+                            found = False
+                        if found:
+                            break
+                if found:
                     matches.append(line)
             return types.SimpleNamespace(returncode=0 if matches else 1,
                                          stdout=('\n'.join(matches) + '\n').encode('ascii'), stderr=b'')
@@ -2132,6 +2152,41 @@ class ClusterRecoveryAPITests(GroupCase):
             'base_dir=/srv/provider; pc.ignore_quorum=TRUE; pc.ignore_sb=FALSE; pc.recovery=TRUE;',
             variable=True)
 
+    def test_restart_continuation_refuses_started_node_install_change_since_review(self):
+        # The started node's SQL read fails during the recollection, so only
+        # its saved record can supply install facts. A record changed since
+        # the review (here: between the first authority check and the
+        # recollection) must refuse the remaining starts.
+        report, review = self._restart_after_first_start()
+        original = cluster_recovery._collect_into
+        def change_since_review(session, workspace, **kwargs):
+            record = self.store.galera_node_effective(self.names[0])
+            record['install'] = dict(record['install'], datadir='/srv/replaced')
+            self.store.galera_node_save(self.names[0], record)
+            return original(session, workspace, **kwargs)
+        message = "%s's installation changed since the review. Nothing was run." % self.names[0]
+        with self.transport(), \
+                mock.patch.object(cluster_recovery, '_collect_into', side_effect=change_since_review), \
+                self.host_run() as runner:
+            with self.assertRaisesRegex(ValueError, re.escape(message)):
+                self.run_review(report, self.names[1], review)
+        runner.assert_not_called()
+
+    def test_restart_continuation_binds_reviewed_install_and_unchanged_proceeds(self):
+        report, review = self._restart_after_first_start()
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        continuation = session.get('restart_continuation')
+        self.assertIsNotNone(continuation)
+        self.assertEqual(set(continuation['reviewed']), set(session['nodes']))
+        for key, snapshot in continuation['reviewed'].items():
+            record = self.store.galera_node_effective(key) or {}
+            self.assertEqual(snapshot['revision'], record.get('revision', 0))
+            self.assertEqual(snapshot['install_hash'], cluster_recovery._hash(record.get('install')))
+        with self.transport(), self.host_run(return_value=dict(
+                exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
+            self.run_review(report, self.names[1], review)
+        runner.assert_called_once()
+
     def test_restart_continuation_tolerates_started_node_login_refusal(self):
         report, review = self._restart_after_first_start()
         # The node this continuation started is expected to run; a refused
@@ -2441,12 +2496,52 @@ class ClusterRecoveryAPITests(GroupCase):
         record = ssh_connections.get(self.store, saved['id'])
         record['host'] = 'DB1.Example'
         path = Path(record['_known_hosts'])
+        # OpenSSH lowercases the host it writes to known_hosts; the saved
+        # connection keeps the casing the user typed.
         path.write_text(path.read_text(encoding='ascii').replace(
-            saved['host'] + ' ', 'DB1.Example '), encoding='ascii')
+            saved['host'] + ' ', 'db1.example '), encoding='ascii')
         explicit = cluster_recovery._host_keys(record)
+        self.assertIn('SHA256:', explicit['fingerprint'])
+        searched = []
+        original = self.local_ssh
+        def capture(argv, *args, **kwargs):
+            if '-F' in argv:
+                searched.append(argv[argv.index('-F') + 1])
+            return original(argv, *args, **kwargs)
         # The fake ssh -G prints the alias in lower case, like OpenSSH.
-        trust = cluster_recovery._transport_trust(record, explicit, ['galera_new_cluster'])
+        with mock.patch.object(connector, '_run_bounded', side_effect=capture):
+            trust = cluster_recovery._transport_trust(record, explicit, ['galera_new_cluster'])
         self.assertEqual(trust['host'], 'DB1.Example')
+        # The audit search uses the lowercase alias, the name ssh accepts.
+        self.assertEqual(searched, ['db1.example'])
+
+    def test_hashed_lowercase_entry_for_a_different_key_is_found_and_refused(self):
+        saved = self.link(self.names[0])
+        record = ssh_connections.get(self.store, saved['id'])
+        record['host'] = 'DB1.Example'
+        path = Path(record['_known_hosts'])
+        path.write_text(path.read_text(encoding='ascii').replace(
+            saved['host'] + ' ', 'db1.example '), encoding='ascii')
+        explicit = cluster_recovery._host_keys(record)
+        # A hand edit of the owner-only file adds a hashed lowercase entry for
+        # a different key, exactly the shape OpenSSH writes for the lowercase
+        # host. ssh accepts it at run time, so the review must find it too.
+        algorithm = b'ssh-ed25519'
+        blob = struct.pack('>I', len(algorithm)) + algorithm + struct.pack('>I', 32) + bytes(reversed(range(32)))
+        salt = bytes(range(20))
+        digest = hmac.new(salt, b'db1.example', hashlib.sha1).digest()
+        hashed = '|1|%s|%s ssh-ed25519 %s\n' % (base64.b64encode(salt).decode('ascii'),
+                                               base64.b64encode(digest).decode('ascii'),
+                                               base64.b64encode(blob).decode('ascii'))
+        with open(path, 'a', encoding='ascii') as output:
+            output.write(hashed)
+        widened = cluster_recovery._host_keys(record)
+        expected = 'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).decode('ascii').rstrip('=')
+        self.assertIn(expected, widened['fingerprint'])
+        self.assertNotEqual(widened['fingerprint'], explicit['fingerprint'])
+        # The added key was not part of this review, so the run refuses.
+        with self.assertRaisesRegex(ValueError, 'unreviewed key'):
+            cluster_recovery._transport_trust(record, explicit, ['galera_new_cluster'])
 
     def test_trust_check_reads_effective_configuration_with_reviewed_command(self):
         report = self.prepare_stopped()
