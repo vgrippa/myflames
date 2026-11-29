@@ -1433,6 +1433,94 @@ class TestGaleraNodeStore(unittest.TestCase):
                 self.store.galera_node_save('p1', self.value(install=install))
             self.assertEqual(self.store.galera_node_get('p1'), saved)
 
+    def test_node_startup_facts_round_trip_with_provenance(self):
+        self.profile()
+        addresses = ('gcomm://db-1', 'gcomm://db-1.example,db_2.example',
+                     'gcomm://192.0.2.1:1,198.51.100.2:65535',
+                     'gcomm://[2001:db8::1],db-2:4567',
+                     'gcomm://[::1]:4567,[::ffff:192.0.2.1]:65535')
+        # True is a valid reported fact even though the planner refuses a
+        # normal start with a persistent bootstrap option.
+        for address in addresses:
+            for new_cluster in (False, True):
+                for source in ('sql', 'user'):
+                    with self.subTest(address=address, new_cluster=new_cluster, source=source):
+                        install = self.installation()
+                        install['config'].update(wsrep_cluster_address=address,
+                                                 wsrep_new_cluster=new_cluster)
+                        provenance = dict(self.value()['install_provenance'])
+                        provenance.update({'config.wsrep_cluster_address': source,
+                                           'config.wsrep_new_cluster': source})
+                        saved = self.store.galera_node_save('p1', self.value(
+                            install=install, install_provenance=provenance))
+                        reopened = WorkspaceStore(self.path).galera_node_effective('p1')
+                        self.assertEqual(reopened, saved)
+                        self.assertEqual(reopened['install'], install)
+                        self.assertEqual(reopened['install_provenance'], provenance)
+                        self.assertIs(reopened['install']['config']['wsrep_new_cluster'], new_cluster)
+
+    def test_node_startup_facts_preserve_null_and_absent_unknowns(self):
+        self.profile()
+        fields = ('wsrep_new_cluster', 'wsrep_cluster_address')
+        for absent in (False, True):
+            with self.subTest(absent=absent):
+                install = self.installation()
+                for field in fields:
+                    if absent:
+                        install['config'].pop(field)
+                    else:
+                        install['config'][field] = None
+                saved = self.store.galera_node_save('p1', self.value(install=install))
+                reopened = WorkspaceStore(self.path).galera_node_effective('p1')
+                self.assertEqual(reopened, saved)
+                self.assertEqual(reopened['install'], install)
+                for field in fields:
+                    if absent:
+                        self.assertNotIn(field, reopened['install']['config'])
+                    else:
+                        self.assertIsNone(reopened['install']['config'][field])
+
+    def test_node_cluster_address_rejects_invalid_peer_lists_atomically(self):
+        profile = self.profile()
+        saved = self.store.galera_node_save('p1', self.value())
+        invalid = ('', 'db-1', 'tcp://db-1', 'GCOMM://db-1', 'gcomm://',
+                   'gcomm://,db-1', 'gcomm://db-1,', 'gcomm://db-1,,db-2',
+                   'gcomm://0.0.0.0', 'gcomm://db-1,0.0.0.0:4567',
+                   'gcomm://[::]', 'gcomm://[0:0:0:0:0:0:0:0]:4567',
+                   'gcomm://*', 'gcomm://0', 'gcomm://999.1.2.3', 'gcomm://192.0.2',
+                   'gcomm://192.000.2.1', 'gcomm://[2001:db8:::1]', 'gcomm://[1:2]',
+                   'gcomm://[::gg]', 'gcomm://[2001:db8::1%eth0]', 'gcomm://2001:db8::1',
+                   'gcomm://db-1:0', 'gcomm://db-1:65536', 'gcomm://db-1:100000',
+                   'gcomm://db-1:-1', 'gcomm://db-1:port', 'gcomm://db-1:',
+                   'gcomm://db-1?pc.wait_prim=no', 'gcomm://db-1?',
+                   'gcomm://user@db-1', 'gcomm://db-1/path', 'gcomm://db-1#fragment',
+                   'gcomm://db-1, db-2', ' gcomm://db-1', 'gcomm://db-1 ',
+                   'gcomm://db-1\t', 'gcomm://db-1\n', 'gcomm://db-1\x00',
+                   'gcomm://' + 'x' * 4089, True, 1, [], {})
+        # Address validation must not stop at an independently unsafe
+        # wsrep_new_cluster value and accidentally accept malformed peers.
+        for new_cluster in (False, True):
+            for address in invalid:
+                with self.subTest(address=address, new_cluster=new_cluster):
+                    install = self.installation()
+                    install['config'].update(wsrep_cluster_address=address,
+                                             wsrep_new_cluster=new_cluster)
+                    with self.assertRaises(ValueError):
+                        self.store.galera_node_save('p1', self.value(install=install))
+                    self.assertEqual(self.store.galera_node_get('p1'), saved)
+                    self.assertEqual(self.store.get('profile', 'p1'), profile)
+
+    def test_node_bootstrap_flag_rejects_non_boolean_values_atomically(self):
+        self.profile()
+        saved = self.store.galera_node_save('p1', self.value())
+        for flag in (0, 1, -1, 0.0, 1.0, 'true', 'false', 'ON', 'OFF', '', [], {}):
+            with self.subTest(flag=flag):
+                install = self.installation()
+                install['config']['wsrep_new_cluster'] = flag
+                with self.assertRaises(ValueError):
+                    self.store.galera_node_save('p1', self.value(install=install))
+                self.assertEqual(self.store.galera_node_get('p1'), saved)
+
     def test_node_provenance_is_bounded_typed_and_credentials_free(self):
         self.profile()
         saved = self.store.galera_node_save('p1', self.value())

@@ -442,9 +442,10 @@ def _transport_trust(record, explicit):
         empty = ('NUL',) if os.name == 'nt' else ('/dev/null',)
         for key in ('userknownhostsfile', 'globalknownhostsfile'):
             values = pinned_config.get(key, [])
-            paths = sftp._paths_of(values[0]) if len(values) == 1 else None
-            pinned_ok = paths == [record['_known_hosts']] or (
-                key == 'globalknownhostsfile' and paths is not None and len(paths) == 1 and paths[0] in empty)
+            pinned_paths = sftp._paths_of(values[0]) if len(values) == 1 else None
+            pinned_ok = pinned_paths == [record['_known_hosts']] or (
+                key == 'globalknownhostsfile' and pinned_paths is not None
+                and len(pinned_paths) == 1 and pinned_paths[0] in empty)
             if not pinned_ok:
                 raise ValueError('SSH did not pin its trusted-key files to the reviewed workspace file. Nothing was run.')
         for key in ('hostkeyalias', 'hostname', 'port', 'user'):
@@ -1143,8 +1144,7 @@ def _collect(payload, workspace):
 def _install_evidence(session, node, facts, workspace):
     if not node['profile_id']:
         raise ValueError('Save a database connection in this group before recording its installation.')
-    install = _galera_installation(facts)
-    if install is None:
+    if not isinstance(facts, dict):
         raise ValueError('Enter the installation facts for this node.')
     record = _node_record(session, node, workspace)
     previous = (record or {}).get('install') or {}
@@ -1153,12 +1153,26 @@ def _install_evidence(session, node, facts, workspace):
         for key in _GALERA_INSTALL_IDENTITY_FIELDS:
             if key in facts and facts[key] != previous.get(key):
                 raise ValueError('The installation identity differs from the last SQL read. Read this node again.')
-    for key in _GALERA_INSTALL_IDENTITY_FIELDS:
-        if key not in install and key in previous:
-            install[key] = previous[key]
+    # Validate after merging so omitted fields keep their values, rather
+    # than receiving the validator's defaults. Config facts merge per setting.
+    merged = copy.deepcopy(previous)
+    for key, value in facts.items():
+        if key == 'config' and isinstance(value, dict):
+            config = dict(merged.get('config') or {})
+            config.update(copy.deepcopy(value))
+            merged['config'] = config
+        else:
+            merged[key] = copy.deepcopy(value)
+    install = _galera_installation(merged)
     value = dict(record or {})
-    provenance = {key: 'user' for key in install if key != 'config'}
-    provenance.update({'config.' + key: 'user' for key in install.get('config') or {}})
+    provenance = dict(previous_provenance)
+    provenance.update({key: 'user' for key in facts if key != 'config'})
+    if 'config' in facts:
+        if facts['config'] is None:
+            provenance = {key: source for key, source in provenance.items() if not key.startswith('config.')}
+            provenance['config'] = 'user'
+        else:
+            provenance.update({'config.' + key: 'user' for key in facts['config']})
     for key in _GALERA_INSTALL_IDENTITY_FIELDS:
         if key in previous and install.get(key) == previous[key] and key in previous_provenance:
             provenance[key] = previous_provenance[key]
@@ -1440,8 +1454,10 @@ def _acknowledge_unknown(session, node, workspace):
     """Explicitly resolve abandoned local claims without asserting remote success.
 
     A live in-process run can never be released. Across processes, allow this
-    only after the runner's ceiling plus a margin, under the same SQLite write
-    lock used by claims. Preserve the command audit with an unknown outcome.
+    only after the recorded spawn plus the runner's ceiling and a margin,
+    under the same SQLite write lock used by claims. Preparation has no hard
+    ceiling, so a missing spawn time cannot safely age out. Preserve the
+    command audit with an unknown outcome.
     """
     with _RUN_LOCK:
         if _run_key(workspace, node) in _RUNS:
@@ -1455,9 +1471,15 @@ def _acknowledge_unknown(session, node, workspace):
                 raise ValueError('This node has no pending host-command audit to acknowledge.')
             now = datetime.datetime.now(datetime.timezone.utc)
             for row in rows:
+                spawned_at = row['target'].get('spawned_at')
+                if spawned_at is None:
+                    raise ValueError('The command has no recorded spawn time. Its pending claim cannot be released safely.')
                 try:
-                    started = datetime.datetime.fromisoformat(row['attempted_at'].replace('Z', '+00:00'))
-                    old_enough = started.utcoffset() is not None and (now - started).total_seconds() > RUN_TIMEOUT + PENDING_MARGIN
+                    created = datetime.datetime.fromisoformat(row['attempted_at'].replace('Z', '+00:00'))
+                    started = datetime.datetime.fromisoformat(spawned_at.replace('Z', '+00:00'))
+                    old_enough = (created.utcoffset() is not None and started.utcoffset() is not None
+                                  and created <= started
+                                  and (now - started).total_seconds() > RUN_TIMEOUT + PENDING_MARGIN)
                 except (TypeError, ValueError, AttributeError, OverflowError):
                     old_enough = False
                 if not old_enough:
@@ -1515,6 +1537,32 @@ def _claim_attempt(audit, session, node, workspace, statement, target, verified)
     finally:
         # Refusals and completion are ordinary audit writes, not new claims.
         audit.store = store
+
+
+def _record_spawn(audit):
+    """Durably date the send boundary without replacing the claim identity.
+
+    A backend can die during preparation or between spawn and this write.
+    Without this timestamp the pending claim stays locked, however old its
+    creation time is. The callback runs after Popen, so dating it here can
+    only extend the minimum wait, never shorten the runner's ceiling.
+    """
+    connection = audit.store._transaction()
+    try:
+        row = connection.execute('SELECT target FROM audit WHERE id = ? AND status = ? AND operation = ?',
+                                 (audit.id, 'pending', OPERATION)).fetchone()
+        if row is None:
+            raise ValueError('The pending host-command audit could not record when SSH started.')
+        target = json.loads(row[0])
+        target['spawned_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        connection.execute('UPDATE audit SET target = ? WHERE id = ?', (json.dumps(target), audit.id))
+        connection.execute('COMMIT')
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute('ROLLBACK')
+        raise
+    finally:
+        connection.close()
 
 
 def _review(payload, workspace):
@@ -1761,6 +1809,7 @@ def _run_locked(payload, workspace, session):
             def on_spawn():
                 nonlocal spawned
                 spawned = True
+                _record_spawn(audit)
 
             result = run_host(row['argv'], ssh, secret, RUN_TIMEOUT, cancel=boundary, cap=1 << 20,
                               host_key_alias=_host_key_alias(ssh), on_spawn=on_spawn)

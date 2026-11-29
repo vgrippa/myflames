@@ -189,7 +189,7 @@ def _galera_path(value, field):
 
 def _galera_installation(value):
     """Only named installation facts, never arbitrary JSON or credentials."""
-    from .galera_recovery import _installation, _unit
+    from .galera_recovery import _config_problem, _installation, _unit
     if value is None:
         return None
     if not isinstance(value, dict) or set(value) - set(_GALERA_INSTALL_FIELDS):
@@ -213,6 +213,13 @@ def _galera_installation(value):
             raise ValueError('%s must be a boolean or null.' % field)
     if config.get('wsrep_cluster_address') is not None:
         _galera_text(config['wsrep_cluster_address'], 'wsrep_cluster_address', 4096)
+        # Validate the address with the planner's peer-list rules. Other
+        # startup facts remain independent: a true bootstrap flag is valid
+        # evidence of an unsafe configuration, which the planner must refuse.
+        problem = _config_problem({'config': {'wsrep_new_cluster': False,
+                                              'wsrep_cluster_address': config['wsrep_cluster_address']}})
+        if problem:
+            raise ValueError(problem)
     if 'defaults_file' in config:
         config['defaults_file'] = _galera_path(config['defaults_file'], 'defaults_file')
     helpers = config.get('systemd_helpers')

@@ -12,6 +12,7 @@ import datetime
 from email.message import Message
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import re
 import shlex
@@ -117,8 +118,9 @@ class ClusterRecoveryAPITests(GroupCase):
                       'stricthostkeychecking': 'true', 'updatehostkeys': 'false',
                       'permitlocalcommand': 'no', 'controlmaster': 'false', 'requesttty': 'no',
                       'forkafterauthentication': 'no', 'sessiontype': 'default', 'stdinnull': 'yes',
-                      'userknownhostsfile': 'none',
-                      'globalknownhostsfile': str(ssh_connections.known_hosts_file(self.store))}
+                      'userknownhostsfile': ' '.join(str(Path.home() / '.ssh' / name)
+                                                    for name in ('known_hosts', 'known_hosts2')),
+                      'globalknownhostsfile': '/etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2'}
             for key in ('hostkeyalias', 'userknownhostsfile', 'globalknownhostsfile'):
                 if key in options:
                     values[key] = (' '.join(shlex.split(options[key]))
@@ -1232,6 +1234,84 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertIn('from the last read at ' + sql_time, ' '.join(node['limits']))
         self.assertNotIn('from the last read at ' + edit_time, ' '.join(node['limits']))
 
+    def test_install_evidence_merges_only_supplied_facts_and_provenance(self):
+        self.link(self.names[0])
+        with self.transport():
+            report = self.collect()
+        original = self.store.galera_node_effective(self.names[0])
+        expected = copy.deepcopy(original['install'])
+        sources = copy.deepcopy(original['install_provenance'])
+        edits = [
+            {'config': {'wsrep_new_cluster': False,
+                        'wsrep_cluster_address': 'gcomm://db-1:4567,[2001:db8::1]:4568'}},
+            {'config': {'defaults_file': '/etc/another.cnf'}},
+            {'os_user': 'otheruser'},
+        ]
+        edit_time = '2026-11-29T04:00:00+00:00'
+        for facts in edits:
+            with self.subTest(facts=facts):
+                unchanged_input = copy.deepcopy(facts)
+                with mock.patch.object(cluster_recovery, '_now', return_value=edit_time):
+                    report = self.evidence(report, self.names[0], 'install', facts=facts)
+                for key, value in facts.items():
+                    if key == 'config':
+                        expected['config'].update(value)
+                        sources.update({'config.' + field: 'user' for field in value})
+                    else:
+                        expected[key] = value
+                        sources[key] = 'user'
+                sources['at'] = edit_time
+                saved = self.store.galera_node_effective(self.names[0])
+                self.assertEqual(saved['install'], expected)
+                self.assertEqual(saved['install_provenance'], sources)
+                self.assertEqual(facts, unchanged_input)
+                node = next(row for row in report['nodes'] if row['profile_id'] == self.names[0])
+                # The 1.0 public shape carries identity in limits and omits
+                # its provenance fields, while the saved record keeps them.
+                public_install = {key: value for key, value in expected.items()
+                                  if key not in ('engine', 'product', 'version')}
+                public_install['provenance'] = {key: value for key, value in sources.items()
+                                               if key not in ('engine', 'product', 'version', 'sql_at')}
+                self.assertEqual(node['install'], public_install)
+                self.assertIsNone(node['evidence']['seqno'])
+        self.assertEqual(saved['install_provenance']['sql_at'], original['install_provenance']['sql_at'])
+
+    def test_install_evidence_explicit_null_clears_only_the_named_facts(self):
+        self.link(self.names[0])
+        with self.transport():
+            report = self.collect()
+        before = self.store.galera_node_effective(self.names[0])
+        report = self.evidence(report, self.names[0], 'install', facts={'config': {'defaults_file': None}})
+        saved = self.store.galera_node_effective(self.names[0])
+        expected = copy.deepcopy(before['install'])
+        expected['config']['defaults_file'] = None
+        self.assertEqual(saved['install'], expected)
+        self.assertEqual(saved['install_provenance']['config.defaults_file'], 'user')
+        for key, source in before['install_provenance'].items():
+            if key not in ('at', 'config.defaults_file'):
+                self.assertEqual(saved['install_provenance'][key], source)
+        self.evidence(report, self.names[0], 'install', facts={'config': None})
+        saved = self.store.galera_node_effective(self.names[0])
+        expected['config'] = None
+        self.assertEqual(saved['install'], expected)
+        self.assertFalse(any(key.startswith('config.') for key in saved['install_provenance']))
+        self.assertEqual(saved['install_provenance']['config'], 'user')
+
+    def test_invalid_install_config_delta_preserves_saved_and_session_evidence(self):
+        report = self.prepare_stopped()
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        before = self.store.galera_node_effective(self.names[0])
+        node_before = copy.deepcopy(session['nodes'][self.names[0]])
+        invalid = ({'wsrep_new_cluster': 'false'}, {'wsrep_new_cluster': 0},
+                   {'wsrep_cluster_address': 'gcomm://'}, {'wsrep_cluster_address': 'gcomm://[::]'},
+                   {'wsrep_cluster_address': 'gcomm://db-1?pc.bootstrap=true'},
+                   {'wsrep_cluster_address': 'gcomm://db-1:65536'}, {1: 'unknown setting'})
+        for config in invalid:
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                self.evidence(report, self.names[0], 'install', facts={'config': config})
+            self.assertEqual(self.store.galera_node_effective(self.names[0]), before)
+            self.assertEqual(session['nodes'][self.names[0]], node_before)
+
     def test_all_down_user_install_identifies_engine_without_claiming_sql_proof(self):
         for name in self.names:
             self.clients.failures[name + '.example'] = connector.ConnectorError('Connection refused')
@@ -2201,7 +2281,12 @@ class ClusterRecoveryAPITests(GroupCase):
         workspace_file = Path(record['_known_hosts'])
         trusted = workspace_file.read_text(encoding='ascii').replace(
             record['host'] + ' ', '[%s]:2222 ' % record['host'])
-        user_file = workspace_file.parent / 'recovery-extra-known-hosts'
+        user_file = Path.home() / '.ssh' / 'known_hosts'
+        user_file.parent.mkdir(parents=True, exist_ok=True)
+        second_user_file = user_file.with_name('known_hosts2')
+        global_file = workspace_file.parent / 'recovery-global-known-hosts'
+        files = {'workspace': workspace_file, 'user': user_file,
+                 'user2': second_user_file, 'global': global_file}
         algorithm = b'ssh-ed25519'
         blob = struct.pack('>I', len(algorithm)) + algorithm + struct.pack('>I', 32) + bytes(reversed(range(32)))
         other = '%s ssh-ed25519 %s\n' % (record['host'], base64.b64encode(blob).decode('ascii'))
@@ -2209,25 +2294,45 @@ class ClusterRecoveryAPITests(GroupCase):
         searched = []
         def configured(argv, *args, **kwargs):
             result = original(argv, *args, **kwargs)
-            if '-G' in argv and not any(arg.startswith('UserKnownHostsFile=') for arg in argv):
-                result.stdout = result.stdout.replace(b'userknownhostsfile none\n',
-                    ('userknownhostsfile %s\n' % shlex.quote(str(user_file))).encode('ascii'))
             if '-F' in argv:
                 searched.append((argv[argv.index('-F') + 1], argv[argv.index('-f') + 1]))
             return result
-        for where in ('workspace', 'user'):
+        for where in files:
             for marker in ('', '@cert-authority ', '@revoked '):
                 with self.subTest(where=where, marker=marker):
-                    workspace_file.write_text(trusted + (marker + other if where == 'workspace' else ''),
-                                              encoding='ascii')
-                    user_file.write_text(marker + other if where == 'user' else '', encoding='ascii')
+                    for name, path in files.items():
+                        path.write_text((trusted if name == 'workspace' else '') +
+                                        (marker + other if where == name else ''), encoding='ascii')
                     explicit = cluster_recovery._host_keys(record)
                     searched[:] = []
-                    with mock.patch.object(connector, '_run_bounded', side_effect=configured):
+                    with mock.patch.object(connector, '_run_bounded', side_effect=configured), \
+                            mock.patch.object(sftp, 'known_hosts_config',
+                                              return_value=([], [str(global_file)])):
                         with self.assertRaises(ValueError):
                             cluster_recovery._transport_trust(record, explicit)
-                    offending = workspace_file if where == 'workspace' else user_file
-                    self.assertIn((record['host'], str(offending)), searched)
+                    self.assertIn((record['host'], str(files[where])), searched)
+
+    def test_real_ssh_options_keep_ambient_trust_files_in_review_snapshot(self):
+        saved = self.link(self.names[0])
+        record = ssh_connections.get(self.store, saved['id'])
+        explicit = cluster_recovery._host_keys(record)
+        trust = cluster_recovery._transport_trust(record, explicit)
+        files = {row['path']: row['sha256'] for row in trust['trust_files']}
+        self.assertEqual(files, {record['_known_hosts']: explicit['file_hash'],
+                                str(Path.home() / '.ssh' / 'known_hosts'): None,
+                                str(Path.home() / '.ssh' / 'known_hosts2'): None})
+        for pinned in (False, True):
+            options = self.ssh_options(record, binary='/synthetic/ssh',
+                                       host_key_alias=record['host'], pin_known_hosts=pinned)
+            config = self.local_ssh(['/synthetic/ssh', '-G'] + options + [record['host']]).stdout.decode('utf-8')
+            if pinned:
+                self.assertIn('userknownhostsfile ' + record['_known_hosts'] + '\n', config)
+                self.assertIn('globalknownhostsfile ' + ('NUL' if os.name == 'nt' else '/dev/null') + '\n',
+                              config)
+            else:
+                defaults = ' '.join(str(Path.home() / '.ssh' / name) for name in ('known_hosts', 'known_hosts2'))
+                self.assertIn('userknownhostsfile ' + defaults + '\n', config)
+                self.assertIn('globalknownhostsfile ' + record['_known_hosts'] + '\n', config)
 
     def test_recovery_transport_requires_exact_reviewed_host_key_alias(self):
         saved = self.link(self.names[0])
@@ -2542,13 +2647,15 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertIs(rows[1]['after']['sudo'], True)
         self.assertNotIn(SECRET, json.dumps(rows))
 
-    def pending_host_claim(self, node, age):
-        """Persist a real pending audit at a controlled age, without a runner."""
-        attempted_at = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)).isoformat()
+    def pending_host_claim(self, node, age, spawn_delay=0):
+        """Persist a real pending audit with controlled creation and spawn ages."""
+        created = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)
+        attempted_at = created.isoformat()
+        spawned_at = (created + datetime.timedelta(seconds=spawn_delay)).isoformat()
         profile = self.store.get('profile', node)
         audit = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui', connection=self.request(profile))
         with mock.patch.object(dbops, '_now', return_value=attempted_at):
-            audit.attempt(['mariadbd --wsrep-recover'], target={'node': node})
+            audit.attempt(['mariadbd --wsrep-recover'], target={'node': node, 'spawned_at': spawned_at})
         return audit.id
 
     def test_old_pending_claim_requires_explicit_unknown_acknowledgement_and_keeps_audit(self):
@@ -2596,6 +2703,94 @@ class ClusterRecoveryAPITests(GroupCase):
             with cluster_recovery._RUN_LOCK:
                 cluster_recovery._RUNS.pop(key, None)
         self.assertEqual(self.store.audit_records(record_id=old)[0]['status'], 'pending')
+
+    def test_pending_claim_ages_from_late_spawn_not_creation(self):
+        report = self.prepare_stopped()
+        interval = cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN
+        claim = self.pending_host_claim(self.names[0], interval + 1, spawn_delay=90)
+        row = self.store.audit_records(record_id=claim)[0]
+        spawned_at = datetime.datetime.fromisoformat(row['target']['spawned_at'])
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        self.assertNotIn(cluster_recovery._run_key(self.workspace, session['nodes'][self.names[0]]),
+                         cluster_recovery._RUNS)
+        # No local runner owns this claim: another backend relies on its
+        # durable spawn time, including the exact timeout-plus-margin boundary.
+        for elapsed in (interval - 1, interval):
+            with self.subTest(elapsed=elapsed), \
+                    mock.patch.object(cluster_recovery.datetime, 'datetime', wraps=datetime.datetime) as clock:
+                clock.now.return_value = spawned_at + datetime.timedelta(seconds=elapsed)
+                with self.assertRaisesRegex(ValueError, 'Wait'):
+                    self.evidence(report, self.names[0], 'outcome_unknown')
+            self.assertEqual(self.store.audit_records(record_id=claim)[0], row)
+        with mock.patch.object(cluster_recovery.datetime, 'datetime', wraps=datetime.datetime) as clock:
+            clock.now.return_value = spawned_at + datetime.timedelta(seconds=interval, microseconds=1)
+            self.evidence(report, self.names[0], 'outcome_unknown')
+        self.assertEqual(self.store.audit_records(record_id=claim)[0]['status'], 'unknown')
+
+    def test_pending_claim_without_valid_spawn_time_never_ages_from_creation(self):
+        report = self.prepare_stopped()
+        claim = self.pending_host_claim(self.names[0], 86400)
+        row = self.store.audit_records(record_id=claim)[0]
+        future = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)).isoformat()
+        earlier = (datetime.datetime.fromisoformat(row['attempted_at']) - datetime.timedelta(seconds=1)).isoformat()
+        for value in (None, '', 'not-a-time', '2026-01-01T00:00:00', future, earlier, 123, {}):
+            with self.subTest(spawned_at=value):
+                target = dict(row['target'], spawned_at=value)
+                if value is None:
+                    target.pop('spawned_at')  # Legacy claim or crash before the callback was persisted.
+                self.assertTrue(self.store.audit_complete(claim, {'target': json.dumps(target)}))
+                with self.assertRaises(ValueError):
+                    self.evidence(report, self.names[0], 'outcome_unknown')
+                self.assertEqual(self.store.audit_records(record_id=claim)[0]['status'], 'pending')
+
+    def test_runner_records_actual_spawn_time_and_preserves_claim_identity(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        creation = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=90)).isoformat()
+        def runner(*args, **kwargs):
+            rows = self.store.audit_records(status='pending')
+            self.assertEqual(len(rows), 1)
+            prior = rows[0]
+            self.assertEqual(prior['attempted_at'], creation)
+            self.assertNotIn('spawned_at', prior['target'])
+            before = datetime.datetime.now(datetime.timezone.utc)
+            kwargs['on_spawn']()
+            after = datetime.datetime.now(datetime.timezone.utc)
+            current = self.store.audit_records(record_id=prior['id'])[0]
+            target = dict(current['target'])
+            spawned_at = datetime.datetime.fromisoformat(target.pop('spawned_at'))
+            self.assertLessEqual(before, spawned_at)
+            self.assertLessEqual(spawned_at, after)
+            self.assertEqual(target, prior['target'])
+            self.assertIn('host_claim', target)
+            self.assertEqual(current['status'], 'pending')
+            self.assertEqual(current['attempted_at'], creation)
+            return dict(exit_code=1, outcome='error', output='', truncated=False, reason=None)
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with mock.patch.object(dbops, '_now', return_value=creation), \
+                    self.host_run(side_effect=runner, spawned=False):
+                result = self.run_review(report, self.names[0], review)
+        row = self.store.audit_records(record_id=result['audit_id'])[0]
+        self.assertIn('spawned_at', row['target'])
+        self.assertEqual(row['status'], 'error')
+
+    def test_spawn_timestamp_write_failure_keeps_outcome_unknown(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        def runner(*args, **kwargs):
+            with mock.patch.object(self.store, '_transaction', side_effect=OSError('audit unavailable')):
+                kwargs['on_spawn']()
+            raise AssertionError('A failed spawn record must stop result handling.')
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with self.host_run(side_effect=runner, spawned=False), \
+                    self.assertRaises(cluster_recovery.RunOutcomeUnknown):
+                self.run_review(report, self.names[0], review)
+        rows = [row for row in self.store.audit_records() if row['operation'] == cluster_recovery.OPERATION]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['status'], 'unknown')
+        self.assertNotIn('spawned_at', rows[0]['target'])
 
     def test_unknown_acknowledgement_is_atomic_when_one_matching_claim_is_too_young(self):
         report = self.prepare_stopped()
@@ -2664,7 +2859,8 @@ class ClusterRecoveryAPITests(GroupCase):
         audit = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui', connection=self.request(self.active))
         with mock.patch.object(dbops, '_now', return_value=attempted_at):
             audit.attempt(['mariadbd --wsrep-recover'], target={
-                'node': 'an-earlier-saved-route', 'gcomm_uuid': node['last_proved_gcomm_uuid']})
+                'node': 'an-earlier-saved-route', 'gcomm_uuid': node['last_proved_gcomm_uuid'],
+                'spawned_at': attempted_at})
         self.evidence(report, self.names[0], 'outcome_unknown')
         row = self.store.audit_records(record_id=audit.id)[0]
         self.assertEqual(row['status'], 'unknown')
