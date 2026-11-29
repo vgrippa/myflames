@@ -560,6 +560,13 @@ export const runClusterRecoveryCommand = (session: string, node: string, rowId: 
     token: string, typed: string, signal?: AbortSignal) =>
   api<RecoveryRunResult>("live/cluster/recovery/run", { session, node, row_id: rowId, token, typed }, signal);
 
+/** Stop a run in flight: the server sets the runner's cancel event. The local
+ * request still answers, and the answer decides the outcome; a true cancel
+ * answer (cancelled false) only means no run was found. */
+export const cancelClusterRecoveryCommand = (session: string, node: string) =>
+  api<{ schema: "galera-recovery-1.0"; session: string; node: string; cancelled: boolean }>(
+    "live/cluster/recovery/cancel", { session, node });
+
 /** The peer rows a member card may show: a proved read of that member. */
 export const peerReadOnNode = (p: ClusterPeer) =>
   (p.outcome === "read" || p.outcome === "skipped_active") && !!p.member_key;

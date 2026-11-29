@@ -1270,6 +1270,46 @@ dialog.cluster-recovery-chooser {
   resize: vertical;
 }
 
+/* The still-off confirmation: the exact quorum-override needs of the server
+ * with the per-node attestation control. */
+.cluster-recovery-stilloff {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-stilloff .hint {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+/* The installation form: one row per labeled field, aligned like the typed
+ * guard in the review sheet. */
+.cluster-recovery-install {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.cluster-recovery-install .cluster-recovery-install-field {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.cluster-recovery-install-field input {
+  font: inherit;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cluster-recovery-access-error {
+  margin: var(--space-2) 0;
+}
+
 .cluster-recovery-command {
   margin-bottom: var(--space-3);
 }

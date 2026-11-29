@@ -9,16 +9,16 @@
 // and changeable in Settings > Clusters. No request leaves this panel before
 // its entry click, and saving node access never opens a connection.
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import type { Connection, Profile } from "./api";
+import { ApiError, type Connection, type Profile } from "./api";
 import {
-  collectClusterRecovery, readClusterRecoveryCommands, reviewClusterRecoveryCommand,
+  cancelClusterRecoveryCommand, collectClusterRecovery, readClusterRecoveryCommands, reviewClusterRecoveryCommand,
   runClusterRecoveryCommand, saveClusterRecoveryNodeAccess, sendClusterRecoveryEvidence,
   type ClusterRecoveryReport, type RecoveryCommandRow, type RecoveryEvidenceKind,
   type RecoveryNode, type RecoveryNodeAccess, type RecoveryReview, type RecoveryRunResult,
 } from "./clusterApi";
 import { Commands } from "./Commands";
 import { Checkbox, Fields, Select, ToolbarButton } from "./kit";
-import { currentUiPreferences, setUiPreference } from "./uiPreferences";
+import { currentUiPreferences, setUiPreference, useUiPreferences } from "./uiPreferences";
 import { sshConnections as listSshConnections, type SshConnection } from "./filesApi";
 
 /** Older than this the collected evidence is stale ("Collect again before acting"). */
@@ -96,7 +96,9 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<RecoveryRunResult | null>(null);
   const [cancelled, setCancelled] = useState(false);
+  const [refused, setRefused] = useState("");
   const runAbort = useRef<AbortController | null>(null);
+  const cancelPosted = useRef(false);
   const dialogRef = useModalDialog();
   useEffect(() => {
     let active = true;
@@ -107,22 +109,35 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
     });
     return () => { active = false; };
   }, [session, node, rowId]);
+  /** Cancel on the server, once per run: the review sheet's Cancel, and the
+   * sheet or panel closing while a run is in flight. */
+  function postCancel() {
+    if (cancelPosted.current) return;
+    cancelPosted.current = true;
+    void cancelClusterRecoveryCommand(session, node).catch(() => {});
+  }
   useEffect(() => () => {
     const controller = runAbort.current;
+    if (!controller) return;
+    postCancel();
     runAbort.current = null;
-    controller?.abort();
+    controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const ready = !!review && typed === review.typed && !running && !result;
   function run() {
     if (!review || running) return;
     const controller = new AbortController();
     runAbort.current = controller;
+    cancelPosted.current = false;
     setRunning(true);
     setCancelled(false);
+    setRefused("");
     runClusterRecoveryCommand(session, node, rowId, review.token, typed, controller.signal).then((outcome) => {
       if (runAbort.current !== controller) return;
       runAbort.current = null;
       setRunning(false);
+      setCancelled(false);
       setResult(outcome);
       onDone(outcome.report);
     }, (e: Error) => {
@@ -130,6 +145,12 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
       runAbort.current = null;
       setRunning(false);
       if (e.name === "AbortError") { setCancelled(true); return; }
+      // An answered HTTP refusal: the server states nothing was run, so it is
+      // never "unknown". Only an unknown outcome or a dropped request is.
+      if (e instanceof ApiError) {
+        setRefused(e.message || "The server refused this command. Nothing was run.");
+        return;
+      }
       setResult({ schema: "galera-recovery-1.0", session, node, row_id: rowId,
         status: "unknown", outcome: "unknown", message: null, audit_id: "", progress_id: "",
         result: { outcome: "unknown", exit_code: null, output: "", truncated: false,
@@ -137,10 +158,9 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
         report: null as unknown as ClusterRecoveryReport });
     });
   }
+  /** The fetch stays: the run's final answer still shows when it arrives. */
   function cancel() {
-    const controller = runAbort.current;
-    runAbort.current = null;
-    controller?.abort();
+    postCancel();
     setRunning(false);
     setCancelled(true);
   }
@@ -171,6 +191,10 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
             )}
             {result.result.truncated && <p className="hint">The output was cut at the limit; the rest was discarded.</p>}
           </div>
+        ) : refused ? (
+          <div className="cluster-recovery-outcome is-error" role="alert">
+            <p className="cluster-recovery-outcome-label">Refused: {refused}</p>
+          </div>
         ) : cancelled ? (
           <p className="cluster-recovery-outcome is-unknown" role="status">
             Cancelled: the command may have run. Collect again to see the node's state.
@@ -189,8 +213,8 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
         )}
       </>}
       <div className="sheet-buttons">
-        <button type="button" className="button" onClick={onClose}>{result || cancelled ? "Close" : "Cancel"}</button>
-        {review && !result && !cancelled && (
+        <button type="button" className="button" onClick={onClose}>{result || cancelled || refused ? "Close" : "Cancel"}</button>
+        {review && !result && !cancelled && !refused && (
           <button type="button" className="button primary" disabled={!ready || running}
             onClick={run}>{running ? "Running…" : "Run over SSH"}</button>
         )}
@@ -199,9 +223,9 @@ function ReviewSheet({ session, node, rowId, onDone, onClose }: {
   );
 }
 
-/** The chooser asked on first use: the host-commands mode, with "Don't ask
- * again" storing the galera_host_commands preference. Without the checkbox the
- * choice applies only until this panel closes. */
+/** The chooser asked on first use: the host-commands mode. Every Apply
+ * stores the galera_host_commands preference; "Don't ask again" only skips
+ * the chooser next time (a per-viewer marker). */
 function ModeChooser({ initial, onChoose, onClose }: {
   initial: "show" | "ssh_after_review";
   onChoose: (mode: "show" | "ssh_after_review", remember: boolean) => void;
@@ -234,6 +258,89 @@ function ModeChooser({ initial, onChoose, onClose }: {
   );
 }
 
+/** The per-node installation form (the install evidence kind): only fields
+ * the server's _galera_installation accepts. Engine and product are asked
+ * only when no SQL facts exist for the node; otherwise they stay the SQL
+ * read's identity and are not offered. Paths are plain text; the server
+ * validates them. */
+function InstallForm({ node, busy, onSend }: {
+  node: RecoveryNode;
+  busy: boolean;
+  onSend: (facts: Record<string, unknown>) => void;
+}) {
+  const base = useId();
+  const install = node.install;
+  const config = install.config || {};
+  const sqlFacts = Object.values(install.provenance || {}).includes("sql");
+  const [kind, setKind] = useState<RecoveryNode["install"]["kind"]>(install.kind);
+  const [unit, setUnit] = useState(install.unit || "");
+  const [osUser, setOsUser] = useState(install.os_user || "");
+  const [datadir, setDatadir] = useState(install.datadir || "");
+  const [stateDir, setStateDir] = useState(install.state_dir || "");
+  const defaultsKnown = Object.prototype.hasOwnProperty.call(config, "defaults_file");
+  const [defaultsChoice, setDefaultsChoice] = useState(defaultsKnown ? (config.defaults_file === null ? "none" : "path") : "unknown");
+  const [defaultsFile, setDefaultsFile] = useState(typeof config.defaults_file === "string" ? config.defaults_file : "");
+  const [identity, setIdentity] = useState("mariadb|galera");
+  const field = `${base}-defaults`;
+  function facts(): Record<string, unknown> {
+    const out: Record<string, unknown> = { kind };
+    if (kind === "systemd") out.unit = unit.trim() || null;
+    out.os_user = osUser.trim() || null;
+    out.datadir = datadir.trim() || null;
+    out.state_dir = stateDir.trim() || null;
+    const startup: Record<string, unknown> = {};
+    if (defaultsChoice === "none") startup.defaults_file = null;
+    else if (defaultsChoice === "path" && defaultsFile.trim()) startup.defaults_file = defaultsFile.trim();
+    out.config = startup;
+    if (!sqlFacts) {
+      const [engine, product] = identity.split("|");
+      out.engine = engine;
+      out.product = product;
+    }
+    return out;
+  }
+  return (
+    <div className="cluster-recovery-install" aria-label={`Installation facts for ${node.name}`}>
+      {sqlFacts
+        ? <p className="hint">Engine and product come from the SQL read; enter the rest.</p>
+        : <Select label="Engine and product" value={identity} onChange={setIdentity}
+            options={[["mariadb|galera", "MariaDB with Galera"], ["mysql|pxc", "MySQL, Percona XtraDB Cluster"], ["mysql|galera", "MySQL with Galera"]]} />}
+      <Select label="How it is installed" value={kind} onChange={(v) => setKind(v as RecoveryNode["install"]["kind"])}
+        options={[["unknown", "Unknown"], ["systemd", "systemd service"], ["mysqld", "Direct server program"]]} />
+      {kind === "systemd" && (
+        <label className="cluster-recovery-install-field">systemd unit
+          <input type="text" value={unit} onChange={(e) => setUnit(e.target.value)}
+            aria-label={`systemd unit for ${node.name}`} autoComplete="off" spellCheck={false} />
+        </label>
+      )}
+      <label className="cluster-recovery-install-field">Operating-system user
+        <input type="text" value={osUser} onChange={(e) => setOsUser(e.target.value)}
+          aria-label={`Operating-system user for ${node.name}`} autoComplete="off" spellCheck={false} />
+      </label>
+      <label className="cluster-recovery-install-field">Data directory
+        <input type="text" value={datadir} onChange={(e) => setDatadir(e.target.value)}
+          aria-label={`Data directory for ${node.name}`} autoComplete="off" spellCheck={false} />
+      </label>
+      <label className="cluster-recovery-install-field">Provider state directory
+        <input type="text" value={stateDir} onChange={(e) => setStateDir(e.target.value)}
+          aria-label={`Provider state directory for ${node.name}`} autoComplete="off" spellCheck={false} />
+      </label>
+      <Select id={field} label="Defaults file" value={defaultsChoice} onChange={setDefaultsChoice}
+        options={[["unknown", "Not verified"], ["none", "Standard defaults (no defaults file)"], ["path", "A defaults file"]]} />
+      {defaultsChoice === "path" && (
+        <label className="cluster-recovery-install-field">Defaults file path
+          <input type="text" value={defaultsFile} onChange={(e) => setDefaultsFile(e.target.value)}
+            aria-label={`Defaults file path for ${node.name}`} autoComplete="off" spellCheck={false} />
+        </label>
+      )}
+      <div className="sheet-buttons">
+        <button type="button" className="button primary" disabled={busy}
+          onClick={() => onSend(facts())}>Save installation facts</button>
+      </div>
+    </div>
+  );
+}
+
 /** The rank verdict as one short phrase. */
 const VERDICT_LABEL: Record<RecoveryNode["verdict"], string> = {
   unknown: "Unknown",
@@ -242,6 +349,13 @@ const VERDICT_LABEL: Record<RecoveryNode["verdict"], string> = {
   most_advanced: "Most advanced",
   behind: "Behind",
 };
+
+/** True when both quorum overrides are known OFF (the still_off evidence, or
+ * the provider read, set them explicitly False). */
+function stillOffConfirmed(node: RecoveryNode): boolean {
+  const config = node.install.config || {};
+  return config["pc.ignore_sb"] === false && config["pc.ignore_quorum"] === false;
+}
 
 export function ClusterRecovery({ connection, groupName, onClose }: {
   connection: Connection;
@@ -273,8 +387,16 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
   const [sessionMode, setSessionMode] = useState<"show" | "ssh_after_review" | null>(null);
   const [busyEvidence, setBusyEvidence] = useState(false);
   const [evidenceError, setEvidenceError] = useState("");
+  const [accessError, setAccessError] = useState("");
+  const [installNode, setInstallNode] = useState<string | null>(null);
   const report = collect.phase === "report" ? collect.report : null;
-  const mode: "show" | "ssh_after_review" = sessionMode || report?.mode || currentUiPreferences().galera_host_commands;
+  // The stored preference (galera_host_commands) decides whether Run buttons
+  // exist; the chooser's session choice only lasts until the panel closes and
+  // is always stored on Apply. useUiPreferences keeps this panel in step when
+  // Settings changes it while the panel is open.
+  const preferences = useUiPreferences();
+  const mode: "show" | "ssh_after_review" = sessionMode || preferences.galera_host_commands;
+  const runMode = preferences.galera_host_commands === "ssh_after_review";
 
   useEffect(() => {
     if (!groupName) return;
@@ -338,9 +460,18 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
   }
   async function saveAccess(node: RecoveryNode, write: { ssh_connection_id: string | null; sftp_state_dir: string | null; sudo: boolean }) {
     if (!node.profile_id) return;
-    const answer = await saveClusterRecoveryNodeAccess(connection, node.profile_id, write);
-    const row = answer.node;
-    setAccessRows((rows) => new Map(rows).set(node.node, { ...row, node: node.node, name: row.name || node.name }));
+    setAccessError("");
+    try {
+      // Exactly the five fields the server accepts: anything else is refused.
+      const answer = await saveClusterRecoveryNodeAccess(connection, node.profile_id, {
+        ssh_connection_id: write.ssh_connection_id, sftp_state_dir: write.sftp_state_dir, sudo: write.sudo,
+      });
+      const row = answer.node;
+      setAccessRows((rows) => new Map(rows).set(node.node, { ...row, node: node.node, name: row.name || node.name }));
+    } catch (e) {
+      // A refused save keeps the server's row (the control reverts to it).
+      setAccessError((e as Error).message || "The node access was not saved.");
+    }
   }
   /** A mode-dependent control: the chooser asks once, then the action runs. */
   function withMode(action: (mode: "show" | "ssh_after_review") => void) {
@@ -427,6 +558,15 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
           <p className="cluster-recovery-verdict">{VERDICT_LABEL[node.verdict]}{node.why ? ` ${node.why}` : ""}</p>
         )}
         {node.needs.map((s, i) => <p key={`need-${i}`} className="cluster-recovery-need">{s}</p>)}
+        {node.running === false && !stillOffConfirmed(node) && (
+          <div className="cluster-recovery-stilloff">
+            {node.needs.filter((s) => /pc\.ignore_(sb|quorum)/.test(s)).map((s, i) => <p key={`stilloff-${i}`} className="hint">{s}</p>)}
+            <button type="button" className="text-button" disabled={busyEvidence}
+              onClick={() => void evidence(node.node, "still_off")}>
+              pc.ignore_sb and pc.ignore_quorum stayed OFF on this node
+            </button>
+          </div>
+        )}
         <div className="cluster-recovery-node-actions">
           {node.ssh === "linked" && (
             <button type="button" className="text-button" disabled={busyEvidence || collect.phase === "collecting"}
@@ -439,6 +579,12 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
           {node.running !== false && (
             <button type="button" className="text-button" disabled={busyEvidence}
               onClick={() => void evidence(node.node, "stopped")}>Mark stopped</button>
+          )}
+          {node.profile_id && (
+            <button type="button" className="text-button" disabled={busyEvidence}
+              onClick={() => setInstallNode(installNode === node.name ? null : node.name)}>
+              Installation…
+            </button>
           )}
           <button type="button" className="text-button" onClick={() => withMode(() => void showCommands(node))}>
             Show commands
@@ -455,6 +601,10 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
               Send
             </button>
           </div>
+        )}
+        {installNode === node.name && (
+          <InstallForm node={node} busy={busyEvidence}
+            onSend={(facts) => { setInstallNode(null); void evidence(node.node, "install", { facts }); }} />
         )}
       </li>
     );
@@ -480,7 +630,7 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
                 <p className="hint">The last line lets myflames check the exit status of what you paste.</p>
               )}
               {!shown && row.runnable_reason && <p className="hint">{row.runnable_reason}</p>}
-              {mode === "ssh_after_review" && (
+              {runMode && (
                 row.runnable
                   ? <button type="button" className="text-button" onClick={() => setReview({ node: commandsNode.key, rowId: row.id })}>Run over SSH…</button>
                   : <DisabledWithReason label="Run over SSH…" reason={row.runnable_reason || "This row cannot run over SSH."} />
@@ -506,6 +656,7 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
   const accessBlock = report ? (
     <section className="cluster-recovery-access" aria-label="Node access">
       <span className="cluster-row-label">Node access</span>
+      {accessError && <p className="hint error cluster-recovery-access-error" role="alert">{accessError}</p>}
       <table>
         <thead>
           <tr><th>Node</th><th>Database connection</th><th>SSH connection</th><th>Path to provider files over SSH</th><th>Use sudo -n</th></tr>
@@ -528,12 +679,16 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
                   <Select id={sshId} label={`SSH connection for ${node.name}`}
                     value={access.ssh_connection_id || ""}
                     options={[["", "Not linked"], ...sshConnections.map((c): [string, string] => [c.id, c.name])]}
-                    onChange={(value) => void saveAccess(node, { ...access, ssh_connection_id: value || null })} />
+                    onChange={(value) => { saveAccess(node, {
+                      ssh_connection_id: value || null, sftp_state_dir: access.sftp_state_dir, sudo: access.sudo,
+                    }); }} />
                 ) : "None in this group"}</td>
                 <td className="cluster-recovery-sftp">{access.sftp_state_dir && access.sftp_state_dir !== stateDir ? access.sftp_state_dir : ""}</td>
                 <td>{node.profile_id ? (
                   <Checkbox id={sudoId} checked={access.sudo}
-                    onChange={(on) => void saveAccess(node, { ...access, sudo: on })}>
+                    onChange={(on) => { saveAccess(node, {
+                      ssh_connection_id: access.ssh_connection_id, sftp_state_dir: access.sftp_state_dir, sudo: on,
+                    }); }}>
                     Use sudo -n
                   </Checkbox>
                 ) : ""}</td>
@@ -602,10 +757,10 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
           onChoose={(chosen, remember) => {
             setChooser(null);
             setSessionMode(chosen);
-            if (remember) {
-              markModeChosen();
-              void setUiPreference("galera_host_commands", chosen).catch(() => {});
-            }
+            // Every choice stores the server preference; "Don't ask again"
+            // only skips the chooser next time (a per-viewer marker).
+            if (remember) markModeChosen();
+            void setUiPreference("galera_host_commands", chosen).catch(() => {});
             chooser.pending(chosen);
           }} />
       )}
