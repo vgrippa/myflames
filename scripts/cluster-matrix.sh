@@ -9,7 +9,7 @@
 # the servers are throwaway and mf_admin has ALL PRIVILEGES.
 #
 # Usage:
-#   scripts/cluster-matrix.sh up [galera|pxc|ic|proxysql|all] [--version V] [--arbitrator] [--segments] [--ssh]
+#   scripts/cluster-matrix.sh up [galera|pxc|ic|proxysql|all] [--version V] [--arbitrator] [--segments] [--ssh] [--ssh-exec]
 #                                                        start, form, seed, wait healthy (idempotent)
 #   scripts/cluster-matrix.sh down [galera|pxc|ic|proxysql|all]  remove containers, data volumes and networks
 #   scripts/cluster-matrix.sh status                     one line per node with its cluster state
@@ -18,6 +18,9 @@
 #   scripts/cluster-matrix.sh env                        print the matrix as JSON
 #   scripts/cluster-matrix.sh fail NAME                  docker stop one node (galera-2, ic-1, proxysql, ...)
 #   scripts/cluster-matrix.sh recover NAME               start the node again and rejoin it
+#   scripts/cluster-matrix.sh exec-up NAME               start the exec container of a STOPPED galera/pxc node
+#                                                        (needs up --ssh-exec; refused while the node runs)
+#   scripts/cluster-matrix.sh exec-down NAME             remove that exec container (the data volume stays)
 #   scripts/cluster-matrix.sh fixtures STATE [CLUSTER...] [--out DIR]
 #                                                        record cluster outputs as JSON fixtures
 #
@@ -36,9 +39,33 @@
 #   --ssh         an sshd sidecar per node (mf-<node>-sshd, host port = node
 #                 port + 10, bound to 127.0.0.1) with the node's data volume
 #                 mounted read-only at /data, key-only login as user mflab with
-#                 a key generated into the isolated home, and a saved SSH
+#                 the lab key (below), and a saved SSH
 #                 connection per node in profiles, so grastate.dat and
-#                 gvwstate.dat are readable over SFTP
+#                 gvwstate.dat are readable over SFTP. The key is always the
+#                 lab's own ($CLUSTER_LAB/home/ssh/cluster-ssh-key): profiles
+#                 --home DIR copies that pair into DIR/ssh (mode 600/644,
+#                 replacing any other key there) and never generates another.
+#   --ssh-exec    for recovery tests on a stopped node: an exec container per
+#                 node (mf-<node>-exec), started only on demand by
+#                 `exec-up NAME` and only while mf-<node> is stopped (exec-up
+#                 refuses a running node: two servers must never share a
+#                 datadir; fail NAME first). It is built locally (mf-<cluster>-
+#                 exec:<version>) from the cluster's own server image, so
+#                 mysqld/mariadbd and the Galera provider are present, plus
+#                 openssh-server. The node's data volume is mounted READ-WRITE
+#                 at /var/lib/mysql (the path the server uses), sshd listens on
+#                 127.0.0.1 at node port + 20 (galera-1 34121, pxc-1 34221),
+#                 key-only login as user mflab with the lab key. mflab has the
+#                 server user's uid and gid (useradd -o), not a sudo rule: the
+#                 datadir files are owned by that uid, so the recovery command
+#                 (mariadbd/mysqld --wsrep-recover --datadir=/var/lib/mysql
+#                 ...) runs as the file owner with no sudo, tty or PATH
+#                 problem, and mflab gets no root. The server binaries are
+#                 linked into /usr/local/bin for non-interactive logins. up
+#                 starts no exec container; recover, up and exec-down remove
+#                 it before a node starts again. profiles saves a connection
+#                 cluster-<node>-exec (starting folder /var/lib/mysql) only for
+#                 a cluster brought up with --ssh-exec.
 #
 # Clusters (everything binds to 127.0.0.1; containers, networks and data
 # volumes are named after the node, e.g. mf-galera-1 and mf-galera-1-data):
@@ -207,7 +234,13 @@ group_image() { case "$1" in proxysql) echo "$PROXYSQL_IMAGE" ;; *) image_of "$1
 data_nodes() { [ -f "$STATE/$1.arbitrator" ] && echo "$1-1 $1-2" || echo "$1-1 $1-2 $1-3"; }
 arb_name() { echo "mf-$1-arb"; }
 sshd_port() { echo $(($(port "$1") + 10)); }
-# ssh_key: the lab's SSH key pair, generated into the isolated home (--ssh).
+exec_port() { echo $(($(port "$1") + 20)); }
+exec_cname() { echo "$(cname "$1")-exec"; }
+# lab_ssh_key: the lab's own SSH key pair (--ssh, --ssh-exec), generated once
+# into the lab home. Every sidecar authorizes this key.
+lab_ssh_key() { echo "$LAB/home/ssh/cluster-ssh-key"; }
+# ssh_key: the key path in the home in use: the lab key itself in the lab home,
+# a copy of it (ensure_ssh_key) in a profiles --home DIR.
 ssh_key() { echo "$MYFLAMES_HOME/ssh/cluster-ssh-key"; }
 # cluster_address CLUSTER: gcomm://<data nodes>[,<arbitrator>] for the current
 # layout. The arbitrator is a lightweight member: it counts in
@@ -222,11 +255,12 @@ cluster_address() {
 gmcast_segment() { case "$(idx "$1")" in 3) echo 1 ;; *) echo 0 ;; esac; }
 # opt_line CLUSTER: the recorded up options as key=value pairs (for env).
 opt_line() {
-  local c="$1" a=0 s=0 k=0
+  local c="$1" a=0 s=0 k=0 x=0
   [ -f "$STATE/$c.arbitrator" ] && a=1
   [ -f "$STATE/$c.segments" ] && s=1
   [ -f "$STATE/$c.ssh" ] && k=1
-  echo "arbitrator=$a segments=$s ssh=$k"
+  [ -f "$STATE/$c.sshexec" ] && x=1
+  echo "arbitrator=$a segments=$s ssh=$k sshexec=$x"
 }
 client() { [ "$(cluster_of "$1")" = galera ] && echo mariadb || echo mysql; }
 is_up() { docker ps --format '{{.Names}}' | grep -Fxq "$(cname "$1")"; }
@@ -429,6 +463,7 @@ run_wsrep_node() {
   c="$(cluster_of "$n")"; cn="$(cname "$n")"; i="$(idx "$n")"
   for o in $(data_nodes "$c"); do [ "$o" = "$n" ] || others="${others:+$others,}$(cname "$o")"; done
   ensure_network "$c"
+  exec_stop "$n"   # --ssh-exec: never two servers on one datadir
   docker rm -f "$cn" > /dev/null 2>&1 || true
   docker volume create "$(volume "$n")" > /dev/null
   log "$n: starting ($mode, $(image_of "$n"))"
@@ -571,15 +606,36 @@ sshd_image() {
   echo "$SSHD_IMAGE"
 }
 
-# ensure_ssh_key: one key pair for the lab, in the isolated home (never the
-# real ~/.ssh), authorized on every sidecar.
+# ensure_ssh_key: one key pair for the lab (the lab home, never the real
+# ~/.ssh), authorized on every sidecar. When the home in use is another one
+# (profiles --home DIR), the lab pair is copied into DIR/ssh (600/644) so its
+# saved SSH connections sign in to the sidecars; a second key is never made.
 ensure_ssh_key() {
-  command -v ssh-keygen > /dev/null || die "ssh-keygen is required for --ssh"
-  [ -f "$(ssh_key)" ] && return 0
-  check_myflames_home
-  mkdir -p "$(dirname "$(ssh_key)")"; chmod 700 "$(dirname "$(ssh_key)")"
-  ssh-keygen -q -t ed25519 -N '' -C "myflames cluster-matrix" -f "$(ssh_key)" || die "ssh-keygen failed"
-  chmod 600 "$(ssh_key)"
+  command -v ssh-keygen > /dev/null || die "ssh-keygen is required for --ssh and --ssh-exec"
+  local lab dst
+  lab="$(lab_ssh_key)"; dst="$(ssh_key)"
+  if [ ! -f "$lab" ]; then
+    if [ -f "$dst" ] && ! [ "$dst" -ef "$lab" ]; then
+      # A lab brought up with MYFLAMES_HOME set elsewhere: that key is the lab's.
+      mkdir -p "$(dirname "$lab")"; chmod 700 "$(dirname "$lab")"
+      cp "$dst" "$lab"; chmod 600 "$lab"
+    else
+      check_myflames_home
+      mkdir -p "$(dirname "$lab")"; chmod 700 "$(dirname "$lab")"
+      ssh-keygen -q -t ed25519 -N '' -C "myflames cluster-matrix" -f "$lab" || die "ssh-keygen failed"
+      chmod 600 "$lab"
+    fi
+  fi
+  [ -f "$lab.pub" ] || { ssh-keygen -y -f "$lab" > "$lab.pub" || die "cannot derive $lab.pub"; }
+  chmod 644 "$lab.pub"
+  if ! [ "$dst" -ef "$lab" ]; then
+    check_myflames_home
+    dst="$(ssh_key)"
+    mkdir -p "$(dirname "$dst")"; chmod 700 "$(dirname "$dst")"
+    if ! cmp -s "$lab" "$dst"; then cp "$lab" "$dst"; fi
+    cp "$lab.pub" "$dst.pub"
+    chmod 600 "$dst"; chmod 644 "$dst.pub"
+  fi
 }
 
 # ssh_up NAME: the sshd sidecar of node NAME, with the node's data volume
@@ -600,7 +656,7 @@ ssh_up() {
   log "$n: starting sshd sidecar $cn (127.0.0.1:$(sshd_port "$n"), /data read-only)"
   docker run -d --name "$cn" --hostname "$cn" --network "$(network "$(cluster_of "$n")")" \
     -p "127.0.0.1:$(sshd_port "$n"):22" -v "$(volume "$n"):/data:ro" \
-    -v "$(ssh_key).pub:/key.pub:ro" --label myflames-cluster="$(cluster_of "$n")" "$img" sh -c '
+    -v "$(lab_ssh_key).pub:/key.pub:ro" --label myflames-cluster="$(cluster_of "$n")" "$img" sh -c '
       ssh-keygen -A > /dev/null
       mkdir -p /home/mflab/.ssh
       cp /key.pub /home/mflab/.ssh/authorized_keys
@@ -616,10 +672,106 @@ ssh_up() {
     ' > /dev/null
 }
 
+# --- exec containers (--ssh-exec) --------------------------------------------
+# exec_image CLUSTER: the cluster's own server image plus openssh-server, and
+# the login user mflab with the SERVER USER'S uid and gid (useradd -o: the
+# number is shared with mysql, so mflab owns the datadir files and runs the
+# recovery command as that owner, no sudo needed). The account is unlocked
+# without a password ("*"), the server binaries are linked into
+# /usr/local/bin (a non-interactive ssh command has a short PATH without
+# /usr/sbin). galera: Ubuntu (apt-get); pxc: UBI (microdnf), like arb_image.
+exec_image() {
+  local c="$1" img tag pkg
+  img="$(wsrep_image "$c")"; tag="mf-$c-exec:$(cluster_version "$c")-1"
+  if docker image inspect "$tag" > /dev/null 2>&1; then echo "$tag"; return 0; fi
+  log "$c: building $tag ($img + openssh-server, user mflab with the mysql uid and gid)"
+  if [ "$c" = galera ]; then
+    pkg='apt-get update && apt-get install -y --no-install-recommends openssh-server && rm -rf /var/lib/apt/lists/*'
+  else
+    pkg='microdnf install -y openssh-server && microdnf clean all'
+  fi
+  printf 'FROM %s\nUSER root\nRUN %s \\\n && useradd -o -u "$(id -u mysql)" -g "$(id -g mysql)" -m -d /home/mflab -s /bin/bash mflab \\\n && sed -i "s/^mflab:!:/mflab:*:/;s/^mflab:!!:/mflab:*:/" /etc/shadow \\\n && for b in mysqld mariadbd mysqld_safe mariadbd-safe; do p="$(command -v "$b" 2>/dev/null || true)"; [ -z "$p" ] || ln -sf "$p" "/usr/local/bin/$b"; done\n' \
+    "$img" "$pkg" \
+    | docker build -q -t "$tag" - > /dev/null 2> "$LOGS/$c-exec-build.log" \
+    || { log "$c: exec image build failed: $(tail -3 "$LOGS/$c-exec-build.log")"; return 1; }
+  echo "$tag"
+}
+
+# exec_ssh PORT COMMAND: key-only login as mflab with the lab key (the known
+# hosts file stays in the isolated home).
+exec_ssh() {
+  ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+      -o UserKnownHostsFile="$(ssh_key).known_hosts" -o ConnectTimeout=5 \
+      -i "$(ssh_key)" -p "$1" mflab@127.0.0.1 "$2" < /dev/null 2> /dev/null
+}
+
+# exec_smoke NODE: sshd answers, the datadir is writable by mflab and the
+# server binary is on its PATH.
+exec_smoke() {
+  exec_ssh "$(exec_port "$1")" 'test -d /var/lib/mysql && test -w /var/lib/mysql && { command -v mariadbd || command -v mysqld; } > /dev/null'
+}
+
+# exec_stop NAME: remove the exec container of node NAME, silent when none.
+exec_stop() {
+  local cn; cn="$(exec_cname "$1")"
+  docker ps -a --format '{{.Names}}' 2> /dev/null | grep -Fxq "$cn" || return 0
+  docker rm -fv "$cn" > /dev/null 2>&1 && log "$1: removed $cn" || true
+}
+
+cmd_exec_up() {
+  local n="$1" c cn img i
+  command -v docker > /dev/null || die "docker is required"
+  valid_node "$n"; c="$(cluster_of "$n")"
+  case "$c" in galera|pxc) ;; *) die "exec-up applies to galera and pxc nodes" ;; esac
+  [ -f "$STATE/$c.sshexec" ] || die "$c was not brought up with --ssh-exec (run: $0 up $c --ssh-exec)"
+  case " $(data_nodes "$c") " in *" $n "*) ;; *) die "$n is not a data node in this layout (--arbitrator)" ;; esac
+  mkdir -p "$STATE" "$LOGS"
+  is_up "$n" && die "$n is running: stop it first ($0 fail $n); the exec container mounts its data volume read-write and two servers must never share a datadir"
+  has_volume "$n" || die "$n has no data volume ($(volume "$n")): bring the cluster up first"
+  cn="$(exec_cname "$n")"
+  if docker ps --format '{{.Names}}' | grep -Fxq "$cn"; then
+    log "$n: $cn already running (127.0.0.1:$(exec_port "$n"))"; return 0
+  fi
+  docker rm -fv "$cn" > /dev/null 2>&1 || true
+  img="$(exec_image "$c")" || die "$c: no exec image"
+  ensure_ssh_key
+  # A new container has new host keys: forget the old ones for this port.
+  [ ! -f "$(ssh_key).known_hosts" ] || ssh-keygen -R "[127.0.0.1]:$(exec_port "$n")" -f "$(ssh_key).known_hosts" > /dev/null 2>&1 || true
+  log "$n: starting $cn (127.0.0.1:$(exec_port "$n"), $(volume "$n") read-write at /var/lib/mysql)"
+  docker run -d --name "$cn" --hostname "$cn" -p "127.0.0.1:$(exec_port "$n"):22" \
+    -v "$(volume "$n"):/var/lib/mysql" -v "$(lab_ssh_key).pub:/key.pub:ro" \
+    --label myflames-cluster="$c" --user root --entrypoint sh "$img" -c '
+      ssh-keygen -A > /dev/null
+      mkdir -p /run/sshd /var/empty/sshd /home/mflab/.ssh
+      cp /key.pub /home/mflab/.ssh/authorized_keys
+      chown -R mflab: /home/mflab/.ssh
+      chmod 700 /home/mflab/.ssh
+      chmod 600 /home/mflab/.ssh/authorized_keys
+      exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o PubkeyAuthentication=yes \
+        -o PermitRootLogin=no -o AllowUsers=mflab -o UsePAM=no
+    ' > /dev/null || die "$n: $cn did not start"
+  for i in $(seq 1 30); do
+    exec_smoke "$n" && { log "$n: $cn ready: ssh -i $(ssh_key) -p $(exec_port "$n") mflab@127.0.0.1 (datadir /var/lib/mysql); stop it with: $0 exec-down $n"; return 0; }
+    sleep 1
+  done
+  log "$cn logs: $(docker logs --tail 5 "$cn" 2>&1 | tr '\n' ' ')"
+  die "$n: $cn did not accept a key login within 30s"
+}
+
+cmd_exec_down() {
+  local n="$1"
+  valid_node "$n"
+  case "$(cluster_of "$n")" in galera|pxc) ;; *) die "exec-down applies to galera and pxc nodes" ;; esac
+  docker ps -a --format '{{.Names}}' | grep -Fxq "$(exec_cname "$n")" || { log "$n: no exec container"; return 0; }
+  exec_stop "$n"
+}
+
 wsrep_up() {
   local c="$1" n running="" boot
   [ "$c" = pxc ] && pxc_certs
   for n in $(data_nodes "$c"); do is_up "$n" && running="$running $n"; done
+  # --ssh-exec: exec containers share the data volumes; none stays beside a start.
+  for n in $(nodes "$c"); do exec_stop "$n"; done
   if [ -z "$running" ]; then
     boot="$(pick_bootstrap "$c")" || die "$c: cannot choose a node to bootstrap from"
     log "$c: no node running; bootstrapping from $boot"
@@ -1235,13 +1387,14 @@ up_groups() {   # up_groups GROUP...: bring the groups up in parallel, counting 
 cmd_up() {
   command -v docker > /dev/null || die "docker is required"
   mkdir -p "$STATE" "$LOGS"; load_creds
-  local version="" arbitrator=0 segments=0 ssh=0 args=""
+  local version="" arbitrator=0 segments=0 ssh=0 sshexec=0 args=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --version) [ "$#" -ge 2 ] || die "--version needs a version"; version="$2"; shift 2 ;;
       --arbitrator) arbitrator=1; shift ;;
       --segments) segments=1; shift ;;
       --ssh) ssh=1; shift ;;
+      --ssh-exec) sshexec=1; shift ;;
       *) args="$args $1"; shift ;;
     esac
   done
@@ -1252,8 +1405,8 @@ cmd_up() {
   # are recorded in the lab state, so a plain up keeps them (down clears).
   local wsrep_sel=""
   for c in $cs; do case "$c" in galera|pxc) wsrep_sel="$wsrep_sel $c" ;; esac; done
-  if [ -n "$version" ] || [ "$arbitrator" = 1 ] || [ "$segments" = 1 ] || [ "$ssh" = 1 ]; then
-    [ -n "$wsrep_sel" ] || die "--version/--arbitrator/--segments/--ssh apply to galera or pxc"
+  if [ -n "$version" ] || [ "$arbitrator" = 1 ] || [ "$segments" = 1 ] || [ "$ssh" = 1 ] || [ "$sshexec" = 1 ]; then
+    [ -n "$wsrep_sel" ] || die "--version/--arbitrator/--segments/--ssh/--ssh-exec apply to galera or pxc"
   fi
   if [ -n "$version" ]; then
     # shellcheck disable=SC2086   # word splitting intended: one cluster per line list
@@ -1274,6 +1427,7 @@ cmd_up() {
     [ "$arbitrator" = 1 ] && touch "$STATE/$c.arbitrator"
     [ "$segments" = 1 ] && touch "$STATE/$c.segments"
     [ "$ssh" = 1 ] && touch "$STATE/$c.ssh"
+    [ "$sshexec" = 1 ] && touch "$STATE/$c.sshexec"
   done
   for c in $cs; do
     image="$(group_image "$c")"
@@ -1298,11 +1452,12 @@ cmd_down() {
       docker rm -fv "$(cname "$n")" > /dev/null 2>&1 && log "removed $(cname "$n")" || true
       docker volume rm "$(volume "$n")" > /dev/null 2>&1 || true
     done
-    # The arbitrator and the sshd sidecars of the Galera and PXC scenarios
+    # The arbitrator, the sshd sidecars and the exec containers of the Galera and PXC scenarios
     # (silent when they never existed).
     if [ "$c" = galera ] || [ "$c" = pxc ]; then
       for n in $(nodes "$c"); do
         docker rm -fv "$(cname "$n")-sshd" > /dev/null 2>&1 && log "removed $(cname "$n")-sshd" || true
+        docker rm -fv "$(exec_cname "$n")" > /dev/null 2>&1 && log "removed $(exec_cname "$n")" || true
       done
       docker rm -fv "$(arb_name "$c")" > /dev/null 2>&1 && log "removed $(arb_name "$c")" || true
     fi
@@ -1340,6 +1495,12 @@ cmd_status() {
       for n in $(data_nodes "$c"); do
         st=down; docker ps --format '{{.Names}}' 2> /dev/null | grep -Fxq "$(cname "$n")-sshd" && st=running
         printf '%-10s %-14s %-8s %-6s %-26s %s\n' "$n-sshd" "$(cname "$n")-sshd" "$st" "$(sshd_port "$n")" sshd "/data read-only (profile cluster-$n-ssh)"
+      done
+    fi
+    if [ -f "$STATE/$c.sshexec" ]; then
+      for n in $(data_nodes "$c"); do
+        st=off; docker ps --format '{{.Names}}' 2> /dev/null | grep -Fxq "$(exec_cname "$n")" && st=running
+        printf '%-10s %-14s %-8s %-6s %-26s %s\n' "$n-exec" "$(exec_cname "$n")" "$st" "$(exec_port "$n")" sshd "/var/lib/mysql read-write, on demand: exec-up $n (profile cluster-$n-exec)"
       done
     fi
   done
@@ -1724,20 +1885,24 @@ PY
   )
 }
 
-# save_ssh_profile NAME NODE: a saved SSH connection (kind ssh_connection) to
-# the node's sshd sidecar, key-only as mflab, with the read-only data volume
-# as the starting folder (--ssh scenario).
+# save_ssh_profile NAME NODE [exec]: a saved SSH connection (kind
+# ssh_connection) to the node's sshd sidecar, key-only as mflab, with the
+# read-only data volume as the starting folder (--ssh scenario); with exec, to
+# the node's exec container (port + 20, starting folder /var/lib/mysql).
 save_ssh_profile() {
+  local port dir
+  if [ "${3:-}" = exec ]; then port="$(exec_port "$2")"; dir=/var/lib/mysql
+  else port="$(sshd_port "$2")"; dir=/data; fi
   ( cd "$MYFLAMES_SRC" && HOME="$MYFLAMES_HOME" MYFLAMES_SECRET_BACKEND=vault PYTHONPATH="$MYFLAMES_SRC" \
-    python3 - "$1" "$(sshd_port "$2")" "$(ssh_key)" <<'PY'
+    python3 - "$1" "$port" "$(ssh_key)" "$dir" <<'PY'
 import sys
 from myflames.workspace_store import WorkspaceStore
 from myflames import ssh_connections
-name, port, key_path = sys.argv[1:4]
+name, port, key_path, remote_dir = sys.argv[1:5]
 store = WorkspaceStore()
 existing = [p for p in store.list('ssh_connection') if p['name'] == name]
 payload = {'name': name, 'host': '127.0.0.1', 'port': int(port), 'user': 'mflab',
-           'auth': 'key', 'key_path': key_path, 'remote_dir': '/data', 'local_dir': ''}
+           'auth': 'key', 'key_path': key_path, 'remote_dir': remote_dir, 'local_dir': ''}
 if existing:
     payload['id'] = existing[0]['id']
 ssh_connections.save(store, {'connection': payload})
@@ -1816,12 +1981,11 @@ cmd_profiles() {
   fi
   # SSH connections (--ssh): one per node of each Galera/PXC cluster that was
   # brought up with --ssh, key-only as mflab, starting folder /data.
-  local ssh_fails=0
+  local ssh_fails=0 n
   for c in galera pxc; do
     [ -f "$STATE/$c.ssh" ] || continue
     selected_lab "$c" || continue
     ensure_ssh_key
-    local n
     for n in $(data_nodes "$c"); do
       if save_ssh_profile "cluster-$n-ssh" "$n"; then
         log "profile cluster-$n-ssh saved (127.0.0.1:$(sshd_port "$n"), user mflab, key $(ssh_key))"
@@ -1837,6 +2001,30 @@ cmd_profiles() {
       else
         log "smoke cluster-$n-ssh: skipped (sidecar down)"
         [ -n "$PROFILES_ONLY" ] && ssh_fails=$((ssh_fails + 1))
+      fi
+    done
+  done
+  # SSH connections to the exec containers (--ssh-exec): saved only for a
+  # cluster brought up with --ssh-exec. The containers exist on demand (exec-up,
+  # node stopped), so a down one is not a failure.
+  for c in galera pxc; do
+    [ -f "$STATE/$c.sshexec" ] || continue
+    selected_lab "$c" || continue
+    ensure_ssh_key
+    for n in $(data_nodes "$c"); do
+      if save_ssh_profile "cluster-$n-exec" "$n" exec; then
+        log "profile cluster-$n-exec saved (127.0.0.1:$(exec_port "$n"), user mflab, key $(ssh_key))"
+      else
+        log "profile cluster-$n-exec NOT saved"; save_fails=$((save_fails + 1))
+      fi
+      if docker ps --format '{{.Names}}' 2> /dev/null | grep -Fxq "$(exec_cname "$n")"; then
+        if exec_smoke "$n"; then
+          log "smoke cluster-$n-exec: pass (key-only login, datadir writable, server binary found)"
+        else
+          log "smoke cluster-$n-exec: FAIL"; ssh_fails=$((ssh_fails + 1))
+        fi
+      else
+        log "smoke cluster-$n-exec: skipped (exec container not running; exec-up $n while the node is stopped)"
       fi
     done
   done
@@ -1906,15 +2094,19 @@ $(profile_rows)
 EOF
   local pxv=""
   is_up proxysql && pxv="$(px_version || true)"
-  local c sshd_rows="" n
+  local c sshd_rows="" exec_rows="" n
   for c in galera pxc; do
-    [ -f "$STATE/$c.ssh" ] || continue
-    for n in $(data_nodes "$c"); do sshd_rows="$sshd_rows$n:$(sshd_port "$n") "; done
+    if [ -f "$STATE/$c.ssh" ]; then
+      for n in $(data_nodes "$c"); do sshd_rows="$sshd_rows$n:$(sshd_port "$n") "; done
+    fi
+    if [ -f "$STATE/$c.sshexec" ]; then
+      for n in $(data_nodes "$c"); do exec_rows="$exec_rows$n:$(exec_port "$n") "; done
+    fi
   done
   ROWS="$rows" HOMEDIR="$MYFLAMES_HOME" CREDS="$CREDS_FILE" STATEDIR="$STATE" PX_VERSION="$pxv" \
   PX_UP="$(is_up proxysql && echo 1 || echo 0)" PX_IMAGE="$PROXYSQL_IMAGE" PX_ADMIN="$PROXYSQL_ADMIN_USER" \
   PX_MONITOR="$PROXYSQL_MONITOR_USER" \
-  GALERA_OPTS="$(opt_line galera)" PXC_OPTS="$(opt_line pxc)" SSHD_ROWS="$sshd_rows" \
+  GALERA_OPTS="$(opt_line galera)" PXC_OPTS="$(opt_line pxc)" SSHD_ROWS="$sshd_rows" EXEC_ROWS="$exec_rows" \
   IMAGES="galera=$(wsrep_image galera) pxc=$(wsrep_image pxc) ic=$IC_IMAGE" python3 - <<'PY'
 import json, os
 images = dict(kv.split("=", 1) for kv in os.environ["IMAGES"].split())
@@ -1922,6 +2114,7 @@ opts = {}
 for cluster, key in (("galera", "GALERA_OPTS"), ("pxc", "PXC_OPTS")):
     opts[cluster] = dict(kv.split("=", 1) for kv in os.environ[key].split()) if os.environ.get(key) else {}
 sshd = dict(kv.split(":", 1) for kv in os.environ.get("SSHD_ROWS", "").split())
+sshexec = dict(kv.split(":", 1) for kv in os.environ.get("EXEC_ROWS", "").split())
 names = {"galera": "mf_galera", "pxc": "mf_pxc", "ic": "mfcluster"}
 out = {"env": {"HOME": os.environ["HOMEDIR"], "MYFLAMES_SECRET_BACKEND": "vault"},
        "credentials_env": os.environ["CREDS"], "clusters": {}}
@@ -1957,10 +2150,17 @@ for line in os.environ["ROWS"].splitlines():
     if node in sshd:
         entry["sshd"] = {"host": "127.0.0.1", "port": int(sshd[node]), "user": "mflab", "auth": "key",
                          "profile": profile + "-ssh", "data": "/data (read-only)"}
+    if node in sshexec:
+        entry["ssh_exec"] = {"host": "127.0.0.1", "port": int(sshexec[node]), "user": "mflab", "auth": "key",
+                             "profile": profile + "-exec", "container": container + "-exec",
+                             "data": "/var/lib/mysql (read-write)", "on_demand": "exec-up while the node is stopped"}
     c["nodes"].append(entry)
 print(json.dumps(out, indent=2))
 PY
 }
+
+# usage: the header up to the Clusters section.
+usage() { sed -n '2,/^# Clusters (/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 main() {
   local cmd="${1:-}"; [ "$#" -gt 0 ] && shift
@@ -1973,9 +2173,11 @@ main() {
     env) cmd_env "$@" ;;
     fail) [ "$#" -eq 1 ] || die "usage: fail NAME"; cmd_fail "$1" ;;
     recover) [ "$#" -eq 1 ] || die "usage: recover NAME"; cmd_recover "$1" ;;
+    exec-up) [ "$#" -eq 1 ] || die "usage: exec-up NAME"; cmd_exec_up "$1" ;;
+    exec-down) [ "$#" -eq 1 ] || die "usage: exec-down NAME"; cmd_exec_down "$1" ;;
     fixtures) cmd_fixtures "$@" ;;
-    --help|-h|help|usage) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//' ;;
-    *) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
+    --help|-h|help|usage) usage ;;
+    *) usage; [ -z "$cmd" ] || exit 2 ;;
   esac
 }
 main "$@"
