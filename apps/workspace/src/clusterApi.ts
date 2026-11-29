@@ -341,31 +341,60 @@ export type ClusterWindowReport = {
 export const readClusterWindow = (connection: Connection, signal?: AbortSignal) =>
   api<ClusterWindowReport>("live/cluster/window", { connection }, signal);
 
-// ---- Recovery advisor (galera-recovery-1.0, built in parallel in the
-// backend; mocked in test/cluster.mjs). Group connections only: the server
-// builds every evidence value from its own reads, so the client sends only
-// ids, pasted text, attestations and install facts it typed.
+// ---- Recovery advisor (galera-recovery-1.0, docs/schemas/galera-recovery-1.0.json,
+// myflames/cluster_recovery.py). Group connections only: the server builds
+// every evidence value from its own reads, so the client sends only ids,
+// pasted text, attestations and install facts it typed. Only collect and the
+// node-access save carry the connection; the session id authorizes every
+// other call, and its node key (never the display name) identifies the node.
 
 /** A node's evidence, all parsed on the server (SQL, SFTP or a paste). */
 export type RecoveryEvidence = {
-  source: string | null;
+  source: "sql" | "grastate" | "recovered" | "pasted" | null;
   state_uuid: string | null;
   /** Decimal text, so values beyond 2^53 compare exactly. */
   seqno: string | null;
+  /** The cluster configuration id of the SQL read, decimal text. */
+  conf_id: string | null;
   safe_to_bootstrap: boolean | null;
   cluster_status: string | null;
-  local_state: string | null;
+  local_state: string | number | null;
   gcomm_uuid: string | null;
-  view: { seq: number | null; members: string[]; my_uuid: string | null } | null;
+  /** The last saved Primary view (gvwstate.dat), with its sequence as text. */
+  view: {
+    my_uuid: string;
+    view_id: { uuid: string; seq: string };
+    bootstrap: boolean;
+    members: { uuid: string; segment: number }[];
+    problems: string[];
+  } | null;
   read_on: string | null;
-  collected_at: string | null;
+  collected_at: string;
+};
+
+/** The node's installation as the server knows it (SQL read or typed facts);
+ * provenance names the source of each fact. */
+export type RecoveryInstall = {
+  kind: "systemd" | "mysqld" | "unknown";
+  unit: string | null;
+  os_user: string | null;
+  datadir: string | null;
+  state_dir: string | null;
+  config?: Record<string, unknown> | null;
+  provenance: Record<string, string>;
 };
 
 /** One node of the inventory: its access, what is known and what is missing. */
 export type RecoveryNode = {
+  /** The session's key for this node; every other recovery request names it. */
+  node: string;
   /** Null for a component member with no saved connection in the group. */
   profile_id: string | null;
   name: string;
+  ssh_connection_id: string | null;
+  sftp_state_dir: string | null;
+  sudo: boolean;
+  revision: number;
   sql: "read" | "failed" | "none";
   sql_reason: string | null;
   ssh: "linked" | "none" | "failed";
@@ -374,10 +403,10 @@ export type RecoveryNode = {
   limits: string[];
   running: boolean | null;
   running_source: "sql" | "attested" | null;
-  evidence: RecoveryEvidence | null;
-  install: Record<string, unknown> | null;
-  verdict: string | null;
-  why: string | null;
+  evidence: RecoveryEvidence;
+  install: RecoveryInstall;
+  verdict: "unknown" | "primary" | "other_history" | "most_advanced" | "behind";
+  why: string;
   needs: string[];
 };
 
@@ -387,9 +416,9 @@ export type RecoveryPlan = {
   /** The node name the plan recommends bootstrapping first. */
   recommended: string | null;
   reasons: string[];
-  requires_ack?: boolean;
+  requires_ack?: "no_separate_bootstrap";
   /** The exact acknowledgement text when requires_ack. */
-  acknowledgement?: string | null;
+  acknowledgement?: string;
 };
 
 /** The recovery session report (galera-recovery-1.0). */
@@ -411,89 +440,125 @@ export type RecoveryEvidenceKind =
   | "grastate_paste" | "gvwstate_paste" | "recovery_paste" | "stopped"
   | "install" | "still_off" | "inventory_complete" | "ack";
 
-/** One node's access row: the link between the group member's saved database
- * connection and its SSH connection, the SFTP state path and the sudo choice.
- * Saving never opens a connection. */
+/** One node's access row (the /node answer's node field): the saved link
+ * between the group member and its SSH connection, the SFTP state path and
+ * the sudo choice. Saving never opens a connection. */
 export type RecoveryNodeAccess = {
+  /** The session node key (the saved member's profile id). */
+  node: string;
   profile_id: string | null;
   name: string;
-  /** Saved database connection name, or "None in this group". */
-  db_connection: string | null;
   ssh_connection_id: string | null;
-  ssh_connection_name: string | null;
-  /** Set when the SSH read uses another path than the server's data dir. */
+  /** Set when the SSH read uses another path than the server's state dir. */
   sftp_state_dir: string | null;
-  /** The provider files' path as the server knows it (SQL or typed). */
-  state_dir: string | null;
   sudo: boolean;
+  revision: number;
+  ssh: "linked" | "none" | "failed";
+  ssh_reason: string | null;
+  limits: string[];
 };
 
 /** One host command row (galera-recovery-1.0 commands answer). */
 export type RecoveryCommandRow = {
   id: string;
   purpose: string;
-  /** The display command. */
-  command: string;
+  /** The display command; null while its gate (the ack) keeps it withheld. */
+  command: string | null;
   argv: string[] | null;
-  sql: string | null;
+  sql: boolean;
+  runs_on: string;
+  writes: boolean;
+  privileged: boolean;
+  needs: string | null;
   runnable: boolean;
   runnable_reason: string | null;
-  /** Runs only after the named row finished. */
-  after?: string | null;
-  requires_ack?: boolean;
-  /** The paste envelope for recovery rows (show mode). */
-  envelope?: string | null;
+  requires_ack?: "no_separate_bootstrap";
+  acknowledgement?: string;
+  requires?: string;
+  after?: string;
+  /** The recover row's one-use attempt and the envelope the paste needs. */
+  attempt_id?: string;
+  paste_envelope?: string;
+};
+
+/** The commands answer for one node. */
+export type RecoveryCommandsResponse = {
+  schema: "galera-recovery-1.0";
+  session: string;
+  node: string;
+  commands: RecoveryCommandRow[];
 };
 
 /** The review sheet's content for one host command (server-issued token). */
 export type RecoveryReview = {
+  schema: "galera-recovery-1.0";
+  session: string;
+  node: string;
+  row_id: string;
   token: string;
-  display: string;
+  command: string;
+  argv: string[];
   /** user@host:port. */
-  target: string;
-  fingerprint: string;
+  ssh_target: string;
+  host_key_fingerprint: string;
   runs_as: string;
   /** The node name to type before running. */
   typed: string;
   warnings: string[];
+  progress_id: string;
 };
 
 /** The outcome of one run over SSH. */
 export type RecoveryRunResult = {
+  schema: "galera-recovery-1.0";
+  session: string;
+  node: string;
+  row_id: string;
+  status: "ok" | "error" | "unknown";
   outcome: "ok" | "error" | "unknown";
-  exit_code: number | null;
-  output: string;
-  truncated: boolean;
-  reason: string | null;
+  message: string | null;
+  audit_id: string;
+  progress_id: string;
+  result: {
+    exit_code: number | null;
+    output: string;
+    truncated: boolean;
+    outcome: "ok" | "error" | "unknown";
+    reason: string | null;
+  };
+  /** The refreshed report after the run. */
   report: ClusterRecoveryReport;
 };
 
 export const collectClusterRecovery = (connection: Connection, session: string | null = null, signal?: AbortSignal) =>
   api<ClusterRecoveryReport>("live/cluster/recovery/collect", { connection, ...(session ? { session } : {}) }, signal);
 
+/** Evidence takes the session's node key, never the display name; only the
+ * paste kinds add text, only install adds facts. */
 export const sendClusterRecoveryEvidence = (
-  connection: Connection, session: string, node: string | null, kind: RecoveryEvidenceKind,
+  session: string, node: string, kind: RecoveryEvidenceKind,
   body?: { text?: string; facts?: Record<string, unknown> }, signal?: AbortSignal,
 ) =>
   api<ClusterRecoveryReport>("live/cluster/recovery/evidence", {
-    connection, session, node, kind, ...(body?.text !== undefined ? { text: body.text } : {}),
+    session, node, kind, ...(body?.text !== undefined ? { text: body.text } : {}),
     ...(body?.facts !== undefined ? { facts: body.facts } : {}) }, signal);
 
-export const readClusterRecoveryCommands = (connection: Connection, session: string, node: string, signal?: AbortSignal) =>
-  api<{ rows: RecoveryCommandRow[] }>("live/cluster/recovery/commands", { connection, session, node }, signal);
+export const readClusterRecoveryCommands = (session: string, node: string, signal?: AbortSignal) =>
+  api<RecoveryCommandsResponse>("live/cluster/recovery/commands", { session, node }, signal);
 
 export const saveClusterRecoveryNodeAccess = (
-  connection: Connection, profileId: string | null,
+  connection: Connection, profileId: string,
   access: { ssh_connection_id: string | null; sftp_state_dir: string | null; sudo: boolean },
 ) =>
-  api<RecoveryNodeAccess>("live/cluster/recovery/node", { connection, profile_id: profileId, ...access });
+  api<{ schema: "galera-recovery-1.0"; node: RecoveryNodeAccess }>("live/cluster/recovery/node",
+    { connection, profile_id: profileId, ...access });
 
-export const reviewClusterRecoveryCommand = (connection: Connection, session: string, node: string, rowId: string) =>
-  api<RecoveryReview>("live/cluster/recovery/review", { connection, session, node, row_id: rowId });
+export const reviewClusterRecoveryCommand = (session: string, node: string, rowId: string) =>
+  api<RecoveryReview>("live/cluster/recovery/review", { session, node, row_id: rowId });
 
-export const runClusterRecoveryCommand = (connection: Connection, session: string, node: string, rowId: string,
+export const runClusterRecoveryCommand = (session: string, node: string, rowId: string,
     token: string, typed: string, signal?: AbortSignal) =>
-  api<RecoveryRunResult>("live/cluster/recovery/run", { connection, session, node, row_id: rowId, token, typed }, signal);
+  api<RecoveryRunResult>("live/cluster/recovery/run", { session, node, row_id: rowId, token, typed }, signal);
 
 /** The peer rows a member card may show: a proved read of that member. */
 export const peerReadOnNode = (p: ClusterPeer) =>

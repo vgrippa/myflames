@@ -1171,6 +1171,13 @@ dialog.cluster-recovery-chooser {
   margin-bottom: var(--space-3);
 }
 
+/* The acknowledgement is a full sentence: it wraps like the system-ack one
+   (ops.css .ops-system-ack) instead of stretching the dialog. */
+.cluster-recovery-ack {
+  align-items: flex-start;
+  white-space: normal;
+}
+
 .cluster-recovery-lead {
   font-weight: 500;
   margin: var(--space-2) 0;

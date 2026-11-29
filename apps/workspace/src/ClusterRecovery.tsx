@@ -3,12 +3,11 @@
 // every node's evidence (SQL on running nodes, grastate.dat and gvwstate.dat
 // over SFTP on stopped ones) and ranks them; the client sends only ids,
 // pasted text, attestations and install facts it typed (galera-recovery-1.0,
-// mocked in test/cluster.mjs while the backend endpoint is written in
-// parallel). Host commands are shown (default) or run over SSH after a typed
-// review; the mode is the galera_host_commands preference, asked once with
-// "Don't ask again" and changeable in Settings > Clusters. No request leaves
-// this panel before its entry click, and saving node access never opens a
-// connection.
+// docs/schemas/galera-recovery-1.0.json, myflames/cluster_recovery.py). Host
+// commands are shown (default) or run over SSH after a typed review; the mode
+// is the galera_host_commands preference, asked once with "Don't ask again"
+// and changeable in Settings > Clusters. No request leaves this panel before
+// its entry click, and saving node access never opens a connection.
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Connection, Profile } from "./api";
 import {
@@ -43,10 +42,10 @@ function useModalDialog() {
   return ref;
 }
 
-/** The client-side marker for "Don't ask again" (the preference itself holds
- * the mode; this only records that the chooser was answered). localStorage is
- * per launch in the desktop renderer, so the chooser can reappear after a
- * restart; the stored preference still carries the mode. */
+/** The per-viewer marker for "Don't ask again", a convenience only: the mode
+ * itself is the server's galera_host_commands preference (the report's mode
+ * field), and the chooser reappears wherever the marker is missing (the
+ * desktop renderer's storage is per launch). */
 const MODE_CHOSEN_KEY = "myflames.cluster.hostCommandsChosen";
 function modeChosen(): boolean {
   if (currentUiPreferences().galera_host_commands === "ssh_after_review") return true;
@@ -82,9 +81,9 @@ function DisabledWithReason({ label, reason }: { label: string; reason: string }
  * fingerprint and runs-as from the server, its warnings, and the typed guard
  * (the node name) before Run. The run shows progress and Cancel, then the
  * capped output and the outcome; "unknown: it may have run" is said plainly. */
-function ReviewSheet({ connection, session, node, rowId, onDone, onClose }: {
-  connection: Connection;
+function ReviewSheet({ session, node, rowId, onDone, onClose }: {
   session: string;
+  /** The session's node key (the typed guard expects its display name). */
   node: string;
   rowId: string;
   /** The run answered with the refreshed report. */
@@ -101,13 +100,13 @@ function ReviewSheet({ connection, session, node, rowId, onDone, onClose }: {
   const dialogRef = useModalDialog();
   useEffect(() => {
     let active = true;
-    reviewClusterRecoveryCommand(connection, session, node, rowId).then((r) => {
+    reviewClusterRecoveryCommand(session, node, rowId).then((r) => {
       if (active) setReview(r);
     }, (e: Error) => {
       if (active) setError(e.message || "The review could not be prepared.");
     });
     return () => { active = false; };
-  }, [connection, session, node, rowId]);
+  }, [session, node, rowId]);
   useEffect(() => () => {
     const controller = runAbort.current;
     runAbort.current = null;
@@ -120,7 +119,7 @@ function ReviewSheet({ connection, session, node, rowId, onDone, onClose }: {
     runAbort.current = controller;
     setRunning(true);
     setCancelled(false);
-    runClusterRecoveryCommand(connection, session, node, rowId, review.token, typed, controller.signal).then((outcome) => {
+    runClusterRecoveryCommand(session, node, rowId, review.token, typed, controller.signal).then((outcome) => {
       if (runAbort.current !== controller) return;
       runAbort.current = null;
       setRunning(false);
@@ -131,8 +130,11 @@ function ReviewSheet({ connection, session, node, rowId, onDone, onClose }: {
       runAbort.current = null;
       setRunning(false);
       if (e.name === "AbortError") { setCancelled(true); return; }
-      setResult({ outcome: "unknown", exit_code: null, output: "", truncated: false,
-        reason: e.message || "The answer did not arrive.", report: null as unknown as ClusterRecoveryReport });
+      setResult({ schema: "galera-recovery-1.0", session, node, row_id: rowId,
+        status: "unknown", outcome: "unknown", message: null, audit_id: "", progress_id: "",
+        result: { outcome: "unknown", exit_code: null, output: "", truncated: false,
+          reason: e.message || "The answer did not arrive." },
+        report: null as unknown as ClusterRecoveryReport });
     });
   }
   function cancel() {
@@ -144,30 +146,30 @@ function ReviewSheet({ connection, session, node, rowId, onDone, onClose }: {
   }
   return (
     <dialog ref={dialogRef} className="cluster-recovery-review" role="dialog" aria-modal="true"
-      aria-label={`Review the command for ${node}`}
+      aria-label={`Review the command for ${review?.typed || node}`}
       onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <span className="eyebrow">Run over SSH on {node}</span>
+      <span className="eyebrow">Run over SSH on {review?.typed || node}</span>
       {error && <p className="hint error" role="alert">{error}</p>}
       {!review && !error && <p className="cluster-recovery-status" role="status">Preparing the review…</p>}
       {review && <>
-        <Commands text={review.display} label={`Command for ${node}`} />
+        <Commands text={review.command} label={`Command for ${review.typed}`} />
         <Fields rows={[
-          ["Target", review.target],
-          ["Host key fingerprint", <code className="ops-wrap">{review.fingerprint}</code>],
+          ["Target", review.ssh_target],
+          ["Host key fingerprint", <code className="ops-wrap">{review.host_key_fingerprint}</code>],
           ["Runs as", review.runs_as],
         ]} />
         {review.warnings.map((w, i) => <p key={i} className="hint cluster-recovery-warning">{w}</p>)}
         {result ? (
           <div className={`cluster-recovery-outcome is-${result.outcome}`} role="status">
             <p className="cluster-recovery-outcome-label">
-              {result.outcome === "ok" ? `Done (exit ${result.exit_code ?? 0}).`
-                : result.outcome === "error" ? `Failed${typeof result.exit_code === "number" ? ` (exit ${result.exit_code})` : ""}.${result.reason ? ` ${result.reason}` : ""}`
-                : `Unknown: it may have run.${result.reason ? ` ${result.reason}` : ""}`}
+              {result.outcome === "ok" ? `Done (exit ${result.result.exit_code ?? 0}).`
+                : result.outcome === "error" ? `Failed${typeof result.result.exit_code === "number" ? ` (exit ${result.result.exit_code})` : ""}.${result.result.reason ? ` ${result.result.reason}` : ""}`
+                : `Unknown: it may have run.${result.result.reason ? ` ${result.result.reason}` : ""}`}
             </p>
-            {result.output && (
-              <pre className="ops-pre cluster-recovery-output" tabIndex={0} aria-label="Command output"><code>{result.output}</code></pre>
+            {result.result.output && (
+              <pre className="ops-pre cluster-recovery-output" tabIndex={0} aria-label="Command output"><code>{result.result.output}</code></pre>
             )}
-            {result.truncated && <p className="hint">The output was cut at the limit; the rest was discarded.</p>}
+            {result.result.truncated && <p className="hint">The output was cut at the limit; the rest was discarded.</p>}
           </div>
         ) : cancelled ? (
           <p className="cluster-recovery-outcome is-unknown" role="status">
@@ -175,7 +177,7 @@ function ReviewSheet({ connection, session, node, rowId, onDone, onClose }: {
           </p>
         ) : running ? (
           <p className="cluster-recovery-status" role="status">
-            <span className="cluster-window-busy" aria-hidden="true" />Running over SSH on {node}…
+            <span className="cluster-window-busy" aria-hidden="true" />Running over SSH on {review.typed}…
             <button type="button" className="text-button" onClick={cancel}>Cancel</button>
           </p>
         ) : (
@@ -232,6 +234,15 @@ function ModeChooser({ initial, onChoose, onClose }: {
   );
 }
 
+/** The rank verdict as one short phrase. */
+const VERDICT_LABEL: Record<RecoveryNode["verdict"], string> = {
+  unknown: "Unknown",
+  primary: "In the Primary component",
+  other_history: "Another history",
+  most_advanced: "Most advanced",
+  behind: "Behind",
+};
+
 export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
   connection: Connection;
   /** The active connection group ("" outside one: the panel says why). */
@@ -252,7 +263,7 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
   const [pasteNode, setPasteNode] = useState<string | null>(null);
   const [pasteKind, setPasteKind] = useState<RecoveryEvidenceKind>("grastate_paste");
   const [pasteText, setPasteText] = useState("");
-  const [commandsNode, setCommandsNode] = useState<string | null>(null);
+  const [commandsNode, setCommandsNode] = useState<{ key: string; name: string } | null>(null);
   const [commandRows, setCommandRows] = useState<RecoveryCommandRow[]>([]);
   const [commandsError, setCommandsError] = useState("");
   const [review, setReview] = useState<{ node: string; rowId: string } | null>(null);
@@ -300,11 +311,11 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
     controller?.abort();
     setCollect({ phase: "intro" });
   }
-  async function evidence(node: string | null, kind: RecoveryEvidenceKind, body?: { text?: string; facts?: Record<string, unknown> }) {
+  async function evidence(node: string, kind: RecoveryEvidenceKind, body?: { text?: string; facts?: Record<string, unknown> }) {
     if (!report || busyEvidence) return;
     setBusyEvidence(true);
     try {
-      adopt(await sendClusterRecoveryEvidence(connection, report.session, node, kind, body));
+      adopt(await sendClusterRecoveryEvidence(report.session, node, kind, body));
     } catch {
       /* The panel keeps the last report; a failed send is visible in the status. */
     } finally {
@@ -312,28 +323,29 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
     }
   }
   function accessOf(node: RecoveryNode): RecoveryNodeAccess {
-    return accessRows.get(node.name) || {
-      profile_id: node.profile_id, name: node.name,
-      db_connection: node.profile_id ? profiles?.find((p) => p.id === node.profile_id)?.name || node.name : null,
-      ssh_connection_id: null, ssh_connection_name: null, sftp_state_dir: null, state_dir: null, sudo: false,
+    return accessRows.get(node.node) || {
+      node: node.node, profile_id: node.profile_id, name: node.name,
+      ssh_connection_id: node.ssh_connection_id, sftp_state_dir: node.sftp_state_dir, sudo: node.sudo,
+      revision: node.revision, ssh: node.ssh, ssh_reason: node.ssh_reason, limits: node.limits,
     };
   }
   async function saveAccess(node: RecoveryNode, write: { ssh_connection_id: string | null; sftp_state_dir: string | null; sudo: boolean }) {
     if (!node.profile_id) return;
-    const row = await saveClusterRecoveryNodeAccess(connection, node.profile_id, write);
-    setAccessRows((rows) => new Map(rows).set(node.name, { ...row, name: row.name || node.name, profile_id: row.profile_id ?? node.profile_id }));
+    const answer = await saveClusterRecoveryNodeAccess(connection, node.profile_id, write);
+    const row = answer.node;
+    setAccessRows((rows) => new Map(rows).set(node.node, { ...row, node: node.node, name: row.name || node.name }));
   }
   /** A mode-dependent control: the chooser asks once, then the action runs. */
   function withMode(action: (mode: "show" | "ssh_after_review") => void) {
     if (modeChosen() || sessionMode) { action(mode); return; }
     setChooser({ pending: (chosen) => action(chosen) });
   }
-  async function showCommands(node: string) {
+  async function showCommands(node: RecoveryNode) {
     if (!report) return;
-    setCommandsNode(node);
+    setCommandsNode({ key: node.node, name: node.name });
     setCommandsError("");
     try {
-      setCommandRows((await readClusterRecoveryCommands(connection, report.session, node)).rows || []);
+      setCommandRows((await readClusterRecoveryCommands(report.session, node.node)).commands || []);
     } catch (e) {
       setCommandRows([]);
       setCommandsError((e as Error).message || "The commands could not be read.");
@@ -345,6 +357,9 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
   const plan = report?.plan || null;
   const recommendedNode = plan?.recommended ? report?.nodes.find((n) => n.name === plan.recommended) : null;
   const recommendedSeqno = recommendedNode?.evidence?.seqno || null;
+  // Session-wide evidence (the inventory statement, the acknowledgement) names
+  // any node of the session; the server re-checks that node's record.
+  const firstNodeKey = report?.nodes[0]?.node || "";
 
   let decisionBlock: ReactNode = null;
   if (plan?.decision === "refuse") {
@@ -362,7 +377,7 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
         </p>
         {plan.requires_ack && !!plan.acknowledgement && (
           <Checkbox className="cluster-recovery-ack" checked={!!report?.acknowledged} disabled={busyEvidence || !!report?.acknowledged}
-            onChange={(on) => { if (on) void evidence(null, "ack"); }}>
+            onChange={(on) => { if (on && firstNodeKey) void evidence(firstNodeKey, "ack"); }}>
             {plan.acknowledgement}
           </Checkbox>
         )}
@@ -380,10 +395,10 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
   const nodeRows = (report?.nodes || []).map((node) => {
     const access = accessOf(node);
     const sshName = access.ssh_connection_id
-      ? sshConnections.find((c) => c.id === access.ssh_connection_id)?.name || access.ssh_connection_name || "Linked"
+      ? sshConnections.find((c) => c.id === access.ssh_connection_id)?.name || "Linked"
       : null;
     return (
-      <li key={node.name} className="cluster-recovery-node" data-node={node.name}>
+      <li key={node.node} className="cluster-recovery-node" data-node={node.name}>
         <div className="cluster-recovery-node-head">
           <span className="cluster-recovery-node-name">{node.name}</span>
           <span className="cluster-recovery-node-access">
@@ -399,7 +414,9 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
         {node.evidence?.seqno && (
           <p className="cluster-recovery-position">seqno {node.evidence.seqno}{node.evidence.state_uuid ? ` · ${node.evidence.state_uuid}` : ""}</p>
         )}
-        {node.verdict && <p className="cluster-recovery-verdict">{node.verdict}{node.why ? ` ${node.why}` : ""}</p>}
+        {(node.verdict !== "unknown" || node.why) && (
+          <p className="cluster-recovery-verdict">{VERDICT_LABEL[node.verdict]}{node.why ? ` ${node.why}` : ""}</p>
+        )}
         {node.needs.map((s, i) => <p key={`need-${i}`} className="cluster-recovery-need">{s}</p>)}
         <div className="cluster-recovery-node-actions">
           {node.ssh === "linked" && (
@@ -412,9 +429,9 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
           </button>
           {node.running !== false && (
             <button type="button" className="text-button" disabled={busyEvidence}
-              onClick={() => void evidence(node.name, "stopped")}>Mark stopped</button>
+              onClick={() => void evidence(node.node, "stopped")}>Mark stopped</button>
           )}
-          <button type="button" className="text-button" onClick={() => withMode(() => void showCommands(node.name))}>
+          <button type="button" className="text-button" onClick={() => withMode(() => void showCommands(node))}>
             Show commands
           </button>
         </div>
@@ -425,7 +442,7 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
             <textarea value={pasteText} onChange={(e) => setPasteText(e.target.value)} rows={6}
               aria-label={`Pasted evidence for ${node.name}`} spellCheck={false} />
             <button type="button" className="button" disabled={!pasteText.trim() || busyEvidence}
-              onClick={() => { setPasteNode(null); void evidence(node.name, pasteKind, { text: pasteText }); }}>
+              onClick={() => { setPasteNode(null); void evidence(node.node, pasteKind, { text: pasteText }); }}>
               Send
             </button>
           </div>
@@ -435,31 +452,41 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
   });
 
   const commandsBlock = commandsNode && report ? (
-    <section className="cluster-recovery-commands" aria-label={`Commands for ${commandsNode}`}>
-      <span className="cluster-row-label">Commands · {commandsNode}</span>
+    <section className="cluster-recovery-commands" aria-label={`Commands for ${commandsNode.name}`}>
+      <span className="cluster-row-label">Commands · {commandsNode.name}</span>
       {commandsError && <p className="hint error" role="alert">{commandsError}</p>}
       {!commandsError && commandRows.length === 0 && <p className="hint">No commands for this node.</p>}
       <ul>
-        {commandRows.map((row) => (
-          <li key={row.id} className="cluster-recovery-command">
-            <p className="cluster-recovery-purpose">{row.purpose}{row.after ? ` (after ${row.after})` : ""}</p>
-            <Commands text={row.command} label={row.purpose} />
-            {row.envelope && <Commands text={row.envelope} label={`Paste envelope for ${row.purpose}`} />}
-            {mode === "ssh_after_review" && (
-              row.runnable
-                ? <button type="button" className="text-button" onClick={() => setReview({ node: commandsNode, rowId: row.id })}>Run over SSH…</button>
-                : <DisabledWithReason label="Run over SSH…" reason={row.runnable_reason || "This row cannot run over SSH."} />
-            )}
-          </li>
-        ))}
+        {commandRows.map((row) => {
+          // In Show commands mode a recover row lists only its paste envelope
+          // (the one the paste needs); the bare command appears only in the
+          // run review sheet.
+          const envelope = mode === "show" ? row.paste_envelope : undefined;
+          const shown = envelope || row.command;
+          return (
+            <li key={row.id} className="cluster-recovery-command">
+              <p className="cluster-recovery-purpose">{row.purpose}{row.after ? ` (after ${row.after})` : ""}</p>
+              {shown && <Commands text={shown} label={row.purpose} />}
+              {envelope && (
+                <p className="hint">The last line lets myflames check the exit status of what you paste.</p>
+              )}
+              {!shown && row.runnable_reason && <p className="hint">{row.runnable_reason}</p>}
+              {mode === "ssh_after_review" && (
+                row.runnable
+                  ? <button type="button" className="text-button" onClick={() => setReview({ node: commandsNode.key, rowId: row.id })}>Run over SSH…</button>
+                  : <DisabledWithReason label="Run over SSH…" reason={row.runnable_reason || "This row cannot run over SSH."} />
+              )}
+            </li>
+          );
+        })}
       </ul>
-      {commandRows.some((r) => r.envelope) && (
+      {commandRows.some((r) => r.paste_envelope) && (
         <div className="cluster-recovery-paste">
           <p className="hint">Paste the output back with its envelope line.</p>
           <textarea value={pasteText} onChange={(e) => setPasteText(e.target.value)} rows={6}
-            aria-label={`Pasted recovery output for ${commandsNode}`} spellCheck={false} />
+            aria-label={`Pasted recovery output for ${commandsNode.name}`} spellCheck={false} />
           <button type="button" className="button" disabled={!pasteText.trim() || busyEvidence}
-            onClick={() => void evidence(commandsNode, "recovery_paste", { text: pasteText })}>
+            onClick={() => void evidence(commandsNode.key, "recovery_paste", { text: pasteText })}>
             Send pasted output
           </button>
         </div>
@@ -479,17 +506,19 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
             const access = accessOf(node);
             const sshId = `${base}-ssh-${node.name}`;
             const sudoId = `${base}-sudo-${node.name}`;
+            const stateDir = typeof node.install?.state_dir === "string" ? node.install.state_dir : null;
+            const dbName = node.profile_id ? profiles?.find((p) => p.id === node.profile_id)?.name || node.name : null;
             return (
-              <tr key={node.name} data-node={node.name}>
+              <tr key={node.node} data-node={node.name}>
                 <th scope="row">{node.name}</th>
-                <td>{access.db_connection || "None in this group"}</td>
+                <td>{dbName || "None in this group"}</td>
                 <td>{node.profile_id ? (
                   <Select id={sshId} label={`SSH connection for ${node.name}`}
                     value={access.ssh_connection_id || ""}
                     options={[["", "Not linked"], ...sshConnections.map((c): [string, string] => [c.id, c.name])]}
                     onChange={(value) => void saveAccess(node, { ...access, ssh_connection_id: value || null })} />
                 ) : "None in this group"}</td>
-                <td className="cluster-recovery-sftp">{access.sftp_state_dir && access.sftp_state_dir !== access.state_dir ? access.sftp_state_dir : ""}</td>
+                <td className="cluster-recovery-sftp">{access.sftp_state_dir && access.sftp_state_dir !== stateDir ? access.sftp_state_dir : ""}</td>
                 <td>{node.profile_id ? (
                   <Checkbox id={sudoId} checked={access.sudo}
                     onChange={(on) => void saveAccess(node, { ...access, sudo: on })}>
@@ -539,7 +568,7 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
               </div>
             )}
             <Checkbox className="cluster-recovery-inventory" checked={report.inventory_complete} disabled={busyEvidence}
-              onChange={(on) => void evidence(null, "inventory_complete", { facts: { complete: on } })}>
+              onChange={(on) => { if (on && firstNodeKey) void evidence(firstNodeKey, "inventory_complete"); }}>
               These are all the nodes of this cluster
             </Checkbox>
             {decisionBlock}
@@ -568,7 +597,7 @@ export function ClusterRecovery({ connection, groupName, profiles, onClose }: {
           }} />
       )}
       {review && report && (
-        <ReviewSheet connection={connection} session={report.session} node={review.node} rowId={review.rowId}
+        <ReviewSheet session={report.session} node={review.node} rowId={review.rowId}
           onClose={() => setReview(null)} onDone={(next) => adopt(next)} />
       )}
     </dialog>
