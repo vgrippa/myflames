@@ -36,10 +36,15 @@ from unittest import mock
 from _client_tools_fixture import private_client_dir
 
 from myflames import dbops, editor_session as ed
-from myflames.workspace_store import WorkspaceStore
+from myflames.workspace_store import WorkspaceStore, validate_session_state
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "editor"
 FAKE = Path(__file__).resolve().parent / "_fake_mysql_client.py"
+
+
+def _budget(seconds):
+    """Scale absolute timing bounds for older, slower CI interpreters."""
+    return seconds * (3 if sys.version_info < (3, 11) else 1)
 
 
 def packet_client(source):
@@ -1708,6 +1713,142 @@ class RedactionPersistenceTests(unittest.TestCase):
         self.assert_stored_sql("near 'SET GLOBAL wsrep_sst_auth = 'echo-secret'' at line 1",
                                secrets=('echo-secret',))
 
+    def test_comment_between_credential_tokens_never_persists_the_secret(self):
+        secret = 'Zk9SecretOne'
+        cases = (
+            "CREATE USER 'app'@'%%'\n  IDENTIFIED WITH caching_sha2_password  -- default on 8.x\n  BY '%s';",
+            "ALTER USER 'app'@'%%' IDENTIFIED BY  -- new password, ticket OPS-123\n  '%s';",
+            "ALTER USER 'app'@'%%' IDENTIFIED BY /* rotated */ '%s'",
+            "CHANGE REPLICATION SOURCE TO\n  SOURCE_HOST = 'db1',\n  SOURCE_PASSWORD = /* repl */ '%s',\n  SOURCE_SSL = 1",
+            "CHANGE MASTER TO MASTER_HOST='db1',\n  MASTER_PASSWORD= -- repl account\n  '%s'",
+            "SET PASSWORD FOR 'app'@'%%' = /* new */ '%s'",
+            "CREATE USER u IDENTIFIED /*!80000 WITH caching_sha2_password */ BY '%s'",
+            "ALTER USER u IDENTIFIED BY 'n3w' REPLACE /* old */ '%s'",
+        )
+        for template in cases:
+            sql = template % secret
+            with self.subTest(sql=sql):
+                self.assert_stored_sql(sql, secrets=(secret,))
+
+    def test_failed_credential_statement_stores_no_server_echo_text(self):
+        # E1: the server's syntax-error echo can quote the credential in any
+        # lc_messages language. The audit record keeps the error code prefix
+        # plus a fixed sentence, never the server text.
+        secret = 'Zk9SecretEcho'
+        statement = "CREATE USER u IDENTIFIED WITH p BY '%s' REQUIRE SSL" % secret
+        messages = (
+            ("German",
+             "Fehler in der SQL-Syntax. Bitte die korrekte Syntax im Handbuch nachschlagen "
+             "bei 'BY '" + secret + " REQUIRE SSL' in Zeile 1"),
+            ("Spanish",
+             "Algo está equivocado en su sintax cerca 'BY '" + secret + " REQUIRE SSL' en la linea 1"),
+            ("Japanese",
+             "SQL構文エラーです。バージョンに対応するマニュアルを参照して正しい構文を確認してください。 : "
+             "'BY '" + secret + " REQUIRE SSL' 付近 1 行目"),
+            ("English with the client prefix",
+             "ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; check the manual that "
+             "corresponds to your MySQL server version for the right syntax to use near 'BY '" + secret +
+             " REQUIRE SSL' at line 1"),
+        )
+        for language, message in messages:
+            with self.subTest(language=language):
+                audit = dbops.AuditTrail(self.store, 'editor_run', 'ui',
+                                         connection={"host": "db1", "port": 3306, "user": "admin"},
+                                         password='the-connection-password')
+                audit_id = audit.attempt([statement])
+                audit.complete("error", outcome="error", error=1064, message=message)
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                prefix = ("ERROR 1064 (42000) at line 1:" if language.startswith("English")
+                          else "ERROR 1064:")
+                self.assertEqual(record['message'], prefix + ' ' + dbops.CREDENTIAL_MESSAGE_OMITTED)
+                for name, text in (("record", json.dumps(record)),
+                                   ("audit_report", json.dumps(dbops.audit_report(self.store))),
+                                   ("export json", json.dumps(dbops.audit_export(self.store, "json"))),
+                                   ("export csv", json.dumps(dbops.audit_export(self.store, "csv")))):
+                    self.assertNotIn(secret, text, name)
+        # Controls: a statement without a credential keeps the server text,
+        # and a successful run stores no transformed message.
+        plain = "SELEC 1 FROM t WHERE a = 'x'"
+        plain_message = ("You have an error in your SQL syntax; check the manual that corresponds to your "
+                         "MySQL server version for the right syntax to use near 'SELEC 1' at line 1")
+        audit = dbops.AuditTrail(self.store, 'editor_run', 'ui')
+        plain_id = audit.attempt([plain])
+        audit.complete("error", outcome="error", error=1064, message=plain_message)
+        record = next(row for row in self.store.audit_records() if row['id'] == plain_id)
+        self.assertEqual(record['message'], plain_message)
+        audit = dbops.AuditTrail(self.store, 'editor_run', 'ui')
+        ok_id = audit.attempt([statement])
+        audit.complete("ok", outcome="completed")
+        record = next(row for row in self.store.audit_records() if row['id'] == ok_id)
+        self.assertEqual(record['status'], 'ok')
+        self.assertIsNone(record['message'])
+        self.assertNotIn(secret, json.dumps(record))
+
+    def test_autosave_redaction_of_adjacent_comment_keywords_stays_linear(self):
+        # P1: a shared 250 KB tab of adjacent keyword-holding comments (the
+        # re-check's adj_block_set shape) is redacted by the session autosave
+        # within budget, where per-keyword comment rescans took over 30 s.
+        body = "SET/*" * 250
+        unit = "/*" + body + "*/"
+        sql = unit * ((250 * 1024) // len(unit)) + " password="
+        state = {"tabs": [{"tab_id": "autosave", "sql": sql}]}
+        began = time.monotonic()
+        clean = validate_session_state(state)
+        elapsed = time.monotonic() - began
+        print('AUTOSAVE_TIMING adj_block_set %.6fs' % elapsed, flush=True)
+        self.assertLess(elapsed, _budget(2.0))
+        self.assertEqual(clean["tabs"][0]["sql"], sql)
+
+
+    def test_comment_marker_shapes_stay_within_redact_and_autosave_budgets(self):
+        # P1b: the second security re-check timed these 250 KB shapes: the
+        # line-comment scan searched for '\n' and '\r' separately (the search
+        # for the missing kind scanned to the end of the text), and the
+        # in-literal '*/' search ran past the literal's end. One '[\r\n]'
+        # search per line comment and a literal-bounded '*/' search keep
+        # dbops.redact and the autosave validation within budget.
+        size = 250 * 1024
+        unit = "'/*',"
+        block_open_bs = "password \\ " + unit * (size // len(unit))
+        rows, total, index = [], 0, 0
+        while total < size:
+            row = "(%d,'/var/log/app%d/*.log')" % (index, index)
+            rows.append(row)
+            total += len(row) + 2
+            index += 1
+        glob_paths = ("-- password rotation log paths\nINSERT INTO paths VALUES\n"
+                      + ",\n".join(rows) + ";")
+        head = ("/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;\n"
+                "/*!50003 SET @OLD_COMPLETION_TYPE=@@COMPLETION_TYPE,COMPLETION_TYPE=0*/;\n"
+                "DELIMITER /*!*/;\n# at 4\n")
+        parts, total, index = [head], len(head), 0
+        while total < size:
+            block = ("# at %d\n#261129 12:00:%02d server id 1  end_log_pos %d CRC32 0x%08x \t"
+                     "Update_rows: table id 108 flags: STMT_END\n"
+                     "### UPDATE `app`.`user_password_history`\n### WHERE\n###   @1=%d\n"
+                     "###   @2='user%d'\n###   @3='$2y$10$abcdefghijklmnopqrstuv%d'\n"
+                     "### SET\n###   @1=%d\n###   @2='user%d'\n###   @3='$2y$10$zyxwvutsrqponmlkjihgfe%d'\n"
+                     % (200 + index * 310, index % 60, 500 + index * 310,
+                        index * 2654435761 % 2 ** 32, index, index, index, index, index, index))
+            parts.append(block)
+            total += len(block)
+            index += 1
+        binlog_like = "".join(parts)
+        shapes = {'block_open_bs': block_open_bs, 'glob_paths': glob_paths, 'binlog_like': binlog_like}
+        for name, text in shapes.items():
+            with self.subTest(shape=name):
+                began = time.monotonic()
+                dbops.redact(text)
+                elapsed = time.monotonic() - began
+                print('REDACT_TIMING %s %.6fs' % (name, elapsed), flush=True)
+                self.assertLess(elapsed, _budget(2.0))
+        began = time.monotonic()
+        clean = validate_session_state({"tabs": [{"tab_id": "autosave", "sql": binlog_like}]})
+        elapsed = time.monotonic() - began
+        print('AUTOSAVE_TIMING binlog_like %.6fs' % elapsed, flush=True)
+        self.assertLess(elapsed, _budget(2.0))
+        self.assertEqual(clean["tabs"][0]["sql"], binlog_like)
+
 
 @unittest.skipIf(os.name == "nt", "the fake client is a POSIX script")
 class ProcessTests(unittest.TestCase):
@@ -1745,6 +1886,16 @@ class ProcessTests(unittest.TestCase):
         client = client.replace('arg.startswith("--defaults-extra-file=")',
                                 'arg.startswith(("--defaults-file=", "--defaults-extra-file="))')
         client = client.replace('        upper = text.upper()\n', '        upper = text.upper()\n' + PLAN_FAKE)
+        # Server syntax-error echoes that begin at or after a credential
+        # keyword: the secret must not survive in the audit record (F1).
+        client = client.replace('        upper = text.upper()\n', '''        upper = text.upper()
+        if "x9secret" in text:
+            cut = text.find("MASTER_PASSWORD") if "MASTER_PASSWORD" in upper else upper.find("BY 'x9secret'")
+            self.error(line, 1064, "42000", "You have an error in your SQL syntax; check the manual that "
+                                          "corresponds to your MySQL server version for the right syntax to use "
+                                          "near '%s' at line 1" % text[cut:cut + 80])
+            return
+''')
         client = packet_client(client)
         script.write_text("#!%s\n%s" % (sys.executable, client), encoding="utf-8")
         script.chmod(0o755)
@@ -3219,6 +3370,54 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.call("/api/editor/history")["items"][0]["sql"], "SET @x = '[redacted]'")
         self.assertNotIn(password.encode(), self.store.path.read_bytes())
 
+    def test_error_echo_of_a_credential_keyword_never_reaches_the_audit(self):
+        secret = "x9secret"
+        # A failed statement that carried a credential always stores the error
+        # code prefix plus the fixed sentence, never the server's echo text
+        # (any lc_messages language). Either way the secret never persists.
+        for sql in ("CHANGE REPLICATION SOURCE TO SOURCE_HOST='h', MASTER_PASSWORD='%s'" % secret,
+                    "CREATE USER u IDENTIFIED WITH p BY '%s'" % secret):
+            with self.subTest(sql=sql):
+                result = self.run_sql(sql)
+                self.assertEqual(result["status"], "error")
+                record = next(r for r in self.store.audit_records()
+                              if r["id"] == result["run"]["audit_id"])
+                self.assertEqual(record["error_code"], 1064)
+                self.assertEqual(record["statements"][0], sql.replace(secret, "[redacted]"))
+                self.assertNotIn(secret, record["message"])
+                for name, text in (("record", json.dumps(record)),
+                                   ("audit_report", json.dumps(dbops.audit_report(self.store))),
+                                   ("export json", json.dumps(dbops.audit_export(self.store, "json"))),
+                                   ("export csv", json.dumps(dbops.audit_export(self.store, "csv")))):
+                    self.assertNotIn(secret, text, name)
+
+    def test_failed_large_credential_statement_stays_within_budget(self):
+        # A failed ~230 KB credential statement finishes the error path in
+        # linear time and stores no secret (no diff scan over the statement).
+        # Wide rows keep the byte count up without per-literal planning cost.
+        secret = "x9secret"
+        row = "(1, '" + "v" * 22000 + "')"
+        sql = ("INSERT INTO t (id, v) VALUES\n%s;\nALTER USER u IDENTIFIED BY '%s'"
+               % (",\n".join([row] * 10), secret))
+        self.assertGreater(len(sql), 210 * 1024)
+        began = time.monotonic()
+        result = self.run_sql(sql)
+        elapsed = time.monotonic() - began
+        print('LARGE_CREDENTIAL_TIMING %.6fs' % elapsed, flush=True)
+        # Most of this time is the editor's own planning of a 220 KB statement
+        # (about 1 s locally, up to 2.6 s on CI runners); the bound only has to
+        # catch a quadratic error path, which takes minutes at this size.
+        self.assertLess(elapsed, _budget(8.0))
+        self.assertEqual(result["status"], "error")
+        record = next(r for r in self.store.audit_records() if r["id"] == result["run"]["audit_id"])
+        self.assertEqual(record["error_code"], 1064)
+        self.assertEqual(record["statements"][-1], "ALTER USER u IDENTIFIED BY '[redacted]'")
+        for name, text in (("record", json.dumps(record)),
+                           ("audit_report", json.dumps(dbops.audit_report(self.store))),
+                           ("export json", json.dumps(dbops.audit_export(self.store, "json"))),
+                           ("export csv", json.dumps(dbops.audit_export(self.store, "csv")))):
+            self.assertNotIn(secret, text, name)
+
     def test_unknown_transaction_state(self):
         os.environ["FAKE_PS"] = "off"
         try:
@@ -3628,7 +3827,11 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(result['status'], 'error')
         self.assertEqual(result['run']['error']['code'], 1231)
         expected = "Variable 'wsrep_sst_auth' can't be set to the value of '[redacted]'"
-        self.assertIn(expected, self.store.audit_records()[0]['message'])
+        # The failed statement carried a credential: the audit record keeps
+        # the error code prefix plus the fixed sentence, never the server text.
+        record = self.store.audit_records()[0]
+        self.assertEqual(record['error_code'], 1231)
+        self.assertEqual(record['message'], "ERROR 1231: " + dbops.CREDENTIAL_MESSAGE_OMITTED)
         for sink, value in (('audit', self.store.audit_records()[0]),
                             ('history', self.call('/api/editor/history')['items'][0])):
             with self.subTest(sink=sink):
