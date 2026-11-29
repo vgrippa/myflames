@@ -1130,7 +1130,7 @@ check_cluster() {   # prints one line per node; returns 1 when the cluster is no
 shell.connect(U(getenv("MF_PRIMARY")))
 s = dba.get_cluster().status()
 rs = s.get("defaultReplicaSet", {})
-print(json.dumps({"status": rs.get("status"), "statusText": rs.get("statusText")}))
+print(json.dumps({"status": rs.get("status"), "statusText": rs.get("statusText")}, default=lambda v: dict(v.items()) if hasattr(v, "items") else list(v)))
 PY
 )"
         echo "ic mysqlsh dba.get_cluster().status(): ${st:-unavailable}"
@@ -1547,7 +1547,7 @@ capture_ic_extras() {   # mysqlsh cluster status and router routing for one stat
   [ -n "$p" ] || { log "fixtures: no InnoDB Cluster primary; status not captured"; return 0; }
   status="$( ( export MF_PRIMARY="mf-$p"; ish "$p" <<'PY' 2> /dev/null ) | grep '^{' | tail -1 || true
 shell.connect(U(getenv("MF_PRIMARY")))
-print(json.dumps(dba.get_cluster().status({"extended": 1})))
+print(json.dumps(dba.get_cluster().status({"extended": 1}), default=lambda v: dict(v.items()) if hasattr(v, "items") else list(v)))
 PY
 )"
   if is_up ic-router; then rw="$(router_route RW || true)"; ro="$(router_route RO || true)"; fi
