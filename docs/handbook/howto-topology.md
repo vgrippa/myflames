@@ -128,12 +128,12 @@ Use this for a planned switchover before maintenance, or to change between singl
 
 ![In Cluster, view cluster-wide actions under Changes · the whole cluster on the overview and member actions in a member's inspector, and click a disabled action to open its reason and fix in plain words.](../screenshots/howto-cluster-reasons.gif)
 
-What you see: every action for the cluster kind stays visible under **Changes · the whole cluster** (and **Changes · the ClusterSet** at the ClusterSet level) or in each member's or node's inspector (**Make primary…**, **Stop Group Replication…**, **Start Group Replication…** and **Rejoin to the cluster…**, or on MariaDB Galera **Desync this node…**, **Resync this node…** and **Bootstrap a Primary component…**). Any action that cannot run now stays visible and disabled; click it to open a message with the reason and the fix in plain words. After a confirmed change runs, the **What changed** table shows the state before and after, explaining in plain words why any value was not reported instead of saying "Not readable".
+What you see: every action for the cluster kind stays visible under **Changes · the whole cluster** (and **Changes · the ClusterSet** at the ClusterSet level) or in each member's or node's inspector (**Make primary…**, **Stop Group Replication…**, **Start Group Replication…** and **Rejoin to the cluster…**, or on MariaDB Galera and PXC **Desync this node…**, **Resync this node…** and **Bootstrap a Primary component…**, plus **Start maintenance…** and **End maintenance…** on PXC). Any action that cannot run now stays visible and disabled; click it to open a message with the reason and the fix in plain words. After a confirmed change runs, the **What changed** table shows the state before and after, explaining in plain words why any value was not reported instead of saying "Not readable".
 
 Good to know:
 
 - InnoDB Cluster mode switches and member rejoin (**Rejoin to the cluster…**) run through MySQL Shell installed on this computer (use **Get MySQL Shell** in **Settings** > **Client tools** > **Client tools…** if needed; see [Get MySQL Shell](howto-server.md#get-mysql-shell)) and stay disabled over an SSH connection, because MySQL Shell connects to the other members directly outside the tunnel.
-- Mode switches are refused inside an InnoDB ClusterSet, on an InnoDB Cluster unless every member is `ONLINE`, on a read replica, or for **Switch to multi-primary…** while `group_replication_preemptive_garbage_collection` is `ON`. On MariaDB Galera there is no primary to switch; a node's inspector offers **Desync this node…**, **Resync this node…** and **Bootstrap a Primary component…**.
+- Mode switches are refused inside an InnoDB ClusterSet, on an InnoDB Cluster unless every member is `ONLINE`, on a read replica, or for **Switch to multi-primary…** while `group_replication_preemptive_garbage_collection` is `ON`. On MariaDB Galera and PXC there is no primary to switch. Use the node actions described below. Galera Cluster for MySQL keeps its read-only view; its actions stay listed disabled with the reason.
 
 Related: [Manage an InnoDB ClusterSet](howto-topology.md#manage-an-innodb-clusterset), [Run a cluster action on another member](howto-topology.md#run-a-cluster-action-on-another-member), [Cluster](server.md#cluster) and [Reviewed changes](safety.md#reviewed-changes).
 
@@ -172,7 +172,7 @@ Related: [Switch the primary or mode of a cluster](howto-topology.md#switch-the-
 Use this when you want to stop or start Group Replication, desync or resync a Galera node, or run another member action on a server other than the one you first connected to.
 
 1. Open **Cluster** in the sidebar and select the other member or node on **Topology** or in **Members** (**Nodes** on Galera) to open its inspector.
-2. When a **Group connection** is open (see [Open a Group connection and work on any server](howto-connections.md#open-a-group-connection-and-work-on-any-server)), the line under the summary says `Each member's actions run through its own saved connection in <group>.`. Click the action in the member's inspector (such as **Stop Group Replication…**, **Start Group Replication…**, **Desync this node…** or **Resync this node…**). If the member was matched only by its `host:port` address, a note under the button says `Review checks that <connection> (<host:port>) is this member.`; on a remote MariaDB Galera node, **Desync this node…** and **Resync this node…** note `Review checks wsrep_desync and the state on this node's own connection.`.
+2. When a **Group connection** is open (see [Open a Group connection and work on any server](howto-connections.md#open-a-group-connection-and-work-on-any-server)), the line under the summary says `Each member's actions run through its own saved connection in <group>.`. Click the action in the member's inspector (such as **Stop Group Replication…**, **Start Group Replication…**, **Desync this node…** or **Resync this node…**). If the member was matched only by its `host:port` address, a note under the button says `Review checks that <connection> (<host:port>) is this member.`; on a remote MariaDB Galera or PXC node, **Desync this node…** and **Resync this node…** note `Review checks wsrep_desync and the state on this node's own connection.`.
 3. In the review sheet, verify **Target** and **Runs on** (which name the member's saved connection `<connection> (<host:port>)`), **Server UUID** or **Galera node UUID**, and **Listed in the cluster as**. Type the saved connection's name if the action asks for confirmation, then confirm.
 4. When you are using a single connection instead of a **Group connection**, local member actions on other servers stay disabled because they run on the server they change (`<Action> runs on the server/node it changes, <member>; this connection is to <current>.`). When a saved connection on this computer matches that member's address, click the disabled action in the inspector and then **Use `<connection>`** in the message that opens (or **Use `<connection>`** on the member's card in **Topology**) to switch to that server and run the action there.
 
@@ -185,6 +185,66 @@ Good to know:
 - If the member's saved connection reaches a different server when planning starts, or if the connection leaves the group before you confirm, myflames refuses the action with nothing sent.
 
 Related: [Open a Group connection and work on any server](howto-connections.md#open-a-group-connection-and-work-on-any-server), [Edit a connection group](howto-connections.md#edit-a-connection-group) and [Cluster](server.md#cluster).
+
+## Inspect a Galera or PXC cluster
+
+Use this to compare nodes and check whether flow control or conflicts are happening now.
+
+1. Save each node's database connection with its password and add the connections to one group. Open that **Group connection**, then open **Cluster**.
+2. Read **Findings**, then select **Nodes**. Each saved node is read through its own connection. Select a row or topology card to inspect its state, queues, flow control and versions. An unread node shows why it could not be read.
+3. Read the connected node's health window, shown as **Last 5 s** by default. It shows current flow control and write rates. **How this is estimated** explains the write-set cache estimate for incremental transfer.
+4. Open a configuration finding's details to see the setting behind it. The same checks appear in **Tuning > Full analysis**.
+5. Use Cluster's **Refresh** to read the nodes and measure another window.
+
+What you see: findings can flag different histories, changing membership, mixed versions or several desynced nodes. The health window replaces older flow-control or conflict judgments only when it could measure them. The transfer estimate depends on the current write rate and cache contents; it does not guarantee that incremental transfer will be possible.
+
+Good to know:
+
+- These reads do not change the servers. **Refresh all** does not start the peer read or health window, and the window does not run on a timer.
+- A single connection can measure its own health window. Use a **Group connection** to inspect the other nodes.
+
+Related: [Cluster](server.md#cluster) and [Open a Group connection and work on any server](howto-connections.md#open-a-group-connection-and-work-on-any-server).
+
+## Desync, resync or maintain a Galera node
+
+Use this before a backup or maintenance task on MariaDB Galera or PXC.
+
+1. In **Cluster**, select the node in **Nodes** or **Topology** to open its inspector.
+2. Choose **Desync this node…** to let the cluster keep committing if this node falls behind. Check the target and statement, then confirm. The node keeps receiving and applying writes, but its reads can be stale. A proxy that routes by state can take it out of traffic.
+3. When the task is finished, choose **Resync this node…** and review the change. The statement returns after the node asks to rejoin flow control. It can show **Joined** while catching up, then **Synced**. A backup or state transfer can keep it **Donor/Desynced**.
+4. On PXC, choose **Start maintenance…** when a monitoring ProxySQL should stop sending new traffic. Review the transition period and confirm. Use **End maintenance…** when the node can take new traffic again.
+
+What you see: the result shows the state before and after. A completed Desync or Resync also reads the group nodes again. Maintenance does not prove existing work has drained. If the server's transition period cannot be used, the disabled action explains how to change it. During a PXC upgrade across major versions, the server can keep maintenance on until the versions agree.
+
+**Bootstrap a Primary component…** is for recovery after losing the Primary component. In a **Group connection**, the review compares saved peers before you confirm. Read its refusals and unread-node warnings first. Nodes outside the component without a saved connection were not checked. MariaDB's provider plugin can make this action unavailable. For a stopped cluster, use the advisor below.
+
+Related: [Run a cluster action on another member](#run-a-cluster-action-on-another-member) and [Reviewed changes](safety.md#reviewed-changes).
+
+## Recover a Galera or PXC cluster
+
+Use this after a cluster outage when you need to compare nodes before choosing how to recover.
+
+1. Open a **Group connection** that includes a saved database connection for every node. Open **Cluster**, then **Recovery advisor…**. If the connection cannot be read, choose **Recover a stopped cluster…**.
+2. Choose **Collect evidence**. In **Node access**, link each node to its saved SSH connection. Check any **Path to provider files over SSH** shown when the SSH path differs from the node's own provider directory. Trust the host key in **Files > SSH connections** after comparing its fingerprint. Collect again after changing access.
+3. Read each node's evidence and missing facts. Running nodes supply SQL evidence. For a stopped node, confirm **Mark stopped**, then use **Read files over SSH** to collect `grastate.dat` and `gvwstate.dat`, or **Paste…** to supply their contents. A failed database login alone does not prove that a node stopped.
+4. If a position needs recovery, choose **Show commands** on that node. Copy the recovery command with its output envelope, run it on that stopped instance, then paste the complete **Recovery output (with the envelope)** back. Supply the installation facts the advisor asks for before following any startup command.
+5. Confirm **These are all the nodes of this cluster** only after including every node, including unreachable ones. Read the recommendation and every reason. The advisor may name the most advanced node, advise starting every node normally, or refuse until evidence is complete. A refusal needs to be resolved before continuing.
+6. Before a recommended Bootstrap, acknowledge that no node or partition was bootstrapped separately and that quorum overrides remained off since the last shared Primary view. Follow commands for the selected node only. If the advisor asks for a provider-file edit, make that edit yourself and read the file again.
+7. For a command you want myflames to run, choose **Run over SSH after review** in the mode chooser or **Settings > Clusters > Host commands**. Check the command, target, host key and account. Type the node name and confirm. Every command needs its own review, even if you remember the mode.
+8. Check the result and **Audit**, then read the nodes again before the next step. After an interruption, the outcome is unknown: check what happened on the node before retrying.
+
+What you see: each node has its own evidence, position and reason. The advisor compares positions and explains whether the evidence supports a recovery path. Resolve the reasons it shows before acting. A recovered position can survive another collection while the node stays stopped and its saved files still match.
+
+Good to know:
+
+- **Show commands** is the default. Recovery requires a **Group connection**; a single connection cannot compare the full inventory.
+- To run recovery over SSH, use the server account or opt into **Use sudo -n** for that node. The opt-in uses non-interactive sudo and never asks for a sudo password.
+- If a provider file reports permission denied, add the SSH user to the group that owns the data directory, often `mysql`, then read again. The sudo opt-in applies to host commands, not SFTP reads.
+- A clean shutdown can remove the saved Primary view. The review then warns that host identity is proved only by the saved history and still asks for the node name.
+- Foreground server starts and manual file edits remain steps to do yourself. Run mode still needs proof on systemd hosts.
+- PXC 5.7 (Galera 3) actions are checked against the server side only. Galera Cluster for MySQL actions are not offered.
+
+Related: [Cluster](server.md#cluster), [File transfer](files.md) and [Reviewed changes](safety.md#reviewed-changes).
 
 ## Give an account a missing privilege for a cluster action
 
