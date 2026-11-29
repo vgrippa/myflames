@@ -175,9 +175,9 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertNotIn(SECRET, json.dumps(report))
         return report
 
-    def link(self, name, password=False, trusted=True):
+    def link(self, name, password=False, trusted=True, user='dbadmin', sudo=False):
         draft = dict(name='SSH ' + name, host=name + '.ssh.example', port=22,
-                     user='operator', auth='password' if password else 'agent',
+                     user=user, auth='password' if password else 'agent',
                      key_path='', remote_dir='', local_dir='')
         payload = {'connection': draft}
         if password:
@@ -194,7 +194,7 @@ class ClusterRecoveryAPITests(GroupCase):
         gcomm = self.answers[name + '.example']['status']['wsrep_gcomm_uuid']
         install = recovery_fixtures.installation()
         self.store.galera_node_save(name, {
-            'ssh_connection_id': public['id'], 'sftp_state_dir': '/data', 'sudo': False,
+            'ssh_connection_id': public['id'], 'sftp_state_dir': '/data', 'sudo': sudo,
             'install': install,
             'install_provenance': {'kind': 'user', 'datadir': 'sql', 'state_dir': 'sql',
                                    'at': '2026-11-29T00:00:00Z', 'gcomm_uuid': gcomm}})
@@ -204,9 +204,9 @@ class ClusterRecoveryAPITests(GroupCase):
         }
         return public
 
-    def prepare_stopped(self, password=False, missing_view=False):
+    def prepare_stopped(self, password=False, missing_view=False, user='dbadmin', sudo=False):
         for name in self.names:
-            self.link(name, password=password)
+            self.link(name, password=password, user=user, sudo=sudo)
         # First prove the node's engine and gcomm identity while SQL answers.
         with self.transport():
             report = self.collect()
@@ -223,6 +223,21 @@ class ClusterRecoveryAPITests(GroupCase):
 
     def enable_runs(self):
         self.store.set_ui_preferences({'galera_host_commands': 'ssh_after_review'})
+
+    def recover_position(self, report, node, source='pasted', seqno=777):
+        output = recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':' + str(seqno))
+        if source == 'pasted':
+            row = next(row for row in self.command_rows(report, node) if row['id'] == 'recover')
+            return self.evidence(report, node, 'recovery_paste',
+                                 text=output + 'myflames-attempt %s exit=0\n' % row['attempt_id'])
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, node)
+            with mock.patch.object(galera_host, 'run', return_value=dict(
+                    exit_code=0, outcome='ok', output=output, truncated=False, reason=None)) as runner:
+                report = self.run_review(report, node, review)['report']
+            runner.assert_called_once()
+        return report
 
     def test_collect_requires_group_before_credentials_or_transports(self):
         outside = self.save('outside', 'Other')
@@ -406,9 +421,9 @@ class ClusterRecoveryAPITests(GroupCase):
             self.enable_runs()
             review = self.review(report, self.names[0])
             self.assertEqual(review['typed'], self.names[0])
-            self.assertIn('operator@', review['ssh_target'])
+            self.assertIn('dbadmin@', review['ssh_target'])
             self.assertIn('SHA256:', review['host_key_fingerprint'])
-            self.assertIn('operator', review['runs_as'])
+            self.assertIn('dbadmin', review['runs_as'])
             with self.assertRaises(ValueError):
                 self.run_review(report, self.names[0], review, typed='another-node')
             self.store.set_ui_preferences({'galera_host_commands': 'show'})
@@ -432,6 +447,67 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertTrue(rows)
         self.assertTrue(any(row['status'] == 'refused' for row in rows), rows)
         self.assertFalse(any(row['status'] == 'pending' for row in rows))
+
+    def test_recovery_commands_require_the_linked_install_user_without_sudo(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        current = self.ssh_records[self.names[0]]
+        draft = {key: current[key] for key in ssh_connections._FIELDS}
+        for user in ('dbadmin', 'operator', '', 'root'):
+            with self.subTest(user=user):
+                ssh_connections.save(self.store, {'connection': dict(draft, id=current['id'], user=user)})
+                with mock.patch.object(connector, 'MySQLConnection') as sql, \
+                        mock.patch.object(sftp, 'SftpSession') as files, \
+                        mock.patch.object(galera_host, 'run') as runner:
+                    row = next(row for row in self.command_rows(report, self.names[0]) if row['id'] == 'recover')
+                    self.assertEqual(row['runnable'], user == 'dbadmin', row)
+                    self.assertEqual(row['argv'][0], 'mariadbd')
+                    self.assertNotIn('sudo', row['argv'])
+                    if user != 'dbadmin':
+                        self.assertIn('without sudo', row['runnable_reason'])
+                        with self.assertRaisesRegex(ValueError, 'without sudo'):
+                            self.review(report, self.names[0])
+                    sql.assert_not_called()
+                    files.assert_not_called()
+                    runner.assert_not_called()
+
+    def test_recovery_sudo_opt_in_is_applied_once_to_review_and_execution(self):
+        report = self.prepare_stopped(user='operator', sudo=True)
+        self.enable_runs()
+        row = next(row for row in self.command_rows(report, self.names[0]) if row['id'] == 'recover')
+        self.assertTrue(row['runnable'], row)
+        self.assertEqual(row['argv'][:4], ['sudo', '-n', '--', 'mariadbd'])
+        self.assertEqual(row['argv'].count('sudo'), 1)
+        self.assertTrue(row['paste_envelope'].startswith(row['command'] + ';'))
+        with self.transport():
+            review = self.review(report, self.names[0])
+            self.assertEqual(review['argv'], row['argv'])
+            self.assertEqual(review['command'], row['command'])
+            self.assertIn('operator@', review['ssh_target'])
+            self.assertEqual(review['runs_as'], 'as root through sudo -n')
+            with mock.patch.object(galera_host, 'run', return_value=dict(
+                    exit_code=0, outcome='ok', truncated=False, reason=None,
+                    output=recovery_fixtures.recovery_log(recovery_fixtures.HISTORY + ':777'))) as runner:
+                result = self.run_review(report, self.names[0], review)
+            runner.assert_called_once()
+            self.assertEqual(runner.call_args[0][0], row['argv'])
+            recovered = next(node for node in result['report']['nodes'] if node['node'] == self.names[0])
+            self.assertEqual(recovered['evidence']['seqno'], '777')
+
+    def test_collect_blocks_ranking_until_each_sql_receive_queue_drains(self):
+        for answer in self.answers.values():
+            answer['status'].update(wsrep_cluster_status='non-Primary', wsrep_local_recv_queue='0')
+        for name in self.names:
+            with self.subTest(node=name), self.transport():
+                self.answers[name + '.example']['status']['wsrep_local_recv_queue'] = '7'
+                report = self.collect()
+                report = self.evidence(report, name, 'inventory_complete')
+                self.assertEqual(report['plan']['decision'], 'refuse')
+                self.assertIn(name + ' is still applying 7 queued write sets', ' '.join(report['plan']['reasons']))
+                self.answers[name + '.example']['status']['wsrep_local_recv_queue'] = '0'
+                report = self.collect(report['session'])
+                report = self.evidence(report, name, 'inventory_complete')
+                self.assertEqual(report['plan']['decision'], 'bootstrap', report['plan'])
 
     def test_run_requires_consumed_token_and_audit_attempt_before_transport(self):
         report = self.prepare_stopped()
@@ -498,6 +574,11 @@ class ClusterRecoveryAPITests(GroupCase):
                     with mock.patch.object(galera_host, 'run') as run, self.assertRaises(ValueError):
                         self.run_review(report, self.names[0], review)
                     run.assert_not_called()
+                    if mutation == 'install':
+                        # Restore the valid login/install pair so the next
+                        # subcase reaches the node-revision gate independently.
+                        report = self.evidence(report, self.names[0], 'install',
+                                               facts=recovery_fixtures.installation())
 
     def test_missing_gvwstate_warns_but_changed_host_proof_refuses(self):
         report = self.prepare_stopped(missing_view=True)
@@ -508,7 +589,8 @@ class ClusterRecoveryAPITests(GroupCase):
             host = self.ssh_records[self.names[0]]['host']
             other = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
             self.files[host]['/data/gvwstate.dat'] = recovery_fixtures.saved_view(local=other, members=[other], uuid=other)
-            with mock.patch.object(galera_host, 'run') as run, self.assertRaises(ValueError):
+            with mock.patch.object(galera_host, 'run') as run, self.assertRaisesRegex(ValueError,
+                    'either this is another host, or the node restarted without a saved view since that read'):
                 self.run_review(report, self.names[0], review)
             run.assert_not_called()
 
@@ -636,6 +718,164 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.assertRaises(ValueError):
             self.evidence(report, self.names[0], 'recovery_paste', text=text)
 
+    def test_plain_collect_keeps_run_and_pasted_positions_for_unchanged_stopped_nodes(self):
+        report = self.prepare_stopped(missing_view=True)
+        for index, name in enumerate(self.names[1:]):
+            self.files[self.ssh_records[name]['host']]['/data/grastate.dat'] = recovery_fixtures.grastate(
+                seqno=700 - index)
+        with self.transport():
+            report = self.collect(report['session'])
+        for name in self.names:
+            report = self.evidence(report, name, 'stopped')
+            report = self.evidence(report, name, 'still_off')
+        for source in ('recovered', 'pasted'):
+            with self.subTest(source=source):
+                report = self.recover_position(report, self.names[0], source=source)
+                report = self.evidence(report, self.names[0], 'inventory_complete')
+                self.assertEqual(report['plan']['recommended'], self.names[0], report['plan'])
+                report = self.evidence(report, self.names[0], 'ack')
+                self.assertTrue(report['acknowledged'])
+                review = self.review(report, self.names[0])
+                with self.transport():
+                    report = self.collect(report['session'])
+                node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+                self.assertEqual(node['evidence']['source'], source)
+                self.assertEqual(node['evidence']['seqno'], '777')
+                self.assertEqual(node['evidence']['state_uuid'], recovery_fixtures.HISTORY)
+                self.assertIs(node['running'], False)
+                self.assertEqual(node['running_source'], 'attested')
+                self.assertFalse(report['inventory_complete'])
+                self.assertFalse(report['acknowledged'])
+                self.assertEqual(report['plan']['decision'], 'refuse')
+                session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+                self.assertEqual(session['attempts'], {})
+                self.assertEqual(session['reviews'], {})
+                with mock.patch.object(galera_host, 'run') as runner, self.assertRaises(ValueError):
+                    self.run_review(report, self.names[0], review)
+                runner.assert_not_called()
+                # A fresh collect requires the existing override confirmation
+                # and inventory consent even though the position is retained.
+                for name in self.names:
+                    report = self.evidence(report, name, 'still_off')
+                report = self.evidence(report, self.names[0], 'inventory_complete')
+                self.assertEqual(report['plan']['decision'], 'bootstrap', report['plan'])
+                self.assertEqual(report['plan']['recommended'], self.names[0], report['plan'])
+
+    def test_plain_collect_drops_recovered_positions_when_saved_state_changes_or_is_unreadable(self):
+        report = self.prepare_stopped(missing_view=True)
+        host = self.ssh_records[self.names[0]]['host']
+        original = self.files[host]['/data/grastate.dat']
+        variants = (
+            ('uuid', recovery_fixtures.grastate(seqno=-1, uuid=recovery_fixtures.OTHER_HISTORY)),
+            ('seqno', recovery_fixtures.grastate(seqno=100)),
+            ('safe_flag', recovery_fixtures.grastate(seqno=-1, safe=1)),
+            ('unreadable', sftp.SftpError('Permission denied', reason='permission')),
+        )
+        for change, value in variants:
+            with self.subTest(change=change):
+                self.files[host]['/data/grastate.dat'] = original
+                with self.transport():
+                    report = self.collect(report['session'])
+                report = self.evidence(report, self.names[0], 'stopped')
+                report = self.recover_position(report, self.names[0])
+                self.files[host]['/data/grastate.dat'] = value
+                with self.transport():
+                    report = self.collect(report['session'])
+                node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+                self.assertNotIn(node['evidence']['source'], ('pasted', 'recovered'))
+                self.assertNotEqual(node['evidence']['seqno'], '777')
+                if change == 'unreadable':
+                    self.assertIsNone(node['evidence']['seqno'])
+                    self.assertEqual(node['ssh'], 'failed')
+                else:
+                    self.assertEqual(node['evidence']['source'], 'grastate')
+
+    def test_plain_collect_drops_recovered_position_after_node_access_revision_changes(self):
+        report = self.recover_position(self.prepare_stopped(), self.names[0])
+        record = self.store.galera_node_effective(self.names[0])
+        self.store.galera_node_save(self.names[0], record)
+        with self.transport():
+            report = self.collect(report['session'])
+        node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+        self.assertEqual(node['evidence']['source'], 'grastate')
+        self.assertEqual(node['evidence']['seqno'], '-1')
+        self.assertIsNone(node['running'])
+
+    def test_plain_collect_drops_recovered_position_after_linked_ssh_host_changes(self):
+        report = self.recover_position(self.prepare_stopped(missing_view=True), self.names[0])
+        ssh = self.ssh_records[self.names[0]]
+        new_host = 'replacement.ssh.example'
+        draft = {key: ssh[key] for key in ssh_connections._FIELDS}
+        ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host=new_host)})
+        # A copied grastate alone must not transfer authority to another host.
+        self.files[new_host] = copy.deepcopy(self.files[ssh['host']])
+        key_file = ssh_connections.known_hosts_file(self.store)
+        line = next(line for line in Path(key_file).read_text(encoding='ascii').splitlines()
+                    if line.startswith(ssh['host'] + ' '))
+        with open(key_file, 'a', encoding='ascii') as output:
+            output.write(line.replace(ssh['host'], new_host, 1) + '\n')
+        with self.transport():
+            report = self.collect(report['session'])
+        self.assertTrue(any(session.record['host'] == new_host for session in self.file_sessions))
+        node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+        self.assertEqual(node['evidence']['source'], 'grastate')
+        self.assertEqual(node['evidence']['seqno'], '-1')
+        self.assertIsNone(node['running'])
+
+    def test_plain_collect_drops_recovered_position_when_sql_answers(self):
+        report = self.recover_position(self.prepare_stopped(), self.names[0])
+        self.clients.failures.pop(self.active['host'])
+        with self.transport():
+            report = self.collect(report['session'])
+        node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+        self.assertEqual(node['evidence']['source'], 'sql')
+        self.assertEqual(node['evidence']['seqno'],
+                         self.answers[self.active['host']]['status']['wsrep_last_committed'])
+        self.assertIs(node['running'], True)
+        self.assertEqual(node['running_source'], 'sql')
+
+    def test_rejected_sql_rows_keep_their_own_reason_and_drop_old_recovered_authority(self):
+        report = self.prepare_stopped()
+        name, host = self.names[0], self.active['host']
+        original = copy.deepcopy(self.answers[host])
+        reader = galera_peers.read_peers
+        observed = {}
+
+        def read(*args, **kwargs):
+            result = reader(*args, **kwargs)
+            observed.update((row['profile_id'], row) for row in result['peers'])
+            return result
+
+        for outcome in ('unproved', 'mismatch', 'not_galera'):
+            with self.subTest(outcome=outcome):
+                self.answers[host] = copy.deepcopy(original)
+                self.clients.failures[host] = connector.ConnectorError('Connection refused')
+                with self.transport():
+                    report = self.collect(report['session'])
+                report = self.evidence(report, name, 'stopped')
+                report = self.recover_position(report, name)
+                self.clients.failures.pop(host)
+                answer = self.answers[host]
+                if outcome == 'unproved':
+                    answer['variables']['wsrep_on'] = 'OFF'
+                    answer['status'].pop('wsrep_gcomm_uuid')
+                elif outcome == 'mismatch':
+                    answer['status']['wsrep_gcomm_uuid'] = 'unrelated-server'
+                else:
+                    answer['variables'].update(wsrep_on='OFF', wsrep_provider='none')
+                    answer['status'].update(wsrep_connected='OFF', wsrep_cluster_size='0')
+                with self.transport(), mock.patch.object(galera_peers, 'read_peers', side_effect=read):
+                    report = self.collect(report['session'])
+                self.assertEqual(observed[name]['outcome'], outcome)
+                node = next(row for row in report['nodes'] if row['node'] == name)
+                self.assertEqual(node['sql_reason'], observed[name]['message'])
+                self.assertNotIn('until it answers', node['sql_reason'])
+                self.assertNotIn(node['evidence']['source'], ('pasted', 'recovered'))
+                self.assertNotEqual(node['evidence']['seqno'], '777')
+                self.assertIsNone(node['running'])
+                self.assertFalse(any(row['id'] == 'recover' and row['runnable']
+                                     for row in self.command_rows(report, name)))
+
     def test_failed_or_truncated_runner_output_never_becomes_recovered_evidence(self):
         report = self.prepare_stopped()
         self.enable_runs()
@@ -698,6 +938,20 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertEqual(len([conn for conn in self.clients.instances if conn.host != self.active['host']]), 15)
         self.assertEqual(len(self.file_sessions), 15)
         self.assertTrue(any('limit of 15' in json.dumps(row) for row in result['nodes']))
+        skipped = next(row for row in result['nodes'] if 'limit of 15' in json.dumps(row))['node']
+        result = self.evidence(result, skipped, 'install', facts=dict(
+            recovery_fixtures.installation(), engine='mariadb', product='galera'))
+        result = self.evidence(result, skipped, 'stopped')
+        result = self.evidence(result, skipped, 'grastate_paste', text=recovery_fixtures.grastate(seqno=-1))
+        result = self.recover_position(result, skipped)
+        sql_before, ssh_before = len(self.clients.instances), len(self.file_sessions)
+        with self.transport():
+            result = self.collect(result['session'])
+        self.assertEqual(len(self.clients.instances) - sql_before, 16)
+        self.assertEqual(len(self.file_sessions) - ssh_before, 15)
+        node = next(row for row in result['nodes'] if row['node'] == skipped)
+        self.assertNotIn(node['evidence']['source'], ('pasted', 'recovered'))
+        self.assertIsNone(node['evidence']['seqno'])
 
     def test_consent_revoked_during_collect_cannot_publish_session(self):
         def revoke(conn, sql):
@@ -917,7 +1171,8 @@ class ClusterRecoveryAPITests(GroupCase):
                 report = self.evidence(report, name, 'stopped')
                 report = self.evidence(report, name, 'grastate_paste', text=recovery_fixtures.grastate(seqno=-1))
                 row = next(row for row in self.command_rows(report, name) if row['id'] == 'recover')
-                self.assertTrue(row['runnable'], row)
+                self.assertFalse(row['runnable'], row)
+                self.assertIn('without sudo', row['runnable_reason'])
                 self.assertEqual(row['argv'][0], program)
                 node = next(row for row in report['nodes'] if row['profile_id'] == name)
                 self.assertIsNone(node['evidence']['gcomm_uuid'])
@@ -1452,6 +1707,10 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.assertIsNone(node['evidence']['state_uuid'])
                 session = cluster_recovery._registry(self.workspace).sessions[report['session']]
                 self.assertNotIn(unrelated['token'], session['reviews'])
+                report = self.collect(report['session'])
+                node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+                self.assertNotIn(node['evidence']['source'], ('pasted', 'recovered'))
+                self.assertNotEqual(node['evidence']['seqno'], '777')
 
     def test_recover_checks_stopped_node_sql_once_and_refuses_if_it_answers(self):
         report = self.prepare_stopped()
@@ -1726,6 +1985,11 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertIsNone(session['nodes'][self.names[0]]['seqno'])
         self.assertIsNone(session['nodes'][self.names[0]]['state_uuid'])
         self.assertNotIn(unrelated['token'], session['reviews'])
+        with self.transport():
+            report = self.collect(report['session'])
+        node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+        self.assertNotIn(node['evidence']['source'], ('pasted', 'recovered'))
+        self.assertNotEqual(node['evidence']['seqno'], '777')
 
     def test_final_key_file_read_cannot_outlive_session_or_node_link(self):
         report = self.prepare_stopped()

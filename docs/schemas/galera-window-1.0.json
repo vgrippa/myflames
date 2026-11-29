@@ -477,11 +477,16 @@
      "const": true
     },
     "supersedes": {
-     "const": [
-      "flow_control",
-      "cert_failures"
-     ],
-     "description": "Since-start Cluster finding IDs replaced by this window. Never present on an unavailable result."
+     "type": "array",
+     "items": {
+      "enum": [
+       "flow_control",
+       "cert_failures"
+      ]
+     },
+     "maxItems": 2,
+     "uniqueItems": true,
+     "description": "Since-start Cluster finding IDs replaced by judgments computed in this window. May be empty or partial; never present on an unavailable result."
     }
    },
    "additionalProperties": false

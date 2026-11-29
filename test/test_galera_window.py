@@ -1353,6 +1353,26 @@ class WindowSchemaTests(unittest.TestCase):
     def setUp(self):
         self.schema = json.loads((ROOT / "docs/schemas/galera-window-1.0.json").read_text(encoding="utf-8"))
 
+    def test_schema_accepts_real_empty_and_partial_superseding_windows(self):
+        cases = (
+            ("restart", (), []),
+            ("missing_flow_control", ("wsrep_flow_control_paused_ns",), ["cert_failures"]),
+            ("missing_conflicts", ("wsrep_local_cert_failures", "wsrep_local_bf_aborts"), ["flow_control"]),
+        )
+        for label, missing, expected in cases:
+            first = load_fixture_status("galera-healthy-galera-1", uptime=100)
+            second = apply_deltas(first, deltas={"Uptime": 5})
+            if label == "restart":
+                second["Uptime"] = "10"
+            for sample in (first, second):
+                for name in missing:
+                    sample.pop(name, None)
+            with self.subTest(case=label):
+                result = galera_window.window(first, second, 5)
+                result.update(available=True, supersedes=galera_window.superseded_findings(result))
+                self.assertEqual(result["supersedes"], expected)
+                validate(result, self.schema)
+
     def response(self, first, second, elapsed):
         result = galera_window.window(first, second, elapsed)
         result.update(available=True, supersedes=["flow_control", "cert_failures"])

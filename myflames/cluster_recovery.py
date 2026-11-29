@@ -22,7 +22,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import threading
 import time
 from collections import OrderedDict
@@ -506,7 +505,7 @@ def _empty_node(profile, session, workspace):
             install['config'][key] = None
     access.update(sql='failed', sql_reason='The database connection has not been read.', running=None,
                   running_source=None, source=None, state_uuid=None, seqno=None, safe_to_bootstrap=None,
-                  cluster_status=None, local_state=None, gcomm_uuid=provenance.get('gcomm_uuid'),
+                  cluster_status=None, local_state=None, recv_queue=None, gcomm_uuid=provenance.get('gcomm_uuid'),
                   last_proved_gcomm_uuid=provenance.get('gcomm_uuid'),
                   install=install, provenance=provenance, engine=install.get('engine'), product=install.get('product'),
                   grastate=None, gvwstate=None, pc_recovery=(install.get('config') or {}).get('pc.recovery'), gtid=None,
@@ -600,7 +599,8 @@ def _read_files(session, node, workspace, require=False, database_password=None)
         _node_record(session, node, workspace)
         if _hash(ssh_connections.get(workspace.store, record['ssh_connection_id'])) != _hash(ssh):
             raise ValueError('The SSH connection changed before its file read. Collect again.')
-        result = {'grastate': None, 'gvwstate': None, 'missing_view': False, 'problems': [], 'read_on': path}
+        result = {'grastate': None, 'gvwstate': None, 'missing_view': False, 'problems': [], 'read_on': path,
+                  'ssh_record_hash': _hash(ssh)}
         spec = ssh_connections.session_spec(ssh)
         # Check now and again inside SFTP after options and authentication
         # preparation, immediately before the login process is created.
@@ -649,10 +649,19 @@ def _read_files(session, node, workspace, require=False, database_password=None)
 
 def _apply_files(node, files, preserve_recovered=False):
     previous = node.get('grastate')
+    same_ssh = node.get('file_ssh_hash') == files.get('ssh_record_hash')
+    if (files.get('ssh_record_hash') is not None and not same_ssh
+            and node.get('source') in ('recovered', 'pasted')):
+        # An edited SSH route can point at a different stopped instance whose
+        # saved history matches. Its files cannot inherit the old attestation.
+        node.update(running=None, running_source=None)
     node.update(grastate=files['grastate'], gvwstate=files['gvwstate'], file_problems=files['problems'],
-                read_on=files.get('read_on'), missing_view=files.get('missing_view', False), view_source='sftp')
+                read_on=files.get('read_on'), file_ssh_hash=files.get('ssh_record_hash'),
+                missing_view=files.get('missing_view', False), view_source='sftp')
     saved = node['grastate']
-    if saved and not (preserve_recovered and previous == saved and node.get('source') in ('recovered', 'pasted')):
+    if saved and not (preserve_recovered and node.get('running') is False
+                      and same_ssh and saved['seqno'] == -1 and previous == saved
+                      and node.get('source') in ('recovered', 'pasted')):
         node.update(state_uuid=saved['uuid'], seqno=saved['seqno'], safe_to_bootstrap=saved['safe_to_bootstrap'],
                     source='grastate', gtid=None)
     if not saved:
@@ -876,6 +885,7 @@ def _collect_into(session, workspace, connection=None, preserve=False):
             node.update(sql='read', sql_reason=None, running=True, running_source='sql', source='sql',
                         state_uuid=metrics.get('local_state_uuid'), seqno=peer.get('last_committed'),
                         cluster_status=peer.get('cluster_status'), local_state=metrics.get('local_state_comment'),
+                        recv_queue=metrics.get('local_recv_queue'),
                         gcomm_uuid=peer['node_uuid'], last_proved_gcomm_uuid=peer['node_uuid'],
                         conf_id=metrics.get('cluster_conf_id'), engine=facts.get('engine'), product=facts.get('product'))
             _save_sql_install(session, node, dict(facts, version=peer.get('version')), workspace)
@@ -884,17 +894,24 @@ def _collect_into(session, workspace, connection=None, preserve=False):
                 proved_addresses.add(facts['address'])
             components.extend(facts.get('component_members') or [])
         else:
-            node['sql_reason'] = ((peer.get('message') or 'The database connection could not be read.') +
-                ' Its position is unknown until it answers, or until you read its files over SSH.')
+            node['sql_reason'] = peer.get('message') or 'The database connection could not be read.'
+            if peer.get('outcome') not in ('unproved', 'mismatch', 'not_galera'):
+                node['sql_reason'] += (' Its position is unknown until it answers, '
+                                       'or until you read its files over SSH.')
         previous = old_nodes.get(node['node'])
-        if previous and node['sql'] != 'read':
-            # An explicit stopped attestation survives a repeat read. A failed
-            # login alone never creates it; a successful SQL sample replaces it.
-            if preserve and previous.get('running_source') == 'attested':
+        if (previous and previous['revision'] == node['revision']
+                and peer.get('outcome') in ('failed', 'no_password')):
+            # Preserve an explicit stop across collection, never infer it from
+            # a failed login. Even an unproved SQL answer discards old authority.
+            if previous.get('running') is False and previous.get('running_source') == 'attested':
                 node.update(running=False, running_source='attested')
-            if preserve and previous['revision'] == node['revision']:
-                for key in ('grastate', 'gvwstate', 'state_uuid', 'seqno', 'safe_to_bootstrap', 'source', 'gtid'):
+            recovered = (node['running'] is False and previous.get('source') in ('recovered', 'pasted')
+                         and (previous.get('grastate') or {}).get('seqno') == -1)
+            if preserve or recovered:
+                for key in ('grastate', 'gvwstate', 'state_uuid', 'seqno', 'safe_to_bootstrap', 'source', 'gtid',
+                            'file_ssh_hash'):
                     node[key] = copy.deepcopy(previous.get(key))
+            if preserve:
                 for key in ('pc.ignore_sb', 'pc.ignore_quorum'):
                     if previous.get('still_off') and isinstance(node['install'].get('config'), dict):
                         node['install']['config'][key] = False
@@ -952,11 +969,14 @@ def _collect_into(session, workspace, connection=None, preserve=False):
             futures = [(node, pool.submit(read_one, node)) for node in candidates[:MAX_SFTP]]
             for node, future in futures:
                 files = future.result()
-                _apply_files(node, files, preserve_recovered=preserve)
+                _apply_files(node, files, preserve_recovered=True)
                 if files['problems']:
                     node.update(ssh='failed', ssh_reason=' '.join(files['problems']))
         for node in candidates[MAX_SFTP:]:
             node['limits'].append('The SSH read limit of 15 nodes was reached. Read this node in another collection.')
+            if node.get('source') in ('recovered', 'pasted'):
+                # No fresh file comparison can preserve a recovered position.
+                node.update(state_uuid=None, seqno=None, safe_to_bootstrap=None, source=None, gtid=None)
     _guard(session, workspace)
     _rank(session)
 
@@ -1094,7 +1114,8 @@ def _evidence(payload, workspace):
                                                              'complete': True, 'exit_code': exit_code})
             if parsed['uuid'] is None or parsed['seqno'] is None:
                 raise ValueError('The completed recovery attempt did not prove a position. Show a new command and try again.')
-            node.update(state_uuid=parsed['uuid'], seqno=parsed['seqno'], gtid=parsed['gtid'], source='pasted')
+            node.update(state_uuid=parsed['uuid'], seqno=parsed['seqno'], gtid=parsed['gtid'], source='pasted',
+                        safe_to_bootstrap=(node.get('grastate') or {}).get('safe_to_bootstrap'))
         elif kind == 'stopped':
             if node['sql'] == 'read':
                 raise ValueError('This node answered over SQL. Stop it and collect again before marking it stopped.')
@@ -1133,11 +1154,18 @@ def _command_rows(session, node, workspace):
     # The pure planner reranks its snapshot, so withhold that snapshot while
     # the user's inventory statement is absent.
     target = ranked if session['inventory_complete'] else {key: node.get(key) for key in recovery._EVIDENCE_FIELDS}
-    rows = recovery.commands(target, node['engine'], node['product'], node['install'])
+    ssh_user = None
+    if (record or {}).get('ssh_connection_id'):
+        try:
+            ssh_user = ssh_connections.get(workspace.store, record['ssh_connection_id']).get('user') or None
+        except ValueError:
+            pass  # A missing linked account cannot authorize unprivileged recovery.
+    command_access = {'ssh_user': ssh_user, 'sudo': (record or {}).get('sudo', False)}
+    rows = recovery.commands(target, node['engine'], node['product'], node['install'], **command_access)
     continuation = _restart_context(session, node, workspace)
     if continuation is not None:
         remaining = next(row for row in continuation['plan']['nodes'] if row['name'] == node['name'])
-        start_rows = recovery.commands(remaining, node['engine'], node['product'], node['install'])
+        start_rows = recovery.commands(remaining, node['engine'], node['product'], node['install'], **command_access)
         # Only a normal start may use the pre-start snapshot. Bootstrap and
         # recovery rows always use the current truthful inventory above.
         rows = [row for row in rows if row['id'] != 'start']
@@ -1151,12 +1179,6 @@ def _command_rows(session, node, workspace):
                        runnable_reason='Acknowledge the shared cluster history before showing this command.')
         if row.get('requires') or row.get('after'):
             row.update(runnable=False, runnable_reason='Verify this conditional transition manually before running it.')
-        if row.get('argv') and row.get('writes') and (record or {}).get('sudo'):
-            row['argv'] = ['sudo', '-n', '--'] + row['argv']
-            row['command'] = ' '.join(shlex.quote(part) for part in row['argv'])
-            problem = recovery.argv_problem(row['argv'])
-            if problem:
-                row.update(runnable=False, runnable_reason=problem)
         result.append(row)
     return result
 
@@ -1416,7 +1438,9 @@ def _host_proof(session, node, workspace, row_id, database_password=None):
         raise ValueError('The saved Primary view changed after collection. Collect and review again. Nothing was run.')
     if view:
         if not proved or recovery._fixed_uuid(view['my_uuid']) != recovery._fixed_uuid(proved):
-            raise ValueError('The SSH host does not match this node\'s last proved communication UUID. Nothing was run.')
+            raise ValueError('The SSH host does not match this node\'s last proved communication UUID: '
+                             'either this is another host, or the node restarted without a saved view since that read. '
+                             'Nothing was run.')
         return {'gcomm_uuid': proved, 'my_uuid': view['my_uuid'], 'read_on': files['read_on'], 'warning': None}
     if not files['missing_view']:
         raise ValueError('The SSH host identity could not be checked. Nothing was run.')
@@ -1549,7 +1573,8 @@ def _run(payload, workspace):
                         'id': details['attempt_id'], 'program': program, 'complete': True, 'exit_code': 0})
                     if parsed['uuid'] is not None and parsed['seqno'] is not None:
                         node.update(state_uuid=parsed['uuid'], seqno=parsed['seqno'], gtid=parsed['gtid'],
-                                    source='recovered', collected_at=_now())
+                                    source='recovered', collected_at=_now(),
+                                    safe_to_bootstrap=(node.get('grastate') or {}).get('safe_to_bootstrap'))
                         _changed(session)
                 if row['id'] != 'recover' or outcome == 'unknown':
                     keep_starts = row['id'] == 'start' and _restart_started(session, node)
