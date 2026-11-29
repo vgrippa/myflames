@@ -560,12 +560,23 @@
 /* The icon rail leaves more than 640 px of view at a 720 px window, but
    three 212 px cards plus gaps and frame padding still cannot fit. */
 @container view (max-width: 760px) {
-  /* Shorter tiles, so the first tab's content starts above the fold. */
-  .cluster-tiles .metric-tile {
+  /* The kit's narrow tiles form a sideways scrolling strip of 44 px rows,
+     which clips a tile mid-word ("This node S"). The Cluster summary wraps to
+     two short rows instead; they stay shorter than the default tiles so the
+     first tab's content still starts above the fold. The selectors outrank the
+     kit's narrow-row rules. */
+  .cluster-view .cluster-tiles .tile-grid {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+  .cluster-view .cluster-tiles .tile-item {
+    flex: 1 1 240px;
+  }
+  .cluster-view .cluster-tiles .tile-grid .metric-tile {
     min-height: 0;
     padding-block: var(--space-1-5);
   }
-  .cluster-tiles .tile-value {
+  .cluster-view .cluster-tiles .tile-grid .tile-value {
     font-size: var(--text-lg);
     line-height: var(--leading-lg);
   }
@@ -1023,4 +1034,70 @@
 
 .cluster-peer-findings > .cluster-row-label {
   display: block;
+}
+
+/* The health window: the busy line while it measures (in the status area)
+   and the compact "Last N s" block under the tiles. */
+.cluster-window-status {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+}
+
+.cluster-window-busy {
+  align-self: center;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: cluster-window-pulse 1s ease-in-out infinite;
+}
+
+@keyframes cluster-window-pulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cluster-window-busy {
+    animation: none;
+  }
+}
+
+.cluster-window {
+  margin-top: var(--space-3);
+}
+
+.cluster-window > .cluster-row-label {
+  display: block;
+}
+
+.cluster-window-ist,
+.cluster-window-latency {
+  margin: var(--space-1-5) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.cluster-window-findings {
+  margin: 0 0 var(--space-3);
+}
+
+.cluster-window-findings > .cluster-row-label {
+  display: block;
+}
+
+/* A configuration finding's variable name, as code after the title. */
+.cluster-finding-setting {
+  margin-left: var(--space-1-5);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
 }

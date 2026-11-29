@@ -50,7 +50,9 @@ export type ClusterRouter = {
   ports: Partial<Record<"RWEndpoint" | "ROEndpoint" | "RWSplitEndpoint" | "RWXEndpoint" | "ROXEndpoint", string>>;
 };
 
-export type ClusterFinding = { id: string; status: "watch" | "problem"; title: string; text: string; member?: string };
+export type ClusterFinding = { id: string; status: "watch" | "problem"; title: string; text: string; member?: string;
+  /** A configuration finding's variable name (galera_checks); absent otherwise. */
+  setting?: string | null };
 
 export type ClusterReport = {
   schema_version: "cluster-1.0" | "cluster-1.1";
@@ -290,6 +292,50 @@ export type ClusterPeersReport = {
 
 export const readClusterPeers = (connection: Connection, signal?: AbortSignal) =>
   api<ClusterPeersReport>("live/cluster/peers", { connection }, signal);
+
+/** One rate entry of the health window: the counter's delta over the window
+ * and its per-second rate (galera_window._rate_entry); null when unknown. */
+export type ClusterWindowRate = { delta: number | null; rate: number | null };
+
+/** The health window of the connected Galera or PXC node (galera-window-1.0,
+ * myflames/galera_window.py): two status samples a few seconds apart, so the
+ * flow-control and conflict figures cover now instead of since start. Read on
+ * Cluster open and the place's own Refresh only, never on a timer and never
+ * from the Server place's Refresh all. */
+export type ClusterWindowReport = {
+  schema: "galera-window-1.0";
+  available: boolean;
+  /** Why the window was not measured, when available is false. */
+  message?: string;
+  /** Report finding ids the window's findings replace (they cover now, the
+   * report's cover since the last status reset). */
+  supersedes?: string[];
+  interval_s?: number | null;
+  rates?: Record<string, ClusterWindowRate> & { flow_control_paused?: number | null };
+  now?: {
+    local_recv_queue?: number | null; local_send_queue?: number | null;
+    flow_control_active?: boolean | null; flow_control_requested?: boolean | null;
+    applier_thread_count?: number | null; thread_count?: number | null;
+    open_transactions?: number | null; last_committed?: number | null; uptime_s?: number | null;
+  };
+  since_reset?: Record<string, number | string | null> & { label?: string };
+  ist?: {
+    local_cached_downto?: number | null; last_committed?: number | null;
+    cached_seqnos?: number | null; safety_gap?: number | null; safe_ist_seqno?: number | null;
+    safe_seqnos?: number | null; applied_per_s?: number | null; scope?: string;
+    donor_coverage_estimate_s?: number | null; summary?: string | null;
+  };
+  latency?: {
+    raw?: string | null; min_s?: number | null; avg_s?: number | null; max_s?: number | null;
+    stddev_s?: number | null; count?: number | null; scope?: string; note?: string;
+  };
+  delayed?: { uuid: string; addr: string | null; count: number }[];
+  findings?: ClusterFinding[];
+  notes?: string[];
+};
+
+export const readClusterWindow = (connection: Connection, signal?: AbortSignal) =>
+  api<ClusterWindowReport>("live/cluster/window", { connection }, signal);
 
 /** The peer rows a member card may show: a proved read of that member. */
 export const peerReadOnNode = (p: ClusterPeer) =>

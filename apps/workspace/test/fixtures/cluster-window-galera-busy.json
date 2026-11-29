@@ -1,0 +1,131 @@
+{
+ "schema": "galera-window-1.0",
+ "available": true,
+ "supersedes": [
+  "flow_control",
+  "cert_failures"
+ ],
+ "interval_s": 5,
+ "rates": {
+  "replicated": {
+   "delta": 25,
+   "rate": 5
+  },
+  "replicated_bytes": {
+   "delta": 65488,
+   "rate": 13097.6
+  },
+  "received": {
+   "delta": 28,
+   "rate": 5.6
+  },
+  "received_bytes": {
+   "delta": 3120,
+   "rate": 624
+  },
+  "local_commits": {
+   "delta": 5,
+   "rate": 1
+  },
+  "local_cert_failures": {
+   "delta": 3,
+   "rate": 0.6
+  },
+  "local_bf_aborts": {
+   "delta": 1,
+   "rate": 0.2
+  },
+  "local_replays": {
+   "delta": 0,
+   "rate": 0
+  },
+  "last_committed": {
+   "delta": 50,
+   "rate": 10
+  },
+  "flow_control_paused_ns": {
+   "delta": 1300000000,
+   "rate": 260000000
+  },
+  "flow_control_paused": 0.26,
+  "flow_control_sent": {
+   "delta": 2,
+   "rate": 0.4
+  },
+  "flow_control_recv": {
+   "delta": 0,
+   "rate": 0
+  }
+ },
+ "now": {
+  "local_recv_queue": 4,
+  "local_send_queue": 0,
+  "flow_control_active": false,
+  "flow_control_requested": false,
+  "applier_thread_count": 1,
+  "thread_count": 2,
+  "open_transactions": 0,
+  "last_committed": 73,
+  "uptime_s": null
+ },
+ "since_reset": {
+  "scope": "since_last_flush_status",
+  "label": "Values since the last FLUSH GLOBAL STATUS (or FLUSH STATUS on PXC and MariaDB before 11.5.1) or provider start, not just this sampling window.",
+  "flow_control_paused": 0,
+  "local_recv_queue_min": 0,
+  "local_recv_queue_max": 4,
+  "local_recv_queue_avg": 0.0769231,
+  "local_send_queue_min": 0,
+  "local_send_queue_max": 1,
+  "local_send_queue_avg": 0,
+  "cert_deps_distance": 1.4,
+  "apply_window": 1,
+  "commit_window": 1
+ },
+ "ist": {
+  "local_cached_downto": 26,
+  "last_committed": 73,
+  "cached_seqnos": 47,
+  "safety_gap": 0,
+  "safe_ist_seqno": 26,
+  "safe_seqnos": 47,
+  "applied_per_s": 10,
+  "scope": "this_node_as_donor",
+  "donor_coverage_estimate_s": 4.7,
+  "summary": "Donor coverage estimate for another node rejoining with this node as its donor: about 5 s of writes at the current rate (10 write sets/s; 47 of 47 cached write sets after GCS's IST safety gap). The write-set cache evicts by byte size, so this assumes similar write-set sizes. IST also requires matching write-set history and an eligible donor. Only this donor is measured."
+ },
+ "latency": {
+  "raw": "0.000221/0.000547/0.00112/0.00031/57",
+  "min_s": 0.000221,
+  "avg_s": 0.000547,
+  "max_s": 0.00112,
+  "stddev_s": 0.00031,
+  "count": 57,
+  "scope": "evs_stats_report_period",
+  "note": "EVS replication latency (wsrep_evs_repl_latency, in seconds) covers the provider's own evs.stats_report_period (default PT1M), not this sampling window."
+ },
+ "delayed": [],
+ "findings": [
+  {
+   "id": "flow_control_now",
+   "status": "watch",
+   "title": "Flow control paused replication in this window",
+   "text": "Replication waited on flow control for 26% of this 5 s window (from wsrep_flow_control_paused_ns). This node sent 2 flow-control pause events in the window (wsrep_flow_control_sent), so this node triggered flow control."
+  },
+  {
+   "id": "cert_failures_now",
+   "status": "watch",
+   "title": "Certification failures in this window",
+   "text": "3 certification failures occurred in this 5 s window (0.60/s, wsrep_local_cert_failures). A certification failure happens when a local transaction's write set conflicts with a concurrent write from another node and Galera rolls it back."
+  },
+  {
+   "id": "bf_aborts_now",
+   "status": "watch",
+   "title": "Brute-force aborts in this window",
+   "text": "1 brute-force abort occurred in this 5 s window (0.20/s, wsrep_local_bf_aborts). A brute-force abort happens when a high-priority replicated transaction or total-order DDL aborts a local transaction that holds a conflicting lock."
+  }
+ ],
+ "notes": [
+  "wsrep_evs_delayed is retained EVS delay evidence, not a list of current delays. Recovered peers remain until their score decays. The evs.auto_evict setting was not read; automatic eviction is disabled by default, and new delays are listed only while it is enabled. An empty list does not establish that peers are responsive."
+ ]
+}

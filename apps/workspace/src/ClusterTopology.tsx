@@ -136,13 +136,13 @@ export function memberLabel(m: ClusterMember, localWord: string | null, word?: s
 }
 
 /** The engine and version of a node read through its saved connection. */
-function peerEngine(report: ClusterReport, peer: ClusterPeer): string {
+export function peerEngine(report: ClusterReport, peer: ClusterPeer): string {
   const engine = report.kind === "pxc" ? "PXC" : report.engine === "mariadb" ? "MariaDB" : "MySQL";
   return peer.version ? `${engine} ${peer.version}` : engine;
 }
 
 /** The full version line of a peer read, for titles. */
-function peerEngineFull(report: ClusterReport, peer: ClusterPeer): string {
+export function peerEngineFull(report: ClusterReport, peer: ClusterPeer): string {
   const short = peerEngine(report, peer);
   const product = report.kind === "pxc" ? short.replace(/^PXC/, "Percona XtraDB Cluster") : short;
   return peer.provider_version ? `${product} · Galera provider ${peer.provider_version}` : product;
@@ -150,7 +150,7 @@ function peerEngineFull(report: ClusterReport, peer: ClusterPeer): string {
 
 /** The card's own-state line for a node read through its saved connection:
  * desync and the last committed seqno, and where the read happened. */
-function peerFlow(peer: ClusterPeer): string {
+export function peerFlow(peer: ClusterPeer): string {
   return [
     peer.desync === null ? "" : `Desync ${peer.desync ? "ON" : "OFF"}`,
     typeof peer.last_committed === "number" ? `last committed ${peer.last_committed.toLocaleString()}` : "",
@@ -162,7 +162,7 @@ function peerFlow(peer: ClusterPeer): string {
  * that node's own read (its findings) over the state's own tone (Synced is
  * OK, Donor/Desynced a watch, the rest not judged). A read missing required
  * fields has no verdict from the backend, whatever the state word says. */
-function peerTone(peer: ClusterPeer): Tone {
+export function peerTone(peer: ClusterPeer): Tone {
   if (peer.incomplete.length > 0) return "unknown";
   const state = peer.state === "Synced" ? "ok" as Tone : peer.state === "Donor/Desynced" ? "watch" as Tone : "unknown" as Tone;
   if (peer.findings.some((f) => f.status === "problem")) return "problem";

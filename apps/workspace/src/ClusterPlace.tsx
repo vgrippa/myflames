@@ -27,13 +27,13 @@ import { useOpenRead, useViewOnScreen } from "./viewOnScreen";
 import { Commands, engineName, plural } from "./OpsShared";
 import {
   ageText, blindMember, checkInText, failureText, flowPercent, identityText, isGalera, isReadReplica, kindLabel,
-  memberNoun, peerReadOnNode, readCluster, readClusterPeers, stateWord, utcText, planClusterAction, sendClusterAction,
+  memberNoun, peerReadOnNode, readCluster, readClusterPeers, readClusterWindow, stateWord, utcText, planClusterAction, sendClusterAction,
   type ClusterAction, type ClusterFailure, type ClusterFinding, type ClusterMember, type ClusterPeer, type ClusterPeersReport,
-  type ClusterReport, type ClusterRouter, type ClusterSetCluster, type ClusterSetMember,
+  type ClusterReport, type ClusterRouter, type ClusterSetCluster, type ClusterSetMember, type ClusterWindowRate, type ClusterWindowReport,
 } from "./clusterApi";
 import {
   ClusterMark, ClusterTopology, GLOSSARY, instanceProfile, matchingProfile, namedGroupProfile, memberAddress, memberEngine,
-  memberEngineFull, memberFlow, memberKey, routerKey, type LocalMarker,
+  memberEngineFull, memberFlow, memberKey, peerEngine, peerEngineFull, peerFlow, peerTone, routerKey, type LocalMarker,
 } from "./ClusterTopology";
 import { ClusterSetMap } from "./ClusterSetMap";
 import { ClusterSetActionForm, type ClusterSetFormRequest } from "./ClusterSetActionForm";
@@ -253,6 +253,14 @@ type ClusterPeersState =
   | { key: string; phase: "error"; message: string }
   | { key: string; phase: "stopped" };
 
+/** The health window of the connected Galera or PXC node (galera-window-1.0):
+ * two status samples a few seconds apart, read on Cluster open and this
+ * place's own Refresh only. One flight per connection, dropped with it. */
+type ClusterWindowState =
+  | { key: string; phase: "reading" }
+  | { key: string; phase: "done"; report: ClusterWindowReport }
+  | { key: string; phase: "error"; message: string };
+
 /** One line of the per-connection list: the outcome's message (read, or not
  * read and why). */
 function peerLine(p: ClusterPeer): string {
@@ -289,6 +297,7 @@ function FindingList({ findings, names, selection, label }: {
                   <button type="button" className="text-button" onClick={() => selection.select(f.member!, true)}>{name}</button>
                   {f.title.slice(name!.length)}
                 </> : f.title}
+                {f.setting && <code className="cluster-finding-setting">{f.setting}</code>}
               </span>
               <button type="button" className="text-button cluster-finding-toggle" aria-expanded={shown} aria-controls={id}
                 onClick={() => setOpen((o) => ({ ...o, [key]: !o[key] }))}>
@@ -303,9 +312,39 @@ function FindingList({ findings, names, selection, label }: {
   );
 }
 
-/** The Cluster report's own findings. */
-function Findings({ report, selection }: { report: ClusterReport; selection: Selection }) {
-  return <FindingList findings={report.findings} names={new Map(report.members.map((m) => [m.key, m.name]))} selection={selection} label="Findings" />;
+/** "5 s" from the window's measured interval ("the window" when unknown). */
+function intervalText(seconds: number | null | undefined): string {
+  if (typeof seconds !== "number" || seconds <= 0) return "the window";
+  return `${Math.round(seconds * 10) / 10} s`;
+}
+
+/** A window rate as "12 (2.4/s)" ("Not reported" when unknown). */
+function rateText(entry?: ClusterWindowRate | null): string {
+  if (!entry || typeof entry.delta !== "number") return "Not reported";
+  const rate = typeof entry.rate === "number" ? ` (${entry.rate.toLocaleString()}/s)` : "";
+  return `${entry.delta.toLocaleString()}${rate}`;
+}
+
+/** The window's EVS replication latency line ("avg 0.5 ms, max 1.1 ms"). */
+function latencyText(w: ClusterWindowReport): string {
+  const l = w.latency;
+  if (!l || typeof l.avg_s !== "number") return "";
+  const ms = (s: number) => (s * 1000 < 1 ? "<1 ms" : `${Math.round(s * 10000) / 10} ms`);
+  return `Replication latency (the provider's own stats period): avg ${ms(l.avg_s)}${typeof l.max_s === "number" ? `, max ${ms(l.max_s)}` : ""}`;
+}
+
+/** The compact rows of the "Last N s" block; since-start values stay as context. */
+function windowRows(w: ClusterWindowReport): [string, ReactNode][] {
+  const rows: [string, ReactNode][] = [
+    ["Flow control paused", `${flowPercent(w.rates?.flow_control_paused)}${typeof w.since_reset?.flow_control_paused === "number" ? ` · since reset ${flowPercent(w.since_reset.flow_control_paused)}` : ""}`],
+    ["Applied write sets", rateText(w.rates?.last_committed)],
+    ["Replicated", rateText(w.rates?.replicated)],
+    ["Received", rateText(w.rates?.received)],
+  ];
+  const recv = w.now?.local_recv_queue;
+  const send = w.now?.local_send_queue;
+  if (recv != null || send != null) rows.push(["Queues now", `receive ${recv ?? "?"} · send ${send ?? "?"}`]);
+  return rows;
 }
 
 /** One action group (cluster-wide on the overview, or a member's on its
@@ -592,6 +631,53 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
     peerAbort.current = null;
     controller?.abort();
   }, []);
+  // The health window (galera-window-1.0): the connected node's own wsrep
+  // rates and findings over a few seconds, on Cluster open and this place's
+  // own Refresh. Never on a timer, never from the Server place's Refresh all,
+  // never after an action; it needs no Group connection (it samples the
+  // connection in use) and never delays the report.
+  const [healthWindow, setHealthWindow] = useState<ClusterWindowState | null>(null);
+  const windowAbort = useRef<AbortController | null>(null);
+  const windowRequested = useRef<string | null>(null);
+  async function readWindow() {
+    // Single flight per connection.
+    if (reads.currentKey() !== reads.key || disabled || windowAbort.current) return;
+    const controller = new AbortController();
+    windowAbort.current = controller;
+    const key = reads.key;
+    setHealthWindow({ key, phase: "reading" });
+    try {
+      const result = await readClusterWindow(connection, controller.signal);
+      if (windowAbort.current !== controller) return; // the connection changed
+      setHealthWindow({ key, phase: "done", report: result });
+    } catch (error) {
+      if (windowAbort.current !== controller) return;
+      setHealthWindow({ key, phase: "error", message: failureText((error as Error).message) });
+    } finally {
+      if (windowAbort.current === controller) windowAbort.current = null;
+    }
+  }
+  /** A window trigger cancels an in-flight window read and starts a fresh one. */
+  function restartWindow() {
+    const controller = windowAbort.current;
+    windowAbort.current = null;
+    controller?.abort();
+    void readWindow();
+  }
+  // A connection change drops window results and in-flight answers.
+  useEffect(() => {
+    windowRequested.current = null;
+    const controller = windowAbort.current;
+    windowAbort.current = null;
+    controller?.abort();
+    setHealthWindow(null);
+  }, [reads.key]);
+  // Unmounted: nothing waits for the window read.
+  useEffect(() => () => {
+    const controller = windowAbort.current;
+    windowAbort.current = null;
+    controller?.abort();
+  }, []);
   // Opening Cluster on screen reads the peers once per connection, after the
   // report, even when Refresh all already supplied it. A report Refresh all
   // changes while the place is open starts nothing (peerRequested holds).
@@ -601,19 +687,33 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
     peerRequested.current = reads.key;
     void readPeers();
   }, [peersOpenReady, reads.key]);
+  // Opening Cluster on screen measures the health window once per connection,
+  // after the report, for an available Galera or PXC report only.
+  const windowOpenReady = !disabled && !!onScreen && !stale && !!report && report.available && isGalera(report);
+  useEffect(() => {
+    if (!windowOpenReady || windowRequested.current === reads.key) return;
+    windowRequested.current = reads.key;
+    void readWindow();
+  }, [windowOpenReady, reads.key]);
   async function load(force = false, peers: "no" | "after-report" | "after-action" = "no") {
     if (disabled) return;
     const key = reads.key;
     const read = await reads.run("cluster", "Reading the cluster…", readCluster, onReport, { force, onError: (message) => onFailure?.(reads.key, message) });
     if (reads.currentKey() !== key) return;
+    // The health window follows only the place's own report reads (Refresh,
+    // Retry) on an available Galera or PXC report.
+    if (peers === "after-report" && read && read.report.available && isGalera(read.report)) restartWindow();
     // The peer read starts after the report and never delays it; each trigger
     // cancels an in-flight peer read and starts a fresh one. After a completed
     // action it starts even when the follow-up report read failed or was
-    // superseded on this connection (read is null then); a fresh non-Galera
-    // report ends it. Switching connections never starts an old peer read.
+    // superseded on this connection (read is null then), but only when the
+    // action came from this connection's current Galera or PXC report: an
+    // InnoDB Cluster or Group Replication action never starts Galera peer
+    // logins. A fresh non-Galera report ends it. Switching connections never
+    // starts an old peer read.
     if (peers === "no" || !connection.group_name) return;
     if (read && !(read.report.available && isGalera(read.report))) return;
-    if (peers === "after-report" && !read) return;
+    if (!read && (peers === "after-report" || !(report && report.available && isGalera(report)))) return;
     restartPeers();
   }
   // A routed zoom moved the place to the route's member (the shell's
@@ -677,6 +777,22 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
     peersByMember.set(p.member_key, p);
   }
   const groupSize = connection.group_name ? (profiles || []).filter((p) => (p.group || "").trim() === connection.group_name).length : 0;
+  // Nodes read through their saved connections (outcome read, UUID-checked):
+  // the active node is the report's own, so it is not counted again.
+  const peersRead = [...peersByMember.values()].filter((p) => p.outcome === "read").length;
+  // The health window of this connection, only while it is current.
+  const windowHere = healthWindow && healthWindow.key === reads.key ? healthWindow : null;
+  const windowReport = windowHere?.phase === "done" && windowHere.report.available ? windowHere.report : null;
+  /** A peer-read node's own row (never the local member's: the report has it). */
+  const peerOf = (m: ClusterMember): ClusterPeer | undefined => {
+    const p = galera && !m.local ? peersByMember.get(m.key) : undefined;
+    return p && peerReadOnNode(p) ? p : undefined;
+  };
+  /** A node's own wsrep value: the peer row's for a peer-read node. */
+  const nodeMetric = (m: ClusterMember, name: string): unknown => {
+    const p = peerOf(m);
+    return p ? p.metrics?.[name] : m.metrics?.[name];
+  };
 
   // Changes only on the current report of the connection in use, with its
   // write policy known and not read-only.
@@ -815,7 +931,8 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
       onSwitchConnection={stale ? undefined : onSwitchConnection} groupName={connection.group_name}
       onEditGroup={stale ? undefined : onEditGroup} />
   ) : undefined;
-  const content: InspectorContent | null = report && chosenMember ? memberInspector(report, chosenMember, stale ? bound?.label || "" : null, memberActions(chosenMember))
+  const chosenPeer = chosenMember ? peerOf(chosenMember) : undefined;
+  const content: InspectorContent | null = report && chosenMember ? memberInspector(report, chosenMember, stale ? bound?.label || "" : null, memberActions(chosenMember), chosenPeer)
     : report && chosenRouter ? routerInspector(chosenRouter, routerKey(chosenRouter, routerIndex)) : null;
 
   const memberColumns: Column<ClusterMember>[] = [
@@ -823,17 +940,28 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
     // numbers and the address whole at 1440 px.
     { key: "name", label: noun, primary: true, flex: true, width: 150, minWidth: 140, sort: (m) => m.name, render: (m) => (
       <span className="cluster-cell-name"><span className="cluster-cell-text">{m.name}</span>{m.local && <span className="cluster-local" title={marker.title}>{marker.word}</span>}</span>) },
-    { key: "state", label: "State", minWidth: 120, sort: (m) => stateWord(m), render: (m) => <ClusterMark tone={m.status as Tone} label={stateWord(m)} title={m.status_why.join(" ")} /> },
+    { key: "state", label: "State", minWidth: 120, sort: (m) => peerOf(m)?.state || stateWord(m), render: (m) => {
+      const p = peerOf(m);
+      if (p) return <ClusterMark tone={peerTone(p)} label={p.state || "Read"} title={peerFlow(p)} />;
+      return <ClusterMark tone={m.status as Tone} label={stateWord(m)} title={m.status_why.join(" ")} />;
+    } },
     ...(galera ? [] : [{ key: "role", label: "Role", sort: (m: ClusterMember) => m.role || "", render: (m: ClusterMember) => (m.role ? ROLE_WORD[m.role] || m.role : "—") }]),
     // InnoDB Cluster names members by their address (the metadata label).
     ...(members.some((m) => memberAddress(m) !== m.name) ? [{ key: "address", label: "Address", sort: (m: ClusterMember) => memberAddress(m), render: (m: ClusterMember) => memberAddress(m) }] : []),
-    { key: "version", label: "Version", sort: (m) => memberEngine(report!, m), render: (m) => memberEngine(report!, m)
-      ? <span title={memberEngineFull(report!, m)}>{memberEngine(report!, m)}</span> : <span title="Read on that node">—</span> },
+    { key: "version", label: "Version", sort: (m) => { const p = peerOf(m); return p ? peerEngine(report!, p) : memberEngine(report!, m); }, render: (m) => {
+      const p = peerOf(m);
+      if (p) return <span title={peerEngineFull(report!, p)}>{peerEngine(report!, p)}</span>;
+      return memberEngine(report!, m)
+        ? <span title={memberEngineFull(report!, m)}>{memberEngine(report!, m)}</span> : <span title="Read on that node">—</span>;
+    } },
     ...(galera ? [
-      { key: "recv", label: "Receive queue", num: true, title: "wsrep_local_recv_queue (this node only)", sort: (m: ClusterMember) => num(m.metrics.local_recv_queue), render: (m: ClusterMember) => numCell(m.metrics.local_recv_queue) },
-      { key: "send", label: "Send queue", num: true, title: "wsrep_local_send_queue (this node only)", sort: (m: ClusterMember) => num(m.metrics.local_send_queue), render: (m: ClusterMember) => numCell(m.metrics.local_send_queue) },
-      { key: "paused", label: "Flow control paused", num: true, title: `${GLOSSARY.flow} (wsrep_flow_control_paused, this node only)`, sort: (m: ClusterMember) => num(m.metrics.flow_control_paused), render: (m: ClusterMember) => typeof m.metrics.flow_control_paused === "number" ? flowPercent(m.metrics.flow_control_paused) : "—" },
-      { key: "cert", label: "Cert failures", num: true, title: "wsrep_local_cert_failures: this node's transactions rolled back by certification, cumulative (this node only)", sort: (m: ClusterMember) => num(m.metrics.local_cert_failures), render: (m: ClusterMember) => numCell(m.metrics.local_cert_failures) },
+      { key: "recv", label: "Receive queue", num: true, title: "wsrep_local_recv_queue (each node's own)", sort: (m: ClusterMember) => num(nodeMetric(m, "local_recv_queue")), render: (m: ClusterMember) => numCell(nodeMetric(m, "local_recv_queue")) },
+      { key: "send", label: "Send queue", num: true, title: "wsrep_local_send_queue (each node's own)", sort: (m: ClusterMember) => num(nodeMetric(m, "local_send_queue")), render: (m: ClusterMember) => numCell(nodeMetric(m, "local_send_queue")) },
+      { key: "paused", label: "Flow control paused", num: true, title: `${GLOSSARY.flow} (wsrep_flow_control_paused, each node's own)`, sort: (m: ClusterMember) => num(nodeMetric(m, "flow_control_paused")), render: (m: ClusterMember) => {
+        const v = nodeMetric(m, "flow_control_paused");
+        return typeof v === "number" ? flowPercent(v) : "—";
+      } },
+      { key: "cert", label: "Cert failures", num: true, title: "wsrep_local_cert_failures: the node's own transactions rolled back by certification, cumulative (each node's own)", sort: (m: ClusterMember) => num(nodeMetric(m, "local_cert_failures")), render: (m: ClusterMember) => numCell(nodeMetric(m, "local_cert_failures")) },
       ...(report?.kind === "pxc" ? [{ key: "segment", label: "Segment", num: true, title: "gmcast segment (pxc_cluster_view)", sort: (m: ClusterMember) => m.segment ?? null, render: (m: ClusterMember) => m.segment ?? "—" }] : []),
     ] : [
       { key: "queue", label: "Certification queue", num: true, title: "COUNT_TRANSACTIONS_IN_QUEUE (now): transactions waiting for conflict checks", sort: (m: ClusterMember) => num(m.metrics.transactions_in_queue), render: (m: ClusterMember) => numCell(m.metrics.transactions_in_queue) },
@@ -857,10 +985,25 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
         {ageText(r.last_check_in_age_s) || r.last_check_in}{r.from_local_copy ? " · this member's copy" : ""}</span> : "Not recorded" },
   ];
 
-  const tiles = report && isCluster ? clusterTiles(report, stale) : null;
-  const tone: Tone | undefined = !report || !isCluster ? (report && !report.available ? "unknown" : undefined) : report.status;
+  const tiles = report && isCluster ? clusterTiles(report, stale, peersRead) : null;
+  // The group's findings and the health window's findings speak for nodes and
+  // moments the report's own verdict does not cover: the summary tone folds
+  // them in (an OK report with a Watch across the group reads Watch).
+  const groupTone = worst([
+    ...(peersReport?.findings || []).map((f) => f.status as Tone),
+    ...(windowReport?.findings || []).map((f) => f.status as Tone),
+  ]);
+  const tone: Tone | undefined = !report || !isCluster ? (report && !report.available ? "unknown" : undefined)
+    : groupTone ? worst([report.status as Tone, groupTone]) : report.status;
   const failed = current ? failureText(current.message) : reads.error && !onFailure ? failureText(reads.error) : zoomMismatch;
-  const findings = isCluster && report!.findings.length > 0 && shownTab !== "routers" ? <Findings key={bound?.key} report={report!} selection={selection} /> : null;
+  // The window's findings replace the report findings they supersede (the
+  // window's cover now; the report's cover since the last status reset).
+  const superseded = new Set(windowReport?.supersedes || []);
+  const shownFindings = isCluster && shownTab !== "routers"
+    ? (superseded.size ? report!.findings.filter((f) => !superseded.has(f.id)) : report!.findings) : [];
+  const findings = shownFindings.length > 0 ? (
+    <FindingList key={bound?.key} findings={shownFindings} names={new Map(report!.members.map((m) => [m.key, m.name]))} selection={selection} label="Findings" />
+  ) : null;
   // The group's own findings, beside the Cluster findings and marked as read
   // across the group. Server text renders as text only.
   const peerFindings = isCluster && peersReport && (peersReport.findings || []).length > 0 && shownTab !== "routers" ? (
@@ -869,6 +1012,26 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
       <FindingList findings={peersReport.findings || []} names={new Map(report!.members.map((m) => [m.key, m.name]))}
         selection={selection} label="Findings read across the group" />
     </div>
+  ) : null;
+  // The window's own findings, labelled with the window they cover.
+  const windowFindings = isCluster && windowReport && (windowReport.findings || []).length > 0 && shownTab !== "routers" ? (
+    <div className="cluster-window-findings" key={`window-findings:${bound?.key}`}>
+      <span className="cluster-row-label">Last {intervalText(windowReport.interval_s)}</span>
+      <FindingList findings={windowReport.findings || []} names={new Map(report!.members.map((m) => [m.key, m.name]))}
+        selection={selection} label={`Findings of the last ${intervalText(windowReport.interval_s)}`} />
+    </div>
+  ) : null;
+  // The compact "Last N s" block: rates, the incremental-transfer estimate
+  // and latency, with the since-start values kept as context.
+  const windowBlock = galera && windowReport && showClusterSummary ? (
+    <section className="cluster-window" aria-label={`Last ${intervalText(windowReport.interval_s)}`}>
+      <span className="cluster-row-label">Last {intervalText(windowReport.interval_s)}</span>
+      <Fields rows={windowRows(windowReport)} />
+      {windowReport.ist?.summary && <p className="cluster-window-ist">{windowReport.ist.summary}</p>}
+      {latencyText(windowReport) && (
+        <p className="cluster-window-latency" title={windowReport.latency?.note}>{latencyText(windowReport)}</p>
+      )}
+    </section>
   ) : null;
   const summaryNotes = useMemo(() => {
     if (!report) return undefined;
@@ -930,6 +1093,15 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
         )}
         {peersHere?.phase === "done" && !peersHere.report.available && (
           <p className="cluster-peers-status" role="status">{peersHere.report.message || "The group members were not read."}</p>
+        )}
+        {windowHere?.phase === "reading" && (
+          <p className="cluster-window-status" role="status"><span className="cluster-window-busy" aria-hidden="true" />Measuring the last 5 s…</p>
+        )}
+        {windowHere?.phase === "done" && !windowHere.report.available && (
+          <p className="cluster-window-status" role="status">{windowHere.report.message || "The health window was not measured."}</p>
+        )}
+        {windowHere?.phase === "error" && (
+          <p className="cluster-window-status" role="status">The health window could not be read: {windowHere.message}</p>
         )}
         {actions.result && <ActionResult shown={actions.result} onClose={actions.clearResult} />}
         {/* Close leaves progress here even while the inspector hides the list. */}
@@ -1004,9 +1176,10 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
             </div>
           )}
           {/* Not OK: what is wrong comes first, above the tiles. */}
-          {showClusterSummary && report.status !== "ok" && <>{findings}{peerFindings}</>}
+          {showClusterSummary && report.status !== "ok" && <>{findings}{peerFindings}{windowFindings}</>}
           {showClusterSummary && tiles}
-          {showClusterSummary && report.status === "ok" && <>{findings}{peerFindings}</>}
+          {windowBlock}
+          {showClusterSummary && report.status === "ok" && <>{findings}{peerFindings}{windowFindings}</>}
           {shownTab === "topology" ? (
             cs && !zoom ? (
               <div className="clusterset-zoom" key="set-map">
@@ -1161,7 +1334,7 @@ function worst(tones: Tone[]): Tone | undefined {
   return tones.includes("problem") ? "problem" : tones.includes("watch") ? "watch" : undefined;
 }
 
-function clusterTiles(report: ClusterReport, stale: boolean) {
+function clusterTiles(report: ClusterReport, stale: boolean, peersRead = 0) {
   const c = report.cluster;
   const me = report.members.find((m) => m.local);
   const galera = isGalera(report);
@@ -1184,12 +1357,18 @@ function clusterTiles(report: ClusterReport, stale: boolean) {
   let membersTile;
   if (galera) {
     const judged = s.members - s.unknown;
+    // Nodes read anywhere: the active node and each peer read through its own
+    // saved connection, over the report's members.
+    const read = judged + peersRead;
     const short = c.size !== null && !!c.expected_size && c.size < c.expected_size;
+    const readText = peersRead
+      ? (read >= s.members ? "Every node read" : `${read} of ${plural(s.members, "node")} read`)
+      : (s.unknown ? `${judged} inspected here` : "");
     membersTile = (
       <MetricTile rowKey="members" label="Nodes" value={c.size === null ? "Unknown" : c.size.toLocaleString()}
         unit={c.expected_size && c.expected_size !== c.size ? `of ${c.expected_size} configured` : "in component"}
         tone={worst([...report.members.map((m) => m.status as Tone), ...(short ? ["watch" as Tone] : [])])}
-        trend={<span className="tile-hint">{[s.unknown ? `${judged} inspected here` : "", ...counts].filter(Boolean).join(" · ") || "Every node inspected here"}</span>} />
+        trend={<span className="tile-hint">{[readText, ...counts].filter(Boolean).join(" · ") || (peersRead ? "Every node read" : "Every node inspected here")}</span>} />
     );
   } else if (blind) {
     membersTile = (
@@ -1234,38 +1413,53 @@ function clusterTiles(report: ClusterReport, stale: boolean) {
   );
 }
 
-function memberInspector(report: ClusterReport, m: ClusterMember, readOn: string | null, actions?: ReactNode): InspectorContent {
-  const metrics = Object.entries(m.metrics || {}).filter(([k]) => k in METRIC_LABELS && k !== "local_state_comment");
+function memberInspector(report: ClusterReport, m: ClusterMember, readOn: string | null, actions?: ReactNode, peer?: ClusterPeer): InspectorContent {
+  // A peer-read node shows its own read: state, cluster status, desync, last
+  // committed, provider version and queues, and where the read happened.
+  const source = peer && peerReadOnNode(peer) ? peer : null;
+  const metrics = source
+    ? Object.entries(source.metrics || {}).filter(([k, v]) => k in METRIC_LABELS && k !== "local_state_comment" && v !== null && v !== undefined)
+    : Object.entries(m.metrics || {}).filter(([k]) => k in METRIC_LABELS && k !== "local_state_comment");
   const g = report.galera;
   const galera = isGalera(report);
-  const flow = memberFlow(report, m);
+  const flow = source ? peerFlow(source) : memberFlow(report, m);
+  const whys = source ? [] : m.status_why;
   return {
     key: m.key,
     title: m.name,
-    meta: <ClusterMark tone={m.status as Tone} label={stateWord(m)} />,
+    meta: source ? <ClusterMark tone={peerTone(source)} label={source.state || "Read"} /> : <ClusterMark tone={m.status as Tone} label={stateWord(m)} />,
     actions,
     body: <>
       <InspectorSection title={memberNoun(report)}>
         <Fields rows={[
-          ["Read from", m.state_source ? SOURCE_TEXT[m.state_source] || m.state_source : "Not readable from this server"],
-          !!m.pxc_status && m.state_source === "pxc_cluster_view" && ["pxc_cluster_view STATUS", m.pxc_status],
+          source ? ["Read from", `Read on ${source.profile_name || "its saved connection"} through the group`] as [string, ReactNode]
+            : ["Read from", m.state_source ? SOURCE_TEXT[m.state_source] || m.state_source : "Not readable from this server"] as [string, ReactNode],
+          !source && !!m.pxc_status && m.state_source === "pxc_cluster_view" && ["pxc_cluster_view STATUS", m.pxc_status],
+          !!source?.cluster_status && ["Cluster status", source.cluster_status],
           !!m.role && ["Role", ROLE_WORD[m.role] || m.role],
           ["Address", memberAddress(m)],
-          ["Version", memberEngineFull(report, m) || "Not visible here"],
+          ["Version", source ? peerEngineFull(report, source) : memberEngineFull(report, m) || "Not visible here"],
+          !!source && source.desync !== null && ["wsrep_desync", source.desync ? "ON" : "OFF"],
+          !!source && typeof source.last_committed === "number" && ["Last committed seqno", source.last_committed.toLocaleString()],
+          !!source?.provider_version && ["Galera provider", source.provider_version],
           !!m.uuid && ["UUID", <code className="ops-wrap">{m.uuid}</code>],
           m.local && (readOn ? ["Report read on", readOn] : ["This connection", "Yes"]),
           !!m.label && m.label !== m.name && ["Metadata label", m.label],
           !!m.communication_stack && ["Communication stack", m.communication_stack],
           m.segment !== undefined && m.segment !== null && ["Segment", String(m.segment)],
         ]} />
-        {m.status_why.map((s, i) => <p key={i}>{s}</p>)}
-        {!m.status_why.some((s) => s.includes(flow)) && <p className="hint">{flow}</p>}
+        {whys.map((s, i) => <p key={i}>{s}</p>)}
+        {(source?.notes || []).map((s, i) => <p key={`peer-note-${i}`} className="hint">{s}</p>)}
+        {!whys.some((s) => s.includes(flow)) && <p className="hint">{flow}</p>}
       </InspectorSection>
       {metrics.length > 0 && (
-        <InspectorSection title={galera ? "This node's wsrep status" : m.state_source === "replication_channel" ? "Replication channel" : "Group Replication counters"}>
+        <InspectorSection title={galera
+          ? source ? `This node's wsrep status · read on ${source.profile_name || "its saved connection"}` : "This node's wsrep status"
+          : m.state_source === "replication_channel" ? "Replication channel" : "Group Replication counters"}>
           <Fields rows={metrics.map(([k, v]) => [METRIC_LABELS[k], metricText(k, v)] as [string, string])} />
           <p className="hint">{galera
-            ? "Averages and flow control cover the time since the provider's statistics were last reset or since start."
+            ? source ? "Read on that node; averages and flow control cover the time since its provider's statistics were last reset or since start."
+              : "Averages and flow control cover the time since the provider's statistics were last reset or since start."
             : m.state_source === "replication_channel" ? "Read on this read replica; the Replication place shows the channel in detail."
               : "Queue lengths and rows validating are current; the other counts are cumulative. Another member's numbers are the ones it last sent to this member."}</p>
         </InspectorSection>
