@@ -42,8 +42,13 @@ The Database diagram's Mermaid view loads Mermaid 12.4.0
 (https://github.com/mermaid-js/mermaid), Copyright (c) 2014 - 2022 Knut
 Sveidqvist, and its parser @mermaid-js/parser 2.0.1
 (https://github.com/mermaid-js/mermaid), Copyright (c) 2023 Yokozuna59, both
-licensed under the MIT License. Mermaid's chunks also contain these runtime
-packages:
+licensed under the MIT License. Mermaid's layered layout and its shared edge
+routing code (src/rendering-util/layout-algorithms/layered/ and
+src/rendering-util/rendering-elements/routeGeometry.ts and routePath.ts in
+Mermaid's source, built into Mermaid's render chunk) are ported from or based on
+Pele (https://github.com/obsidianmd/pele), Copyright (c) 2026 kepano, used under
+the MIT License, as stated in Mermaid's THIRD_PARTY_NOTICES. Mermaid's chunks
+also contain these runtime packages:
   - under the MIT License: @braintree/sanitize-url 7.1.2
     (https://github.com/braintree/sanitize-url), Copyright (c) 2017 Braintree;
     @iconify/utils 3.1.7 (https://github.com/iconify/iconify), Copyright (c)
@@ -54,13 +59,17 @@ packages:
     Cytoscape Consortium; cytoscape-cose-bilkent 4.1.0
     (https://github.com/cytoscape/cytoscape.js-cose-bilkent), Copyright (c)
     2016-2018, The Cytoscape Consortium; cytoscape-fcose 2.2.0
-    (https://github.com/iVis-at-Bilkent/cytoscape.js-fcose), cose-base 1.0.3
-    (https://github.com/iVis-at-Bilkent/cose-base) and layout-base 1.0.2
-    (https://github.com/iVis-at-Bilkent/layout-base), Copyright (c) 2018 -
-    present, iVis-at-Bilkent (cytoscape-fcose) and Copyright (c) 2019 -
-    present, iVis@Bilkent (cose-base, layout-base); dagre-d3-es 7.0.14
-    (https://github.com/tbo47/dagre-es),
-    Copyright (c) 2012-2014 Chris Pettitt and contributors; dayjs 1.11.23
+    (https://github.com/iVis-at-Bilkent/cytoscape.js-fcose), Copyright (c)
+    2018 - present, iVis-at-Bilkent; cose-base (1.0.3 for
+    cytoscape-cose-bilkent and 2.2.0 for cytoscape-fcose,
+    https://github.com/iVis-at-Bilkent/cose-base), Copyright (c) 2019 -
+    present, iVis@Bilkent; layout-base (1.0.2 for cytoscape-cose-bilkent and
+    2.0.1 for cytoscape-fcose, https://github.com/iVis-at-Bilkent/layout-base),
+    Copyright (c) 2019 iVis@Bilkent; dagre-d3-es 7.0.14
+    (https://github.com/tbo47/dagre-es), Copyright (c) 2013 Chris Pettitt
+    (dagre-d3), Copyright (c) 2012-2014 Chris Pettitt (dagre and graphlib) and
+    Copyright (c) 2022-2024 Thibaut Lassalle, David Newell, Alois Klink,
+    Sidharth Vinod and dagre-es contributors; dayjs 1.11.23
     (https://github.com/iamkun/dayjs), Copyright (c) 2018-present, iamkun;
     es-toolkit 1.52.0 (https://github.com/toss/es-toolkit), Copyright (c) 2024
     Viva Republica, Inc.; katex 0.18.10 (https://github.com/KaTeX/KaTeX),
@@ -75,16 +84,23 @@ packages:
     Copyright (c) 2016-present Sultan Tarimo; ts-dedent 2.3.0
     (https://github.com/tamino-martinius/node-ts-dedent), Copyright (c) 2018
     Tamino Martinius;
-  - under the ISC License, Copyright 2010-2026 Mike Bostock (https://d3js.org):
-    d3-array 3.2.4, d3-axis 3.0.0, d3-color 3.1.0, d3-dispatch 3.0.1,
-    d3-format 3.1.2, d3-hierarchy 3.1.2, d3-interpolate 3.0.1, d3-path 3.1.0,
-    d3-scale 4.0.2, d3-scale-chromatic 3.1.0, d3-selection 3.0.0, d3-shape
-    3.2.0, d3-time 3.1.0, d3-time-format 4.1.0, d3-timer 3.0.1, d3-transition
-    3.0.1, d3-zoom 3.0.0 and internmap 2.0.3;
+  - under the ISC License, Copyright Mike Bostock, with the years each package
+    states in its LICENSE (https://d3js.org): d3-array 3.2.4 (2010-2023),
+    d3-axis 3.0.0 (2010-2021), d3-color 3.1.0 (2010-2022), d3-dispatch 3.0.1
+    (2010-2021), d3-format 3.1.2 (2010-2026), d3-hierarchy 3.1.2 (2010-2021),
+    d3-interpolate 3.0.1 (2010-2021), d3-path 3.1.0 (2015-2022), d3-scale
+    4.0.2 (2010-2021), d3-scale-chromatic 3.1.0 (2010-2024, which also carries
+    the ColorBrewer color schemes, Copyright 2002 Cynthia Brewer, Mark Harrower
+    and The Pennsylvania State University, under the Apache License, Version
+    2.0), d3-selection 3.0.0 (2010-2021), d3-shape 3.2.0 (2010-2022), d3-time
+    3.1.0 (2010-2022), d3-time-format 4.1.0 (2010-2021), d3-timer 3.0.1
+    (2010-2021), d3-transition 3.0.1 (2010-2021), d3-zoom 3.0.0 (2010-2021)
+    and internmap 2.0.3 (2021);
   - under the BSD 3-Clause License: d3-ease 3.0.1 (https://github.com/d3/d3-ease),
     Copyright 2010-2021 Mike Bostock and Copyright 2001 Robert Penner; d3-sankey
-    0.12.3 (https://github.com/d3/d3-sankey) with its own copies of d3-array
-    2.12.1, d3-path 1.0.9 and d3-shape 1.3.7, Copyright 2010-2020 Mike Bostock;
+    0.12.3 (https://github.com/d3/d3-sankey), Copyright 2015 Mike Bostock, with
+    its own copies of d3-array 2.12.1 (2010-2020), d3-path 1.0.9 (2015-2016)
+    and d3-shape 1.3.7 (2010-2015), Copyright Mike Bostock;
   - under the Apache License, Version 2.0: chevrotain 13.2.0 with
     @chevrotain/gast, @chevrotain/regexp-to-ast and @chevrotain/utils 13.2.0
     (https://github.com/Chevrotain/chevrotain), Copyright the Chevrotain
