@@ -1,5 +1,5 @@
 # MySQL & MariaDB EXPLAIN Flame Graphs - Python
-__version__ = "3.5.2"
+__version__ = "3.6.0"
 
 
 def render_lesson(name: str) -> str:
