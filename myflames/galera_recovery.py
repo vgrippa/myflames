@@ -24,6 +24,13 @@ alone do not establish a common transaction history.
 Recovery logs additionally require identified, complete invocation metadata
 with a verified zero exit status; see ``parse_recovered_position``.
 
+``commands`` rows also carry ``argv``, a stable ``id`` and run-mode flags;
+``argv_problem`` checks an argv for a reviewed run over SSH. ``provider_facts``
+reads four facts from wsrep_provider_options. ``paste_envelope`` and
+``parse_envelope`` wrap a pasted recovery run with its exit status.
+``bootstrap_guard`` compares this node with the read peers before a runtime
+bootstrap.
+
 Source references below are relative to the supplied source clones:
 G = galera (Codership 4.x), M = mariadb-server, P = percona-xtradb-cluster
 (8.4). PXC 8.0 uses the same recovery and bootstrap packaging paths.
@@ -33,6 +40,7 @@ import copy
 import ipaddress
 import re
 import shlex
+import unicodedata
 
 
 MAX_TEXT_BYTES = 1024 * 1024
@@ -55,6 +63,15 @@ _ACKNOWLEDGEMENT = (
     "Confirm that no node or partition was bootstrapped separately and both quorum overrides, "
     "pc.ignore_sb and pc.ignore_quorum, remained OFF on every node since all nodes last shared a Primary view."
 )
+# Run-mode argv rules (see argv_problem). Every element is shell-neutral, so
+# the remote login shell needs no quoting for any of them.
+RUNNABLE = re.compile(r"[A-Za-z0-9_./=:,@+-]{1,4096}")
+ALLOWED_PROGRAMS = ("mysqld", "mariadbd", "systemctl", "galera_new_cluster")
+SUDO_PREFIX = ("sudo", "-n", "--")
+_ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_ENVELOPE_MARKER = re.compile(r"myflames-attempt[ \t]+([^ \t]*)[ \t]+exit=([^ \t]*)")
+_PROVIDER_TEXT_LIMIT = 65536
+_PROVIDER_KEYS = ("base_dir", "pc.recovery", "pc.ignore_sb", "pc.ignore_quorum")
 
 
 def _text_problem(text):
@@ -894,17 +911,18 @@ def _pxc_helpers_problem(install):
 
 
 def _direct_command(node, install, engine, recover=False, bootstrap=False):
+    """Return the direct server invocation as argv; display joins it with shlex.quote."""
     # MariaDB's primary binary is mariadbd; mysqld requires a compat package.
-    command = "mariadbd" if engine == "mariadb" else "mysqld"
+    argv = ["mariadbd" if engine == "mariadb" else "mysqld"]
     defaults = install["config"].get("defaults_file")
     if defaults:
-        command += " --defaults-file=%s" % defaults  # Must be the first option.
+        argv.append("--defaults-file=%s" % defaults)  # Must be the first option.
     if recover:
-        command += " --wsrep-recover"
+        argv.append("--wsrep-recover")
     elif bootstrap:
-        command += " --wsrep-new-cluster"
-    command += " --user=%s --datadir=%s --wsrep-data-home-dir=%s" % (
-        install["os_user"], install["datadir"], install["state_dir"])
+        argv.append("--wsrep-new-cluster")
+    argv.extend(["--user=%s" % install["os_user"], "--datadir=%s" % install["datadir"],
+                 "--wsrep-data-home-dir=%s" % install["state_dir"]])
     if recover:
         # M/scripts/galera_recovery.sh:71-72 uses disable-log-error. In PXC,
         # mysys/my_getopt.cc:418-437,897-902 sets disabled_my_option for the
@@ -914,11 +932,41 @@ def _direct_command(node, install, engine, recover=False, bootstrap=False):
         # P/sql/mysqld.cc:10554-10575 can redirect logs or fork if daemonize
         # is inherited. Keep recovery in this capture's process and notes
         # visible; the caller must record this invocation's actual exit status.
-        return command + (" --daemonize=OFF --log-error-verbosity=3" if engine == "mysql" else "") + " --disable-log-error"
-    command += " --wsrep-start-position=%s:%d" % (_uuid(node["state_uuid"]), _integer(node["seqno"]))
+        if engine == "mysql":
+            argv.extend(["--daemonize=OFF", "--log-error-verbosity=3"])
+        return argv + ["--disable-log-error"]
+    position = "--wsrep-start-position=%s:%d" % (_uuid(node["state_uuid"]), _integer(node["seqno"]))
     if engine == "mariadb" and _gtid(node.get("gtid")) is not None:
-        command += "," + node["gtid"]
-    return command
+        position += "," + node["gtid"]
+    return argv + [position]
+
+
+def _display(argv):
+    return " ".join(shlex.quote(part) for part in argv)
+
+
+def argv_problem(argv):
+    """Return None when argv may run over SSH, otherwise a plain sentence.
+
+    Every element must match RUNNABLE, so no element needs quoting in any
+    POSIX shell or csh. An optional ``sudo -n --`` prefix (exactly those three
+    elements) may precede the program, which must be one of ALLOWED_PROGRAMS.
+    This checks the argv form only; the row rules live in ``commands``.
+    """
+    if not isinstance(argv, (list, tuple)) or not argv or any(not isinstance(part, str) for part in argv):
+        return "There is no command to run."
+    if any(RUNNABLE.fullmatch(part) is None for part in argv):
+        return "An argument contains characters that would need shell quoting, so it is not run over SSH."
+    program = list(argv)
+    if program[:1] == ["sudo"]:
+        if tuple(program[:3]) != SUDO_PREFIX:
+            return "Only the prefix sudo -n -- is allowed, so sudo never asks for a password."
+        program = program[3:]
+    if not program:
+        return "There is no command to run after sudo -n --."
+    if program[0] not in ALLOWED_PROGRAMS:
+        return "%s is not one of the programs myflames runs over SSH." % program[0]
+    return None
 
 
 def commands(node, engine, product, install):
@@ -978,6 +1026,20 @@ def commands(node, engine, product, install):
     A false safe flag withholds bootstrap until the file is edited and read
     again. Bootstrap rows carry the acknowledgement from rank(), which the UI
     must collect in addition to the usual reviewed-write authorization.
+
+    Every row also has a stable ``id`` (a fixed name for command rows,
+    ``need-1``, ``need-2`` and so on for needs rows, in order), ``sql``
+    (True only for the SQL statement row), ``argv`` (the host command as a
+    list of strings, or None for needs and SQL rows), ``runnable`` and
+    ``runnable_reason`` (None when runnable, otherwise a sentence). A host
+    row's ``command`` is the shlex.quote join of its ``argv``; the SQL row
+    keeps its statement text. A row that must wait for another names it in
+    ``after``. ``runnable`` means only that the row may be offered for a
+    reviewed run over SSH: argv passes ``argv_problem``, and the row is not a
+    needs row, not SQL (that goes through the database connection), not a
+    foreground daemon start and not a read-only check (none run over SSH in
+    this release). A row with ``requires`` still needs that condition
+    confirmed before it runs.
     """
     install = _installation(install)
     if (engine, product) not in (("mariadb", "galera"), ("mariadb", "mariadb"), ("mysql", "pxc")):
@@ -1004,23 +1066,40 @@ def commands(node, engine, product, install):
         plan = rank(evidence)
     output = []
 
-    def add(purpose, command=None, writes=False, privileged=False, needs=None, **extra):
-        item = {"purpose": purpose, "command": command, "runs_on": name,
+    def add(purpose, row_id, argv=None, sql=None, writes=False, privileged=False, needs=None,
+            foreground=False, read_only=False, **extra):
+        # argv rows display their shlex.quote join; the SQL row keeps its text.
+        argv = list(argv) if argv is not None else None
+        item = {"id": row_id, "purpose": purpose,
+                "command": _display(argv) if argv is not None else sql, "argv": argv,
+                "sql": sql is not None, "runs_on": name,
                 "writes": writes, "privileged": privileged, "needs": needs}
         item.update(extra)
+        if item["command"] is None:
+            reason = "This row is a step to check or do yourself, not a command."
+        elif sql is not None:
+            reason = "This is an SQL statement: it runs through this node's database connection, never over SSH."
+        else:
+            reason = argv_problem(argv)
+            if reason is None and foreground:
+                reason = "This starts a foreground server that runs until it exits, so it is never run over SSH."
+            elif reason is None and read_only:
+                reason = "Read-only host checks are not run over SSH in this release: run it yourself and record the result."
+        item.update(runnable=reason is None, runnable_reason=reason)
         output.append(item)
 
     def need(sentence, **extra):
-        add(sentence, needs=sentence, **extra)
+        add(sentence, "need-%d" % (1 + sum(1 for item in output if item["command"] is None)),
+            needs=sentence, **extra)
 
     if install["state_dir"] is None:
         need("Read the provider's effective wsrep_data_home_dir / base_dir before reading or editing grastate.dat or gvwstate.dat.")
     else:
         path = install["state_dir"].rstrip("/")
         add("Read grastate.dat from the provider directory; a running server needs a current SQL position.",
-            "cat -- %s/grastate.dat" % path, privileged=True)
+            "read_grastate", ["cat", "--", "%s/grastate.dat" % path], privileged=True, read_only=True)
         add("Read the last saved Primary view from the provider directory.",
-            "cat -- %s/gvwstate.dat" % path, privileged=True)
+            "read_gvwstate", ["cat", "--", "%s/gvwstate.dat" % path], privileged=True, read_only=True)
     direct_needs = _direct_needs(install)
     if current.get("running") is False and current.get("cluster_status") != "Primary":
         if direct_needs:
@@ -1029,7 +1108,7 @@ def commands(node, engine, product, install):
         else:
             add("Recover only this stopped instance. Capture the entire invocation's stdout/stderr and actual exit status "
                 "as one identified attempt; do not reuse a shared error log.",
-                _direct_command(current, install, engine, recover=True), writes=True, privileged=True)
+                "recover", _direct_command(current, install, engine, recover=True), writes=True, privileged=True)
     if plan is None:
         need("Collect and rank fresh evidence for every cluster node before generating start or bootstrap commands.")
         return output
@@ -1041,7 +1120,8 @@ def commands(node, engine, product, install):
     if current.get("running") is True:
         if plan["decision"] == "bootstrap" and plan["recommended"] == name and current.get("cluster_status") == "non-Primary":
             add("Bootstrap the selected running non-Primary node through its database connection after refreshing every node's evidence.",
-                "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';", writes=True, privileged=True, **acknowledgement)
+                "bootstrap_sql", sql="SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';",
+                writes=True, privileged=True, **acknowledgement)
         return output
     # A supposedly normal start anywhere must not create another Primary.
     config_needs = ["%s: %s" % (item["name"], _config_problem(item.get("install")))
@@ -1064,11 +1144,12 @@ def commands(node, engine, product, install):
             need(problem)
             return output
     if plan["decision"] == "restart_all":
-        command = ("systemctl start -- %s" % shlex.quote(install["unit"]) if install["kind"] == "systemd"
-                   else _direct_command(current, install, engine))
+        foreground = install["kind"] == "mysqld"
+        argv = (_direct_command(current, install, engine) if foreground
+                else ["systemctl", "start", "--", install["unit"]])
         add("Start this node normally with pc.recovery enabled, and do the same on every saved-view member. "
-            + ("This foreground daemon blocks until it exits; use a separate terminal for other nodes." if install["kind"] == "mysqld" else ""),
-            command, writes=True, privileged=True)
+            + ("This foreground daemon blocks until it exits; use a separate terminal for other nodes." if foreground else ""),
+            "start", argv, writes=True, privileged=True, foreground=foreground)
         return output
     if plan["recommended"] != name:
         return output
@@ -1081,7 +1162,8 @@ def commands(node, engine, product, install):
     if install["kind"] == "mysqld":
         add("Bootstrap this selected node once. This foreground daemon blocks until it exits; use a separate terminal "
             "for other nodes. Do not keep --wsrep-new-cluster in configuration or future starts.",
-            _direct_command(current, install, engine, bootstrap=True), writes=True, privileged=True, **acknowledgement)
+            "bootstrap", _direct_command(current, install, engine, bootstrap=True), writes=True, privileged=True,
+            foreground=True, **acknowledgement)
         return output
     config = install["config"]
     if config.get("bootstrap_matches") is not True:
@@ -1095,7 +1177,7 @@ def commands(node, engine, product, install):
                  "for this exact instance; the default helper cannot bootstrap another unit.")
         else:
             add("Bootstrap the selected stopped mariadb.service instance once using its verified helper.",
-                "galera_new_cluster", writes=True, privileged=True, **acknowledgement)
+                "bootstrap", ["galera_new_cluster"], writes=True, privileged=True, **acknowledgement)
         return output
     bootstrap_unit = config.get("bootstrap_unit")
     if bootstrap_unit != "mysql@bootstrap.service" or install["unit"] == bootstrap_unit:
@@ -1103,7 +1185,7 @@ def commands(node, engine, product, install):
              "planning its bootstrap and transition back to normal operation.")
         return output
     add("Read the bootstrap unit's enabled state. It must report disabled so a reboot cannot bootstrap again.",
-        "systemctl is-enabled -- %s" % shlex.quote(bootstrap_unit), privileged=True)
+        "check_bootstrap_unit", ["systemctl", "is-enabled", "--", bootstrap_unit], privileged=True, read_only=True)
     if config.get("bootstrap_enabled") is not False:
         need("The bootstrap unit's disabled state has not been verified. If enabled, use "
              "systemctl disable -- mysql@bootstrap.service, then read its state again and record bootstrap_enabled=False "
@@ -1114,12 +1196,254 @@ def commands(node, engine, product, install):
     # must wait for other synced members and sufficient Primary quorum.
     add("Bootstrap this selected node using the verified bootstrap unit. Its automatic restart keeps bootstrap enabled "
         "until the conditional transition below is completed.",
-        "systemctl start -- %s" % shlex.quote(bootstrap_unit), writes=True, privileged=True, **acknowledgement)
+        "bootstrap", ["systemctl", "start", "--", bootstrap_unit], writes=True, privileged=True, **acknowledgement)
     condition = ("First verify other nodes are Synced in the same Primary component and that the component can retain "
                  "quorum and all committed data while this node is stopped; refresh every node's startup configuration. "
                  "Re-read mysql@bootstrap.service with systemctl is-enabled and require disabled. If enabled, run "
                  "systemctl disable -- mysql@bootstrap.service and check again before the transition.")
-    add("After this condition is verified, stop the bootstrap unit and start the verified normal unit; keep the bootstrap unit disabled at reboot.",
-        "systemctl stop -- %s && systemctl start -- %s" % (shlex.quote(bootstrap_unit), shlex.quote(install["unit"])),
+    # Two rows, never a shell list: the start waits for the stop row.
+    add("After this condition is verified, stop the bootstrap unit; keep the bootstrap unit disabled at reboot.",
+        "stop_bootstrap_unit", ["systemctl", "stop", "--", bootstrap_unit],
         writes=True, privileged=True, requires="cluster_can_stop_bootstrap_node", needs=condition)
+    add("After the bootstrap unit has stopped, start the verified normal unit.",
+        "start_normal_unit", ["systemctl", "start", "--", install["unit"]],
+        writes=True, privileged=True, requires="cluster_can_stop_bootstrap_node", after="stop_bootstrap_unit")
     return output
+
+
+_C_SPACE = " \t\n\v\f\r"
+_PROVIDER_TRUE = ("on", "yes", "yep", "true", "sure", "yeah")
+_PROVIDER_FALSE = ("no", "off", "none", "nope", "false")
+
+
+def _provider_bool(value):
+    # G/galerautils/src/gu_utils.c:76-115 (gu_str2bool): one character is
+    # 0/N/n or 1/Y/y (case-sensitive); longer words compare with strcasecmp,
+    # which folds ASCII only. Anything else fails the conversion
+    # (G/galerautils/src/gu_config.hpp:357-367, gu_config.cpp:149-160).
+    if len(value) == 1:
+        return {"0": False, "N": False, "n": False, "1": True, "Y": True, "y": True}.get(value)
+    if not value.isascii():
+        return None
+    lower = value.lower()
+    if lower in _PROVIDER_TRUE:
+        return True
+    if lower in _PROVIDER_FALSE:
+        return False
+    return None
+
+
+def provider_facts(text):
+    """Read four facts from a wsrep_provider_options value; never guess.
+
+    Returns ``{"base_dir", "pc.recovery", "pc.ignore_sb", "pc.ignore_quorum"}``
+    with None for anything unknown: base_dir is a checked absolute path, the
+    other three are booleans. The raw text is never returned.
+
+    The value read back through SQL is the provider's printed configuration:
+    the servers refresh the variable from provider().options() at startup and
+    after every SET (M/sql/wsrep_var.cc:77-89,542-558;
+    P/sql/wsrep_var.cc:316-322,470-487). In Galera that is
+    galera_parameters_get (G/galera/src/wsrep_provider.cpp:135-156) calling
+    wsrep_get_params (G/galera/src/wsrep_params.cpp:74-79), which streams
+    gu::Config::print (G/galerautils/src/gu_config.cpp:209-232). That writes
+    ``key = value; `` for every set parameter, ordered by key (a std::map,
+    G/galerautils/src/gu_config.hpp:298), and never escapes ``;`` or ``=`` in
+    values. All four keys are always set: base_dir by
+    G/galera/src/replicator_smm_params.cpp:13,108-115, the pc keys with
+    defaults (G/gcomm/src/conf.cpp:107-109,120,126,175-176,185;
+    G/gcomm/src/defaults.cpp:53-54,60; a default counts as set,
+    G/galerautils/src/gu_config.hpp:85-89,260-264). Keys are exact,
+    case-sensitive map keys. Values are trimmed with C isspace, as
+    gu::trim does for the input form (G/galerautils/src/gu_string_utils.cpp:84-106,
+    used by gu::Config::parse, gu_config.cpp:20-68).
+
+    Because printed values are not escaped, a value could imitate a pair.
+    Printed keys are unique and strictly increasing, so a key out of order or
+    seen twice, or a segment without ``=``, makes every fact unknown. A key
+    in a segment without a terminating ``;`` (a cut-off text), a value with a
+    backslash or an extra ``=``, and text over 64 KiB are unknown.
+    """
+    facts = dict.fromkeys(_PROVIDER_KEYS)
+    if not isinstance(text, str) or len(text) > _PROVIDER_TEXT_LIMIT or "\x00" in text:
+        return facts
+    segments = text.split(";")
+    terminated = len(segments) - 1  # Text after the last ';' is unterminated.
+    values, previous = {}, None
+    for index, segment in enumerate(segments):
+        key, separator, value = segment.partition("=")
+        key = key.strip(_C_SPACE)
+        if index < terminated:
+            if not separator:
+                if segment.strip(_C_SPACE):
+                    return dict.fromkeys(_PROVIDER_KEYS)  # A value contained ';'.
+                continue
+            # std::map order is strictly increasing by bytes; anything else
+            # means a value contained "; key = value" text.
+            ordered = key.encode("utf-8", "surrogatepass")
+            if previous is not None and ordered <= previous:
+                return dict.fromkeys(_PROVIDER_KEYS)
+            previous = ordered
+        if key not in _PROVIDER_KEYS:
+            continue
+        usable = index < terminated and "=" not in value and "\\" not in segment
+        values.setdefault(key, []).append(value.strip(_C_SPACE) if usable else None)
+    for key, found in values.items():
+        if len(found) != 1 or not found[0]:
+            continue
+        if key == "base_dir":
+            try:
+                facts[key] = _path(found[0], "base_dir")
+            except ValueError:
+                facts[key] = None
+        else:
+            facts[key] = _provider_bool(found[0])
+    return facts
+
+
+def paste_envelope(attempt_id, argv):
+    """Return the command to show for a pasted run, ending with its marker.
+
+    The marker line records the shell's exit status of the command just run
+    (``$?`` in a POSIX shell). The user pastes the whole output, and
+    ``parse_envelope`` checks and strips that last line.
+    """
+    if not isinstance(attempt_id, str) or _ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise ValueError("The attempt id must be 1 to 128 letters, digits, _ or -.")
+    if (not isinstance(argv, (list, tuple)) or not argv
+            or any(not isinstance(part, str) or not part or any(c in part for c in "\x00\r\n")
+                   for part in argv)):
+        raise ValueError("The command must be a list of nonempty, single-line arguments.")
+    return '%s; echo "myflames-attempt %s exit=$?"' % (_display(argv), attempt_id)
+
+
+def parse_envelope(text, attempt_id):
+    """Check a pasted run's marker and return ``(body, exit_code)``.
+
+    The last non-empty line must be exactly ``myflames-attempt <id> exit=<N>``
+    with N from 0 to 255 (a trailing carriage return or spaces are tolerated).
+    The body is every line before it. Refuses with ValueError when the marker
+    is missing, not last, appears more than once (anywhere in a line), carries
+    another id, or the text is over MAX_TEXT_BYTES. A nonzero exit code is
+    returned, not refused: the caller passes ``{id, program, complete: True,
+    exit_code}`` to ``parse_recovered_position``, which accepts only 0.
+    """
+    if not isinstance(attempt_id, str) or _ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise ValueError("The attempt id must be 1 to 128 letters, digits, _ or -.")
+    problem = _text_problem(text)
+    if problem:
+        raise ValueError(problem)
+    # CRLF pastes keep plain lines in the body too.
+    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    found = [line for line in lines
+             if re.search(r"myflames-attempt[ \t]+[^ \t]+[ \t]+exit=[0-9]", line)]
+    if len(found) > 1:
+        raise ValueError("The attempt marker appears more than once. Paste the output of one run only.")
+    last = len(lines) - 1
+    while last >= 0 and not lines[last].strip(_C_SPACE):
+        last -= 1
+    match = _ENVELOPE_MARKER.fullmatch(lines[last].rstrip(" \t\r")) if last >= 0 else None
+    if match is None:
+        if found:
+            raise ValueError("The attempt marker must be the last line. Paste the output up to and including it.")
+        raise ValueError("The pasted text does not end with the line myflames-attempt %s exit=N. "
+                         "Paste the complete output, including that last line." % attempt_id)
+    if match.group(1) != attempt_id:
+        raise ValueError("This output belongs to another attempt. Run the command shown for this attempt.")
+    code = match.group(2)
+    if re.fullmatch(r"[0-9]{1,3}", code) is None or int(code) > 255:
+        raise ValueError("The attempt marker does not carry a valid exit status.")
+    return "\n".join(lines[:last]), int(code)
+
+
+def _guard_name(value, limit=128):
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(character for character in value
+                      if unicodedata.category(character) not in ("Cc", "Cf", "Cs"))
+    return cleaned[:limit].strip() or None
+
+
+def _sentence(text):
+    return text if text.endswith((".", "!", "?")) else text + "."
+
+
+def bootstrap_guard(local, peers, component_members):
+    """Compare this node with every read peer before a runtime bootstrap.
+
+    ``local`` is ``{state_uuid, last_committed (decimal text), gcomm_uuid}``
+    from the bound Cluster report. ``peers`` are galera-peers-1.0 rows; only
+    outcomes ``read`` and ``skipped_active`` (this node, through the request's
+    own connection) are compared, every other outcome is unread.
+    ``component_members`` are ``{name, uuid, profile_id or None}`` from the
+    bound report's members. Returns ``{refuse, warn, positions}``: sentences
+    that refuse, sentences that warn, and one position per compared row
+    (``profile_id``, ``gcomm_uuid``, ``last_committed`` as decimal text or None,
+    ``cluster_status``). Sequence numbers compare as exact integers.
+    Peer rows only feed this comparison; they never pick a write target.
+    """
+    if not isinstance(local, dict):
+        raise ValueError("Expected this node's bound position.")
+    if not isinstance(peers, (list, tuple)) or any(not isinstance(peer, dict) for peer in peers):
+        raise ValueError("Expected a list of peer rows.")
+    if (not isinstance(component_members, (list, tuple))
+            or any(not isinstance(member, dict) for member in component_members)):
+        raise ValueError("Expected a list of component members.")
+    refuse, warn, positions = [], [], []
+    local_history = _uuid(local.get("state_uuid"))
+    local_seqno = _integer(local.get("last_committed"), minimum=0)
+    local_node = _uuid(local.get("gcomm_uuid"))
+    if local_history is None or local_seqno is None:
+        refuse.append("This node's position is unknown. Refresh, then check wsrep_local_state_uuid "
+                      "and wsrep_last_committed.")
+    seen_nodes, seen_profiles = set(), set()
+    for peer in peers:
+        name = (_guard_name(peer.get("member_name")) or _guard_name(peer.get("profile_name"))
+                or _guard_name(peer.get("profile_id")) or "A saved connection")
+        profile = peer.get("profile_id") if isinstance(peer.get("profile_id"), str) else None
+        if profile:
+            seen_profiles.add(profile)
+        if peer.get("outcome") not in ("read", "skipped_active"):
+            reason = _guard_name(peer.get("message"), 512) or "It was not read."
+            warn.append("%s was not compared. %s" % (name, _sentence(reason)))
+            continue
+        node = _uuid(peer.get("node_uuid"))
+        metrics = peer.get("metrics") if isinstance(peer.get("metrics"), dict) else {}
+        history = _uuid(metrics.get("local_state_uuid"))
+        seqno = _integer(peer.get("last_committed"), minimum=0)
+        status = _guard_name(peer.get("cluster_status"))
+        if node:
+            seen_nodes.add(_fixed_uuid(node))
+        positions.append({"profile_id": profile, "gcomm_uuid": node,
+                          "last_committed": str(seqno) if seqno is not None else None,
+                          "cluster_status": status})
+        if status == "Primary":
+            refuse.append("%s reports Primary. Bootstrapping this node would split the cluster." % name)
+        if peer.get("outcome") == "skipped_active":
+            if local_node and node and _fixed_uuid(node) != _fixed_uuid(local_node):
+                refuse.append("The active connection now reaches another node than this report. "
+                              "Refresh before bootstrapping.")
+            continue
+        if local_node and node and _fixed_uuid(node) == _fixed_uuid(local_node):
+            continue
+        if peer.get("incomplete") or history is None or seqno is None:
+            warn.append("%s was not compared: its position was not read completely." % name)
+            continue
+        if local_history is not None and history != local_history:
+            refuse.append("%s has another history (state UUID %s, this node %s). Explain that before "
+                          "bootstrapping any node." % (name, history, local_history))
+        elif local_seqno is not None and seqno > local_seqno:
+            refuse.append("%s is ahead: seqno %d, this node %d. Bootstrap %s instead."
+                          % (name, seqno, local_seqno, name))
+    for member in component_members:
+        name = _guard_name(member.get("name")) or "A cluster member"
+        node = _uuid(member.get("uuid"))
+        profile = member.get("profile_id")
+        if node and ((local_node and _fixed_uuid(node) == _fixed_uuid(local_node))
+                     or _fixed_uuid(node) in seen_nodes):
+            continue
+        if not isinstance(profile, str) or not profile:
+            warn.append("%s was not compared: no saved connection in this group." % name)
+        elif profile not in seen_profiles:
+            warn.append("%s was not compared: its saved connection was not read." % name)
+    return {"refuse": refuse, "warn": warn, "positions": positions}

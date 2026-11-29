@@ -9,6 +9,7 @@ or execute the shell/SQL commands that the advisor returns for display.
 
 import ast
 import copy
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -1029,8 +1030,13 @@ class CommandTests(unittest.TestCase):
         commands = self.commands(target, "mysql", "pxc")
         self.assertEqual(command_strings(bootstrap_commands(commands)), ["systemctl start -- mysql@bootstrap.service"])
         transition = next(item for item in commands if item.get("requires") == "cluster_can_stop_bootstrap_node")
-        self.assertEqual(transition["command"],
-                         "systemctl stop -- mysql@bootstrap.service && systemctl start -- mysql@tenant.service")
+        # The former single "stop && start" row is two rows; the start waits for the stop.
+        self.assertEqual(transition["command"], "systemctl stop -- mysql@bootstrap.service")
+        follow = next(item for item in commands if item.get("after") == transition["id"])
+        self.assertEqual(follow["command"], "systemctl start -- mysql@tenant.service")
+        self.assertEqual(follow["requires"], "cluster_can_stop_bootstrap_node")
+        self.assertIs(follow["writes"], True)
+        self.assertFalse(any("&&" in cmd for cmd in command_strings(commands)))
         self.assertIn("quorum", transition["needs"])
         self.assertIn("Synced", transition["needs"])
         self.assertIn("systemctl is-enabled", transition["needs"])
@@ -1303,6 +1309,430 @@ class CommandTests(unittest.TestCase):
         original = copy.deepcopy(target)
         self.commands(target)
         self.assertEqual(target, original)
+
+
+class CommandRowTests(unittest.TestCase):
+    """argv, ids, split rows and the run-mode rules on every command row."""
+
+    commands = CommandTests.commands
+    selected = CommandTests.selected
+
+    def scenarios(self):
+        result = {"raw": self.commands(node("db-1", safe_to_bootstrap=True))}
+        result["sql"] = self.commands(self.selected([node("db-1", 150, running=True), node("db-2", 100, running=True)]))
+        pxc = installation("mysql", unit="mysql@tenant.service")
+        result["pxc"] = self.commands(self.selected([node("pxc-1", safe_to_bootstrap=True)], pxc), "mysql", "pxc")
+        result["helper"] = self.commands(self.selected([node("db-1", safe_to_bootstrap=True)]))
+        direct = installation(kind="mysqld")
+        result["direct"] = self.commands(self.selected([node("db-1", safe_to_bootstrap=True)], direct))
+        result["edit"] = self.commands(self.selected([node("db-1", safe_to_bootstrap=False)]))
+        nodes = outage_with_views()
+        result["restart"] = self.commands(recovery.rank(nodes)["nodes"][0])
+        nodes = outage_with_views()
+        for item in nodes:
+            item["install"]["kind"] = "mysqld"
+        result["restart_direct"] = self.commands(recovery.rank(nodes)["nodes"][0])
+        nodes = outage_with_views()
+        for item in nodes:
+            item["install"]["unit"] = r"mariadb@tenant\x2d1.service"
+        result["escaped"] = self.commands(recovery.rank(nodes)["nodes"][0])
+        return result
+
+    @staticmethod
+    def row(commands, row_id):
+        return next(item for item in commands if item["id"] == row_id)
+
+    def test_every_command_row_has_argv_and_display_is_the_shlex_join(self):
+        for label, commands in self.scenarios().items():
+            ids = [item["id"] for item in commands]
+            with self.subTest(label=label):
+                self.assertEqual(len(ids), len(set(ids)))
+                for item in commands:
+                    self.assertIn(item["runnable"], (True, False))
+                    self.assertEqual(item["runnable"], item["runnable_reason"] is None)
+                    if item["command"] is None:
+                        self.assertIsNone(item["argv"])
+                        self.assertFalse(item["runnable"])
+                        self.assertTrue(item["id"].startswith("need-"))
+                    elif item["sql"]:
+                        self.assertIsNone(item["argv"])
+                    else:
+                        self.assertTrue(item["argv"] and all(isinstance(part, str) for part in item["argv"]))
+                        self.assertEqual(item["command"], " ".join(shlex.quote(part) for part in item["argv"]))
+                        self.assertNotIn("&&", item["argv"])
+
+    def test_row_ids_are_stable_and_needs_are_numbered_in_order(self):
+        first, second = self.scenarios(), self.scenarios()
+        for label in first:
+            with self.subTest(label=label):
+                self.assertEqual([item["id"] for item in first[label]], [item["id"] for item in second[label]])
+                needs = [item["id"] for item in first[label] if item["command"] is None]
+                self.assertEqual(needs, ["need-%d" % (index + 1) for index in range(len(needs))])
+
+    def test_pxc_transition_is_two_rows_linked_by_after(self):
+        commands = self.scenarios()["pxc"]
+        stop = self.row(commands, "stop_bootstrap_unit")
+        start = self.row(commands, "start_normal_unit")
+        self.assertEqual(stop["argv"], ["systemctl", "stop", "--", "mysql@bootstrap.service"])
+        self.assertEqual(start["argv"], ["systemctl", "start", "--", "mysql@tenant.service"])
+        self.assertEqual(start["after"], "stop_bootstrap_unit")
+        self.assertNotIn("after", stop)
+        self.assertLess(commands.index(stop), commands.index(start))
+        for item in (stop, start):
+            self.assertEqual(item["requires"], "cluster_can_stop_bootstrap_node")
+            self.assertTrue(item["runnable"], item["runnable_reason"])
+        self.assertIn("quorum", stop["needs"])
+        self.assertEqual(self.row(commands, "bootstrap")["argv"], ["systemctl", "start", "--", "mysql@bootstrap.service"])
+        self.assertTrue(self.row(commands, "bootstrap")["runnable"])
+
+    def test_runnable_rows(self):
+        found = self.scenarios()
+        recover = self.row(found["raw"], "recover")
+        self.assertEqual(recover["argv"][:3], ["mariadbd", "--defaults-file=/etc/database.cnf", "--wsrep-recover"])
+        self.assertTrue(recover["runnable"], recover["runnable_reason"])
+        self.assertEqual(self.row(found["helper"], "bootstrap")["argv"], ["galera_new_cluster"])
+        self.assertTrue(self.row(found["helper"], "bootstrap")["runnable"])
+        start = self.row(found["restart"], "start")
+        self.assertEqual(start["argv"], ["systemctl", "start", "--", "mariadb.service"])
+        self.assertTrue(start["runnable"])
+
+    def test_escaped_unit_is_quoted_for_display_and_never_runnable(self):
+        start = self.row(self.scenarios()["escaped"], "start")
+        self.assertEqual(start["argv"][-1], r"mariadb@tenant\x2d1.service")
+        self.assertEqual(start["command"], "systemctl start -- 'mariadb@tenant\\x2d1.service'")
+        self.assertFalse(start["runnable"])
+        self.assertIn("quoting", start["runnable_reason"])
+
+    def test_foreground_daemon_starts_are_never_runnable(self):
+        found = self.scenarios()
+        for label, row_id in (("direct", "bootstrap"), ("restart_direct", "start")):
+            item = self.row(found[label], row_id)
+            with self.subTest(label=label):
+                self.assertIsNone(recovery.argv_problem(item["argv"]))
+                self.assertFalse(item["runnable"])
+                self.assertIn("foreground", item["runnable_reason"])
+        recover = self.row(found["direct"], "recover")
+        self.assertTrue(recover["runnable"], recover["runnable_reason"])
+
+    def test_sql_rows_are_never_runnable(self):
+        item = self.row(self.scenarios()["sql"], "bootstrap_sql")
+        self.assertIs(item["sql"], True)
+        self.assertIsNone(item["argv"])
+        self.assertEqual(item["command"], "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';")
+        self.assertFalse(item["runnable"])
+        self.assertIn("database connection", item["runnable_reason"])
+        self.assertEqual(item["requires_ack"], "no_separate_bootstrap")
+
+    def test_needs_manual_edits_and_read_only_checks_are_never_runnable(self):
+        found = self.scenarios()
+        edit = next(item for item in found["edit"] if "interactive editor" in (item["needs"] or ""))
+        self.assertIsNone(edit["command"])
+        self.assertFalse(edit["runnable"])
+        for row_id in ("read_grastate", "read_gvwstate"):
+            item = self.row(found["raw"], row_id)
+            self.assertEqual(item["argv"][:2], ["cat", "--"])
+            self.assertFalse(item["runnable"])
+            self.assertIn("cat is not one of the programs", item["runnable_reason"])
+        check = self.row(found["pxc"], "check_bootstrap_unit")
+        self.assertEqual(check["argv"], ["systemctl", "is-enabled", "--", "mysql@bootstrap.service"])
+        self.assertFalse(check["runnable"])
+        self.assertIn("Read-only", check["runnable_reason"])
+
+    def test_hostile_values_never_reach_a_runnable_row(self):
+        name = "db-1; $(id)"
+        for item in self.commands(node(name)):
+            self.assertFalse(any(name in part for part in item["argv"] or []))
+
+    def test_argv_problem_and_the_sudo_prefix(self):
+        self.assertIsNone(recovery.argv_problem(["systemctl", "start", "--", "mariadb.service"]))
+        self.assertIsNone(recovery.argv_problem(["sudo", "-n", "--", "systemctl", "start", "--", "mariadb.service"]))
+        self.assertIsNone(recovery.argv_problem(("sudo", "-n", "--", "galera_new_cluster")))
+        self.assertIsNone(recovery.argv_problem(["mysqld", "--user=a", "--wsrep-start-position=%s:1" % HISTORY]))
+        self.assertIsNone(recovery.argv_problem(["mariadbd", "x" * 4096]))
+        refused = [
+            None, "systemctl", [], [""], ["sudo"], ["sudo", "-n"], ["sudo", "-n", "--"],
+            ["sudo", "systemctl", "start"], ["sudo", "--", "systemctl"], ["sudo", "-S", "--", "systemctl"],
+            ["sudo", "-n", "-u", "root", "--", "systemctl"], ["sudo", "-n", "--", "sudo", "-n", "--", "systemctl"],
+            ["sudo", "-n", "--", "bash", "-c", "id"], ["bash", "-c", "id"], ["cat", "--", "/etc/passwd"],
+            ["/usr/sbin/mysqld", "--wsrep-recover"], ["systemctl", "start", "--", "a b.service"],
+            ["systemctl", "start", "--", "x$(id).service"], ["systemctl", "start", "--", "x;id"],
+            ["systemctl", "start", "--", "x\n"], ["systemctl", "start", "--", "x'y"], ["systemctl", "x" * 4097],
+            ["mariadbd", "--wsrep-recover", 7], ["systemctl", "start", "--", "\u96ea.service"],
+        ]
+        for argv in refused:
+            with self.subTest(argv=argv):
+                problem = recovery.argv_problem(argv)
+                self.assertIsInstance(problem, str)
+                self.assertTrue(problem.endswith("."))
+
+
+PRINTED_OPTIONS = (
+    # Synthetic, in gu::Config::print's "key = value; " form (not a live capture).
+    "base_dir = /var/lib/mysql/; base_host = 10.0.0.1; base_port = 4567; debug = no; "
+    "evs.view_forget_timeout = PT24H; gcache.size = 128M; gmcast.listen_addr = tcp://0.0.0.0:4567; "
+    "pc.announce_timeout = PT3S; pc.ignore_quorum = false; pc.ignore_sb = false; pc.recovery = true; "
+    "socket.ssl = NO; "
+)
+
+
+class ProviderFactsTests(unittest.TestCase):
+    def test_printed_provider_configuration(self):
+        self.assertEqual(recovery.provider_facts(PRINTED_OPTIONS),
+                         {"base_dir": "/var/lib/mysql", "pc.recovery": True,
+                          "pc.ignore_sb": False, "pc.ignore_quorum": False})
+
+    def test_every_galera_boolean_form_and_nothing_else(self):
+        true_forms = ("1", "Y", "y", "on", "ON", "yes", "Yes", "yep", "true", "TRUE", "sure", "yeah")
+        false_forms = ("0", "N", "n", "no", "No", "off", "OFF", "none", "nope", "false", "False")
+        unknown = ("", "t", "f", "2", "-1", "yess", "enabled", "tru e", "\uff34\uff32\uff35\uff25",
+                   "\u0131", "true.", "01", "Ｙ", "y\u0301")
+        for value, expected in ([(v, True) for v in true_forms] + [(v, False) for v in false_forms]
+                                + [(v, None) for v in unknown]):
+            with self.subTest(value=value):
+                facts = recovery.provider_facts("pc.ignore_sb = %s; pc.recovery =\t%s\t; " % (value, value))
+                self.assertIs(facts["pc.ignore_sb"], expected)
+                self.assertIs(facts["pc.recovery"], expected)
+
+    def test_unknown_when_absent_duplicated_cut_off_or_escaped(self):
+        cases = {
+            "": None,
+            "debug = no; ": None,
+            "pc.ignore_sb = no; pc.ignore_sb = no; ": None,
+            "socket.ssl_key = /x; pc.ignore_sb = no; " + PRINTED_OPTIONS: None,
+            "pc.ignore_sb = no": None,
+            "pc.ignore_sb = no; pc.ignore_sb = ye": None,
+            "pc.ignore_sb = n\\o; ": None,
+            "pc.ignore_sb = no = yes; ": None,
+            "pc.ignore_sb; ": None,
+            "PC.IGNORE_SB = no; ": None,
+            "pc.recovery = no; pc.ignore_sb = no; ": None,
+            "pc.ignore_sb = no; stray; ": None,
+            "pc.ignore_sb = no; ": False,
+            "  pc.ignore_sb\t=\tno ;  ": False,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertIs(recovery.provider_facts(text)["pc.ignore_sb"], expected)
+
+    def test_base_dir_must_be_a_checked_absolute_path(self):
+        for value in ("relative", "/var/lib/../mysql", "/tmp/a b", "/tmp/$(id)", "/tmp/x;id", "/tmp/\u96ea", ""):
+            with self.subTest(value=value):
+                self.assertIsNone(recovery.provider_facts("base_dir = %s; " % value)["base_dir"])
+        # In the full printed text, a value holding "; key = value" breaks the key order.
+        for value in ("/tmp/x;id", "/a; zz = b", "/a; base_host = b", "/a;pc.ignore_sb = no"):
+            with self.subTest(value=value):
+                facts = recovery.provider_facts(PRINTED_OPTIONS.replace("/var/lib/mysql/", value))
+                self.assertEqual(set(facts.values()), {None})
+        self.assertEqual(recovery.provider_facts("base_dir = /srv/provider; ")["base_dir"], "/srv/provider")
+
+    def test_hostile_and_long_text_is_bounded(self):
+        unknown = dict.fromkeys(("base_dir", "pc.recovery", "pc.ignore_sb", "pc.ignore_quorum"))
+        for text in (None, 7, b"pc.ignore_sb = no; ", "pc.ignore_sb = no;\x00 ",
+                     PRINTED_OPTIONS + "x" * 70000, ";" * (2 * 1024 * 1024)):
+            with self.subTest(text=repr(text)[:40]):
+                self.assertEqual(recovery.provider_facts(text), unknown)
+        padded = PRINTED_OPTIONS + "zz.x = %s; " % ("y" * 60000)
+        self.assertIs(recovery.provider_facts(padded)["pc.ignore_quorum"], False)
+        many = "".join("a%05d = b; " % index for index in range(5000)) + "pc.recovery = no; "
+        self.assertIs(recovery.provider_facts(many)["pc.recovery"], False)
+        facts = recovery.provider_facts(PRINTED_OPTIONS)
+        self.assertEqual(sorted(facts), sorted(unknown))
+        self.assertNotIn("128M", str(facts))
+
+
+ATTEMPT = "Q2xhdWRlLXRlc3QtMDAx_-"
+
+
+class EnvelopeTests(unittest.TestCase):
+    def test_display_command_ends_with_the_marker(self):
+        argv = ["mariadbd", "--wsrep-recover", "--disable-log-error"]
+        self.assertEqual(recovery.paste_envelope(ATTEMPT, argv),
+                         'mariadbd --wsrep-recover --disable-log-error; echo "myflames-attempt %s exit=$?"' % ATTEMPT)
+        self.assertEqual(recovery.paste_envelope(ATTEMPT, ["systemctl", "start", "--", r"a\x2d1.service"]),
+                         "systemctl start -- 'a\\x2d1.service'; echo \"myflames-attempt %s exit=$?\"" % ATTEMPT)
+
+    def test_envelope_refuses_bad_ids_and_argv(self):
+        for attempt in ("", "a b", "$(id)", 'x"y', "x`y", "x;y", "x" * 129, None, 7):
+            with self.subTest(attempt=attempt):
+                with self.assertRaises(ValueError):
+                    recovery.paste_envelope(attempt, ["mariadbd"])
+                with self.assertRaises(ValueError):
+                    recovery.parse_envelope("myflames-attempt x exit=0", attempt)
+        for argv in (None, [], "mariadbd", [""], ["mariadbd", "a\nb"], ["mariadbd", "a\rb"], ["x\x00"], [1]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ValueError):
+                    recovery.paste_envelope(ATTEMPT, argv)
+
+    def test_marker_present_is_stripped_and_feeds_parse_recovered_position(self):
+        body = recovery_log("%s:150" % HISTORY).rstrip("\n")
+        text = body + "\nmyflames-attempt %s exit=0\n\n" % ATTEMPT
+        parsed, code = recovery.parse_envelope(text, ATTEMPT)
+        self.assertEqual((parsed, code), (body, 0))
+        attempt = {"id": ATTEMPT, "program": "mariadbd", "complete": True, "exit_code": code}
+        self.assertEqual(recovery.parse_recovered_position(parsed, attempt),
+                         {"uuid": HISTORY, "seqno": 150, "gtid": None})
+
+    def test_nonzero_exit_passes_through_and_stays_unusable(self):
+        body = recovery_log("%s:150" % HISTORY).rstrip("\n")
+        parsed, code = recovery.parse_envelope(body + "\nmyflames-attempt %s exit=1" % ATTEMPT, ATTEMPT)
+        self.assertEqual(code, 1)
+        self.assertEqual(recovery.parse_envelope("myflames-attempt %s exit=255" % ATTEMPT, ATTEMPT), ("", 255))
+        attempt = {"id": ATTEMPT, "program": "mariadbd", "complete": True, "exit_code": code}
+        self.assertEqual(recovery.parse_recovered_position(parsed, attempt),
+                         {"uuid": None, "seqno": None, "gtid": None})
+
+    def test_crlf_and_the_pasted_command_line_are_tolerated(self):
+        command = recovery.paste_envelope(ATTEMPT, ["mariadbd", "--wsrep-recover"])
+        text = "$ %s\r\nline one\r\nmyflames-attempt %s exit=0 \r\n\r\n" % (command, ATTEMPT)
+        self.assertEqual(recovery.parse_envelope(text, ATTEMPT), ("$ %s\nline one" % command, 0))
+
+    def test_refusals(self):
+        line = "myflames-attempt %s exit=0" % ATTEMPT
+        cases = {
+            "missing": "WSREP: Recovered position: %s:150\n" % HISTORY,
+            "empty": "",
+            "doubled": "%s\n%s\n" % (line, line),
+            "forged in a line": "[Note] %s\n%s\n" % (line, line),
+            "another id first": "myflames-attempt other exit=0\n%s\n" % line,
+            "wrong id": "body\nmyflames-attempt other-attempt exit=0\n",
+            "not last": "%s\nlater output\n" % line,
+            "leading text": "x %s\n" % line,
+            "bad status": "myflames-attempt %s exit=256\n" % ATTEMPT,
+            "word status": "myflames-attempt %s exit=$?\n" % ATTEMPT,
+            "negative status": "myflames-attempt %s exit=-1\n" % ATTEMPT,
+            "oversize": "x" * recovery.MAX_TEXT_BYTES + "\n" + line,
+            "multibyte oversize": "\u96ea" * (recovery.MAX_TEXT_BYTES // 3 + 1) + "\n" + line,
+            "nul": "a\x00\n" + line,
+        }
+        for label, text in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError) as caught:
+                    recovery.parse_envelope(text, ATTEMPT)
+                self.assertTrue(str(caught.exception).endswith("."))
+        with self.assertRaises(ValueError):
+            recovery.parse_envelope(None, ATTEMPT)
+
+
+LOCAL = {"state_uuid": HISTORY, "last_committed": "1234", "gcomm_uuid": MEMBERS[0]}
+PEER_OUTCOMES = ("outside_view", "unproved_membership", "duplicate_of", "unproved",
+                 "mismatch", "no_password", "not_galera", "failed")
+
+
+def peer(name, seqno=1234, outcome="read", status="non-Primary", history=HISTORY, uuid=MEMBERS[1],
+         profile=None, message=None, incomplete=()):
+    return {"profile_id": profile or "profile-" + name, "profile_name": "saved " + name,
+            "member_name": name if outcome in ("read", "skipped_active") else None,
+            "node_uuid": uuid if outcome in ("read", "skipped_active") else None,
+            "outcome": outcome, "message": message or "%s: read from one backend." % name,
+            "cluster_status": status, "last_committed": seqno,
+            "metrics": {"local_state_uuid": history}, "incomplete": list(incomplete)}
+
+
+def member(name, uuid, profile=None):
+    return {"name": name, "uuid": uuid, "profile_id": profile}
+
+
+class BootstrapGuardTests(unittest.TestCase):
+    def guard(self, peers, members=(), local=None):
+        return recovery.bootstrap_guard(dict(LOCAL) if local is None else local, list(peers), list(members))
+
+    def test_peer_ahead_refuses_and_names_it(self):
+        result = self.guard([peer("galera-2", 1240)])
+        self.assertEqual(result["refuse"], ["galera-2 is ahead: seqno 1240, this node 1234. Bootstrap galera-2 instead."])
+        self.assertEqual(result["positions"], [{"profile_id": "profile-galera-2", "gcomm_uuid": MEMBERS[1],
+                                                "last_committed": "1240", "cluster_status": "non-Primary"}])
+
+    def test_behind_and_equal_peers_allow(self):
+        for seqno in (1200, 1234, "1234", "0"):
+            with self.subTest(seqno=seqno):
+                result = self.guard([peer("galera-2", seqno)], [member("galera-2", MEMBERS[1], "profile-galera-2")])
+                self.assertEqual((result["refuse"], result["warn"]), ([], []))
+                self.assertEqual(result["positions"][0]["last_committed"], str(int(seqno)))
+
+    def test_primary_peer_refuses(self):
+        result = self.guard([peer("galera-2", 10, status="Primary")])
+        self.assertEqual(result["refuse"], ["galera-2 reports Primary. Bootstrapping this node would split the cluster."])
+
+    def test_other_history_refuses(self):
+        result = self.guard([peer("galera-2", 10, history=OTHER_HISTORY)])
+        self.assertEqual(len(result["refuse"]), 1)
+        self.assertIn("galera-2 has another history", result["refuse"][0])
+        self.assertIn(OTHER_HISTORY, result["refuse"][0])
+
+    def test_unread_outcomes_warn_with_their_reason_and_never_compare(self):
+        for outcome in PEER_OUTCOMES:
+            with self.subTest(outcome=outcome):
+                row = peer("galera-2", 99999, outcome=outcome, status="Primary", history=OTHER_HISTORY,
+                           message="This saved connection could not be read.")
+                result = self.guard([row])
+                self.assertEqual(result["refuse"], [])
+                self.assertEqual(result["positions"], [])
+                self.assertEqual(result["warn"], ["saved galera-2 was not compared. This saved connection could not be read."])
+
+    def test_component_member_without_saved_connection_warns(self):
+        result = self.guard([peer("galera-2", 10)], [member("galera-1", MEMBERS[0], "profile-galera-1"),
+                                                     member("galera-2", MEMBERS[1], "profile-galera-2"),
+                                                     member("galera-3", MEMBERS[2])])
+        self.assertEqual(result["refuse"], [])
+        self.assertEqual(result["warn"], ["galera-3 was not compared: no saved connection in this group."])
+
+    def test_member_with_a_profile_but_no_row_and_unread_member_warn_once(self):
+        result = self.guard([peer("galera-3", outcome="failed", profile="p3", message="Timed out")],
+                            [member("galera-2", MEMBERS[1], "p2"), member("galera-3", MEMBERS[2], "p3")])
+        self.assertEqual(result["warn"], ["saved galera-3 was not compared. Timed out.",
+                                          "galera-2 was not compared: its saved connection was not read."])
+
+    def test_sequence_numbers_beyond_two_to_the_53_compare_exactly(self):
+        local = dict(LOCAL, last_committed=str(2 ** 53))
+        self.assertEqual(float(2 ** 53), float(2 ** 53 + 1))
+        ahead = self.guard([peer("galera-2", 2 ** 53 + 1)], local=local)
+        self.assertEqual(ahead["refuse"], ["galera-2 is ahead: seqno 9007199254740993, this node 9007199254740992. "
+                                           "Bootstrap galera-2 instead."])
+        self.assertEqual(ahead["positions"][0]["last_committed"], "9007199254740993")
+        self.assertEqual(self.guard([peer("galera-2", str(2 ** 53 + 1))], local=local)["refuse"],
+                         ahead["refuse"])
+        self.assertEqual(self.guard([peer("galera-2", str(2 ** 53))], local=local)["refuse"], [])
+        top = dict(LOCAL, last_committed=str(2 ** 63 - 2))
+        self.assertEqual(len(self.guard([peer("galera-2", 2 ** 63 - 1)], local=top)["refuse"]), 1)
+
+    def test_empty_peers_and_members(self):
+        self.assertEqual(self.guard([]), {"refuse": [], "warn": [], "positions": []})
+
+    def test_this_node_is_not_compared_with_itself(self):
+        mine = peer("galera-1", 1234, outcome="skipped_active", uuid=MEMBERS[0])
+        result = self.guard([mine], [member("galera-1", MEMBERS[0], "profile-galera-1")])
+        self.assertEqual((result["refuse"], result["warn"]), ([], []))
+        self.assertEqual(result["positions"][0]["gcomm_uuid"], MEMBERS[0])
+        moved = self.guard([peer("galera-1", 1234, outcome="skipped_active", uuid=MEMBERS[2])])
+        self.assertEqual(len(moved["refuse"]), 1)
+        self.assertIn("another node", moved["refuse"][0])
+
+    def test_incomplete_or_unknown_peer_positions_warn(self):
+        for row in (peer("galera-2", None), peer("galera-2", -1), peer("galera-2", True), peer("galera-2", 1.5e3),
+                    peer("galera-2", 10, history=None), peer("galera-2", 10, history=NIL),
+                    peer("galera-2", 99999, incomplete=["wsrep_last_committed"])):
+            with self.subTest(row=row):
+                result = self.guard([row])
+                self.assertEqual(result["refuse"], [])
+                self.assertEqual(result["warn"], ["galera-2 was not compared: its position was not read completely."])
+
+    def test_unknown_local_position_refuses(self):
+        for local in (dict(LOCAL, last_committed="-1"), dict(LOCAL, last_committed=None),
+                      dict(LOCAL, last_committed=1234.0), dict(LOCAL, last_committed=True),
+                      dict(LOCAL, state_uuid=NIL), {}):
+            with self.subTest(local=local):
+                self.assertIn("This node's position is unknown", self.guard([], local=local)["refuse"][0])
+
+    def test_rejects_malformed_inputs(self):
+        for args in ((None, [], []), (LOCAL, None, []), (LOCAL, [], None), (LOCAL, ["row"], []), (LOCAL, [], ["m"])):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    recovery.bootstrap_guard(*args)
+
+    def test_hostile_names_are_cleaned(self):
+        result = self.guard([peer("galera-2\x1b[31m\u202e", 1240)])
+        self.assertNotIn("\x1b", result["refuse"][0])
+        self.assertNotIn("\u202e", result["refuse"][0])
 
 
 class ProjectInvariantTests(unittest.TestCase):
