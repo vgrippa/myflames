@@ -11,7 +11,11 @@ connection over cluster-galera-1..3:
   galera-1 becomes Primary. Finally recover galera-2 and galera-3 and wait for
   3 Synced.
 
-- test_02: crash all three nodes. Link each node's SSH sidecar profile
+- test_02: crash all three nodes. Before the crash, each node's own
+  connection reads its effective wsrep_cluster_address through the query
+  editor, and the install evidence attests the startup configuration
+  (no persistent --wsrep-new-cluster, the address read). Link each node's
+  SSH sidecar profile
   (cluster-galera-N-ssh) through /node with sftp_state_dir /data and collect:
   every node's evidence comes from grastate.dat over SFTP with seqno -1 and
   the plan refuses with the node needs. Set the galera_host_commands
@@ -105,6 +109,35 @@ class GaleraRecoveryTest(unittest.TestCase):
     def _node_rows(self, report):
         return dict((row.get("profile_id"), row) for row in report.get("nodes") or ())
 
+    def startup_address(self, profile):
+        """This node's effective wsrep_cluster_address over its own connection."""
+        try:
+            result = self.lab.api("/api/editor/run", {
+                "tab_id": "galera-recovery", "connection": conn_for(profile),
+                "sql": "SHOW GLOBAL VARIABLES LIKE 'wsrep_cluster_address'", "wait": 15})
+        finally:
+            try:
+                self.lab.api("/api/editor/close", {"tab_id": "galera-recovery",
+                                                   "connection": conn_for(profile)})
+            except LabError:
+                pass
+        self.assertEqual(result.get("status"), "complete",
+                         "wsrep_cluster_address read on %s: %s"
+                         % (profile["name"], redact(result.get("message") or result.get("error"))))
+        for entry in (result.get("run") or {}).get("results") or ():
+            if entry.get("type") != "rows":
+                continue
+            names = [c.get("name") for c in entry.get("columns") or ()]
+            for row in entry.get("rows") or ():
+                row = dict(zip(names, row))
+                if str(row.get("Variable_name") or "").lower() == "wsrep_cluster_address":
+                    value = row.get("Value")
+                    self.assertIsInstance(value, str)
+                    self.assertTrue(value.startswith("gcomm://"),
+                                    "wsrep_cluster_address on %s is %r" % (profile["name"], value))
+                    return value
+        self.fail("no wsrep_cluster_address row on %s" % profile["name"])
+
     def wait_all_synced(self, timeout=300):
         """Every node's own report: local member Synced, cluster size 3."""
         def check():
@@ -177,9 +210,15 @@ class GaleraRecoveryTest(unittest.TestCase):
         self.assertTrue(session, "no recovery session in the collect response")
         for profile in self.nodes:
             # The facts SQL cannot see: installation kind, the operating-system
-            # account and the verified standard defaults selection.
+            # account and the verified standard defaults selection, plus the
+            # attested effective startup configuration: the lab's normal start
+            # does not persist --wsrep-new-cluster, and the address is this
+            # node's own live wsrep_cluster_address, read before the crash.
+            facts = dict(INSTALL, config={"defaults_file": None,
+                                          "wsrep_new_cluster": False,
+                                          "wsrep_cluster_address": self.startup_address(profile)})
             self.recovery("evidence", {"session": session, "node": profile["id"],
-                                       "kind": "install", "facts": dict(INSTALL)})
+                                       "kind": "install", "facts": facts})
         crashed = False
         preference_set = False
         recovered = {}
