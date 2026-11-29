@@ -12386,7 +12386,9 @@ folded as `per_server`, `auto_increment_increment` as `same`), `accounts` and
 re-read verification, token replay refusal, and verified restore also in
 `tearDownClass` on failure), `live_shell` (MySQL Shell Rejoin of
 mf-ic-3 through the group, and a line-1 identity mismatch on a real mysqlsh
-stopping before line 2, classified `identity_mismatch`; both run in the
+in Python mode stopping before line 2, classified `identity_mismatch` with
+the product's guard rules, while the matching identity prints the per-run
+guard value and reaches line 2; both run in the
 lab-runner container, `scripts/lab-runner/Dockerfile`, on `mf-ic-net` with the
 worktree mounted read-only; the rejoin is restored also on failure) and
 `live_editor_proxysql` (Query editor runs through the ProxySQL frontend; Stop

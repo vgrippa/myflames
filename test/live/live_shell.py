@@ -5,7 +5,7 @@ the lab-runner container (scripts/lab-runner/Dockerfile) on mf-ic-net with the
 worktree mounted read-only; this module drives docker and asserts on the
 scenario output. Covers: Rejoin of mf-ic-3 through the group after a Stop
 (test/live/_container_rejoin.py), and a line-1 identity mismatch on a real
-mysqlsh stopping before line 2 (test/live/_container_mismatch.py). The rejoin
+mysqlsh in Python mode stopping before line 2 (test/live/_container_mismatch.py). The rejoin
 scenario restores the member also on failure.
 
 Run: scripts/live-tests.sh shell   (or MYFLAMES_LIVE_LABS=1 with the ic lab up)
@@ -82,9 +82,10 @@ class ShellLabTest(unittest.TestCase):
                 rows[name.strip()] = (int(rc), ran2 == "True", verdict)
         self.assertEqual(sorted(rows), ["right identities", "wrong group name", "wrong server uuid"],
                          "unexpected scenario output:\n%s" % out[-2000:])
-        rc, ran2, _v = rows["right identities"]
-        self.assertEqual((rc, ran2), (0, True),
-                         "the matching identity must reach line 2:\n%s" % out[-2000:])
+        rc, ran2, verdict = rows["right identities"]
+        self.assertEqual((rc, ran2, verdict), (0, True, "clean"),
+                         "the matching identity must print the per-run guard value and reach line 2:\n%s"
+                         % out[-2000:])
         for name in ("wrong group name", "wrong server uuid"):
             with self.subTest(case=name):
                 rc, ran2, verdict = rows[name]
