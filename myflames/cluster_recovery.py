@@ -288,11 +288,14 @@ def _host_keys(record):
     except (OSError, UnicodeError):
         raise ValueError(TRUST) from None
     port = record.get('port') or 22
-    host = record['host']
+    # OpenSSH lowercases the host before it writes or looks up known_hosts:
+    # plain names compare without case and hashed names hash the lowercase
+    # host. _host_key_alias and the audit's ssh-keygen search use the same.
+    host = record['host'].lower()
     names = {'[%s]:%d' % (host, port)} if port != 22 else {host, '[%s]:22' % host}
 
     def matches(name):
-        if name in names:
+        if name.lower() in names:
             return True
         if name.startswith('|1|'):
             try:
@@ -326,8 +329,11 @@ def _host_keys(record):
 
 
 def _host_key_alias(record):
+    # Lower case, as OpenSSH writes and prints it, so the reviewed alias, the
+    # known_hosts names and the audit search all agree for any saved casing.
     port = record.get('port') or 22
-    return '[%s]:%s' % (record['host'], port) if port != 22 else record['host']
+    host = record['host'].lower()
+    return '[%s]:%s' % (host, port) if port != 22 else host
 
 
 def _transport_function(module, name, keywords):
@@ -532,6 +538,8 @@ def _transport_trust(record, explicit, argv):
     # files above are hashed into the review but cannot widen what SSH accepts.
     raw = contents(record['_known_hosts'])
     if raw is not None:
+        # The alias is lower case: ssh-keygen -F hashes the name exactly as
+        # given, so a mixed-case search would miss a hashed entry ssh accepts.
         found = local([keygen, '-F', alias, '-f', record['_known_hosts']])
         if found.returncode not in (0, 1):
             raise ValueError('A configured SSH trusted-key file could not be searched. Nothing was run.')
@@ -852,17 +860,26 @@ def _restart_fixed_facts(node):
     return facts
 
 
-def _restart_started(session, node):
+def _reviewed_install(workspace, node):
+    """The saved galera_node revision and installation hash of one node."""
+    record = _record(workspace, node['profile_id']) or {}
+    return {'revision': record.get('revision', 0), 'install_hash': _hash(record.get('install'))}
+
+
+def _restart_started(session, node, reviewed):
     """Keep only normal-start authority after an attempted restart_all step.
 
     Call before marking the started node unknown. The public inventory keeps
     its actual observations; this private snapshot only reconstructs normal
     starts for the as-yet unstarted nodes. Other evidence changes discard it.
+    `reviewed` holds every node's saved revision and installation hash, read
+    after the run's final check and before the command was sent.
     """
     continuation = session.get('restart_continuation')
     if continuation is None:
         plan = _rank(session)
-        if plan['decision'] != 'restart_all' or not session['inventory_complete']:
+        if (plan['decision'] != 'restart_all' or not session['inventory_complete']
+                or not isinstance(reviewed, dict) or set(reviewed) != set(session['nodes'])):
             return False
         continuation = {
             'plan': copy.deepcopy(plan), 'evidence_hash': _evidence_hash(session),
@@ -871,6 +888,9 @@ def _restart_started(session, node):
                       for key, value in session['nodes'].items()},
             'remaining': {key: _restart_node_evidence(value)
                           for key, value in session['nodes'].items()},
+            # The saved installation each node was reviewed with. A later
+            # remaining start refuses when a started node's record differs.
+            'reviewed': copy.deepcopy(reviewed),
         }
         session['restart_continuation'] = continuation
     if node['node'] not in continuation['remaining']:
@@ -899,10 +919,11 @@ def _restart_context(session, node, workspace):
     if continuation is None or node['node'] not in continuation['remaining']:
         return None
     valid = session['inventory_complete'] and tuple(session['nodes']) == continuation['inventory']
+    advanced = {}
     if valid:
         for key in continuation['inventory']:
             current = session['nodes'][key]
-            _node_record(session, current, workspace)
+            record = _node_record(session, current, workspace)
             if key in continuation['remaining']:
                 unchanged = _restart_node_evidence(current) == continuation['remaining'][key]
             else:
@@ -911,15 +932,29 @@ def _restart_context(session, node, workspace):
                 # the other members. Missing positions do not become facts;
                 # a fresh answering node must prove its original identities.
                 if current.get('sql') != 'read':
+                    # Without a fresh SQL read the started node offers no new
+                    # installation or engine facts, so only the reviewed
+                    # snapshot can supply them. _node_record only compares the
+                    # saved record with this fresh collection; compare the
+                    # saved record with the reviewed one, so a record changed
+                    # since the review refuses the remaining starts.
+                    saved = {'revision': (record or {}).get('revision', 0),
+                             'install_hash': _hash((record or {}).get('install'))}
+                    if saved != continuation['reviewed'][key]:
+                        _changed(session)
+                        raise ValueError("%s's installation changed since the review. Nothing was run."
+                                         % current['name'])
                     for field in ('state_uuid', 'gcomm_uuid'):
                         if fixed[field] is None:
                             fixed[field] = continuation['fixed'][key][field]
-                    # Without a fresh SQL read the started node offers no new
-                    # installation or engine facts; the record revision above
-                    # already refuses a changed saved installation, so only
-                    # the reviewed snapshot can supply these.
                     for field in ('engine', 'product', 'install', 'pc_recovery'):
                         fixed[field] = continuation['fixed'][key][field]
+                else:
+                    # A fresh SQL read re-dates the saved record (a new
+                    # revision). When its facts equal the reviewed ones, that
+                    # record becomes the reviewed baseline for later starts.
+                    advanced[key] = {'revision': (record or {}).get('revision', 0),
+                                     'install_hash': _hash((record or {}).get('install'))}
                 unchanged = fixed == continuation['fixed'][key]
             if not unchanged:
                 valid = False
@@ -927,6 +962,7 @@ def _restart_context(session, node, workspace):
     if not valid:
         _changed(session)
         raise ValueError('The remaining restart evidence changed. Collect and review again. Nothing was run.')
+    continuation['reviewed'].update(advanced)
     return continuation
 
 
@@ -1793,7 +1829,7 @@ def _run_locked(payload, workspace, session):
             raise ValueError('A command is already running on this node. Nothing was run.')
         _RUNS[key] = {'session': session['id'], 'event': event}
     audit, progress, spawned, boundary = None, None, False, None
-    secret, database_password = None, None
+    secret, database_password, reviewed_before = None, None, None
     try:
         if session['busy']:
             raise ValueError('A command is already running in this recovery session. Nothing was run.')
@@ -1868,6 +1904,11 @@ def _run_locked(payload, workspace, session):
                     raise ValueError('Host-command preparation timed out. Review again. Nothing was run.')
 
             final_check()
+            if row['id'] == 'start' and session.get('restart_continuation') is None:
+                # The saved records this checked review runs with. A restart
+                # continuation binds them, not records read after the run.
+                reviewed_before = {key: _reviewed_install(workspace, value)
+                                   for key, value in session['nodes'].items()}
             run_host = _transport_function(galera_host, 'run', ('host_key_alias', 'on_spawn'))
             # The only remote-command sink. The pending audit and one-use
             # token consumption must both succeed before this call.
@@ -1902,7 +1943,7 @@ def _run_locked(payload, workspace, session):
                                 safe_to_bootstrap=(node.get('grastate') or {}).get('safe_to_bootstrap'))
                     _changed(session)
             if row['id'] != 'recover' or outcome == 'unknown':
-                keep_starts = row['id'] == 'start' and _restart_started(session, node)
+                keep_starts = row['id'] == 'start' and _restart_started(session, node, reviewed_before)
                 node.update(running=None, running_source=None, cluster_status=None, local_state=None)
                 if not keep_starts:
                     _changed(session)
@@ -1934,7 +1975,7 @@ def _run_locked(payload, workspace, session):
                 # authority between this failure and the HTTP handler.
                 if row['id'] == 'recover':
                     _discard_position(session, node)
-                keep_starts = row['id'] == 'start' and _restart_started(session, node)
+                keep_starts = row['id'] == 'start' and _restart_started(session, node, reviewed_before)
                 node.update(running=None, running_source=None, cluster_status=None, local_state=None)
                 if not keep_starts:
                     _changed(session)
