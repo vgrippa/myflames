@@ -4596,13 +4596,34 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   openers, with `(?<![\w])_[\w]+` word boundaries in `_SECRET_VALUE` and
   `_SECRET_VALUE_OPENER` so introducers do not backtrack inside words and hex/bit
   boundaries so identifiers glued to a keyword such as `0x4142SOURCE_PASSWORD`
-  do not swallow the keyword). Because the credential-clause
-  scanner rewrite was reverted (`1b94b68f`), credential clauses require
-  whitespace between the keyword and value (known limit: forms with a comment
-  or no whitespace such as `IDENTIFIED BY'x'` or `IDENTIFIED BY /* c */ 'x'`,
-  MariaDB `IDENTIFIED VIA ... USING`/`AS` chains, and server error echoes that
-  start inside a secret such as `ERROR 1064 ... near '<tail of the secret>'`
-  can still remain unredacted as in 3.5.1; in rare malformed text that 3.5.1
+  do not swallow the keyword). Credential clauses separate their tokens with
+  white space; SQL comments between a keyword and its value are covered by a
+  second run of the same patterns over `_comment_blanked_view(text)`, a
+  same-length copy where plain comments outside backtick identifiers become
+  spaces (`/* */`, `-- ` and `#` comments, line breaks kept; an unclosed `/*`
+  blanks to the end; for `/*!NNNNN` and `/*M!NNNNN` only the markers and the
+  closing `*/` become spaces, so executable bodies stay), with the union of
+  both passes hidden in the original text. The view is built only when the
+  text holds `/*`, `--` or `#` and a credential pattern's keyword gate passed;
+  the view scan and the extra pass stay linear in the text length, a view
+  match whose quoted value holds a comment of that view is dropped (a string
+  literal cannot contain one), and secrets written inside comments stay
+  hidden through the original-text pass. A `*_PASSWORD`
+  keyword directly after a quote counts only in a server syntax-error echo
+  (`near 'MASTER_PASSWORD='x'' at line 1`). When a failed statement carried a
+  credential (redaction changed it), `AuditTrail.complete` and the Query
+  editor store the error code prefix (matched only at the start of the
+  message) and the fixed sentence `CREDENTIAL_MESSAGE_OMITTED` instead of the
+  server text for `error` records, in any
+  `lc_messages` language, because the echo can start at `BY`, `AS`,
+  `REPLACE`, `=` or inside the value (known limits: a value glued to its
+  keyword with no separator, such as `IDENTIFIED BY'x'`, stays visible,
+  because a quote right after `BY` cannot be told apart from the end of a
+  string literal such as `'IDENTIFIED BY'`; some MariaDB `IDENTIFIED VIA|WITH ... OR ...`
+  chain forms, a comment-separated credential that itself sits inside a
+  comment, and a line comment holding a bare CR before its LF can also stay
+  visible; in
+  rare malformed text that 3.5.1
   also mishandled differently, a server `ERROR 1231` echo whose value is cut
   before its closing quote, a custom-`DELIMITER` script where a secret
   variable follows a comma-prefixed assignment after a `DELIMITER` change, or

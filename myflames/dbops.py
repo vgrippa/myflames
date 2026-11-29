@@ -3682,6 +3682,178 @@ _SECRET_VALUE = (
 _SECRET_VALUE_FIRST_CHARS = frozenset("'\"\\0_xbnXBN")
 _SECRET_VALUE_OPENER = re.compile(
     r"(?:(?<![\w])_[\w]+(?:\s+[XBN])?\s*|[XBN]\s*)?(\\?)(['\"])", re.I)
+# The credential patterns separate their tokens with plain white space. SQL
+# comments between a credential keyword and its value are covered by a second
+# run of the same patterns over _comment_blanked_view(text) (see redact's
+# credential pass): one linear scan per pattern per text, never a per-keyword
+# comment rescan.
+_VIEW_BLANK_CHARS = re.compile(r"[^\r\n]")
+_VIEW_LINE_END = re.compile(r"[\r\n]")
+
+
+def _comment_blanked_view(text, backslash_escapes=True, top_level=None):
+    """Same-length copy of *text* with plain SQL comments replaced by spaces.
+
+    Line breaks stay, so every position and line number is unchanged. String
+    literals and backtick identifiers keep their quote structure (single and
+    double quotes honor backslash escapes under *backslash_escapes* and
+    doubled quotes in both readings). ``-- `` and ``#`` comments blank up to
+    but not including the line break; an unclosed ``/*`` blanks to the end of
+    the text. Executable comments (``/*!NNNNN``, ``/*M!NNNNN``) keep their
+    body: only the opening marker and the closing ``*/`` become spaces.
+    String literals can hold dynamic SQL (PREPARE), which redact scans as
+    text everywhere else, so comment markers inside a string literal are
+    blanked the same way; backtick identifiers stay opaque. One linear pass;
+    credential tokens separated only by comments or executable markers appear
+    adjacent in the view.
+    """
+    n = len(text)
+    spans = []
+    strings = []
+    pos = 0
+    exec_body = False
+
+    while pos < n:
+        ch = text[pos]
+        if ch in "'\"`":
+            quote = ch
+            start = pos
+            pos += 1
+            closed = False
+            while pos < n:
+                c = text[pos]
+                if c == quote:
+                    if text[pos + 1:pos + 2] == quote:
+                        pos += 2
+                        continue
+                    pos += 1
+                    closed = True
+                    break
+                if c == '\\' and backslash_escapes and quote != '`':
+                    pos = min(n, pos + 2)
+                    continue
+                pos += 1
+            if quote != '`':
+                strings.append((start, pos, closed))
+            continue
+        if text.startswith('/*', pos):
+            marker_end = None
+            if text.startswith('/*!', pos):
+                end = pos + 2
+                while end < n and text[end] == '!':
+                    end += 1
+                if end < n and text[end] == '-':
+                    end += 1
+                while end < n and text[end].isdigit():
+                    end += 1
+                marker_end = end
+            elif text[pos + 2:pos + 4] in ('M!', 'm!'):
+                end = pos + 4
+                if end < n and text[end] == '-':
+                    end += 1
+                while end < n and text[end].isdigit():
+                    end += 1
+                marker_end = end
+            if marker_end is not None:
+                spans.append((pos, marker_end))
+                exec_body = True
+                pos = marker_end
+                continue
+            end = text.find('*/', pos + 2)
+            end = n if end < 0 else end + 2
+            spans.append((pos, end))
+            pos = end
+            continue
+        if exec_body and text.startswith('*/', pos):
+            spans.append((pos, pos + 2))
+            exec_body = False
+            pos += 2
+            continue
+        line_comment = ch == '#'
+        if not line_comment and text.startswith('--', pos):
+            after = text[pos + 2:pos + 3]
+            line_comment = (not after or after in _CLIENT_SPACE
+                            or ord(after) < 32 or ord(after) == 127)
+        if line_comment:
+            line_end = _VIEW_LINE_END.search(text, pos)
+            end = n if line_end is None else line_end.start()
+            spans.append((pos, end))
+            pos = end
+            continue
+        pos += 1
+    if top_level is not None:
+        top_level.extend(spans)
+    # Dynamic SQL: blank comment markers inside string literals too, without
+    # tracking quotes there (the comment span owns its characters, as with
+    # the raw scans the credential patterns always ran).
+    for start, end, closed in strings:
+        body = text[start:end]
+        if '/*' not in body and '--' not in body and '#' not in body:
+            continue
+        at, inner_exec = start + 1, False
+        limit = end - 1 if closed else end
+        while at < limit:
+            if text.startswith('/*', at):
+                marker_end = None
+                if text.startswith('/*!', at):
+                    m_end = at + 2
+                    while m_end < limit and text[m_end] == '!':
+                        m_end += 1
+                    if m_end < limit and text[m_end] == '-':
+                        m_end += 1
+                    while m_end < limit and text[m_end].isdigit():
+                        m_end += 1
+                    marker_end = m_end
+                elif text[at + 2:at + 4] in ('M!', 'm!'):
+                    m_end = at + 4
+                    if m_end < limit and text[m_end] == '-':
+                        m_end += 1
+                    while m_end < limit and text[m_end].isdigit():
+                        m_end += 1
+                    marker_end = m_end
+                if marker_end is not None:
+                    spans.append((at, marker_end))
+                    inner_exec = True
+                    at = marker_end
+                    continue
+                c_end = text.find('*/', at + 2, limit)
+                if c_end < 0:
+                    break
+                c_end += 2
+                spans.append((at, c_end))
+                at = c_end
+                continue
+            if inner_exec and text.startswith('*/', at):
+                spans.append((at, at + 2))
+                inner_exec = False
+                at += 2
+                continue
+            inner_line = text[at] == '#'
+            if not inner_line and text.startswith('--', at):
+                after = text[at + 2:at + 3]
+                inner_line = (not after or after in _CLIENT_SPACE
+                              or ord(after) < 32 or ord(after) == 127)
+            if inner_line:
+                line_end = _VIEW_LINE_END.search(text, at, limit)
+                if line_end is None:
+                    break
+                c_end = line_end.start()
+                spans.append((at, c_end))
+                at = c_end
+                continue
+            at += 1
+    if not spans:
+        return text
+    parts, kept = [], 0
+    for start, end in sorted(spans):
+        if start < kept:
+            continue
+        parts.append(text[kept:start])
+        parts.append(_VIEW_BLANK_CHARS.sub(' ', text[start:end]))
+        kept = end
+    parts.append(text[kept:])
+    return ''.join(parts)
+
 # A bounded inventory also protects quoted SQL and server echoes, where a
 # whole-statement lexer cannot know which quote belongs to the surrounding text.
 # Recognize each quoted component as well as a quoted dotted inventory name.
@@ -3861,8 +4033,10 @@ _SECRET_PATTERNS = tuple(
         # Character-bounded account walk before recognizing an assignment.
         _SET_PASSWORD_BOUNDED,
         # SOURCE_PASSWORD = 'x', MASTER_PASSWORD = 'x', PASSWORD = 'x', OPTIONS (PASSWORD 'x'). Not a
-        # word inside quotes ('caching_sha2_password' is followed by its own closing quote).
-        r"((?<![\w'\"`])\w*PASSWORD(?:\s*=)?\s*)",
+        # word inside quotes ('caching_sha2_password' is followed by its own closing quote); a
+        # keyword directly after a quote counts only in a server syntax-error echo
+        # (near 'MASTER_PASSWORD='x'' at line 1), where an assignment or a value follows.
+        r"((?:(?<![\w'\"`])\w*PASSWORD|(?<=near ['\"])\w*PASSWORD(?=[\s=]))(?:\s*=\s*|\s*))",
     )
 ) + (
     _SECRET_VARIABLE_LITERAL,
@@ -5547,6 +5721,24 @@ def _redact_set_password_all(text):
 _UNSET = object()
 
 
+def _without_commented_values(spans, sql, comment_starts):
+    """Drop view matches whose quoted value holds a top-level comment of that
+    view: a string literal cannot contain a comment, so such a match read the
+    text under the other quote reading and its end is not the value's end."""
+    for span in spans:
+        start, end = span[0], span[1]
+        single, double = sql.find("'", start, end), sql.find('"', start, end)
+        opener = min(q for q in (single, double) if q >= 0) if (single >= 0 or double >= 0) else -1
+        if opener >= 0:
+            closer = max(sql.rfind("'", opener + 1, end), sql.rfind('"', opener + 1, end))
+            if closer < 0:
+                closer = end
+            at = bisect.bisect_right(comment_starts, opener)
+            if at < len(comment_starts) and comment_starts[at] < closer:
+                continue
+        yield span
+
+
 def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=False,
                             custom_boundaries=None, pass1_redacted=None, folded=_UNSET):
     """Run credential scans on *text* and apply their merged union once."""
@@ -5556,19 +5748,9 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
     has_backslash = '\\' in text
     set_inventory = has_eq and (
         folded is None or _may_have_set_secret_variables(folded))
-    literal_inventory = (not semicolon_only) and has_eq and (
-        folded is None or _may_have_secret_variable_literals(folded))
     set_password_possible = has_eq and (
         folded is None or ('password' in folded and 'set' in folded))
     scans = []
-    if set_password_possible:
-        spans = heapq.merge(_set_password_lexical_spans(text),
-                            _set_password_separator_spans(text),
-                            _set_password_keyword_spans(text))
-        scans.append((start, end, _secret_value_quote(text, start, end),
-                      1 if text[start] in ("'", '"') else 11)
-                     for start, end in spans)
-        scans.append(_secret_literal_readings(text, _SET_PASSWORD_LEGACY_LITERAL, 5, folded=folded))
     boundaries, prefix_boundaries = None, ()
     if set_inventory:
         if custom_boundaries is not None:
@@ -5598,25 +5780,68 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
                                  text, False, False, prefix_boundaries, pass1_redacted, True))
     elif custom_boundaries is not None:
         boundaries = custom_boundaries
-    for index, (pattern, keyword) in enumerate(zip(_SECRET_PATTERNS, _SECRET_PATTERN_KEYWORDS)):
-        if semicolon_only and pattern is not _SECRET_PATTERNS[3]:
-            continue
-        stage = 2 + index
-        if pattern is _SECRET_VARIABLE_LITERAL:
-            if literal_inventory:
-                scans.append(_secret_literal_readings(text, pattern, stage, folded=folded))
-            continue
-        if folded is not None and keyword is not None and keyword not in folded:
-            continue
-        if pattern is _SECRET_PATTERNS[2] and '(' not in text:
-            continue
-        if pattern is _SECRET_PATTERNS[3] and (
-                not has_eq or (folded is not None and 'set' not in folded)):
-            continue
-        if (pattern is _SECRET_PATTERNS[-1] and folded is not None
-                and 'random' not in folded and '[redacted]' not in folded):
-            continue
-        scans.append(_secret_literal_readings(text, pattern, stage, folded=folded))
+
+    def pattern_scans(sql, top_level=None):
+        """Keyword-driven credential scans over *sql* (the text or its
+        comment-blanked view; the view has the same length, so spans share
+        coordinates with the text)."""
+        first_scan = len(scans)
+        sql_folded = sql.lower() if sql.isascii() else None
+        sql_has_eq = '=' in sql
+        if sql_has_eq and (sql_folded is None or ('password' in sql_folded and 'set' in sql_folded)):
+            spans = heapq.merge(_set_password_lexical_spans(sql),
+                                _set_password_separator_spans(sql),
+                                _set_password_keyword_spans(sql))
+            scans.append((start, end, _secret_value_quote(sql, start, end),
+                          1 if sql[start] in ("'", '"') else 11)
+                         for start, end in spans)
+            scans.append(_secret_literal_readings(sql, _SET_PASSWORD_LEGACY_LITERAL, 5, folded=sql_folded))
+        for index, (pattern, keyword) in enumerate(zip(_SECRET_PATTERNS, _SECRET_PATTERN_KEYWORDS)):
+            if semicolon_only and pattern is not _SECRET_PATTERNS[3]:
+                continue
+            stage = 2 + index
+            if pattern is _SECRET_VARIABLE_LITERAL:
+                if ((not semicolon_only) and sql_has_eq and (
+                        sql_folded is None or _may_have_secret_variable_literals(sql_folded))):
+                    scans.append(_secret_literal_readings(sql, pattern, stage, folded=sql_folded))
+                continue
+            if sql_folded is not None and keyword is not None and keyword not in sql_folded:
+                continue
+            if pattern is _SECRET_PATTERNS[2] and '(' not in sql:
+                continue
+            if pattern is _SECRET_PATTERNS[3] and (
+                    not sql_has_eq or (sql_folded is not None and 'set' not in sql_folded)):
+                continue
+            if (pattern is _SECRET_PATTERNS[-1] and sql_folded is not None
+                    and 'random' not in sql_folded and '[redacted]' not in sql_folded):
+                continue
+            scans.append(_secret_literal_readings(sql, pattern, stage, folded=sql_folded))
+        if top_level:
+            comment_starts = [span[0] for span in top_level]
+            for index in range(first_scan, len(scans)):
+                scans[index] = _without_commented_values(scans[index], sql, comment_starts)
+
+    pattern_scan_count = len(scans)
+    pattern_scans(text)
+    if len(scans) > pattern_scan_count and ('/*' in text or '--' in text or '#' in text):
+        # Credentials separated from their keyword by SQL comments: the
+        # patterns above use white space only, so run them once more on the
+        # comment-blanked view (same length, same coordinates) instead of
+        # letting every keyword occurrence rescan comment gaps. Blanking
+        # never creates a keyword, so when no gate passed on the text no
+        # pattern can match in the view either.
+        top_level = []
+        view = _comment_blanked_view(text, backslash_escapes=True, top_level=top_level)
+        if view != text:
+            pattern_scans(view, top_level)
+        if has_backslash:
+            # Comment boundaries can shift with the backslash reading.
+            other_top_level = []
+            view_no_backslash = _comment_blanked_view(text, backslash_escapes=False, top_level=other_top_level)
+            if view_no_backslash != text and (view_no_backslash != view or other_top_level != top_level):
+                # Equal text with other top-level comments still needs its own
+                # scan: a value is kept when either reading has no comment in it.
+                pattern_scans(view_no_backslash, other_top_level)
     # Every scan uses the original quote boundaries, so one replacement
     # cannot hide a later pattern or shorten its other SQL-mode reading.
     if not scans:
@@ -5898,6 +6123,37 @@ def may_have_run(exc):
             or "timed out" in text or error_code(text) in (2006, 2013) or "Lost connection to" in text)
 
 
+# Server syntax errors echo the statement near the failure
+# (share/messages_to_clients.txt: ... near '%-.80s' at line %d), in the
+# server's lc_messages language. The echo can begin at or after the
+# credential keyword (BY, AS, REPLACE, '=', mid-value), where no keyword
+# pattern can hide the literal and no English wording can be recognized. When
+# the failed statement carried a credential, store the error code prefix plus
+# a fixed sentence instead of the server text, whatever the language.
+CREDENTIAL_MESSAGE_OMITTED = "The server's text is not stored because the statement carried a credential."
+_ERROR_MESSAGE_PREFIX = re.compile(
+    r"\bERROR\s+[0-9]{3,5}(?:\s*\([0-9A-Za-z]{5}\))?(?:\s+at\s+line\s+[0-9]+)?\s*:")
+
+
+def _credential_message(message, error=None):
+    """The error code prefix plus CREDENTIAL_MESSAGE_OMITTED, never the server
+    text. Used when redaction cannot hide the credential in the message."""
+    prefix = ''
+    if message:
+        # At the start only: a password shaped like an error code inside the
+        # echo must not be kept as the prefix.
+        match = _ERROR_MESSAGE_PREFIX.match(message.lstrip())
+        if match is not None:
+            prefix = match.group()
+    if not prefix:
+        code = error if isinstance(error, int) and not isinstance(error, bool) else error_code(error)
+        if code:
+            prefix = 'ERROR %d:' % code
+    if not prefix:
+        return CREDENTIAL_MESSAGE_OMITTED
+    return prefix + ' ' + CREDENTIAL_MESSAGE_OMITTED
+
+
 class AuditTrail(object):
     """The audit records of one requested write, for a write path to call
     in order: :meth:`attempt` before sending, then :meth:`complete`; or
@@ -5917,12 +6173,18 @@ class AuditTrail(object):
         self.started = None
         self.engine = None
         self.server_version = None
+        self._attempt_statements = ()
 
     def server(self, engine, server_version):
         self.engine, self.server_version = engine, server_version
 
     def attempt(self, statements, target=None, verified=None):
         self.started = time.monotonic()
+        # Keep the sent statements so complete() can tell, only when a message
+        # arrives, whether any of them carried a credential whose server echo
+        # could reach the audit message; successful runs pay no extra
+        # redaction pass.
+        self._attempt_statements = statements or ()
         self.id = record_attempt(self.store, self.operation, statements, self.surface, self.connection, self.safety,
                                  self.engine, self.server_version, target, verified, self.policy, self.password)
         return self.id
@@ -5932,6 +6194,11 @@ class AuditTrail(object):
             return
         self.finished = True
         duration = (time.monotonic() - self.started) * 1000.0 if self.started is not None else None
+        # Only an error message can carry the server's echo of the failed
+        # statement; every other status's message is written by the app.
+        if status == "error" and message and any(redact(s, self.password) != s
+                                                 for s in self._attempt_statements):
+            message = _credential_message(message, error)
         try:
             complete(self.store, self.id, status, outcome=outcome, error=error, message=message,
                      rows_affected=rows_affected, after=after, duration_ms=duration, password=self.password)

@@ -2976,8 +2976,15 @@ class EditorSession(EditorInsights):
                 else:
                     error = snapshot.get("error") or next(
                         (r for r in snapshot["results"] if r["type"] == "error"), {})
+                    message = error.get("message") or run.message
+                    from . import dbops
+                    if message and dbops.redact(run.sql_text, run.audit.password) != run.sql_text:
+                        # The failed statement carried a credential; the
+                        # server's echo can quote it in any lc_messages
+                        # language: keep only the error code prefix.
+                        message = dbops._credential_message(message, error.get("code"))
                     run.audit.complete("error", outcome=run.state, error=error.get("code"),
-                                       message=error.get("message") or run.message,
+                                       message=message,
                                        rows_affected=counts["affected_rows"], after=after)
         except Exception:
             pass

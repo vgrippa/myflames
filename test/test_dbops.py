@@ -2934,6 +2934,236 @@ R352_CREDENTIAL_CLAUSES = (
 )
 
 
+class TestCredentialCommentGaps(unittest.TestCase):
+    """SQL comments act as token separators in credential clauses (F2): the
+    credential patterns also run over a comment-blanked view of the text, so
+    any number and length of comments separate tokens while each scan stays
+    linear. A ``*_PASSWORD`` keyword directly after a quote counts in a server
+    syntax-error echo (``near '...'``) only (F1). Executable comments stay
+    transparent: only their markers separate tokens."""
+
+    M = 'Zk9SecretOne'
+
+    def test_comment_between_credential_tokens_hides_the_literal(self):
+        cases = (
+            "ALTER USER u IDENTIFIED BY /* new */ '%s'",
+            "ALTER USER u IDENTIFIED BY/**/'%s'",
+            "ALTER USER u IDENTIFIED BY -- rotate quarterly\n  '%s'",
+            "ALTER USER u IDENTIFIED BY # rotate quarterly\n  '%s'",
+            "ALTER USER u IDENTIFIED /* x */ BY '%s'",
+            "CREATE USER u IDENTIFIED -- x\nBY '%s'",
+            "CREATE USER u IDENTIFIED /*!80000 WITH caching_sha2_password */ BY '%s'",
+            "CREATE USER u IDENTIFIED WITH mysql_native_password /* x */ BY '%s'",
+            "SET PASSWORD = PASSWORD( /* x */ '%s')",
+            "SET PASSWORD = /* x */ '%s'",
+            "SET PASSWORD FOR 'u'@'h' = -- x\n'%s'",
+            "SET -- x\nPASSWORD FOR 'u'@'h' = '%s'",
+            "CHANGE MASTER TO MASTER_PASSWORD = /* x */ '%s'",
+            "CHANGE REPLICATION SOURCE TO SOURCE_PASSWORD /* x */ = '%s'",
+            "CHANGE REPLICATION SOURCE TO SOURCE_HOST='h',\n  SOURCE_PASSWORD= -- repl account\n  '%s'",
+            "START REPLICA USER='u' PASSWORD=/* x */'%s'",
+            "ALTER USER u IDENTIFIED BY 'n' REPLACE /* old */ '%s'",
+            "CREATE SERVER s FOREIGN DATA WRAPPER mysql OPTIONS (PASSWORD /* x */ '%s')",
+            "CLONE INSTANCE FROM u@h:3306 IDENTIFIED BY /* x */ '%s'",
+        )
+        for template in cases:
+            with self.subTest(statement=template):
+                out = dbops.redact(template % self.M)
+                self.assertNotIn(self.M, out)
+                self.assertIn('[redacted]', out)
+
+    def test_controls_without_a_comment_keep_exact_output(self):
+        cases = (
+            ("ALTER USER u IDENTIFIED BY '%s'", "ALTER USER u IDENTIFIED BY '[redacted]'"),
+            ("ALTER USER u IDENTIFIED BY\n  '%s'", "ALTER USER u IDENTIFIED BY\n  '[redacted]'"),
+            ("CREATE USER u /*!50706 IDENTIFIED BY '%s' */",
+             "CREATE USER u /*!50706 IDENTIFIED BY '[redacted]' */"),
+            ("CREATE USER u IDENTIFIED VIA ed25519 USING /* x */ PASSWORD('%s')",
+             "CREATE USER u IDENTIFIED VIA ed25519 USING /* x */ PASSWORD('[redacted]')"),
+            ("SET GLOBAL wsrep_sst_auth = /* x */ '%s'",
+             "SET GLOBAL wsrep_sst_auth = /* x */ '[redacted]'"),
+            ("SET GLOBAL wsrep_sst_auth = -- x\n'%s'",
+             "SET GLOBAL wsrep_sst_auth = -- x\n'[redacted]'"),
+        )
+        for template, expected in cases:
+            with self.subTest(statement=template):
+                self.assertEqual(dbops.redact(template % self.M), expected)
+
+    def test_password_keyword_after_quote_in_server_echo(self):
+        head = ("ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; check the manual "
+                "that corresponds to your %s server version for the right syntax to use near '%s' at line 1")
+        echoes = (
+            ("MySQL", "MASTER_PASSWORD='%s'"),
+            ("MySQL", "MASTER_PASSWORD = '%s', SOURCE_PORT = 3306"),
+            ("MySQL", 'MASTER_PASSWORD="%s"'),
+            ("MySQL", "SOURCE_PASSWORD='%s'"),
+            ("MariaDB", "SOURCE_PASSWORD='%s', MASTER_PORT=3306"),
+            ("MySQL", "PASSWORD = '%s'"),
+            ("MySQL", "PASSWORD '%s')"),
+            ("MySQL", "MASTER_PASSWORD='%s"),
+        )
+        for product, echo in echoes:
+            with self.subTest(echo=echo):
+                out = dbops.redact(head % (product, echo % self.M))
+                self.assertNotIn(self.M, out)
+                self.assertIn('[redacted]', out)
+
+    def test_quoted_plugin_name_is_not_a_password_option(self):
+        self.assertEqual(dbops.redact("IDENTIFIED WITH 'caching_sha2_password' BY '%s'" % self.M),
+                         "IDENTIFIED WITH 'caching_sha2_password' BY '[redacted]'")
+        # No keyword after the quote and no assignment: unchanged, as before.
+        self.assertEqual(dbops.redact("SELECT 'caching_sha2_password', w FROM t"),
+                         "SELECT 'caching_sha2_password', w FROM t")
+
+    def test_quoted_password_literal_is_not_a_phantom_secret(self):
+        # O1: a plain literal such as 'password=' starts no secret; the
+        # quote-preceded keyword alternative only applies to server echoes
+        # (near '...'), so these statements keep their exact text.
+        for sql in (
+                "DELETE FROM app_settings WHERE k = 'password=' AND tenant_id = 7",
+                "SELECT 'password=' AS k; UPDATE accounts SET locked = 1 WHERE name = 'bob'; SELECT 2",
+                "UPDATE c SET v = REPLACE(v, 'password=', 'pwd=') WHERE id = 7",
+                "SELECT CONCAT('password=', x) FROM t WHERE k = 'a'",
+                "INSERT INTO kv (k, v) VALUES ('db_password =', 'hunter2')",
+                'SELECT "password=" AS k, "v" AS v'):
+            with self.subTest(sql=sql):
+                self.assertEqual(dbops.redact(sql), sql)
+
+    def test_in_literal_comment_keeps_everything_but_the_credential(self):
+        # O2: an in-literal comment marker no longer blanks up to the closing
+        # quote, and a view match whose quoted value holds a top-level comment
+        # of that view is dropped, so every character except the credential
+        # literal survives.
+        cases = (
+            ("INSERT INTO tickets (title, owner) VALUES ('Reset password #4521', 'bob')",
+             "INSERT INTO tickets (title, owner) VALUES ('Reset password #4521', 'bob')"),
+            ("INSERT INTO notes VALUES ('it\\'s done');\n"
+             "ALTER USER app IDENTIFIED BY 'S3cr#t!';\n"
+             "SELECT 'keep me', 'and me';",
+             "INSERT INTO notes VALUES ('it\\'s done');\n"
+             "ALTER USER app IDENTIFIED BY '[redacted]';\n"
+             "SELECT 'keep me', 'and me';"),
+            ("ALTER USER 'o\\'brien'@'%' IDENTIFIED BY 'S3cr#t!' PASSWORD EXPIRE NEVER ACCOUNT UNLOCK;\n"
+             "SELECT 'keep';",
+             "ALTER USER 'o\\'brien'@'%' IDENTIFIED BY '[redacted]' PASSWORD EXPIRE NEVER ACCOUNT UNLOCK;\n"
+             "SELECT 'keep';"),
+        )
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                self.assertEqual(dbops.redact(sql), expected)
+
+    def test_comment_gap_abuse_stays_linear(self):
+        shapes = {
+            # An unterminated block comment must not cause quadratic work.
+            # Nothing after it can be a credential value.
+            'unterminated_block': "ALTER USER u IDENTIFIED BY /*" + "x" * (2 * 1024 * 1024),
+            # Long runs of comments before the literal: the comment-blanked
+            # view has no gap limit, so the literal stays hidden and the scan
+            # stays linear.
+            'line_comment_run': "ALTER USER u IDENTIFIED BY" + " -- rotate\n" * 100000 + "'%s'" % self.M,
+            'block_comment_run': "ALTER USER u IDENTIFIED BY" + "/* x */ " * 100000 + "'%s'" % self.M,
+        }
+        for shape, value in shapes.items():
+            with self.subTest(shape=shape):
+                began = time.monotonic()
+                out = dbops.redact(value)
+                elapsed = time.monotonic() - began
+                print('COMMENT_GAP_TIMING %s %.6fs' % (shape, elapsed), flush=True)
+                self.assertLess(elapsed, _budget(3.0))
+                self.assertNotIn(self.M, out)
+
+    def test_comment_gap_is_bounded_under_repeated_keywords(self):
+        # Every keyword occurrence pays a constant scan, so runs of credential
+        # keywords before unterminated or repeated comments stay linear.
+        shapes = {
+            'alter_unterminated_block': "ALTER USER u IDENTIFIED BY /* " * 16000,
+            'master_password_unterminated': "MASTER_PASSWORD= /* a " * 16000,
+            'quoted_password_unterminated': "'X_PASSWORD /*" * 16000,
+            'commented_keywords': "/* IDENTIFIED BY */ " * 16000,
+            'set_password_dash_one_line': "SET PASSWORD = -- " * 16000,
+            'many_empty_comments': "IDENTIFIED BY " + "/**/ " * 100000 + "'%s'" % self.M,
+        }
+        for shape, value in shapes.items():
+            with self.subTest(shape=shape):
+                began = time.monotonic()
+                out = dbops.redact(value)
+                elapsed = time.monotonic() - began
+                print('COMMENT_GAP_TIMING %s %.6fs' % (shape, elapsed), flush=True)
+                self.assertLess(elapsed, _budget(2.0))
+        self.assertNotIn(self.M, out)
+
+    def test_adjacent_comment_keyword_shapes_stay_linear(self):
+        # Adjacent ~1,000-character comments each holding a keyword (the
+        # security re-check's adj_* shapes): the comment-blanked view keeps
+        # redact linear where per-keyword comment rescans took over 30 s.
+        def rep(unit, size):
+            return unit * max(1, size // len(unit))
+
+        def unit_block(inner, size, tail=""):
+            body = inner * max(1, 1000 // len(inner))
+            return rep("/*" + body + "*/", size) + tail
+
+        def unit_block_ws(inner, size, tail=""):
+            body = inner * max(1, 1000 // len(inner))
+            return rep("/*" + body + "*/ ", size) + tail
+
+        def unit_dash(inner, size, tail=""):
+            body = inner * max(1, 1000 // len(inner))
+            return rep("-- " + body + "\n", size) + tail
+
+        def unit_hash(inner, size, tail=""):
+            body = inner * max(1, 1000 // len(inner))
+            return rep("#" + body + "\n", size) + tail
+
+        shapes = {
+            "adj_block_identified": lambda n: unit_block("IDENTIFIED/*", n),
+            "adj_block_identified_ws": lambda n: unit_block_ws("IDENTIFIED /*", n),
+            "adj_block_identified_by": lambda n: unit_block("IDENTIFIED BY/*", n),
+            "adj_block_identified_with": lambda n: unit_block("IDENTIFIED WITH p BY PASSWORD/*", n),
+            "adj_block_password": lambda n: unit_block("PASSWORD/*", n),
+            "adj_block_password_eq": lambda n: unit_block("PASSWORD=/*", n),
+            "adj_block_qpassword": lambda n: unit_block("'PASSWORD/*", n),
+            "adj_block_password_paren": lambda n: unit_block("PASSWORD/*", n, tail="("),
+            "adj_block_set": lambda n: unit_block("SET/*", n, tail=" password="),
+            "adj_block_set_password": lambda n: unit_block("SET PASSWORD/*", n, tail="="),
+            "adj_block_set_password_eq": lambda n: unit_block("SET PASSWORD=/*", n),
+            "adj_block_replace": lambda n: unit_block(" REPLACE/*", n, tail=" random [redacted]"),
+            "adj_block_random_replace": lambda n: unit_block("RANDOM/*", n, tail=" replace"),
+            "adj_block_via_using": lambda n: unit_block("VIA x USING/*", n),
+            "adj_block_with": lambda n: unit_block("WITH/*", n, tail=" using"),
+            "adj_block_using_password": lambda n: unit_block("VIA x USING PASSWORD/*", n, tail="("),
+            "adj_dash_identified": lambda n: unit_dash("IDENTIFIED -- ", n),
+            "adj_dash_password": lambda n: unit_dash("PASSWORD -- ", n),
+            "adj_dash_password_eq": lambda n: unit_dash("PASSWORD= -- ", n),
+            "adj_dash_set_password": lambda n: unit_dash("SET PASSWORD= -- ", n),
+            "adj_hash_identified": lambda n: unit_hash("IDENTIFIED#", n),
+            "adj_hash_password": lambda n: unit_hash("PASSWORD#", n),
+            "adj_hash_password_eq": lambda n: unit_hash("PASSWORD=#", n),
+            "adj_hash_set_password": lambda n: unit_hash("SET PASSWORD=#", n),
+            "adj_block_password_bs": lambda n: unit_block("PASSWORD/*", n, tail="\\"),
+            "adj_block_identified_bs": lambda n: unit_block("IDENTIFIED/*", n, tail="\\"),
+            "adj_block_set_password_eq_bs": lambda n: unit_block("SET PASSWORD=/*", n, tail="\\"),
+            "adj_hash_password_eq_bs": lambda n: unit_hash("PASSWORD=#", n, tail="\\"),
+        }
+        size = 250 * 1024
+        for shape, build in shapes.items():
+            with self.subTest(shape=shape):
+                began = time.monotonic()
+                dbops.redact(build(size))
+                elapsed = time.monotonic() - began
+                print('COMMENT_GAP_TIMING %s %.6fs' % (shape, elapsed), flush=True)
+                self.assertLess(elapsed, _budget(2.0))
+
+    def test_comment_of_any_length_separates_credential_tokens(self):
+        # The comment-blanked view has no comment length limit.
+        for size in (1000, 1100, 100000):
+            with self.subTest(size=size):
+                text = "ALTER USER u IDENTIFIED BY /*" + "x" * size + "*/ '%s'" % self.M
+                out = dbops.redact(text)
+                self.assertNotIn(self.M, out)
+                self.assertIn('[redacted]', out)
+
+
 class TestRedaction(unittest.TestCase):
     def test_r352_url_database_dialect_components_hide_numeric_slash_passwords(self):
         for scheme in ('mysql+pymysql', 'mysql+mysqlconnector',
@@ -5625,6 +5855,50 @@ class TestAudit(TempHome):
         if os.name == 'posix':
             self.assertEqual(self.store.path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(self.store.path.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_only_error_messages_are_replaced_for_a_credential_attempt(self):
+        # E2: only an error message can carry the server's echo of the failed
+        # statement; ok, refused and unknown messages are written by the app
+        # and are stored as they are.
+        statement = "ALTER USER app IDENTIFIED BY 'audit-secret-echo'"
+        for status in ('ok', 'refused', 'unknown'):
+            with self.subTest(status=status):
+                trail = self.trail()
+                audit_id = trail.attempt([statement])
+                trail.complete(status, message='app-written %s note' % status)
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                self.assertEqual(record['message'], 'app-written %s note' % status)
+        trail = self.trail()
+        audit_id = trail.attempt([statement])
+        trail.complete('error', outcome='error', error=1064,
+                       message="ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; "
+                               "... near 'audit-secret-echo' at line 1")
+        record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+        self.assertEqual(record['message'],
+                         "ERROR 1064 (42000) at line 1: " + dbops.CREDENTIAL_MESSAGE_OMITTED)
+        self.assertNotIn(b'audit-secret-echo', self.store.path.read_bytes())
+
+    def test_error_shaped_password_in_the_echo_cannot_become_the_prefix(self):
+        # H1: the error prefix matches only at the start of the message, so a
+        # password shaped like an error code inside the echo is never kept.
+        statement = "ALTER USER app IDENTIFIED BY 'audit-secret-echo'"
+        cases = (
+            ("ERROR 1064 (42000) at line 1: You have an error ... near "
+             "'BY 'ERROR 4242 (S3cr3) at line 7:'' at line 1",
+             "ERROR 1064 (42000) at line 1: " + dbops.CREDENTIAL_MESSAGE_OMITTED),
+            ("You have an error ... near 'BY 'ERROR 4242 (S3cr3) at line 7:'' at line 1",
+             "ERROR 1064: " + dbops.CREDENTIAL_MESSAGE_OMITTED),
+        )
+        for message, expected in cases:
+            with self.subTest(message=message):
+                trail = self.trail()
+                audit_id = trail.attempt([statement])
+                trail.complete('error', outcome='error', error=1064, message=message)
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                self.assertEqual(record['message'], expected)
+                self.assertNotIn('4242', record['message'])
+                self.assertNotIn('S3cr3', record['message'])
+        self.assertNotIn(b'S3cr3', self.store.path.read_bytes())
 
     def test_a_crash_leaves_outcome_unknown(self):
         trail = self.trail()
