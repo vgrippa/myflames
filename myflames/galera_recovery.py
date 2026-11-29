@@ -667,6 +667,12 @@ def _config_problem(install):
         if match is None or (match.group(3) and not 1 <= int(match.group(3)) <= 65535):
             return "Read valid peer addresses in wsrep_cluster_address before starting nodes."
         host = match.group(1) or match.group(2)
+        # Python 3.9.5+ rejects leading zeros in IPv4 text, older versions
+        # accept them (and some resolvers read them as octal): judge dotted
+        # decimal here so the result does not depend on the Python version.
+        if match.group(2) and re.fullmatch(r"[0-9.]+", host) and not re.fullmatch(
+                r"(?:(?:0|[1-9][0-9]{0,2})\.){3}(?:0|[1-9][0-9]{0,2})", host):
+            return "Read unambiguous peer addresses in wsrep_cluster_address before starting nodes."
         try:
             if ipaddress.ip_address(host).is_unspecified:
                 return "Remove the wildcard bootstrap address from wsrep_cluster_address and re-read the effective startup configuration."

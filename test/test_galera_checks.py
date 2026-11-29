@@ -8,6 +8,7 @@ from SHOW are used, never the PXC session's @@wsrep_on (the identity query
 returns it, but PXC has no global wsrep_on).
 """
 import ast
+import sys
 import copy
 import json
 import unittest
@@ -265,7 +266,10 @@ class ProjectInvariantsTest(unittest.TestCase):
     def test_python_37_syntax(self):
         for path in (MODULE_PATH, TEST_PATH):
             source = path.read_text(encoding="utf-8")
-            ast.parse(source, filename=str(path), feature_version=(3, 7))
+            if sys.version_info >= (3, 8):
+                ast.parse(source, filename=str(path), feature_version=(3, 7))
+            else:
+                ast.parse(source, filename=str(path))  # The interpreter itself is 3.7.
 
     def test_no_em_dash_or_gcache_in_emitted_strings_or_rules(self):
         for rule_id, desc in galera_checks.RULES.items():
