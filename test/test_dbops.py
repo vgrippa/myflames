@@ -25,7 +25,7 @@ import unittest
 from unittest import mock
 
 from myflames import dbops, ui, workspace_cli
-from myflames.workspace_store import WorkspaceStore
+from myflames.workspace_store import WorkspaceStore, validate_session_state
 from _reviewed_replay import evidence_options
 
 
@@ -5717,6 +5717,59 @@ class TestRedaction(unittest.TestCase):
     def test_error_code(self):
         self.assertEqual(dbops.error_code('mysql client exited 1: ERROR 1095 (HY000) at line 1: x'), 1095)
         self.assertIsNone(dbops.error_code('Lost connection'))
+
+
+class OverlappingSpansStayLinear(unittest.TestCase):
+    # Bounds: about 0.2 to 0.9 s locally and up to 3.4 s on CI runners for the
+    # fixed filter; the quadratic filter took 9.5 to 14.8 s locally.
+    """P1c abuse cases: many credential clauses inside one string literal end
+    at the same enclosing-string end, so their spans overlap; with a top-level
+    comment in the text the span filter (_without_commented_values) must not
+    scan each span."""
+    SHAPES = {
+        # doubled quotes: every clause sits in the first literal and its span runs to the text's end
+        'clauses_in_one_literal': "-- c\nIDENTIFIED BY '" + "IDENTIFIED BY ''" * (1000000 // 16),
+        # SET PASSWORD matches three patterns per clause; the backslash runs both quote readings
+        'set_password_in_one_literal': "-- c\nSET PASSWORD='" + "SET PASSWORD='' " * (500000 // 16) + "\\\\",
+        # the two quote readings differ: spans of one reading cross a top-level comment of the other view
+        'cross_reading_comment_inside_spans': "'\\' " + "IDENTIFIED BY '' " * (1000000 // 17) + "# c",
+        # hex values: the spans hold no quote at all
+        'cross_reading_hex_values': "'\\' " + "IDENTIFIED BY 0x41 " * (1000000 // 19) + "# c",
+    }
+
+    def test_redact_stays_within_budget(self):
+        for name, text in self.SHAPES.items():
+            with self.subTest(shape=name):
+                began = time.monotonic()
+                dbops.redact(text)
+                elapsed = time.monotonic() - began
+                print('SPAN_FILTER_TIMING %s %d chars %.3fs' % (name, len(text), elapsed), flush=True)
+                self.assertLess(elapsed, _budget(6.0))
+
+    def test_autosave_validation_stays_within_budget(self):
+        text = self.SHAPES['clauses_in_one_literal']
+        began = time.monotonic()
+        validate_session_state({"tabs": [{"tab_id": "autosave", "sql": text}]})
+        elapsed = time.monotonic() - began
+        print('SPAN_FILTER_AUTOSAVE_TIMING %.3fs' % elapsed, flush=True)
+        self.assertLess(elapsed, _budget(6.0))
+
+    def test_filter_results_are_unchanged(self):
+        # The values the filter keeps and drops, as on fd295314 (O2 cases of the second re-check).
+        cases = (
+            ("SELECT 'IDENTIFIED BY ' /* c */ , 'abc'; ALTER USER u IDENTIFIED BY /* c */ 'S3cr#t!' -- note",
+             None),
+            ("INSERT INTO tickets (title, owner) VALUES ('Reset password #4521', 'bob')",
+             "INSERT INTO tickets (title, owner) VALUES ('Reset password #4521', 'bob')"),
+            ("ALTER USER u IDENTIFIED BY _utf8mb4 /* c */ 'S3cret' /* d */ COLLATE utf8mb4_bin; SELECT 'keep'",
+             None),
+        )
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                out = dbops.redact(sql)
+                self.assertNotIn('S3cr', out)
+                if expected is not None:
+                    self.assertEqual(out, expected)
 
 
 class TestTargetNotConnected(unittest.TestCase):

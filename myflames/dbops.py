@@ -48,6 +48,7 @@ Classification decisions (see docs/DEVELOPER_REFERENCE.md, "Write safety"):
   the table (``key_columns``) and WHERE compares none of them; without that
   information it is a write and the reason says the key was not checked.
 """
+import array
 import bisect
 import csv
 import datetime
@@ -5721,21 +5722,32 @@ def _redact_set_password_all(text):
 _UNSET = object()
 
 
-def _without_commented_values(spans, sql, comment_starts):
+_VIEW_QUOTE = re.compile(r"['\"]")
+
+
+def _without_commented_values(spans, sql, comment_starts, quote_positions):
     """Drop view matches whose quoted value holds a top-level comment of that
     view: a string literal cannot contain a comment, so such a match read the
-    text under the other quote reading and its end is not the value's end."""
+    text under the other quote reading and its end is not the value's end.
+
+    Spans that end at a shared enclosing string's end overlap, so the span is
+    never scanned: one bisect tells whether a top-level comment starts inside
+    it, and only then the value's first and last quote come from
+    *quote_positions()* (every quote position of *sql*, built once per view)."""
+    count = len(comment_starts)
     for span in spans:
         start, end = span[0], span[1]
-        single, double = sql.find("'", start, end), sql.find('"', start, end)
-        opener = min(q for q in (single, double) if q >= 0) if (single >= 0 or double >= 0) else -1
-        if opener >= 0:
-            closer = max(sql.rfind("'", opener + 1, end), sql.rfind('"', opener + 1, end))
-            if closer < 0:
-                closer = end
-            at = bisect.bisect_right(comment_starts, opener)
-            if at < len(comment_starts) and comment_starts[at] < closer:
-                continue
+        at = bisect.bisect_right(comment_starts, start)
+        if at < count and comment_starts[at] < end:
+            quotes = quote_positions()
+            first = bisect.bisect_left(quotes, start)
+            if first < len(quotes) and quotes[first] < end:
+                opener = quotes[first]
+                last = bisect.bisect_left(quotes, end) - 1
+                closer = quotes[last] if last > first else end
+                at = bisect.bisect_right(comment_starts, opener)
+                if at < count and comment_starts[at] < closer:
+                    continue
         yield span
 
 
@@ -5818,8 +5830,14 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
             scans.append(_secret_literal_readings(sql, pattern, stage, folded=sql_folded))
         if top_level:
             comment_starts = [span[0] for span in top_level]
+            quote_index = []
+
+            def quote_positions():
+                if not quote_index:
+                    quote_index.append(array.array('q', (found.start() for found in _VIEW_QUOTE.finditer(sql))))
+                return quote_index[0]
             for index in range(first_scan, len(scans)):
-                scans[index] = _without_commented_values(scans[index], sql, comment_starts)
+                scans[index] = _without_commented_values(scans[index], sql, comment_starts, quote_positions)
 
     pattern_scan_count = len(scans)
     pattern_scans(text)
