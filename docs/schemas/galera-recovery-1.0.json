@@ -262,58 +262,72 @@
                               ]
                             },
                             "pre_start": {
-                              "type": "object",
-                              "properties": {
-                                "datadir": {
-                                  "type": [
-                                    "string",
-                                    "null"
-                                  ],
-                                  "pattern": "^/[A-Za-z0-9_./-]*$"
+                              "oneOf": [
+                                {
+                                  "type": "null"
                                 },
-                                "state_dir": {
-                                  "type": [
-                                    "string",
-                                    "null"
-                                  ],
-                                  "pattern": "^/[A-Za-z0-9_./-]*$"
-                                },
-                                "os_user": {
-                                  "type": [
-                                    "string",
-                                    "null"
-                                  ]
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "datadir": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                                    },
+                                    "state_dir": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                                    },
+                                    "os_user": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    }
+                                  },
+                                  "required": [],
+                                  "additionalProperties": false
                                 }
-                              },
-                              "required": [],
-                              "additionalProperties": false
+                              ]
                             },
                             "recovery": {
-                              "type": "object",
-                              "properties": {
-                                "datadir": {
-                                  "type": [
-                                    "string",
-                                    "null"
-                                  ],
-                                  "pattern": "^/[A-Za-z0-9_./-]*$"
+                              "oneOf": [
+                                {
+                                  "type": "null"
                                 },
-                                "state_dir": {
-                                  "type": [
-                                    "string",
-                                    "null"
-                                  ],
-                                  "pattern": "^/[A-Za-z0-9_./-]*$"
-                                },
-                                "os_user": {
-                                  "type": [
-                                    "string",
-                                    "null"
-                                  ]
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "datadir": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                                    },
+                                    "state_dir": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "pattern": "^/[A-Za-z0-9_./-]*$"
+                                    },
+                                    "os_user": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    }
+                                  },
+                                  "required": [],
+                                  "additionalProperties": false
                                 }
-                              },
-                              "required": [],
-                              "additionalProperties": false
+                              ]
                             }
                           },
                           "required": [],

@@ -69,7 +69,9 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20):
     here. ``cancel`` is a threading.Event or another object with is_set().
     Invalid arguments and authentication setup raise before the remote SSH
     spawn. A failed spawn is error; any interruption after spawn is unknown.
-    Output is capped in bytes before UTF-8 decoding and terminal sanitizing.
+    Output is capped in bytes before UTF-8 decoding, and the sanitized text
+    is capped at the same budget in characters (each control character
+    expands to its six-character escape), so the result never exceeds it.
     """
     command = _command(argv)  # Before even a local ssh -G configuration read.
     if (type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0):
@@ -217,5 +219,16 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20):
         result['truncated'] = result['truncated'] or overflow.is_set()
         if result['truncated'] or failed:
             result['outcome'] = 'unknown'
-        result['output'] = _safe_output(bytes(output), secret, result['outcome'] == 'unknown')
+        output = _safe_output(bytes(output), secret, result['outcome'] == 'unknown')
+        # terminal_text expands every control character to a six-character
+        # escape, so the byte-capped read can still return far more than the
+        # cap in characters. Apply the same budget to the sanitized text.
+        if len(output) > cap:
+            output = output[:cap]
+            result['truncated'] = True
+            result['outcome'] = 'unknown'
+            if result['reason'] is None:
+                result['reason'] = ('The command output exceeded the %d-byte limit after terminal '
+                                    'sanitization; it may have run.' % cap)
+        result['output'] = output
     return result

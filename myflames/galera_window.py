@@ -857,6 +857,33 @@ def window(first, second, elapsed_s):
     }
 
 
+# ---- cumulative findings a bound window replaces (pure) ----------------------
+
+def superseded_findings(report):
+    """The cumulative finding ids a bound health window replaces, by its shape.
+
+    ``flow_control`` only when the window computed a current flow-control
+    judgment from valid counters: both samples proved on one node, a valid
+    window, and the wsrep_flow_control_paused_ns delta and rate present.
+    ``cert_failures`` only when both conflict counter deltas
+    (wsrep_local_cert_failures and wsrep_local_bf_aborts) were computed.
+    Anything less, such as an unproved sample, a restart, a statistics reset
+    or a missing counter, supersedes nothing so the cumulative findings stay
+    visible. Pure (no I/O); the caller never passes client-supplied claims.
+    """
+    supersedes = []
+    rates = report.get("rates") if isinstance(report, dict) else None
+    if not isinstance(rates, dict):
+        return supersedes
+    paused = rates.get("flow_control_paused_ns")
+    if isinstance(paused, dict) and paused.get("delta") is not None and paused.get("rate") is not None:
+        supersedes.append("flow_control")
+    conflicts = [rates.get("local_cert_failures"), rates.get("local_bf_aborts")]
+    if all(isinstance(entry, dict) and entry.get("delta") is not None for entry in conflicts):
+        supersedes.append("cert_failures")
+    return supersedes
+
+
 # ---- live sampling (read-only) ----------------------------------------------
 
 class _SampleReport(dict):

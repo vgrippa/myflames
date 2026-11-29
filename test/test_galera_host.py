@@ -345,6 +345,21 @@ class HostRunnerTests(unittest.TestCase):
         self.assertNotIn(secret[:10], result['output'])
 
     @unittest.skipUnless(os.name == 'posix', 'real process groups require POSIX')
+    def test_output_cap_covers_sanitized_terminal_expansion(self):
+        # 200,000 control bytes fit inside the byte cap, but terminal_text
+        # expands each one to a six-character escape: the returned text must
+        # not exceed the same budget or pass as complete and successful.
+        result = self.local_run('import os; os.write(1, b"\\x1b" * 200000)')
+        self.assertEqual(result['outcome'], 'unknown')
+        self.assertTrue(result['truncated'])
+        self.assertEqual(len(result['output']), 1 << 20)
+        self.assertIsNotNone(result['reason'])
+        small = self.local_run('import os; os.write(1, b"\\x1b" * 16)', cap=64)
+        self.assertEqual(small['outcome'], 'unknown')
+        self.assertTrue(small['truncated'])
+        self.assertEqual(len(small['output']), 64)
+
+    @unittest.skipUnless(os.name == 'posix', 'real process groups require POSIX')
     def test_output_cap_counts_merged_stdout_and_stderr_and_kills_group(self):
         code = 'import os, time; os.write(1, b"x" * 40); os.write(2, b"y" * 40); time.sleep(60)'
         with mock.patch.object(os, 'killpg', wraps=_KILLPG) as kill_group:

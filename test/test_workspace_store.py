@@ -1336,6 +1336,39 @@ class TestGaleraNodeStore(unittest.TestCase):
             self.store.galera_node_save('p1', current)
         self.assertEqual(self.store.galera_node_get('p1'), replaced)
 
+    def test_null_systemd_helper_phases_match_the_recovery_schema(self):
+        # Install validation accepts a systemd helper phase recorded without
+        # facts as null; the published recovery response schema must accept
+        # the same shape.
+        from test_chart_data import validate
+        root = Path(__file__).resolve().parent.parent
+        schema = json.loads((root / 'docs/schemas/galera-recovery-1.0.json').read_text(encoding='utf-8'))
+        install = workspace_store._galera_installation({
+            'kind': 'systemd', 'unit': 'mariadb.service', 'os_user': 'mysql',
+            'datadir': '/var/lib/mysql', 'state_dir': '/srv/provider',
+            'config': {'systemd_helpers': {'unit': 'mariadb.service',
+                                           'pre_start': None, 'recovery': None}}})
+        install['provenance'] = {'at': '2026-11-29T00:00:00Z', 'gcomm_uuid': None}
+        evidence = {'source': 'sql', 'state_uuid': None, 'seqno': None, 'conf_id': None,
+                    'safe_to_bootstrap': None, 'cluster_status': None, 'local_state': None,
+                    'gcomm_uuid': None, 'view': None, 'read_on': None,
+                    'collected_at': '2026-11-29T00:00:00Z'}
+        node = {'node': 'db-1', 'profile_id': 'p1', 'name': 'db-1', 'ssh_connection_id': None,
+                'sftp_state_dir': '/data', 'sudo': False, 'revision': 1, 'ssh': 'none',
+                'ssh_reason': None, 'limits': [], 'sql': 'read', 'sql_reason': None,
+                'running': None, 'running_source': None, 'evidence': evidence,
+                'install': install, 'verdict': 'unknown', 'why': '', 'needs': []}
+        report = {'schema': 'galera-recovery-1.0', 'session': 's1', 'expires_in': 600,
+                  'group_name': 'cluster', 'collected_at': '2026-11-29T00:00:00Z', 'mode': 'show',
+                  'inventory_complete': True, 'acknowledged': False, 'nodes': [node],
+                  'plan': {'decision': 'refuse', 'recommended': None, 'reasons': []}}
+        validate(report, schema)
+        # A recorded phase with explicit facts still matches exactly one branch.
+        facts = {'datadir': '/var/lib/mysql', 'state_dir': '/srv/provider', 'os_user': 'mysql'}
+        install['config']['systemd_helpers'] = {'unit': 'mariadb.service',
+                                                'pre_start': dict(facts), 'recovery': dict(facts)}
+        validate(report, schema)
+
     def test_node_delete_recreate_keeps_revision_monotonic(self):
         self.profile()
         first = self.store.galera_node_save('p1', self.value())

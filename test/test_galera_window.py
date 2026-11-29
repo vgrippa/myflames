@@ -1293,6 +1293,62 @@ class SamplingErrorClassificationTests(unittest.TestCase):
             galera_window.sample_window(conn, sleep=clock.sleep, clock=clock.monotonic)
 
 
+class SupersededFindingsTests(unittest.TestCase):
+    """A window supersedes cumulative findings only for judgments it computed."""
+
+    def valid_pair(self):
+        first = load_fixture_status("galera-healthy-galera-1", uptime=100)
+        second = apply_deltas(first, deltas={
+            "Uptime": 5, "wsrep_flow_control_paused_ns": 3000000000,
+            "wsrep_local_cert_failures": 5, "wsrep_local_bf_aborts": 2})
+        return first, second
+
+    def test_valid_window_supersedes_both_cumulative_findings(self):
+        first, second = self.valid_pair()
+        report = galera_window.window(first, second, 5)
+        self.assertEqual(galera_window.superseded_findings(report),
+                         ["flow_control", "cert_failures"])
+
+    def test_restarted_window_supersedes_nothing(self):
+        first, second = self.valid_pair()
+        second["Uptime"] = "10"
+        report = galera_window.window(first, second, 5)
+        self.assertEqual(galera_window.superseded_findings(report), [])
+
+    def test_unproved_samples_supersede_nothing(self):
+        first, _second = self.valid_pair()
+        for report in (galera_window.window(first, {}, 5),
+                       galera_window.window({}, {}, None)):
+            with self.subTest(report=report["interval_s"]):
+                self.assertEqual(galera_window.superseded_findings(report), [])
+
+    def test_missing_counters_leave_the_matching_finding_visible(self):
+        first, second = self.valid_pair()
+        # No flow-control counters: only the conflict judgment was computed.
+        for sample in (first, second):
+            sample.pop("wsrep_flow_control_paused_ns", None)
+        report = galera_window.window(first, second, 5)
+        self.assertEqual(galera_window.superseded_findings(report), ["cert_failures"])
+        # No conflict counters: only the flow-control judgment was computed.
+        first, second = self.valid_pair()
+        for name in ("wsrep_local_cert_failures", "wsrep_local_bf_aborts"):
+            first.pop(name, None)
+            second.pop(name, None)
+        report = galera_window.window(first, second, 5)
+        self.assertEqual(galera_window.superseded_findings(report), ["flow_control"])
+        # Both conflict counters are required for the cumulative replacement.
+        first, second = self.valid_pair()
+        first.pop("wsrep_local_bf_aborts", None)
+        second.pop("wsrep_local_bf_aborts", None)
+        report = galera_window.window(first, second, 5)
+        self.assertEqual(galera_window.superseded_findings(report), ["flow_control"])
+
+    def test_malformed_reports_supersede_nothing(self):
+        for report in (None, {}, {"rates": None}, {"rates": []}, {"rates": {"flow_control_paused_ns": None}}):
+            with self.subTest(report=report):
+                self.assertEqual(galera_window.superseded_findings(report), [])
+
+
 class WindowSchemaTests(unittest.TestCase):
     def setUp(self):
         self.schema = json.loads((ROOT / "docs/schemas/galera-window-1.0.json").read_text(encoding="utf-8"))
