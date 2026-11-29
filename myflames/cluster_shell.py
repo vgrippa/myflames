@@ -33,11 +33,11 @@ complete stdout: a mismatch or guard failure then raises ``Refusal`` with
 ``guard_sent = True``, and an initial connection error reports
 ``not_connected``. An exit 0 without the per-run value, or the
 ``MYFLAMES_GUARD_OK:`` prefix without the right value, is ``unknown`` with
-verification reads. Once the per-run value appears in stdout, ClusterSet
-actions are ``unknown`` or ``partial``; Cluster-level actions read ``failed``
-only when stderr holds exactly one MySQL Shell exception whose summary carries
-a server error code and the verification read shows no change; anything else is
-``unknown`` (or ``partial`` when the verification read shows a visible change).
+verification reads. Once the per-run value appears in stdout, every Cluster
+and ClusterSet action failure is ``unknown``, or ``partial`` when the
+verification read shows a visible change, regardless of stderr wording or a
+coded MySQL Shell exception. An unchanged visible snapshot cannot prove that
+none of the AdminAPI operation's steps ran.
 Signals, timeouts, stream overflow, workspace shutdown and truncation never
 count as proof that nothing was sent. The account comes from a 0600 option file on argv, as for every other
 tool myflames runs (lifecycle._credentials): never a URI, an environment
@@ -55,7 +55,8 @@ Errors are reported in the shape reviewed_writes reads (``ERROR <n> at line
   (``mysqlsh.DBError: MySQL Error (n):``), else 0 (an uncoded exception), at
   the top-level traceback's line. The Cluster place then reads the cluster
   again (verify_on_error) and reports "partial" when anything it can see
-  changed, because an AdminAPI operation can fail after some of its steps ran;
+  changed, otherwise "unknown", because an AdminAPI operation can fail after
+  some of its steps ran;
 * a time limit, signal, overflow or a Shell that ended without an exception: no
   number, so the outcome is unknown.
 """
@@ -1185,8 +1186,8 @@ class ShellWriter(object):
                 refusal.guard_sent = True
                 raise refusal
             # The per-run guard value appeared on stdout: the guard passed
-            # and the reviewed action started. Any failure belongs to the
-            # action and is never classified as nothing sent.
+            # and the reviewed action may have started. Even a located, coded
+            # exception cannot prove that none of its internal steps ran.
             self.stdout = _redact_shell_text(stdout, password)
             if line is None:
                 self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=None)
@@ -1211,10 +1212,7 @@ class ShellWriter(object):
             error_info["stage"] = "adminapi"
             self.stderr = _ShellText(_redact_shell_text(raw_stderr, password), error_info=error_info)
             error = ConnectorError(_redact_shell_text("mysqlsh exited %d: %s" % (proc.returncode, line), password))
-            if (error_info["source"] not in ("mysqlsh", "mysql") or
-                    error_info["code"] is None or error_info["code"] <= 0 or
-                    2000 <= error_info["code"] <= 2999):
-                error.guarded_unknown = True
+            error.guarded_unknown = True
             raise error
         if not guard_seen:
             # Exit 0 without the per-run guard value is never success.

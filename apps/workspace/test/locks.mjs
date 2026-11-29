@@ -540,7 +540,13 @@ try {
   await page.locator(".sheet-actions ::-p-text(Cancel)").click();
   await page.waitForFunction(() => !document.querySelector("dialog.kill-dialog"));
   while (declined().length < 2) await new Promise((r) => setTimeout(r, 25));
-  assert.deepEqual(declined()[1], escaped, "Cancel records the same declined attempt");
+  // Each decline hands back the review it cancels (a fresh review per opening);
+  // everything else is the same declined attempt.
+  const { review_token: escapedToken, ...escapedAttempt } = escaped;
+  const { review_token: cancelledToken, ...cancelledAttempt } = declined()[1];
+  assert.deepEqual(cancelledAttempt, escapedAttempt, "Cancel records the same declined attempt");
+  assert.match(escapedToken, /^[A-Za-z0-9_-]{43}$/, "Escape hands back its review token");
+  assert.match(cancelledToken, /^[A-Za-z0-9_-]{43}$/, "Cancel hands back its review token");
   assert.equal(killCalls().length, 0, "nothing is sent until the confirm button");
 
   // Confirm: one request with the session's fingerprint, then the report refreshes and shows the outcome.

@@ -3723,7 +3723,7 @@ GR_UDF_MIN = (8, 0, 13)
 #: START GROUP_REPLICATION and the UDFs wait for the group (a join, the old
 #: primary's transactions), so a send waits longer than a read.
 ACTION_TIMEOUT = 120
-_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_UUID = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 _GR_PRIVILEGE = "GROUP_REPLICATION_ADMIN or SUPER"
 
 
@@ -6430,14 +6430,6 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     # from the plan made again here (a mismatch sends nothing).
     shell = reviewed.get("via") == "mysqlsh"
 
-    def refused_text(statement, error):
-        action = _action_name(reviewed["action"])[0]
-        status = ("dba.get_cluster_set().status()" if action in
-                  ("set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "switchover") else
-                  "dba.get_cluster().status()")
-        return ("MySQL Shell refused %s: %s. No change is visible here; check %s in MySQL Shell's Python mode "
-                "(\\py) before you try again." % (statement, error, status))
-
     def effect(plan, after):
         rows = _effect(plan, state.get("before") or {}, after)
         if plan.get("via") != "mysqlsh":
@@ -6467,8 +6459,7 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
                                    typed=typed, before_send=before_send,
                                    read_after=read_after,
                                    timeout=SHELL_TIMEOUT if shell else ACTION_TIMEOUT, done_text=_done_text,
-                                   progress=progress, effect=effect, verify_on_error=shell,
-                                   refused_text=refused_text if shell else None)
+                                   progress=progress, effect=effect, verify_on_error=shell)
     if clusterset:
         from .clusterset_execution import finish
         return finish(result, reviewed, state, audit=audit, progress=progress)

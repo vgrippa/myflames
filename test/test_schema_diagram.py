@@ -1,6 +1,7 @@
 """Offline schema interchange and bounded read-only metadata regression tests."""
 import copy
 import json
+import re
 import unittest
 from unittest import mock
 from xml.sax.saxutils import escape
@@ -282,7 +283,7 @@ class TestMermaidDiagram(unittest.TestCase):
         self.assertTrue(rel['identifying'])
         self.assertNotIn('FOREIGN KEY', d.export_sql(model)['text'])
         result = d.export_mermaid(model)
-        self.assertIn('#lt;customer#gt;', result['text'])
+        self.assertIn('#60;customer#62;', result['text'])
         again = d.import_mermaid(result['text'])
         self.assertEqual(again['tables'][0]['name'], 'The <customer>')
         self.assertEqual(again['relationships'][0]['name'], 'owns & sees')
@@ -400,8 +401,8 @@ class TestMermaidDiagram(unittest.TestCase):
           REFERENCES `order`.`123 weird.table-name`(`two words`));''')
         model['relationships'][0]['name'] += ' #quot; &quot;'
         result = d.export_mermaid(model)
-        self.assertIn('#quot;', result['text'])
-        self.assertIn('#amp;', result['text'])
+        self.assertIn('#34;', result['text'])
+        self.assertIn('#38;', result['text'])
         self.assertIn('#39;', result['text'])
         self.assertNotIn('&#x27;', result['text'])
         self.assertNotIn('&quot;', result['text'])
@@ -410,9 +411,79 @@ class TestMermaidDiagram(unittest.TestCase):
         self.assertEqual(again['tables'][1]['name'], 'order.child & co')
         self.assertEqual(again['tables'][1]['columns'][0]['name'], 'parent key')
 
+    HOSTILE_MERMAID_NAMES = [
+        '100% done', 'dir\\name', 'a~b~c', 'my direction TB table', 'Direction\tlr', 'C4Container',
+        'c4context x', '$$x$$', '$$x^2$$', 'say "hi" & \'bye\'', '%%{init: {"layout": "elk"}}%%',
+        'line\u2028%% not a comment', 'non\u00a0breaking', 'café', '表', 'emoji \U0001F600',
+        '<script>alert(1)</script>', '<img src=x onerror=alert(1)>', 'javascript:alert(1)',
+        'http://example.com/x.png', 'x~y "z"', 'semi;colon:comma,', '#35; literal entity',
+        '[brackets] {braces}', 'C1\x85control\x7f',
+    ]
+
+    def hostile_model(self, names):
+        tables, relationships = [], []
+        for i, name in enumerate(names):
+            tables.append(dict(id='t%d' % i, schema='', name=name, indexes=[], columns=[
+                {'name': name, 'data_type': 'int', 'nullable': False, 'primary_key': False}]))
+            relationships.append({'id': 'r%d' % i, 'name': name, 'from_table': 't%d' % i, 'from_columns': [],
+                                  'to_table': 't%d' % i, 'to_columns': [],
+                                  'cardinality': {'from': 'one', 'to': 'zero-or-many'}, 'identifying': False})
+        return {'schema_version': d.SCHEMA_VERSION, 'tables': tables, 'relationships': relationships,
+                'warnings': []}
+
+    def test_mermaid_escape_is_an_allowlist(self):
+        forbidden = set('~%\\"\'<>#${}[];:')
+        for name in self.HOSTILE_MERMAID_NAMES:
+            escaped = d._mermaid_escape(name)
+            literal = re.sub(r'#\d+;', '', escaped)
+            self.assertFalse(forbidden & set(literal), (name, escaped))
+            self.assertTrue(all(c.isalnum() or c in ' _.-' for c in literal), (name, escaped))
+            self.assertIsNone(re.search(r'direction\s+(?:TB|BT|RL|LR|TD)', escaped, re.I), escaped)
+            self.assertIsNone(re.search(r'C4(?:Context|Container|Component|Dynamic|Deployment)', escaped, re.I))
+            self.assertEqual(d._mermaid_unescape(escaped), name)
+        self.assertEqual(d._mermaid_escape('100% done'), '100#37; done')
+        self.assertEqual(d._mermaid_escape('my direction TB table'), 'my #100;irection TB table')
+        self.assertEqual(d._mermaid_escape('C4Container'), '#67;4Container')
+        self.assertEqual(d._mermaid_escape('a\u00a0b'), 'a#160;b')
+        self.assertEqual(d._mermaid_escape('café 表'), 'café 表')
+
+    def test_hostile_names_roundtrip_through_mermaid_exactly(self):
+        model = self.hostile_model(self.HOSTILE_MERMAID_NAMES)
+        text = d.export_mermaid(model)['text']
+        literal = re.sub(r'#\d+;', '', text)
+        # Structure uses quotes, brackets, braces, colons and semicolons; these
+        # never appear in it, so any occurrence would come from a name.
+        for c in '~%\\\'<>#$':
+            self.assertNotIn(c, literal)
+        self.assertNotIn('\u2028', text)
+        self.assertNotIn('\u00a0', text)
+        self.assertNotIn('&', text)
+        self.assertIsNone(re.search(r'direction\s+(?:TB|BT|RL|LR|TD)', text, re.I))
+        self.assertIsNone(re.search(r'C4(?:Context|Container|Component|Dynamic|Deployment)', text, re.I))
+        again = d.import_mermaid(text)
+        self.assertEqual([t['name'] for t in again['tables']], self.HOSTILE_MERMAID_NAMES)
+        self.assertEqual([t['columns'][0]['name'] for t in again['tables']], self.HOSTILE_MERMAID_NAMES)
+        self.assertEqual([r['name'] for r in again['relationships']], self.HOSTILE_MERMAID_NAMES)
+        for name in self.HOSTILE_MERMAID_NAMES:
+            again = d.import_mermaid(d.export_mermaid(self.hostile_model([name]))['text'])
+            self.assertEqual((again['tables'][0]['name'], again['tables'][0]['columns'][0]['name'],
+                              again['relationships'][0]['name']), (name, name, name))
+
+    def test_mermaid_attribute_lines_avoid_keywords(self):
+        # Diagram JSON accepts any type text, so a type can end in "direction".
+        model = self.hostile_model(['t'])
+        model['tables'][0]['columns'] = [
+            {'name': n, 'data_type': t, 'nullable': False, 'primary_key': False}
+            for n, t in (('C4Context', 'int'), ('TB', 'direction'), ('lr_x', 'mydirection'), ('id', 'C4Container'))]
+        text = d.export_mermaid(model)['text']
+        self.assertIsNone(re.search(r'C4(?:Context|Container|Component|Dynamic|Deployment)', text, re.I))
+        self.assertIsNone(re.search(r'direction\s+(?:TB|BT|RL|LR|TD)', text, re.I))
+        again = d.import_mermaid(text)
+        self.assertEqual([c['name'] for c in again['tables'][0]['columns']], ['C4Context', 'TB', 'lr_x', 'id'])
+
     def test_mermaid_dollar_labels_are_escaped_and_roundtrip_as_text(self):
         self.assertEqual(d._mermaid_escape('#&\"\'<>\n\r\t\x7f\x80$'),
-                         '#35;#amp;#quot;#39;#lt;#gt;#10;#13;#9;#127;#128;#36;')
+                         '#35;#38;#34;#39;#60;#62;#10;#13;#9;#127;#128;#36;')
         model = d.import_sql('''CREATE TABLE `$$x$$` (`$$column$$` INT PRIMARY KEY);
           CREATE TABLE child(parent_id INT,
           CONSTRAINT `$$relationship$$` FOREIGN KEY(parent_id) REFERENCES `$$x$$`(`$$column$$`));''')

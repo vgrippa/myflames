@@ -275,7 +275,10 @@ Fit, narrow inspectors, JSON layout round trips, escaped SVG text, loss warnings
 the Diagram | Mermaid switch (rendered diagram with `mermaid` 11.17.2 loaded in
 separate chunks, `securityLevel: "strict"`, light and dark, zoom in/out/fit,
 inline render errors, Copy, Download `.mmd` and export notes), Mermaid export
-escaping (`#quot;`, `#39;`), readable sanitized types (`int_unsigned`,
+escaping (an allowlist: letters, digits, space, `_`, `.` and `-` stay literal, every
+other character becomes `#<decimal code point>;` such as `#34;` for `"`, `#39;` for `'`
+and `#36;` for `$`, and the first letter of `direction` and the C4 keywords is
+encoded too), readable sanitized types (`int_unsigned`,
 `decimal(15-5)`), `PK`, `FK` and single-column `UK` markers, readable column
 aliases with original names in comments, minimal comments, Mermaid import
 reading names and nullability back, and connection switches. Live diagrams and a

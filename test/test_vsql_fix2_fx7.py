@@ -83,7 +83,10 @@ class TestSGF1(VariableCase):
                         plan = self.call('plan', dict(name=name, mode=mode, value=dbops.REDACTED), conn)
                     self.assertEqual(plan['status'], 'refused')
                     self.assertIsNone(plan['statement'])
-                    self.assertIn('redacted_value', [p['code'] for p in plan['problems']])
+                    # The workspace refuses session mode for every secret before
+                    # planning (a Query tab is saved on this computer).
+                    expected = 'mode_unavailable' if mode == 'session' else 'redacted_value'
+                    self.assertIn(expected, [p['code'] for p in plan['problems']])
                     self.assertTrue(all('SHOW GRANTS' in sql for sql, _ in conn.calls))
 
     def test_forged_marker_expect_sends_nothing_and_audits_refusal(self):

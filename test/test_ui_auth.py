@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
+from myflames.review_tokens import ExpiryWindow
 from myflames.ui import WorkspaceServer
 
 
@@ -120,8 +121,62 @@ class TestWorkspaceAuthentication(unittest.TestCase):
             status, _, headers = self.request(payload={'secret': value})
             self.assertIn(status, (400, 403))
             self.assertNotIn('Set-Cookie', headers)
-        self.server.bootstrap_deadline = 0
+        self.server.bootstrap_deadline = ExpiryWindow(0)
         self.assertEqual(self.request(payload={'secret': self.server.bootstrap_secret})[0], 403)
+
+    def bootstrap_clocks(self):
+        monotonic, wall = [100], [1000]
+        self.server.bootstrap_deadline = ExpiryWindow(
+            30 * 60, clock=lambda: monotonic[0], wall_clock=lambda: wall[0])
+        return monotonic, wall
+
+    def test_bootstrap_works_inside_both_deadlines(self):
+        monotonic, wall = self.bootstrap_clocks()
+        monotonic[0] += 30 * 60 - 1
+        wall[0] += 30 * 60 - 1
+        self.bootstrap()
+
+    def test_sleep_closes_bootstrap_window_and_cannot_be_reversed(self):
+        monotonic, wall = self.bootstrap_clocks()
+        # Sleep for ten minutes after 25 minutes of the 30-minute window.
+        monotonic[0] += 25 * 60
+        wall[0] += 25 * 60
+        monotonic[0] += 1
+        wall[0] += 600
+        secret = self.server.bootstrap_secret
+        status, _, headers = self.request(payload={'secret': secret})
+        self.assertEqual(status, 403)
+        self.assertNotIn('Set-Cookie', headers)
+        wall[0] -= 600
+        self.assertEqual(self.request(payload={'secret': secret})[0], 403)
+
+    def test_backwards_wall_clock_closes_bootstrap_window_permanently(self):
+        monotonic, wall = self.bootstrap_clocks()
+        monotonic[0] += 1
+        wall[0] -= 6
+        secret = self.server.bootstrap_secret
+        status, _, headers = self.request(payload={'secret': secret})
+        self.assertEqual(status, 403)
+        self.assertNotIn('Set-Cookie', headers)
+        wall[0] += 6
+        self.assertEqual(self.request(payload={'secret': secret})[0], 403)
+
+    def test_bootstrap_tolerates_small_wall_clock_correction(self):
+        _, wall = self.bootstrap_clocks()
+        wall[0] -= 5
+        self.bootstrap()
+
+    def test_bootstrap_expires_at_either_clock_deadline(self):
+        for expired_clock in ('monotonic', 'wall'):
+            with self.subTest(clock=expired_clock):
+                monotonic, wall = self.bootstrap_clocks()
+                if expired_clock == 'monotonic':
+                    monotonic[0] += 30 * 60
+                else:
+                    wall[0] += 30 * 60
+                status, _, headers = self.request(payload={'secret': self.server.bootstrap_secret})
+                self.assertEqual(status, 403)
+                self.assertNotIn('Set-Cookie', headers)
 
     def test_instances_do_not_share_cookie_names_or_credentials(self):
         _, token, cookie = self.bootstrap()

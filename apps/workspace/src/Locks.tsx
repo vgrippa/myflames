@@ -18,6 +18,7 @@ import {
   type KillTargetRead,
   number,
   recordDeclined,
+  revokeReview,
   type Connection,
   type DdlBlocker,
   type DdlWait,
@@ -418,14 +419,16 @@ function confirmedTarget(target: KillTarget, mode: "connection" | "query") {
   return out;
 }
 /** A cancelled Kill (Cancel or Escape) is recorded as declined in the audit
- * trail, for the connection the dialog was opened on: nothing was sent. */
-export function declineKill(target: KillTarget, mode: "connection" | "query") {
+ * trail, for the connection the dialog was opened on: nothing was sent. The
+ * review's token goes with it, so the server cancels that review. */
+export function declineKill(target: KillTarget, mode: "connection" | "query", reviewToken?: string) {
   if (!target.via) return;
   void recordDeclined(
     mode === "query" ? "kill_query" : "kill",
     [killStatement(target.connection_id, mode)],
     target.via.connection,
     confirmedTarget(target, mode),
+    reviewToken,
   );
 }
 
@@ -481,19 +484,22 @@ export function KillDialog({
   const [review, setReview] = useState<KillReview | null>(null);
   const [reviewError, setReviewError] = useState("");
   useEffect(() => {
-    const abort = new AbortController();
+    // A sent review request is never aborted: the server may already have
+    // issued its token. A superseded or closed request is stale instead, and
+    // a review that still arrives goes back to the server.
+    let stale = false;
     setReview(null);
     setReviewError("");
     if (!target.via || !target.server_identity) {
       setReviewError("Refresh this server before reviewing the action.");
-      return () => abort.abort();
+      return () => { stale = true; };
     }
     prepareKill(target.via.connection, target.connection_id, mode, {
       user: target.user, host: target.host, trx_started: target.trx_started, ps_thread_id: target.ps_thread_id,
       connection_identity: target.via.key, server_identity: target.server_identity,
-    }, abort.signal).then(value => { if (!abort.signal.aborted) setReview(value); })
-      .catch(error => { if (!abort.signal.aborted) setReviewError((error as Error).message); });
-    return () => abort.abort();
+    }).then(value => { if (stale) revokeReview(value?.review_token); else setReview(value); })
+      .catch(error => { if (!stale) setReviewError((error as Error).message); });
+    return () => { stale = true; };
   }, [target, mode]);
   const gate = useKillPrivilege(target, target.via?.connection.user);
   const policy = useWritePolicy();
@@ -533,7 +539,7 @@ export function KillDialog({
       leaveText="The KILL may still be running. Close does not stop it; its outcome shows in the view."
       confirmLabel={<VisiblePrivilegeConfirmLabel gate={confirmGate}>{busy ? `Ending connection ${id}…` : mode === "query" ? `Kill query on connection ${id}` : `Kill connection ${id}`}</VisiblePrivilegeConfirmLabel>}
       onCancel={() => {
-        declineKill(target, mode);
+        declineKill(target, mode, review?.review_token);
         onCancel();
       }}
       onConfirm={() => { if (!busy && !confirmGate.disabledReason && review) onConfirm(mode, review.review_token); }}

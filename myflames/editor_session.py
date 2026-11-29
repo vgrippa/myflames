@@ -3369,13 +3369,15 @@ class EditorSessions(object):
     def issue_token(self, digest):
         """A one-time confirmation token for *digest* (what was shown), valid
         TOKEN_TTL seconds."""
+        from .review_tokens import ExpiryWindow
         token = secrets.token_urlsafe(18)
-        now = time.monotonic()
         with self.lock:
-            self.tokens = {k: v for k, v in self.tokens.items() if v[0] > now}
+            self.tokens = {k: v for k, v in self.tokens.items() if v[0].valid()}
             if len(self.tokens) > 500:
-                self.tokens = dict(sorted(self.tokens.items(), key=lambda kv: kv[1][0])[-250:])
-            self.tokens[token] = (now + TOKEN_TTL, digest)
+                # Insertion order keeps the most recently issued reviews.
+                self.tokens = dict(list(self.tokens.items())[-250:])
+            window = ExpiryWindow(TOKEN_TTL, lambda: time.monotonic(), lambda: time.time())
+            self.tokens[token] = (window, digest)
         return token
 
     def take_token(self, token, digest):
@@ -3384,7 +3386,13 @@ class EditorSessions(object):
             return False
         with self.lock:
             entry = self.tokens.pop(token, None)
-        return entry is not None and entry[0] > time.monotonic() and entry[1] == digest
+        return entry is not None and entry[0].valid() and entry[1] == digest
+
+    def revoke_token(self, token):
+        """Forget a declined confirmation without requiring its digest."""
+        if isinstance(token, str):
+            with self.lock:
+                self.tokens.pop(token, None)
 
     def remove(self, tab_id, session=None):
         with self.lock:
@@ -3466,7 +3474,7 @@ NUMERIC_TYPES = ("tinyint", "smallint", "mediumint", "int", "integer", "bigint",
 # A value written unquoted must read back as the same text even if the column
 # turns out not to be numeric (a type inferred from another table, a shadowing
 # temporary table): no leading zeros, no exponent, no negative zero.
-_NUMBER = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
+_NUMBER = re.compile(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _FORMULA = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -3774,6 +3782,18 @@ def _registry(workspace):
         except AttributeError:
             raise ValueError("This operation requires a running workspace.")
     return registry
+
+
+def _decline_request(registry, payload):
+    """Revoke at request entry, even when cancellation is malformed.
+
+    Profile/session lookup and validation can fail before the write gate.
+    None of those failures may preserve a cancelled confirmation's authority.
+    """
+    if "decline" in payload and payload["decline"] is not False:
+        registry.revoke_token(payload.get("confirm_token"))
+    if "decline" in payload and not isinstance(payload["decline"], bool):
+        raise ValueError("decline must be a boolean.")
 
 
 def _connection_facts(payload, store, allow_group_revoked=False):
@@ -5334,9 +5354,12 @@ def _gate(registry, decision, payload, digest, audit, statements, write_statemen
     """None when the request may go ahead; else the response to send. A
     confirmation needs ``confirmed: true`` and the one-time token issued for
     exactly these statements (TOKEN_TTL seconds)."""
+    if "decline" in payload and not isinstance(payload["decline"], bool):
+        raise ValueError("decline must be a boolean.")
     if payload.get("decline") is True:
         # A decline never runs anything, whatever the policy says now (the
         # sheet may have been answered after the connection's type changed).
+        registry.revoke_token(payload.get("confirm_token"))
         audit_id = None
         if write_statements:
             audit_id = audit.outcome(statements, "declined", outcome="declined",
@@ -5594,8 +5617,9 @@ def _run_review_state(plan, decision):
 
 
 def _run_api(payload, workspace, fill_password):
-    store = workspace.store
     registry = _registry(workspace)
+    _decline_request(registry, payload)
+    store = workspace.store
     tab_id = _tab_id(payload)
     options, identity, safety, name = _connection_facts(payload, store)
     limit = int(_number(payload, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT, "limit"))
@@ -5752,9 +5776,10 @@ def _action_api(payload, workspace, action):
     Development allows and audits it; Production confirms; read-only refuses.
     ROLLBACK remains available to release a transaction under every policy.
     """
+    registry = _registry(workspace)
+    _decline_request(registry, payload)
     from . import dbops
     store = workspace.store
-    registry = _registry(workspace)
     tab_id = _tab_id(payload)
     options, identity, safety, name = _connection_facts(payload, store, allow_group_revoked=action == "ROLLBACK")
     lookup = _owned_session if action == "ROLLBACK" else _session_for
@@ -5804,8 +5829,9 @@ def _action_api(payload, workspace, action):
 def _open_api(payload, workspace, fill_password):
     """Open (or return) the tab's session and apply its safe-updates setting.
     Turning safe updates off follows the write policy and is audited."""
-    store = workspace.store
     registry = _registry(workspace)
+    _decline_request(registry, payload)
+    store = workspace.store
     tab_id = _tab_id(payload)
     options, identity, safety, name = _connection_facts(payload, store)
     session = _session_for(registry, tab_id, identity)

@@ -6,6 +6,7 @@ import { THEME_IDS } from "./src/themes";
 import { defineConfig } from "vite";
 
 const repo = fileURLToPath(new URL("../..", import.meta.url));
+const mermaidLayoutStub = fileURLToPath(new URL("./src/mermaidLayoutStub.ts", import.meta.url));
 
 function files(relative: string, root: string): string[] {
   return readdirSync(join(root, relative), { withFileTypes: true })
@@ -48,6 +49,18 @@ export function validateThemeIds(ids: readonly string[]): void {
 }
 export default defineConfig({
   base: "/",
+  resolve: {
+    // The Database diagram pins Mermaid to the dagre layout (src/mermaid-config.json
+    // lists layout in `secure`), so the ELK layout never runs. Replace elkjs (a
+    // 1.5 MB chunk, EPL-2.0 OR GPL-3.0-or-later) and Mermaid's ELK layout adapter,
+    // which only Mermaid's own lazy chunks import, with a stub that throws.
+    alias: [
+      { find: /^elkjs\/lib\/elk\.bundled\.js$/, replacement: mermaidLayoutStub },
+      { find: /^\.\/elk-[A-Z0-9]+\.mjs$/, replacement: mermaidLayoutStub,
+        customResolver: (_source: string, importer: string | undefined) =>
+          importer && /[\\/]node_modules[\\/]mermaid[\\/]dist[\\/]/.test(importer) ? mermaidLayoutStub : null },
+    ],
+  },
   plugins: [{ name: "myflames-theme-ids", transformIndexHtml(html) {
     validateThemeIds(THEME_IDS);
     return {

@@ -1167,7 +1167,7 @@ class Batches(object):
 
 #: CHARACTER SET names LOAD DATA may name here.
 LOAD_CHARSETS = ("utf8mb4", "utf8mb3", "utf8", "latin1", "ascii", "binary")
-_VARIABLE = re.compile(r"^@[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_VARIABLE = re.compile(r"\A@[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 SET_KINDS = {"nullif_empty": "NULLIF(%s, '')", "cast_unsigned": "CAST(%s AS UNSIGNED)"}
 
 

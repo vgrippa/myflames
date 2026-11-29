@@ -2347,7 +2347,7 @@ export const QueryLab = forwardRef<
         }
         if (connectionKey(fresh) !== p.key || connectionKey(currentTabConnection(p.tabId)) !== p.key) {
           setPending(null);
-          void send(p.tabId, p.path, { ...p.payload, decline: true }, p.meta);
+          void send(p.tabId, p.path, { ...p.payload, decline: true, confirm_token: p.confirmation.token }, p.meta);
           setError("This connection's type or read-only setting changed after you reviewed the statements, so nothing was sent. Run again to review them under the new setting.");
           return;
         }
@@ -2368,7 +2368,7 @@ export const QueryLab = forwardRef<
     if (!p) return;
     setPending(null);
     // The server records the decline (audit) and sends nothing.
-    void send(p.tabId, p.path, { ...p.payload, decline: true }, p.meta);
+    void send(p.tabId, p.path, { ...p.payload, decline: true, confirm_token: p.confirmation.token }, p.meta);
   }
   function removeTab(id: string) {
     polls.current.get(id)?.abort();

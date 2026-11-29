@@ -96,15 +96,25 @@ def product_identity(version, version_comment="", codebase=None):
 
 
 _PERCONA_RELEASE = re.compile(r"^\s*\d+\.\d+\.\d+-\d+(?:\.\d+)?\s*$")
+# Capture only a bounded prerelease; consume oversized labels without keeping
+# them so a valid release remains identifiable without a truncated label.
 _VILLAGESQL_VERSION = re.compile(
-    r"-villagesql-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)(?:-[0-9a-f]{7,40})?(?=\s|$)",
+    r"-villagesql-([0-9]+\.[0-9]+\.[0-9]+)"
+    r"(?:-([0-9A-Za-z.]{1,40})|-[0-9A-Za-z.]{41,})?(?:-[0-9a-f]{7,40})?(?=\s|$)",
     re.I | re.ASCII)
 
 
 def villagesql_version(version):
-    """VillageSQL release, retaining prerelease labels and dropping a git hash."""
+    """VillageSQL release, at most 48 characters, without a trailing git hash."""
     match = _VILLAGESQL_VERSION.search(str(version or ""))
-    return match.group(1) if match else None
+    if not match:
+        return None
+    release, prerelease = match.groups()
+    if len(release) > 48:
+        return None
+    if prerelease and len(release) + 1 + len(prerelease) <= 48:
+        return "%s-%s" % (release, prerelease)
+    return release
 
 
 def base_version(version):

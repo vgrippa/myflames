@@ -301,7 +301,12 @@ ensure_runner_image() {
   }
   log "building $RUNNER_IMAGE from $RUNNER_BASE_IMAGE (adding python3)"
   mkdir -p "$LOGS"
-  printf 'FROM %s\nRUN microdnf install -y python3 && microdnf clean all\n' "$RUNNER_BASE_IMAGE" \
+  # Oracle Linux 8 images (mysql:8.0.x) ship Python 3.6, below myflames' 3.7
+  # minimum, and installing python3 there enables the python36 module stream,
+  # which makes a later python39 install a no-op. Choose by the base OS: on
+  # Oracle Linux 8 install python39 directly and point python3 at it; otherwise
+  # install the system python3 (Oracle Linux 9: 3.9).
+  printf 'FROM %s\nRUN if grep -Eq "^VERSION_ID=.?8" /etc/os-release; then microdnf install -y python39 \\\n && ln -sf "$(command -v python3.9)" /usr/local/bin/python3; else microdnf install -y python3; fi \\\n && python3 -c "import sys; sys.exit(sys.version_info < (3, 7))" \\\n && microdnf clean all\n' "$RUNNER_BASE_IMAGE" \
     | docker_build_stdin "$RUNNER_IMAGE" "$LOGS/runner-build.log" \
     || die "runner build failed: $(tail -5 "$LOGS/runner-build.log")"
 }
@@ -488,7 +493,20 @@ PY
     ensure_read_user c1 1
     # Clear local GTIDs on the spare instance so create_replica_cluster tests can
     # also run with default recoveryMethod without hitting errant transactions.
-    rootsql c1 -e "RESET BINARY LOGS AND GTIDS;" < /dev/null > /dev/null
+    # RESET BINARY LOGS AND GTIDS exists from MySQL 8.2.0; older servers (8.0.32
+    # lab) reject it with ERROR 1064 and use RESET MASTER.
+    local c1_ver c1_major c1_minor reset_sql
+    c1_ver="$(rq c1 "SELECT VERSION()" || true)"
+    c1_major="${c1_ver%%.*}"
+    c1_minor="${c1_ver#*.}"; c1_minor="${c1_minor%%.*}"
+    reset_sql="RESET BINARY LOGS AND GTIDS;"
+    case "$c1_major.$c1_minor" in
+      *[!0-9.]*|.*|*.) ;;
+      *) if [ "$c1_major" -lt 8 ] || { [ "$c1_major" -eq 8 ] && [ "$c1_minor" -lt 2 ]; }; then
+           reset_sql="RESET MASTER;"
+         fi ;;
+    esac
+    rootsql c1 -e "$reset_sql" < /dev/null > /dev/null
   else
     ensure_read_user c1 1
   fi
@@ -775,9 +793,9 @@ cmd_status() {
 import json
 
 cs = dba.get_cluster_set()
-print(json.dumps(cs.status({"extended": 1}), indent=2))
+print(json.dumps(cs.status({"extended": 1}), indent=2, default=lambda v: dict(v.items()) if hasattr(v, "items") else list(v)))
 print("ClusterSet routers (dba.get_cluster_set().list_routers()):")
-print(json.dumps(cs.list_routers(), indent=2))
+print(json.dumps(cs.list_routers(), indent=2, default=lambda v: dict(v.items()) if hasattr(v, "items") else list(v)))
 PY
 }
 

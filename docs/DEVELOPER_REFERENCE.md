@@ -324,11 +324,27 @@ for the compromised eMudhra intermediate certificates, GHSA-jr5w-w6x2-84p9;
 `electron-builder` 26.18.0) and `apps/workspace/package.json` (`puppeteer`
 25.18.1, which renames the mouse `clickCount` option to `count`). Remaining
 `npm audit` advisories stay intentionally until an upstream change fits our
-bundle and build requirements: `mermaid` 12 (a low KaTeX advisory; assessed and
-not applied because it changes ER diagram layout and adds about 24% to assets),
-Vite dev-server advisories (the shipped workspace and desktop app never run the
-Vite dev server), and `electron-builder`'s transitive `minimatch` chain (cleared
-only by a downgrade or an alpha release).
+bundle and build requirements: Vite dev-server advisories (the shipped
+workspace and desktop app never run the Vite dev server), and
+`electron-builder`'s transitive `minimatch` chain (cleared only by a downgrade
+or an alpha release). `mermaid` 12.4.0 is applied (it brings KaTeX 0.18.10, so
+GHSA-238p-pmpm-9mq7 no longer shows) with layout and look pinned
+(`layout: "dagre"`, `look: "classic"`), so the ER diagram is unchanged. The
+pin lives in `apps/workspace/src/mermaid-config.json`, which `SchemaDiagram.tsx`
+passes to `mermaid.initialize` and `test/mermaid-export.mjs` reads; its
+`secure` list keeps Mermaid 12's defaults (`secure`, `securityLevel`,
+`startOnLoad`, `maxTextSize`, `suppressErrorRendering`, `maxEdges`) and adds
+`layout`, `look`, `er`, `elk`, `grid`, `layered`, `theme`, `themeVariables`,
+`themeCSS`, `fontFamily` and `htmlLabels`, so front matter and `%%{init}%%`
+directives in diagram text cannot change them (the app still sets the
+template's theme and theme variables). The ELK layout is not bundled: elkjs
+(`EPL-2.0 OR GPL-3.0-or-later`) and Mermaid's ELK layout adapter are aliased
+in `apps/workspace/vite.config.ts` to `src/mermaidLayoutStub.ts`, a 168-byte
+chunk that throws "The ELK layout is not included in myflames." if anything
+constructs it. With the stub, Mermaid 12 adds about 0.5 MB of lazy assets over
+11.17.2 (`myflames/ui_assets` is 8,271,685 bytes, from 7.76 MB on 11.17.2 and
+9,788,158 bytes on 12.4.0 with the 1.52 MB ELK chunk); the entry chunk is
+unchanged.
 
 **Client tool discovery and selection.** `myflames/client_tools.py` is shared
 by query connections and Maintenance. `snapshot` only stats executable regular
@@ -1964,8 +1980,14 @@ On Windows, the workspace listener binds with `SO_EXCLUSIVEADDRUSE` and without
 listener's address and checks both platforms' options; the Windows CI job runs
 it in its own step.
 
-`WorkspaceServer.launch_url` carries a random, one-use `#launch=` secret, valid
-for 30 minutes. `api.ts` removes the fragment before any API call and exchanges
+`WorkspaceServer.launch_url` carries a random, one-use `#launch=` secret backed
+by `review_tokens.ExpiryWindow` (`WorkspaceServer.bootstrap_deadline`, 30 minutes,
+checked in `WorkspaceHandler._bootstrap` under `bootstrap_lock`): the window
+expires when either the monotonic clock (`time.monotonic`, which pauses while
+asleep on macOS and Linux) or the wall clock (`time.time`) reaches the deadline,
+or when the wall clock steps backwards by more than 5 seconds, and once observed
+as expired it stays closed regardless of later clock adjustments
+(`test/test_ui_auth.py`). `api.ts` removes the fragment before any API call and exchanges
 it through `POST /api/auth/session` with `X-Myflames-Bootstrap: 1`. The server
 returns the request token and sets a per-instance cookie with `HttpOnly`,
 `SameSite=Strict`, and `Path=/api/`. The launch secret is never written to browser
@@ -2323,8 +2345,12 @@ Contracts: `apps/workspace/test/sql-paste-safety-unit.mjs`.
 ### Reviewed actions and session ownership
 
 Kill preparation, single replication skips, skip-loop starts, and lifecycle plans
-carry a server-issued review token. Its registry holds at most 256 entries for
-300 seconds. Tokens bind the operation, connection identity and policy, and
+carry a server-issued review token. Its registry (`review_tokens.ReviewTokens`)
+holds at most 256 entries for 300 seconds using `review_tokens.ExpiryWindow`,
+expiring on whichever of the monotonic clock (`time.monotonic`, paused while
+asleep on macOS and Linux) and the wall clock (`time.time`) ends first; a
+backwards wall-clock step of more than 5 seconds ends the review permanently, so
+sleep no longer extends the 300-second window (`test/test_review_tokens.py`). Tokens bind the operation, connection identity and policy, and
 reviewed details. Every review on a Group connection, including Accounts and
 the Query editor's own registries, binds the store-derived `group_name` and
 `group_generation` in `dbops.connection_identity`. `dbops.identity_group`
@@ -2337,7 +2363,50 @@ and editor session ownership. Checks happen before
 saved-password lookup; consumption is
 atomic at the send boundary after fresh state and policy checks. Missing,
 expired, altered, or replayed tokens require a fresh review. Tokens are never
-persisted. Lifecycle jobs re-read saved profile policy before connecting,
+persisted. Declining a write cancels its review on the server (`ReviewTokens.revoke`
+forgets string tokens up to 128 characters without requiring their fingerprint
+and invalidates any already-prepared `consumer()`). Both decline endpoints
+revoke the token first, before any validation, profile lookup or audit write,
+so a malformed cancellation or an audit failure cannot leave the token valid:
+`POST /api/live/variable/apply` (`_variable_apply`) with a non-false `declined`
+revokes `expect.review_token` and an optional top-level `review_token` before
+checking anything else, and `POST /api/audit/declined` (`_declined_response`)
+revokes an optional top-level `review_token` before validating the payload or
+calling `dbops.record_outcome`. Both refuse any non-boolean `declined` value
+with HTTP 400 (`ValueError("declined must be a boolean.")`). A decline whose
+token was already used or had expired is still recorded, with the message
+"Cancelled. This review had already been used or had expired, so check the
+change's result before retrying." A declined `target` is limited to 32 levels
+of nesting and 20,000 characters of JSON. `POST /api/review/revoke`
+(`_review_revoke_response`, payload `{review_token}`) abandons a review without
+reading profiles and writes no audit row; it returns `{"revoked": bool}`. The
+workspace sends `review_token` to `/api/audit/declined` from Kill (`Locks.tsx`
+and `Sessions.tsx` `KillDialog` via `declineKill`), Maintenance lifecycle
+(`Maintenance.tsx`), and the shared action review (`ActionReview.tsx`
+`useReviewedActions` on cancel and local policy refusal, via `api.ts`
+`recordDeclined`, never inside `target`). The Parameters Change sheet
+(`Config.tsx`) revokes superseded plan tokens through `/api/review/revoke` when
+the value or mode is edited and when a plan arrives after Cancel, and sends its
+latest token on Cancel; a session-mode cancel returns the token the same way
+without recording a decline. The sheet never aborts a plan request once it is
+sent (aborting would drop an answer whose review token the server already
+issued): a plan that arrives for stale inputs or after the sheet closed has
+its token revoked, and every exit hands back the tokens the sheet still holds.
+The batch Change sheet keeps a per-parameter token ledger (`tokenLedger`): a
+token leaves it only when replaced by a newer plan, removed with its row or
+consumed by a send. Bulk Kill (`MassKillDialog.tsx`) likewise never aborts a
+sent prepare and revokes a review that arrives late; it revokes its review
+through `/api/review/revoke` when the dialog closes without confirming,
+or when nothing was sent. The Query editor's Cancel sends `decline: true` with
+its `confirm_token` (`QueryLab.tsx`), which the server revokes
+(`editor_session.EditorRegistry.revoke_token`): every query-editor request
+revokes a sent `confirm_token` at request entry whenever `decline` is present
+and not false (`_decline_request`), before any profile, session or validation
+step, and a non-boolean `decline` is refused. Known limit: Users and roles
+(`accountsApi.ts`), Import CSV (`ImportCsv.tsx`) and Topology rolling-change
+plans (`RollingChangeSheet.tsx`) are not revoked on decline; they stay
+single-use and expire on their own timers (`test/test_review_token_residuals.py`,
+`apps/workspace/test/decline-review-token-unit.mjs`). Lifecycle jobs re-read saved profile policy before connecting,
 after preflight, and before tool invocation. A deleted profile or changed
 endpoint/policy requires a fresh review; a rename alone does not. Clone donors
 are bound too, with read-only permitted for the donor read.
@@ -2401,13 +2470,14 @@ complete stdout (signals, timeouts, stream overflow, workspace shutdown and
 truncation never prove nothing was sent); an exit 0 without the per-run value,
 or a `MYFLAMES_GUARD_OK:` prefix without the right per-run value, is `unknown`
 with verification reads. `ShellWriter` strips the value from display/JSON
-stdout and marks every post-guard `Refusal` (identity mismatch or guard
-failure) with `guard_sent = True` while pre-spawn refusals leave it unset.
-After the per-run value appears on stdout, ClusterSet actions are `unknown` or
-`partial` with verification reads; Cluster-level actions read `failed` only
-when stderr holds exactly one MySQL Shell exception whose summary carries a
-server error code and the verification read shows no change; anything else is
-`unknown` (or `partial` when the verification read shows a visible change). Its
+stdout and marks a `Refusal` from an executed identity check (identity mismatch
+or guard failure before acknowledgement) with `guard_sent = True`, while
+pre-spawn refusals leave it unset.
+After the per-run value appears on stdout, every MySQL Shell action failure,
+Cluster and ClusterSet alike, is `unknown` or `partial` with verification
+reads, regardless of stderr wording or a coded MySQL Shell exception. A visible
+change makes the result `partial`; no visible change or an unavailable read
+leaves it `unknown`, never `failed` or `refused_by_server`. Its
 guard is reviewed, token-bound and audited like the SQL prefix, and later error
 line numbers exclude it.
 ProxySQL Admin checks its persisted UUID with an Admin-local SQLite guard
@@ -4637,7 +4707,57 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   `SET GLOBAL max_connections = 500` stay intact. Parameter comparison
   re-exports the same inventory and `sensitive` predicate; audit records,
   editor history, saved queries and saved session tabs all use this shared
-  redaction before storage. Retention: 90 days by default
+  redaction before storage. Audit records written before a variable
+  joined `dbops._SECRET_VARIABLES` are redacted when read
+  (`workspace_store._audit_record` via `_redact_audit_fields`, shared by
+  `/api/audit/list`, `/api/audit/export` and `/api/audit/object`). Only secret
+  rows (a variable operation whose detail text in any column mentions an
+  inventory name) and rows that mention an inventory name are redacted;
+  unrelated rows are returned exactly as stored. Redaction applies `dbops.redact` to SQL assignments and
+  server error echoes and `variables._SensitiveAudit._safe` when the target is
+  sensitive, keeps the message column to fixed per-code refusal texts
+  (`_safe_sensitive_audit_message` over `_SENSITIVE_AUDIT_MESSAGE`) and keeps
+  `target.name` intact for object history queries. A malformed column of a
+  secret row reads as `[redacted: unreadable audit details]`
+  (`_UNREADABLE_AUDIT_DETAILS`), and so does a truncation wrapper
+  (`{"truncated", "original_length", "preview"}`) in its `target`, `verified`
+  or `after` column. Editor history SQL is redacted on read
+  (`history_list`). Opening the store (`WorkspaceStore._connect` calling
+  `_scrub_audit_secrets`) also rewrites the same secrets at rest in three
+  phases, `scan`, `vacuum` and `done`. Three sources are scanned, each with
+  its own rowid watermark: the audit table, editor history (`records` rows of
+  kind `editor_history`) and parameter snapshots. Every open checks for rows
+  above the watermarks, so rows added later by an older version are scrubbed;
+  a full audit purge (`audit_purge` with 0 days) resets the watermark
+  atomically. Deleting editor history (one entry, a profile's history or all
+  of it) or a parameter snapshot resets that source's watermark in the same
+  transaction, so reused rowids are scanned again. The scan runs in batches of
+  `_AUDIT_SCRUB_BATCH` (200 rows), checking `_AUDIT_SCRUB_BUDGET_SECONDS`
+  (0.5 s per open) after each row, not only after each batch, and saving
+  progress mid-batch, under
+  `BEGIN IMMEDIATE` with a short lock wait (`PRAGMA busy_timeout = 250`) and
+  `PRAGMA secure_delete = ON`, updating only rows whose redacted serialization
+  changed (`_scrub_audit_row` for the audit table, `_scrub_history_row` for
+  editor history, `_scrub_parameter_snapshot` for snapshots). A row whose
+  details cannot be read is blanked, and any error leaves the store usable:
+  lock contention or `sqlite3.Error` restores connection state, clears
+  `_audit_secret_scrubbed`, never blocks opening the store, and retries on the
+  next open. `done` is written only after `VACUUM` plus
+  `PRAGMA wal_checkpoint(TRUNCATE)` with no busy readers (followed by
+  `_protect_sidecars`); `VACUUM` runs once per inventory, which also clears
+  pages of rows deleted earlier by retention or purge. The phase and progress
+  marker is stored in `settings` under `_AUDIT_REDACTION_SETTING`
+  (`audit.redaction_inventory`, the SHA-256 `_secret_inventory_hash()` of
+  sorted `dbops._SECRET_VARIABLES`) together with a scrub version
+  (`_AUDIT_SCRUB_VERSION`, currently 3), so adding a secret variable later or
+  bumping the version scans stores already scrubbed once more without changing
+  `STORE_VERSION`
+  (`PRAGMA user_version`), allowing older myflames versions to keep reading
+  and writing `workspace.sqlite3` (`test/test_audit_secret_scrub.py`). An
+  oversize audit JSON column is stored by `dbops._json` as
+  `{"truncated": true, "original_length": N, "preview": ...}` (the preview
+  passed through `redact` after slicing) within
+  `_TEXT_CAP` (20,000 characters), never as cut-off JSON. Retention: 90 days by default
   (`settings` table, `audit_retention_days`, 1 to 3650), purged on every insert
   and when the setting changes. `audit-1.0` envelope: `{schema_version,
   retention_days, records[]}`; each record has a nested `connection` object.
@@ -4662,10 +4782,13 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   (`format` json|csv, filters including `status`) returns `{format, content, mime, filename}`;
   `/api/audit/settings` (`retention_days` to change it) returns
   `{retention_days}`; `/api/audit/declined` (`operation`, `statements` as the
-  confirmation sheet showed them, optional `target`, `connection`) records a
-  cancelled confirmation as `declined` and returns `{audit_id, status}` (the
-  workspace's Kill sheet calls it on Cancel and Escape through `declineKill` /
-  `recordDeclined`, with the tagged KILL and the identity it would have sent). Write endpoints are listed in `ui._WRITE_PATHS`: they fill
+  confirmation sheet showed them, optional `target`, `connection`, optional
+  top-level `review_token`, optional boolean `declined`) records a cancelled
+  confirmation as `declined` (revoking `review_token` before writing the
+  record) and returns `{audit_id, status}` (called on Cancel and Escape by
+  Kill, bulk Kill, Maintenance lifecycle and the shared action review via
+  `recordDeclined`, with the reviewed statements and target identity; see
+  "Reviewed actions and session ownership"). Write endpoints are listed in `ui._WRITE_PATHS`: they fill
   the saved password themselves, after the policy, and are never in
   `_SERVER_VIEW_PATHS`.
 - Object change history (`POST /api/audit/object`, `ObjectChanges.tsx`; store
@@ -7193,7 +7316,7 @@ prerequisites to Server > Instruments. Tests: `test/test_sessions_blocking.py`.
 
 - `myflames/server_info.py` separates product from capabilities: VillageSQL is `engine: mysql`, `flavor: villagesql`, `product: VillageSQL`. MySQL SQL, plan and variable rules apply. Product detection uses the `-villagesql-` suffix in `VERSION()`, or `VillageSQL` in `@@version_comment` (VillageSQL's DEB and RPM packages build with the comment "VillageSQL Server - GPL", `packaging/villagesql-deb/rules`); the three released Docker codebases report `@@version_comment = 'Source distribution'`, which also occurs on ordinary MySQL source builds and cannot identify VillageSQL, so on them the suffix alone decides. When the codebase variable is missing, a comment that mentions Percona sets `base: percona`; otherwise the base stays unknown. The VillageSQL release is separate from the leading upstream version, for example `8.4.11-villagesql-0.0.8`.
 - `perf_common.PREFLIGHT_VARIABLES` includes `villagesql_server_version` in the existing `SHOW GLOBAL VARIABLES WHERE Variable_name IN (...)` statement, alongside `version`, `version_comment`, `performance_schema` and `userstat`. Unknown names are omitted by SHOW on other servers; no extra preflight statement or unconditional `SELECT @@villagesql_server_version` probe is added. The codebase values `mysql-8.4_0.0.8`, `percona-8.4_0.0.8` and `mysql-9.7_0.0.8` establish `base: mysql|percona`; malformed or unavailable metadata leaves the base unknown. Metadata alone never establishes the product. Connection paths that do not use this preflight read optional codebase metadata only after identifying VillageSQL.
-- `has_percona_features(flavor, base)` is true for Percona and VillageSQL's Percona codebase. It gates Percona-specific collectors (userstat, thread-pool metrics and slow-log sampling). Parameter vendor markers and documentation links also use the proven base through `percona_variable` and `parameters.documentation`; a VillageSQL label does not discard those capabilities. An unknown base must not enable Percona-only additions. Separately, when MySQL-engine userstat is already the usage source, its partition guard applies regardless of base detection. `product_name` remains name-only; `server_label` and `apps/workspace/src/serverIdentity.ts` render composite labels such as `VillageSQL 0.0.8 (MySQL 8.4.11)` and `VillageSQL 0.0.8 (Percona Server 8.4.11)`. Python `villagesql_version` and the workspace `villageSQLLabel` share the same ASCII grammar: three dot-separated `[0-9]+` release components, an optional `-[0-9A-Za-z.]+` prerelease label, and an optional trailing `-[0-9a-f]{7,40}` git hash (case-insensitive), followed by ASCII whitespace (`space`, `\t`, `\r`, `\n`, `\f`, `\v`) or end of string. Labels such as `-dev`, `-alpha.2` and `-rc.1` are preserved; a hash after that label is omitted. A lone hash-shaped suffix is retained as the prerelease label. Unicode digits or whitespace, embedded hyphens in the label and build metadata do not match this grammar. The leading upstream version also uses ASCII digits and ASCII leading whitespace. When product identity is known but either version cannot be parsed, that version is shown as `?`. Shared vectors: `test/fixtures/villagesql/version-labels.json`. An unknown base is shown without an invented product name.
+- `has_percona_features(flavor, base)` is true for Percona and VillageSQL's Percona codebase. It gates Percona-specific collectors (userstat, thread-pool metrics and slow-log sampling). Parameter vendor markers and documentation links also use the proven base through `percona_variable` and `parameters.documentation`; a VillageSQL label does not discard those capabilities. An unknown base must not enable Percona-only additions. Separately, when MySQL-engine userstat is already the usage source, its partition guard applies regardless of base detection. `product_name` remains name-only; `server_label` and `apps/workspace/src/serverIdentity.ts` render composite labels such as `VillageSQL 0.0.8 (MySQL 8.4.11)` and `VillageSQL 0.0.8 (Percona Server 8.4.11)`. Python `villagesql_version` and the workspace `villageSQLLabel` share the same ASCII grammar: three dot-separated `[0-9]+` release components, an optional `-[0-9A-Za-z.]{1,40}` prerelease label (labels of 41 or more characters match and are dropped without truncating so the numeric release stays intact while any trailing git hash is still stripped), and an optional trailing `-[0-9a-f]{7,40}` git hash (case-insensitive), followed by ASCII whitespace (`space`, `\t`, `\r`, `\n`, `\f`, `\v`) or end of string. Both helpers also cap the complete release string at 48 characters: a numeric release longer than 48 characters becomes unknown (`None` / `?`), and when `release + "-" + prerelease` exceeds 48 characters only the numeric release is shown. Labels such as `-dev`, `-alpha.2` and `-rc.1` within those limits are preserved; a hash after that label is omitted. A lone hash-shaped suffix is retained as the prerelease label. Unicode digits or whitespace, embedded hyphens in the label and build metadata do not match this grammar. The leading upstream version also uses ASCII digits and ASCII leading whitespace. When product identity is known but either version cannot be parsed, that version is shown as `?`. Shared vectors: `test/fixtures/villagesql/version-labels.json` (`test/test_secret_session_mode.py::TestVillageSQLVersionBounds`, `apps/workspace/test/villagesql-identity-unit.mjs`). An unknown base is shown without an invented product name.
 - VillageSQL identities add `base`; report envelopes add optional `server_base` (`mysql`, `percona` or null), alongside `flavor` and `server_product`. `perf_common.identity_fields`, `base_report` and `Server.describe` share this projection. Readiness, Locks, parameter snapshots, schema snapshots and lifecycle plans/manifests retain `server_base` when present. Health and Readiness collect the codebase variable in their existing SHOW statements, without a separate codebase SELECT. Non-VillageSQL identities keep their existing three-key dictionaries and envelopes do not gain `server_base`. Schema enums and closed report envelopes accept VillageSQL additively. Server headers, connection facts and workspace labels use the product identity while engine gates keep using MySQL.
 - Parameters marks the six `server_info.VILLAGESQL_VARIABLES` with `vendor: villagesql`: `villagesql_server_version`, `villagesql_schema_version`, `villagesql_build_info`, `villagesql_vef_server_protocol`, `vsql_allow_preview_extensions` and `veb_dir`. `parameters.documentation` links them to `https://villagesql.com/docs/en/8.4/stable/reference.md`. Percona variables still receive the Percona vendor on VillageSQL's Percona codebase. The privilege catalog exposes `EXTENSION_ADMIN` as a dynamic, global-only privilege. Its static fallback is VillageSQL-only; a registration reported by SHOW PRIVILEGES on any MySQL product is retained. This adds no extension-management actions.
 - The Full analysis `version_support` check stays `unknown`: VillageSQL publishes pre-1.0 releases without lifecycle dates. MySQL dates, where known, appear only as reference and never determine VillageSQL support status.
@@ -7527,10 +7650,10 @@ Tests: `test/test_memory.py`, `apps/workspace/test/memory-unit.mjs` and
 Backend `myflames/variables.py` (contract: the db-operations skill; facts and source citations: the module docstring), CLI `_config_change` in `myflames/workspace_cli.py` (dispatched from `cmd_config`), endpoints `ui._variable_response` / `_variable_apply`, UI `Config.tsx` + `config.css`. Tests: `test/test_variables.py` with live replays `test/fixtures/perf/variable-<server>-<scenario>.json` (MySQL 8.4.11 and MariaDB 11.4.13, recorded 2026-10-15 on throwaway containers: SET GLOBAL; SET PERSIST, then a container restart, `restart` shows the value survived; SET PERSIST_ONLY of the read-only innodb_log_file_size, `restart-persist-only` shows it applied; RESET PERSIST; SET SESSION; the 1238 and 1227 refusals; a value changed between plan and apply; buffer pool and MariaDB block-size rounding), browser suite `apps/workspace/test/config.mjs` (`variable-*.json` written by `server-fixtures.py`).
 
 - `read_variable(conn, name)` (`variable-1.0`, tag `/*myflames:variable*/`, reads only): one client call with `SHOW GLOBAL VARIABLES` (including `server_uid`) and `SHOW SESSION VARIABLES` separated by marker rows, then MySQL `performance_schema.variables_info`, `persisted_variables` and (9.0+) `variables_metadata`, or MariaDB `information_schema.SYSTEM_VARIABLES`. Fields: `sensitive` (boolean, from the shared secret inventory), `scope` (global, both, session, or null), `dynamic` (MariaDB `READ_ONLY`; MySQL from the authoritative 84-entry `MYSQL_VARIABLES` map in `variables.py` or the generated 812-variable `mysql_sysvars.py` catalog, null outside both), `type` (bytes, integer, double, boolean, enum, set, flagset, string), `values`, `min`, `max` (MariaDB catalog; MySQL variables_info or variables_metadata for integers, the map for doubles), `block_size` (MariaDB), `global_value`, `session_value`, `default`, `set_by`, `persisted {supported, value, present, load}`, `modes {global, persist, persist_only, session, reset_persist: {available, reason, recommended}}`, `notes`. A MySQL variable outside the map is offered by the CLI only; the server decides (1238 when read-only).
-- `plan_change(conn, name, value, mode)` and the pure `build_plan(v, value, mode, grants)` (`variable-plan-1.0`): the mode must be available (MariaDB has no PERSIST, PERSIST_ONLY or RESET PERSIST: refused with `alternative.config_line`, the `[mysqld]` line; a read-only MySQL variable offers only `persist_only`; wrong scope; NON_PERSIST; a session value that is read-only), and the value valid (`normalize_value`: integers within the range, K/M/G/T converted for byte sizes, doubles, ON/OFF, enum and set items matched without case, `DEFAULT`; string values preserve leading and trailing whitespace exactly, while numeric, boolean and enum input is trimmed; text as `'...'` when plain, else `CONVERT(X'..' USING utf8mb4)` so no escaping rule or sql_mode matters). Returns `statement` (untagged), `display`, `before {global, session, persisted}`, `undo`, `effect {now, after_restart, needs_restart, text}`, `caveats` (the server does not check a PERSIST_ONLY value, persisted_globals_load OFF, mysqld-auto.cnf applied after the option files, buffer pool rounding to chunk size x instances and the 1 GiB rule with several instances, MariaDB block size, memory per connection, durability, MariaDB's log_slow_query copied per connection, replication-sensitive session variables), `privileges` (`privileges(v, mode, grants)` over plain `SHOW GRANTS`: dbops' operations, MariaDB's per-variable SET GLOBAL privileges `MARIADB_GLOBAL_PRIVILEGE`, restricted SET SESSION per engine with MySQL's `_no_super` ones, both privileges to reset a PERSIST_AS_READONLY entry), `classification`, `config_line` and `expect {name, mode, statement, global_value, session_value, persisted_value, persisted_state, source_metadata, engine, server_version, server_identity}`; sensitive variables also carry `value_bindings`. The plan endpoint adds `connection_identity` and, for a ready plan, `review_token` inside `expect`. Status `refused` with `problems [{code, message}]` sends nothing.
-- `apply_change(conn, plan, expect, decision, confirmed, audit)` (`variable-change-1.0`): `dbops.gate` first (SET GLOBAL, PERSIST, PERSIST_ONLY and RESET PERSIST are risky, so Production and Development confirm; SET SESSION follows dbops' variable lists; read-only refuses), then a fresh read and plan used to check the reviewed statement and expected state. Nothing is sent when the plan is refused, its statement differs from `expect.statement`, or the reviewed server identity, source metadata, global, session (session mode) or persisted state changed. The endpoint also requires the matching review token, consumed by `before_send` after rechecking the connection and policy, immediately before sending the reviewed statement. Comparisons of reviewed values use `variables._same`, which wraps `reviewed_writes.same_reviewed_value`. Unsent refusals (`_unsent`) audit only the reviewed `expect.statement` (falling back to the planned or typed statement only for the deprecated CLI without a reviewed `expect`), never a `session_guard`, through `_SensitiveAudit` for secret variables; `audit.attempt` right before sending lists the guard and the tagged statement. The audit record is written before sending; one statement tagged `/*myflames:variable*/` with `dbops.WRITE_CLIENT_FLAGS`; SET SESSION and its `SHOW SESSION VARIABLES` go in one client call (one session). Server errors: `denied` (1227, 1095, 3630, 1142, 1044, 1045), `refused_by_server` (1228, 1229, 1238, 1231, 1232, 1193, 1621, 3615, 3976, 1210, 1290), `interrupted` (1317, 1205, 1213), else `failed`; client errors (2000 and up) raise, and an interrupt, time limit or 2013 leaves the record `unknown`. Then the variable is read again (`after {global, session, persisted, resize_status}`): `changed` (`adjusted` when the server rounded or clamped it), `unchanged` (already set, or the server kept the old value), or `applied_unverified` (the statement was sent but its complete effect could not be verified, including missing readback, changed identity or incomplete persisted verification). Verification compares exact private readback values with the requested value before any public redaction and exposes only `value_matched: true|false|null`; `[redacted]` placeholders never establish equality. A lost reply or time limit after a write may have run is `unknown` in the audit; the sensitive-variable API returns `status: unknown` rather than a known refusal. Read the variable and persisted state again before retrying either uncertain outcome. Audit operations `set_global`, `set_persist`, `set_persist_only`, `set_session`, `reset_persist`.
+- `plan_change(conn, name, value, mode)` and the pure `build_plan(v, value, mode, grants)` (`variable-plan-1.0`): the mode must be available (MariaDB has no PERSIST, PERSIST_ONLY or RESET PERSIST: refused with `alternative.config_line`, the `[mysqld]` line; a read-only MySQL variable offers only `persist_only`; wrong scope; NON_PERSIST; a session value that is read-only), and the value valid (`normalize_value`: integers within the range, K/M/G/T converted for byte sizes, doubles, ON/OFF, enum and set items matched without case, `DEFAULT`; string values preserve leading and trailing whitespace exactly, while non-string input is trimmed; `_NAME`, `_INT`, `_DECIMAL`, `_SIZE` and `_PLAIN_TEXT` use `\A...\Z` / `fullmatch` with `re.ASCII` and ASCII `[0-9]` digits (`check_name` and `_flag_values` also reject CR and LF), so trailing newlines and non-ASCII digits no longer match; `normalize_value` refuses `"\x00"` (NUL) with `invalid_value` and returns a refused plan with problem code `value_too_long` (`value: null`, `display: null`) when `len(raw) > MAX_VALUE_LENGTH` (4096) rather than raising `ValueError`; text uses `'...'` when `_PLAIN_TEXT.fullmatch` passes, else `CONVERT(X'..' USING utf8mb4)` via `perf_common.literal` so string and unknown-type values with line breaks are sent as hex literals and no escaping rule or sql_mode matters, and `typed_statement` matches without stripping; SQL `NULL` (`raw is None`) on a non-nullable variable yields `literal: None`, `statement_for` refuses `literal_text is None` outside `reset_persist`, and `_undo` skips problem values so disallowed `NULL` never yields a statement). Returns `statement` (untagged), `display`, `before {global, session, persisted}`, `undo`, `effect {now, after_restart, needs_restart, text}`, `caveats` (the server does not check a PERSIST_ONLY value, persisted_globals_load OFF, mysqld-auto.cnf applied after the option files, buffer pool rounding to chunk size x instances and the 1 GiB rule with several instances, MariaDB block size, memory per connection, durability, MariaDB's log_slow_query copied per connection, replication-sensitive session variables), `privileges` (`privileges(v, mode, grants)` over plain `SHOW GRANTS`: dbops' operations, MariaDB's per-variable SET GLOBAL privileges `MARIADB_GLOBAL_PRIVILEGE`, restricted SET SESSION per engine with MySQL's `_no_super` ones, both privileges to reset a PERSIST_AS_READONLY entry), `classification`, `config_line` and `expect {name, mode, statement, global_value, session_value, persisted_value, persisted_state, source_metadata, engine, server_version, server_identity}`; sensitive variables also carry `value_bindings`. The plan endpoint adds `connection_identity` and, for a ready plan, `review_token` inside `expect`. Status `refused` with `problems [{code, message}]` sends nothing. Variable names must be ASCII (`check_name` refuses non-ASCII input before case folding or stripping). A plan whose final encoded statement would exceed 12,288 characters (`MAX_VALUE_LENGTH * 3`) is refused with `value_too_long`, so a review that cannot be carried by the apply or decline request is never offered. When `_undo` cannot restore the running value, the plan adds the caveat "Undo cannot restore the previous running value automatically; note it before applying." Plan problem messages for secret variables are fixed per-code texts (`_sensitive_problem` over `_SENSITIVE_PROBLEM_TEXT`, with unknown codes shown as `refused` through `_SENSITIVE_PROBLEM_FALLBACK`); `requested` and the variable info are unchanged.
+- `apply_change(conn, plan, expect, decision, confirmed, audit)` (`variable-change-1.0`): `dbops.gate` first (SET GLOBAL, PERSIST, PERSIST_ONLY and RESET PERSIST are risky, so Production and Development confirm; SET SESSION follows dbops' variable lists; read-only refuses), then a fresh read and plan used to check the reviewed statement and expected state. Nothing is sent when the plan is refused, its statement differs from `expect.statement`, or the reviewed server identity, source metadata, global, session (session mode) or persisted state changed. The endpoint also requires the matching review token, consumed by `before_send` after rechecking the connection and policy, immediately before sending the reviewed statement. A login refusal at that pre-send re-read (the client could not log in, so nothing was read) is an error result, recorded as an error in the audit log: `variables._VariableReadTransport` keeps the raw login result and `reviewed_writes.failed_read_login` judges it, so only a genuine identity refusal after a successful login keeps the refused result with `identity_unavailable`. Comparisons of reviewed values use `variables._same`, which wraps `reviewed_writes.same_reviewed_value`. Unsent refusals (`_unsent`) audit only the reviewed `expect.statement` (falling back to the planned or typed statement only for the deprecated CLI without a reviewed `expect`), never a `session_guard`, through `_SensitiveAudit` for secret variables; `audit.attempt` right before sending lists the guard and the tagged statement. The audit record is written before sending; one statement tagged `/*myflames:variable*/` with `dbops.WRITE_CLIENT_FLAGS`; SET SESSION and its `SHOW SESSION VARIABLES` go in one client call (one session). Server errors: `denied` (1227, 1095, 3630, 1142, 1044, 1045), `refused_by_server` (1228, 1229, 1238, 1231, 1232, 1193, 1621, 3615, 3976, 1210, 1290), `interrupted` (1317, 1205, 1213), else `failed`; client errors (2000 and up) raise, and an interrupt, time limit or 2013 leaves the record `unknown`. Then the variable is read again (`after {global, session, persisted, resize_status}`): `changed` (`adjusted` when the server rounded or clamped it), `unchanged` (already set, or the server kept the old value), or `applied_unverified` (the statement was sent but its complete effect could not be verified, including missing readback, changed identity or incomplete persisted verification). Verification compares exact private readback values with the requested value before any public redaction and exposes only `value_matched: true|false|null`; `[redacted]` placeholders never establish equality. A lost reply or time limit after a write may have run is `unknown` in the audit; the sensitive-variable API returns `status: unknown` rather than a known refusal. Read the variable and persisted state again before retrying either uncertain outcome. Audit operations `set_global`, `set_persist`, `set_persist_only`, `set_session`, `reset_persist`.
 - `python3 -m myflames config set NAME VALUE [--persist | --persist-only | --session] [--yes] [--json] [-o PATH] [-q]` and `config reset-persist NAME [--yes] [--json] [-o PATH] [-q]` (`change_cli`): the policy from `--profile` runs before any prompt or connection (read-only refuses, exit 2); the plan (statement, values, effect, privileges, caveats, undo) on stderr; `[y/N]` when the policy confirms (a harmless SET SESSION on Development runs without); non-TTY needs `--yes`. Exit 0 changed or already set to the requested value, 1 a sent change was denied, refused by the server or not applied, 2 an unsent refusal, decline, bad input or connection failure. `myflames config` alone stays the read-only review. `config set --session` prints a stderr note that it applies only to the one-off connection myflames opens, useful to test a value; `--yes -q` suppresses this note with the plan.
-- `variable-1.0.sensitive` and each `parameters-1.0.items[].sensitive` identify secret variables independently of their displayed value. Every inventory secret is redacted in `read_variable` and Parameters, including defaults and persisted values where present. Both inline and single-variable editors start hidden values empty and require an explicit new value before planning a replacement; reset-persist needs no replacement. A sensitive input containing `[redacted]` anywhere is refused with `redacted_value`, so a display marker cannot become a credential. Secret reviews carry `value_bindings`: HMAC-SHA256 digests over the variable, reviewed server identity, scope field and exact private state, keyed per backend process. Apply compares a fresh binding before sending; a backend restart requires a fresh review. Returned variable-change values, nested plans, messages and audits are redacted in every mode, including failures and unsent attempts. Tests: `test/test_redact_villagesql.py` (inventory and read surfaces), `test/test_vsql_fix1_fx1.py` (review bindings, results and audits).
+- `variable-1.0.sensitive` and each `parameters-1.0.items[].sensitive` identify secret variables independently of their displayed value. Every inventory secret is redacted in `read_variable` and Parameters, including defaults and persisted values where present. Both inline and single-variable editors start hidden values empty and require an explicit new value before planning a replacement; reset-persist needs no replacement. A sensitive input containing `[redacted]` anywhere is refused with `redacted_value`, so a display marker cannot become a credential. Secret reviews carry `value_bindings`: HMAC-SHA256 digests over the variable, reviewed server identity, scope field and exact private state, keyed per backend process. Apply compares a fresh binding before sending; a backend restart requires a fresh review. Returned variable-change values, nested plans, messages and audits are redacted in every mode, including failures and unsent attempts; apply results (`_public_result`) and audit rows (`_SensitiveAudit._safe` via `_sensitive_problem`) preserve each refusal's `code` and map its message to a fixed, value-free text per code (`_SENSITIVE_PROBLEM_TEXT`, or `_SENSITIVE_PROBLEM_FALLBACK` for unknown codes) that never quotes the entered value or its length. A late Cancel of a secret variable change returns and records the fixed warning "Cancelled. This review had already been used or had expired, so check the change's result before retrying.", without values. Tests: `test/test_redact_villagesql.py` (inventory and read surfaces), `test/test_vsql_fix1_fx1.py` (review bindings, results and audits), `test/test_variables_residuals.py` (`TestExactValueChecks`, `TestSensitiveRefusalReasons`).
 - Secret-variable CLI attempts use `variables._SensitiveAudit` from audit creation,
   including Read-only refusals, non-TTY refusals, refused plans and connection
   failures; current and requested values are never persisted as text or SQL hex.
@@ -7538,10 +7661,10 @@ Backend `myflames/variables.py` (contract: the db-operations skill; facts and so
   keeps the `ProfileReadError` type (with the redacted message), so
   `/api/live/variable/apply` returns the structured refused result as for other
   variables instead of an HTTP error.
-- Review authorization: `POST /api/live/variable/plan` issues `expect.review_token` only for a ready plan. The backend registry binds action `variable`, the connection identity, `name`, `mode`, the exact requested value and all expected state (including the reviewed statement and private value bindings). Tokens expire after 300 s, are single-use and are consumed at the send boundary. Missing, altered, expired or replayed tokens refuse without sending; restarting the backend requires a fresh review. The token is removed before audit recording.
+- Review authorization: `POST /api/live/variable/plan` issues `expect.review_token` only for a ready plan. The backend registry binds action `variable`, the connection identity, `name`, `mode`, the exact requested value and all expected state (including the reviewed statement and private value bindings). Tokens expire after 300 s (dual-clock `ExpiryWindow`), are single-use, can be revoked by `declined: true`, and are consumed at the send boundary. Missing, altered, expired or replayed tokens refuse without sending; restarting the backend requires a fresh review. The token is removed before audit recording.
 - Endpoints: `POST /api/live/variable` (`name`) and `POST /api/live/variable/plan` (`name`, `value`, `mode`; adds `policy {action, tone, title, text, connection_type, read_only}`) read with the saved password like the views (`_VARIABLE_READ_PATHS`, not `_SERVER_VIEW_PATHS`); `POST /api/live/variable/apply` (`name`, `value`, `mode`, `expect`, `confirmed: true`; `_WRITE_PATHS`: policy, then the saved password, then `apply_change`). A refused or unconfirmed request is audited.
 - UI (**Parameters**, `Config.tsx` + `config.css`, modelled on an AWS RDS parameter group): reads on open (one attempt per connection; Refresh retries), while the sidebar badge still comes from the checks. One table lists every global parameter the server reports with columns Name, Value, Allowed values, Apply type (Dynamic, Static, Unknown), Source, Data type, and Description; search ("Filter parameters") matches name, value and description, and the Show filter offers All, Modified (source is not the compiled default), Dynamic, Static, Recommendations (parameters covered by a Watch or Problem check), and Pending while editing. The view toolbar stays pinned under the top bar. **Edit** turns the Value column into inline controls (switch, list or text box from the parameter's type) for changeable parameters: MySQL dynamic (applies now) and MySQL persistable static (applies after the next restart through `SET PERSIST_ONLY`), or MariaDB dynamic only; MariaDB static parameters are option-file only and parameters with an unknown apply type are not editable in the table. **Preview changes** lists Name, Current value, New value, Apply type and When it applies. **Review and apply** opens one batch review for up to 25 changes: the server plans each change (exact statement, problems, privileges, effect, undo); MySQL dynamic rows use "Keep after restart" (checked: `SET PERSIST`, unchecked: `SET GLOBAL`), MySQL static rows use `SET PERSIST_ONLY`, and MariaDB rows use `SET GLOBAL` and show the option file line to copy. Confirm applies the changes one at a time (each re-read and checked first), stops at the first change that is not confirmed, and shows a result per row; Cancel or Escape records a declined attempt for every planned row in the audit trail. The inspector has one compact section per parameter: one sentence (`oneLine`: the server's description, else the opening sentence of a check whose first setting it is), the **Documentation** link (`documentationLink`), and **Current value** (Value, Default, Source with path and who set it when, Changes in words from apply type, scope and `modifiable`, Allowed values, Persisted on MySQL, and Checked when covering checks do not flag it); a **Recommendation** follows only for a Watch or Problem check, the most severe one (reason, `action.text`, the statement and option file line as CopySql, the caveat), naming any other flagging check once. Never repeat the manual there. The actions sit in the inspector's action bar: **Stage value for review** (`editParameter`: turns on inline editing, filters the table to that parameter and focuses its value control), **Reset to default** (stages `DEFAULT` for MySQL numeric and boolean dynamic parameters), **Change this parameter…** (the single-parameter `VariableSheet` with every mode, including This session only), and **Reset persisted value…** (MySQL, when persisted); exact review, policy checks, connection binding, cancel and apply are unchanged. While the shared inspector is a sheet (below 1,040 px) the table uses the existing compact preset (`compact={sharedInspector?.sheet}`, `detailColumns={["allowed", "type", "description"]}`): Name, Value, Apply type and Source stay, and Allowed values (still in the inspector), Data type and Description become detail columns that Columns can restore through the persisted-width override. Permission details appear in the review dialog body; entry and confirmation buttons omit the Unverified badge.
-- Session in Parameters (**Change this parameter…** > This session only) prepares SQL only. `ConfigView.onOpenSql(sql)` receives the exact server-planned `SET SESSION` statement plus its terminator; `VariableSheet` calls it for **Open in Query editor**, never `/api/live/variable/apply`. Cancel/Escape on a Session draft creates no declined audit. The editor owns execution and its existing policy checks. The planning session value is labelled as a snapshot; its undo is omitted because the editor may have a different value. Without the optional callback the button is disabled and the statement stays copyable. Shell integration: pass `onOpenSql` through `Server` to `ConfigView`; in `main.tsx` call `labRef.current?.openSql(sql)` and `setMode("query")`. Add `openSql` to `QueryLabHandle` and its imperative handle to update the current tab via `changeTab`, clear stale digest source/selection metadata, and focus it without calling `send` or capture. These shell files are owned separately from Config. `node test/config.mjs --unit` checks the handoff without a browser.
+- Session in Parameters (**Change this parameter…** > This session only) prepares SQL only. `ConfigView.onOpenSql(sql)` receives the exact server-planned `SET SESSION` statement plus its terminator; `VariableSheet` calls it for **Open in Query editor**, never `/api/live/variable/apply`. Cancel/Escape on a Session draft creates no declined audit. The editor owns execution and its existing policy checks. The planning session value is labelled as a snapshot; its undo is omitted because the editor may have a different value. Without the optional callback the button is disabled and the statement stays copyable. Shell integration: pass `onOpenSql` through `Server` to `ConfigView`; in `main.tsx` call `labRef.current?.openSql(sql)` and `setMode("query")`. Add `openSql` to `QueryLabHandle` and its imperative handle to update the current tab via `changeTab`, clear stale digest source/selection metadata, and focus it without calling `send` or capture. These shell files are owned separately from Config. `node test/config.mjs --unit` checks the handoff without a browser. For variables in `dbops._SECRET_VARIABLES`, the workspace (`Config.tsx`: `modeAvailable`, `modeReason`, `VariableSheet`, `openSessionSql`) disables **This session only** with `SECRET_SESSION_REASON` (`"myflames does not put secret values in a Query tab, which is saved on this computer. Run SET SESSION in your own client."`), and `POST /api/live/variable/plan` (`ui._variable_plan`) refuses `mode == "session"` for `dbops.sensitive(name)` before connecting or reading metadata (`status: "refused"`, `statement: None`, `expect: None`, `sensitive: True`, problem `mode_unavailable` with `_SECRET_SESSION_REASON`); `read_variable` preserves server-level session availability, and direct `plan_change` / `apply_change` and the deprecated CLI (`config set --session`) remain unchanged (`test/test_secret_session_mode.py`, `test/test_vsql_fix2_fx7.py`).
 
 
 Numeric configuration literals use exact fixed-point text (for example `10` and `0.00000001`), including SQL, audit statements and option-file lines. When verified before/after values already satisfy every requested scope, the result is `unchanged` with a successful audit outcome; it is not counted as a change. A new persisted value still counts as changed even when the running value already matches. CLI plans and alternatives name SQL operations and `config set` flags.
@@ -7926,21 +8049,21 @@ replica members) and persisted `group_replication_start_on_boot` /
 `skip_replica_start`, using only saved group routes; missing schemas/rows and
 failed reads remain distinct. Only an unsent refusal (`status == "refused"` or
 `not_sent == plan["statements"]`, proven by a pre-spawn refusal or by a
-self-exited nonzero Shell process whose complete stdout never carried the
-per-run `MYFLAMES_SHELL_GUARD_OK` acknowledgement, including a bare initial
+self-exited nonzero Shell process whose complete stdout carried neither the
+per-run `MYFLAMES_SHELL_GUARD_OK` value nor the `MYFLAMES_GUARD_OK:` prefix,
+including a bare initial
 connect error or a guard-line mismatch/failure) produces
 `failed, nothing changed`. Signals, timeouts, stream overflow, workspace
 shutdown and truncated streams never prove nothing was sent, and an exit 0
 without the per-run value or a `MYFLAMES_GUARD_OK:` prefix without the right
 value is `unknown` with SQL verification reads. After the per-run value appears
-on stdout, ClusterSet actions are `unknown` or `partial` with SQL verification
-reads (no action-level exception proves an internal pre-mutation stage; even
-`MYSQLSH 51004` during `dissolve` follows lock acquisition that can install
-persistent locking-service UDFs without binary logging); Cluster-level actions
-read `failed` only when stderr holds exactly one MySQL Shell exception whose
-summary carries a server error code and the verification read shows no change;
-anything else is `unknown` (or `partial` when the verification read shows a
-visible change). `cluster_shell.error_text`
+on stdout, every MySQL Shell action failure, Cluster and ClusterSet alike, is
+`unknown` or `partial` with SQL verification reads, regardless of stderr wording
+or a coded MySQL Shell exception (no action-level exception proves an internal
+pre-mutation stage; even `MYSQLSH 51004` during `dissolve` follows lock acquisition that can install
+persistent locking-service UDFs without binary logging). A visible change makes
+the result `partial`; no visible change or an unavailable read leaves it
+`unknown`, never `failed` or `refused_by_server`. `cluster_shell.error_text`
 redacts the complete raw stderr (raw, JSON-escaped and Python-escaped secret
 variants) before splitting or normalizing whitespace, reports the location as
 unknown when stderr holds more than one traceback-shaped block, reads numeric
@@ -9191,8 +9314,20 @@ parser. Mermaid import accepts a bounded erDiagram subset with entities,
 aliases, attributes, symbolic cardinalities, and reads column names and
 nullability back. Conceptual relationships never fabricate executable SQL
 foreign keys. SQL export revalidates retained original DDL; without reusable
-DDL it emits a structural subset with warnings. Mermaid export uses Mermaid
-entity escaping (`#quot;`, `#39;`, `#36;`) rather than HTML entities (`$` escapes to `#36;` so labels containing `$$` cannot render as KaTeX math in Mermaid preview), readable sanitized
+DDL it emits a structural subset with warnings. Mermaid export escapes table,
+column and relationship names with an allowlist (`_mermaid_escape`): letters
+and digits (`str.isalnum()`), space, `_`, `.` and `-` stay literal, and every
+other character becomes Mermaid's decimal entity `#<code point>;` (`"` is
+`#34;`, `'` is `#39;`, `$` is `#36;`, `%` is `#37;`, `~` is `#126;`, U+00A0 is
+`#160;`), never an HTML entity. `$` therefore cannot start KaTeX math, `%%`
+cannot start a comment or directive, and `~`, `\` or line separators cannot end
+a quoted label early. The first letter of a case-insensitive `direction`
+followed by whitespace and TB, BT, RL, LR or TD, and of `C4Context`,
+`C4Container`, `C4Component`, `C4Dynamic` or `C4Deployment`, is encoded too,
+because Mermaid's diagram detectors and lexers match those anywhere in a line;
+column aliases and display types avoid them the same way. Import decodes the
+decimal entities to the exact code point, so export followed by import returns
+the same names. Export also writes readable sanitized
 types (`int_unsigned`, `decimal(15-5)`), `PK`, `FK` and single-column `UK`
 markers, readable column aliases with the original name in a comment, and
 comments only where information would otherwise be lost (enum or set values,
@@ -9201,11 +9336,21 @@ renamed columns, unknown nullability). Nullable attribute types use Mermaid
 SQL round-trip fidelity.
 
 A **Diagram | Mermaid** switch toggles between the interactive canvas and the
-Mermaid view. The Mermaid view shows the rendered diagram (`mermaid` 11.17.2,
-pinned in `apps/workspace/package.json`, loaded on first use as separate chunks
+Mermaid view. The Mermaid view shows the rendered diagram (`mermaid` 12.4.0,
+pinned in `apps/workspace/package.json`, initialized from
+`apps/workspace/src/mermaid-config.json` with `layout: "dagre"` and
+`look: "classic"`, both listed in its `secure` keys so diagram text cannot
+change the ER layout or look; the ELK layout is not bundled, a build-time stub
+replaces it; loaded on first use as separate chunks
 so the main bundle does not grow; `securityLevel: "strict"`; follows light and
 dark; zoom in, zoom out, fit; render errors shown inline) beside the code with
-**Copy**, **Download .mmd** and the export notes.
+**Copy**, **Download .mmd** and the export notes. `test/mermaid-export.mjs`
+initializes Mermaid with the same file, renders hostile names exported by the
+backend (script tags, `onerror=`, `javascript:` and `http://` text, `$$x^2$$`,
+`%`, `~`, `\`, U+2028, keyword sequences) and checks literal text, no `script`
+or `math` element, no `on*` attribute and no external URL; it also checks that
+front matter and `%%{init}%%` asking for ELK, grid or another look render the
+same as without them and that only the erDiagram and dagre chunks load.
 
 The canvas supports search, selection, inspection, orthogonal links, drag/pan,
 zoom, Fit and auto layout. Table keyboard arrows move 16 pixels, Shift moves 64,
@@ -11826,6 +11971,8 @@ inventory and arguments are covered by `test/test_ga_matrix.py`.
 Recordings under `test/fixtures/villagesql/`, `test/fixtures/perf/` and
 `test/fixtures/health/` cover the three codebases; synthetic development
 KNN plans are identified separately in `test/fixtures/villagesql/SYNTHETIC.md`.
+
+**ClusterSet lab** (`scripts/clusterset-matrix.sh`, MySQL 8.4 by default). MySQL 8.0 runs with `MYSQL_IMAGE=mysql:8.0.32 RUNNER_BASE_IMAGE=mysql:8.0.32 RUNNER_IMAGE=<a new tag>`; use a different runner tag, because an existing `mf-cs-runner` image is reused as is; `RUNNER_IMAGE` applies to both `scripts/clusterset-matrix.sh` and `scripts/clusterset-live.py` (the live script accepts letters, digits, `.`, `_`, `-`, `/` and `:` with no leading `-`, and refuses anything else). The script uses `RESET MASTER` below MySQL 8.2.0, and the runner build installs the system `python3` and, only when it is below 3.7 (Oracle Linux 8, Python 3.6), installs `python39` and points `python3` at it.
 
 **Live lab suites** (`test/live/`, run by `scripts/live-tests.sh`). The
 cluster lab checks are repeatable unittest suites in the spirit of mtr:

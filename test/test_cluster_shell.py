@@ -1567,7 +1567,7 @@ class Endpoints(Home):
         self.assertEqual(result['status'], 'refused')
         self.assertEqual(shell.scripts, [])
 
-    def test_shell_refusal_with_nothing_changed_is_failed(self):
+    def test_shell_error_with_no_visible_change_stays_unknown(self):
         report = action_report('ic-8.4-member-offline')
         target = missing(report)
         conn = Writes(F.conn('ic-8.4-member-offline'))
@@ -1575,20 +1575,22 @@ class Endpoints(Home):
         shell = FakeShell(ConnectorError("mysqlsh exited 1: ERROR 51153 at line 1: Cluster.rejoinInstance: The "
                                          "instance has errant transactions (MYSQLSH 51153)"))
         result = self.send(conn, plan, typed=target['name'], shell=shell)
-        self.assertEqual(result['status'], 'failed', result)
-        self.assertEqual(result['message'],
-                         'MySQL Shell refused %s: %s. No change is visible here; check dba.get_cluster().status() '
-                         'in MySQL Shell\'s Python mode (\\py) before you try again.' % (plan['statements'][0], result['error']))
+        self.assertEqual(result['status'], 'unknown', result)
+        self.assertEqual(result['states'], ['unknown'])
+        self.assertEqual(result['not_sent'], [])
+        self.assertIn(result['error'], result['message'])
+        self.assertIn('unknown', result['message'])
         (record,) = dbops.audit_report(self.workspace.store)['records']
         self.assertEqual(record['message'], result['message'])
+        self.assertEqual((record['status'], record['outcome']), ('unknown', 'error'))
 
-    def test_clusterset_numeric_errors_do_not_certify_internal_preconditions(self):
-        cases = (('ic-8.4-clusterset-primary', 'set_primary_cluster:drcluster', 'local', 'ClusterSet'),
-                 ('ic-8.4-clusterset-replica', 'force_primary_cluster', 'local', 'ClusterSet'),
-                 ('ic-8.4-clusterset-invalidated', 'rejoin_cluster:drcluster', 'local', 'ClusterSet'),
-                 ('ic-8.4-clusterset-replica', 'switchover', 'secondary', 'ClusterSet'),
-                 ('ic-8.4-healthy', 'switch_to_multi_primary', 'local', 'Cluster'))
-        for scenario, action, who, status in cases:
+    def test_shell_numeric_errors_do_not_certify_internal_preconditions(self):
+        cases = (('ic-8.4-clusterset-primary', 'set_primary_cluster:drcluster', 'local'),
+                 ('ic-8.4-clusterset-replica', 'force_primary_cluster', 'local'),
+                 ('ic-8.4-clusterset-invalidated', 'rejoin_cluster:drcluster', 'local'),
+                 ('ic-8.4-clusterset-replica', 'switchover', 'secondary'),
+                 ('ic-8.4-healthy', 'switch_to_multi_primary', 'local'))
+        for scenario, action, who in cases:
             with self.subTest(action=action):
                 report = action_report(scenario)
                 target = (local(report) if who == 'local' else
@@ -1597,20 +1599,18 @@ class Endpoints(Home):
                 plan = self.plan(conn, action, target['key'])
                 shell = FakeShell(ConnectorError('mysqlsh exited 1: ERROR 51615 at line 1: operation refused'))
                 result = self.send(conn, plan, typed=plan['typed_guard'], shell=shell)
+                self.assertEqual((result['status'], result['effect']), ('unknown', None), result)
                 if action.startswith(('set_primary_cluster', 'rejoin_cluster', 'force_primary_cluster')):
                     # A numeric error does not establish either provenance
                     # or the internal mutation stage, even on failover.
-                    self.assertEqual((result['status'], result['effect']), ('unknown', None), result)
                     self.assertEqual(result['outcome_class'], 'unknown or partial')
                     self.assertIn('MySQL Shell reported an error', result['message'])
                     self.assertTrue(result['verification']['facts'])
                 else:
-                    self.assertEqual((result['status'], result['effect']), ('failed', None), result)
-                    self.assertEqual(result['message'],
-                                     'MySQL Shell refused %s: operation refused. No change is visible here; check '
-                                     'dba.get%s().status() in MySQL Shell\'s Python mode (\\py) before you try again.'
-                                     % (plan['statements'][0], {'ClusterSet': '_cluster_set',
-                                                               'Cluster': '_cluster'}[status]))
+                    self.assertEqual(result['states'], ['unknown'])
+                    self.assertEqual(result['not_sent'], [])
+                    self.assertIn('operation refused', result['message'])
+                    self.assertIn('unknown', result['message'])
                 record = next(r for r in dbops.audit_report(self.workspace.store)['records']
                               if r['id'] == result['audit_id'])
                 self.assertEqual(record['message'], result['message'])
@@ -2000,7 +2000,7 @@ class TestShellWriter(unittest.TestCase):
             self.writer().run_write(self.guarded('FAIL'), timeout=30)
         self.assertEqual((reviewed_writes.error_number(str(caught.exception)),
                           reviewed_writes.failed_line(str(caught.exception))), (51153, 2))
-        self.assertFalse(getattr(caught.exception, 'guarded_unknown', False))
+        self.assertTrue(getattr(caught.exception, 'guarded_unknown', False))
         with self.assertRaises(ConnectorError) as caught:
             self.writer().run_write(self.guarded('NOCONNECT'), timeout=30)
         self.assertEqual((reviewed_writes.error_number(str(caught.exception)),
@@ -3121,8 +3121,9 @@ sys.exit(exit_code)
         self.assertEqual((result['status'], result['states']), ('unknown', ['unknown']))
         self.assertEqual(audit.complete.call_args[0], ('unknown',))
 
-    def test_multiple_traceback_blocks_after_guard_give_unknown_with_one_verification_read(self):
+    def test_coded_and_ambiguous_errors_after_guard_use_one_verification_read(self):
         from myflames import reviewed_writes
+        from myflames.workspace_store import WorkspaceStore
         uuid = '11111111-2222-3333-4444-555555555555'
         plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
                 'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
@@ -3145,29 +3146,121 @@ sys.exit(exit_code)
             '  File "<string>", line 2, in <module>\n'
             'RuntimeError: Cluster.rejoin_instance: unexpected error\n'
         ).encode('utf-8')
-        for label, stderr, expected_status, expected_outcome in (
-                ('two_blocks', two_blocks, 'unknown', 'no_reply'),
-                ('single_coded', single_coded, 'failed', 'refused_by_server'),
-                ('single_uncoded', single_uncoded, 'unknown', 'no_reply')):
+        single_db_coded = (b'Traceback (most recent call last):\n'
+                           b'  File "<string>", line 2, in <module>\n'
+                           b'mysqlsh.DBError: MySQL Error (1290): Server is read only\n')
+        single_client_coded = (b'Traceback (most recent call last):\n'
+                               b'  File "<string>", line 2, in <module>\n'
+                               b'mysqlsh.DBError: MySQL Error (2013): Lost connection to MySQL server\n')
+        coded_timeout = single_coded.replace(b'errant transactions', b'operation timed out')
+        for label, stderr, outcome in (('two_blocks', two_blocks, 'no_reply'),
+                                       ('single_coded', single_coded, 'error'),
+                                       ('single_db_coded', single_db_coded, 'error'),
+                                       ('single_client_coded', single_client_coded, 'no_reply'),
+                                       ('single_uncoded', single_uncoded, 'no_reply'),
+                                       ('no_error', b'', 'no_reply'),
+                                       ('timeout', b'', 'timeout'),
+                                       ('coded_timeout', coded_timeout, 'timeout')):
             with self.subTest(case=label):
                 def run(argv, timeout, **options):
                     options['on_spawn']()
                     token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+                    if label == 'timeout':
+                        raise subprocess.TimeoutExpired(argv, timeout, output=token + b'\n', stderr=stderr)
                     return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n', stderr=stderr)
 
                 reads = []
-                audit = mock.Mock(password=None)
-                with mock.patch('myflames.connector._run_bounded', side_effect=run):
+                store = WorkspaceStore(os.path.join(self.tmp, 'audit-%s.sqlite3' % label))
+                audit = dbops.AuditTrail(store, 'cluster_action', 'ui')
+                with mock.patch('myflames.connector._run_bounded', side_effect=run) as sent:
                     result = reviewed_writes.execute(
                         self.writer(), copy.deepcopy(plan), lambda: copy.deepcopy(plan), 'test',
                         audit=audit, verify_on_error=True,
                         read_after=lambda: reads.append(1) or {'changed': False},
-                        effect=lambda p, after: None,
-                        refused_text=lambda stmt, err: 'MySQL Shell refused %s: %s. No change is visible here.'
-                        % (stmt, err))
-                self.assertEqual(result['status'], expected_status, result)
+                        effect=lambda p, after: None)
+                self.assertEqual(result['status'], 'unknown', result)
+                self.assertEqual(result['states'], ['unknown'])
+                self.assertEqual(result['not_sent'], [])
+                self.assertEqual(result['after'], {'changed': False})
                 self.assertEqual(len(reads), 1)
-                self.assertEqual(audit.complete.call_args[1]['outcome'], expected_outcome)
+                sent.assert_called_once()
+                (record,) = dbops.audit_report(store)['records']
+                self.assertEqual((record['status'], record['outcome']), ('unknown', outcome))
+                self.assertEqual(record['message'], result['message'])
+
+    def test_single_coded_db_error_after_guard_is_unknown_or_partial_from_one_read(self):
+        from myflames import reviewed_writes
+        plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
+                'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
+                'expect': {'server_identity': {'server_uuid': '11111111-2222-3333-4444-555555555555'}}}
+        password = 'coded-error-secret'
+        stderr = ('Traceback (most recent call last):\n'
+                  '  File "<string>", line 2, in <module>\n'
+                  'mysqlsh.DBError: MySQL Error (1290): Server is read only for %s\n' % password).encode('utf-8')
+
+        def run(argv, timeout, **options):
+            options['on_spawn']()
+            token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+            return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n', stderr=stderr)
+
+        for observed in ('unchanged', 'changed', 'unreadable'):
+            with self.subTest(observed=observed):
+                writer, audit = self.writer(password=password), mock.Mock(password=password)
+                audit.attempt.return_value = 'coded-error-audit'
+                after = mock.Mock(return_value={'changed': observed == 'changed'})
+                if observed == 'unreadable':
+                    after.side_effect = ConnectorError('Verification could not connect')
+                changes = [['Mode', 'single', 'multi']]
+                with mock.patch('myflames.connector._run_bounded', side_effect=run) as sent:
+                    result = reviewed_writes.execute(
+                        writer, copy.deepcopy(plan), lambda: copy.deepcopy(plan), 'test',
+                        audit=audit, verify_on_error=True, read_after=after,
+                        effect=lambda fresh, current: changes if current['changed'] else [])
+                expected = 'partial' if observed == 'changed' else 'unknown'
+                self.assertEqual(result['status'], expected, result)
+                self.assertEqual(result['states'], ['unknown'])
+                self.assertEqual(result['not_sent'], [])
+                self.assertEqual(result['effect'], changes if observed == 'changed' else
+                                 [] if observed == 'unchanged' else None)
+                sent.assert_called_once()
+                after.assert_called_once_with()
+                self.assertIn('mysqlsh.DBError: MySQL Error (1290): Server is read only', result['message'])
+                self.assertIn('mysqlsh.DBError: MySQL Error (1290): Server is read only', writer.stderr)
+                self.assertIn('[redacted]', writer.stderr)
+                self.assertNotIn(password, writer.stderr)
+                self.assertNotIn(password, json.dumps(result))
+                self.assertNotIn(password, str(audit.complete.call_args))
+                self.assertEqual(audit.complete.call_args[0], ('error' if expected == 'partial' else 'unknown',))
+                self.assertEqual(audit.complete.call_args[1]['outcome'],
+                                 'partial' if expected == 'partial' else 'error')
+
+    def test_single_coded_db_error_before_guard_refuses_without_verification(self):
+        from myflames import reviewed_writes
+        plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
+                'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
+                'expect': {'server_identity': {'server_uuid': '11111111-2222-3333-4444-555555555555'}}}
+        stderr = (b'Traceback (most recent call last):\n'
+                  b'  File "<string>", line 1, in <module>\n'
+                  b'mysqlsh.DBError: MySQL Error (1290): Guard could not run\n')
+
+        def run(argv, timeout, **options):
+            options['on_spawn']()
+            return subprocess.CompletedProcess(argv, 1, stdout=b'', stderr=stderr)
+
+        writer, audit, after = self.writer(), mock.Mock(password=None), mock.Mock()
+        with mock.patch('myflames.connector._run_bounded', side_effect=run) as sent:
+            result = reviewed_writes.execute(writer, copy.deepcopy(plan), lambda: copy.deepcopy(plan),
+                                             'test', audit=audit, verify_on_error=True, read_after=after)
+        self.assertEqual((result['status'], result['outcome']), ('refused', 'identity_unavailable'), result)
+        self.assertEqual(result['sent'], [])
+        self.assertEqual(result['not_sent'], plan['statements'])
+        self.assertEqual(result['states'], ['not_sent'])
+        self.assertIn('Nothing was sent', result['message'])
+        sent.assert_called_once()
+        after.assert_not_called()
+        audit.complete.assert_called_once()
+        self.assertEqual(audit.complete.call_args[0], ('refused',))
+        audit.complete_unsent.assert_not_called()
 
     def test_live_progress_redacts_multiline_password_fragments_and_escaped_forms(self):
         from myflames import reviewed_writes

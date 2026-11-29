@@ -47,7 +47,7 @@ SHALLOW_ENTRIES_LIMIT = 200
 
 STATUSES = ("ok", "watch", "problem", "unknown")
 _STATUS_RANK = {"ok": 0, "watch": 1, "problem": 2, "unknown": 1}
-_QUERY_ID_RE = re.compile(r"^q_[0-9a-fA-F]{1,64}$")
+_QUERY_ID_RE = re.compile(r"\Aq_[0-9a-fA-F]{1,64}\Z")
 _SAFE_SCHEMA_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _MAX_BYTES = 1099511627776  # 1 TiB
 _MAX_PERIOD_MS = 86400000   # 24 h
