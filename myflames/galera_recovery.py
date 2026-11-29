@@ -11,7 +11,8 @@ result of ``parse_gvwstate``), ``pc_recovery`` (False disables automatic recover
 pasted stopped-node position), ``gtid`` (the optional MariaDB GTID),
 ``gcomm_uuid`` (a communication identity, reconciled with gvwstate.my_uuid),
 ``local_state`` (the current wsrep state number or comment), and ``install``
-(the installation record described in ``commands``). Its node rows carry an
+(the installation record described in ``commands``), plus optional
+``recv_queue`` (the current wsrep_local_recv_queue). Its node rows carry an
 additive ``recovery_nodes`` snapshot. Pass a row to ``commands`` to
 obtain the selected node's bootstrap commands. Raw nodes get only evidence
 collection commands: a safe flag or a caller-supplied verdict is not enough.
@@ -57,7 +58,7 @@ _RECOVERY_MARKER = re.compile(
 _EVIDENCE_FIELDS = (
     "name", "running", "cluster_status", "state_uuid", "seqno",
     "safe_to_bootstrap", "source", "access", "gvwstate", "pc_recovery", "grastate", "gtid",
-    "gcomm_uuid", "local_state", "install",
+    "gcomm_uuid", "local_state", "install", "recv_queue",
 )
 _ACKNOWLEDGEMENT = (
     "Confirm that no node or partition was bootstrapped separately and both quorum overrides, "
@@ -675,6 +676,16 @@ def _config_problem(install):
     return None
 
 
+def _recv_queue_problem(name, value):
+    # Last committed omits write sets still being applied after quorum loss.
+    # G/galera/src/replicator_smm.hpp:400-411; replicator_smm_stats.cpp:197-223.
+    queued = _integer(value)
+    if queued is not None and queued > 0:
+        return ("%s is still applying %d queued write sets; wait until it reaches 0, then review again."
+                % (name, queued))
+    return None
+
+
 def rank(nodes):
     """Rank every supplied node, refusing incomplete or incompatible evidence.
 
@@ -682,7 +693,9 @@ def rank(nodes):
     integers (decimal strings also accepted), never floats or booleans. Known
     positions cannot compensate for an unknown running/Primary status or stale
     disk evidence from a running server. ``why`` is a sentence; ``needs`` and
-    top-level ``reasons`` are lists of sentences.
+    top-level ``reasons`` are lists of sentences. Optional ``recv_queue`` is
+    the current wsrep_local_recv_queue; a positive value prevents ranking
+    until those received write sets finish applying.
     """
     if not isinstance(nodes, (list, tuple)) or any(not isinstance(node, dict) for node in nodes):
         raise ValueError("Expected a complete list of node evidence records.")
@@ -717,6 +730,7 @@ def rank(nodes):
                                      "that would split the cluster." % name)
             blocked = True
         issues = []
+        queue_problem = _recv_queue_problem(name, node.get("recv_queue"))
         if uuid is None or seqno is None:
             issues.append("Its history or sequence number is unknown.")
         if node.get("running") is not True and node.get("running") is not False:
@@ -759,8 +773,14 @@ def rank(nodes):
             if row["verdict"] != "primary":
                 row["why"] = " ".join(issues)
             result["reasons"].append("%s: %s %s" % (name, " ".join(issues), " ".join(row["needs"])))
-        elif row["verdict"] != "primary":
+        elif row["verdict"] != "primary" and not queue_problem:
             known.append((node, row, seqno))
+        if queue_problem:
+            blocked = True
+            result["reasons"].append(queue_problem)
+            row["needs"].append(queue_problem)
+            if row["verdict"] != "primary":
+                row["why"] = " ".join(part for part in (row["why"], queue_problem) if part)
     if len(histories) > 1:
         blocked = True
         groups = ["%s: %s" % (uuid, ", ".join(sorted(group)))
@@ -972,7 +992,7 @@ def argv_problem(argv):
     return None
 
 
-def commands(node, engine, product, install):
+def commands(node, engine, product, install, ssh_user=None, sudo=False):
     """Return display-only command/needs rows. Never execute a command.
 
     ``install`` is verified effective installation evidence, also retained as
@@ -1024,8 +1044,11 @@ def commands(node, engine, product, install):
 
     Every row has ``command`` (string or None), ``needs`` (sentence or None),
     ``privileged`` and ``writes`` booleans. Privileged commands require the
-    relevant OS/database permission; no sudo invocation is embedded. Manual
-    edits are needs rows, never interactive commands in an SSH command list.
+    relevant OS/database permission. Optional ``sudo=True`` is the node's
+    explicit opt-in to prefix host writes with ``sudo -n --``. ``ssh_user``
+    is the remote login account, or None when unknown. Without sudo, recovery
+    is runnable only when that account equals the installation's ``os_user``.
+    Manual edits are needs rows, never interactive commands in an SSH list.
     A false safe flag withholds bootstrap until the file is edited and read
     again. Bootstrap rows carry the acknowledgement from rank(), which the UI
     must collect in addition to the usual reviewed-write authorization.
@@ -1034,7 +1057,7 @@ def commands(node, engine, product, install):
     ``need-1``, ``need-2`` and so on for needs rows, in order), ``sql``
     (True only for the SQL statement row), ``argv`` (the host command as a
     list of strings, or None for needs and SQL rows), ``runnable`` and
-    ``runnable_reason`` (None when runnable, otherwise a sentence). A host
+    ``runnable_reason`` (a PATH note when runnable, otherwise a refusal). A host
     row's ``command`` is the shlex.quote join of its ``argv``; the SQL row
     keeps its statement text. A row that must wait for another names it in
     ``after``. ``runnable`` means only that the row may be offered for a
@@ -1042,9 +1065,12 @@ def commands(node, engine, product, install):
     needs row, not SQL (that goes through the database connection), not a
     foreground daemon start and not a read-only check (none run over SSH in
     this release). A row with ``requires`` still needs that condition
-    confirmed before it runs.
+    confirmed before it runs. ``runnable`` alone determines eligibility;
+    every runnable row's ``runnable_reason`` explains remote PATH lookup.
     """
     install = _installation(install)
+    if type(sudo) is not bool:
+        raise ValueError("The sudo opt-in must be a boolean.")
     if (engine, product) not in (("mariadb", "galera"), ("mariadb", "mariadb"), ("mysql", "pxc")):
         raise ValueError("Expected MariaDB Galera or MySQL with product pxc.")
     if not isinstance(node, dict) or not isinstance(node.get("name"), str) or not node["name"].strip():
@@ -1073,6 +1099,8 @@ def commands(node, engine, product, install):
             foreground=False, read_only=False, **extra):
         # argv rows display their shlex.quote join; the SQL row keeps its text.
         argv = list(argv) if argv is not None else None
+        if argv is not None and writes and sudo:
+            argv = list(SUDO_PREFIX) + argv
         item = {"id": row_id, "purpose": purpose,
                 "command": _display(argv) if argv is not None else sql, "argv": argv,
                 "sql": sql is not None, "runs_on": name,
@@ -1088,7 +1116,17 @@ def commands(node, engine, product, install):
                 reason = "This starts a foreground server that runs until it exits, so it is never run over SSH."
             elif reason is None and read_only:
                 reason = "Read-only host checks are not run over SSH in this release: run it yourself and record the result."
+            elif reason is None and row_id == "recover" and not sudo and ssh_user != install["os_user"]:
+                # --user changes UID only for root, otherwise recovery writes
+                # as the SSH login: M/mysys/my_setuser.c:18-33;
+                # P/sql/mysqld.cc:3526-3540 (ER_USER_REQUIRES_ROOT).
+                reason = ("mysqld uses --user=%s only when started as root; without sudo it would run as %s "
+                          "and write the data directory as that user."
+                          % (install["os_user"], _guard_name(ssh_user) or "the remote login"))
         item.update(runnable=reason is None, runnable_reason=reason)
+        if reason is None:
+            item["runnable_reason"] = ("Runs with the remote login's PATH. Packaged mysqld and mariadbd are in /usr/sbin; "
+                                       "sudo's secure_path includes it.")
         output.append(item)
 
     def need(sentence, **extra):
@@ -1174,12 +1212,13 @@ def commands(node, engine, product, install):
              "directory and account; verify they select this same instance before setting bootstrap_matches.")
         return output
     if engine == "mariadb":
-        # M/scripts/galera_new_cluster.sh:24-31 always restarts mariadb.service.
+        # Ma/scripts/galera_new_cluster.sh:24-25 restarts mariadb.service.
         if install["unit"] != "mariadb.service":
             need("The installed galera_new_cluster helper targets mariadb.service. Read a supported bootstrap mechanism "
                  "for this exact instance; the default helper cannot bootstrap another unit.")
         else:
-            add("Bootstrap the selected stopped mariadb.service instance once using its verified helper.",
+            add("galera_new_cluster restarts mariadb.service: if this server is running, "
+                "it is stopped and started as a new Primary component.",
                 "bootstrap", ["galera_new_cluster"], writes=True, privileged=True, **acknowledgement)
         return output
     bootstrap_unit = config.get("bootstrap_unit")
@@ -1375,14 +1414,25 @@ def bootstrap_guard(local, peers, component_members):
     """Compare this node with every read peer before a runtime bootstrap.
 
     ``local`` is ``{state_uuid, last_committed (decimal text), gcomm_uuid}``
-    from the bound Cluster report. ``peers`` are galera-peers-1.0 rows; only
+    from the bound Cluster report, with optional ``recv_queue`` (the current
+    wsrep_local_recv_queue). ``peers`` are galera-peers-1.0 rows; only
     outcomes ``read`` and ``skipped_active`` (this node, through the request's
-    own connection) are compared, every other outcome is unread.
+    own connection) are compared, every other outcome is unread. Any reported
+    Primary, including an unread row, refuses: refusal cannot select a target.
     ``component_members`` are ``{name, uuid, profile_id or None}`` from the
-    bound report's members. Returns ``{refuse, warn, positions}``: sentences
+    bound report's members. Returns ``{refuse, warn, positions, compared, known}``: sentences
     that refuse, sentences that warn, and one position per compared row
     (``profile_id``, ``gcomm_uuid``, ``last_committed`` as decimal text or None,
-    ``cluster_status``). Sequence numbers compare as exact integers.
+    ``cluster_status``, ``state_uuid``, ``complete``). ``complete`` binds the
+    whole sample's completeness, but only an unknown history or committed
+    position prevents comparing its position. A seqno of -1 has no committed
+    position and stays in the snapshot as decimal text. Sequence numbers
+    compare as exact integers. Positive receive queues refuse independently.
+    Counts include this node, with UUIDs deduplicated ignoring incarnation.
+    ``compared`` counts known positions, even if another metric is missing;
+    ``known`` also includes unread component members and saved routes whose
+    node is unknown. Unread routes for a component member count that member
+    once; a proved route to another node counts both nodes.
     Peer rows only feed this comparison; they never pick a write target.
     """
     if not isinstance(local, dict):
@@ -1396,48 +1446,99 @@ def bootstrap_guard(local, peers, component_members):
     local_history = _uuid(local.get("state_uuid"))
     local_seqno = _integer(local.get("last_committed"), minimum=0)
     local_node = _uuid(local.get("gcomm_uuid"))
+    local_key = ("uuid", _fixed_uuid(local_node)) if local_node else ("local",)
+    known_nodes, compared_nodes = {local_key}, set()
+    component_nodes, component_profiles = set(), set()
+    for index, member in enumerate(component_members):
+        node = _uuid(member.get("uuid"))
+        profile = member.get("profile_id")
+        if node:
+            component_nodes.add(_fixed_uuid(node))
+            known_nodes.add(("uuid", _fixed_uuid(node)))
+        else:
+            known_nodes.add(("profile", profile) if isinstance(profile, str) and profile else ("member", index))
+        if isinstance(profile, str) and profile:
+            component_profiles.add(profile)
     if local_history is None or local_seqno is None:
         refuse.append("This node's position is unknown. Refresh, then check wsrep_local_state_uuid "
                       "and wsrep_last_committed.")
-    seen_nodes, seen_profiles = set(), set()
-    for peer in peers:
+    else:
+        compared_nodes.add(local_key)
+    queue_problem = _recv_queue_problem("This node", local.get("recv_queue"))
+    if queue_problem:
+        refuse.append(queue_problem)
+    seen_nodes, seen_profiles = set(), {}
+    for index, peer in enumerate(peers):
         name = (_guard_name(peer.get("member_name")) or _guard_name(peer.get("profile_name"))
                 or _guard_name(peer.get("profile_id")) or "A saved connection")
         profile = peer.get("profile_id") if isinstance(peer.get("profile_id"), str) else None
+        outcome = peer.get("outcome")
+        observed = outcome in ("read", "skipped_active")
+        node = _uuid(peer.get("node_uuid")) if observed else None
+        status = _guard_name(peer.get("cluster_status"))
+        same_node = bool(local_node and node and _fixed_uuid(node) == _fixed_uuid(local_node))
+        # An unproved observation can stop a bootstrap, never authorize one.
+        # G/gcomm/src/pc_proto.cpp:1704-1716 does not check other components.
+        if status == "Primary":
+            if outcome == "skipped_active" or same_node:
+                refuse.append("This node is in a Primary component again; Bootstrap is not needed.")
+            else:
+                refuse.append("%s reports Primary. Bootstrapping this node would split the cluster." % name)
         if profile:
-            seen_profiles.add(profile)
-        if peer.get("outcome") not in ("read", "skipped_active"):
+            seen_profiles.setdefault(profile, []).append((node, name, observed))
+        if node:
+            row_key = ("uuid", _fixed_uuid(node))
+        else:
+            row_key = ("profile", profile) if profile else ("row", index)
+        if node or profile not in component_profiles:
+            known_nodes.add(row_key)
+        if not observed:
             reason = _guard_name(peer.get("message"), 512) or "It was not read."
             warn.append("%s was not compared. %s" % (name, _sentence(reason)))
             continue
-        node = _uuid(peer.get("node_uuid"))
         metrics = peer.get("metrics") if isinstance(peer.get("metrics"), dict) else {}
         history = _uuid(metrics.get("local_state_uuid"))
-        seqno = _integer(peer.get("last_committed"), minimum=0)
-        status = _guard_name(peer.get("cluster_status"))
+        seqno = _integer(peer.get("last_committed"), minimum=-1)
+        has_position = history is not None and seqno is not None and seqno >= 0
         if node:
             seen_nodes.add(_fixed_uuid(node))
         positions.append({"profile_id": profile, "gcomm_uuid": node,
                           "last_committed": str(seqno) if seqno is not None else None,
-                          "cluster_status": status})
-        if status == "Primary":
-            refuse.append("%s reports Primary. Bootstrapping this node would split the cluster." % name)
-        if peer.get("outcome") == "skipped_active":
+                          "cluster_status": status, "state_uuid": history,
+                          "complete": has_position and not bool(peer.get("incomplete"))})
+        if has_position:
+            compared_nodes.add(row_key)
+            known_nodes.add(row_key)
+        queue_problem = _recv_queue_problem("This node" if same_node else name, metrics.get("local_recv_queue"))
+        if queue_problem and queue_problem not in refuse:
+            refuse.append(queue_problem)
+        if outcome == "skipped_active":
             if local_node and node and _fixed_uuid(node) != _fixed_uuid(local_node):
                 refuse.append("The active connection now reaches another node than this report. "
                               "Refresh before bootstrapping.")
             continue
-        if local_node and node and _fixed_uuid(node) == _fixed_uuid(local_node):
+        if same_node:
             continue
-        if peer.get("incomplete") or history is None or seqno is None:
+        if seqno == -1:
+            warn.append("%s reports no committed position (wsrep_last_committed -1) and was not compared." % name)
+            continue
+        if not has_position:
             warn.append("%s was not compared: its position was not read completely." % name)
             continue
         if local_history is not None and history != local_history:
             refuse.append("%s has another history (state UUID %s, this node %s). Explain that before "
                           "bootstrapping any node." % (name, history, local_history))
         elif local_seqno is not None and seqno > local_seqno:
-            refuse.append("%s is ahead: seqno %d, this node %d. Bootstrap %s instead."
-                          % (name, seqno, local_seqno, name))
+            if node and _fixed_uuid(node) in component_nodes:
+                # Keep the conservative refusal even though this component
+                # would retain its highest received position when bootstrapped.
+                # G/gcs/src/gcs_group.cpp:628-645; gcs_state_msg.cpp:668-840.
+                refuse.append("%s in this component is ahead: seqno %d, this node %d. "
+                              "Galera would keep its state. Bootstrap %s to make that explicit."
+                              % (name, seqno, local_seqno, name))
+            else:
+                refuse.append("%s is ahead: seqno %d, this node %d. Bootstrap %s instead."
+                              % (name, seqno, local_seqno, name))
     for member in component_members:
         name = _guard_name(member.get("name")) or "A cluster member"
         node = _uuid(member.get("uuid"))
@@ -1449,4 +1550,20 @@ def bootstrap_guard(local, peers, component_members):
             warn.append("%s was not compared: no saved connection in this group." % name)
         elif profile not in seen_profiles:
             warn.append("%s was not compared: its saved connection was not read." % name)
-    return {"refuse": refuse, "warn": warn, "positions": positions}
+        else:
+            for reached, reached_name, observed in seen_profiles[profile]:
+                if not observed:
+                    continue
+                if node is None:
+                    warn.append("%s was not compared: its communication UUID is unknown." % name)
+                    break
+                if reached is None:
+                    warn.append("%s was not compared: its saved connection did not prove this member's communication UUID."
+                                % name)
+                    break
+                if _fixed_uuid(node) != _fixed_uuid(reached):
+                    warn.append("%s was not compared: its saved connection reached %s (communication UUID %s) "
+                                "instead of %s (communication UUID %s)."
+                                % (name, reached_name, reached, name, node))
+    return {"refuse": refuse, "warn": warn, "positions": positions,
+            "compared": len(compared_nodes), "known": len(known_nodes)}

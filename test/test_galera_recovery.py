@@ -9,6 +9,7 @@ or execute the shell/SQL commands that the advisor returns for display.
 
 import ast
 import copy
+import json
 import shlex
 import sys
 import unittest
@@ -450,6 +451,32 @@ class RecoveredPositionTests(unittest.TestCase):
 
 
 class RankingTests(unittest.TestCase):
+    def test_receive_queue_blocks_bootstrap_even_on_a_behind_node(self):
+        for name in ("ahead", "behind"):
+            for queued in (1, "7", (1 << 63) - 1):
+                with self.subTest(name=name, queued=queued):
+                    nodes = [node("ahead", 150, running=True), node("behind", 100, running=True)]
+                    next(item for item in nodes if item["name"] == name)["recv_queue"] = queued
+                    result = recovery.rank(nodes)
+                    self.assertEqual(result["decision"], "refuse")
+                    self.assertIsNone(result["recommended"])
+                    self.assertIn("%s is still applying %s queued write sets; wait until it reaches 0, "
+                                  "then review again." % (name, queued), result["reasons"])
+                    self.assertEqual(rows_by_name(result)[name]["recovery_nodes"], nodes)
+
+    def test_receive_queue_is_optional_and_zero_allows_ranking(self):
+        for queued in (None, 0, "0"):
+            with self.subTest(queued=queued):
+                self.assertEqual(recovery.rank([node("db-1", running=True, recv_queue=queued)])["decision"],
+                                 "bootstrap")
+
+    def test_commands_rerank_receive_queue_from_the_snapshot(self):
+        target = recovery.rank([node("db-1", running=True)])["nodes"][0]
+        target["recovery_nodes"][0]["recv_queue"] = 3
+        rows = recovery.commands(target, "mariadb", "galera", installation())
+        self.assertNotIn("bootstrap_sql", [item["id"] for item in rows])
+        self.assertIn("db-1 is still applying 3 queued write sets", needs_text(rows))
+
     def test_primary_node_refuses_even_if_other_node_is_ahead(self):
         actual = recovery.rank([node("primary", 10, running=True, cluster_status="Primary"),
                                 node("ahead", 1000, safe_to_bootstrap=True)])
@@ -881,7 +908,7 @@ class RecoverySafetyRegressions(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
-    def commands(self, target, engine="mariadb", product="galera", install=None):
+    def commands(self, target, engine="mariadb", product="galera", install=None, ssh_user=None, sudo=False):
         if install is None:
             current = next((item for item in target.get("recovery_nodes", []) if item["name"] == target["name"]), target)
             install = current.get("install") or installation(engine)
@@ -889,7 +916,7 @@ class CommandTests(unittest.TestCase):
             # Raw command cases explicitly choose the installation to inspect.
             # Ranked snapshots retain their original binding for mismatch tests.
             target = dict(target, install=install)
-        return recovery.commands(target, engine, product, install)
+        return recovery.commands(target, engine, product, install, ssh_user=ssh_user, sudo=sudo)
 
     def selected(self, nodes, install=None):
         nodes = copy.deepcopy(nodes)
@@ -1318,13 +1345,14 @@ class CommandRowTests(unittest.TestCase):
     selected = CommandTests.selected
 
     def scenarios(self):
-        result = {"raw": self.commands(node("db-1", safe_to_bootstrap=True))}
+        result = {"raw": self.commands(node("db-1", safe_to_bootstrap=True), ssh_user="dbadmin")}
         result["sql"] = self.commands(self.selected([node("db-1", 150, running=True), node("db-2", 100, running=True)]))
         pxc = installation("mysql", unit="mysql@tenant.service")
         result["pxc"] = self.commands(self.selected([node("pxc-1", safe_to_bootstrap=True)], pxc), "mysql", "pxc")
         result["helper"] = self.commands(self.selected([node("db-1", safe_to_bootstrap=True)]))
         direct = installation(kind="mysqld")
-        result["direct"] = self.commands(self.selected([node("db-1", safe_to_bootstrap=True)], direct))
+        result["direct"] = self.commands(self.selected([node("db-1", safe_to_bootstrap=True)], direct),
+                                         ssh_user="dbadmin")
         result["edit"] = self.commands(self.selected([node("db-1", safe_to_bootstrap=False)]))
         nodes = outage_with_views()
         result["restart"] = self.commands(recovery.rank(nodes)["nodes"][0])
@@ -1349,7 +1377,8 @@ class CommandRowTests(unittest.TestCase):
                 self.assertEqual(len(ids), len(set(ids)))
                 for item in commands:
                     self.assertIn(item["runnable"], (True, False))
-                    self.assertEqual(item["runnable"], item["runnable_reason"] is None)
+                    self.assertIsInstance(item["runnable_reason"], str)
+                    self.assertTrue(item["runnable_reason"].endswith("."))
                     if item["command"] is None:
                         self.assertIsNone(item["argv"])
                         self.assertFalse(item["runnable"])
@@ -1472,6 +1501,79 @@ class CommandRowTests(unittest.TestCase):
                 self.assertIn("starts with =", recovery.argv_problem(["mysqld", value]))
                 self.assertIn("starts with =", recovery.argv_problem(["sudo", "-n", "--", "mysqld", value]))
         self.assertIsNone(recovery.argv_problem(["mysqld", "--datadir=/var/lib/mysql"]))
+
+    def test_recovery_requires_the_server_account_or_explicit_sudo(self):
+        for engine, product in (("mariadb", "galera"), ("mysql", "pxc")):
+            install = installation(engine)
+            for ssh_user in (None, "operator", "root", "DBADMIN"):
+                with self.subTest(engine=engine, ssh_user=ssh_user):
+                    rows = recovery.commands(node("db-1", install=install), engine, product, install,
+                                             ssh_user=ssh_user)
+                    recover = self.row(rows, "recover")
+                    self.assertFalse(recover["runnable"])
+                    self.assertIn("mysqld uses --user=dbadmin only when started as root; without sudo",
+                                  recover["runnable_reason"])
+                    self.assertIn("write the data directory as that user", recover["runnable_reason"])
+                    if ssh_user:
+                        self.assertIn("run as %s" % ssh_user, recover["runnable_reason"])
+            rows = recovery.commands(node("db-1", install=install), engine, product, install,
+                                     ssh_user="dbadmin")
+            self.assertTrue(self.row(rows, "recover")["runnable"])
+
+    def test_recovery_sudo_opt_in_builds_the_exact_prefix_and_display(self):
+        for ssh_user in (None, "operator", "dbadmin"):
+            with self.subTest(ssh_user=ssh_user):
+                rows = recovery.commands(node("db-1"), "mariadb", "galera", installation(),
+                                         ssh_user=ssh_user, sudo=True)
+                recover = self.row(rows, "recover")
+                self.assertTrue(recover["runnable"], recover["runnable_reason"])
+                self.assertEqual(recover["argv"][:4], ["sudo", "-n", "--", "mariadbd"])
+                self.assertIsNone(recovery.argv_problem(recover["argv"]))
+                self.assertEqual(recover["command"], " ".join(shlex.quote(part) for part in recover["argv"]))
+                self.assertEqual(self.row(rows, "read_grastate")["argv"][0], "cat")
+
+    def test_missing_ssh_user_withholds_recovery_and_sudo_requires_a_boolean(self):
+        recover = self.row(self.commands(node("db-1")), "recover")
+        self.assertFalse(recover["runnable"])
+        self.assertIn("remote login", recover["runnable_reason"])
+        for sudo in ("yes", 1, [], None):
+            with self.subTest(sudo=sudo):
+                with self.assertRaises(ValueError):
+                    recovery.commands(node("db-1"), "mariadb", "galera", installation(), sudo=sudo)
+
+    def test_sudo_does_not_bypass_other_run_mode_restrictions(self):
+        install = installation(kind="mysqld")
+        target = self.selected([node("db-1", safe_to_bootstrap=True)], install)
+        rows = recovery.commands(target, "mariadb", "galera", install, sudo=True)
+        self.assertFalse(self.row(rows, "bootstrap")["runnable"])
+        self.assertIn("foreground", self.row(rows, "bootstrap")["runnable_reason"])
+        install = installation(datadir="/srv/data with spaces")
+        with self.assertRaises(ValueError):
+            recovery.commands(node("db-1", install=install), "mariadb", "galera", install, sudo=True)
+
+    def test_every_runnable_row_explains_the_remote_path(self):
+        for label, rows in self.scenarios().items():
+            for row in rows:
+                if row["runnable"]:
+                    with self.subTest(label=label, row=row["id"]):
+                        text = " ".join(str(row.get(key) or "") for key in ("runnable_reason", "note"))
+                        self.assertIn("remote login's PATH", text)
+                        self.assertIn("/usr/sbin", text)
+        rows = recovery.commands(node("db-1"), "mariadb", "galera", installation(), sudo=True)
+        self.assertIn("remote login's PATH", self.row(rows, "recover")["runnable_reason"])
+
+    def test_command_rows_use_only_fields_allowed_by_the_published_schema(self):
+        schema_path = Path(__file__).resolve().parents[1] / "docs" / "schemas" / "galera-recovery-1.0.json"
+        fields = set(json.loads(schema_path.read_text(encoding="utf-8"))["$defs"]["command"]["properties"])
+        for label, rows in self.scenarios().items():
+            for row in rows:
+                with self.subTest(label=label, row=row["id"]):
+                    self.assertLessEqual(set(row), fields)
+
+    def test_mariadb_helper_explains_that_it_restarts_a_running_server(self):
+        row = self.row(self.scenarios()["helper"], "bootstrap")
+        self.assertIn("galera_new_cluster restarts mariadb.service: if this server is running, "
+                      "it is stopped and started as a new Primary component.", row["purpose"])
 
 
 PRINTED_OPTIONS = (
@@ -1644,11 +1746,145 @@ class BootstrapGuardTests(unittest.TestCase):
     def guard(self, peers, members=(), local=None):
         return recovery.bootstrap_guard(dict(LOCAL) if local is None else local, list(peers), list(members))
 
+    def test_unrelated_incomplete_metrics_do_not_hide_a_higher_committed_position(self):
+        for incomplete in (["wsrep_ready"], ["wsrep_flow_control_paused"], ["wsrep_last_committed"]):
+            with self.subTest(incomplete=incomplete):
+                result = self.guard([peer("galera-2", 1240, incomplete=incomplete)])
+                self.assertEqual(result["refuse"],
+                                 ["galera-2 is ahead: seqno 1240, this node 1234. Bootstrap galera-2 instead."])
+                self.assertEqual(result["warn"], [])
+                self.assertIs(result["positions"][0]["complete"], False)
+
+    def test_missing_position_fields_remain_uncompared_with_other_metrics_complete(self):
+        for row in (peer("galera-2", None), peer("galera-2", 1240, history=None)):
+            with self.subTest(row=row):
+                result = self.guard([row])
+                self.assertEqual(result["refuse"], [])
+                self.assertEqual(result["compared"], 1)
+                self.assertIs(result["positions"][0]["complete"], False)
+
+    def test_undefined_committed_position_has_a_specific_warning(self):
+        for seqno in (-1, "-1"):
+            with self.subTest(seqno=seqno):
+                result = self.guard([peer("galera-2", seqno)])
+                self.assertEqual(result["warn"], ["galera-2 reports no committed position "
+                                                  "(wsrep_last_committed -1) and was not compared."])
+                self.assertEqual(result["refuse"], [])
+
+    def test_review_positions_bind_history_and_completeness_independently(self):
+        row = peer("galera-2", 1200)
+        original = copy.deepcopy(self.guard([row])["positions"])
+        self.assertEqual(original[0]["state_uuid"], HISTORY)
+        self.assertIs(original[0]["complete"], True)
+        for history in (OTHER_HISTORY, None):
+            with self.subTest(history=history):
+                changed = copy.deepcopy(row)
+                changed["metrics"]["local_state_uuid"] = history
+                self.assertNotEqual(original, self.guard([changed])["positions"])
+        row["incomplete"] = ["wsrep_ready"]
+        changed = self.guard([row])["positions"]
+        self.assertEqual(changed[0]["state_uuid"], HISTORY)
+        self.assertIs(changed[0]["complete"], False)
+        self.assertNotEqual(original, changed)
+
+    def test_a_saved_route_to_another_node_leaves_the_expected_member_unread(self):
+        result = self.guard([peer("galera-3", 1200, profile="p2", uuid=MEMBERS[2])],
+                            [member("galera-2", MEMBERS[1], "p2")])
+        self.assertEqual(result["refuse"], [])
+        self.assertEqual(len(result["warn"]), 1)
+        for text in ("galera-2 was not compared", "galera-3", MEMBERS[1], MEMBERS[2]):
+            self.assertIn(text, result["warn"][0])
+        self.assertEqual((result["compared"], result["known"]), (2, 3))
+
+    def test_matching_profile_without_matching_node_identity_cannot_cover_a_member(self):
+        for peer_uuid, member_uuid in ((None, MEMBERS[1]), (MEMBERS[2], None)):
+            with self.subTest(peer_uuid=peer_uuid, member_uuid=member_uuid):
+                result = self.guard([peer("reported node", 1200, profile="p2", uuid=peer_uuid)],
+                                    [member("galera-2", member_uuid, "p2")])
+                self.assertTrue(any("galera-2 was not compared" in text for text in result["warn"]))
+                self.assertGreaterEqual(result["known"], 2)
+
+    def test_node_identity_matches_across_profiles_and_restart_incarnations(self):
+        restarted_uuid = MEMBERS[1][:19] + "ffff-" + MEMBERS[1][24:]
+        result = self.guard([peer("galera-2", 1200, uuid=restarted_uuid, profile="another-route")],
+                            [member("galera-2", MEMBERS[1], "p2")])
+        self.assertEqual((result["refuse"], result["warn"]), ([], []))
+        self.assertEqual((result["compared"], result["known"]), (2, 2))
+
+    def test_unread_observation_cannot_cover_the_uuid_of_a_component_member(self):
+        for outcome in PEER_OUTCOMES:
+            row = peer("galera-2", 1200, outcome=outcome, profile="unrelated-route")
+            row["node_uuid"] = MEMBERS[1]
+            with self.subTest(outcome=outcome):
+                result = self.guard([row], [member("galera-2", MEMBERS[1], "p2")])
+                self.assertEqual(result["positions"], [])
+                self.assertEqual(result["compared"], 1)
+                self.assertIn("galera-2 was not compared: its saved connection was not read.", result["warn"])
+
+    def test_primary_refuses_for_every_outcome_without_comparing_unread_rows(self):
+        for outcome in PEER_OUTCOMES:
+            with self.subTest(outcome=outcome):
+                result = self.guard([peer("galera-2", 99999, outcome=outcome, status="Primary",
+                                          history=OTHER_HISTORY)])
+                self.assertEqual(result["refuse"],
+                                 ["saved galera-2 reports Primary. Bootstrapping this node would split the cluster."])
+                self.assertEqual(result["positions"], [])
+                self.assertEqual(result["compared"], 1)
+
+    def test_active_primary_says_bootstrap_is_no_longer_needed(self):
+        row = peer("galera-1", status="Primary", outcome="skipped_active", uuid=MEMBERS[0])
+        self.assertEqual(self.guard([row])["refuse"],
+                         ["This node is in a Primary component again; Bootstrap is not needed."])
+
+    def test_receive_queue_blocks_local_and_compared_nodes(self):
+        for queued in (1, "9", (1 << 63) - 1):
+            with self.subTest(queued=queued):
+                result = self.guard([], local=dict(LOCAL, recv_queue=queued))
+                self.assertEqual(result["refuse"], ["This node is still applying %s queued write sets; "
+                                                    "wait until it reaches 0, then review again." % queued])
+                row = peer("galera-2", 1200, incomplete=["wsrep_ready"])
+                row["metrics"]["local_recv_queue"] = queued
+                result = self.guard([row])
+                self.assertEqual(result["refuse"], ["galera-2 is still applying %s queued write sets; "
+                                                    "wait until it reaches 0, then review again." % queued])
+
+    def test_zero_or_missing_queue_allows_and_unread_queues_never_compare(self):
+        for queued in (None, 0, "0"):
+            row = peer("galera-2", 1200)
+            row["metrics"]["local_recv_queue"] = queued
+            with self.subTest(queued=queued):
+                self.assertEqual(self.guard([row], local=dict(LOCAL, recv_queue=queued))["refuse"], [])
+        for outcome in PEER_OUTCOMES:
+            row = peer("galera-2", 99999, outcome=outcome, history=OTHER_HISTORY)
+            row["metrics"]["local_recv_queue"] = 9
+            with self.subTest(outcome=outcome):
+                self.assertEqual(self.guard([row])["refuse"], [])
+
+    def test_ahead_member_inside_the_component_has_a_specific_reason(self):
+        result = self.guard([peer("galera-2", 1240)], [member("galera-2", MEMBERS[1], "profile-galera-2")])
+        self.assertEqual(len(result["refuse"]), 1)
+        self.assertIn("galera-2 in this component is ahead", result["refuse"][0])
+        self.assertIn("Galera would keep its state", result["refuse"][0])
+
+    def test_counts_include_this_node_and_deduplicate_proved_routes_by_uuid(self):
+        peers = [peer("galera-1", uuid=MEMBERS[0], outcome="skipped_active"),
+                 peer("galera-2", 1200), peer("second route", 1200)]
+        members = [member("galera-1", MEMBERS[0]), member("galera-2", MEMBERS[1]),
+                   member("galera-3", MEMBERS[2])]
+        result = self.guard(peers, members)
+        self.assertEqual((result["compared"], result["known"]), (2, 3))
+        result = self.guard([peer("galera-2", outcome="failed", profile="p2")],
+                            [member("galera-2", MEMBERS[1], "p2")])
+        self.assertEqual((result["compared"], result["known"]), (1, 2))
+        result = self.guard([peer("unknown route", outcome="failed")])
+        self.assertEqual((result["compared"], result["known"]), (1, 2))
+
     def test_peer_ahead_refuses_and_names_it(self):
         result = self.guard([peer("galera-2", 1240)])
         self.assertEqual(result["refuse"], ["galera-2 is ahead: seqno 1240, this node 1234. Bootstrap galera-2 instead."])
         self.assertEqual(result["positions"], [{"profile_id": "profile-galera-2", "gcomm_uuid": MEMBERS[1],
-                                                "last_committed": "1240", "cluster_status": "non-Primary"}])
+                                                "last_committed": "1240", "cluster_status": "non-Primary",
+                                                "state_uuid": HISTORY, "complete": True}])
 
     def test_behind_and_equal_peers_allow(self):
         for seqno in (1200, 1234, "1234", "0"):
@@ -1670,7 +1906,7 @@ class BootstrapGuardTests(unittest.TestCase):
     def test_unread_outcomes_warn_with_their_reason_and_never_compare(self):
         for outcome in PEER_OUTCOMES:
             with self.subTest(outcome=outcome):
-                row = peer("galera-2", 99999, outcome=outcome, status="Primary", history=OTHER_HISTORY,
+                row = peer("galera-2", 99999, outcome=outcome, history=OTHER_HISTORY,
                            message="This saved connection could not be read.")
                 result = self.guard([row])
                 self.assertEqual(result["refuse"], [])
@@ -1704,7 +1940,7 @@ class BootstrapGuardTests(unittest.TestCase):
         self.assertEqual(len(self.guard([peer("galera-2", 2 ** 63 - 1)], local=top)["refuse"]), 1)
 
     def test_empty_peers_and_members(self):
-        self.assertEqual(self.guard([]), {"refuse": [], "warn": [], "positions": []})
+        self.assertEqual(self.guard([]), {"refuse": [], "warn": [], "positions": [], "compared": 1, "known": 1})
 
     def test_this_node_is_not_compared_with_itself(self):
         mine = peer("galera-1", 1234, outcome="skipped_active", uuid=MEMBERS[0])
@@ -1716,9 +1952,8 @@ class BootstrapGuardTests(unittest.TestCase):
         self.assertIn("another node", moved["refuse"][0])
 
     def test_incomplete_or_unknown_peer_positions_warn(self):
-        for row in (peer("galera-2", None), peer("galera-2", -1), peer("galera-2", True), peer("galera-2", 1.5e3),
-                    peer("galera-2", 10, history=None), peer("galera-2", 10, history=NIL),
-                    peer("galera-2", 99999, incomplete=["wsrep_last_committed"])):
+        for row in (peer("galera-2", None), peer("galera-2", True), peer("galera-2", 1.5e3),
+                    peer("galera-2", 10, history=None), peer("galera-2", 10, history=NIL)):
             with self.subTest(row=row):
                 result = self.guard([row])
                 self.assertEqual(result["refuse"], [])
