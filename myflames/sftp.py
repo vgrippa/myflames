@@ -33,7 +33,7 @@ import time
 from . import dbops, ssh_tunnel
 from .connector import ConnectorError, terminal_text
 
-INIT, VERSION, OPEN, CLOSE, READ, WRITE, LSTAT = 1, 2, 3, 4, 5, 6, 7
+INIT, VERSION, OPEN, CLOSE, READ, WRITE, LSTAT, FSTAT = 1, 2, 3, 4, 5, 6, 7, 8
 EXTENDED, EXTENDED_REPLY = 200, 201
 SETSTAT, FSETSTAT, OPENDIR, READDIR, REMOVE, MKDIR, RMDIR, REALPATH, STAT, RENAME = 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
 STATUS, HANDLE, DATA, NAME, ATTRS = 101, 102, 103, 104, 105
@@ -54,11 +54,17 @@ _SESSIONS_LOCK = threading.Lock()
 
 
 class SftpError(ConnectorError):
-    """Protocol/transport error. ``code`` is the SFTP status, when supplied."""
+    """Protocol/transport error. ``code`` is the SFTP status, when supplied.
 
-    def __init__(self, message, code=None):
+    ``read_small`` supplies a stable ``reason`` for evidence collection;
+    other operations retain their existing status and authentication errors.
+    """
+
+    def __init__(self, message, code=None, reason=None):
         super().__init__(message)
         self.code = code
+        if reason is not None:
+            self.reason = reason
 
 
 class SftpAuthError(SftpError):
@@ -312,6 +318,100 @@ def find_ssh():
         raise SftpSshMissing('ssh was not found. Install the OpenSSH client and try again.') from None
 
 
+def ssh_options(record, has_secret=False, binary=None):
+    """SSH options shared by SFTP and reviewed host commands, without a target.
+
+    ``record`` has the saved SSH fields host/user/port/auth/key_path and the
+    server-owned ``_known_hosts`` path (None only for the legacy SFTP seam).
+    Local ``ssh -G`` reads configuration, never connects or trusts a key.
+    The secret itself is handled only by ``_ssh_environment`` and askpass.
+    """
+    if not isinstance(record, dict) or type(has_secret) is not bool:
+        raise ValueError('Expected SSH connection settings and a secret-presence boolean.')
+    spec = ssh_tunnel.ssh_fields({'ssh_host': record.get('host'), 'ssh_user': record.get('user'),
+                                  'ssh_port': record.get('port')})
+    if not spec:
+        raise ValueError('An SSH host is required.')
+    auth, key_path = record.get('auth', 'agent'), record.get('key_path', '')
+    known_hosts = record.get('_known_hosts')
+    if auth not in ('agent', 'key', 'password'):
+        raise ValueError('Choose agent, key or password for SSH authentication.')
+    if auth == 'agent' and has_secret:
+        raise ValueError('Agent authentication does not use a saved secret.')
+    if auth == 'password' and not has_secret:
+        raise SftpAuthError('Enter an SSH password for password sign-in.')
+    if auth == 'key':
+        quoted_path(key_path)
+    elif key_path:
+        raise ValueError('A key file is only used with key authentication.')
+    if known_hosts is not None:
+        quoted_path(known_hosts)
+    binary = binary or find_ssh()
+    options = ['-o', 'LogLevel=ERROR', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no',
+               '-o', 'PermitLocalCommand=no', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+               '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
+               '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2']
+    if known_hosts is not None:
+        paths = []
+        for path in known_hosts_config(binary, spec)[1]:
+            try:
+                paths.append(quoted_path(path))
+            except ValueError:
+                pass
+        options += ['-o', 'GlobalKnownHostsFile=' + ' '.join(paths + [quoted_path(known_hosts)])]
+    if auth == 'key':
+        options += ['-o', 'IdentityFile=' + quoted_path(key_path), '-o', 'IdentitiesOnly=yes',
+                    '-o', 'PreferredAuthentications=publickey']
+    if not has_secret:
+        options += ['-o', 'BatchMode=yes']
+    else:
+        options += ['-o', 'BatchMode=no', '-o', 'NumberOfPasswordPrompts=1']
+        if auth == 'key':
+            # Never copy a myflames-held passphrase into the agent or Keychain.
+            options += ['-o', 'AddKeysToAgent=no']
+            if _knows_use_keychain(binary):
+                options += ['-o', 'UseKeychain=no']
+        if auth == 'password':
+            options += ['-o', 'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no']
+    if spec.get('ssh_port'):
+        options += ['-p', str(spec['ssh_port'])]
+    if spec.get('ssh_user'):
+        options += ['-l', spec['ssh_user']]
+    return options
+
+
+def _ssh_environment(secret):
+    """Return the allowlisted environment and optional single-use helper.
+
+    The caller binds the helper to the spawned SSH pid, then closes it on
+    every exit path. Only the helper's path is present in the environment.
+    """
+    env = ssh_tunnel.ssh_environment()
+    helper = None
+    if secret is not None:
+        secret = check_password(secret)
+        if os.name == 'nt':
+            raise SftpAuthError('SSH password and key passphrase sign-in are unavailable on Windows in this build. '
+                                'Use SSH keys without a passphrase or an agent.')
+        try:
+            helper = _Askpass(secret)
+        except Exception:
+            raise SftpAuthError('The private SSH password helper could not be created.') from None
+        env.update(SSH_ASKPASS=helper.helper, SSH_ASKPASS_REQUIRE='force', DISPLAY='myflames:0')
+    return env, helper
+
+
+def _ssh_process_options():
+    """Own the SSH process group, or adopt a suspended Windows child."""
+    if os.name == 'posix':
+        return {'start_new_session': True}
+    if os.name == 'nt':
+        from .win_job import CREATE_SUSPENDED
+        return {'creationflags': (getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+                                  | getattr(subprocess, 'CREATE_NO_WINDOW', 0) | CREATE_SUSPENDED)}
+    raise SftpError('SSH is unavailable on this operating system.')
+
+
 class SftpSession(object):
     """One SSH subprocess. ``_process`` is the pipe-based test transport seam."""
 
@@ -395,56 +495,14 @@ class SftpSession(object):
         return terminal_text(dbops.redact(text, self._password))
 
     def _spawn(self):
-        argv = [find_ssh(), '-T', '-s', '-o', 'LogLevel=ERROR',
-                '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no', '-o', 'PermitLocalCommand=no',
-                '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ClearAllForwardings=yes',
-                '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ConnectTimeout=10',
-                '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2']
-        if self.known_hosts is not None:
-            # The user's own global files stay (ssh -G), with myflames' added;
-            # a global path ssh could misread (a quote, %, $) is left out.
-            paths = []
-            for path in known_hosts_config(argv[0], self.spec)[1]:
-                try:
-                    paths.append(quoted_path(path))
-                except ValueError:
-                    pass
-            argv += ['-o', 'GlobalKnownHostsFile=' + ' '.join(paths + [quoted_path(self.known_hosts)])]
-        if self.auth == 'key':
-            argv += ['-o', 'IdentityFile=' + quoted_path(self.key_path), '-o', 'IdentitiesOnly=yes',
-                     '-o', 'PreferredAuthentications=publickey']
-        env = ssh_tunnel.ssh_environment()
-        if self._password is None:
-            argv += ['-o', 'BatchMode=yes']
-        else:
-            try:
-                self._askpass = _Askpass(self._password)
-            except Exception:
-                raise SftpAuthError('The private SSH password helper could not be created.') from None
-            env.update(SSH_ASKPASS=self._askpass.helper, SSH_ASKPASS_REQUIRE='force', DISPLAY='myflames:0')
-            argv += ['-o', 'BatchMode=no', '-o', 'NumberOfPasswordPrompts=1']
-            if self.auth == 'key':
-                # A saved passphrase stays in myflames' store: the user's
-                # AddKeysToAgent or (Apple) UseKeychain must not copy the key
-                # into the agent or the passphrase into the Keychain, where
-                # Forget in myflames could not remove them.
-                argv += ['-o', 'AddKeysToAgent=no']
-                if _knows_use_keychain(argv[0]):
-                    argv += ['-o', 'UseKeychain=no']
-            if self.auth == 'password':
-                argv += ['-o', 'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no']
-        if self.spec.get('ssh_port'):
-            argv += ['-p', str(self.spec['ssh_port'])]
-        if self.spec.get('ssh_user'):
-            argv += ['-l', self.spec['ssh_user']]
+        binary = find_ssh()
+        record = dict(host=self.spec['ssh_host'], user=self.spec.get('ssh_user'), port=self.spec.get('ssh_port'),
+                      auth=self.auth, key_path=self.key_path, _known_hosts=self.known_hosts)
+        argv = [binary, '-T', '-s'] + ssh_options(record, has_secret=self._password is not None, binary=binary)
+        env, self._askpass = _ssh_environment(self._password)
         argv += ['--', self.spec['ssh_host'], 'sftp']
         kwargs = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, bufsize=0)
-        if os.name == 'posix':
-            kwargs['start_new_session'] = True
-        elif os.name == 'nt':
-            from .win_job import CREATE_SUSPENDED
-            kwargs['creationflags'] = (getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-                                       | getattr(subprocess, 'CREATE_NO_WINDOW', 0) | CREATE_SUSPENDED)
+        kwargs.update(_ssh_process_options())
         try:
             process = subprocess.Popen(argv, **kwargs)
             self.process = process
@@ -639,6 +697,78 @@ class SftpSession(object):
 
     def lstat(self, path):
         return self.stat(path, follow_symlinks=False)
+
+    def read_small(self, path, limit=65536):
+        """Read one small regular file into memory, without a local file.
+
+        LSTAT refuses links and special files before OPEN; FSTAT checks the
+        opened handle before any READ. SFTP v3 supplies no inode identity or
+        no-follow OPEN flag, so this detects type/size changes, not a same-size
+        replacement or a concurrent rewrite. Parent symlinks are permitted.
+        The caller reports REALPATH separately when presenting evidence.
+        """
+        if (not isinstance(path, str) or not path.startswith('/') or '..' in path
+                or re.fullmatch(r'[A-Za-z0-9_./-]{1,4096}', path) is None):
+            raise SftpError('Use an absolute remote path without parent traversal or special characters.', reason='io')
+        if type(limit) is not int or not 0 <= limit <= 65536:
+            raise ValueError('The small-file limit must be an integer between 0 and 65536 bytes.')
+
+        def regular(attrs):
+            if attrs['mode'] is None or not statmod.S_ISREG(attrs['mode']):
+                raise SftpError('The remote path must be a regular file.', reason='not_regular')
+            if attrs['size'] is None:
+                raise SftpError('The SFTP server did not report the file size.', reason='io')
+
+        with self.lock:
+            try:
+                before = self.lstat(path)
+                regular(before)
+                size = before['size']
+                if size > limit:
+                    raise SftpError('The remote file exceeds the %d-byte limit.' % limit, reason='too_large')
+                handle = self._handle(OPEN, _string(remote_path(path)) + _u32(1) + _u32(0))
+                try:
+                    packet = self._request(FSTAT, _string(handle), ATTRS)
+                    opened = packet.attrs()
+                    packet.end()
+                    regular(opened)
+                    if opened['size'] != size:
+                        raise SftpError('The remote file changed while it was opened; read it again.', reason='changed')
+                    output = bytearray()
+                    while len(output) < size:
+                        amount = min(self.read_chunk, size - len(output))
+                        try:
+                            packet = self._request(READ, _string(handle) + struct.pack('>QI', len(output), amount), DATA)
+                        except SftpError as exc:
+                            if exc.code == 1:
+                                raise SftpError('The remote file became shorter while reading.', code=1, reason='changed') from None
+                            raise
+                        chunk = packet.string()
+                        packet.end()
+                        if not chunk:
+                            raise SftpError('The remote file became shorter while reading.', reason='changed')
+                        if len(chunk) > amount:
+                            raise SftpError('The SFTP server returned an oversized file chunk.', reason='io')
+                        output.extend(chunk)
+                except BaseException:
+                    # A failed CLOSE must not erase a permission or file-change
+                    # reason from the read. The session still owns its cleanup.
+                    try:
+                        self._finish_handle(handle)
+                    except SftpError:
+                        pass
+                    raise
+                self._finish_handle(handle)
+                return bytes(output)
+            except SftpError as exc:
+                reason = {2: 'missing', 3: 'permission'}.get(exc.code, getattr(exc, 'reason', 'io'))
+                if reason not in ('missing', 'not_regular', 'too_large', 'changed', 'permission', 'io'):
+                    reason = 'io'
+                message = str(exc)
+                if reason == 'permission':
+                    message = ('The SSH user cannot read %s (permission denied). Add it to the group that owns '
+                               'the data directory, often mysql, then read again.' % path)
+                raise SftpError(message, code=exc.code, reason=reason) from None
 
     def realpath(self, path):
         with self.lock:

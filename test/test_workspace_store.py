@@ -1245,3 +1245,268 @@ class TestWorkspaceStore(unittest.TestCase):
         for value in (dict(request, password='typed-pw'), dict(request)):
             with self.assertRaises(ValueError):
                 self.store.connection_with_saved_password(value)
+
+
+class TestGaleraNodeStore(unittest.TestCase):
+    """Node access is local evidence bound to one current saved profile."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='myflames-galera-store-')
+        self.addCleanup(self.temp.cleanup)
+        patcher = patch.dict(os.environ, {'HOME': self.temp.name, 'USERPROFILE': self.temp.name,
+                                         'MYFLAMES_SECRET_BACKEND': 'vault'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.path = Path(self.temp.name) / 'private' / 'workspace.sqlite3'
+        self.store = WorkspaceStore(self.path)
+
+    def profile(self, key='p1', group='cluster', **changes):
+        value = dict(name=key, host=key + '.example', user='reader', group=group)
+        value.update(changes)
+        return self.store.save('profile', value, key)
+
+    @staticmethod
+    def installation():
+        return {'kind': 'systemd', 'unit': 'mariadb.service', 'os_user': 'mysql',
+                'datadir': '/var/lib/mysql', 'state_dir': '/srv/provider',
+                'config': {'wsrep_cluster_address': 'gcomm://db-1,db-2',
+                           'wsrep_new_cluster': False, 'pc.ignore_sb': False,
+                           'pc.ignore_quorum': False, 'defaults_file': '/etc/mysql.cnf',
+                           'bootstrap_matches': True}}
+
+    def value(self, **changes):
+        result = {'ssh_connection_id': None, 'sftp_state_dir': '/data', 'sudo': False,
+                  'install': self.installation(),
+                  'install_provenance': {'state_dir': 'sql', 'at': '2026-11-29T00:00:00Z',
+                                         'gcomm_uuid': '11111111-1111-1111-1111-111111111111'}}
+        result.update(changes)
+        return result
+
+    def test_absent_node_reads_and_delete_never_create_storage(self):
+        self.assertIsNone(self.store.galera_node_get('p1'))
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        self.assertEqual(self.store.galera_nodes_by_ssh_connection('a' * 32), [])
+        self.assertTrue(self.store.galera_node_delete('p1')['deleted'])
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.path.parent.exists())
+
+    def test_node_defaults_are_bound_without_overwriting_profile_or_opening_connections(self):
+        from myflames import connector, sftp, ssh_connections
+        profile = self.profile()
+        with patch.object(sftp, 'SftpSession') as sftp_open, \
+                patch.object(ssh_connections, 'open_session') as ssh_open, \
+                patch.object(connector, 'MySQLConnection') as database_open, \
+                patch.object(secret_store, 'get_secret') as secret_read:
+            saved = self.store.galera_node_save('p1', {})
+            self.assertEqual(self.store.galera_node_get('p1'), saved)
+            self.assertEqual(self.store.galera_node_effective('p1'), saved)
+            for factory in (sftp_open, ssh_open, database_open, secret_read):
+                factory.assert_not_called()
+        self.assertEqual(saved['profile_id'], 'p1')
+        self.assertIsNone(saved['ssh_connection_id'])
+        self.assertIsNone(saved['sftp_state_dir'])
+        self.assertIs(saved['sudo'], False)
+        self.assertIsNone(saved['install'])
+        self.assertEqual(saved['install_provenance'], {})
+        self.assertEqual(saved['revision'], 1)
+        self.assertEqual(saved['bound'], {
+            'endpoint_fingerprint': workspace_store._endpoint_fingerprint(profile),
+            'group': profile['group'], 'group_generation': profile['group_generation']})
+        self.assertEqual(self.store.get('profile', 'p1'), profile)
+        self.assertEqual(len(self.store.list('galera_node')), 1)
+
+    def test_node_round_trip_has_no_mutable_aliases_and_bumps_revision(self):
+        self.profile()
+        value = self.value()
+        before = copy.deepcopy(value)
+        saved = self.store.galera_node_save('p1', value)
+        self.assertEqual(value, before)
+        self.assertEqual(saved['install'], before['install'])
+        self.assertEqual(WorkspaceStore(self.path).galera_node_get('p1'), saved)
+        value['install']['config']['defaults_file'] = '/changed-input'
+        saved['install']['config']['defaults_file'] = '/changed-result'
+        saved['bound']['group'] = 'changed-result'
+        current = self.store.galera_node_get('p1')
+        self.assertEqual(current['install'], before['install'])
+        self.assertEqual(current['bound']['group'], 'cluster')
+        replaced = self.store.galera_node_save('p1', dict(current, sudo=True))
+        self.assertIs(replaced['sudo'], True)
+        self.assertEqual(replaced['revision'], current['revision'] + 1)
+        with self.assertRaises(ValueError):
+            self.store.galera_node_save('p1', current)
+        self.assertEqual(self.store.galera_node_get('p1'), replaced)
+
+    def test_node_delete_recreate_keeps_revision_monotonic(self):
+        self.profile()
+        first = self.store.galera_node_save('p1', self.value())
+        removed = self.store.galera_node_delete('p1')
+        self.assertTrue(removed['deleted'])
+        self.assertGreater(removed['revision'], first['revision'])
+        self.assertIsNone(self.store.galera_node_get('p1'))
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        again = WorkspaceStore(self.path).galera_node_save('p1', {})
+        self.assertGreater(again['revision'], removed['revision'])
+        with self.assertRaises(ValueError):
+            self.store.galera_node_save('p1', first)
+
+    def test_node_validation_is_atomic_for_every_access_and_binding_field(self):
+        profile = self.profile()
+        saved = self.store.galera_node_save('p1', self.value())
+        bad_values = [None, [], 'node', {'unknown': True}, {'password': 'never-save-me'},
+                      {'profile_id': 'p2'}, {'profile_id': None}, {'profile_id': True},
+                      {'ssh_connection_id': ''}, {'ssh_connection_id': 'missing'},
+                      {'ssh_connection_id': 'f' * 32}, {'ssh_connection_id': []},
+                      {'ssh_connection_id': True}, {'sudo': 0}, {'sudo': 'false'},
+                      {'sudo': None}, {'sudo': []}, {'revision': True}, {'revision': -1},
+                      {'revision': 1.0}, {'revision': '1'}, {'revision': 999},
+                      {'bound': None}, {'bound': []}, {'bound': {}},
+                      {'bound': dict(saved['bound'], unknown='value')},
+                      {'bound': dict(saved['bound'], endpoint_fingerprint='f' * 24)},
+                      {'bound': dict(saved['bound'], group='another')},
+                      {'bound': dict(saved['bound'], group_generation='f' * 32)}]
+        for path in ('', 'relative', '../data', '/data/../secret', '/a..b', '/space here',
+                     '/data\n', '/nul\x00', '/a\\b', '/é', '/' + 'x' * 4096, 42, []):
+            bad_values.append({'sftp_state_dir': path})
+        for value in bad_values:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.store.galera_node_save('p1', value)
+            self.assertEqual(self.store.galera_node_get('p1'), saved)
+            self.assertEqual(self.store.get('profile', 'p1'), profile)
+
+    def test_node_installation_validation_checks_nested_fields(self):
+        self.profile()
+        saved = self.store.galera_node_save('p1', self.value())
+        invalid_installs = [True, [], {}, {'kind': 'other'},
+                            dict(self.installation(), secret='never-save-me')]
+        for field, bad in (('kind', 1), ('unit', 'mariadb.service;touch-pwned'),
+                           ('unit', '*.service'), ('unit', True),
+                           ('os_user', 'root user'), ('os_user', '-root'),
+                           ('os_user', 123), ('datadir', 'relative'),
+                           ('datadir', '/data/../other'), ('state_dir', '/data\n'),
+                           ('state_dir', True), ('config', [])):
+            invalid_installs.append(dict(self.installation(), **{field: bad}))
+        for field, bad in (('defaults_file', '/etc/../secret'), ('defaults_file', []),
+                           ('bootstrap_unit', 'mysql@*.service'),
+                           ('wsrep_cluster_address', 123), ('wsrep_cluster_address', 'gcomm://db\n'),
+                           ('wsrep_new_cluster', 'false'), ('pc.ignore_sb', 0),
+                           ('pc.ignore_quorum', 'OFF'), ('bootstrap_matches', 1),
+                           ('bootstrap_enabled', 'no'), ('systemd_helpers', []),
+                           ('password', 'never-save-me')):
+            inst = self.installation()
+            inst['config'][field] = bad
+            invalid_installs.append(inst)
+        for install in invalid_installs:
+            with self.subTest(install=install), self.assertRaises(ValueError):
+                self.store.galera_node_save('p1', self.value(install=install))
+            self.assertEqual(self.store.galera_node_get('p1'), saved)
+
+    def test_node_provenance_is_bounded_typed_and_credentials_free(self):
+        self.profile()
+        saved = self.store.galera_node_save('p1', self.value())
+        provenance = self.value()['install_provenance']
+        invalid = [None, [], 'sql', {'state_dir': 'shell'},
+                   dict(provenance, state_dir=True), dict(provenance, at=1),
+                   dict(provenance, at='not-a-time'), dict(provenance, at='x' * 1000),
+                   dict(provenance, gcomm_uuid='not-a-uuid'),
+                   dict(provenance, gcomm_uuid=True),
+                   dict(provenance, password='never-save-me')]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.store.galera_node_save('p1', self.value(install_provenance=value))
+            self.assertEqual(self.store.galera_node_get('p1'), saved)
+        manual = self.value(install_provenance=dict(provenance, state_dir='user', gcomm_uuid=None))
+        result = self.store.galera_node_save('p1', manual)
+        self.assertEqual(result['install_provenance'], manual['install_provenance'])
+
+    def test_node_requires_current_group_member_and_valid_generation(self):
+        with self.assertRaises(ValueError):
+            self.store.galera_node_save('missing', {})
+        self.profile(group='')
+        with self.assertRaises(ValueError):
+            self.store.galera_node_save('p1', {})
+        self.store.assign_profile_group(['p1'], 'cluster')
+        for generation in (None, True, '', 'bad-generation'):
+            with contextlib.closing(self.store._connect()) as conn, conn:
+                row = conn.execute("SELECT payload FROM records WHERE kind='profile' AND id='p1'").fetchone()
+                payload = json.loads(row[0])
+                payload['group_generation'] = generation
+                conn.execute("UPDATE records SET payload=? WHERE kind='profile' AND id='p1'",
+                             (json.dumps(payload),))
+            with self.subTest(generation=generation), self.assertRaises(ValueError):
+                self.store.galera_node_save('p1', {})
+
+    def test_node_group_move_and_group_recreation_invalidate_effective_record(self):
+        self.profile()
+        original = self.store.galera_node_save('p1', self.value())
+        self.store.assign_profile_group(['p1'], 'other')
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        self.assertEqual(self.store.galera_node_get('p1'), original)
+        self.store.assign_profile_group(['p1'], 'cluster')
+        current = self.store.get('profile', 'p1')
+        self.assertNotEqual(current['group_generation'], original['bound']['group_generation'])
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        with self.assertRaises(ValueError):
+            self.store.galera_node_save('p1', original)
+        rebound = self.store.galera_node_save('p1', self.value())
+        self.assertEqual(self.store.galera_node_effective('p1'), rebound)
+        self.assertEqual(rebound['bound']['group_generation'], current['group_generation'])
+
+    def test_node_endpoint_edit_or_profile_delete_invalidates_effective_record(self):
+        self.profile()
+        original = self.store.galera_node_save('p1', self.value())
+        self.profile(name='Renamed')
+        self.assertEqual(self.store.galera_node_effective('p1'), original)
+        self.profile(host='another.example')
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        self.assertEqual(self.store.galera_node_get('p1'), original)
+        self.store.delete('profile', 'p1')
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+
+    def test_node_parallel_saves_get_distinct_monotonic_revisions(self):
+        self.profile()
+        first = self.store.galera_node_save('p1', {})
+        count = 6
+        barrier = threading.Barrier(count, timeout=10)
+        saved, errors = [], []
+        lock = threading.Lock()
+
+        def update(index):
+            try:
+                barrier.wait()
+                result = WorkspaceStore(self.path).galera_node_save('p1', {'sftp_state_dir': '/data/%d' % index})
+                with lock:
+                    saved.append(result)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        workers = [threading.Thread(target=update, args=(index,)) for index in range(count)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(20)
+        self.assertFalse(any(worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(value['revision'] for value in saved),
+                         list(range(first['revision'] + 1, first['revision'] + count + 1)))
+        final = self.store.galera_node_get('p1')
+        self.assertEqual(final['revision'], first['revision'] + count)
+        self.assertEqual(final, next(value for value in saved if value['revision'] == final['revision']))
+
+    def test_galera_host_command_preference_is_explicit_strict_and_persistent(self):
+        self.assertEqual(self.store.ui_preferences()['galera_host_commands'], 'show')
+        self.assertFalse(self.path.exists())
+        for mode in ('ssh_after_review', 'show'):
+            self.store.set_ui_preferences({'galera_host_commands': mode})
+            self.assertEqual(WorkspaceStore(self.path).ui_preferences()['galera_host_commands'], mode)
+        self.store.set_ui_preferences({'theme': 'dark', 'galera_host_commands': 'ssh_after_review'})
+        before = self.store.ui_preferences()
+        for bad in ('run', 'ssh', 'SHOW', '', True, False, 0, 1, None, [], {}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.store.set_ui_preferences({'theme': 'light', 'galera_host_commands': bad})
+            self.assertEqual(self.store.ui_preferences(), before)
+            with contextlib.closing(self.store._connect()) as conn, conn:
+                conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                             ('ui.galera_host_commands', json.dumps(bad)))
+            self.assertEqual(self.store.ui_preferences()['galera_host_commands'], 'show')
+            self.store.set_ui_preferences({'galera_host_commands': 'ssh_after_review'})

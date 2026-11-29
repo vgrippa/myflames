@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -250,6 +251,95 @@ class TestRecords(Isolated):
             ssh.known_hosts_file(self.store)
         with open(victim, 'rb') as stream:
             self.assertEqual(stream.read(), b'do not touch')
+
+
+class TestGaleraLinks(Isolated):
+    def profile(self, name):
+        return self.store.save('profile', {'name': name, 'host': name + '.example',
+                                          'user': 'reader', 'group': 'cluster'}, name)
+
+    def test_lookup_and_delete_cascade_include_stale_links_and_preserve_other_connections(self):
+        removed = self.save()
+        kept = self.save({'name': 'Other host', 'host': 'other.example'})
+        before = {}
+        for key, connection in (('p1', removed), ('p2', removed), ('p3', kept)):
+            self.profile(key)
+            before[key] = self.store.galera_node_save(key, {
+                'ssh_connection_id': connection['id'], 'sftp_state_dir': '/data/' + key,
+                'sudo': True})
+        self.store.assign_profile_group(['p2'], 'another-group')
+        self.assertIsNone(self.store.galera_node_effective('p2'))
+        links = self.store.galera_nodes_by_ssh_connection(removed['id'])
+        self.assertEqual({row['profile_id'] for row in links}, {'p1', 'p2'})
+        with mock.patch.object(sftp, 'SftpSession') as opened, \
+                mock.patch.object(secret_store, 'get_secret') as read:
+            self.assertEqual(ssh.delete(self.store, removed['id']), {'deleted': True})
+            opened.assert_not_called()
+            read.assert_not_called()
+        self.assertIsNone(self.raw(removed['id']))
+        self.assertEqual(self.store.galera_nodes_by_ssh_connection(removed['id']), [])
+        for key in ('p1', 'p2'):
+            after = self.store.galera_node_get(key)
+            self.assertIsNone(after['ssh_connection_id'])
+            self.assertIs(after['sudo'], False)
+            self.assertEqual(after['revision'], before[key]['revision'] + 1)
+            self.assertEqual(after['sftp_state_dir'], before[key]['sftp_state_dir'])
+            self.assertEqual(after['bound'], before[key]['bound'])
+        self.assertIsNone(self.store.galera_node_effective('p2'))
+        self.assertEqual(self.store.galera_node_get('p3'), before['p3'])
+        self.assertEqual(self.store.galera_nodes_by_ssh_connection(kept['id']), [before['p3']])
+
+    def test_delete_cascade_is_atomic_with_ssh_record_removal(self):
+        saved = self.save({'auth': 'password'}, secret='kept-on-failed-delete')
+        self.profile('p1')
+        before = self.store.galera_node_save('p1', {'ssh_connection_id': saved['id'], 'sudo': True})
+        old_ssh = self.raw(saved['id'])
+        connection = self.store._connect()
+        try:
+            with connection:
+                # Both SQL write forms are refused after the deletion has
+                # begun, so the test checks the transaction, not a mock.
+                connection.execute("CREATE TRIGGER refuse_node_update BEFORE UPDATE ON records "
+                                   "WHEN OLD.kind='galera_node' BEGIN "
+                                   "SELECT RAISE(ABORT, 'test refused node change'); END")
+                connection.execute("CREATE TRIGGER refuse_node_insert BEFORE INSERT ON records "
+                                   "WHEN NEW.kind='galera_node' BEGIN "
+                                   "SELECT RAISE(ABORT, 'test refused node change'); END")
+        finally:
+            connection.close()
+        with mock.patch.object(ssh, '_delete_secret') as delete_secret:
+            with self.assertRaises(sqlite3.IntegrityError):
+                ssh.delete(self.store, saved['id'])
+            delete_secret.assert_not_called()
+        self.assertEqual(self.raw(saved['id']), old_ssh)
+        self.assertEqual(self.store.galera_node_get('p1'), before)
+        self.assertEqual(secret_store.get_secret(old_ssh['secret_ref'], old_ssh['secret_backend']),
+                         'kept-on-failed-delete')
+
+    def test_secret_cleanup_failure_still_leaves_no_ssh_link(self):
+        saved = self.save({'auth': 'password'}, secret='cannot-delete-secret')
+        self.profile('p1')
+        before = self.store.galera_node_save('p1', {'ssh_connection_id': saved['id'], 'sudo': True})
+        with mock.patch.object(secret_store, 'delete_secret', side_effect=ValueError('unavailable')):
+            with self.assertRaisesRegex(ValueError, 'could not be removed'):
+                ssh.delete(self.store, saved['id'])
+        self.assertIsNone(self.raw(saved['id']))
+        after = self.store.galera_node_get('p1')
+        self.assertIsNone(after['ssh_connection_id'])
+        self.assertIs(after['sudo'], False)
+        self.assertGreater(after['revision'], before['revision'])
+
+    def test_link_to_saved_ssh_record_does_not_read_its_secret_or_open_it(self):
+        saved = self.save({'auth': 'password'}, secret='not-needed-for-linking')
+        self.profile('p1')
+        with mock.patch.object(secret_store, 'get_secret') as read, \
+                mock.patch.object(sftp, 'SftpSession') as opened:
+            link = self.store.galera_node_save('p1', {'ssh_connection_id': saved['id']})
+            self.assertEqual(self.store.galera_node_get('p1'), link)
+            self.assertEqual(self.store.galera_node_effective('p1'), link)
+            self.assertEqual(self.store.galera_nodes_by_ssh_connection(saved['id']), [link])
+            read.assert_not_called()
+            opened.assert_not_called()
 
 
 class TestHostKeys(Isolated):

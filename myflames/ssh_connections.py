@@ -192,8 +192,9 @@ def delete(store, key):
         record = get(store, key)
         if record.get('secret_ref') and not _bound(record):
             raise ValueError('The saved SSH secret belongs to different connection details.')
-        # The record goes first: a store failure afterwards leaves an orphaned
-        # secret, never a connection that says it has one and does not.
+        # The store removes this record and clears its Galera node links in
+        # one transaction, bumping their revisions. Only then retire the
+        # secret: a failed store write keeps both the connection and links.
         store.delete(KIND, key)
         try:
             _delete_secret(record)

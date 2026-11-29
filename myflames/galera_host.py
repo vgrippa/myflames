@@ -1,0 +1,219 @@
+# Copyright 2026 Vinicius Grippa / myflames contributors
+# SPDX-License-Identifier: Apache-2.0
+"""One bounded SSH invocation of an already reviewed Galera host argv.
+
+This is a transport, not an authorization boundary. Recovery endpoints must
+build argv themselves, check consent and host identity, consume the bound
+review token and record the audit attempt immediately before calling run.
+No endpoint, CLI or MCP entry point calls this module. There are no retries,
+probes, password lookups or automatic connections here.
+
+OpenSSH sends a command string to the remote login shell. Only the fixed
+program names and shell-neutral argument alphabet below are accepted; no
+quoting or shell expansion is required. Cancellation after spawn cannot
+prove what the remote host did, even if the local SSH process was killed.
+"""
+import math
+import os
+import re
+import subprocess
+import threading
+import time
+
+from . import dbops, sftp, ssh_tunnel
+from .connector import terminal_text
+
+RUNNABLE = re.compile(r'[A-Za-z0-9_./=:,@+-]{1,4096}')
+ALLOWED_PROGRAMS = ('mysqld', 'mariadbd', 'systemctl', 'galera_new_cluster')
+_SUDO = ('sudo', '-n', '--')
+_CLEANUP_SECONDS = 2.0
+
+
+def _command(argv):
+    # Copy before validation: a caller mutating its list cannot change what
+    # was validated while SSH options or credentials are being prepared.
+    if not isinstance(argv, (list, tuple)) or not argv:
+        raise ValueError('Expected a nonempty list of reviewed command arguments.')
+    args = tuple(argv)
+    if any(not isinstance(arg, str) or RUNNABLE.fullmatch(arg) is None for arg in args):
+        raise ValueError('Command arguments must use only letters, digits, _ . / = : , @ + or - (1 to 4096 characters).')
+    at = 0
+    if args[0] == 'sudo':
+        if args[:3] != _SUDO or len(args) < 4:
+            raise ValueError('Reviewed sudo commands require the exact prefix sudo -n --.')
+        at = 3
+    if args[at] not in ALLOWED_PROGRAMS:
+        raise ValueError('This program is not allowed for Galera host commands.')
+    return ' '.join(args)
+
+
+def _safe_output(data, secret, incomplete=False):
+    # A cap or interruption can split the final password in the middle,
+    # including within a UTF-8 character. Remove that suffix before decoding.
+    if incomplete and secret:
+        encoded = secret.encode('utf-8')
+        for length in range(min(len(data), len(encoded) - 1), 0, -1):
+            if data.endswith(encoded[:length]):
+                data = data[:-length] + b'[redacted]'
+                break
+    return terminal_text(dbops.redact(data.decode('utf-8', 'replace'), secret))
+
+
+def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20):
+    """Run once and return exit_code, output, truncated, outcome and reason.
+
+    ``ssh_record`` comes from ssh_connections.get and includes its private
+    ``_known_hosts`` path. ``secret`` is explicitly supplied, never fetched
+    here. ``cancel`` is a threading.Event or another object with is_set().
+    Invalid arguments and authentication setup raise before the remote SSH
+    spawn. A failed spawn is error; any interruption after spawn is unknown.
+    Output is capped in bytes before UTF-8 decoding and terminal sanitizing.
+    """
+    command = _command(argv)  # Before even a local ssh -G configuration read.
+    if (type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0):
+        raise ValueError('The SSH command timeout must be a finite positive number of seconds.')
+    if type(cap) is not int or cap < 0:
+        raise ValueError('The SSH command output cap must be a non-negative integer.')
+    if cancel is not None and not callable(getattr(cancel, 'is_set', None)):
+        raise ValueError('The cancellation flag must provide is_set().')
+    if not isinstance(ssh_record, dict):
+        raise ValueError('Expected a saved SSH connection.')
+    record = dict(ssh_record)
+    # A host command may never omit the workspace's explicit host-key trust.
+    sftp.quoted_path(record.get('_known_hosts'))
+    spec = ssh_tunnel.ssh_fields({'ssh_host': record.get('host'), 'ssh_user': record.get('user'),
+                                  'ssh_port': record.get('port')})
+    if not spec:
+        raise ValueError('An SSH host is required.')
+    if secret is not None:
+        secret = sftp.check_password(secret)
+        if secret in command:
+            raise ValueError('An SSH secret cannot be part of a host command.')
+    result = {'exit_code': None, 'output': '', 'truncated': False, 'outcome': 'error', 'reason': None}
+    if cancel is not None and cancel.is_set():
+        result['reason'] = 'Cancelled before SSH started; nothing was run.'
+        return result
+
+    helper, process, worker = None, None, None
+    output = bytearray()
+    stopped, changed, drained, overflow = (threading.Event() for _ in range(4))
+    failed = []
+    env = {}
+
+    def drain():
+        try:
+            while not stopped.is_set():
+                chunk = process.stdout.read(min(65536, cap - len(output) + 1))
+                if not chunk:
+                    break
+                remaining = cap - len(output)
+                output.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    overflow.set()
+                    break
+        except Exception:
+            failed.append(True)
+        finally:
+            try:
+                process.stdout.close()
+            except (OSError, ValueError):
+                failed.append(True)
+            drained.set()
+            changed.set()
+
+    try:
+        env, helper = sftp._ssh_environment(secret)
+        binary = sftp.find_ssh()
+        options = sftp.ssh_options(record, has_secret=secret is not None, binary=binary)
+        ssh_argv = [binary, '-T'] + options + ['-o', 'RequestTTY=no', '--', spec['ssh_host'], command]
+        if cancel is not None and cancel.is_set():
+            result['reason'] = 'Cancelled before SSH started; nothing was run.'
+            return result
+        deadline = time.monotonic() + timeout_s
+        try:
+            process = subprocess.Popen(ssh_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, env=env, bufsize=0, **sftp._ssh_process_options())
+        except (OSError, subprocess.SubprocessError) as exc:
+            result['reason'] = terminal_text(dbops.redact('Could not start SSH: ' + str(exc), secret))
+            return result
+        result['outcome'] = 'unknown'
+        try:
+            if helper is not None:
+                helper.bind(process.pid)
+            if os.name == 'nt':
+                ssh_tunnel._join_job(process)
+            reader = threading.Thread(target=drain, name='galera-ssh-output', daemon=True)
+            reader.start()
+            worker = reader  # Only a started thread may be joined in cleanup.
+            while True:
+                changed.clear()
+                if cancel is not None and cancel.is_set():
+                    result['reason'] = 'SSH was cancelled; it may have run.'
+                    break
+                if overflow.is_set():
+                    result['truncated'] = True
+                    result['reason'] = 'SSH output exceeded the %d-byte limit; it may have run.' % cap
+                    break
+                if failed:
+                    result['reason'] = 'SSH output could not be read completely; it may have run.'
+                    break
+                exit_code = process.poll()
+                if drained.is_set() and exit_code is not None:
+                    result['exit_code'] = exit_code
+                    if exit_code == 0:
+                        result['outcome'] = 'ok'
+                    elif exit_code == 255 or exit_code < 0:
+                        result['reason'] = 'SSH ended without confirming the command result; it may have run.'
+                    else:
+                        result['outcome'] = 'error'
+                        result['reason'] = 'The host command exited with status %d.' % exit_code
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    result['reason'] = 'SSH timed out; it may have run.'
+                    break
+                changed.wait(min(remaining, 0.05))
+        except Exception as exc:
+            result['reason'] = terminal_text(dbops.redact('SSH was interrupted; it may have run. ' + str(exc), secret))
+    finally:
+        stopped.set()
+        try:
+            if process is not None:
+                # Reuse client tree cleanup, including Windows taskkill /T
+                # and a direct-child fallback. The leader may have exited
+                # while a child still owns its output pipe.
+                from .managed_shell import _kill_probe
+                try:
+                    _kill_probe(process, env)
+                except OSError:
+                    try:
+                        if process.poll() is None:
+                            process.kill()
+                    except OSError:
+                        result.update(outcome='unknown', reason='SSH cleanup could not be confirmed; it may have run.')
+                cleanup_deadline = time.monotonic() + _CLEANUP_SECONDS
+                try:
+                    process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+                except (OSError, subprocess.TimeoutExpired):
+                    result.update(outcome='unknown', reason='SSH cleanup could not be confirmed; it may have run.')
+                if worker is not None:
+                    worker.join(max(0.0, cleanup_deadline - time.monotonic()))
+                if worker is not None and worker.is_alive():
+                    result.update(outcome='unknown', reason='SSH output did not finish; it may have run.')
+                else:
+                    for pipe in (process.stdin, process.stdout, process.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except (OSError, ValueError):
+                                pass
+        finally:
+            if helper is not None:
+                helper.close()
+        # A final reader event may race with cancellation or timeout. Preserve
+        # truncation and never turn an incomplete read into a successful exit.
+        result['truncated'] = result['truncated'] or overflow.is_set()
+        if result['truncated'] or failed:
+            result['outcome'] = 'unknown'
+        result['output'] = _safe_output(bytes(output), secret, result['outcome'] == 'unknown')
+    return result

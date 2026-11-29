@@ -53,7 +53,8 @@ class PipeServer(object):
     """Independent SFTP v3 peer with actual pipes and an in-memory filesystem."""
 
     def __init__(self, files=None, names=None, short_read=None, reorder=False,
-                 stall=False, failure=None, status_error=None, raw_version=None, limits=None):
+                 stall=False, failure=None, status_error=None, raw_version=None, limits=None,
+                 request_hook=None):
         request_read, request_write = os.pipe()
         reply_read, reply_write = os.pipe()
         error_read, error_write = os.pipe()
@@ -69,6 +70,8 @@ class PipeServer(object):
         self.handles = {}
         self.dir_read = set()
         self.calls = []
+        self.open_flags = []
+        self.request_hook = request_hook
         self.short_read, self.reorder = short_read, reorder
         self.stall, self.failure, self.status_error = stall, failure, status_error
         self.raw_version = raw_version
@@ -136,6 +139,8 @@ class PipeServer(object):
                 if self.status_error is not None:
                     self.status(rid, *self.status_error)
                     continue
+                if self.request_hook is not None and self.request_hook(self, kind, rid, packet):
+                    continue
                 if kind == 200:
                     assert packet.string() == b'limits@openssh.com'
                     read, write = self.limits
@@ -145,6 +150,7 @@ class PipeServer(object):
                     path = packet.string().decode('utf-8')
                     if kind == 3:
                         flags = packet.uint()
+                        self.open_flags.append((path, flags))
                         if flags & 2:
                             if flags & 32 and path in self.files:
                                 self.status(rid, 4, 'File exists')
@@ -206,6 +212,9 @@ class PipeServer(object):
                         self.status(rid, 2, 'Missing file')
                     else:
                         self.packet(bytes([105]) + number(rid) + self.attrs(path))
+                elif kind == 8:
+                    path = self.handles[packet.string()]
+                    self.packet(bytes([105]) + number(rid) + self.attrs(path))
                 elif kind == 16:
                     path = posixpath.normpath('/home/reader/' + packet.string().decode('utf-8'))
                     self.packet(bytes([104]) + number(rid) + number(1) + string(path) + string('') + number(0))
@@ -513,6 +522,185 @@ class TestProtocol(Isolated):
         session, _ = self.session(status_error=(0, 'success'))
         with self.assertRaisesRegex(sftp.SftpError, 'without the requested data'):
             session.stat('/log')
+
+
+class TestSmallReads(Isolated):
+    PATH = '/data/grastate.dat'
+
+    def assert_reason(self, session, reason, path=None, **kwargs):
+        with self.assertRaises(sftp.SftpError) as caught:
+            session.read_small(self.PATH if path is None else path, **kwargs)
+        self.assertEqual(caught.exception.reason, reason)
+        return caught.exception
+
+    def test_regular_file_short_reads_are_exact_and_only_read_open_is_sent(self):
+        data = bytes(range(256)) * 256
+        session, server = self.session(files={self.PATH: data}, short_read=1379)
+        local_files = os.listdir(self.root)
+        with mock.patch.object(sftp, '_write_local', side_effect=AssertionError('No local file writes')):
+            result = session.read_small(self.PATH)
+        self.assertIsInstance(result, bytes)
+        self.assertEqual(result, data)
+        self.assertEqual(os.listdir(self.root), local_files)
+        self.assertEqual(server.open_flags, [(self.PATH, 1)])
+        kinds = [kind for kind, _ in server.calls]
+        self.assertEqual(kinds[:3], [7, 3, 8], 'LSTAT then OPEN then handle FSTAT')
+        self.assertEqual(kinds[-1], 4)
+        self.assertGreater(kinds.count(5), 2, 'short DATA replies need more reads')
+        self.assertTrue(set(kinds) <= {3, 4, 5, 7, 8})
+        self.assertEqual(server.handles, {})
+
+    def test_empty_file_is_fstatted_and_closed_without_read(self):
+        session, server = self.session(files={self.PATH: b''})
+        self.assertEqual(session.read_small(self.PATH, limit=0), b'')
+        self.assertEqual([kind for kind, _ in server.calls], [7, 3, 8, 4])
+        self.assertEqual(server.open_flags, [(self.PATH, 1)])
+        self.assertEqual(server.handles, {})
+
+    def test_size_limit_is_inclusive_and_larger_file_is_not_opened(self):
+        for size, limit in ((65537, 65536), (4, 3), (1, 0)):
+            with self.subTest(size=size, limit=limit):
+                session, server = self.session(files={self.PATH: b'x' * size})
+                self.assert_reason(session, 'too_large', limit=limit)
+                self.assertEqual([kind for kind, _ in server.calls], [7])
+                self.assertEqual(server.open_flags, [])
+        session, server = self.session(files={self.PATH: b'abc'})
+        self.assertEqual(session.read_small(self.PATH, limit=3), b'abc')
+        self.assertEqual(server.handles, {})
+
+    def test_lstat_refuses_every_nonregular_type_before_open(self):
+        for mode in (stat.S_IFLNK, stat.S_IFIFO, stat.S_IFCHR, stat.S_IFBLK,
+                     stat.S_IFDIR, stat.S_IFSOCK):
+            with self.subTest(mode=mode):
+                session, server = self.session(files={self.PATH: b'abc'})
+                server.modes[self.PATH] = mode | 0o640
+                self.assert_reason(session, 'not_regular')
+                self.assertEqual([kind for kind, _ in server.calls], [7])
+                self.assertEqual(server.open_flags, [])
+
+    def test_fstat_refuses_replacement_with_nonregular_file_and_closes(self):
+        for mode in (stat.S_IFLNK, stat.S_IFIFO, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
+            def replace(server, kind, rid, packet):
+                if kind == 8:
+                    server.modes[self.PATH] = mode | 0o640
+                return False
+
+            with self.subTest(mode=mode):
+                session, server = self.session(files={self.PATH: b'abc'}, request_hook=replace)
+                self.assert_reason(session, 'not_regular')
+                self.assertEqual([kind for kind, _ in server.calls], [7, 3, 8, 4])
+                self.assertEqual(server.handles, {})
+
+    def test_size_changed_before_fstat_is_refused_before_read(self):
+        for replacement in (b'a', b'abcdef', b'x' * 65537):
+            def replace(server, kind, rid, packet):
+                if kind == 8:
+                    server.files[self.PATH] = bytearray(replacement)
+                return False
+
+            with self.subTest(size=len(replacement)):
+                session, server = self.session(files={self.PATH: b'abc'}, request_hook=replace)
+                self.assert_reason(session, 'changed')
+                self.assertEqual([kind for kind, _ in server.calls], [7, 3, 8, 4])
+                self.assertEqual(server.handles, {})
+
+    def test_missing_file_has_missing_reason_without_open(self):
+        session, server = self.session()
+        error = self.assert_reason(session, 'missing')
+        self.assertEqual(error.code, 2)
+        self.assertEqual([kind for kind, _ in server.calls], [7])
+
+    def test_status_reasons_apply_at_every_request_stage(self):
+        for failed_kind in (7, 3, 8, 5, 4):
+            for code, reason in ((2, 'missing'), (3, 'permission'), (4, 'io')):
+                def refuse(server, kind, rid, packet):
+                    if kind == failed_kind:
+                        server.status(rid, code, 'read refused')
+                        return True
+                    return False
+
+                with self.subTest(kind=failed_kind, code=code):
+                    session, server = self.session(files={self.PATH: b'abc'}, request_hook=refuse)
+                    error = self.assert_reason(session, reason)
+                    self.assertEqual(error.code, code)
+                    kinds = [kind for kind, _ in server.calls]
+                    self.assertEqual(kinds[-1], 4 if failed_kind in (8, 5, 4) else failed_kind)
+                    if failed_kind != 4:
+                        self.assertEqual(server.handles, {})
+
+    def test_close_error_cannot_hide_permission_failure(self):
+        def refuse(server, kind, rid, packet):
+            if kind in (8, 4):
+                server.status(rid, 3 if kind == 8 else 4, 'read denied' if kind == 8 else 'close failed')
+                return True
+            return False
+
+        session, server = self.session(files={self.PATH: b'abc'}, request_hook=refuse)
+        error = self.assert_reason(session, 'permission')
+        self.assertEqual(error.code, 3)
+        self.assertEqual([kind for kind, _ in server.calls], [7, 3, 8, 4])
+
+    def test_file_shrinking_during_reads_has_changed_reason_and_closes(self):
+        def shrink(server, kind, rid, packet):
+            if kind == 5:
+                server.files[self.PATH] = bytearray(b'a')
+            return False
+
+        session, server = self.session(files={self.PATH: b'abc'}, request_hook=shrink)
+        self.assert_reason(session, 'changed')
+        self.assertEqual([kind for kind, _ in server.calls], [7, 3, 8, 5, 5, 4])
+        self.assertEqual(server.handles, {})
+
+    def test_empty_data_is_a_changed_file_and_oversized_or_malformed_data_is_io(self):
+        for payload, reason in ((string(b''), 'changed'), (string(b'oversized'), 'io'),
+                                (number(10) + b'x', 'io')):
+            def reply(server, kind, rid, packet):
+                if kind == 5:
+                    server.packet(bytes([103]) + number(rid) + payload)
+                    return True
+                return False
+
+            with self.subTest(payload=payload):
+                session, server = self.session(files={self.PATH: b'abc'}, request_hook=reply)
+                self.assert_reason(session, reason)
+                self.assertEqual([kind for kind, _ in server.calls], [7, 3, 8, 5, 4])
+                self.assertEqual(server.handles, {})
+
+    def test_malformed_attributes_are_io_at_path_and_handle(self):
+        for failed_kind in (7, 8):
+            def malformed(server, kind, rid, packet):
+                if kind == failed_kind:
+                    # SIZE flag with a truncated uint64.
+                    server.packet(bytes([105]) + number(rid) + number(1) + b'x')
+                    return True
+                return False
+
+            with self.subTest(kind=failed_kind):
+                session, server = self.session(files={self.PATH: b'abc'}, request_hook=malformed)
+                self.assert_reason(session, 'io')
+                self.assertEqual(server.handles, {})
+
+    def test_unsafe_path_is_refused_before_any_request(self):
+        session, server = self.session(files={self.PATH: b'abc'})
+        paths = ('grastate.dat', './grastate.dat', '../grastate.dat', '/data/../grastate.dat',
+                 '/data/..', '/../../data/grastate.dat', '', '/data/a\x00b', '/data/a\nb',
+                 '/data/file name', '/data/\u00e9', '/data/file;command', '/' + 'a' * 4096)
+        for path in paths:
+            with self.subTest(path=path):
+                self.assert_reason(session, 'io', path=path)
+                self.assertEqual(server.calls, [])
+        for path in (None, 123, b'/data/grastate.dat'):
+            with self.subTest(path=path), self.assertRaises(sftp.SftpError) as caught:
+                session.read_small(path)
+            self.assertEqual(caught.exception.reason, 'io')
+            self.assertEqual(server.calls, [])
+
+    def test_invalid_limit_is_refused_before_any_request(self):
+        session, server = self.session(files={self.PATH: b'abc'})
+        for limit in (-1, True, 1.5, '3', None, 65537):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                session.read_small(self.PATH, limit=limit)
+            self.assertEqual(server.calls, [])
 
 
 class TestAuthentication(Isolated):
