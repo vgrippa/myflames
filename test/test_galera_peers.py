@@ -1353,6 +1353,30 @@ class GaleraPeerTests(unittest.TestCase):
                     self.assertIs(facts['pc.ignore_sb'], False)
                 self.assertNotIn(options, json.dumps(result))
 
+    def test_recovery_show_cut_at_4096_leaves_unterminated_provider_fact_unknown(self):
+        # Derived transport responses model SHOW's 4096-character value cap.
+        # A complete-looking boolean is still unknown without its delimiter.
+        prefix = 'base_dir = /srv/provider; evs.fill = '
+        suffix = '; pc.ignore_quorum = false; pc.ignore_sb = false; pc.recovery = true; '
+        for omitted_tail in ('e; ', '; '):
+            with self.subTest(omitted_tail=omitted_tail):
+                self.configure('galera')
+                options = prefix + 'x' * (4096 - len(prefix) - len(suffix) + len(omitted_tail)) + suffix
+                self.assertGreater(len(options), 4096)
+                for answer in self.answers.values():
+                    answer['variables']['wsrep_provider_options'] = options[:4096]
+                result = self.read(report=None, recovery=True)
+                self.assertEqual([peer['outcome'] for peer in result['peers']],
+                                 ['skipped_active', 'read', 'read'])
+                for peer in result['peers']:
+                    self.assertEqual(peer['recovery']['provider_facts'], {
+                        'base_dir': '/srv/provider', 'pc.ignore_quorum': False,
+                        'pc.ignore_sb': False, 'pc.recovery': None})
+                self.assertEqual(len(self.clients.calls), 3, 'One evidence packet per node')
+                self.assertEqual(len(self.clients.instances), 2, 'Never reopen the active connection')
+                self.assertEqual(len(self.store.fills), 2, 'No extra peer login for provider options')
+                self.assertNotIn(options[:4096], json.dumps(result))
+
     def test_recovery_hostile_paths_are_unknown_without_cleaning(self):
         for path in ('/srv/database;id', '/srv/../database', '/srv/database\n', '/srv/$(id)', '=mysqld'):
             with self.subTest(path=path):

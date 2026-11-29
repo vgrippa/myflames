@@ -59,6 +59,10 @@ class Writes(object):
     def __init__(self, conn, bootstrap='OFF', fail=None):
         self.conn, self.bootstrap, self.fail = conn, bootstrap, fail
         self.writes = []
+        if hasattr(conn, 'answers') and 'mariadb' in (conn.version or '').lower():
+            # Historical recordings predate the optional provider plugin.
+            # Explicit synthetic absence, inside the real evidence packet.
+            conn.answers.setdefault(m.CLUSTER_TAG + m._WSREP_PROVIDER_PLUGIN_SQL, [''])
 
     def run(self, sql, extra_flags=None, timeout=None, **kwargs):
         if 'SELECT @@global.group_replication_bootstrap_group' in sql:

@@ -8,12 +8,13 @@ execution remain real.
 """
 import copy
 import os
+import subprocess
 import unittest
 from unittest import mock
 
 import _cluster_fixtures as F
 from myflames import cluster as m, dbops, galera_recovery
-from myflames.connector import ConnectorError
+from myflames.connector import ConnectorError, MySQLConnection
 from test_cluster_actions import Home, Writes, local
 from test_cluster_privileges import GrantsClient, statement
 
@@ -23,6 +24,19 @@ OUTSIDE_GROUP = ('Other nodes were not compared: this is not a Group connection.
                  'Bootstrap only the most advanced node.')
 GALERA_ACTIONS = {'desync_node', 'resync_node', 'bootstrap_pc'}
 MAINT_ACTIONS = {'maint_on', 'maint_off'}
+
+
+def connector_timeout():
+    """Run the connector's real timeout conversion, replacing only process I/O."""
+    conn = object.__new__(MySQLConnection)
+    conn.query_timeout = 40
+    conn.password = None
+    with mock.patch.object(conn, '_run_write', side_effect=subprocess.TimeoutExpired('test-client', 40)):
+        try:
+            conn.run_write("SET GLOBAL pxc_maint_mode = 'MAINTENANCE';", timeout=40)
+        except ConnectorError as exc:
+            return exc
+    raise AssertionError('The connector must raise its write timeout')
 
 
 class PxcConnection(Writes):
@@ -241,7 +255,7 @@ class TestPxcActionExecution(Home):
     def test_maintenance_timeout_is_judged_from_bound_readback(self):
         for mode, outcome in (('MAINTENANCE', 'done'), ('DISABLED', 'unknown'), (None, 'unknown')):
             with self.subTest(mode=mode):
-                conn = PxcConnection(fail=ConnectorError('Query timed out after 40s; the outcome is unknown.'))
+                conn = PxcConnection(fail=connector_timeout())
                 _, _, plan = prepare(conn, 'maint_on')
                 original_send = conn.run_write
 
@@ -261,7 +275,7 @@ class TestPxcActionExecution(Home):
                                 'Verification must retain identity evidence')
 
     def test_timeout_readback_from_another_server_cannot_confirm_success(self):
-        conn = PxcConnection(fail=ConnectorError('Query timed out after 40s; the outcome is unknown.'))
+        conn = PxcConnection(fail=connector_timeout())
         _, _, plan = prepare(conn, 'maint_on')
         original_send = conn.run_write
 
@@ -279,8 +293,7 @@ class TestPxcActionExecution(Home):
     def test_confirmed_maintenance_timeout_finishes_the_same_audit_record(self):
         from myflames.workspace_store import WorkspaceStore
         store = WorkspaceStore(os.path.join(self.tmp.name, 'pxc-timeout-audit.sqlite3'))
-        conn = PxcConnection(after_mode='MAINTENANCE',
-                             fail=ConnectorError('Query timed out after 40s; the outcome is unknown.'))
+        conn = PxcConnection(after_mode='MAINTENANCE', fail=connector_timeout())
         _, _, plan = prepare(conn, 'maint_on')
         audit = dbops.AuditTrail(store, 'cluster_action', 'ui')
         result = m.execute_action(conn, plan, audit=audit, typed=plan.get('typed_guard'))

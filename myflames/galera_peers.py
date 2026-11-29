@@ -15,6 +15,15 @@ sequence numbers are comparable only within one valid local state history.
 No reported name or address authorizes a login or establishes an identity.
 For each node, only the first proved route may own member_key. All duplicate
 routes leave it unset; their findings link through that route's proved key.
+
+wsrep_provider_options comes from SHOW GLOBAL VARIABLES, whose value can be
+cut at 4096 characters (MariaDB sql/sql_show.cc:10525-10530; PXC 8.4
+storage/perfschema/pfs_variable.h:183, WSREP_PS_VAR_VALUE_BUFF_SIZE). The
+provider parser leaves an unfinished option unknown. A direct
+SELECT @@GLOBAL.wsrep_provider_options would avoid that cut on Galera, but
+would fail this same packet on ordinary MySQL peers without the variable.
+This reader accepts only complete packets and cannot add a discovery login
+or retry, so it keeps SHOW's missing-variable behavior and this length limit.
 """
 import re
 import sys

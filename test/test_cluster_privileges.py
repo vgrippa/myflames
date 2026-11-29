@@ -101,6 +101,10 @@ class GrantsClient(object):
                              xml='--xml' in flags, preserve_login_errors=True)
 
     def _read(self, sql, extra_flags=None, timeout=None):
+        if sql == m.CLUSTER_TAG + m._WSREP_PROVIDER_PLUGIN_SQL:
+            # Explicit synthetic absence in recordings made before this
+            # optional MariaDB plugin was checked during Bootstrap planning.
+            return ''
         if 'myflames_grants_begin' in sql:
             if self.denied:
                 raise ConnectorError('ERROR 1142 (42000): SHOW GRANTS denied')

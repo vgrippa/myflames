@@ -213,6 +213,7 @@ test/fixtures/cluster):
 import datetime
 import json
 import re
+import subprocess
 import time
 
 from .connection_groups import grouped_read
@@ -407,14 +408,16 @@ PORT_ZERO_NOTE = ("%s reports port 0 for %s, so only the host is shown: with wsr
                   "to report the client port.")
 #: Certification failures: one rule and one sentence for the Cluster place
 #: and the Full analysis (checks.wsrep). The counter is the provider's.
+#: Galera 4.x stats_reset does not clear local_cert_failures_ (Galera
+#: galera/src/replicator_smm_stats.cpp:367-378). Galera 3 was not checked.
 CERT_FAILURES_TEXT = ("wsrep_local_cert_failures is %s: transactions from this node that certification rolled "
                       "back because they conflicted with a write from another node since the Galera provider "
-                      "started. Statistics resets do not clear this counter. It is not a current rate, and "
+                      "started. Statistics resets do not clear this counter in Galera 4. It is not a current rate, and "
                       "applications may have retried them.")
 CERT_FAILURES_CAVEAT = ("Certification failures count this node's transactions that certification rolled back, "
                         "cumulative since the Galera provider started; the server asks the provider to reset its "
                         "statistics on FLUSH GLOBAL STATUS (also on FLUSH STATUS before MariaDB 11.5 and on MySQL), "
-                        "and whether this counter resets is up to the provider. It is not a current failure rate, "
+                        "but Galera 4 does not reset this counter. It is not a current failure rate, "
                         "and applications may retry them.")
 NOT_PRIMARY_RUNS = ("SET, SHOW, SELECT without tables, reads of only information_schema or performance_schema "
                     "tables, and reads with wsrep_dirty_reads still run")
@@ -3474,9 +3477,9 @@ def _finish(report):
     status = "ok" if any(m["status"] != "unknown" for m in report["members"]) else "unknown"
     for item in report["findings"]:
         status = _worse(item["status"], status)
-    if (report.get("galera") or {}).get("incomplete"):
-        # The rules could not run on what the server reported (see notes).
-        status = "unknown"
+    # Incomplete Galera status already leaves its members unjudged and its
+    # status findings empty. Independent bound configuration findings still
+    # determine the summary; the notes retain the missing-status explanation.
     report["status"] = status
     report["findings"].sort(key=lambda f: -_RANK[f["status"]])
     if report["findings"]:
@@ -3666,9 +3669,15 @@ def check_in_text(router):
 #   - START, STOP and the UDFs need SUPER or GROUP_REPLICATION_ADMIN
 #     (M/sql/sql_parse.cc:3560-3564, 3653-3657; udf_utils.cc:66-102).
 # * MariaDB Galera (Ma/) and Percona XtraDB Cluster (PXC 8.4 sources):
+#   Galera-side claims were checked against Galera 4.x (PXC 8.0/8.4 and
+#   MariaDB). PXC 5.7 uses Galera 3 and was checked on the server side only.
 #   - desync and resync: SET GLOBAL wsrep_desync = ON takes the node out of
 #     flow control. OFF returns after the node asks to rejoin flow control;
-#     it shows Joined until it has applied its queue, then Synced
+#     it shows Joined until its receive queue reaches the flow-control lower
+#     limit, then Synced. A state transfer or backup holding another desync
+#     keeps it Donor/Desynced (Galera 4.x/gcs/src/gcs.cpp:597-603,873-899;
+#     gcs/src/gcs_group.cpp:1209-1213).
+#     The statement returns after requesting JOIN
 #     (Ma/sql/wsrep_var.cc:854-856; PXC/sql/wsrep_var.cc:733-741;
 #     Galera 4.x/galera/src/replicator_smm.cpp:3182-3185 and
 #     gcs/src/gcs.cpp:980-1002,2439-2462). A node that is
@@ -3683,12 +3692,18 @@ def check_in_text(router):
 #     second node is bootstrapped, two components take writes.
 #     PXC passes the option to the provider (sql/wsrep_var.cc:470-486);
 #     Galera 4.x/gcomm/src/pc_proto.cpp:1704-1716 handles the bootstrap key.
+#     MariaDB 11.0.1+ with the wsrep_provider plugin ACTIVE makes the options
+#     variable read-only (Ma/sql/wsrep_plugin.cc:278-294, wsrep_var.cc:534-538).
 #   - PXC maintenance: DISABLED to MAINTENANCE and back, never SHUTDOWN
 #     (PXC/sql/wsrep_var.cc:1046-1076). Entering maintenance sleeps after
 #     setting the value for pxc_maint_transition_period seconds
 #     (sql/sql_parse.cc:4518-4523; sys_vars.cc:8616-8620, range 0–3600).
 #     The app refuses periods over 600 seconds and allows 30 seconds beyond
 #     the reviewed period for the send. A timeout requires a bound readback.
+#     PXC 8.0/8.4 also forces MAINTENANCE for mixed major versions under
+#     ENFORCING/MASTER, refuses changes and restores DISABLED itself once the
+#     versions agree (P84/sql/wsrep_server_service.cc:201-228;
+#     P84/sql/wsrep_var.cc:1033-1044, ER_UNKNOWN_ERROR).
 #   - SET GLOBAL wsrep_on is not offered: it stops replicating writes from
 #     sessions opened later only (Ma/sql/wsrep_var.cc:112-215), which
 #     silently diverges the data.
@@ -3920,6 +3935,14 @@ MYSQL_SHELL_SCHEMA_PRIVILEGES = (
 GALERA_ACTION_VARIABLES = {"desync_node": "wsrep_desync", "resync_node": "wsrep_desync",
                            "bootstrap_pc": "wsrep_provider_options",
                            "maint_on": "pxc_maint_mode", "maint_off": "pxc_maint_mode"}
+_WSREP_PROVIDER_PLUGIN_SQL = ("SELECT PLUGIN_STATUS FROM information_schema.PLUGINS "
+                              "WHERE PLUGIN_NAME = 'wsrep_provider'")
+_WSREP_PROVIDER_PLUGIN_REASON = ("The wsrep_provider plugin makes wsrep_provider_options read-only on this server.")
+_PXC_MIXED_MAJOR_ERROR = "pxc_maint_mode cannot be changed while using of multiple major versions"
+_PXC_MIXED_MAJOR_DIAGNOSTIC = re.compile(
+    r"(?:mysql client exited [0-9]+: )?ERROR 1105(?: \([A-Z0-9]{5}\))? at line [0-9]+: " +
+    re.escape(_PXC_MIXED_MAJOR_ERROR))
+_GALERA_FOLLOWUP_UNKNOWN = "The change was sent but the follow-up read could not confirm this node."
 _PRIVILEGES_UNREADABLE = ("Privileges could not be read; the server refuses the change if one is missing.")
 _SHELL_RUNTIME_PRIVILEGES = "MySQL Shell checks the privileges it needs when it runs."
 _GRANT_FIX = "Run the statement below as an administrator, then Refresh."
@@ -4333,8 +4356,8 @@ def _member_issue(report, action, member, checks):
         return None
     galera = report.get("galera") or {}
     metrics = galera.get("metrics") or {}
-    # PXC 8.0/8.4 wsrep_on is session-only. The bound report already proves
-    # the loaded provider and wsrep identity; a missing global is normal.
+    # PXC 5.7, 8.0 and 8.4 wsrep_on is session-only; a node started with
+    # wsrep_on=OFF refuses these statements itself. A missing global is normal.
     if kind != "pxc" and (galera.get("wsrep_on") or "").upper() != "ON":
         return "Galera replication is not enabled on this node.", "Enable Galera replication on this node, then Refresh."
     comment = (metrics.get("local_state_comment") or "").strip()
@@ -4369,6 +4392,11 @@ def _member_issue(report, action, member, checks):
         elif mode != "MAINTENANCE":
             return "This node is not in maintenance.", "Start maintenance before ending it."
     elif base == "bootstrap_pc":
+        if checks.get("wsrep_provider_plugin_active") is True:
+            return _WSREP_PROVIDER_PLUGIN_REASON, "Use the provider's supported recovery procedure."
+        if "wsrep_provider_plugin_active" in checks and checks["wsrep_provider_plugin_active"] is None:
+            return ("The wsrep_provider plugin status could not be read.",
+                    "Read the plugin status on this node, then review Bootstrap again.")
         if (report.get("cluster") or {}).get("component") != "non-Primary":
             return "This node is not in a non-Primary component.", "Bootstrap only after verifying this component has lost its Primary status."
         if metrics.get("connected") is not True:
@@ -5326,6 +5354,7 @@ def action_checks(conn, report, action, check_grants=True, checks=None):
     # lazy grants read during send or when Shell validates the privileges.
     out = dict(checks or {}, grants=None)
     out.pop("bootstrap_guard", None)
+    out.pop("wsrep_provider_plugin_active", None)
     if check_grants and requirements:
         raw_grants = dbops.read_grants(conn, CLUSTER_TAG)
         if galera:
@@ -5357,6 +5386,28 @@ def action_checks(conn, report, action, check_grants=True, checks=None):
         except ConnectorError:
             out["bootstrap_group"] = None
     if base == "bootstrap_pc":
+        from .server_info import parse_version_tuple
+        if ((report or {}).get("engine") == "mariadb" and
+                (report.get("cluster") or {}).get("component") == "non-Primary" and
+                parse_version_tuple(re.sub(r"^\s*5\.5\.5-", "", report.get("server_version") or ""),
+                                    leading=True) >= (11, 0, 1)):
+            # This optional plugin exists from MariaDB 11.0.1. Its ACTIVE
+            # state makes SET GLOBAL wsrep_provider_options read-only. Keep
+            # the read inside Bootstrap's own evidence scope, including its
+            # execution recheck. Already-ineligible Primary nodes, ordinary
+            # reports and other actions do not need this query.
+            try:
+                rows = Reader(conn, CLUSTER_TAG).rows(_WSREP_PROVIDER_PLUGIN_SQL)
+                statuses = [str(row[0]).upper() for row in rows if len(row) == 1 and row[0] is not None]
+                out["wsrep_provider_plugin_active"] = (
+                    "ACTIVE" in statuses if len(statuses) == len(rows) and len(rows) <= 1 else None)
+                if statuses and statuses[0] not in ("ACTIVE", "DISABLED", "INACTIVE", "DELETED", "NOT INSTALLED"):
+                    out["wsrep_provider_plugin_active"] = None
+            except ConnectorError:
+                out["wsrep_provider_plugin_active"] = None
+            conn.check()
+            if not _evidence_matches_identity(conn.variables, _server_identity(report)):
+                raise ValueError("This connection now reaches another server or cluster.")
         out["bootstrap_guard"] = _bootstrap_comparison(report, out)
     return out
 
@@ -6359,7 +6410,9 @@ def _plan_galera(report, plan, action, member, expect, checks, server_name=None)
         plan.update(eyebrow="SET GLOBAL", title="Resync %s?" % name, confirm_label="Resync this node",
                     target_text=name,
                     description="The statement returns after this node asks to rejoin flow control. "
-                                "The node shows Joined until it has applied its queue, then Synced.")
+                                "It shows Joined until its receive queue falls to the flow-control lower limit, "
+                                "then Synced; it stays Donor/Desynced while a state transfer or backup still "
+                                "holds a desync.")
         plan["statements"] = ["SET GLOBAL wsrep_desync = OFF;"]
         plan["undo"] = "SET GLOBAL wsrep_desync = ON; (Desync this node)"
     elif action in ("maint_on", "maint_off"):
@@ -6382,6 +6435,11 @@ def _plan_galera(report, plan, action, member, expect, checks, server_name=None)
             plan["timeout_s"] = period + 30
             plan["facts"].append(["Transition period", "%d s" % period])
             plan["description"] += " The statement waits %d s after setting the value." % period
+        elif (_version_of(report) >= (8, 0, 0) and
+              ((report.get("galera") or {}).get("pxc_strict_mode") or "").upper() in ("ENFORCING", "MASTER")):
+            plan["warnings"].append("If PXC set MAINTENANCE itself because nodes run different major versions, "
+                                    "the server refuses this change; it returns to DISABLED by itself once "
+                                    "every node runs the same major version.")
         plan["undo"] = ("SET GLOBAL pxc_maint_mode = '%s'; (%s maintenance on this node)" %
                         ("DISABLED" if entering else "MAINTENANCE", "End" if entering else "Start"))
     elif action == "bootstrap_pc":
@@ -6416,15 +6474,20 @@ def _plan_galera(report, plan, action, member, expect, checks, server_name=None)
                            if metrics.get("last_committed") is not None else "Not reported"]]
         comparison = checks.get("bootstrap_guard")
         if comparison is None:
-            plan["warnings"].append("Other nodes were not compared: this is not a Group connection. "
-                                    "Bootstrap only the most advanced node.")
+            plan["warnings"].append("Other nodes were not compared%s Bootstrap only the most advanced node." %
+                                    ("." if checks.get("group_name") else ": this is not a Group connection."))
         else:
             import copy
             # Preserve decimal text and detach the reviewed evidence from the
             # callback's mutable result. Execution reads and compares it again.
-            expect["peer_positions"] = copy.deepcopy(comparison["positions"])
-            plan["warnings"].extend(comparison["warn"])
-            plan["verified"].append("peer positions compared")
+            expect["peer_positions"] = copy.deepcopy(comparison.get("positions") or [])
+            plan["warnings"].extend(comparison.get("warn") or [])
+            compared, known = comparison.get("compared"), comparison.get("known")
+            plan["verified"].append("positions compared for %s of %s known nodes" % (compared, known)
+                                    if compared is not None and known is not None else "peer positions compared")
+        if checks.get("group_name") or comparison is not None:
+            plan["warnings"].append("Only this component and the saved connections in this group were compared. "
+                                    "A node outside this component with no saved connection here was not checked.")
         plan["typed_guard"] = name
         plan["undo"] = "Cannot be undone."
 
@@ -6489,6 +6552,24 @@ def _done_text(plan, after):
     return "Sent. The group is %s." % ((after or {}).get("topology") or "not readable").replace("_", "-")
 
 
+class _GaleraProgress(object):
+    """Publish completion only after Cluster has judged the same-node read."""
+
+    def __init__(self, progress):
+        self._progress = progress
+
+    def set(self, phase, states=None, status=None):
+        if phase == "finished":
+            return  # execute_action publishes the final result after its audit.
+        if status == "done":
+            # The SQL reply is not yet a verified Galera outcome. A concurrent
+            # progress request must not observe Done before the follow-up read.
+            status = None
+            if states is not None:
+                states = ["sent" if state == "done" else state for state in states]
+        self._progress.set(phase, states, status)
+
+
 def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, progress=None, target=None,
                    group_checks=None):
     """Send a reviewed plan: read the cluster again, refuse with nothing sent
@@ -6506,7 +6587,7 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
                      _action_name(reviewed["action"])[0] in GALERA_ACTIONS)
     reviewed_identity = {k: expect.get(k) for k in ("engine", "server_version", "server", "kind")}
     state = {"progress": progress}
-    if (clusterset or maintenance) and audit is not None:
+    if (clusterset or galera_action) and audit is not None:
         from .clusterset_execution import DeferredAudit
         audit = DeferredAudit(audit)
 
@@ -6585,8 +6666,14 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
                     return _after(report, reviewed)
                 from .clusterset_verify import verify
                 verification = verify(source, reviewed, state["before_report"], options)
-        except ConnectorError:
-            if state.get("workspace_shutdown"):
+        except (ConnectorError, ValueError) as exc:
+            if galera_action:
+                # None is the shared executor's unreadable-after signal. Do
+                # not leak a pre-send identity error's "nothing was sent"
+                # text after the send; finalize this outcome below instead.
+                state["galera_read_after_failed"] = True
+                return None
+            if isinstance(exc, ConnectorError) and state.get("workspace_shutdown"):
                 return None
             raise
         state["verification"] = {k: v for k, v in verification.items() if k != "after"}
@@ -6598,7 +6685,8 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
                                    typed=typed, before_send=before_send,
                                    read_after=read_after,
                                    timeout=SHELL_TIMEOUT if shell else ACTION_TIMEOUT, done_text=_done_text,
-                                   progress=progress, effect=effect, verify_on_error=shell)
+                                   progress=_GaleraProgress(progress) if galera_action and progress is not None else progress,
+                                   effect=effect, verify_on_error=shell)
     if clusterset:
         from .clusterset_execution import finish
         return finish(result, reviewed, state, audit=audit, progress=progress)
@@ -6628,12 +6716,29 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
                 audit.complete("ok" if result["status"] == "done" else "unknown",
                                outcome="applied" if result["status"] == "done" else "timeout",
                                error=result["error"], message=result["message"], after=after)
-            reviewed_writes._set(progress, "finished", result["states"], result["status"])
-        # AuditTrail completion is immutable. Defer only its completion until
-        # the timeout observation is known; the durable attempt precedes send.
+        if result["status"] == "failed" and state.get("maintenance_mixed_major"):
+            # ER_UNKNOWN_ERROR is shared by many server errors. Only the
+            # exact forced-maintenance diagnostic after a proved SQL refusal
+            # gets this outcome, never a lost reply or a guard refusal.
+            result.update(outcome="pxc_mixed_major_versions",
+                          message="PXC refused the change because nodes run different major versions under "
+                                  "ENFORCING or MASTER strict mode. It returns to DISABLED by itself once "
+                                  "every node runs the same major version.")
+            if audit is not None:
+                audit.complete("error", outcome=result["outcome"], error=result["error"], message=result["message"])
+    if galera_action:
+        if state.get("galera_read_after_failed"):
+            result.update(status="unknown", outcome="unknown", states=["unknown"] * len(result["statements"]),
+                          message=_GALERA_FOLLOWUP_UNKNOWN, after=None, effect=None, next=None)
+            if audit is not None:
+                audit.complete("unknown", outcome="unknown", error=result["error"],
+                               message=result["message"], after=None)
+        # AuditTrail completion is immutable. Defer completion until Galera
+        # verification is known; the durable attempt still precedes the send.
         if audit is not None and audit.completion is not None:
             status, completion = audit.completion
             audit.audit.complete(status, **completion)
+        reviewed_writes._set(progress, "finished", result["states"], result["status"])
     if shell:
         from .clusterset_execution import SHELL_SHUTDOWN_MESSAGE, bounded_output
         if state.get("workspace_shutdown"):
@@ -6698,5 +6803,9 @@ class _Sender(object):
             return self._conn.run_write(sql, extra_flags=extra_flags, timeout=timeout)
         except ConnectorError as exc:
             if plan.get("action") in ("maint_on", "maint_off"):
-                self._state["maintenance_timeout"] = "timed out" in str(exc).lower()
+                # MySQLConnection.run_write wraps its TimeoutExpired in a
+                # ConnectorError with `raise ... from None`. Python retains
+                # that typed __context__; arbitrary diagnostics prove no timeout.
+                self._state["maintenance_timeout"] = isinstance(exc.__context__, subprocess.TimeoutExpired)
+                self._state["maintenance_mixed_major"] = bool(_PXC_MIXED_MAJOR_DIAGNOSTIC.fullmatch(str(exc).strip()))
             raise

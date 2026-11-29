@@ -31,6 +31,21 @@ def changed_connection(name):
 
 
 class ClusterGaleraConfigTests(unittest.TestCase):
+    def test_missing_status_does_not_hide_bound_configuration_problem(self):
+        for name in ("galera-11.8-healthy", "pxc-8.4-healthy"):
+            with self.subTest(fixture=name):
+                conn = F.recorded(name, edit=F.editor(
+                    (F.VARIABLES, F.pairs(binlog_format="STATEMENT")),
+                    (F.WSREP, F.pairs(wsrep_ready=None))))[0]
+                report = cluster.read_status(conn)
+                self.assertTrue(report._galera_bound)
+                self.assertIn("wsrep_ready", report["galera"]["incomplete"])
+                self.assertTrue(any("wsrep_ready" in note for note in report["notes"]))
+                finding = next(item for item in report["findings"] if item["id"] == "binlog_format")
+                self.assertEqual(finding["status"], "problem")
+                self.assertEqual(report["status"], "problem")
+                self.assertIn(finding["text"], report["status_why"])
+
     def test_bound_mariadb_and_pxc_keep_setting_and_use_existing_packets(self):
         schema = json.loads((ROOT / "docs/schemas/cluster-1.0.json").read_text(encoding="utf-8"))
         for name, extra in (("galera-11.8-healthy", "sst_blocks_donor"),
