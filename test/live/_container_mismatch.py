@@ -5,7 +5,7 @@ identity_mismatch the way the product reads it.
 Run by test/live/live_shell.py through _container_mismatch.sh, which writes
 /tmp/my.cnf from the read-only lab credentials first. The command line, the
 per-run guard value and the verdict follow cluster_shell.ShellWriter: Python
-mode (ShellWriter.argv), MYFLAMES_SHELL_GUARD_OK in the child environment, and
+mode (find_shell, ShellWriter.argv), MYFLAMES_SHELL_GUARD_OK in the child environment, and
 "nothing was sent" only for a self-exited nonzero run whose stdout lacks both
 the per-run value and the MYFLAMES_GUARD_OK: prefix and whose stderr holds one
 line-1 guard traceback (cluster_shell._is_guard_mismatch).
@@ -17,21 +17,12 @@ import sys
 import uuid
 
 sys.path.insert(0, "/src")
-from myflames import cluster_shell  # noqa: E402
+from myflames import cluster_shell, lifecycle  # noqa: E402
 
 
 def sql(q):
     return subprocess.run(["mysql", "--defaults-file=/tmp/my.cnf", "-N", "-B", "-e", q],
                           capture_output=True, text=True, check=True).stdout.strip()
-
-
-def shell_version():
-    out = subprocess.run(["mysqlsh", "--version"], capture_output=True, text=True).stdout
-    for word in out.replace(",", " ").split():
-        parts = word.split(".")
-        if len(parts) >= 3 and all(part.isdigit() for part in parts[:3]):
-            return word
-    return ""
 
 
 server_uuid, group = sql("SELECT @@global.server_uuid, @@global.group_replication_group_name").split("\t")
@@ -40,10 +31,14 @@ cases = {
     "wrong group name": {"server_uuid": server_uuid, "adminapi": {"kind": "cluster", "group_name": str(uuid.uuid4())}},
     "wrong server uuid": {"server_uuid": str(uuid.uuid4()), "adminapi": {"kind": "cluster", "group_name": group}},
 }
-argv = cluster_shell.ShellWriter.argv(
-    type("_Writer", (), {"_shell": {"path": "mysqlsh", "version": shell_version()}})(),
-    ["mysqlsh", "--defaults-file=/tmp/my.cnf"])
-assert "--py" in argv, argv
+# The Shell the product would pick (client inventory, version probe) and the
+# command line ShellWriter.run_write builds from it, Python mode enforced.
+shell = cluster_shell.find_shell(refresh=True)
+assert shell and shell.get("path"), "the product found no MySQL Shell in the runner"
+argv = cluster_shell.ShellWriter.argv(type("_Writer", (), {"_shell": shell})(),
+                                      [shell["path"], "--defaults-file=/tmp/my.cnf"])
+lifecycle._require_shell_python_mode(argv)
+print("shell %s argv %s" % (shell.get("version"), " ".join(argv[1:])))
 for name, identity in cases.items():
     line1 = cluster_shell.target_session_guard(identity)
     assert len(line1) == 1, line1
