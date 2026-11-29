@@ -51,7 +51,7 @@
     {
       "cluster_name": null,
       "danger": true,
-      "description": "MySQL Shell switches the ClusterSet primary to the selected replica cluster (setPrimaryCluster).",
+      "description": "Switches the primary cluster after synchronizing the selected replica.",
       "enabled": false,
       "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
       "grant_sql": null,
@@ -64,42 +64,46 @@
       "missing_privileges": [],
       "privileges_unreadable": false,
       "schema_version": "cluster-action-1.1",
-      "scope": "overview",
+      "scope": "clusterset",
       "target": {
-        "member_name": "mf-ic-1:<port>",
-        "self": true
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
       },
       "via": "mysqlsh",
-      "why_not": "This cluster is not part of an InnoDB ClusterSet. MySQL Shell checks the privileges it needs when it runs."
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
     },
     {
       "cluster_name": null,
       "danger": true,
-      "description": "MySQL Shell makes this replica cluster the primary and invalidates the old primary cluster (forcePrimaryCluster). Only when no instance of the old primary cluster is reachable.",
+      "description": "Promotes a surviving replica only when every old-primary member is unreachable.",
       "enabled": false,
       "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
       "grant_sql": null,
       "id": "force_primary_cluster",
       "kind": "risky",
-      "label": "Fail over to this cluster\u2026",
+      "label": "Fail over to a replica cluster\u2026",
       "member_key": null,
       "member_name": null,
       "member_uuid": "<volatile>",
       "missing_privileges": [],
       "privileges_unreadable": false,
       "schema_version": "cluster-action-1.1",
-      "scope": "overview",
+      "scope": "clusterset",
       "target": {
-        "member_name": "mf-ic-1:<port>",
-        "self": true
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
       },
       "via": "mysqlsh",
-      "why_not": "This cluster is not part of an InnoDB ClusterSet. MySQL Shell checks the privileges it needs when it runs."
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
     },
     {
       "cluster_name": null,
       "danger": true,
-      "description": "MySQL Shell rejoins the selected invalidated cluster as a replica cluster (rejoinCluster).",
+      "description": "Rejoins an invalidated cluster after MySQL Shell checks its transactions.",
       "enabled": false,
       "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
       "grant_sql": null,
@@ -112,13 +116,269 @@
       "missing_privileges": [],
       "privileges_unreadable": false,
       "schema_version": "cluster-action-1.1",
-      "scope": "overview",
+      "scope": "clusterset",
       "target": {
-        "member_name": "mf-ic-1:<port>",
-        "self": true
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
       },
       "via": "mysqlsh",
-      "why_not": "This cluster is not part of an InnoDB ClusterSet. MySQL Shell checks the privileges it needs when it runs."
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
+    },
+    {
+      "cluster_name": null,
+      "danger": true,
+      "description": "Refreshes a replica's replication account and settings with ClusterSet.rejoin_cluster.",
+      "enabled": false,
+      "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
+      "grant_sql": null,
+      "id": "repair_cluster",
+      "kind": "risky",
+      "label": "Repair cluster replication\u2026",
+      "member_key": null,
+      "member_name": null,
+      "member_uuid": "<volatile>",
+      "missing_privileges": [],
+      "privileges_unreadable": false,
+      "schema_version": "cluster-action-1.1",
+      "scope": "clusterset",
+      "target": {
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
+      },
+      "via": "mysqlsh",
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
+    },
+    {
+      "cluster_name": null,
+      "danger": true,
+      "description": "Removes the replica cluster and dissolves it into standalone instances.",
+      "enabled": false,
+      "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
+      "grant_sql": null,
+      "id": "remove_cluster",
+      "kind": "risky",
+      "label": "Remove and dissolve the cluster\u2026",
+      "member_key": null,
+      "member_name": null,
+      "member_uuid": "<volatile>",
+      "missing_privileges": [],
+      "privileges_unreadable": false,
+      "schema_version": "cluster-action-1.1",
+      "scope": "clusterset",
+      "target": {
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
+      },
+      "via": "mysqlsh",
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
+    },
+    {
+      "cluster_name": null,
+      "danger": true,
+      "description": "Removes the replica from this set and keeps a standalone InnoDB Cluster.",
+      "enabled": false,
+      "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
+      "grant_sql": null,
+      "id": "remove_cluster_keep",
+      "kind": "risky",
+      "label": "Remove, keep the cluster running\u2026",
+      "member_key": null,
+      "member_name": null,
+      "member_uuid": "<volatile>",
+      "missing_privileges": [],
+      "privileges_unreadable": false,
+      "schema_version": "cluster-action-1.1",
+      "scope": "clusterset",
+      "target": {
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
+      },
+      "via": "mysqlsh",
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
+    },
+    {
+      "cluster_name": null,
+      "danger": false,
+      "description": "Stores routing configuration that Routers apply on their next refresh.",
+      "enabled": false,
+      "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
+      "grant_sql": null,
+      "id": "set_routing_option",
+      "kind": "risky",
+      "label": "Change ClusterSet routing defaults\u2026",
+      "member_key": null,
+      "member_name": null,
+      "member_uuid": "<volatile>",
+      "missing_privileges": [],
+      "options": {
+        "guideline": {
+          "enabled": false,
+          "fix": "Upgrade the ClusterSet metadata in MySQL Shell, then Refresh.",
+          "minimum_shell": [
+            9,
+            2,
+            0
+          ],
+          "why_not": "Routing guidelines need metadata 2.3.0 or later."
+        },
+        "invalidated_cluster_policy": {
+          "enabled": true,
+          "fix": null,
+          "minimum_shell": [
+            8,
+            0,
+            27
+          ],
+          "why_not": null
+        },
+        "read_only_targets": {
+          "enabled": true,
+          "fix": null,
+          "minimum_shell": [
+            8,
+            1,
+            0
+          ],
+          "why_not": null
+        },
+        "stats_updates_frequency": {
+          "enabled": true,
+          "fix": null,
+          "minimum_shell": [
+            8,
+            0,
+            31
+          ],
+          "why_not": null
+        },
+        "tags": {
+          "enabled": true,
+          "fix": null,
+          "minimum_shell": [
+            8,
+            1,
+            0
+          ],
+          "why_not": null
+        },
+        "target_cluster": {
+          "enabled": true,
+          "fix": null,
+          "minimum_shell": [
+            8,
+            0,
+            27
+          ],
+          "why_not": null
+        },
+        "use_replica_primary_as_rw": {
+          "enabled": true,
+          "fix": null,
+          "minimum_shell": [
+            8,
+            0,
+            32
+          ],
+          "why_not": null
+        }
+      },
+      "privileges_unreadable": false,
+      "schema_version": "cluster-action-1.1",
+      "scope": "clusterset",
+      "target": {
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
+      },
+      "via": "mysqlsh",
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
+    },
+    {
+      "cluster_name": null,
+      "danger": true,
+      "description": "Creates a replica on a standalone server read in this Group connection.",
+      "enabled": false,
+      "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
+      "grant_sql": null,
+      "id": "create_replica_cluster",
+      "kind": "risky",
+      "label": "Create replica cluster\u2026",
+      "member_key": null,
+      "member_name": null,
+      "member_uuid": "<volatile>",
+      "missing_privileges": [],
+      "privileges_unreadable": false,
+      "schema_version": "cluster-action-1.1",
+      "scope": "clusterset",
+      "target": {
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
+      },
+      "via": "mysqlsh",
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
+    },
+    {
+      "cluster_name": null,
+      "danger": true,
+      "description": "Removes ClusterSet metadata and dissolves its clusters, keeping user data.",
+      "enabled": false,
+      "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
+      "grant_sql": null,
+      "id": "dissolve_clusterset",
+      "kind": "risky",
+      "label": "Dissolve ClusterSet\u2026",
+      "member_key": null,
+      "member_name": null,
+      "member_uuid": "<volatile>",
+      "missing_privileges": [],
+      "privileges_unreadable": false,
+      "schema_version": "cluster-action-1.1",
+      "scope": "clusterset",
+      "target": {
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
+      },
+      "via": "mysqlsh",
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
+    },
+    {
+      "cluster_name": null,
+      "danger": false,
+      "description": "Reads the authoritative MySQL Shell status, including GTID consistency.",
+      "enabled": false,
+      "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
+      "grant_sql": null,
+      "id": "check_clusterset",
+      "kind": "read",
+      "label": "Check with MySQL Shell (connects to every member)",
+      "member_key": null,
+      "member_name": null,
+      "member_uuid": "<volatile>",
+      "missing_privileges": [],
+      "privileges_unreadable": false,
+      "schema_version": "cluster-action-1.1",
+      "scope": "clusterset",
+      "target": {
+        "member_name": null,
+        "profile_id": null,
+        "self": false,
+        "server_uuid": "<volatile>"
+      },
+      "via": "mysqlsh",
+      "why_not": "This cluster is not part of an InnoDB ClusterSet."
     }
   ],
   "available": true,
@@ -603,7 +863,7 @@
       "version": "8.4.10"
     }
   ],
-  "schema_version": "cluster-1.0",
+  "schema_version": "cluster-1.1",
   "server": {
     "hostname": "mf-ic-1",
     "port": "<volatile>",

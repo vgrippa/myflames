@@ -26,7 +26,15 @@
     "suggestions": []
   },
   "engine": "mariadb",
-  "findings": [],
+  "findings": [
+    {
+      "id": "sst_blocks_donor",
+      "setting": "wsrep_sst_method",
+      "status": "watch",
+      "text": "With wsrep_sst_method set to rsync, a node that donates a state transfer holds FLUSH TABLES WITH READ LOCK for the whole transfer, so the donor stops writes until the joiner has every file. Switching to mariabackup keeps InnoDB DML running during the main copy: it uses MariaDB backup stages to flush and lock non-transactional tables, block DDL, and hold BACKUP STAGE BLOCK_COMMIT briefly at the end.",
+      "title": "wsrep_sst_method is rsync"
+    }
+  ],
   "flavor": "mariadb",
   "galera": {
     "address_names_this_node": true,
@@ -40,6 +48,7 @@
       "<ip>:0"
     ],
     "incomplete": [],
+    "local_state_uuid": "<volatile>",
     "members_source": "wsrep_cluster_members",
     "metrics": {
       "cert_deps_distance": "<volatile>",
@@ -68,6 +77,7 @@
     "node_address": null,
     "node_name": "galera-1",
     "pxc_maint_mode": null,
+    "pxc_maint_transition_period": null,
     "pxc_strict_mode": null,
     "wsrep_on": "ON"
   },
@@ -384,7 +394,7 @@
   ],
   "performance_schema": true,
   "routers": [],
-  "schema_version": "cluster-1.0",
+  "schema_version": "cluster-1.1",
   "server": {
     "hostname": "mf-galera-1",
     "port": "<volatile>",
@@ -398,9 +408,9 @@
     "SHOW GLOBAL STATUS (wsrep_%)",
     "SELECT mysql.wsrep_cluster_members"
   ],
-  "status": "ok",
+  "status": "watch",
   "status_why": [
-    "Every judged member is healthy and the cluster has quorum."
+    "With wsrep_sst_method set to rsync, a node that donates a state transfer holds FLUSH TABLES WITH READ LOCK for the whole transfer, so the donor stops writes until the joiner has every file. Switching to mariabackup keeps InnoDB DML running during the main copy: it uses MariaDB backup stages to flush and lock non-transactional tables, block DDL, and hold BACKUP STAGE BLOCK_COMMIT briefly at the end."
   ],
   "summary": {
     "members": 3,
