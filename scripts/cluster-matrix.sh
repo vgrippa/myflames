@@ -584,7 +584,10 @@ ensure_ssh_key() {
 
 # ssh_up NAME: the sshd sidecar of node NAME, with the node's data volume
 # read-only at /data and only the lab key authorized (no password login).
-# Bound to 127.0.0.1 on the node's port + 10.
+# Bound to 127.0.0.1 on the node's port + 10. mflab is added to the group
+# that owns /data so the provider files (grastate.dat, gvwstate.dat are
+# group-readable only) are readable over SFTP; the gid differs per server
+# image (MariaDB 999, PXC another), so it is read from the mount itself.
 ssh_up() {
   local n="$1" cn img
   cn="$(cname "$n")-sshd"
@@ -604,6 +607,10 @@ ssh_up() {
       chown -R mflab:mflab /home/mflab/.ssh
       chmod 700 /home/mflab/.ssh
       chmod 600 /home/mflab/.ssh/authorized_keys
+      gid=$(stat -c %g /data)
+      grp=$(grep "^[^:]*:[^:]*:$gid:" /etc/group | cut -d: -f1 | head -n 1)
+      [ -n "$grp" ] || { grp=mfdata; addgroup -g "$gid" "$grp"; }
+      addgroup mflab "$grp"
       exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o PubkeyAuthentication=yes \
         -o PermitRootLogin=no -o AllowUsers=mflab
     ' > /dev/null
