@@ -3557,7 +3557,10 @@ MariaDB's provider-exists condition is separate from wsrep_on in
 `mariadb-11.8.9:sql/wsrep_var.cc:104–110`; an unset or `none` provider selects
 normal operation in `mariadb-11.8.9:sql/wsrep_mysqld.cc:879–889`.
 For MariaDB with global `wsrep_on = OFF` and a loaded `wsrep_provider` (for
-example the official `mariadb:12.3` and `mariadb:13.0` image defaults),
+example the official `mariadb:12.3` and `mariadb:13.0` image defaults: read live on
+`mariadb:12.3.3` and `mariadb:13.0.2` on 2026-11-30, `wsrep_on` 0 with
+`wsrep_provider` `/usr/lib/galera/libgalera_smm.so`, `wsrep_connected` `OFF`,
+`wsrep_cluster_size` 0 and no `wsrep_gcomm_uuid`),
 `dbops.TargetEvidenceConnection` reads `wsrep_gcomm_uuid`, `wsrep_connected`
 and `wsrep_cluster_size` (`_EVIDENCE_STATUS`) in the same identity packet, the
 Query editor (`editor_session.py`) reads `wsrep_connected` and
