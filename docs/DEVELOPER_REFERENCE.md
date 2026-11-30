@@ -1288,6 +1288,29 @@ are the contracts of the tools that check them.
   write identical PNGs (only `manifest.json` changes); fonts differ between
   systems, so capture on macOS, where the README's app runs. Run it after
   `NODE_ENV=production npm run build:ui` at the release commit.
+- **How-to GIFs.** `npm run docs:howtos` in `apps/workspace`
+  (`test/howto-recordings.mjs`, run after `npm run build`) records the
+  handbook's how-to GIFs as `howto-<id>.gif` in `docs/screenshots`, one per
+  guide id in the recorder's GUIDES list. Each guide declares `sources`: the
+  feature's own files, 1 to 8 repo-relative POSIX paths covering the place
+  component or components the guide drives, their CSS and the feature's
+  API or client module; never shared kit files used by every place
+  (`main.tsx`, `App.tsx`, `DataTable.tsx`, `api.ts`, `styles.css`, `kit/*`),
+  the recorder, fixtures or tests. When it writes into `docs/screenshots`
+  (not with `--out DIR`, which writes the manifest into DIR instead) it also
+  writes `docs/screenshots/howto-manifest.json`, schema `howto-manifest-1.0`:
+  JSON with 2-space indent, keys sorted at every level and a trailing
+  newline, recording per guide id the `file`, the `app_version` from
+  `apps/desktop/package.json` at recording time, `recorded_at` in UTC
+  ISO-8601 to the second with `Z`, and `sources` mapping each path to the
+  lowercase hex SHA-256 of the file's raw bytes at recording time. A guide is
+  stale when a listed source file is missing or its current SHA-256 differs
+  from the recorded one, or when its manifest entry is missing. `--only ID`
+  records one guide; `--stale` records exactly the stale guides and prints
+  their ids, and with none stale it records nothing and prints `No stale
+  how-to GIFs.`; both update their manifest entries and keep the others. The
+  release re-records stale GIFs and adds a how-to with a GIF for every new
+  feature.
 - **`scripts/check_release_sync.py X.Y.Z`** exits 0 only when the three
   versions equal X.Y.Z, `docs/release-notes/X.Y.Z.md` passes
   `release_notes.py`'s format check, `docs/release-notes/index.md` lists it
@@ -1295,10 +1318,21 @@ are the contracts of the tools that check them.
   names only pages that exist, `CHANGELOG.md` `[Unreleased]` holds no entries
   (they moved into the page),
   `docs/screenshots/manifest.json` `version` is X.Y.Z with the four README
-  images present, README.md and `docs/DESKTOP.md` name only X.Y.Z's DMG,
+  images present, README.md, `docs/DESKTOP.md`, `ROADMAP.md` and every
+  `docs/handbook/*.md` name only X.Y.Z's DMG,
   Windows installer and update zip download files (in links, prose and
-  examples, including checksum names), and `docs/handbook/manifest.json`
-  parses with every listed chapter file present; otherwise it lists every
+  examples, including checksum names), `docs/handbook/manifest.json`
+  parses with every listed chapter file present, every `## ` section of
+  `docs/handbook/howto.md` and `docs/handbook/howto-*.md` embeds at least one
+  `](../screenshots/howto-<id>.gif)` image except the sections listed in
+  `HOWTO_SECTIONS_WITHOUT_GIF` (exact `(file, heading)` pairs, initially only
+  `("docs/handbook/howto.md", "Connect to a server and run a query")`),
+  every embedded `howto-<id>.gif` exists in `docs/screenshots/` and has a
+  manifest entry, and every how-to manifest entry's GIF exists, lists 1 to 8
+  sources and is not stale (a stale problem names the guide, each changed or
+  missing file and the re-record command; a missing or unparseable
+  `docs/screenshots/howto-manifest.json`, or a wrong `schema_version`, is one
+  problem, not a crash); otherwise it lists every
   problem and exits 1.
 - **Release files.** A release carries `myflames-X.Y.Z-macos-arm64.dmg` (new
   installs), `myflames-X.Y.Z-macos-arm64.zip` (the in-app update file) and

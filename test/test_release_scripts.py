@@ -7,6 +7,7 @@ Run:
   python3 -m unittest discover -s test -p "test_release_scripts.py" -v
 """
 import importlib.util
+import hashlib
 import json
 import os
 import shutil
@@ -74,6 +75,28 @@ OLDER = PAGE.replace("3.4.0 (2026-12-01)", "3.3.9 (2026-11-20)").replace("3.4.0 
 
 CREDIT = ("Inspired by [Brendan Gregg's FlameGraph](https://github.com/brendangregg/FlameGraph) and "
           "[Tanel Poder's SQL Plan FlameGraphs](https://tanelpoder.com/posts/visualizing-sql-plan-execution-time-with-flamegraphs/).")
+
+HOWTO_MD = textwrap.dedent("""\
+    # How-to guides
+
+    ## Connect to a server and run a query
+
+    Steps in prose (the one section without a recording).
+
+    ## Explore the demo
+
+    ![The demo guide](../screenshots/howto-demo.gif)
+    """)
+HOWTO_SOURCE = "// the demo place component\n"
+HOWTO_SOURCE_SHA256 = hashlib.sha256(HOWTO_SOURCE.encode("utf-8")).hexdigest()
+
+
+def howto_manifest(sources=None, schema_version="howto-manifest-1.0"):
+    if sources is None:
+        sources = {"apps/workspace/src/Demo.tsx": HOWTO_SOURCE_SHA256}
+    return json.dumps({"guides": {"demo": {"app_version": "3.4.0", "file": "howto-demo.gif",
+                                           "recorded_at": "2026-12-01T00:00:00Z", "sources": sources}},
+                       "schema_version": schema_version}, indent=2, sort_keys=True) + "\n"
 
 
 def run(script, *args, **kwargs):
@@ -285,6 +308,10 @@ def write_repo(root, version="3.4.0", **override):
         "docs/screenshots/manifest.json": json.dumps({"version": version, "commit": "a" * 40, "captured_at": "2026-12-01T00:00:00Z"}),
         "docs/handbook/manifest.json": json.dumps([{"id": "quickstart", "file": "quickstart.md"}]),
         "docs/handbook/quickstart.md": "# Quickstart\n",
+        "docs/handbook/howto.md": HOWTO_MD,
+        "docs/screenshots/howto-demo.gif": "gif",
+        "docs/screenshots/howto-manifest.json": howto_manifest(),
+        "apps/workspace/src/Demo.tsx": HOWTO_SOURCE,
     }
     for name in sync.README_SCREENSHOTS:
         files["docs/screenshots/" + name] = "png"
@@ -361,6 +388,150 @@ class CheckReleaseSyncTest(unittest.TestCase):
         write_repo(self.tmp, **{"docs/DESKTOP.md": None})
         problems = sync.check(self.tmp, "3.4.0")
         self.assertTrue(any("docs/DESKTOP.md: cannot read" in p for p in problems), problems)
+
+    def test_stale_download_names_in_handbook_and_roadmap(self):
+        write_repo(self.tmp, **{
+            "docs/handbook/quickstart.md": "# Quickstart\n\nGet `myflames-3.3.9-macos-arm64.dmg`.\n",
+            "ROADMAP.md": "# Roadmap\n\nShip after myflames-3.3.8-windows-x64-setup.exe.\n",
+        })
+        problems = sync.check(self.tmp, "3.4.0")
+        self.assertEqual(len(problems), 2, problems)
+        joined = "\n".join(problems)
+        self.assertIn("docs/handbook/quickstart.md:3:", joined)
+        self.assertIn("myflames-3.3.9-macos-arm64.dmg", joined)
+        self.assertIn("ROADMAP.md:3:", joined)
+        self.assertIn("myflames-3.3.8-windows-x64-setup.exe", joined)
+        # A missing ROADMAP.md is fine: it is checked only when present.
+        (self.tmp / "ROADMAP.md").unlink()
+        write_repo(self.tmp, **{"docs/handbook/quickstart.md": "# Quickstart\n"})
+        self.assertEqual(sync.check(self.tmp, "3.4.0"), [])
+
+    def test_howto_section_without_a_gif(self):
+        write_repo(self.tmp, **{"docs/handbook/howto.md": HOWTO_MD + "\n## Tune the server\n\nNo picture here.\n"})
+        problems = sync.check(self.tmp, "3.4.0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertRegex(problems[0], r"^docs/handbook/howto\.md:\d+:")
+        self.assertIn("section '## Tune the server' embeds no how-to GIF", problems[0])
+
+    def test_howto_embedded_gif_missing_on_disk(self):
+        write_repo(self.tmp, **{"docs/screenshots/howto-demo.gif": None})
+        problems = sync.check(self.tmp, "3.4.0")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertRegex(problems[0], r"^docs/handbook/howto\.md:\d+: ")
+        self.assertIn("../screenshots/howto-demo.gif does not exist", problems[0])
+        self.assertIn("guide 'demo' GIF docs/screenshots/howto-demo.gif is missing", problems[1])
+
+    def test_howto_embedded_gif_without_a_manifest_entry(self):
+        write_repo(self.tmp, **{
+            "docs/handbook/howto.md": HOWTO_MD.replace("howto-demo.gif", "howto-other.gif"),
+            "docs/screenshots/howto-other.gif": "gif",
+        })
+        problems = sync.check(self.tmp, "3.4.0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertRegex(problems[0], r"^docs/handbook/howto\.md:\d+: ")
+        self.assertIn("../screenshots/howto-other.gif has no entry in docs/screenshots/howto-manifest.json",
+                      problems[0])
+
+    def test_howto_stale_source_names_the_file_and_the_only_command(self):
+        write_repo(self.tmp)
+        (self.tmp / "apps/workspace/src/Demo.tsx").write_text("// changed after recording\n", encoding="utf-8")
+        problems = sync.check(self.tmp, "3.4.0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("guide 'demo'", problems[0])
+        self.assertIn("apps/workspace/src/Demo.tsx changed", problems[0])
+        self.assertIn("cd apps/workspace && npm run build && node test/howto-recordings.mjs --only demo",
+                      problems[0])
+
+    def test_howto_missing_source_file_is_stale(self):
+        write_repo(self.tmp, **{"apps/workspace/src/Demo.tsx": None})
+        problems = sync.check(self.tmp, "3.4.0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("apps/workspace/src/Demo.tsx is missing", problems[0])
+        self.assertIn("--only demo", problems[0])
+
+    def test_howto_source_keys_must_be_repo_relative_posix_paths(self):
+        cases = (
+            ("/etc/hosts", "an absolute path"),
+            ("../outside.txt", "a '.', '..' or empty segment"),
+            ("apps\\x.tsx", "a backslash"),
+            ("apps//x.tsx", "a '.', '..' or empty segment"),
+            ("./apps/x.tsx", "a '.', '..' or empty segment"),
+            ("", "not a non-empty string"),
+        )
+        for source, reason in cases:
+            with self.subTest(source=source):
+                write_repo(self.tmp, **{"docs/screenshots/howto-manifest.json":
+                                        howto_manifest(sources={source: HOWTO_SOURCE_SHA256})})
+                problems = sync.check(self.tmp, "3.4.0")
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("guide 'demo' source %r" % source, problems[0])
+                self.assertIn("is not a repo-relative POSIX path (%s)" % reason, problems[0])
+                # The path was never opened: no stale message names it.
+                self.assertNotIn("stale", problems[0])
+
+    def test_howto_source_key_types(self):
+        for bad in (None, 42, ["apps/x.tsx"]):
+            with self.subTest(bad=bad):
+                self.assertEqual(sync._bad_source_reason(bad), "not a non-empty string")
+        self.assertIsNone(sync._bad_source_reason("apps/workspace/src/Demo.tsx"))
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_howto_source_symlink_escape_is_refused_without_reading(self):
+        outside_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(outside_dir))
+        outside = outside_dir / "outside.txt"
+        outside.write_text("outside content that must never be hashed\n", encoding="utf-8")
+        write_repo(self.tmp, **{"docs/screenshots/howto-manifest.json":
+                                howto_manifest(sources={"apps/workspace/src/Link.tsx": HOWTO_SOURCE_SHA256})})
+        os.symlink(str(outside), str(self.tmp / "apps/workspace/src/Link.tsx"))
+        problems = sync.check(self.tmp, "3.4.0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("guide 'demo' source 'apps/workspace/src/Link.tsx'", problems[0])
+        self.assertIn("resolves outside the repository", problems[0])
+        # Its content would hash differently: read, it would say "changed".
+        self.assertNotIn("stale", problems[0])
+        self.assertNotIn("changed", problems[0])
+
+    def test_howto_manifest_sources_count_is_one_to_eight(self):
+        zero = howto_manifest(sources={})
+        nine = howto_manifest(sources={"apps/workspace/src/Demo%d.tsx" % i: HOWTO_SOURCE_SHA256
+                                       for i in range(9)})
+        for label, text in (("zero", zero), ("nine", nine)):
+            with self.subTest(label):
+                write_repo(self.tmp, **{"docs/screenshots/howto-manifest.json": text})
+                problems = sync.check(self.tmp, "3.4.0")
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("guide 'demo' must list 1 to 8 sources", problems[0])
+
+    def test_howto_missing_or_unparseable_manifest_is_one_problem(self):
+        for label, override in (("missing", None), ("unparseable", "{not json")):
+            with self.subTest(label):
+                write_repo(self.tmp, **{"docs/screenshots/howto-manifest.json": override})
+                problems = sync.check(self.tmp, "3.4.0")
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("docs/screenshots/howto-manifest.json: cannot read", problems[0])
+
+    def test_howto_wrong_schema_version_is_one_problem(self):
+        write_repo(self.tmp, **{"docs/screenshots/howto-manifest.json":
+                                howto_manifest(schema_version="howto-manifest-0.9")})
+        problems = sync.check(self.tmp, "3.4.0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("docs/screenshots/howto-manifest.json: schema_version must be 'howto-manifest-1.0'",
+                      problems[0])
+
+    def test_howto_heading_inside_code_fence_is_not_a_section(self):
+        text = HOWTO_MD + "\n```markdown\n## Not a real section\n![x](../screenshots/howto-nope.gif)\n```\n"
+        write_repo(self.tmp, **{"docs/handbook/howto.md": text})
+        self.assertEqual(sync.check(self.tmp, "3.4.0"), [])
+
+    def test_howto_problems_fail_the_cli(self):
+        write_repo(self.tmp, **{"docs/handbook/howto.md": HOWTO_MD + "\n## Tune the server\n\nNo picture here.\n",
+                                "docs/screenshots/howto-demo.gif": None})
+        done = run("check_release_sync.py", "3.4.0", "--root", str(self.tmp))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("Release 3.4.0 is not in sync:", done.stderr)
+        self.assertIn("docs/handbook/howto.md:", done.stderr)
+        self.assertIn("howto-demo.gif", done.stderr)
 
     def test_every_mismatch_is_reported_at_once(self):
         write_repo(self.tmp, version="3.4.0", **{

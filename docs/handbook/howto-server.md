@@ -9,6 +9,7 @@ Task guides for the Server and Workload places and the Tuning place. Reading a s
 - [Test dropping an index by hiding it first](howto-server.md#test-dropping-an-index-by-hiding-it-first)
 - [Add a column or rebuild a fragmented table](howto-server.md#add-a-column-or-rebuild-a-fragmented-table)
 - [Change server parameters and compare two servers](howto-server.md#change-server-parameters-and-compare-two-servers)
+- [Read a VillageSQL server's extensions](howto-server.md#read-a-villagesql-servers-extensions)
 - [Enable a Performance Schema preset](howto-server.md#enable-a-performance-schema-preset)
 - [Check an upgrade and dump or restore a database](howto-server.md#check-an-upgrade-and-dump-or-restore-a-database)
 - [Get MySQL Shell](howto-server.md#get-mysql-shell)
@@ -24,6 +25,8 @@ Use this when a problem comes and goes before you can look at it: a spike in run
 3. Check one or more conditions and fill in their thresholds: **Threads running at or above**, **A row lock wait older than** or **A statement running longer than**, and choose how often to check.
 4. Keep **Stop after the first capture** checked to capture once, or uncheck it to keep watching.
 5. Click **Start**.
+
+![Open Server > Health, click Capture when… in the toolbar, tick A row lock wait older than 10 s next to the default threads condition, set Check interval to 5 s with Stop after the first capture kept on, click Start, see the watch check until a 47 s row lock wait fires the capture, and open the saved investigation with its Watch trigger snapshot, Processlist, InnoDB status and Locks evidence.](../screenshots/howto-health-capture-when.gif)
 
 What you see: Health checks the server at the chosen interval while it stays on screen. When a condition is met, myflames reads the processlist, the InnoDB status and the locks, and saves them as a new investigation named after the condition that fired; open it from **Investigations**.
 
@@ -146,6 +149,16 @@ Good to know:
 - Recommendations are rules of thumb; read a parameter's evidence before applying it.
 - The **Versions** tab shows in which releases a parameter's default changed, which matters before an upgrade.
 
+## Read a VillageSQL server's extensions
+
+Use this on a VillageSQL connection to see which extensions are installed, what they register and whether their protocol is still supported.
+
+1. Open **Server** on a VillageSQL connection. Once a read on this connection (the connection check, for example) identifies the server as VillageSQL, **Setup** gains the **Extensions** view, which reads the server when opened.
+2. Read the summary and the table: each extension's installed version, its negotiated protocol with its status, and counts of its registered types, functions and columns using its types.
+3. Select an extension to open its details: registered type and function names, SDK version and protocol, and the columns and routines using its types.
+
+![On a connection whose server is VillageSQL 0.0.8 (MySQL 8.4.11), open Server, open Setup > Extensions to read the installed extensions with their versions, protocols and registration counts, then select vsql_vector to inspect its protocol status, SDK version, registered types and functions, and the column using its SVECTOR type.](../screenshots/howto-villagesql-extensions.gif)
+
 ## Enable a Performance Schema preset
 
 Use this when a view reports missing data because the matching instruments or consumers are off.
@@ -174,6 +187,8 @@ Use this before a server upgrade, or when you need a logical backup or restore w
 4. Switch to **Dump**, choose **Whole instance** or **Databases** in **Scope**, set an **Output folder** and click **Start dump…**. To load a dump later, use **Restore** and **Start restore…**.
 5. After the preflight checks, review the exact commands and confirm.
 
+![Open Server > Maintenance and read the Tools section, switch to Upgrade check, choose Other version… in Target version and enter 9.7.0, click Check upgrade, read the findings and select the first one, switch to Dump, keep Scope on Whole instance, set the Output folder, click Start dump…, review the exact mysqldump command in the sheet, confirm, and watch the job's progress until it completes and opens the dump folder.](../screenshots/howto-maintenance-upgrade-dump.gif)
+
 What you see: the preflight runs reads only, then the review sheet shows the commands; a running job shows its progress, and a finished dump opens its folder.
 
 Good to know:
@@ -190,6 +205,8 @@ Use this when no usable MySQL Shell is on this computer and you want myflames to
 3. Click **Get MySQL Shell** (or **Get MySQL Shell 9.7.0**). The progress bar shows `Downloading MySQL Shell 9.7.0 from Oracle` with the percentage and megabytes received (or `Still waiting for cdn.mysql.com.` after 10 seconds with no progress), then `Checking the SHA-256 checksum and archive files…` and `Checking MySQL Shell 9.7.0 and moving it into place…`; the SHA-256 checksum and archive files are verified before anything runs.
 4. To cancel a running download, click **Stop** (`Download stopped; nothing was installed.`). If a download or check fails, the section reports `Could not install MySQL Shell:` with the error (`Nothing was installed.`) and offers **Try again** (and **Get MySQL Shell 9.7.0**).
 5. When the install finishes, the status reads `MySQL Shell 9.7.0 is ready.` and the copy appears under **Found on this computer** as `Downloaded by myflames`, preferred over other MySQL Shell copies. Close the dialog with its **×** button; **Cluster** and **Server** > **Maintenance** use it afterwards where supported. VillageSQL dumps use mysqldump because MySQL Shell cannot dump VillageSQL custom types.
+
+![Open Settings with ⌘,, choose Client tools, click Client tools…, scroll to MySQL Shell, click Get MySQL Shell, watch the download progress with the Stop button beside it, the checksum and archive check, the MySQL Shell 9.7.0 is ready state and the copy listed as Downloaded by myflames under Found on this computer, then close the dialog.](../screenshots/howto-get-mysql-shell.gif)
 
 Related: [Maintenance](server.md#maintenance), [Cluster](server.md#cluster) and [Connect to a server](quickstart.md#connect-to-a-server).
 
@@ -221,6 +238,8 @@ Use this for a periodic health check or a first look at an unfamiliar server.
 3. Select a check to read its measured evidence, the workload context and the suggested parameter or SQL action.
 4. Switch to **Full analysis** and click **Run full analysis** for the complete health, workload and schema report; start from its **Look at first** list.
 5. Use **Export** to save the scorecard or the report as HTML, Markdown or JSON.
+
+![Open Tuning, read the provisional Scorecard, filter by Not measured and Needs attention, select the Buffer pool check to read its measured evidence, rule and suggested SET PERSIST statement, switch to Full analysis and click Run full analysis, start from its Look at first list, export the report as HTML, and return to the Scorecard now showing Grade C capped by the account without a password.](../screenshots/howto-server-full-analysis.gif)
 
 What you see: the scorecard groups checks by area with a verdict each; the full analysis ranks its findings so the most urgent come first.
 
