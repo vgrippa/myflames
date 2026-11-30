@@ -4,7 +4,7 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
 
 ## Table of contents
 
-- [Commands Reference](#commands-reference)
+- [Feature contracts](#feature-contracts)
   - [Local UI](#local-ui)
   - [Release sync](#release-sync)
   - [Release notes](#release-notes)
@@ -15,10 +15,8 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
   - [Live read cancellation and single-flight](#live-read-cancellation-and-single-flight)
   - [Client and local-storage boundaries](#client-and-local-storage-boundaries)
   - [Reviewed actions and session ownership](#reviewed-actions-and-session-ownership)
-  - [Shared CLI confirmation](#shared-cli-confirmation)
   - [Profiles](#profiles)
   - [Write safety and audit](#write-safety-and-audit)
-  - [SQL CLI](#sql-cli)
   - [Query editor sessions](#query-editor-sessions)
   - [Run](#run)
   - [Plan Stats and shared-plan literal hiding](#plan-stats-and-shared-plan-literal-hiding)
@@ -67,11 +65,9 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
   - [Saved connections and Database diagram Load](#saved-connections-and-database-diagram-load)
   - [Connection readiness and import](#connection-readiness-and-import)
   - [Learn guided lessons](#learn-guided-lessons)
-  - [Command line deprecation](#command-line-deprecation)
+  - [Command line removed (3.7.0)](#command-line-removed-370)
   - [MySQL Shell](#mysql-shell)
   - [File transfer: SSH connections and SFTP](#file-transfer-ssh-connections-and-sftp)
-  - [--quiet / -q](#--quiet---q)
-  - [MCP server](#mcp-server)
   - [Test runner and CI](#test-runner-and-ci)
   - [MySQL Fixtures](#mysql-fixtures)
   - [MariaDB Fixtures](#mariadb-fixtures)
@@ -82,7 +78,7 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
   - [Action feedback](#action-feedback)
   - [Tables and indexes: browse and export](#tables-and-indexes-browse-and-export)
 
-## Commands Reference
+## Feature contracts
 
 ### Local UI
 
@@ -268,7 +264,7 @@ owns before its own group (see [SSH tunnels](#ssh-tunnels)).
 POSIX, `MYFLAMES_SSH_AUTH_SOCK` (the inherited agent socket); `main.cjs` sets
 `MYFLAMES_SSH_HOME` from `os.homedir()`. The backend's own HOME stays isolated,
 and database clients never see either variable.
-Development and tests use separate app data, never the real CLI workspace.
+Development and tests use separate app data, never the real user data.
 Client discovery (`backendEnvironment` in `backend.cjs`) builds the backend PATH
 without shell startup scripts, in this order. macOS: the inherited PATH (Finder's
 default `/usr/bin:/bin:/usr/sbin:/sbin` when none), then `/opt/homebrew/bin`,
@@ -336,7 +332,7 @@ the SHA-256) and updates NOTICE. Tests: `apps/desktop/test` (PATH order,
 extraResources, lock) and `test/test_fetch_mysql_client.py`,
 `test_connector.TestBundledClientResolution` and
 `test_connector.TestVersionAwareClients`.
-Packaged app data is separate from development and CLI data.
+Packaged app data is separate from development data.
 
 **Dependencies.** Desktop and workspace packages are pinned in
 `apps/desktop/package.json` (`electron` 44.11.5, which includes the mitigation
@@ -616,11 +612,6 @@ connection in use, separate engine choices and **Found on this computer** with
 Maintenance and the review sheet; Maintenance heads this block **Used for this
 server**. The Dump tool choice names the program, version and origin (or the
 Shell version for Automatic).
-
-The deprecated CLI and `myflames-mcp` use automatic selection only, without the
-workspace's stored choices; `--mysql-binary` still overrides query connections.
-Each new command process with several clients pays its own first-contact read
-because endpoint facts are in memory. No new CLI flag or MCP tool is added.
 
 Contract tests: `test/test_client_tools.py` (`DiscoveryTests`: inventory,
 origins, plugins, trust, probe identity/LRU/single flight/limits;
@@ -1076,7 +1067,9 @@ the window-open handler always denies a new app window. Tests:
 `apps/workspace/test/news-setting.mjs`, and the desktop `backend.test.cjs`.
 
 `python3 -m myflames ui [--port PORT] [--no-browser] [--no-restore]` launches the
-  myflames Performance workspace on IPv4 loopback (deprecated in favor of the standalone desktop app binary). React/TypeScript source is in
+  myflames Performance workspace backend on IPv4 loopback (what the desktop app
+  starts as `myflames-backend ui --port 0 --no-browser`; see [Command line
+  removed (3.7.0)](#command-line-removed-370)). React/TypeScript source is in
   `apps/workspace/`. Places (sidebar, `Sidebar.tsx`): Home (`Home.tsx`: getting
   started, Connections, recent work), Plans (explore, plus Compare as a mode;
   Import plan lives in the Plans bar), Query editor (`QueryLab.tsx`), Query
@@ -1131,7 +1124,7 @@ the window-open handler always denies a new app window. Tests:
   NavMarker, Segmented, MetricTile, TileGrid, FactStrip, Fields, Sparkline,
   ConfirmSheet, PrerequisiteGate);
   explanations go behind ⓘ or into the inspector, never on the page. Investigations (`Library.tsx`),
-  Learn (`Teach.tsx`; the CLI stays `myflames teach`). Below the places, Open
+  Learn (`Teach.tsx`). Below the places, Open
   plans; from 651 to 900 px the sidebar becomes a 48 px icon rail, with
   tooltips, accessible names, compact status markers and an Open plans (N)
   popover. Its toggle opens the full sidebar as an overlay and Escape returns
@@ -1154,7 +1147,7 @@ the window-open handler always denies a new app window. Tests:
   kept."; "Planet MySQL and the MariaDB Foundation, read over HTTPS while Home
   is open."), with no separate information button; Home's news section keeps
   its own. Saved connections and the connection picker are in
-  `Connections.tsx`; the UI says "connection", the API/CLI keep `profile`. The
+  `Connections.tsx`; the UI says "connection", the API keeps `profile`. The
   connection in use is `query_lab.profile_id` + `query_lab.connection` in the
   session (its password stays in page memory; `connection.read_only` is the
   one safety choice of an unsaved connection). `connectionSafety` there is the
@@ -1213,8 +1206,8 @@ the window-open handler always denies a new app window. Tests:
   `query.raw`): its teach hooks, top level and in `analysis`, carry no
   `query_sql` (one copy per hook made a 801-operator plan with 70 KB of SQL a
   123 MiB response). Export JSON adds `query_sql` back to each hook
-  (`exportedAnalysis` in `api.ts`), so the file equals the CLI sidecar
-  (`browser.mjs` compares them); the CLI sidecar, digest and HTML report keep
+  (`exportedAnalysis` in `api.ts`), so the file equals the Python sidecar
+  (`browser.mjs` compares them); the sidecar, digest and HTML report keep
   `query_sql` on every hook. Its `chart_data` is `chart-data-2.0`
   (`build_chart_data(..., compact=True)`): each analysis message is stored once
   in `highlight_messages` and nodes carry `highlight_id`, because a grouped
@@ -1248,7 +1241,7 @@ the window-open handler always denies a new app window. Tests:
   `--no-restore` skips restore and autosave for one launch without deleting the
   session. Test with `test/test_session.py` and `npm run test:session`.
   Its Learn catalog and lesson player use the existing `LESSONS` registry
-  and `CURRICULUM` order. The Learn place uses a view toolbar (Search lessons, Family filter, Start learning), a one-line summary ("23 lessons, 16 in the learning path") and grouped rows by family, ordered by the learning path, each with its summary and "Lesson n of 16" ("Additional topic" off the path; never "Step", which is a beat of a lesson's own step bar). An open lesson has one thin toolbar, one control high (`.teach-toolbar.is-lesson`: All lessons, Previous lesson, Lesson n of 16, Next lesson, Download lesson, Full screen; it stays out of the top bar, which has no room for them at the 720 px minimum) and fills exactly the remaining height; the top bar shows the lesson title. `render_page` orders every lesson through `arrange_lesson(controls_html, stage_html)`: the banner, `section.controls` (parameters), `section.stage` (toolbar, scrubber, step bar, drawing and simplified code), `section.about-example#about-example` ("About this example": the `query_card`, then the `explainer`, side by side when there is room; lessons keep writing both cards in their stage HTML and `arrange_lesson` moves them by the exact markup the two helpers write), then the readout and Learn more; DOM order is the visual order. It also turns each control's `div.hint` into a `span.help-tip` (?) in a `.control-head` beside, never inside, its label, and appends its id to the control's `aria-describedby` (a hint keeps its own id, else `hint-<control id>`, never colliding with an id on the page); the tip opens on hover of the (?) or while the control has keyboard focus, and the controls heading gets `a.about-link` to `#about-example`. In-page `#` links are handled by the runtime (`teachFocus`: scrollIntoView, smooth unless reduced motion, focus to the section's h2) because an srcdoc frame resolves them against the workspace's address. Stage drawings fit the frame through the shared fit rule in `_BASE_CSS` (`max-height: max(160px, calc(100vh - var(--stage-chrome, 96px)))`); `teachFocus.fit()` measures `--stage-chrome` from the stage toolbar to the drawing plus captions and 24 px, and also counts what sits above the toolbar (page margin, banner, the one-row parameters) while that is at most a quarter of the window height and costs every stage drawing at most 15% of its scale; otherwise (wrapped parameters, a short window) the drawing fits under its toolbar as before. `test_teach.TestLessonPageOrder` checks the order for all 23 lessons. Full screen: `Teach.tsx` requests the browser's full screen on the lesson host (the desktop app grants only this permission, `fullscreenOnly` in `apps/desktop/main.cjs`; a refused request falls back to an overlay over the window, and one that settles after the lesson was left changes nothing) and posts `{type: "myflames-lesson-focus", focus}` to the frame; `teachFocus` in `myflames/teach/_html.py` accepts it only from its parent and switches to `html[data-focus="true"]`, moving the stage toolbar, scrubber, stage, phase label and readout grid into a fixed shell and back to their exact places on exit (lesson code keeps its element references); `main#lesson-main` becomes the Details panel. Escape in the lesson posts `focus: false`, which the workspace accepts only from that frame. A standalone page uses its own `#btn-fullscreen`. Covered by `test/learn-fullscreen.mjs` and `test_teach.TestLessonFitAndFullScreen`. The workspace adds `data-embedded="true"` to the lesson page, which hides its own header and footer. Lesson pages and the standalone catalog (`myflames teach --index`, which includes a lesson filter) use the workspace's light and dark tokens (`prefers-color-scheme`, `data-theme` overrides, and `?theme=` / `?embedded=1` URL parameters), restyled controls, and semantic `--svg-*` drawing colors resolved by `anim.cssVar` and `anim.palette`, so drawings redraw when the appearance changes and keep their meaning (descent path, arrival pulse, PK hop, build vs probe, hit, spill). Lesson titles use a colon ("B+tree lookup: how InnoDB finds a row"). See `docs/LOCAL_UI.md` and `docs/QUERY_WORKSPACE.md`. Test with `test/test_ui.py` and the CLI suite.
+  and `CURRICULUM` order. The Learn place uses a view toolbar (Search lessons, Family filter, Start learning), a one-line summary ("23 lessons, 16 in the learning path") and grouped rows by family, ordered by the learning path, each with its summary and "Lesson n of 16" ("Additional topic" off the path; never "Step", which is a beat of a lesson's own step bar). An open lesson has one thin toolbar, one control high (`.teach-toolbar.is-lesson`: All lessons, Previous lesson, Lesson n of 16, Next lesson, Download lesson, Full screen; it stays out of the top bar, which has no room for them at the 720 px minimum) and fills exactly the remaining height; the top bar shows the lesson title. `render_page` orders every lesson through `arrange_lesson(controls_html, stage_html)`: the banner, `section.controls` (parameters), `section.stage` (toolbar, scrubber, step bar, drawing and simplified code), `section.about-example#about-example` ("About this example": the `query_card`, then the `explainer`, side by side when there is room; lessons keep writing both cards in their stage HTML and `arrange_lesson` moves them by the exact markup the two helpers write), then the readout and Learn more; DOM order is the visual order. It also turns each control's `div.hint` into a `span.help-tip` (?) in a `.control-head` beside, never inside, its label, and appends its id to the control's `aria-describedby` (a hint keeps its own id, else `hint-<control id>`, never colliding with an id on the page); the tip opens on hover of the (?) or while the control has keyboard focus, and the controls heading gets `a.about-link` to `#about-example`. In-page `#` links are handled by the runtime (`teachFocus`: scrollIntoView, smooth unless reduced motion, focus to the section's h2) because an srcdoc frame resolves them against the workspace's address. Stage drawings fit the frame through the shared fit rule in `_BASE_CSS` (`max-height: max(160px, calc(100vh - var(--stage-chrome, 96px)))`); `teachFocus.fit()` measures `--stage-chrome` from the stage toolbar to the drawing plus captions and 24 px, and also counts what sits above the toolbar (page margin, banner, the one-row parameters) while that is at most a quarter of the window height and costs every stage drawing at most 15% of its scale; otherwise (wrapped parameters, a short window) the drawing fits under its toolbar as before. `test_teach.TestLessonPageOrder` checks the order for all 23 lessons. Full screen: `Teach.tsx` requests the browser's full screen on the lesson host (the desktop app grants only this permission, `fullscreenOnly` in `apps/desktop/main.cjs`; a refused request falls back to an overlay over the window, and one that settles after the lesson was left changes nothing) and posts `{type: "myflames-lesson-focus", focus}` to the frame; `teachFocus` in `myflames/teach/_html.py` accepts it only from its parent and switches to `html[data-focus="true"]`, moving the stage toolbar, scrubber, stage, phase label and readout grid into a fixed shell and back to their exact places on exit (lesson code keeps its element references); `main#lesson-main` becomes the Details panel. Escape in the lesson posts `focus: false`, which the workspace accepts only from that frame. A standalone page uses its own `#btn-fullscreen`. Covered by `test/learn-fullscreen.mjs` and `test_teach.TestLessonFitAndFullScreen`. The workspace adds `data-embedded="true"` to the lesson page, which hides its own header and footer. Lesson pages and the standalone catalog page (`teach.render_catalog_html`, which includes a lesson filter) use the workspace's light and dark tokens (`prefers-color-scheme`, `data-theme` overrides, and `?theme=` / `?embedded=1` URL parameters), restyled controls, and semantic `--svg-*` drawing colors resolved by `anim.cssVar` and `anim.palette`, so drawings redraw when the appearance changes and keep their meaning (descent path, arrival pulse, PK hop, build vs probe, hit, spill). Lesson titles use a colon ("B+tree lookup: how InnoDB finds a row"). See `docs/LOCAL_UI.md` and `docs/QUERY_WORKSPACE.md`. Test with `test/test_ui.py`.
   Lessons use SVG only. The catalog exposes each lesson's key, title, summary
   and family; the workspace requests a lesson by key. The lesson API accepts
   an omitted `view` or `"2d"` for older clients and rejects any other value with
@@ -1265,7 +1258,7 @@ holds every feature API module's route tuples as a single source of truth
 (`FEATURE_ROUTES`); `ui.py` reads route tuples from `ui_routes.py` at startup
 and imports feature handler modules only when the first matching request
 arrives, while each `*_api` module (and `baselines.py`) imports its own tuples
-back from `ui_routes.py`. `cli.py` and `cmd_ui` defer renderers, parser
+back from `ui_routes.py`. `backend.py` and `cmd_ui` defer renderers, parser
 entry points, `news` and `upgrade_targets` until first use. `editor_session.py`
 scopes its SQL classifier regexes (`_SQL_ID_CLASS`, `_SQL_ID_NO_DOLLAR_CLASS`,
 `_SQL_ID_DOTAT_CLASS`) to negated ASCII identifier character classes with case
@@ -1429,7 +1422,7 @@ are the contracts of the tools that check them.
   Markdown, `--release-notes-source`): 3.0.0 and later under a Release notes
   group, older versions linked on GitHub, and nothing newer than the latest
   published release. The sync also reruns when that folder changes. Then it
-  runs its QA without the CLI examples (no code from this repository runs in
+  runs its QA (no code from this repository runs in
   that job, which can push) and commits to its default branch when something
   changed. The site goes live only when someone clicks Publish
   in Lovable.
@@ -1526,8 +1519,8 @@ messages, never in the notes.
   function and test names, CI, release tooling, README screenshots, test
   infrastructure and other contributor-only work, mechanics such as timers,
   worker threads and time budgets, lists of edge cases, and review notes.
-  Command line and `myflames-mcp` changes appear only as deprecations or when
-  they are the whole point of the entry.
+  Command line and `myflames-mcp` changes appear only in the entry that
+  announces their removal.
 - **Writing.** Plain sentences a colleague would say aloud. No em dashes (a
   period, comma, colon or parentheses instead; en dashes only in number
   ranges), no chains of semicolons or stacked parentheses, no "not X, but Y"
@@ -1770,6 +1763,12 @@ resize while fitted return to that opening view, and only an explicit zoom
 out goes smaller. The Execution tree prints Total on every row, leaves
 included (a leaf's total equals its self time), and `—` in Self and Total for
 an unmeasured operator, in `output_tree.py` and `charts/tree.ts` alike.
+
+The workspace wraps non-Visual Explain SVGs in a focusable `.chart-scroll`
+region. Below 650 px, it preserves the 1200-unit canvas width and scrolls
+within the view instead of shrinking text. Desktop layout and renderer
+semantics are unchanged. `browser.mjs` verifies readable scale, scroll range
+and no page overflow at 390 and 320 pixels.
 
 ### Bundle and lazy loading
 
@@ -2118,9 +2117,9 @@ error log and no second response. On read and non-SQL-sending endpoints,
 socket.timeout)` returns with `close_connection = True` and without writing; malformed-field exceptions (`TypeError`, `KeyError`, `AttributeError`,
 `RecursionError`, `OverflowError`; JSON nesting recursion already maps to
 `ValueError`) answer HTTP `400` with `ui._unexpected_error_message`
-(`_PLAN_PATHS`: `"Could not render this plan. Try another view or the CLI."`;
-`/api/live/*`: `"Could not read this from the server. Try Refresh or the CLI."`;
-others: `"Could not complete the request. Try again or use the CLI."`) and log
+(`_PLAN_PATHS`: `"Could not render this plan. Try another view."`;
+`/api/live/*`: `"Could not read this from the server. Try Refresh."`;
+others: `"Could not complete the request. Try again."`) and log
 a redacted traceback; any other unexpected exception answers HTTP `500` with
 that neutral sentence and logs a redacted traceback. `ui._log_unexpected_error`
 strips `ui._secret_values(payload)` (non-empty string values under any
@@ -2275,8 +2274,7 @@ profile policy metadata before looking up a secret. Returned passwords enter
 only the current request's in-memory redaction registry; error logging never
 calls this method or the credential store. Arbitrary executable,
 socket, client-certificate/key, option-file, and initialization overrides do not
-pass through the browser's saved-credential path. CLI connection flags remain
-an explicit local choice. Clone checks the recipient's negotiated TLS before
+pass through the browser's saved-credential path. Clone checks the recipient's negotiated TLS before
 sending a remembered donor password, in addition to the reviewed pair and donor
 TLS policy checks. First-contact endpoint identification remembers an endpoint
 as unidentified (`None`) only on unsupported identity statements (`1064`, `1146`,
@@ -2615,25 +2613,6 @@ an ended session by opening its tab, or learn the other connection's name from
 an error. Lifecycle and capture status/cancel also enforce their endpoint
 owner before accessing the job.
 
-### Shared CLI confirmation
-
-`dbops.cli_confirm` renders descriptions and prompts on stderr, implements
-`--yes`, terminal detection, default No, and exact typed guards, and returns the
-outcome to the command's existing audit owner. The write policy runs before
-credential prompts. Every non-terminal server write requires `--yes`, including
-ordinary SQL on Development. On a terminal, writes permitted by policy can
-still proceed without a prompt. Required names, targets, and acknowledgements
-match exactly; only the input line terminator is removed. EOF and Ctrl+C before
-sending are declined and audited.
-
-Unsent refusals and declines exit 2 with a stderr diagnostic, empty stdout even
-under `--json`, and an untouched `-o` destination. This applies to
-`locks --kill`, `sessions --kill`, `config set`, `config reset-persist`, account
-changes, `sql`, `dump`, `restore`, `clone`, and replication `skip`/`skip-loop`.
-Executed and partial results keep their existing schemas and exit behavior;
-read-only `--preflight`/`--fail-on` findings retain their finding contracts.
-Local `audit purge` has its separate confirmation contract.
-
 
 ### Profiles
 
@@ -2650,15 +2629,13 @@ even when the same request already completed an earlier client invocation.
 Read consent does not bind the group's write policy; making a member read-only
 does not revoke an otherwise consenting read.
 
-`python3 -m myflames profiles list [--json]`, `profiles set NAME [--type production|development] [--read-only | --read-write]`, `profiles forget NAME`,
-  `profiles delete NAME` manage workspace connection profiles and their saved
-  passwords. `--profile NAME_OR_ID` on `capture`, `top`, `sessions`, and the other server commands loads a
-  profile and its remembered password; explicit flags override profile fields; a
-  missing profile, or a saved password with a different host/port/user, exits 2.
-  Lives in `myflames/workspace_cli.py` (`_resolve_connection`, `cmd_profiles`).
+Saved connections and their saved passwords are managed in the Connections UI
+  through the `/api/profiles/list|save|delete|group` endpoints in `ui.py`. A
+  request carrying `connection.profile_id` loads that profile and its remembered
+  password, only for the profile's own host/port/user.
   Every profile carries `type` (`production` | `development`) and `read_only`
   (bool) in its payload (`workspace_store.PROFILE_SAFETY_FIELDS`), returned by
-  `/api/profiles/list|save`, `profiles list --json` (`profiles-1.0`, additive)
+  `/api/profiles/list|save` (`profiles-1.0`, additive)
   and accepted by `/api/profiles/save` (`value.type`, `value.read_only`). A save
   that omits them keeps the stored values (older UI forms), forget-password
   keeps them, `WorkspaceStore.set_profile_safety` changes them without touching
@@ -2668,8 +2645,8 @@ does not revoke an otherwise consenting read.
   also defaults them on read. The type, never the password, is part of the
   connection identity reports and confirmations are bound to.
 
-  Pasted connection fields: `live.connection_options` (every API request,
-  profile save and test, the CLI connection flags) and `lifecycle._options`
+  Pasted connection fields: `live.connection_options` (every API request and
+  profile save and test) and `lifecycle._options`
   (dump, restore, clone) trim white space (`str.isspace`, so also the no-break
   space) and `live.INVISIBLE` (zero-width spaces and joiners, word joiner, byte
   order mark) from both ends of `host`, `ssl_ca` (and the lifecycle
@@ -2758,7 +2735,7 @@ does not revoke an otherwise consenting read.
   `cluster_kind`, `cluster_name`, `cluster_id`, `clusterset_id`,
   `clusterset_name`, `wsrep_cluster_uuid`, `wsrep_node_uuid`, plus
   `source_uuids` and `recorded_at`), neither secret. `group` is returned by `/api/profiles/list|save`
-  and `profiles list --json` (`_present` defaults it to `""`) and accepted by
+  (`_present` defaults it to `""`) and accepted by
   `/api/profiles/save` (`value.group`; omitting `group` on an update preserves
   the stored value, and `forget_password` keeps both `group` and
   `topology_identity`). Connection import (`connection_import.py`,
@@ -3016,8 +2993,7 @@ does not revoke an otherwise consenting read.
   rename a member (F10).
 
   Consent rule and `connection_group` report field: a topology or source-version
-  read (`Cluster`, `Replication`, `ProxySQL`, `Readyset`, and the CLI
-  `myflames replication` and `myflames readyset`) may log in with saved
+  read (`Cluster`, `Replication`, `ProxySQL`, `Readyset`) may log in with saved
   passwords only to saved
   connections in the same non-empty `group` as the connection in use
   (`connection_groups.members(profiles, current)`), never to the connection in
@@ -3059,13 +3035,8 @@ does not revoke an otherwise consenting read.
   before the client is run. The member is reported in `connection_group.read`
   as `not_reached` when the refusal comes before any login, and as `failed`
   when an earlier statement of the probe already logged in
-  (`conn._group_login_started`; that attempt keeps its slot). In the
-  CLI, `cmd_replication` and `cmd_readyset` resolve `--profile` through
-  `store.find_profile`, build `connection` from the active `conn` endpoint plus
-  `profile_id`, and pass `request_profiles(store, connection)`,
-  `members(profiles, current)` and `profile_opener`, calling `finish_read`,
-  so `--profile` uses that saved connection's group unless CLI flags overrode
-  its endpoint. Saved-connection failure notes (`connection_groups.safe_problem`,
+  (`conn._group_login_started`; that attempt keeps its slot).
+  Saved-connection failure notes (`connection_groups.safe_problem`,
   `probe_note`) use fixed phrases (`timed out after N s.`, `timed out.`,
   `access was denied.`, `the read budget was reached.`,
   `the saved password was unavailable.`,
@@ -3134,7 +3105,7 @@ A connection (its settings, a profile through `PROFILE_FIELDS`, the session's
 connection in use) may carry `ssh_host`, `ssh_user` and `ssh_port`;
 `connection_options` outputs them only when set. Code: `myflames/ssh_tunnel.py`,
 wired through `connector.py`, `live.py`, `lifecycle.py`, `workspace_store.py`,
-`dbops.py`, `ui.py`, `workspace_cli.py`, `replication.py`, `error_log.py`,
+`dbops.py`, `ui.py`, `replication.py`, `error_log.py`,
 `editor_session.py`, `Connections.tsx` (`SshSettings`), `binding.ts` and the
 desktop launcher.
 
@@ -3262,12 +3233,11 @@ desktop launcher.
   the editor and lifecycle cleanup (which may still send KILL QUERY through a
   tunnel) runs on, and calls it again in a `finally`, so a failed cleanup never
   skips it; `close_all` signals every tunnel first, then waits, and a second
-  caller waits for the first. The CLI closes them at exit: `cli.main()` first
+  caller waits for the first. The backend closes them at exit: `backend.main()` first
   calls `_close_on_termination_signals()`, which turns SIGTERM and SIGHUP into
   `SystemExit(128 + signal)` (main thread only, only for a signal still at
-  `SIG_DFL`), so atexit runs and the status is 143 or 129. The MCP server
-  installs no handlers; the watchdog (POSIX) or the job object (Windows)
-  covers it. After the desktop
+  `SIG_DFL`), so atexit runs and the status is 143 or 129. The watchdog (POSIX) or the job object (Windows)
+  covers an end without handlers. After the desktop
   died and the backend's shutdown hung for 5 s, `backend-entry.py`
   (`_kill_owned_groups()`) SIGKILLs every group the backend owns
   (`TUNNELS.owned_groups()`: each tunnel's group and every group of the
@@ -3290,14 +3260,6 @@ desktop launcher.
   byte-for-byte unchanged. A saved password is released only when the SSH
   target matches the profile, and a Development type falls back to Production
   the same way.
-- CLI: `profiles set NAME --ssh HOST [--ssh-user USER] [--ssh-port PORT]` or
-  `--no-ssh` (`WorkspaceStore.set_profile_ssh`); a changed tunnel points the
-  profile at another endpoint, so its saved password is forgotten and it becomes
-  production unless `--type` is given. `--ssh-user` and `--ssh-port` need
-  `--ssh` ("--ssh-user and --ssh-port need --ssh HOST", exit 2), and `set` with
-  nothing to change says "choose --type, --read-only, --read-write, --ssh or
-  --no-ssh". `profiles list` shows `host:port via user@sshhost:port` in HOST (user and SSH port only when set);
-  its JSON carries the fields.
 - Workspace: `POST /api/ssh/hosts` returns `ssh-hosts-1.0` `{hosts, ssh_found,
   message}`: the Host aliases of `~/.ssh/config` and its Includes (at most 32
   files of 256 KiB, depth 4, 500 names; no patterns, negations or names the
@@ -3673,8 +3635,8 @@ member `identity`/`order_facts`, and variable identity/`expect`; and `stop` for
 `group_name` and `generation`). Elsewhere, `reviewed_writes.refused` and
 Variables `apply_change` (`variables._unsent`) refusals audit only the reviewed
 statements (for Variables, the reviewed `expect.statement`, falling back to
-`plan.statement` or `typed_statement` only on the deprecated CLI without a
-reviewed `expect`), never a `session_guard`; `audit.attempt` right before
+`plan.statement` or `typed_statement` only when there is no reviewed
+`expect`), never a `session_guard`; `audit.attempt` right before
 sending lists the guard and statements. If local consent or policy refuses
 before that packet's client runs, `AuditTrail.complete_unsent(status,
 statements, outcome=None, message=None, error=None)` finishes that same pending
@@ -3737,7 +3699,7 @@ and Replication's status, privilege and final status rechecks use one shared
 `dbops.TargetEvidenceConnection` per review or recheck. `read_privileges`
 also binds its initial grants and optional role-flag reads when called alone;
 nested readers reuse the existing binder. A replication skip loop retains
-that scope across iterations and receiver-check callbacks. Kill CLI binds the lock report,
+that scope across iterations and receiver-check callbacks. Kill binds the lock report,
 privileges, target, transaction and XA reads before displaying confirmation.
 Every read packet starts with server identity variables (`dbops._EVIDENCE_VARIABLES`,
 including `server_uid` and provider detection), node status (`wsrep_gcomm_uuid`,
@@ -3807,7 +3769,7 @@ Kill projects provider detection and the node UUID in the same SELECT as the
 other identity fields and the process row, for single and bulk targets (and
 Sessions' Kill sheet uses that same projection). A
 Galera identity row without `wsrep_gcomm_uuid` is incomplete and cannot
-authorize a Kill, including through the deprecated CLI, unless the same
+authorize a Kill unless the same
 `SELECT` proves a disconnected MariaDB provider under
 `dbops.target_galera_identity`.
 Its pre-KILL target, InnoDB transaction and prepared-XA rechecks also share
@@ -3950,8 +3912,8 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   MySQL 9.x keeps that rule (`mysql-9.7.0:sql/sql_lex.cc:1975–1993`).
   MariaDB reads five or six with no whitespace requirement. An unknown
   MySQL version or unknown engine is checked under all three grammars through
-  `lexer_readings`/`comment_dialect`, including provisional planning and MCP
-  filtering. Classification keeps the worst verdict. Before opening a tab,
+  `lexer_readings`/`comment_dialect`, including provisional planning.
+  Classification keeps the worst verdict. Before opening a tab,
   provisional planning can retain different version interpretations only
   when the client boundaries agree and quote readings agree within each
   grammar. That provisional review cannot execute SQL: the opened session
@@ -4905,13 +4867,6 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   Through SSH.
   CSV export flattens it, puts the `ssh` column last and quotes cells
   starting with `= + - @`.
-- CLI: `python3 -m myflames audit [list|export] [--since DAYS] [--server NAME]
-  [--json|--csv] [-o PATH] [-q]` (`list` is the default, `--limit N` default 50,
-  text columns WHEN (UTC), STATUS, FROM, OPERATION, SERVER, STATEMENT, ID;
-  `export` writes every matching record, JSON by default) and `audit purge
-  --older-than DAYS [--yes]` (0 deletes all; asks on a terminal, refuses with
-  exit 1 without one unless `--yes`; declined exits 1). Lives in
-  `workspace_cli.cmd_audit`.
 - Endpoints (token, no server connection): `POST /api/audit/list` (`since_days`,
   `server`, `status`, `limit` default 500, `before` a record id for the next
   page; every filter applies before the limit, keyset order attempted_at then
@@ -5004,107 +4959,16 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   generous absolute median caps `< 1.5 s` without secret variable names and
   `< 4.0 s` with one plus a same-run ratio `without_secret <= 0.40 * with_secret`,
   audit lifecycle with a crash left pending, retention and purge, export,
-  migration, CLI and endpoints) and `TestKillAudit` in `test/test_locks.py`.
+  migration and endpoints) and `TestKillAudit` in `test/test_locks.py`.
   Every test that reaches the store uses a temporary HOME (`LockCase.run`
   wraps each lock test in `private_home()`).
-
-### SQL CLI
-
-`myflames/sql_cli.py:cmd_sql` is dispatched by `cli.main` as `myflames sql`.
-Input is mutually exclusive `-e/--execute SQL`, `-f/--file FILE` (UTF-8; `-` means
-stdin), or stdin by default. Terminal stdin without a source is bad input.
-Every command reads and writes UTF-8 on redirected standard streams: `cli.main`
-calls `_utf8_standard_streams`, because Windows gives a redirected stream the ANSI
-code page (output with other characters crashed, and piped UTF-8 SQL or
-`--password-stdin` was misread). A console keeps Python's own Unicode path.
-The editor's 1,000,000-character script cap applies before connection.
-
-Connection flags come from `workspace_cli._add_connection_args`, with deferred
-`_resolve_connection` for profiles, saved passwords and `-p`. The adapter reads
-profile safety and calls `editor_session._plan_run`, `_decision` and `_gate`
-before password resolution or connection. Confirmation uses the editor's exact
-statement digest, expiring single-use token, and decline path. Every non-terminal write refuses without `--yes`; terminal stdin prompts on
-stderr with default No when the policy requires confirmation. `--yes` bypasses the prompt; read-only still refuses.
-A changed endpoint, default database or profile safety during password resolution
-refuses before opening a client. Once connected, the script is re-planned against
-the session's actual sql_mode. The CLI compares `editor_session._run_review_state`
-before and after binding: changed typed targets, categories, per-unit guards,
-statements or policy need authorization again, even when the aggregate kind
-and action stay the same. `--yes` never supplies a newly revealed database
-name; `--confirm-target` must still match exactly. ALTER detection is recomputed
-from the bound plan, so a newly visible ALTER gets its preflight and lock-wait
-guard, while a skipped ALTER gets neither.
-`EditorSession.start_run(Run(...))` executes the script in one client,
-without helpers between user statements (the reviewed ALTER guard is an explicit
-statement, included in results and audit). Writes use `AuditTrail(operation="sql",
-surface="cli")`, including refused and declined attempts; no editor history entry
-is created. Production safe updates, read-only session guards, truncation,
-KILL QUERY cancellation and unknown write outcomes come from the editor engine.
-The session is closed in `finally`; no implicit COMMIT, no reconnect.
-
-Flags: `--format table|csv|json|tsv|markdown|insert` (default table), `--json` (overrides
-`--format`), `--limit N` (1 to 100,000; default 1,000), `--timeout S` (finite 0 to
-86,400 seconds; default 0 disables it), `--yes`, `--confirm-target NAME`,
-`--insert-table NAME` (default `result`), `-o/--output PATH`, `-q/--quiet`. Results are stdout unless `-o` is set;
-messages, truncation notices and server errors are stderr. Errors retain the
-statement number, SQLSTATE, server code and editor line/column position. Quiet
-suppresses summaries and, with `--yes`, the confirmation description; errors
-and truncation notices remain visible.
-
-Both JSON options emit one envelope for runs with results or statement outcomes,
-including statement errors and partial runs:
-`{"schema_version":"sql-1.0","status":...,"results":[],"counts":null,
-"error":null,"stopped":null,"message":null,"audit_id":null}`. `status` is
-`complete`, `error`, `session_ended`, `stopped`, `refused` or `declined`.
-Completed runs reuse the editor's ordered result records (`rows`, `ok`, `error`)
-and counts; `statement` is zero-based, errors include `position`. No connection
-credentials or raw script are added. NULL is `null`; values with unknown column types remain strings. When numeric column metadata is supplied, small integer types within JavaScript's safe integer range and finite FLOAT/DOUBLE/REAL values become JSON numbers; BIGINT, DECIMAL, binary values, and values outside that range remain strings to preserve precision. Live editor XML currently provides no type metadata, so those values remain strings.
-Duplicate column names remain ordered columns plus row arrays. CSV, TSV and
-Markdown use `export_result`; `insert` uses `export_result("sql", result, table=args.insert_table)`
-to emit INSERT statements into the user-named table (default `result`). The name
-is validated before execution and quoted as one identifier, including any dots.
-It shares the UI exporter's identifier quoting and literals: typed binary columns
-use `X'..'`, hex-looking text without binary metadata stays quoted text, NULL
-stays NULL, and empty result sets emit no INSERT. Table mode JSON-quotes text to
-distinguish SQL NULL from empty text and the literal string NULL; values in known numeric columns are unquoted. INSERT also leaves known numeric values unquoted; untyped numeric-looking text remains quoted. Non-JSON result
-sets are concatenated in execution order, each with its own headers or INSERT target. JSON retains boundaries
-and metadata, including truncation. Credentials and SQL password literals are
-redacted on both output streams and in audit records.
-
-Exit codes: 0 complete, 1 statement failure or stopped run, 2 invalid/unreadable
-input, connection failure (including an ended connection during a run), or any
-failure/refusal/decline before sending a statement, including failure to create
-a pre-send audit record. Pre-send failures write a diagnostic to stderr only:
-stdout stays empty, even with either JSON option or `--quiet`, and no output
-file is created. Errors after statement outcomes retain the JSON envelope and
-any preceding results on stdout, including connection loss with exit 2. This transport exit code does not
-claim that a write failed to run: a write still outstanding at connection loss
-retains an unknown audit outcome. Tests: `HOME=$(mktemp -d) MYFLAMES_SECRET_BACKEND=vault
-python3 -m unittest discover -s test -p 'test_sql_cli.py' -v` uses the editor's
-fake MySQL/MariaDB clients, not a live server.
-
-CLI SQL confirmations record the actual refusal, decline, or execution outcome. Preparing the confirmation is not itself an audited refusal, including with `--yes`.
-
-DROP DATABASE/SCHEMA uses `dbops.cli_confirm(expected=target, supplied=args.confirm_target)`;
-`--yes` alone never satisfies a typed guard. The comparison preserves case and
-spaces. Pre-send refusal/decline remains exit 2 with no stdout or output-file
-changes. `_emit` builds the payload separately from diagnostics and passes it to
-`cli._write_output`; this implements cli-ux's output vocabulary, while
-`--insert-table` implements query-editor section 10's user-named INSERT target.
-ALTER opens a session for its read-only preflight before prompting; read-only,
-script-shape and non-TTY/`--yes` checks still precede credentials. The final
-policy read also covers edits during that review. The confirmation on stderr
-prints `myflames: ALTER predicted: SUMMARY. TEXT REASON` (or the reason it was
-not predicted) before `myflames: ALTER preflight: {json}`, whose JSON carries
-the same `prediction` as the workspace review; no flag or help text changed.
 
 ### Query editor sessions
 
 For Group member DDL and table-data requests, consent is checked before transport setup and again immediately before the persistent client or any helper client spawns; an already open session keeps its existing per-write policy checks.
 
 `myflames/editor_session.py` runs any SQL from a Query editor tab in that
-tab's own server session (query-editor skill). `myflames sql` uses the same
-planner, write gate and session engine from the CLI.
+tab's own server session (query-editor skill).
 
 - Process: one `mysql`/`mariadb` client per tab, stdin kept open, started by
   `EditorSession.start` with the connector's 0600 `--defaults-file`
@@ -6529,17 +6393,17 @@ strip and search text (`_row_info` / `rowInfo`) still add `Total:` only when it
 differs from self. Tests: `test_measurement_semantics.TestTreeTotalColumn`,
 `charts.mjs`, `parity.mjs`.
 
-`python3 -m myflames --type [flamegraph|bargraph|diagram|tree|workbench] explain.json > output.svg`
+The Plans place renders a plan file as flame graph, bar graph, diagram, tree and Visual Explain views from the same parser entry.
 
 `parser.parse_explain` refuses plans nested beyond `80` levels
-(`_PLAN_DEPTH_ERROR`, `ValueError`, exit 2), converts invalid field types
+(`_PLAN_DEPTH_ERROR`, `ValueError`), converts invalid field types
 (`TypeError`, `AttributeError`, `KeyError`) in `_normalize_mariadb` and
-`parse_node` into `ValueError` at the parser boundary, and rejects (ValueError, exit 2) a plan whose numeric fields
+`parse_node` into `ValueError` at the parser boundary, and rejects (ValueError) a plan whose numeric fields
 (`_PLAN_NUMBER_FIELDS`: `actual_*`, `estimated_*`, MariaDB `r_*`, `rows`, `loops`,
 `cost`, format-1 `rows_examined_per_scan`) hold anything but null or a finite
 number: measured counters up to 2^64, measured times up to 1e15 ms, estimates
 any finite value. The check runs before any arithmetic. `load_explain_json`
-uses text that parses as JSON unchanged; CLI decorations (a leading `EXPLAIN:`
+uses text that parses as JSON unchanged; client output decorations (a leading `EXPLAIN:`
 label before the JSON, table borders, the column header) are stripped only
 otherwise. MariaDB 10.7 and earlier (10.6 in practice) write the members of a
 join as repeated `"table"` (or `"block-nl-join"`, ...) keys in one object
@@ -6578,8 +6442,8 @@ ran (null rows and loops) (Python and `charts/bargraph.ts`, `charts/tree.ts`).
   LIMIT/OFFSET on the unit is applied when sending (`select_union_direct`)
   and not shown, and table members count rows before their WHERE.
 - Engine: `parse_explain` sets `root["engine"]` (a query_block plan with
-  MySQL format-1 keys is MySQL); the CLI uses a capture's recorded engine
-  and server version first (`cli._plan_engine`), never the envelope.
+  MySQL format-1 keys is MySQL); a capture's recorded engine
+  and server version win over the envelope.
 - Sidecar `plan_summary` (1.4): `rows_examined_estimate` sums rows times loops
   over leaf operators; `total_time_ms`, `rows_sent` and
   `rows_examined_estimate` are null when the plan does not carry them (the
@@ -6635,9 +6499,7 @@ ran (null rows and loops) (Python and `charts/bargraph.ts`, `charts/tree.ts`).
   attribute helpers build on it. Flame tooltips are enhanced by
   `parser.enhance_flame_titles`, one exact operator lookup per frame
   (`data-node-id`, else `data-label`).
-Root rendering uses the shared connection flags and `--profile` resolution. `-e/--execute` enables live mode with 127.0.0.1:3306 defaults; supplying connection flags without SQL exits 2. Explicit flags override profile fields and a saved password is resolved normally. The existing single-SELECT validation and read-only transaction guard apply before execution. Root, capture and the server runners in `workspace_cli.py` preserve `--ssl-cert`, `--ssl-key` and `--mysql-binary` through `_connection_options`; capture adds those CLI-only paths to `LiveJob.options` without changing its JSON schema.
-
-An unreadable `--query-file` and a failed explicit `--sidecar PATH` exit 2. Automatically derived sidecars and lesson bundles remain best-effort. `guide [-o PATH] [-q]` parses its arguments and rejects unsupported flags. `teach LESSON` and `teach --index` / `--catalog` use `_write_output` for stdout/file routing, quiet status and exit 2 on write failures.
+Live capture (`/api/live/start` through `live.LiveJob`, and the in-session plan of an editor tab) runs a single SELECT validated by `live.bind_query` and, for `analyze`, sends the EXPLAIN ANALYZE (MariaDB `ANALYZE`) inside `SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY; ... ROLLBACK` in one client session, the client stopping at the first error so the query never runs outside the transaction; the transaction refuses writes to ordinary tables, not changes to existing temporary tables, GET_LOCK or variables set inside a stored function. Connection options come from the request's `connection` payload (`live.connection_options`); `LiveJob.options` keeps them without changing the capture-1.0 JSON schema.
 
 ### Plan Stats and shared-plan literal hiding
 
@@ -9652,9 +9514,6 @@ camelCase spelling. Upgrade checks pass `--no-wizard` and `--py` with the
 command-line integration arguments:
 `mysqlsh --no-wizard --py -- util check-for-server-upgrade --target-version=... --output-format=JSON`.
 
-`import-shell --list` honors `-o/--output` and `-q`, as does `advise --list-rules` (text or JSON).
-
-`python3 -m myflames import-shell BUNDLE.zip [--list] [--query N]` converts a `collectSlowQueryDiagnostics()` zip (`myflames/shell_import.py`) to capture-1.0; `cli._read_plan_source` makes every plan-reading command accept the zip. The Shell plugin lives in `contrib/mysqlsh-plugin/` (tests: `test/test_mysqlsh_plugin.py`).
 ### Privilege catalogs and adding scopes
 
 Account read responses include `privilege_catalog[level]` entries with `name`,
@@ -12091,77 +11950,32 @@ continue from it), plus per-lesson checks such as the LRU hit counts at
 `optimizer_prune_level=0` and the hypergraph steps, and Filesort's MariaDB
 radix path; add a new lesson to that loop.
 
-### Command line deprecation
+### Command line removed (3.7.0)
 
-Since 2026-11-06 the Python command line (`myflames <command>`, `python3 -m myflames`) is deprecated: myflames focuses on the desktop app, and new features, subcommands and flags go in the workspace only. The CLI keeps every command, flag, output format and exit code, gets fixes only, and is removed in a future major release announced in the CHANGELOG first.
+3.7.0 removes everything from before the desktop app: the `myflames <command>`
+and `python3 -m myflames <command>` commands (root rendering, `capture`,
+`explore`, the plan commands, the server commands, `profiles`, `accounts`,
+`audit`, `schema`, `config`, `dump`, `restore`, `clone`, `sql`, `teach` and
+the rest), the `myflames-mcp` MCP server and its tools, the PyPI package and
+its extras, and the MySQL Shell plugin (`contrib/mysqlsh-plugin/`). The
+features they drove live in the desktop workspace: the same modules, JSON
+schemas and write-safety rules, behind the `/api` endpoints and the places of
+the app. User documentation (README, the handbook in `docs/handbook/` and the
+website) describes the desktop app only; this reference keeps no command-line
+or MCP contracts.
 
-- `cli.main` writes one line to stderr before any command runs (`cli.CLI_DEPRECATION`): it names the desktop app, its download page and the opt-out. Stdout, `-o` files and exit codes are untouched, so `--json`, digests and CI gates parse as before.
-- Not shown for `ui` (the desktop app runs `myflames-backend ui --no-browser` as its backend, and `ui` keeps its own browser-launch notice), with `-q`, `-qq`, `--quiet` or an abbreviation (`--qui`, `--quie`) before `--`, consistent with the other deprecation warnings, or with `MYFLAMES_NO_DEPRECATION_WARNING=1`.
-- `myflames-mcp` is deprecated the same way: every tool keeps working and none are added. `mcp_server.main` writes `mcp_server.MCP_DEPRECATION` to stderr before it imports the SDK (stdout carries the MCP protocol), so a missing SDK still shows it first; `MYFLAMES_NO_DEPRECATION_WARNING=1` hides it. Its server tools read the CLI's saved profiles (`~/.myflames`), never the desktop app's. Tests: `test/test_mcp_server.py` (`test_main_prints_the_deprecation_on_stderr_only`, `test_deprecation_is_shown_before_a_missing_sdk_error`).
-- User documentation carries no CLI or MCP material: the README keeps one sentence saying both are deprecated, and the handbook (`docs/handbook/`, rendered by the website) and the website describe the desktop app only. CLI and MCP contracts stay in this reference for fixes.
-- Tests: `test/test_cli_contract.py` (`CliDeprecationTests`).
-
-### JSON and expected failures
-
-An unavailable error log or cluster report is an exception: the read completed with an `available: false` result, so `error-log --json` and `cluster --json` write that envelope to stdout or `-o` even with exit 2. Connection and setup failures still emit nothing. See [Error log](#error-log) and [Cluster](#cluster-galera-percona-xtradb-cluster-innodb-cluster).
-
-`--json` selects the result format. Expected failures before a result exists
-(bad input, missing files, connection setup failures) exit 2 with a diagnostic
-on stderr and empty stdout, including under `--quiet`. They emit no JSON error
-object and leave the `-o` destination untouched. Plan commands and workspace
-server commands share `cli._fail` for these failures; argparse usage errors
-also exit 2 on stderr. Scripts must check the exit code before parsing a result.
-A failed write to standard output (a closed pipe, a full disk) also exits 2
-with a stderr diagnostic and no traceback (`cli._write_output`).
-
-An unsent server-write refusal or decline also exits 2 with empty stdout and
-an untouched output file, including with `--json`. Once an operation sent
-statements, it retains its result schema for failures and partial results. A
-loop that loses its connection after starting retains its final snapshot
-(exit 2). Live loop events go to stderr; completed loop text and JSON use the
-same stdout/file writer.
-
-### `--quiet` / `-q`
-
-Uniform across root rendering, `capture`, `explore`, `teach`, `guide`, plan analysis and server commands: suppresses incidental stderr diagnostics (file/status announcements, tokenizer notes and deprecation warnings); stdout data and the exit code are untouched. Errors and required confirmations remain visible. Deprecated-alias warnings use the parsed quiet flag, including grouped `-qq` and accepted long-option abbreviations such as `--qui`. Registered via `_add_quiet_flag` and routed through `_write_output(..., quiet=...)` in `cli.py`.
-
-Server text on a terminal: `capture` and the server commands write text and JSON
-through `workspace_cli._emit_text`, which applies `connector.terminal_text`, as
-do their stderr notes, `--fail-on` lines and errors (`_fail`), table cells
-(`_table`, `_compact`), the `locks --kill` confirmation, and the live-connection
-errors in `cli.py`. C0 controls except newline and tab, DEL and C1 controls print
-as `\uXXXX`, so another session's SQL cannot move the cursor, rewrite a prompt
-or set the clipboard (OSC 52). JSON keeps its values: `json.dumps` already
-escapes C0, and the C1/DEL escapes are JSON escapes for the same characters.
-Use `terminal_text` for any new plain-text output of server strings.
-### MCP server
-
-- **MCP server** (agent tools, deprecated with the CLI: see [Command line deprecation](#command-line-deprecation); no new tools): `myflames-mcp` (constrained to `mcp>=1.2,<2` for the verified `mcp.server.fastmcp.FastMCP` API). MCP 2.x is not supported by this transport. Import failures report the installed SDK version (or not installed; unknown when version metadata is unavailable) and the original import error. Tool imports stay lazy and the core needs no SDK. Exposes `analyze_plan`, `digest_plan`, `compare_plans`, `explain_optimizer_switch`, `explain_query` (one SELECT only, checked by `live.bind_query` before any connection; `MySQLConnection.explain_analyze` sends `SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY;`, the EXPLAIN ANALYZE (MariaDB `ANALYZE`) and `ROLLBACK` in one client session like capture, the client stopping at the first error so the query never runs outside the transaction; the transaction refuses writes to ordinary tables, not changes to existing temporary tables, GET_LOCK or variables set inside a stored function). Tool logic in `myflames/mcp_server.py` is stdlib + tested; only the transport needs the extra. Register: `claude mcp add myflames -- myflames-mcp`. `analyze_plan` defaults to `detail="core"` (token-cheap decision-grade sidecar); `detail="full"` restores the complete record (adds `collected`/`query`/`teach_hooks`). The `detail` gate lives on `build_sidecar` in `output_sidecar.py` (single source of truth, shared with the CLI `--sidecar` path, which stays `full`); the digest path (`digest_plan_tool`) also stays `full`.
-
-`analyze_plan_tool` and `digest_plan_tool` accept raw EXPLAIN JSON and `capture-1.0` JSON text. Captures use the same `live.normalize_capture` validator as the CLI, then the bounded `plan_input._plan` reader; missing or invalid raw plans raise `ValueError`. Raw-plan engine identity comes from the parsed plan, including query-plan envelopes. Captures retain their recorded engine and server version and feed schema, table statistics, variables and freshness evidence into the same advisor path as CLI digest/check/advise; both MCP plan tools preserve those findings.
-
-The additional server tools are read-only. Each requires `profile: str` (a saved workspace profile name or ID), with `detail="core"` for compact text or `detail="full"` for the complete module JSON dictionary. `_server_read` uses `workspace_cli._resolve_connection` and `live.connection_options`, so the profile supplies host, user, database, TLS settings and any remembered password. There are no password, arbitrary-SQL, endpoint-override, or write arguments. Missing profiles or unavailable saved credentials fail through the normal profile/secret-store diagnostics. Saved passwords are redacted from both returned projections and errors.
-
-| MCP tool | Module reader / full schema | Additional arguments |
-| --- | --- | --- |
-| `server_report` | `report.analysis_report` / `report-1.0` | `interval=5` (integer 2–60), `schemas=None` (list of schema names); the existing large-schema gate remains enabled. |
-| `top_statements` | `discover.top_report` / `top-1.0` | `limit=20` (1–200), `schema=None`, `order="total"` (`total`, `avg`, `examined`, `count`, `full_join`, `scan`, `no_index`), `table=None` (qualified `schema.table`). |
-| `sessions` | `sessions.sessions_report` / `sessions-1.0` | `active_only=True`, `min_seconds=0` (finite, nonnegative), `limit=1000` (1–10000). |
-| `locks_report` | `locks.lock_report` / `locks-1.1` | `limit=500` (1–5000), `waits_only=False`, `deadlock_only=False`; the scope flags are mutually exclusive. |
-| `health_sample` | `health.health_report` / `health-1.0` | `interval=5` (integer 1–60). |
-| `innodb_status` | `innodb_status.innodb_report` / `innodb-1.0` | None; raw status text stays disabled, matching the module default. |
-| `my_privileges` | `privileges.read_privileges` / `privileges-1.0` | None; includes the existing `can()` decisions, never an account mutation. |
-| `replication_status` | `replication.read_status` / `replication-1.0` | None; no skip/start/stop arguments. |
-| `cluster_status` | `cluster.read_status` / `cluster-1.0` | None; never changes membership or settings. |
-| `readyset_status` | `readyset.read_status` / `readyset-1.0` | None; read-only status, caches, tables, allowlists, telemetry and topology; never runs cache DDL or `ALTER READYSET`. |
-
-Core projections reuse `report.format_digest` and the compact text formatters in Sessions, Locks, Health, InnoDB, Replication, Cluster and Readyset. Statements retain normalized SQL, counters, coverage, and table-match caveats while omitting sample literals; Privileges retains credential-stripped grants, session scope, roles and grouped decision states. Reports can exceed 500 tokens: their size follows the observations and findings, without a fixed truncation cap. Full preserves the module's schema and evidence (including suggested SQL as data).
-
-`_ReadConnection` checks every submitted statement, allowing only SELECT/SHOW. `_read_sql` also requires `dbops.classify(...)["kind"] == "read"`, so a SELECT prefix cannot admit file writes, variable assignments, locking reads, named locks or unknown function effects. Native readers that require server facts obtain the connector's version and are classified again with that engine/version; an unknown or unsupported version refuses. The fixed privilege identity query substitutes NULL for CURRENT_ROLE on MySQL 5.7, where that name could resolve to a stored function. Every adapted query passes the same classifier before transport. It uses `dbops.split_statements` under both backslash readings to recognize the client's DELIMITER framing, then checks every server statement inside each packet, including executable comments. This accepts Replication's identity-bound evidence packets without allowing a write to hide after a SELECT in the same packet. Uncertain boundaries, client commands and statements other than SELECT/SHOW refuse before transport. The Sessions and InnoDB readers normally prefix transaction-age queries with `SET SESSION time_zone = 'SYSTEM'`; this adapter removes those exact module-owned prefixes and converts `NOW()` with `CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', 'SYSTEM')` inside the SELECT instead. It rejects any other SET or non-read statement before sending it. The existing five MCP tools are unchanged, including `explain_query`, which executes a query through EXPLAIN ANALYZE.
-
-Tests: `HOME=$(mktemp -d) MYFLAMES_SECRET_BACKEND=vault python3 -m unittest discover -s test -p 'test_mcp_server.py' -v`. Replays and module-test fakes cover MySQL and MariaDB, both detail projections, attribution orders, registered tool identities, all submitted SQL, the no-SET adapter, argument validation and password redaction. The transport extra is not required for those tests.
-
-The workspace wraps non-Visual Explain SVGs in a focusable `.chart-scroll` region. Below 650 px, it preserves the 1200-unit canvas width and scrolls within the view instead of shrinking text. Desktop layout and renderer semantics are unchanged. `browser.mjs` verifies readable scale, scroll range and no page overflow at 390 and 320 pixels.
+What remains is `myflames/backend.py`, the backend the desktop app starts
+(`myflames-backend ui --port 0 --no-browser`; in development
+`python3 -m myflames ui --port 0 --no-browser`). It accepts `ui` (the local
+server), `--version`, and the two internal worker modes
+(`__myflames_ssh_watchdog` for one SSH tunnel's watchdog and
+`__myflames_regex_worker` for the ProxySQL regex worker, dispatched before
+anything else). Anything else prints one line to stderr ("myflames has no
+command line any more; use the myflames desktop app.") and exits 2. SIGTERM
+and SIGHUP end the backend like `sys.exit` (status 128 + signal) so `finally`
+blocks and atexit handlers close SSH tunnels and remove temporary files, and
+redirected standard streams are reconfigured to UTF-8. The desktop app
+bundles Python 3.14, the only supported Python; the package is stdlib only.
 
 ### Test runner and CI
 
