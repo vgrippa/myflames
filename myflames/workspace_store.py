@@ -3134,8 +3134,10 @@ def _redact_audit_fields(statements, target, verified, policy, message, after,
     Raw fields identify secret rows even when a JSON column is truncated.
     Only variable operations get value-based redaction; other rows mentioning
     inventory names still get the shared SQL/diagnostic text redaction.
-    ``always`` (the at-rest scrub) applies the text redaction to every row:
-    copies stored before a redactor fix name no inventory variable at all.
+    ``always`` (the at-rest scrub) applies the text redaction to the
+    statements of every row: copies stored before a redactor fix name no
+    inventory variable at all. Other columns of a row that names no secret
+    keep their bytes (a value that merely looks like a credential clause).
     """
     from .dbops import redact, sensitive
     from .variables import OPERATIONS, _SensitiveAudit
@@ -3160,9 +3162,13 @@ def _redact_audit_fields(statements, target, verified, policy, message, after,
             secret_target = True
     if not candidate and not always:
         return fields
+    statements_only = always and not candidate
 
     clean = []
     for column, value in zip(_AUDIT_DETAIL_COLUMNS, fields):
+        if statements_only and column != 'statements':
+            clean.append(value)
+            continue
         # The wrapper is valid JSON, but its preview has lost the structure
         # needed by _safe to distinguish secret values from harmless metadata.
         truncated = (column in ('target', 'verified', 'after') and isinstance(value, dict)
