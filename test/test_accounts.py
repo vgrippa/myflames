@@ -1624,6 +1624,34 @@ class AccountsTest(unittest.TestCase):
                 self.assertNotIn("Nothing was sent", result['message'])
                 self.assertEqual(self.store.audit_records()[-1]['status'], 'unknown')
 
+    def test_grouped_packet_server_error_at_3000_and_up_names_the_error(self):
+        # ST3 variant: in a grouped packet only 2000 to 2999 are client
+        # errors; a server error of 3000 or above keeps the outcome unknown
+        # but the message names the server error, not "connection lost".
+        packet_failed = 'The packet failed before its completed statements could be identified'
+        cases = ((3630, packet_failed + ' (ERROR 3630).'),
+                 (3615, packet_failed + ' (ERROR 3615).'),
+                 (1396, packet_failed + ' (ERROR 1396).'),
+                 (2013, 'The client stopped before the outcome was known (connection lost).'))
+        for code, expected in cases:
+            with self.subTest(code=code):
+                self.conn = FakeConn()
+                plan = self.plan('password', password="pa\\'ss")
+
+                def failing(script, extra_flags=None, timeout=None):
+                    packets = guarded_packets(script)
+                    self.assertGreater(len(dbops.split_statements(packets[-1][1])), 1,
+                                       'the failing packet must be a group for guarded_group')
+                    error = ConnectorError('mysql client exited 1: ERROR %d (42000) at line %d: refused'
+                                           % (code, packets[-1][2]))
+                    raise acknowledged_error(error, script)
+                self.conn.run_stdin = failing
+                result = self.apply(plan)
+                self.assertEqual(result['status'], 'unknown', result)
+                self.assertEqual(result['sent'], [])
+                self.assertIn(expected, result['message'])
+                self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
+
     def test_probe_row_is_stripped_without_hiding_random_password_row(self):
         self.conn = FakeConn('mysql', name='admin', host='localhost')
         plan = self.plan('password', random_password=True, current_password="cur\\'$$")

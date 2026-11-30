@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from _perf_replay import FakeFactory, ReplayConn, fixture  # noqa: E402
 from _reviewed_replay import ReplayConn, recorded_body
 from myflames import dbops, variables as V  # noqa: E402
-from _reviewed_replay import evidence_options
+from _reviewed_replay import acknowledged_error, evidence_options
 
 TAG = V.TAG
 
@@ -806,6 +806,47 @@ class TestApply(unittest.TestCase):
         self.assertIn('SYSTEM_VARIABLES_ADMIN', result['message'])
         self.assertIs(_plan['privileges']['allowed'], False, 'the hint saw the missing privilege first')
         self.assertNotIn('hunter2', json.dumps(self.records()))
+
+    def test_server_errors_at_3000_and_up_become_statuses(self):
+        # ST3: only 2000 to 2999 are client errors (reviewed_writes.client_error);
+        # a server error of 3000 or above maps to a status, never raises.
+        from myflames.connector import ConnectorError
+        cases = ((3630, 'denied'), (3615, 'refused_by_server'))
+        for code, status in cases:
+            with self.subTest(code=code):
+                conn, plan, data = plan_from('mysql-8.4', 'global')
+
+                def failing(script, extra_flags=None, timeout=None):
+                    error = ConnectorError('mysql client exited 1: ERROR %d (42000) at line 2: server message' % code)
+                    raise acknowledged_error(error, script)
+                conn.run_write = failing
+                result = V.apply_change(conn, plan, plan['expect'], confirmed=True,
+                                        audit=self.audit(data['args']['mode']))
+                json.dumps(result, allow_nan=False)
+                self.assertEqual(result['status'], status)
+                self.assertEqual(result['sent'], [plan['statement']])
+                self.assertIn('ERROR %d' % code, result['message'])
+                self.assertNotIn('at line', result['message'])
+                record = self.records()[0]
+                self.assertEqual((record['status'], record['outcome']), ('error', status))
+                self.assertEqual(record['error_code'], code)
+
+    def test_client_errors_still_raise_unknown_or_error(self):
+        # The 2000 to 2999 client range keeps the old branch: no server answer
+        # to map, so apply_change raises and the audit row says error/unknown.
+        from myflames.connector import ConnectorError
+        conn, plan, data = plan_from('mysql-8.4', 'global')
+
+        def lost(script, extra_flags=None, timeout=None):
+            error = ConnectorError('mysql client exited 1: ERROR 2013 (HY000) at line 2: '
+                                   'Lost connection to server during query')
+            raise acknowledged_error(error, script)
+        conn.run_write = lost
+        with self.assertRaises(ValueError) as cm:
+            V.apply_change(conn, plan, plan['expect'], confirmed=True, audit=self.audit(data['args']['mode']))
+        self.assertIn('the outcome is unknown', str(cm.exception))
+        record = self.records()[0]
+        self.assertEqual((record['status'], record['outcome']), ('unknown', 'timeout'))
 
     def test_value_changed_since_the_plan_sends_nothing(self):
         conn, _plan, result = self.apply('mysql-8.4', 'changed')

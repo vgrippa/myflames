@@ -36,7 +36,7 @@ import string
 import time
 import uuid
 
-from . import dbops, privileges
+from . import dbops, privileges, reviewed_writes
 from .connection_groups import ProfileReadError
 from .connector import ConnectorError, MySQLConnection, unescape_mysql
 from .perf_common import Reader, conn_identity, literal, system_schemas
@@ -1629,7 +1629,7 @@ def _safe_error(exc, passwords):
     text = str(exc)
     code = dbops.error_code(text)
     if dbops.may_have_run(exc):
-        if getattr(exc, 'guarded_group', False) and code is not None and code < 2000:
+        if getattr(exc, 'guarded_group', False) and code is not None and not reviewed_writes.client_error(code):
             return code, 'The packet failed before its completed statements could be identified (ERROR %s).' % code
         return code, 'The client stopped before the outcome was known (%s).' % (
             'time limit' if 'timed out' in text else 'connection lost')

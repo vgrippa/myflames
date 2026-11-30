@@ -109,7 +109,7 @@ from decimal import Decimal, DecimalException, localcontext
 from . import dbops, mysql_sysvars
 from .connector import ConnectorError, MySQLConnection, unescape_mysql
 from .perf_common import _bytes_text, _number, _version_tuple, connection_codebase, literal, reason
-from .reviewed_writes import same_reviewed_value
+from .reviewed_writes import client_error, same_reviewed_value
 from .server_info import percona_variable, product_identity, server_label, villagesql_variable
 
 _unescape = unescape_mysql
@@ -2029,8 +2029,10 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         exc = dbops.redact_target_error(dbops.shift_guard_error(exc, packet_lines),
                                        getattr(conn, "password", None) or getattr(audit, "password", None))
         code = dbops.error_code(str(exc))
-        if code is None or code >= 2000 or dbops.may_have_run(exc):
-            # A client error (connection refused or lost, a time limit): no server answer to map.
+        if code is None or client_error(code) or dbops.may_have_run(exc):
+            # A client error (2000 to 2999: connection refused or lost, a time
+            # limit): no server answer to map. Server errors at 3000 and up
+            # still map to a status through error_status.
             unknown = dbops.may_have_run(exc)
             message = "Could not change %s: %s.%s" % (name, reason(exc), " The statement may have reached the "
                                                       "server, so the outcome is unknown; read the variable again."
