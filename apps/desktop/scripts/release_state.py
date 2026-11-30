@@ -184,8 +184,9 @@ def build_manifest(root, before, freeze):
     """Publish provenance only after a successful build of unchanged inputs.
 
     freeze is the sorted pip freeze of the build venv: requirements-build.txt
-    pins only the direct dependencies, so the manifest records the resolved set
-    and check_manifest refuses a backend built from anything else.
+    pins and hashes the full dependency closure, so the manifest records what
+    actually resolved and check_manifest refuses a backend built from anything
+    else.
     """
     root = Path(root)
     desktop = root / 'apps' / 'desktop'
@@ -238,9 +239,48 @@ def freeze_digest(lines):
     return digest.hexdigest()
 
 
+def requirement_lines(path):
+    """Logical requirement lines: continuations joined, comments and blanks dropped."""
+    logical, pending = [], ''
+    with open(str(path), 'r', encoding='utf-8') as handle:
+        for raw in handle:
+            line = pending + raw.strip()
+            if line.endswith('\\'):
+                pending = line[:-1].rstrip() + ' '
+                continue
+            pending = ''
+            if line and not line.startswith('#'):
+                logical.append(line)
+    if pending.strip():
+        logical.append(pending.strip())
+    return logical
+
+
+def check_hashed_requirements(path):
+    """Refuse an installable line that is not pinned with == and sha256-hashed.
+
+    pip enforces hashes only with --require-hashes; this catches a hand-edited
+    requirements file at provisioning time instead of at pip's error, and
+    --require-hashes then binds every transitive package to these digests.
+    """
+    problems = []
+    for line in requirement_lines(path):
+        name = re.split(r'[\s;=]', line, 1)[0]
+        if '==' not in line:
+            problems.append('{} is not pinned with =='.format(name))
+        if '--hash=sha256:' not in line:
+            problems.append('{} has no --hash=sha256'.format(name))
+    if not requirement_lines(path):
+        problems.append('no requirements at all')
+    if problems:
+        raise ValueError('{} must pin every package with == and --hash=sha256 ({}); regenerate it with '
+                         'scripts/resolve_build_requirements.py'.format(path, '; '.join(problems)))
+
+
 def provision_venv(root, venv):
     venv = Path(venv).absolute()
     requirements = Path(root) / 'apps' / 'desktop' / 'requirements-build.txt'
+    check_hashed_requirements(requirements)
     key = venv_key(sys.version.split()[0], requirements)
     stamp = venv / '.myflames-build-key.json'
     python = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
@@ -262,7 +302,7 @@ def provision_venv(root, venv):
         shutil.rmtree(str(venv))
     venv.parent.mkdir(parents=True, exist_ok=True)
     run_command([sys.executable, '-m', 'venv', str(venv)], 'creating the build venv')
-    run_command([str(python), '-m', 'pip', 'install', '-r', str(requirements)],
+    run_command([str(python), '-m', 'pip', 'install', '--require-hashes', '-r', str(requirements)],
                 'installing the pinned build requirements')
     write_json(stamp, key)
 

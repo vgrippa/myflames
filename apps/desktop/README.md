@@ -199,7 +199,7 @@ Apple Silicon build was verified with Python 3.14). From the repository root:
 
 ```sh
 python3 -m venv local/desktop-build-venv
-local/desktop-build-venv/bin/python -m pip install -r apps/desktop/requirements-build.txt
+local/desktop-build-venv/bin/python -m pip install --require-hashes -r apps/desktop/requirements-build.txt
 npm --prefix apps/workspace run build
 local/desktop-build-venv/bin/python apps/desktop/scripts/build-backend.py
 CSC_IDENTITY_AUTO_DISCOVERY=false npm --prefix apps/desktop run package:mac
@@ -375,7 +375,7 @@ run from the repository root in Git Bash:
 
 ```sh
 python -m venv local/desktop-build-venv
-local/desktop-build-venv/Scripts/python.exe -m pip install -r apps/desktop/requirements-build.txt
+local/desktop-build-venv/Scripts/python.exe -m pip install --require-hashes -r apps/desktop/requirements-build.txt
 npm --prefix apps/workspace ci
 npm --prefix apps/workspace run build
 local/desktop-build-venv/Scripts/python.exe apps/desktop/scripts/build-backend.py

@@ -210,6 +210,31 @@ elif mode == 'python3' and len(args) > 1 and args[1] == 'run':
             with self.subTest(workflow=name):
                 self.assertRegex(build, r'(?m)^\s+NODE_ENV=production npm run build:ui$')
 
+    def test_build_requirements_file_is_fully_pinned_and_hashed(self):
+        requirements = release.requirement_lines(ROOT / 'apps' / 'desktop' / 'requirements-build.txt')
+        self.assertTrue(requirements)
+        for line in requirements:
+            with self.subTest(line=line):
+                self.assertIn('==', line, 'every build requirement must be pinned')
+                self.assertIn('--hash=sha256:', line, 'every build requirement must be sha256-hashed')
+
+    def test_workflows_install_build_requirements_with_hashes(self):
+        for name in ('macos-desktop.yml', 'windows-desktop.yml'):
+            workflow = (ROOT / '.github' / 'workflows' / name).read_text(encoding='utf-8')
+            installs = re.findall(r'(?m)^\s*\S+ -m pip install[^\n]*requirements-build\.txt[^\n]*$', workflow)
+            with self.subTest(workflow=name):
+                self.assertTrue(installs, 'the workflow must install the pinned build requirements')
+                for line in installs:
+                    self.assertIn('--require-hashes', line, line)
+
+    def test_python_build_steps_drop_signing_credentials(self):
+        script = (SCRIPTS / 'release-mac.sh').read_text(encoding='utf-8')
+        self.assertRegex(script, r'(?m)^  without_signing_credentials "\$build_python" '
+                                 r'scripts/release_state\.py venv --root "\$root" '
+                                 r'--venv "\$MYFLAMES_DESKTOP_BUILD_VENV"$')
+        self.assertRegex(script, r"(?m)^  without_signing_credentials python3 scripts/release_state\.py run "
+                                 r"--label 'building the backend' -- \\$")
+
 class ReleaseStateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT))
@@ -608,7 +633,7 @@ class ReleaseStateTest(unittest.TestCase):
         desktop = self.root / 'apps' / 'desktop'
         desktop.mkdir(parents=True)
         requirements = desktop / 'requirements-build.txt'
-        requirements.write_bytes(b'pinned')
+        requirements.write_bytes(b'PyInstaller==6.22.3 --hash=sha256:' + b'a' * 64 + b'\n')
         venv = self.root / 'build-venv'
         python = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
         calls = []
@@ -623,19 +648,40 @@ class ReleaseStateTest(unittest.TestCase):
         with mock.patch.object(release, 'run_command', side_effect=fake_run):
             release.provision_venv(self.root, venv)
             self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][1:4], ['-m', 'pip', 'install'])
+            self.assertIn('--require-hashes', calls[1])
             current = ('%d.%d\n' % sys.version_info[:2]).encode('ascii')
             with mock.patch.object(release.subprocess, 'check_output', return_value=current):
                 release.provision_venv(self.root, venv)
             self.assertEqual(len(calls), 2, 'valid venv must not reinstall')
-            requirements.write_bytes(b'changed pin')
+            requirements.write_bytes(b'PyInstaller==6.22.3 --hash=sha256:' + b'b' * 64 + b'\n')
             release.provision_venv(self.root, venv)
             self.assertEqual(len(calls), 4, 'stale stamp must recreate and reinstall')
+            self.assertIn('--require-hashes', calls[-1])
             self.assertEqual(calls[-1][-1], str(requirements))
+
+    def test_venv_refuses_unpinned_or_unhashed_requirements(self):
+        desktop = self.root / 'apps' / 'desktop'
+        desktop.mkdir(parents=True)
+        requirements = desktop / 'requirements-build.txt'
+        for content, message in (
+                (b'PyInstaller==6.22.3\n', 'no --hash=sha256'),
+                (b'PyInstaller>=6 --hash=sha256:' + b'a' * 64 + b'\n', 'not pinned with =='),
+                (b'# only a comment\n', 'no requirements at all'),
+                (b'altgraph==0.17.5 --hash=sha256:' + b'a' * 64 + b'\nPyInstaller==6.22.3\n', 'no --hash=sha256')):
+            with self.subTest(content=content):
+                requirements.write_bytes(content)
+                calls = []
+                with mock.patch.object(release, 'run_command',
+                                       side_effect=lambda command, label: calls.append(command)):
+                    with self.assertRaisesRegex(ValueError, message):
+                        release.provision_venv(self.root, self.root / 'build-venv')
+                self.assertEqual(calls, [], 'provisioning must refuse before creating the venv')
 
     def test_venv_override_cannot_delete_an_unrelated_folder(self):
         desktop = self.root / 'apps' / 'desktop'
         desktop.mkdir(parents=True)
-        (desktop / 'requirements-build.txt').write_bytes(b'pinned')
+        (desktop / 'requirements-build.txt').write_bytes(b'PyInstaller==6.22.3 --hash=sha256:' + b'a' * 64 + b'\n')
         venv = self.root / 'important'
         venv.mkdir()
         (venv / 'keep').write_bytes(b'keep')

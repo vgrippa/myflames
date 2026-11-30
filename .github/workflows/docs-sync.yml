@@ -13,7 +13,9 @@ name: Docs and release sync
 #   become docs/release-notes/VERSION.md (scripts/release_notes.py), and the
 #   release must carry
 #   the DMG, the macOS update zip and the Windows installer, each with its
-#   .sha256, the DMG uploaded before the zip (scripts/check_release_assets.py).
+#   .sha256, the DMG uploaded before the zip, plus windows-install-evidence.json
+#   whose commit is the tag commit and whose sha256 is the attached installer's
+#   digest (scripts/check_release_assets.py).
 
 on:
   pull_request:
@@ -147,4 +149,14 @@ jobs:
         if: ${{ !cancelled() && env.VERSION != '' }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
-          python3 scripts/check_release_assets.py "$VERSION" "$RUNNER_TEMP/release.json"
+          # Releases from 3.7.0 carry the Windows install evidence; older tags
+          # have none, and the check skips it for them.
+          if python3 -c 'import sys; v=tuple(int(p) for p in sys.argv[1].split(".")[:3]); sys.exit(0 if v >= (3, 7, 0) else 1)' "$VERSION"; then
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              --pattern windows-install-evidence.json --dir "$RUNNER_TEMP/evidence"
+            python3 scripts/check_release_assets.py "$VERSION" "$RUNNER_TEMP/release.json" \
+              --evidence "$RUNNER_TEMP/evidence/windows-install-evidence.json" --commit "$commit"
+          else
+            python3 scripts/check_release_assets.py "$VERSION" "$RUNNER_TEMP/release.json"
+          fi

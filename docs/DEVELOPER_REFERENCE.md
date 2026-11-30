@@ -111,7 +111,8 @@ let the packaged settings smokes attach to Electron without downloading a browse
 All three npm steps run through `without_signing_credentials`, which removes
 the Apple and CSC signing variables, installer and Windows CSC credentials,
 `GH_TOKEN`, `GITHUB_TOKEN`, `NPM_TOKEN` and `NODE_AUTH_TOKEN` from their subprocess
-environment. The
+environment; the venv provisioning and backend build steps run through it too.
+The
 workspace install and build overrides are passed through `env` inside that
 call, so `PUPPETEER_SKIP_DOWNLOAD` and `NODE_ENV` apply only to their respective
 steps; later backend, packaging and smoke commands retain the caller's environment.
@@ -121,7 +122,14 @@ valid backend build manifest, it provisions the build venv
 with the Python version and the build-requirements digest and never a
 symlink; the interpreter is `MYFLAMES_DESKTOP_BUILD_PYTHON`, default
 `python3.14`) and builds the backend with `build-backend.py`, keeping a
-status line every 30 s while a step runs. A successful build publishes
+status line every 30 s while a step runs.
+`apps/desktop/requirements-build.txt` pins the full dependency closure of the
+PyInstaller pin with the sha256 of every wheel and sdist pip may download on
+the release platforms (macOS arm64 and Windows x64, CPython 3.14);
+`scripts/resolve_build_requirements.py` regenerates it from PyPI's JSON API
+after a pin bump, provisioning refuses a line without `==` and
+`--hash=sha256`, and every install (release-mac.sh and both desktop
+workflows) passes `--require-hashes`. A successful build publishes
 `build/backend/build-manifest.json` (the commit, the freshly built `ui_assets` and
 build-requirements digests, the backend hash, the Python license hash, the
 Python version and the resolved `pip freeze`), and the packager's
@@ -1355,7 +1363,11 @@ are the contracts of the tools that check them.
   problem and exits 1.
 - **Release files.** A release carries `myflames-X.Y.Z-macos-arm64.dmg` (new
   installs), `myflames-X.Y.Z-macos-arm64.zip` (the in-app update file) and
-  `myflames-X.Y.Z-windows-x64-setup.exe`, each with its `.sha256`. When
+  `myflames-X.Y.Z-windows-x64-setup.exe`, each with its `.sha256`, plus
+  `windows-install-evidence.json` from the tag commit's Windows desktop run:
+  its recorded commit must be the tag commit and its sha256 the attached
+  installer's digest, so the installer on the release is the one whose CI
+  install checks passed. When
   `apps/desktop/mysql-client.lock.json` pins a bundled client, the release
   also carries the unmodified source archive its `source.archive` names
   (`mysql-<version>.tar.gz`) and that file's `.sha256`, as NOTICE promises.
@@ -1365,13 +1377,18 @@ are the contracts of the tools that check them.
   (`app_update.match_asset_for_platform`), which must stay the DMG.
   `gh release create` uploads its files in parallel, so the zip and its
   `.sha256` go up with a separate `gh release upload` after the create ends.
-  `scripts/check_release_assets.py X.Y.Z RELEASE_JSON` (the
-  `gh api repos/vgrippa/myflames/releases/tags/vX.Y.Z` answer, or for a draft,
-  which has no tag yet, `gh release view vX.Y.Z --json assets`, whose node ids
-  it reads the number from `apiUrl` for; `-` reads stdin) checks the names,
-  including the pinned source archive, that every file finished uploading,
-  the id order, and that the first macOS
-  file in GitHub's list, by the 3.3.3 rule (`legacy_macos_choice`), is the DMG.
+  `scripts/check_release_assets.py X.Y.Z RELEASE_JSON --evidence
+  windows-install-evidence.json --commit TAG_COMMIT` (RELEASE_JSON is the
+  `gh api repos/vgrippa/myflames/releases/tags/vX.Y.Z` answer, which carries
+  each asset's `digest`; for a draft, which has no tag yet, select the draft
+  object from `gh api repos/vgrippa/myflames/releases`, reading asset numbers
+  from `apiUrl` when node ids stand in for them; `-` reads stdin) checks the
+  names,
+  including the pinned source archive and the evidence file, that every file
+  finished uploading,
+  the id order, that the first macOS
+  file in GitHub's list, by the 3.3.3 rule (`legacy_macos_choice`), is the DMG,
+  and that the evidence binds the attached installer to the tag commit's CI run.
 - **`.github/workflows/docs-sync.yml`** (`contents: read`; `contents: write`
   only in the release job). On a pull request to master (also when its labels
   change): a change under `apps/workspace/src/`, `apps/desktop/` (not
@@ -1394,7 +1411,9 @@ are the contracts of the tools that check them.
   `persist-credentials: false`. The job replaces the release notes with
   `release_notes.py`'s text when they differ (ignoring line endings and outer
   blank lines), fails when the workflow commit has no valid page for the
-  version, and runs `check_release_assets.py`.
+  version, and runs `check_release_assets.py`, downloading the release's
+  `windows-install-evidence.json` and resolving the tag commit so the attached
+  Windows installer is bound to its CI run.
 - **Website.** myflames.io is built from the separate `vgrippa/myflames-website`
   repository. Its `sync.yml` workflow (every 6 hours and on demand) checks this
   repository out at its latest release tag (the peeled commit of an annotated
