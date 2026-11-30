@@ -2,8 +2,8 @@
 
 This launcher opens the existing React/TypeScript workspace in Electron and
 starts its own Python backend. The workspace ships only as this macOS app; there
-is no browser version and `myflames ui` is deprecated (the launcher still uses it
-as the backend entry point). The Python CLI remains available for command-line use.
+is no browser version. The launcher starts the backend (`myflames/backend.py`,
+its `ui` mode) itself.
 
 The implementation and verification target is macOS on Apple Silicon. The
 `.app` bundles Electron, Python and the workspace, and opens directly from
@@ -18,7 +18,7 @@ and [Tanel Poder's SQL Plan FlameGraphs](https://tanelpoder.com/posts/visualizin
 
 ## Run
 
-Use Node.js 22.12 or newer and Python 3.7 or newer. Build the workspace first if
+Use Node.js 22.12 or newer and Python 3.14. Build the workspace first if
 its bundled assets are missing or stale:
 
 ```sh
@@ -36,8 +36,8 @@ path if needed. It must be an executable path, without extra arguments.
 
 Development data lives in the platform application data folder under
 `myflames-desktop-development`. The Python HOME and USERPROFILE are set to its
-`backend-home` subfolder. The desktop uses the vault backend and does not import
-the CLI's connections, passwords or workspace. `MYFLAMES_DESKTOP_DATA` can select
+`backend-home` subfolder. The desktop uses the vault backend and keeps its own
+connections, passwords and workspace. `MYFLAMES_DESKTOP_DATA` can select
 another directory. Paths resolving into the real `~/.myflames` are rejected,
 including symlink aliases. Do not share the desktop data directory between users.
 
@@ -52,7 +52,9 @@ exposes `window.myflamesDesktop.update` (`support()`, `prepare()` and
 and the main process answers only the workspace origin's top frame. Network requests stay on the
 owned loopback origin. External HTTPS links to the supported documentation,
 download and inspiration sites open in the normal browser. Other navigation,
-popups and permission requests are denied. Native Edit menu copy/paste remains
+popups and permission requests are denied, for every page the app creates, not
+only the workspace window (`web-contents-guard.cjs`). WebRTC and WebTransport,
+which the request filter cannot see, are turned off. Native Edit menu copy/paste remains
 available; clipboard permissions and additional desktop integrations need
 separate review before release.
 
@@ -215,7 +217,7 @@ Copy `apps/desktop/dist/mac-arm64/myflames.app` to your Applications folder and
 double-click it (Control-click and Open the first time, because the app is
 unsigned; or `xattr -dr com.apple.quarantine` on the copy). No terminal, Node.js
 or separately installed Python is required to run the bundle. Its data lives under `~/Library/Application Support/myflames-desktop`,
-separate from development data and the CLI workspace. Connections must be added
+separate from development data. Connections must be added
 there independently.
 
 The macOS configuration explicitly disables Developer ID signing and
@@ -391,7 +393,7 @@ installer is unsigned: SmartScreen says "Windows protected your PC" until you
 choose More info, then Run anyway. It installs for the current user without an
 administrator prompt, under `%LOCALAPPDATA%\Programs\myflames-desktop`, with Start menu
 and desktop shortcuts and an uninstaller in Settings > Apps. Its data lives in
-`%APPDATA%\myflames-desktop`, separate from the command-line workspace.
+`%APPDATA%\myflames-desktop`, separate from development data.
 
 Releases attach this installer and its `.sha256` from the workflow run of the release commit, as an unsigned preview. In-place updates stage that installer after checking it against the release's SHA-256; when the app quits, after the backend stopped, it runs the installer from the updates folder detached, without a shell (`<setup>.exe --updated /S`, silent, keeping the app's data, plus `--force-run` after **Restart to update** so the new version opens). Because the installer is unsigned, the update is trusted through HTTPS from GitHub's release hosts and the SHA-256 published in the same release; an Authenticode publisher check is to be added when Windows signing lands. Known gaps:
 

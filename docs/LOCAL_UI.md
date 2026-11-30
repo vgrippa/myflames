@@ -27,9 +27,9 @@ using the workspace. Press Ctrl+C to stop it. Python is the only runtime
 requirement; the frontend is bundled with the package.
 
 ```bash
-myflames ui --no-browser           # print the URL without opening a browser
-myflames ui --port 8765            # choose a fixed local port
-myflames ui --no-restore           # start clean once; the saved session is kept
+python3 -m myflames ui --no-browser           # print the URL without opening a browser
+python3 -m myflames ui --port 8765            # choose a fixed local port
+python3 -m myflames ui --no-restore           # start clean once; the saved session is kept
 ```
 
 The workspace autosaves and reopens where you left off: open plans, query tabs,
@@ -75,7 +75,7 @@ The sidebar separates where you go from what you have open:
 | **Tuning** | A place of its own (for MySQL and MariaDB; the command palette also finds "mysql tuning"): the tuning scorecard full width, without Server's list of views, and the **Full analysis** as its second tab. Links to the Full analysis open it there |
 | **File transfer** | A place of its own, after Tuning: saved **SSH connections** on the left and, for the one chosen, two panes side by side (**This computer** and the server) with the **Transfers** panel below, to move files over SSH/SFTP like FileZilla. It does not use the database connection in use. See [The File transfer place](#the-file-transfer-place) |
 | **Investigations** | Saved investigations: search, open, delete; an investigation saved by Health's **Capture when…** lists its **Evidence** (processlist, InnoDB status, locks) with Copy and Download. With none saved, the empty list is hidden. If plans are open, **Save N open plans as an investigation…** opens the notebook sheet; with no plans open, the empty state offers **Import plan** |
-| **Learn** | The lesson catalog and player (`myflames teach` on the command line) |
+| **Learn** | The lesson catalog and player |
 
 System follows the operating system light or dark appearance. Search (⌘K / Ctrl+K) offers `Theme: <name>` for every app-wide palette. Check chart labels,
 Compare highlights, tables, dialogs, and Audit status colors in each theme;
@@ -397,7 +397,7 @@ Full analysis yet.
 **Full analysis** (the second tab in the Tuning place) composes a report from
 Health, Waits, I/O, Parameters, InnoDB, Processlist, Instruments, server checks,
 Tables and Indexes on request. Error log and Locks are outside its coverage.
-It is the MySQLTuner-style checklist that `myflames report` prints, implemented
+It is a MySQLTuner-style checklist implemented
 with myflames' own modules. **Run full analysis** takes about 10 to 20 seconds and
 only reads. The view then shows one summary line, the server facts (version,
 host, uptime, when it was taken and how long it took, the databases, how many
@@ -569,8 +569,7 @@ edits survive a switch to another Server view. **Save snapshot…** in the Param
 toolbar reads the connection in use and keeps its global parameters on this
 computer, numbered per server address with an optional label ("Saved snapshot
 #3 · db1:3306"); **Manage snapshots** lists them and deletes one after a
-confirmation. The same comparison runs as `myflames config compare` and
-`myflames config snapshot`.
+confirmation.
 
 **Versions** is the third tab of Parameters and answers from the release
 catalogs shipped with myflames; nothing in it reads a server, so it has no
@@ -606,9 +605,7 @@ parameter that only some builds have (innodb_numa_interleave) is never shown
 as added or removed; its history says why in one line. One-line notes say when a Percona connection uses the MySQL
 catalog (variables Percona Server adds are not cataloged), when the connected
 server is newer than the catalog, and when the From release was skipped or is
-missing (naming the fallback used). The same answers run as `myflames config
-versions list`, `config versions compare FROM TO` and `config versions
-history NAME`.
+missing (naming the fallback used).
 
 **Topology** (a place of its own in the sidebar, right after Workload) reads a whole **Group connection** without
 background polling: **Map** (topology diagram and server, peer, link and cluster lists), **Members** (roles, states,
@@ -773,7 +770,7 @@ unreachable), a member is in transition (Donor/Desynced, Joiner, Joined,
 RECOVERING), or one more failure would stop the cluster; **Problem** without
 quorum or outside a Primary component, for a member in error, or when the
 member you are connected to is offline or in error. The same word reaches the
-sidebar, `myflames cluster` and its `--fail-on`.
+sidebar.
 
 The summary line names the cluster and its state. When something is wrong the
 findings come next, one line each (the state's shape and word, the title with
@@ -830,8 +827,7 @@ Cluster stays on screen greys the old report until **Refresh**, and a failed
 read keeps the last report greyed with the time it was read and one sentence
 saying why; either way its member is marked **Read here**, never **This
 connection**. Terms such as Primary component, flow control, failures
-tolerated, queues and the router ports explain themselves on hover. The command
-line twin is `myflames cluster` (it only reads).
+tolerated, queues and the router ports explain themselves on hover.
 
 #### Cluster changes
 
@@ -1819,7 +1815,7 @@ that matches the filters as CSV or JSON. **Kept 90 days** in the toolbar
 changes how long records stay (1 to 3,650 days; a shorter period deletes older
 records at once). With nothing recorded yet the screen says so ("No changes
 recorded yet. Every change myflames sends, refuses or you decline is listed
-here.") and **Export** waits for a record. From the command line: `myflames audit`.
+here.") and **Export** waits for a record.
 
 ## Inspect a plan
 
@@ -2007,7 +2003,7 @@ and MariaDB's radix sort for short sort keys, with each server's default
 sort_buffer_size, and Buffer pool warmup's dump rule follows MySQL (a share of
 the cached pages) or MariaDB (a share of the pool).
 
-Lesson pages and the standalone catalog (`myflames teach --index`, which
+Lesson pages and the standalone catalog (which
 includes a lesson filter) use the workspace's light and dark tokens
 (`prefers-color-scheme`, `data-theme` overrides, and `?theme=` / `?embedded=1`
 URL parameters), restyled controls, and semantic `--svg-*` drawing colors
@@ -2023,11 +2019,11 @@ lessons appear without maintaining a separate frontend list.
 ## Session and scope
 
 The workspace saves its session automatically to `~/.myflames/workspace.sqlite3`
-and restores it the next time you run `myflames ui`: open plans, query tabs, the
+and restores it the next time you run `python3 -m myflames ui`: open plans, query tabs, the
 current view, selections, and the Server view (sessions saved with the old
 Running queries tab open on Sessions). Choose **Start fresh** to clear it, turn off
 **Restore workspace on startup** in **Settings** to stop saving, or launch with
-`myflames ui --no-restore` to start clean once without deleting it. Save
+`python3 -m myflames ui --no-restore` to start clean once without deleting it. Save
 investigations to keep named copies in the library. Downloads are saved through your browser. Your session and
 saved investigations stay on this computer. Apart from your database servers,
 myflames contacts only official release pages when it checks for updates (at
@@ -2094,7 +2090,7 @@ an encrypted local file, never in the workspace database or the saved session.
 Each saved connection is Production (asks before every write, the default) or
 Development (asks only before risky writes), and can be read-only (refuses
 every write); every write attempt goes into a local audit trail
-(**Settings > Audit log**, or `myflames audit`). See
+(**Settings > Audit log**). See
 [Production, Development, Read-only](#production-development-read-only) and
 [Audit log](#audit-log).
 See the [query investigation guide](QUERY_WORKSPACE.md) for capture modes,
@@ -2126,7 +2122,7 @@ The same build also writes the chart runtime `myflames/assets/myflames-charts.js
 (sources in `apps/workspace/src/charts/`), which HTML reports and explore pages
 inline. That chart bundle stays tracked and must be committed with chart source
 changes; a Python test fails when it is older than its sources. `npm run dev`
-watches and rebuilds the app assets; run `myflames ui --no-browser` in another
+watches and rebuilds the app assets; run `python3 -m myflames ui --no-browser` in another
 terminal and reload the page after a rebuild.
 
 With **Slow log table**, opening a statement reads its **Tables** section immediately (metadata only, no table rows).
@@ -2337,7 +2333,7 @@ its next version (numbered per server address and database); the line under
 the toolbar says "No changes since version N" when nothing changed. Reading
 only looks at `information_schema` and `SHOW CREATE` output; nothing on the
 server changes. **Import…** saves a version file exported earlier (from
-**Export** or `myflames schema export`). Select a version to see its objects
+**Export**). Select a version to see its objects
 and definitions in the inspector, with **Compare with the database now**,
 **Compare with…**, **Export**, **Rename…** and **Delete…**. A version read by
 an account that may not see every object (no TRIGGER, EVENT or routine
@@ -2353,7 +2349,6 @@ definers without a connection to the same server) is listed under Details as
 **Not judged** with the reason, never as clean. It uses the connection in use
 for the live parts (the server's current reserved words, and definers when it
 is the version's own server) and never changes anything.
-`myflames schema lint` runs the same checks.
 
 **Compare** takes a **Source**, the schema to match, and a **Target**, the
 schema that would change. Each is a **Saved version** or a **Database now**,
@@ -2615,8 +2610,7 @@ only in source** (which leaves System accounts out and says how many), with the 
 without a password, GRANT and SET DEFAULT ROLE statements. It reads that side
 again, keeps the text in memory with **Copy** and **Download .sql**, says that
 passwords are not included, and runs nothing; built-in system accounts are left
-out unless ticked. The same work runs as `myflames accounts compare` and
-`myflames accounts export`.
+out unless ticked.
 
 ### Tables and indexes: browse and export
 

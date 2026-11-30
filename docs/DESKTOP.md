@@ -8,8 +8,7 @@ The workspace ships as this macOS app (Apple Silicon, signed with a
 Developer ID and notarized by Apple), with a Windows x64 installer as an
 unsigned preview. There is
 no browser version; the app starts the backend (`myflames/backend.py`, its
-`ui` mode) internally. The Python command line and the `myflames-mcp` agent
-tools were removed in 3.7.0. Linux distribution is deferred. The Windows
+`ui` mode) internally. Linux distribution is deferred. The Windows
 installer is built and smoke-tested in CI and attached to releases unsigned
 ([Windows build](../apps/desktop/README.md#build-the-windows-installer-preview)).
 

@@ -22,6 +22,8 @@ The **Diagram** and **Mermaid** views show the same diagram. Drag tables to arra
 
 In **Schema versions**, **Save version…** keeps a database's schema on this computer under **Saved versions**, and **Import…** reads a schema version file (JSON) back in. A saved version's actions are **Compare with the database now**, **Compare with…** (another saved version, a file or a database read now, on the same server or on different ones), **Export** (the version as a JSON file), **Export as SQL…**, **Rename…** and **Delete…**.
 
+A saved version keeps each table definition exactly as the server prints it, so a FEDERATED, Spider or CONNECT link password inside a definition is stored with the version on this computer.
+
 The **source** is the schema to match. The **target** is the schema that would change. The **Compare** tab lists differing objects and objects found only on one side, with definitions side by side, under **Differences**; **Show identical** adds the objects that already match, and **Ignore definers** leaves out differences that are only the DEFINER of a view, routine, trigger or event.
 
 The **Sync script** tab holds the generated SQL that changes the target to match the source. myflames does not run the generated script. Objects found only in the target are left out until you choose them with **Include in sync script**. Changes within a selected object can still drop columns or replace objects, and carry warnings. The script can be copied (**Copy script**), saved (**Download .sql**) or opened in the Query editor (**Open in Query editor**) to review; myflames never runs it. **Export comparison** saves the comparison as **Markdown (.md)**, **JSON (.json)** or the **Sync script (.sql)**.

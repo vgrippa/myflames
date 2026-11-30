@@ -22,11 +22,11 @@ You implement renderer changes in the Python package. Follow the `viz-specialist
 Renderer task:
 - [ ] Read the existing renderer to match its idiom (naming, helpers, palette)
 - [ ] Make the change; keep height + viewBox in sync
-- [ ] Regenerate the affected demo(s) and eyeball the SVG dimensions
+- [ ] Render the affected fixtures and eyeball the SVG dimensions
 - [ ] Confirm the categorical palette (join vs scan) stays consistent across views
 ```
 
-Render via `python3 -m myflames --type [flamegraph|bargraph|diagram|tree|workbench] explain.json > out.svg`. Regenerate demos with the `generate-demos` command/skill.
+Render through the library entry `render.render_explain(json_text, output_type)` (`output_type` one of `flamegraph`, `bargraph`, `diagram`, `tree`, `workbench`), for example `python3 -c "import sys; from myflames.render import render_explain; sys.stdout.write(render_explain(open('explain.json').read(), 'flamegraph'))" > out.svg`.
 
 ## Out of scope
 
