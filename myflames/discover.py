@@ -1030,7 +1030,7 @@ def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=F
             item["examined_per_sent"] = round(item["rows_examined"] / float(item["rows_sent"]), 2)
         item["flags"] = _statement_flags(item)
         from .analysis_query import prepare
-        projection = prepare(digest_query(item)["sql"])
+        projection = prepare(digest_query(item)["sql"], engine=engine, server_version=version)
         item["capture_problem"] = projection["problem"] or None
         item["analysis_sql"] = projection["sql"] if projection["converted"] else None
         item["analysis_warning"] = projection["warning"]

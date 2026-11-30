@@ -1247,7 +1247,8 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
             item["analysis_sql"] = None
             item["analysis_warning"] = ""
         else:
-            projection = prepare(text if not item["sample_truncated"] else item["digest_text"])
+            projection = prepare(text if not item["sample_truncated"] else item["digest_text"],
+                                 engine=engine, server_version=server_version)
             item["capture_problem"] = projection["problem"] or None
             item["analysis_sql"] = projection["sql"] if projection["converted"] else None
             item["analysis_warning"] = projection["warning"]

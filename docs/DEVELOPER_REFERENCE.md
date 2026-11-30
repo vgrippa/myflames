@@ -4525,6 +4525,22 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   `mariadb-10.11.1:sql/sql_yacc.yy:9850–9853`,
   `mariadb-10.11.1:sql/item_create.cc:5787`). Unknown or older servers keep
   those calls risky; qualified and quoted calls never gain the exemption.
+  The native read set also subtracts names per engine and version: `MD5`,
+  `SHA` and `SHA1` stop being native at MySQL 9.6.0 (WL#16956 moved them from
+  `sql/item_create.cc` into the classic_hashing component, first tag
+  `mysql-9.6.0`; `mysql-9.5.0` still lists them; MariaDB keeps them), and the
+  window functions (`RANK`, `LAG`, `LEAD`, `NTILE`, `ROW_NUMBER`,
+  `CUME_DIST`, `DENSE_RANK`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`,
+  `PERCENT_RANK`) and the words `OVER`, `EXCEPT`, `INTERSECT` are native only
+  from MySQL 8.0 (absent from `mysql-5.7.44:sql/lex.h`, present in
+  `mysql-8.0.46`; every supported MariaDB has them, `mariadb-10.11.1:sql/lex.h`).
+  Missing engine or version facts use the intersection over all supported
+  versions (MySQL 5.7+, MariaDB 10.11+), which excludes both groups. `PREPARE`
+  is a read only when its FROM source is a string literal or a user variable:
+  MariaDB accepts any expression there and evaluates it at PREPARE
+  (`mariadb sql/sql_yacc.yy` prepare, `sql/sql_prepare.cc`
+  `get_dynamic_sql_string`), so other sources get the SELECT expression
+  checks (`GET_LOCK`, `:=` and the rest take effect at PREPARE, not EXECUTE).
   A classification is a hint: a SELECT can still call a stored function that
   writes, so on a read-only connection the server enforces it too: run
   `READ_ONLY_SESSION_GUARD` (`SET SESSION TRANSACTION READ ONLY`, returned as

@@ -1994,8 +1994,18 @@ class TestSelectFunctionSafety(unittest.TestCase):
             'SELECT LAST_INSERT_ID()',
             'SELECT ROW_COUNT()',
         )
+        # Window functions are native from MySQL 8.0; on 5.7 the names reach
+        # stored functions (3.7.0 finding ST2). With the server known they are
+        # reads; with it unknown the intersection of supported versions holds.
+        windowed = 'SELECT ROW_NUMBER() OVER (PARTITION BY x ORDER BY id), LAG(x) OVER (ORDER BY id) FROM t'
         for sql in queries:
             with self.subTest(sql=sql):
+                if sql == windowed:
+                    for engine, version in (('mysql', '8.4.6'), ('mysql', '8.0.44'), ('mariadb', '11.4.5')):
+                        self.assertEqual(dbops.classify(sql, engine=engine, server_version=version)['kind'], 'read')
+                    self.assertNotEqual(dbops.classify(sql, engine='mysql', server_version='5.7.44')['kind'], 'read')
+                    self.assertNotEqual(dbops.classify(sql)['kind'], 'read')
+                    continue
                 self.assertEqual(dbops.classify(sql)['kind'], 'read')
 
     def test_space_sensitive_native_names_are_not_assumed_native(self):

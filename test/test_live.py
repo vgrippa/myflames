@@ -334,12 +334,19 @@ class TestQueryValidation(unittest.TestCase):
                 "SELECT JSON_EXTRACT(doc,'$.n'), ABS(n), DATE_FORMAT(NOW(),'%Y') FROM t",
                 'WITH c(n) AS (SELECT 1) SELECT * FROM c WHERE n IN (1,2)',
                 'WITH `c`(`n`) AS (SELECT 1) SELECT * FROM `c`',
-                'SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t',
                 'SELECT CAST(n AS DECIMAL(10,2)) FROM t',
                 "SELECT 'mutate_rows()', `mutate_rows` FROM t"):
             with self.subTest(query=query):
                 self.assertIsNone(capture_problem(query))
                 self.assertEqual(bind_query(query), query)
+        # Window and hash names are native only with established engine and
+        # version facts (dbops._native_read_functions): without facts the
+        # intersection over all supported versions excludes them.
+        for query in ('SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t', "SELECT MD5('a')"):
+            with self.subTest(query=query):
+                self.assertIsNone(capture_problem(query, engine='mysql', server_version='8.4.0'))
+                self.assertEqual(bind_query(query, engine='mysql', server_version='8.4.0'), query)
+                self.assertIsNotNone(capture_problem(query))
 
     def test_backslash_quote_cannot_split_statements_under_no_backslash_escapes(self):
         """With sql_mode NO_BACKSLASH_ESCAPES the mysql client reads '\\' as a

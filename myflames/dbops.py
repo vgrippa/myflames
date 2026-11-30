@@ -1403,8 +1403,8 @@ def _verb(upper):
     return first
 
 
-# Common native readers present in MySQL 8.0.11 and MariaDB 10.11.1
-# (sql/item_create.cc and sql/lex.h at those tags). Keep this deliberately
+# Native readers shared by every supported server: MySQL 5.7+, MariaDB
+# 10.11+ (VillageSQL follows the MySQL rules). Keep this deliberately
 # conservative: an unknown name can resolve to a stored function or a UDF
 # (MySQL 9.7 sql/parse_tree_items.cc:269-294). Do not add a version-specific
 # name here: on another supported server it could resolve to a stored routine.
@@ -1421,17 +1421,33 @@ GREATEST GROUP_CONCAT HEX HOUR IF IFNULL INSERT INSTR ISNULL JSON_ARRAY
 JSON_ARRAYAGG JSON_CONTAINS JSON_CONTAINS_PATH JSON_EXTRACT JSON_KEYS
 JSON_LENGTH JSON_OBJECT JSON_OBJECTAGG JSON_QUOTE JSON_TYPE JSON_UNQUOTE
 JSON_VALID LCASE LEAST LEFT LENGTH LN LOCATE LOG LOG10 LOG2 LOWER LPAD LTRIM
-MAKEDATE MAKETIME MAX MD5 MICROSECOND MID MIN MINUTE MOD MONTH MONTHNAME NOW
+MAKEDATE MAKETIME MAX MICROSECOND MID MIN MINUTE MOD MONTH MONTHNAME NOW
 NULLIF OCT OCTET_LENGTH ORD PI POSITION POW POWER QUARTER QUOTE RADIANS RAND
-REPEAT REPLACE REVERSE RIGHT ROUND RPAD RTRIM SCHEMA SECOND SESSION_USER SHA
-SHA1 SHA2 SIGN SIN SLEEP SPACE SQRT STD STDDEV STDDEV_POP STDDEV_SAMP STRCMP
+REPEAT REPLACE REVERSE RIGHT ROUND RPAD RTRIM SCHEMA SECOND SESSION_USER
+SHA2 SIGN SIN SLEEP SPACE SQRT STD STDDEV STDDEV_POP STDDEV_SAMP STRCMP
 STR_TO_DATE SUBDATE SUBSTR SUBSTRING SUBSTRING_INDEX SUM SYSDATE SYSTEM_USER
 TAN TIME TIME_FORMAT TIME_TO_SEC TIMEDIFF TIMESTAMP TIMESTAMPADD TIMESTAMPDIFF
 TO_BASE64 TO_DAYS TO_SECONDS TRIM TRUNCATE UCASE UNHEX UNIX_TIMESTAMP UPPER USER
 UTC_DATE UTC_TIME UTC_TIMESTAMP UUID UUID_SHORT VAR_POP VAR_SAMP VARIANCE VERSION WEEK WEEKDAY
-WEEKOFYEAR YEAR YEARWEEK CAST ROW ROW_COUNT ROW_NUMBER RANK DENSE_RANK LAG LEAD
-FIRST_VALUE LAST_VALUE NTH_VALUE NTILE CUME_DIST PERCENT_RANK
+WEEKOFYEAR YEAR YEARWEEK CAST ROW ROW_COUNT
 """.split())
+
+#: MySQL 9.6.0 moves these from sql/item_create.cc into the classic_hashing
+#: component (WL#16956, first tag mysql-9.6.0; mysql-9.5.0:sql/item_create.cc
+#: still lists them); without the component an unqualified name resolves to a
+#: stored function (sql/parse_tree_items.cc:276-292). MariaDB keeps them
+#: native (mariadb-10.11.1 sql/item_create.cc).
+_HASH_FUNCTIONS = frozenset(("MD5", "SHA", "SHA1"))
+#: Window functions: native from MySQL 8.0 (absent from mysql-5.7.44
+#: sql/lex.h, present in mysql-8.0.46) and on every supported MariaDB
+#: (mariadb-10.11.1 sql/lex.h, sql/item_create.cc).
+_WINDOW_FUNCTIONS = frozenset(("RANK", "LAG", "LEAD", "NTILE", "ROW_NUMBER", "CUME_DIST", "DENSE_RANK",
+                               "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "PERCENT_RANK"))
+#: Grammar words that can precede parentheses on MySQL 8.0 (mysql-8.0.46
+#: sql/lex.h:507,245,343; absent from mysql-5.7.44) and on every supported
+#: MariaDB (mariadb-10.11.1 sql/lex.h:467,230,298). On MySQL 5.7 they can
+#: name a stored function.
+_WINDOW_WORDS = frozenset(("OVER", "EXCEPT", "INTERSECT"))
 
 # These names depend on IGNORE_SPACE when separated from their opening
 # parenthesis (MySQL sql/sql_lex.cc:1618-1633; both engines sql/lex.h).
@@ -1446,9 +1462,10 @@ VARIANCE VAR_POP VAR_SAMP
 
 # These grammar words can precede parentheses without calling a function.
 # Only unqualified, unquoted words qualify; db.IN(...) remains unknown.
+# _select_parens adds OVER, EXCEPT and INTERSECT per engine and version.
 _SELECT_PARENS = frozenset("""
 SELECT FROM WHERE HAVING ON USING AS IN EXISTS NOT AND OR XOR ALL ANY SOME
-DISTINCT OVER PARTITION BY ORDER GROUP LIMIT OFFSET UNION INTERSECT EXCEPT
+DISTINCT PARTITION BY ORDER GROUP LIMIT OFFSET UNION
 JOIN INNER LEFT RIGHT CROSS NATURAL OUTER STRAIGHT_JOIN WHEN THEN ELSE
 CASE VALUES VALUE ROWS RANGE BETWEEN FOR FORCE USE IGNORE INDEX KEY
 DECIMAL NUMERIC SIGNED UNSIGNED BINARY NCHAR VARCHAR CHARSET
@@ -1470,11 +1487,26 @@ def _native_read_functions(engine, server_version):
     sql/sql_yacc.yy:9850. JSON_VALUE: mysql-8.0.21:sql/sql_yacc.yy:1261,
     10005-10010 adds JSON_VALUE_SYM (absent in mysql-8.0.20); MariaDB's
     checked floor is mariadb-10.11.1:sql/item_create.cc:5787. Other floors
-    are checked versions, not claims about first releases.
+    are checked versions, not claims about first releases. MD5, SHA and SHA1
+    leave sql/item_create.cc for the classic_hashing component in MySQL 9.6.0
+    (WL#16956, first tag mysql-9.6.0; mysql-9.5.0 still lists them); MariaDB
+    keeps them. The window functions are native from MySQL 8.0 (absent from
+    mysql-5.7.44 sql/lex.h, present in mysql-8.0.46) and on every supported
+    MariaDB (mariadb-10.11.1). Missing engine or version facts return the
+    intersection over all supported versions (MySQL 5.7+, MariaDB 10.11+),
+    which excludes both groups.
     """
     version = parse_version_tuple(server_version, leading=True,
                                   prefer_mariadb=engine == "mariadb", default=None)
     names = set(_READ_FUNCTIONS)
+    if engine == "mariadb" and (version is None or version >= (10, 11, 0)):
+        names.update(_HASH_FUNCTIONS)
+        names.update(_WINDOW_FUNCTIONS)
+    elif engine == "mysql" and version is not None:
+        if version >= (8, 0, 0):
+            names.update(_WINDOW_FUNCTIONS)
+        if version < (9, 6, 0):
+            names.update(_HASH_FUNCTIONS)
     if version is not None:
         if ((engine == "mysql" and version >= (8, 0, 11)) or
                 (engine == "mariadb" and version >= (10, 11, 1))):
@@ -1485,7 +1517,26 @@ def _native_read_functions(engine, server_version):
     return names
 
 
-def _select_function_checks(upper, idents, native_functions=None):
+def _select_parens(engine, server_version):
+    """Grammar words that can precede parentheses on this server.
+
+    OVER, EXCEPT and INTERSECT are keywords from MySQL 8.0 (mysql-8.0.46
+    sql/lex.h:507,245,343; mysql-5.7.44 lacks them, so there they can call a
+    stored function) and on every supported MariaDB (mariadb-10.11.1
+    sql/lex.h:467,230,298; window functions from 10.2, the set operators from
+    10.3). Missing facts keep the intersection over all supported versions.
+    """
+    version = parse_version_tuple(server_version, leading=True,
+                                  prefer_mariadb=engine == "mariadb", default=None)
+    names = set(_SELECT_PARENS)
+    if engine == "mariadb" and (version is None or version >= (10, 11, 0)):
+        names.update(_WINDOW_WORDS)
+    elif engine == "mysql" and version is not None and version >= (8, 0, 0):
+        names.update(_WINDOW_WORDS)
+    return names
+
+
+def _select_function_checks(upper, idents, native_functions=None, select_parens=None):
     """Inspect calls in the shared scanner's code, never strings/comments.
 
     Parenthesis pairs make CTE column declarations cheap to recognize without
@@ -1526,7 +1577,7 @@ def _select_function_checks(upper, idents, native_functions=None):
                               (i > 0 and tokens[i - 1] in ("AS", ")"))):
             continue
         if not qualified and not quoted:
-            if name in _SELECT_PARENS:
+            if name in (select_parens or _SELECT_PARENS):
                 continue
             if name in ("GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "NEXTVAL", "SETVAL"):
                 # The existing SELECT checks supply their precise category.
@@ -1549,10 +1600,10 @@ def _select_function_checks(upper, idents, native_functions=None):
     return found
 
 
-def _select_checks(upper, idents, into=True, native_functions=None):
+def _select_checks(upper, idents, into=True, native_functions=None, select_parens=None):
     """The SELECT expression checks; *into* False skips INTO (an explained
     INSERT INTO or SELECT ... INTO writes nothing)."""
-    found = _select_function_checks(upper, idents, native_functions)
+    found = _select_function_checks(upper, idents, native_functions, select_parens)
     if into and re.search(r"\bINTO\s+(?:OUTFILE|DUMPFILE)\b", upper):
         found.append(_verdict("write", "file", "INTO OUTFILE or DUMPFILE writes a file on the database server host "
                                                "(it needs the FILE privilege)."))
@@ -1910,7 +1961,7 @@ def _set_checks(upper, idents):
 _REPLICATION_WORDS = r"(?:REPLICA|SLAVE|SLAVES|GROUP_REPLICATION|ALL)"
 
 
-def _classify_code(upper, idents, key_columns, native_functions=None):
+def _classify_code(upper, idents, key_columns, native_functions=None, select_parens=None):
     """Verdict for one statement's masked code, upper-cased."""
     upper = upper.strip()
     text = upper
@@ -1923,19 +1974,19 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
     second = nxt.group(1) if nxt else ""
 
     if word in ("SELECT", "TABLE", "VALUES"):
-        return _select_checks(upper, idents, native_functions=native_functions)
+        return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
     if word == "WITH":
         flat = _flat(text)
         main = re.search(r"\b(SELECT|TABLE|VALUES|UPDATE|DELETE|INSERT|REPLACE)\b", flat[lead.end():])
         if not main:
-            return _select_checks(upper, idents, native_functions=native_functions)
+            return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
         verb = main.group(1)
         at = lead.end() + main.start()
         if verb in ("UPDATE", "DELETE"):
             return _update_delete(verb, text[at:], idents, key_columns)
         if verb in ("INSERT", "REPLACE"):
             return _verdict("write", "dml", "%s adds rows." % verb)
-        return _select_checks(upper, idents, native_functions=native_functions)
+        return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
     if word == "HANDLER":
         # Both engines retain OPEN's MDL ticket with MDL_EXPLICIT duration
         # (sql/sql_handler.cc). Match the operation after the table name,
@@ -1947,20 +1998,30 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
                                             "HANDLER CLOSE or the session ends")
         # HANDLER READ evaluates its WHERE expression on the server; apply
         # the SELECT expression checks (functions, :=, named locks) to it.
-        return _select_checks(upper, idents, native_functions=native_functions)
+        return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
     if word == "SHOW":
         # SHOW's WHERE and expression parts are evaluated by the server
         # (sql/sql_show.cc evaluates the condition like a SELECT WHERE), so
         # SHOW TABLES WHERE GET_LOCK('x', 0) would take a named lock. Apply
         # the SELECT expression checks instead of trusting the verb.
-        return _select_checks(upper, idents, native_functions=native_functions)
+        return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
     if word == "GET":
         # GET DIAGNOSTICS only assigns variables (session state).
         return _verdict("write", "session", "GET DIAGNOSTICS assigns condition information to variables.")
     if word in ("HELP", "USE", "CHECKSUM", "SIGNAL", "RESIGNAL", "DEALLOCATE"):
         return _verdict("read", "session" if word in ("USE", "DEALLOCATE") else "read")
     if word == "PREPARE":
-        return _verdict("read", "session", "PREPARE only prepares a statement; EXECUTE runs it.")
+        # MariaDB accepts any expression after FROM and evaluates it at
+        # PREPARE (mariadb sql/sql_yacc.yy prepare, sql/sql_prepare.cc
+        # get_dynamic_sql_string), so GET_LOCK or := there already took
+        # effect. MySQL takes a string literal or a user variable only
+        # (mysql sql/sql_yacc.yy prepare). Only those two stay a read; every
+        # other source gets the SELECT expression checks.
+        source = re.match(r"\s*(?:`\d+`|''|[A-Z_$][A-Z0-9_$]*)\s+FROM\s+(.+)$", after, re.S)
+        if source and re.match(r"^(?:''|@(?:[\w$.]+|`\d+`|''))$", source.group(1)):
+            return _verdict("read", "session", "PREPARE only prepares a statement; EXECUTE runs it.")
+        expr = source.group(1) if source else after
+        return _select_checks(expr, idents, native_functions=native_functions, select_parens=select_parens)
     if word in ("EXPLAIN", "DESCRIBE", "DESC"):
         rest = after
         analyzed = False
@@ -1978,7 +2039,7 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
             # path as a parenthesized SET at the statement head.
             return _set_checks(rest, idents)
         if analyzed and rest.strip():
-            inner = _classify_code(rest, idents, key_columns, native_functions)
+            inner = _classify_code(rest, idents, key_columns, native_functions, select_parens)
             inner["reasons"] = ["EXPLAIN ANALYZE runs the statement."] + inner["reasons"]
             return inner
         # Plain EXPLAIN does not run the statement, but planning evaluates
@@ -1999,7 +2060,8 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
             close = rest.index(")", target.end())
             if "(" not in rest[target.end():close]:
                 rest = rest[:target.end() - 1] + " " + rest[close + 1:]
-        verdict = _select_checks(rest, idents, into=False, native_functions=native_functions)
+        verdict = _select_checks(rest, idents, into=False, native_functions=native_functions,
+                                 select_parens=select_parens)
         if verdict["kind"] != "read":
             verdict["reasons"] = ["EXPLAIN evaluates constant expressions and derived tables while it plans "
                                   "the statement."] + verdict["reasons"]
@@ -2007,7 +2069,7 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
     if word == "ANALYZE":
         if re.match(r"\s*(?:SELECT|UPDATE|DELETE|INSERT|REPLACE|WITH|FORMAT\b|\()", after):
             inner_text = re.sub(r"^\s*FORMAT\s*=\s*[A-Z_]+", "", after)
-            inner = _classify_code(inner_text, idents, key_columns, native_functions)
+            inner = _classify_code(inner_text, idents, key_columns, native_functions, select_parens)
             inner["reasons"] = ["MariaDB ANALYZE runs the statement."] + inner["reasons"]
             return inner
         return _verdict("write", "maintenance", "ANALYZE TABLE updates index statistics.")
@@ -2136,7 +2198,7 @@ REASON_MULTI = ("The client sends this as one request and the server runs each '
                 "the worst one counts.")
 
 
-def _classify_statement(stmt, key_columns, native_functions=None):
+def _classify_statement(stmt, key_columns, native_functions=None, select_parens=None):
     """Verdict for one client statement. Under a DELIMITER other than ';' the
     text can hold several server statements (the client connects with
     CLIENT_MULTI_STATEMENTS), so each ';'-separated part is judged."""
@@ -2148,7 +2210,7 @@ def _classify_statement(stmt, key_columns, native_functions=None):
         return {"kind": "risky", "category": category, "reasons": reasons}
     parts = [p for p in stmt["code"].upper().split(";") if p.strip()]
     idents = _with_string_facts(stmt)
-    verdicts = [_classify_code(p, idents, key_columns, native_functions) for p in parts]
+    verdicts = [_classify_code(p, idents, key_columns, native_functions, select_parens) for p in parts]
     verdict = _worst(verdicts)
     if len(parts) > 1:
         verdict["reasons"].append(REASON_MULTI)
@@ -2162,8 +2224,9 @@ def _classify_reading(sql, backslash_escapes, key_columns, engine=None, server_v
                              wsrep_on=wsrep_on, _cache=_cache, **quote_args)
     statements = []
     native_functions = _native_read_functions(engine, server_version)
+    select_parens = _select_parens(engine, server_version)
     for stmt in units:
-        verdict = _classify_statement(stmt, key_columns, native_functions)
+        verdict = _classify_statement(stmt, key_columns, native_functions, select_parens)
         statements.append({"text": stmt["text"], "start": stmt["start"], "end": stmt["end"],
                            "verb": _verb(stmt["code"].upper()), "kind": verdict["kind"],
                            "category": verdict["category"], "reasons": verdict["reasons"]})
