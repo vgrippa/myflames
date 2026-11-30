@@ -960,6 +960,9 @@ def classify_units(units, backslash_escapes, sql, engine=None, server_version=No
                                       for s in verdict["statements"])
         # Several ';'-separated server statements in one client statement (a custom DELIMITER).
         unit["single"] = getattr(dbops, "REASON_MULTI", None) not in verdict["reasons"]
+        problem = _multi_statement_text_problem(unit, unit.get("index", 0) + 1)
+        if problem:
+            raise EditorError(problem, "invalid_statement")
         unit["verb"] = verdict["statements"][0]["verb"] if verdict["statements"] else ""
         statements.append({"text": unit["send"], "kind": verdict["kind"], "category": verdict["category"],
                            "reasons": verdict["reasons"]})
@@ -993,12 +996,42 @@ def _client_charset_problem(charset, units):
     """Why a run with non-ASCII text must not be sent while the session's
     client character set is outside the UTF-8 family, or None."""
     from . import dbops
-    if charset is None or charset.lower() in dbops.UTF8_CLIENT_CHARSETS:
+    if isinstance(charset, str) and charset.lower() in dbops.UTF8_CLIENT_CHARSETS:
         return None
     if not any(_non_ascii(unit["send"]) for unit in units):
         return None
+    if not isinstance(charset, str):
+        return ("This tab's client character set is unknown. myflames sends UTF-8, so text with non-ASCII "
+                "characters was not sent. Run the statement again after the tab reads its state.")
     return ("This tab's client character set is %s. myflames sends UTF-8, and the server would read this text "
             "differently, so nothing was sent. Run SET NAMES utf8mb4 first." % charset)
+
+
+def _standalone_routine(unit):
+    """True for one complete CREATE PROCEDURE, FUNCTION, TRIGGER, EVENT or
+    PACKAGE: the server lexes it as one statement and stores its body."""
+    if not _ROUTINE_CREATE.match(unit["code"]):
+        return False
+    try:
+        return len(_ddl_codes(unit)) == 1
+    except EditorError:
+        return False
+
+
+def _multi_statement_text_problem(unit, number):
+    """Why a unit the server runs as several statements must not carry
+    non-ASCII text, or None.
+
+    The server lexes each statement of one packet with the client character
+    set then in force, and an earlier statement of the packet (SET NAMES,
+    CALL, a read through a view that calls a function) can change it after
+    the packet's guard ran. One standalone routine definition is lexed whole.
+    """
+    if unit.get("single", True) or not _non_ascii(unit["send"]) or _standalone_routine(unit):
+        return None
+    return ("Statement %d sends several statements in one request and has non-ASCII text; an earlier statement "
+            "in it could change how the server reads that text. Run them separately with the ; delimiter."
+            % number)
 
 
 def _unit_guarded(unit, charset_guard):
@@ -2488,7 +2521,7 @@ class EditorSession(EditorInsights):
         if row is not None and (row.get("autocommit") not in ("0", "1") or
                                 row.get("sql_safe_updates") not in ("0", "1") or
                                 not isinstance(row.get("sql_mode"), str) or "database_name" not in row or
-                                not isinstance(row.get("character_set_client", ""), str)):
+                                not isinstance(row.get("character_set_client"), str)):
             # A cached setting is not a successful readback of this packet.
             row = None
         lost = False
@@ -2738,7 +2771,12 @@ class EditorSession(EditorInsights):
                 # units of this run, and of runs until the next state read,
                 # are checked by the server in their own packet.
                 may_change_charset = any(u.get("kind") != "read" for u in run.units)
-                run.charset_guard = self.client_charset_stale or may_change_charset
+                # A plain read can change it too, through a view that calls a
+                # stored function, so a later unit of the same run is checked
+                # by the server as well. A routed tab has no session guard to
+                # carry the check; it allows reads only.
+                later_units = len(run.units) > 1 and not self._routed_startup
+                run.charset_guard = self.client_charset_stale or may_change_charset or later_units
             if charset_problem:
                 raise EditorError(charset_problem, "invalid_statement")
             context = _lexer_session_context(self)
@@ -4831,6 +4869,13 @@ def _alter_review(plan, session):
     """
     from . import locks
     unit = _alter_unit(plan)
+    # The review's helper carries the table name from the editor text, so it
+    # is refused like the run itself while the client set is not UTF-8.
+    if session.client_charset_stale:
+        session.refresh_state()
+    problem = _client_charset_problem(None if session.client_charset_stale else session.client_charset, [unit])
+    if problem:
+        raise EditorError(problem, "invalid_statement")
     match = _ALTER_TABLE.match(unit["code"])
     names = [restore_idents(n, unit["idents"]) for n in match.groups() if n is not None]
 

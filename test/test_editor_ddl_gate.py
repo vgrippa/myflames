@@ -76,7 +76,12 @@ class EditorDdlGateTests(unittest.TestCase):
     def decision(self, sql, engine="mysql"):
         from test_sql_lexer import session as bound_session
         session = bound_session(engine, "8.4.11" if engine == "mysql" else "11.8.9-MariaDB", client_engine=engine)
-        plan = ed._plan_run({"sql": "DELIMITER //\n" + sql + "//"}, session)
+        try:
+            plan = ed._plan_run({"sql": "DELIMITER //\n" + sql + "//"}, session)
+        except ed.EditorError as exc:
+            # Refused while planning (for example several statements in one
+            # request with non-ASCII text): nothing can be sent either.
+            return {"action": "refuse", "planning_error": str(exc)}
         return ed._decision(plan, {"type": "production", "read_only": False}, session)
 
     def test_identifier_keywords_cannot_hide_trailing_drop(self):

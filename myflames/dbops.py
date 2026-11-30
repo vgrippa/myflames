@@ -1721,31 +1721,43 @@ def _utf8_client_charset(value, idents, collate=False):
     """
     name = r"(`\d+`|[A-Z0-9_]+|'')"
     m = re.match(r"\s*" + name + (r"(?:\s+COLLATE\s+" + name + r")?" if collate else "") + r"\s*$", value, re.I)
-    # A masked string counts only when every string literal of the statement
-    # is a UTF-8 character set or collation name (_Idents.utf8_strings_only).
-    quoted_ok = getattr(idents, "utf8_strings_only", False)
     if not m:
         return False
-    if m.group(1) == "''":
-        if not quoted_ok:
-            return False
-    elif _name(m.group(1), idents).lower() not in UTF8_CLIENT_CHARSETS:
+    # A masked string is read from the statement's string literals
+    # (_Idents.strings, lexer order). When the statement holds only this
+    # value's strings their order is known; otherwise every string must be
+    # an exact set name, so no masked value can be anything else.
+    strings = getattr(idents, "strings", None)
+    quoted = [g for g in m.groups() if g == "''"]
+    if quoted and strings is None:
         return False
-    if collate and m.group(2):
-        if m.group(2) == "''":
-            return quoted_ok
-        return _name(m.group(2), idents).lower().split("_", 1)[0] in UTF8_CLIENT_CHARSETS
-    return True
+    if quoted and len(strings) == len(quoted):
+        values = iter(strings)
+        charset = next(values) if m.group(1) == "''" else _name(m.group(1), idents)
+        collation = (next(values) if m.group(2) == "''" else _name(m.group(2), idents)) \
+            if collate and m.group(2) else None
+    elif quoted:
+        if not all(s.lower() in UTF8_CLIENT_CHARSETS for s in strings):
+            return False
+        charset = strings[0] if m.group(1) == "''" else _name(m.group(1), idents)
+        collation = None
+    else:
+        charset = _name(m.group(1), idents)
+        collation = _name(m.group(2), idents) if collate and m.group(2) else None
+    if charset.lower() not in UTF8_CLIENT_CHARSETS:
+        return False
+    return collation is None or bool(_UTF8_CHARSET_NAME.fullmatch(collation))
 
 
 _UTF8_CHARSET_NAME = re.compile(r"(?:utf8mb4|utf8mb3|utf8)(?:_[A-Za-z0-9_]+)?", re.I)
 
 
 class _Idents(list):
-    """A statement's identifiers, plus whether every string literal in it is a
-    UTF-8 character set or collation name, so ``SET NAMES 'utf8mb4'`` keeps
-    its read verdict although strings are masked in the code."""
-    utf8_strings_only = False
+    """A statement's identifiers, plus its string literals in lexer order when
+    they are all UTF-8 character set or collation names, so
+    ``SET NAMES 'utf8mb4'`` keeps its read verdict although strings are masked
+    in the code (see _utf8_client_charset)."""
+    strings = None
 
 
 def _with_string_facts(stmt):
@@ -1756,15 +1768,18 @@ def _with_string_facts(stmt):
     code = stmt["code"]
     if "''" not in code or not re.match(r"\s*SET\b", code, re.I):
         return idents
-    text, start, found = stmt["text"], stmt["start"], False
+    text, start, strings = stmt["text"], stmt["start"], []
     for kind, left, right in stmt.get("token_spans") or ():
         if kind != "string":
             continue
-        if not _UTF8_CHARSET_NAME.fullmatch(text[left - start + 1:right - start - 1]):
+        body = text[left - start + 1:right - start - 1]
+        if not _UTF8_CHARSET_NAME.fullmatch(body):
             return idents
-        found = True
+        strings.append(body)
+    if not strings or len(strings) != code.count("''"):
+        return idents
     marked = _Idents(idents)
-    marked.utf8_strings_only = found
+    marked.strings = strings
     return marked
 
 
@@ -1807,7 +1822,7 @@ def _set_items(rest, idents, scoped=True):
                                                           "subquery, which can change data."))
             if variable in SESSION_RISKY_VARIABLES:
                 found.append(_verdict("risky", "replication", SESSION_RISKY_VARIABLES[variable]))
-            elif variable in SESSION_GUARD_VARIABLES:
+            elif variable in SESSION_GUARD_VARIABLES or variable == "character_set_client":
                 found.append(_verdict("write", "session", "SET STATEMENT changes %s for the statement, which lifts "
                                                           "a protection of this session." % variable))
             elif scope or m.group(3) or m.group(4):

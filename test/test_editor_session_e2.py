@@ -366,7 +366,7 @@ class EditorSetupPacketTests(unittest.TestCase):
                 self.error(line, 1142, "42000", "State read denied")
                 return
             values = {"connection_id": str(self.conn_id), "autocommit": "1", "sql_mode": self.sql_mode,
-                      "sql_safe_updates": "0", "database_name": None}
+                      "sql_safe_updates": "0", "database_name": None, "character_set_client": "utf8mb4"}
             if fault.startswith("missing-"):
                 values.pop(fault[len("missing-"):])
             elif fault.startswith("invalid-"):

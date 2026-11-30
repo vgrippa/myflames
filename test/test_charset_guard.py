@@ -32,13 +32,20 @@ class ClassificationTests(unittest.TestCase):
                     "SET SESSION character_set_client = gbk", "SET @@SESSION.character_set_client = 'sjis'",
                     "SET character_set_client = @x", "SET character_set_client = DEFAULT", "SET NAMES DEFAULT",
                     "SET NAMES utf8mb4 COLLATE latin1_bin", "SET NAMES 'utf8mb4' COLLATE 'latin1_bin'",
-                    "SET NAMES utf8mb4, character_set_client = gbk", "SET NAMES 'utf8mb4', @x = 'gbk'"):
+                    "SET NAMES utf8mb4, character_set_client = gbk", "SET NAMES 'utf8mb4', @x = 'gbk'",
+                    "SET NAMES 'utf8mb4_bin'", "SET character_set_client = 'utf8_x'",
+                    "SET NAMES 'utf8mb4_bin' COLLATE 'utf8mb4'"):
             for engine, version in ENGINES:
                 with self.subTest(sql=sql, engine=engine):
                     verdict = dbops.classify(sql, backslash_escapes=True, engine=engine, server_version=version)
                     self.assertNotEqual(verdict["kind"], "read")
                     self.assertNotEqual(dbops.decide(verdict, "production")["action"], "allow")
                     self.assertEqual(dbops.decide(verdict, "production", read_only=True)["action"], "refuse")
+
+    def test_mariadb_set_statement_of_the_client_set_is_not_read(self):
+        # The server refuses it (NO_SET_STMT), but it is never a read either.
+        self.assertNotEqual(kind("SET STATEMENT character_set_client = utf8mb4 FOR SELECT 1", "mariadb", "11.4.5"),
+                            "read")
 
     def test_utf8_client_character_sets_stay_read(self):
         for sql in ("SET NAMES utf8mb4", "SET NAMES utf8", "SET NAMES utf8mb3", "SET NAMES `utf8mb4`",
@@ -70,7 +77,9 @@ class HelperTests(unittest.TestCase):
 
     def test_charset_problem_only_for_non_ascii_text_outside_utf8(self):
         ascii_units, text_units = [{"send": "SELECT 1"}], [{"send": HIDDEN}]
-        self.assertIsNone(ed._client_charset_problem(None, text_units))
+        # An unknown set fails closed for non-ASCII text (gate F4).
+        self.assertIn("unknown", ed._client_charset_problem(None, text_units))
+        self.assertIsNone(ed._client_charset_problem(None, ascii_units))
         for name in ("utf8mb4", "UTF8MB3", "utf8"):
             self.assertIsNone(ed._client_charset_problem(name, text_units))
         self.assertIsNone(ed._client_charset_problem("gbk", ascii_units))
@@ -128,6 +137,59 @@ class CharsetProcessTests(unittest.TestCase):
         self.assertTrue(hidden, "the hidden unit was not attempted")
         self.assertTrue(all("@@SESSION.character_set_client" in p for p in hidden))
         self.assertNotIn(HIDDEN, self.session_log_lines())
+
+    def test_a_set_change_and_text_in_one_custom_delimiter_request_are_refused(self):
+        # Gate F1: under DELIMITER // the change and the text share one packet,
+        # whose guard runs before the SET; such a request is refused unsent.
+        self.assertEqual(self.run_sql("SELECT 1")["status"], "complete")
+        for first in ("SET NAMES gbk; ", "CALL p(); ", "SELECT 1; "):
+            for connection_type in ("development", "production"):
+                with self.subTest(first=first, type=connection_type):
+                    self.connection["type"] = connection_type
+                    before = len(self.packets())
+                    script = "DELIMITER //\n" + first + HIDDEN + " //\nDELIMITER ;\n"
+                    result = self.call("/api/editor/run", sql=script)
+                    self.assertEqual(result["status"], "invalid", result)
+                    if not first.startswith("CALL"):
+                        # A CALL is already refused by the sql_mode rule.
+                        self.assertIn("several statements in one request", result["message"])
+                    self.assertFalse(any("DROP TABLE important" in p[2] for p in self.packets()[before:]))
+
+    def test_a_routine_definition_with_text_stays_allowed(self):
+        self.assertEqual(self.run_sql("SELECT 1")["status"], "complete")
+        script = ("DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT '\u00e9'; SELECT '\u4e2d'; END //\n"
+                  "DELIMITER ;\n")
+        result = self.call("/api/editor/run", sql=script)
+        self.assertNotEqual(result["status"], "invalid", result)
+
+    def test_later_text_of_a_multi_unit_read_run_carries_the_check(self):
+        # Gate F2: a read through a view can change the set, so every
+        # non-ASCII unit of a run with several units is checked by the server.
+        self.assertEqual(self.run_sql("SELECT 1")["status"], "complete")
+        before = len(self.packets())
+        self.assertEqual(self.run_sql("SELECT 1;\nSELECT '\u4e2d' AS t;\n")["status"], "complete")
+        sent = [p[2] for p in self.packets()[before:] if "\u4e2d" in p[2]]
+        self.assertTrue(sent and all("@@SESSION.character_set_client" in p for p in sent), sent)
+        # One unit alone keeps its unguarded, killable send.
+        before = len(self.packets())
+        self.assertEqual(self.run_sql("SELECT '\u4e2d' AS t")["status"], "complete")
+        sent = [p[2] for p in self.packets()[before:] if "\u4e2d" in p[2]]
+        self.assertTrue(sent and not any("@@SESSION.character_set_client" in p for p in sent), sent)
+
+    def test_alter_review_reads_nothing_in_a_tab_outside_utf8(self):
+        # Gate F3: the ALTER review's SHOW CREATE TABLE carries the editor's
+        # table name; it is not sent while the tab's set is gbk.
+        self.assertEqual(self.run_sql("SET NAMES gbk")["status"], "complete")
+        before = len(self.packets())
+        try:
+            result = self.call("/api/editor/run", sql="ALTER TABLE `\u4e2d` ADD COLUMN c INT")
+        except ed.EditorError as exc:
+            result = {"status": "invalid", "message": str(exc)}
+        self.assertIn(result["status"], ("invalid", "refused"), result)
+        self.assertIn("client character set is gbk", result.get("message", ""))
+        self.assertFalse(any("SHOW CREATE TABLE" in p[2] for p in self.packets()[before:]))
+        helper_log = self.state / "helper-batches.log"
+        self.assertFalse(helper_log.exists() and "SHOW CREATE TABLE `\u4e2d`" in helper_log.read_text("utf-8"))
 
     def test_read_only_tab_refuses_the_set_change(self):
         self.connection["read_only"] = True
