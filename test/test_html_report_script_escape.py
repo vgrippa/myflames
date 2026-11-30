@@ -95,5 +95,37 @@ class TestScriptEmbeddingEscape(unittest.TestCase):
                     "the hostile table name round-trips verbatim")
 
 
+class TestReportHardening(unittest.TestCase):
+    """The exported report is a self-contained file opened from anywhere
+    (file://, a shared drive, a ticket attachment): it must work offline and
+    carry no ambient authority into the lesson frame."""
+
+    def _document(self):
+        return render_html_report(
+            _hostile_plan(), view_type="flamegraph", query_text=_QUERY)
+
+    def test_csp_meta_denies_every_network_request(self):
+        document = self._document()
+        match = re.search(
+            r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">',
+            document)
+        self.assertIsNotNone(match, "the report carries a CSP meta")
+        policy = match.group(1)
+        for directive in (
+                "default-src 'none'", "connect-src 'none'",
+                "form-action 'none'", "base-uri 'none'",
+                "script-src 'unsafe-inline'", "style-src 'unsafe-inline'"):
+            self.assertIn(directive, policy)
+        self.assertNotIn("unsafe-eval", policy)
+
+    def test_lesson_frame_is_sandboxed_without_same_origin(self):
+        document = self._document()
+        match = re.search(r'<iframe id="teach-dialog-frame"[^>]*>', document)
+        self.assertIsNotNone(match, "the lesson frame is emitted")
+        tag = match.group(0)
+        self.assertIn('sandbox="allow-scripts"', tag)
+        self.assertNotIn("allow-same-origin", tag)
+
+
 if __name__ == "__main__":
     unittest.main()

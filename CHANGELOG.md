@@ -20,6 +20,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 - CSV and TSV exports protect against spreadsheet formulas by default: a value that starts with `=`, `+`, `-` or `@` gets a leading apostrophe, so a value stored in the database cannot run as a formula when the file is opened in a spreadsheet. This now also covers the Error log export and Copy as TSV; plain numbers such as `-5` are left as they are. In the Query editor you can still turn it off with **Protect spreadsheet formulas (CSV, TSV)**.
 - Audit log: the recorded error number comes only from the mysql or MariaDB client's own error line, so a password that looks like an error message cannot become the error number, and a record whose outcome is unknown no longer keeps the server's echo of a statement that holds a password.
 - Exported HTML reports: a table name, alias or SQL comment in the plan can no longer run as script when you open **Learn This Operator** from the report. The lesson no longer embeds the query text.
+- Exported HTML reports cannot send anything over the network, and the lesson opened by **Learn This Operator** runs isolated from the report page, so even a future bug in a lesson could not read the report or send its contents out.
 
 ### Deprecations and removals
 
