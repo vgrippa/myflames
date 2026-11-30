@@ -517,6 +517,8 @@ try {
   assert.equal(await page.$eval('input[name="kill-mode"][value="connection"]', (e) => e.checked), true);
   assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Cancel");
   assert.equal(await sheetLabel(), "Kill connection 53");
+  // Dismissing the sheet hands its review back; wait until the review arrived.
+  await killReviewed(page);
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.kill-dialog"));
   await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Kill blocker: connection 53");
@@ -537,6 +539,7 @@ try {
   );
   await page.locator(killButton).click();
   await page.waitForSelector("dialog.kill-dialog[open]");
+  await killReviewed(page);
   await page.locator(".sheet-actions ::-p-text(Cancel)").click();
   await page.waitForFunction(() => !document.querySelector("dialog.kill-dialog"));
   while (declined().length < 2) await new Promise((r) => setTimeout(r, 25));
