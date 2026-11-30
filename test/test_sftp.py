@@ -17,10 +17,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
-from myflames import sftp, sftp_api as api, sftp_jobs as jobs, ssh_connections as ssh
+from myflames import read_cancel, sftp, sftp_api as api, sftp_jobs as jobs, ssh_connections as ssh
 from myflames.workspace_store import WorkspaceStore
 
 SPEC = {'ssh_host': 'example.test', 'ssh_user': 'reader', 'ssh_port': 2222}
@@ -702,6 +703,32 @@ class TestSmallReads(Isolated):
                 session.read_small(self.PATH, limit=limit)
             self.assertEqual(server.calls, [])
 
+    def test_trickling_peer_fails_with_io_within_the_total_deadline(self):
+        # One byte per READ: each chunk is inside the packet timeout, so only
+        # the shared deadline can stop this peer.
+        session, server = self.session(files={self.PATH: b'x' * 65536}, short_read=1)
+        with mock.patch.object(sftp, 'READ_SMALL_DEADLINE', 0.5):
+            started = time.monotonic()
+            error = self.assert_reason(session, 'io')
+            elapsed = time.monotonic() - started
+        self.assertIn('did not finish the file read', str(error))
+        self.assertLess(elapsed, 10)
+        self.assertEqual(server.handles, {})
+
+    def test_cancel_between_chunks_stops_the_read_and_closes_the_handle(self):
+        cancel = threading.Event()
+
+        def stop(server, kind, rid, packet):
+            if kind == 5:
+                cancel.set()
+            return False
+
+        session, server = self.session(files={self.PATH: b'x' * 65536}, short_read=100, request_hook=stop)
+        with read_cancel.scope(cancel):
+            with self.assertRaises(read_cancel.CancelledRead):
+                session.read_small(self.PATH)
+        self.assertEqual(server.handles, {})
+
 
 class TestSessionOptions(Isolated):
     CONFIG = (b'hostname example.test\nuser reader\nport 2222\n'
@@ -984,6 +1011,39 @@ class TestAuthentication(Isolated):
         self.assertNotIn(b'one-use-123', again.stdout + again.stderr)
         helper.close()
         self.assertFalse(os.path.exists(helper.directory))
+
+    def test_stale_askpass_folders_are_swept_fresh_foreign_and_linked_ones_kept(self):
+        def folder(name, age, entries=('askpass', 'parent', 'a' * 32)):
+            path = os.path.join(self.root, name)
+            os.mkdir(path)
+            for entry in entries:
+                with open(os.path.join(path, entry), 'wb') as stream:
+                    stream.write(b'x')
+            moment = time.time() - age
+            os.utime(path, (moment, moment))
+            return path
+
+        stale = folder('myflames-ssh-stale000', sftp.ASKPASS_MAX_AGE + 60)
+        fresh = folder('myflames-ssh-fresh000', 10)
+        foreign = folder('myflames-ssh-foreign0', sftp.ASKPASS_MAX_AGE + 60,
+                         entries=('askpass', 'parent', 'b' * 32, 'notes.txt'))
+        linked_entry = folder('myflames-ssh-linked00', sftp.ASKPASS_MAX_AGE + 60, entries=('askpass',))
+        os.symlink('/etc/hostname', os.path.join(linked_entry, 'c' * 32))
+        linked_folder = os.path.join(self.root, 'myflames-ssh-itself00')
+        os.symlink(stale, linked_folder)  # lstat, never the target: a link is not swept.
+        unrelated = folder('myflames-other-0000', sftp.ASKPASS_MAX_AGE + 60)
+        removed = sftp.sweep_askpass_folders()
+        self.assertEqual(removed, [stale])
+        self.assertFalse(os.path.exists(stale))
+        for kept in (fresh, foreign, linked_entry, linked_folder, unrelated):
+            self.assertTrue(os.path.lexists(kept), kept)
+
+    def test_new_secret_session_sweeps_askpass_leftovers_first(self):
+        with mock.patch.object(sftp, 'sweep_askpass_folders') as sweep:
+            env, helper = sftp._ssh_environment('one-use-123')
+        self.addCleanup(helper.close)
+        sweep.assert_called_once_with()
+        self.assertTrue(os.path.isdir(helper.directory))
 
     def test_argv_and_environment_never_contain_password(self):
         seen = {}

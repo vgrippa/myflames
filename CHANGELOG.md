@@ -29,6 +29,9 @@ This file lists the changes merged since the last release. Add an entry under [U
 - Audit log: the recorded error number comes only from the mysql or MariaDB client's own error line, so a password that looks like an error message cannot become the error number, and a record whose outcome is unknown no longer keeps the server's echo of a statement that holds a password.
 - Exported HTML reports: a table name, alias or SQL comment in the plan can no longer run as script when you open **Learn This Operator** from the report. The lesson no longer embeds the query text.
 - Exported HTML reports cannot send anything over the network, and the lesson opened by **Learn This Operator** runs isolated from the report page, so even a future bug in a lesson could not read the report or send its contents out.
+- Folder downloads and uploads count folders, not only files, toward the transfer limit: a folder-only tree on a hostile or broken SSH server now fails before anything is created instead of scanning and creating folders without bound.
+- Cluster recovery can no longer stall on one node's SSH endpoint: each file read has a total deadline and the collection stops waiting for a node that does not answer, reporting it instead of waiting without limit.
+- SSH sign-in cleans up the private helper folders an earlier, killed run left behind, so the one-time secret file they hold is not left on disk.
 
 ### Deprecations and removals
 

@@ -8374,7 +8374,12 @@ addresses; they stay unread until a consenting saved route is supplied.
 
 Provider files are `grastate.dat` and `gvwstate.dat` under the effective
 `wsrep_data_home_dir` / provider `base_dir`, not an assumed datadir. SFTP
-reads only regular, unchanged UTF-8 files of at most 65,536 bytes. A missing
+reads only regular, unchanged UTF-8 files of at most 65,536 bytes, with a
+30 s total deadline and a cancellation check per chunk, so a peer that
+trickles one byte per READ fails the read as `io` instead of stalling. The
+whole SSH phase shares one 300 s wait: a node that does not answer in time is
+reported (`The node did not answer its SSH file read within ... seconds.`)
+instead of holding up the collection. A missing
 saved view after clean shutdown is distinct from an unreadable file.
 Permission denial names the path: `The SSH user cannot read <path> (permission
 denied). Add it to the group that owns the data directory, often mysql, then
@@ -13397,7 +13402,10 @@ it right after `Popen`, and the helper refuses any other parent, so a
 ProxyJump or ProxyCommand ssh (a grandchild that inherits `SSH_ASKPASS`)
 never receives the target's secret for its bastion. Paths handed to ssh
 options are double-quoted and refuse `"`, `%` and `$` (ssh expands tokens
-and `${VAR}` in them).
+and `${VAR}` in them). A process killed between helper creation and sign-in
+leaves the folder behind, so each new sign-in first sweeps `myflames-ssh-*`
+folders that are an hour old, owned by the user and holding only the helper's
+own files, never following links (`sweep_askpass_folders`).
 Windows fails closed for passwords and passphrases (keys and agent work).
 
 stderr is normalized (CRLF) before classification: a changed key
@@ -13503,7 +13511,9 @@ A job walks folders in its own thread: local with directory fds and
 files become `skipped` items ("Symbolic link not transferred.", "Not a
 regular file."); every created name passes `_target_name` (no separators,
 Windows device names or trailing dots). It fails before writing anything over
-10000 files or depth 64. Destination folders are reused when they exist (a
+10000 files, 10000 folders (folders count toward their own limit, so a
+folder-only remote tree cannot scan or create without bound) or depth 64.
+Destination folders are reused when they exist (a
 non-folder in the way fails that subtree only) and created with the umask.
 One failed file does not stop the others; the job ends `failed` if any did. A
 local problem (a file that shrank while uploading, a disk that refused a

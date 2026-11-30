@@ -787,6 +787,40 @@ class TestJobs(unittest.TestCase):
         self.assertFalse(remote.uploaded)
         self.assertFalse([c for c in remote.calls if c[0] == 'mkdir'])
 
+    def test_folder_only_remote_tree_fails_the_cap_before_creating_any_folder(self):
+        # A hostile server's folder-only tree: 22 per level, three levels is
+        # 11154 folders under the top, all counted toward the limit now.
+        manager, remote = self.manager()
+        remote.directory('/tree')
+
+        def row(name):
+            return {'name': name, 'mode': stat.S_IFDIR | 0o700, 'size': 0, 'is_dir': True}
+
+        parents = ['/tree']
+        for _level in range(3):
+            children = []
+            for parent in parents:
+                names = ['d%02d' % n for n in range(22)]
+                remote.listings[parent] = [row(name) for name in names]
+                children.extend(parent + '/' + name for name in names)
+            parents = children
+        final = self.finish(manager, manager.start_download(manager.opener, LABEL, ['/tree'], self.root, 'fail'))
+        self.assertEqual(final['state'], 'failed')
+        self.assertIn('more than 10000 files', final['error'])
+        self.assertEqual(os.listdir(self.root), [])
+        self.assertFalse([c for c in remote.calls if c[0] in ('get', 'put', 'mkdir')])
+
+    def test_upload_folder_cap_before_any_destination_write(self):
+        os.mkdir(self.root + '/tree')
+        for n in range(4):
+            os.mkdir(self.root + '/tree/d%d' % n)
+        manager, remote = self.manager()
+        with mock.patch.object(jobs, 'MAX_ITEMS', 3):
+            final = self.finish(manager, manager.start_upload(manager.opener, LABEL, [self.root + '/tree'], '/logs', 'fail'))
+        self.assertEqual(final['state'], 'failed')
+        self.assertIn('more than 10000 files', final['error'])
+        self.assertFalse([c for c in remote.calls if c[0] == 'mkdir'])
+
     def test_depth_cap_both_directions_before_writing_any_bytes(self):
         for direction in ('upload', 'download'):
             with self.subTest(direction=direction), tempfile.TemporaryDirectory(dir=self.root) as target:
