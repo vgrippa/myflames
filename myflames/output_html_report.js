@@ -120,12 +120,18 @@ function exportJSON() {
     var html = tpl.innerHTML || "";
     var payload = {
       controls: hook.controls || {},
-      query_sql: hook.query_sql || "",
       note: hook.note || ""
     };
+    // JSON.stringify does not escape script terminators, U+2028/U+2029 or
+    // "&", any of which can break out of the inline bootstrap below (plan
+    // text like table names reaches note). Escape them as \uXXXX so the
+    // srcdoc parser never sees a script terminator or markup from plan data.
+    var payloadJson = JSON.stringify(payload).replace(/[<>&\u2028\u2029]/g, function(c) {
+      return "\\u" + ("0000" + c.charCodeAt(0).toString(16)).slice(-4);
+    });
     // Bootstrap the lesson's teachRuntime controls.
     var bootstrap = "<script>(function(){"
-      + "var ctx=" + JSON.stringify(payload) + ";"
+      + "var ctx=" + payloadJson + ";"
       + "function run(){"
       + "if(window.teachRuntime&&typeof window.teachRuntime.bootstrapFromObject==='function'){"
       + "window.teachRuntime.bootstrapFromObject(ctx);"
@@ -139,18 +145,20 @@ function exportJSON() {
     // last visible element on the page.
     var complexity = complexityFragmentFor(hook);
     if (complexity && /<footer\b/i.test(html)) {
-      html = html.replace(/<footer\b/i, complexity + "<footer");
+      html = html.replace(/<footer\b/i, function () { return complexity + "<footer"; });
     } else if (complexity && /<\/main>/i.test(html)) {
-      html = html.replace(/<\/main>/i, "</main>" + complexity);
+      html = html.replace(/<\/main>/i, function () { return "</main>" + complexity; });
     } else {
       // Last resort — fall back to just before </body>.
       html = /<\/body>/i.test(html)
-        ? html.replace(/<\/body>/i, complexity + "</body>")
+        ? html.replace(/<\/body>/i, function () { return complexity + "</body>"; })
         : html + complexity;
     }
-    // Bootstrap script goes before </body> as before.
+    // Bootstrap script goes before </body> as before. Every insertion above
+    // and below uses a function replacer, so $&, $` and $' are never expanded
+    // if plan text (the note in the bootstrap) ever reaches a replacement.
     if (/<\/body>/i.test(html)) {
-      return html.replace(/<\/body>/i, bootstrap + "</body>");
+      return html.replace(/<\/body>/i, function () { return bootstrap + "</body>"; });
     }
     return html + bootstrap;
   }

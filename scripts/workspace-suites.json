@@ -955,6 +955,13 @@
       "timeout": 180,
       "reason": "Report table export checks bundled with esbuild in Node; no browser needed."
     },
+    "report-teach-abuse.mjs": {
+      "kind": "suite",
+      "script": "test:report-teach-abuse",
+      "timeout": 180,
+      "safety": "Opens exported report files as file:// in headless Chrome and asserts injected markup gains no attribute on the report document (line 106) and adds no element to the lesson frame; the suite opens no sockets itself.",
+      "reason": "Abuse suite for SA2-1: a plan whose table name and alias hold \"</script><img src=x onerror=...>\" renders reports locally (spawns PYTHON), opens them as file:// and clicks every operator plus Learn This Operator on a fresh page each."
+    },
     "report.mjs": {
       "kind": "suite",
       "script": "test:report",

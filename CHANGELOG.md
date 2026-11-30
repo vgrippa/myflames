@@ -17,6 +17,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Security fixes
 
 - Audit log: the recorded error number comes only from the mysql or MariaDB client's own error line, so a password that looks like an error message cannot become the error number, and a record whose outcome is unknown no longer keeps the server's echo of a statement that holds a password.
+- Exported HTML reports: a table name, alias or SQL comment in the plan can no longer run as script when you open **Learn This Operator** from the report. The lesson no longer embeds the query text.
 
 ### Deprecations and removals
 

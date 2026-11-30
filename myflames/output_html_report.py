@@ -242,10 +242,16 @@ def _sanitize_for_jsonld(payload):
 
     JSON itself is already valid inside ``<script>`` tags except when the
     literal string ``</`` appears (which would terminate the script early).
-    We also escape ``<!--`` and ``-->`` defensively.
+    We also escape ``>``, ``&`` and the U+2028/U+2029 line separators so the
+    serialized payload never carries markup or script-breaking characters,
+    and ``<!--`` / ``-->`` defensively.
     """
     s = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=False)
-    s = s.replace("<", "\\u003c").replace(">", "\\u003e")
+    s = (s.replace("&", "\\u0026")
+          .replace("<", "\\u003c")
+          .replace(">", "\\u003e")
+          .replace("\u2028", "\\u2028")
+          .replace("\u2029", "\\u2029"))
     return s
 
 
