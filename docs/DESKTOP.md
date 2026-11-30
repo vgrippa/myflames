@@ -1,15 +1,15 @@
 # Desktop app
 
 The desktop app uses Electron to host the existing React and TypeScript
-workspace, with Python providing the same engine and CLI. Download size is
+workspace, with Python providing the same engine. Download size is
 secondary to consistent rendering and reliable native integration.
 
 The workspace ships as this macOS app (Apple Silicon, signed with a
 Developer ID and notarized by Apple), with a Windows x64 installer as an
 unsigned preview. There is
-no browser version, and `myflames ui` is deprecated; the app uses it
-internally to start its backend. The Python CLI (`pip install myflames`) remains
-for the command-line tools. Linux distribution is deferred. The Windows
+no browser version; the app starts the backend (`myflames/backend.py`, its
+`ui` mode) internally. The Python command line and the `myflames-mcp` agent
+tools were removed in 3.7.0. Linux distribution is deferred. The Windows
 installer is built and smoke-tested in CI and attached to releases unsigned
 ([Windows build](../apps/desktop/README.md#build-the-windows-installer-preview)).
 
@@ -20,8 +20,8 @@ drag `myflames.app` to Applications. The app is signed with a Developer ID and
 notarized by Apple, so it opens from Finder like any other downloaded app.
 Releases before 3.3.0 were unsigned zips: Control-click those and choose Open
 the first time. App data lives
-under `~/Library/Application Support/myflames-desktop`, separate from the CLI's
-`~/.myflames`. The minimum window size is 720 by 520 pixels.
+under `~/Library/Application Support/myflames-desktop`, separate from a
+source-checkout backend's `~/.myflames`. The minimum window size is 720 by 520 pixels.
 
 `apps/desktop` is the development foundation. It opens the real workspace.
 The working workspace now uses this design direction: compact neutral
@@ -200,4 +200,4 @@ from the account's profile folder whatever HOME and USERPROFILE say. Tunnels
 were checked on Windows 11 (OpenSSH_for_Windows 9.5p2) through the command
 line, not yet through the packaged app. Existing API authentication,
 write policy, privilege checks and audit remain enforced. Desktop development
-uses a separate data directory and must not open the user's CLI workspace.
+uses a separate data directory and must not open the user's own workspace data.

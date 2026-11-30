@@ -9,15 +9,16 @@ New here? Skim [ROADMAP.md](ROADMAP.md) first for the project's direction, what'
 ```bash
 git clone https://github.com/vgrippa/myflames.git
 cd myflames
-python3 -m pip install -e .   # editable install
 ```
 
-The Python package itself has zero external dependencies — Python 3.7+ stdlib only. Two **build-time / dev-time** toolchains live in `assets/`:
+There is no install step: the backend runs from the source tree (`python3 -m myflames ui --port 0 --no-browser`, the entry the desktop app starts).
+
+The Python package itself has zero external dependencies: Python 3.14 (the version the desktop app bundles) and the standard library only. Two **build-time / dev-time** toolchains live in `assets/`:
 
 - **The Tier-1 lesson runtime bundle** ([assets/src/runtime.ts](assets/src/runtime.ts) → committed bundle at [myflames/assets/anim-runtime.js](myflames/assets/anim-runtime.js)). Only needed if you edit the TypeScript source — see [Rebuilding the Tier-1 animation bundle](#rebuilding-the-tier-1-animation-bundle).
 - **The headless animation harness** (Puppeteer). Only needed if you edit a `<lesson>.js` file — see [Validating lesson animations](#validating-lesson-animations).
 
-End users (anyone who only runs `pip install myflames`) never touch these.
+End users (the packaged desktop app) never touch these.
 
 ## Running tests
 
@@ -38,7 +39,7 @@ Every new feature or logic change **must** include tests. The Python suite is th
 
 ```
 myflames/
-  cli.py              # CLI entry point, argument parsing, live-connection
+  backend.py          # Backend entry: ui mode, --version, internal workers
   parser.py           # Single parser for MySQL + MariaDB EXPLAIN JSON
   flamegraph.py       # Flame graph SVG renderer
   output_bargraph.py  # Bar chart SVG renderer
@@ -98,7 +99,7 @@ scripts/
 
 ## Key constraints
 
-- **No external dependencies.** stdlib only. Python 3.7+ compatible (no walrus operator, no `match` statements).
+- **No external dependencies.** Stdlib only. Python 3.14, the version the desktop app bundles; no older-Python compatibility code.
 - **Single parser.** Never parse JSON in output modules — always use `parser.parse_explain()`.
 - **SVG rules.** Always update both `height` AND `viewBox` together.
 - **Preserve input order.** Do not sort `inputs[]` in the JSON — order is semantically significant (outer vs inner table).
