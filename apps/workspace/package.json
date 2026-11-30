@@ -134,7 +134,8 @@
     "test:files-live": "npm run build && node test/files-live.mjs",
     "test:editor-explain-live": "npm run build && node test/editor-explain-live.mjs",
     "test:editor-live": "npm run build && node test/editor-live.mjs",
-    "test:report-teach-abuse": "node test/report-teach-abuse.mjs"
+    "test:report-teach-abuse": "node test/report-teach-abuse.mjs",
+    "test:safe-frames": "node test/safe-frames.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",

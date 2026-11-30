@@ -43,6 +43,11 @@ export function printReport(content: string, onError: (error: string) => void = 
   const frame = document.createElement("iframe");
   frame.title = "Printable report";
   frame.dataset.reportPrint = "true";
+  // Report and plan text is untrusted: the frame gets no script capability.
+  // allow-same-origin keeps the srcdoc document reachable for print() and
+  // afterprint, and allow-modals lets print() open the dialog in a sandboxed
+  // frame (without it the call would fail). allow-scripts is never granted.
+  frame.setAttribute("sandbox", "allow-same-origin allow-modals");
   frame.style.cssText = "position:fixed;left:-10000px;top:0;width:1200px;height:800px;border:0";
   frame.onload = () => {
     const win = frame.contentWindow;
