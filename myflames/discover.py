@@ -1161,7 +1161,7 @@ def find_statement(conn, digest, schema=None):
     """
     if not isinstance(digest, str) or not re.match(r"\A[0-9a-fA-F]{8,64}\Z", digest):
         raise ValueError("Pass a statement digest: 8 to 64 hexadecimal characters "
-                         "(myflames top --json lists them).")
+                         "(the Top statements view lists them).")
     digest = digest.lower()
     engine, version, _, _, items, _ = _digest_rows(
         conn, ["DIGEST LIKE '%s%%'" % digest], "ORDER BY SUM_TIMER_WAIT DESC LIMIT 50")
@@ -1169,7 +1169,7 @@ def find_statement(conn, digest, schema=None):
         raise ValueError(
             "No statement digest starting with %s is in performance_schema."
             "events_statements_summary_by_digest. It may have been evicted or the table "
-            "truncated; run myflames top to list the current digests." % digest)
+            "truncated; the Top statements view lists the current digests." % digest)
     digests = sorted(set(item["digest"] for item in items))
     if len(digests) > 1:
         raise ValueError("Digest prefix %s matches %d statements (%s); use more characters."
@@ -1181,7 +1181,7 @@ def find_statement(conn, digest, schema=None):
 
 def top_report(conn, limit=20, schema=None, order="total", table=None, extra_metrics=False,
                server_context=True, with_identity=False):
-    """The ``top-1.0`` JSON envelope shared by the CLI and the UI.
+    """The ``top-1.0`` JSON envelope behind the workspace's Top statements view.
 
     *table* (``"schema.table"``, a pair, or ``{"schema", "table"}``) keeps
     only digests that read a table without an index and whose text names
@@ -1424,7 +1424,7 @@ def running_statements(conn, min_seconds=0):
 
 
 def running_report(conn, min_seconds=0):
-    """The ``running-1.0`` JSON envelope shared by the CLI and the UI."""
+    """The ``running-1.0`` JSON envelope behind the workspace's Sessions view."""
     if isinstance(min_seconds, bool) or not isinstance(min_seconds, (int, float)) \
             or not 0 <= min_seconds <= 31536000 or min_seconds != min_seconds:
         raise ValueError("Minimum seconds must be a number from 0 to 31536000.")

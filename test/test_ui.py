@@ -1315,10 +1315,10 @@ class TestWorkspaceHTTP(unittest.TestCase):
         from myflames import ui
         secret = 'hunter2-Pa55'
         cases = (
-            ('/api/live/sessions', 'Could not read this from the server. Try Refresh or the CLI.'),
-            ('/api/live/replication', 'Could not read this from the server. Try Refresh or the CLI.'),
-            ('/api/analyze', 'Could not render this plan. Try another view or the CLI.'),
-            ('/api/profiles/list', 'Could not complete the request. Try again or use the CLI.'),
+            ('/api/live/sessions', 'Could not read this from the server. Try Refresh.'),
+            ('/api/live/replication', 'Could not read this from the server. Try Refresh.'),
+            ('/api/analyze', 'Could not render this plan. Try another view.'),
+            ('/api/profiles/list', 'Could not complete the request. Try again.'),
         )
         for path, message in cases:
             with self.subTest(path=path):

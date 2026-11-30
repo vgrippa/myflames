@@ -1,7 +1,7 @@
 """Who is blocking whom: a lock report for MySQL and MariaDB, plus one guarded KILL.
 
-:func:`lock_report` returns the ``locks-1.1`` envelope shared by
-``myflames locks`` and the workspace's Locks tab: open InnoDB transactions,
+:func:`lock_report` returns the ``locks-1.1`` envelope behind
+the workspace's Locks tab: open InnoDB transactions,
 row locks, row lock waits, metadata lock waits, one blocking tree over all of
 them with the root blockers marked, DDL statements waiting for a metadata lock
 with their blockers and the sessions queued behind them, whether this account
@@ -161,8 +161,8 @@ SERVER_TRX_QUERY_MAX = 1024
 RAW_DEADLOCK_CAP = 65536
 DEADLOCK_RECORDS_CAP = 5
 
-KILL_NOTE = ("myflames ends a session only when you choose Kill blocker (or run myflames locks "
-             "--kill ID) and confirm. KILL QUERY n stops only the running statement; inside a "
+KILL_NOTE = ("myflames ends a session only when you choose Kill blocker "
+             "and confirm. KILL QUERY n stops only the running statement; inside a "
              "transaction (after START TRANSACTION or BEGIN, or with autocommit=0), the transaction stays open and keeps its row and metadata "
              "locks until it commits or rolls back (in autocommit mode the statement is the "
              "whole transaction). KILL n closes the connection and rolls back its open "
@@ -509,7 +509,7 @@ def lock_report(conn, limit=500, waits_only=False, deadlock_only=False, identity
     r = _Report(engine, version, ver, ps_on, limit, scope)
     r.identity = conn_identity(conn, engine, version)
     # Bind a later Kill confirmation to the server that supplied this report.
-    # Only the workspace asks (identity=True); the CLI Kill path re-reads it.
+    # Only the workspace asks (identity=True); kill_cli re-reads it.
     r.server_identity = {}
     if identity:
         try:
@@ -2265,7 +2265,7 @@ def _assemble(r, deadlock, waits_only):
     }
 
 
-# ---- text output for the CLI ---------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 def _one_line(text, width):
     text = " ".join((text or "").split())
@@ -2360,7 +2360,7 @@ def _tree_lines(node, depth, out):
                 detail, "%s or %s" % (xa["commit"], xa["rollback"]) if xa.get("xid")
                 else "XA COMMIT or XA ROLLBACK"))
         elif node.get("kill_allowed"):
-            out.append("%sor, after a confirmation: myflames locks --kill %d" % (detail, node["connection_id"]))
+            out.append("%sor with Kill blocker, after a confirmation" % detail)
     if node.get("repeat"):
         out.append("%s(shown above)" % detail)
     if node.get("truncated"):
@@ -2441,8 +2441,7 @@ def _ddl_lines(d, report, out):
             out.append("    prepared XA transaction: ending the session releases nothing; end it with %s" % (
                 "%s or %s" % (xa["commit"], xa["rollback"]) if xa.get("xid") else "XA COMMIT or XA ROLLBACK"))
         elif b["kill_allowed"]:
-            out.append("    end it: myflames locks --kill %d%s" % (
-                b["connection_id"], "" if not b["running"] else "  (or --kill %d --query)" % b["connection_id"]))
+            out.append("    end it: Kill blocker in the Locks tab")
         elif b["kill_allowed"] is False:
             out.append("    ending it needs another account (see notes): KILL %d" % b["connection_id"])
     if d["blockers_truncated"]:
@@ -3325,7 +3324,7 @@ def _find_view(report, cid):
 
 
 def describe_target(report, target, cid, mode):
-    """Lines that describe a session before ending it (shared by the CLI prompt)."""
+    """Lines that describe a session before ending it (the confirmation prompt)."""
     view = _find_view(report, cid)
     trx = (target or {}).get("trx")
     lines = ["Connection %d: %s@%s%s" % (cid, target.get("user") or "?", target.get("host") or "?",
@@ -3379,7 +3378,7 @@ def _kill_cli_review(conn, connection_id):
 
 def kill_cli(conn, connection_id, mode="connection", assume_yes=False, quiet=False, stdin=None, stderr=None,
              audit=None, policy_text=None):
-    """``myflames locks --kill ID``: show the session, confirm, end it, show the outcome.
+    """Show the session, confirm, end it, show the outcome.
 
     Returns ``(exit code, kill-1.0 result)``: 0 ended, 1 declined or refused
     (by myflames or by the server). Bad input and connection failures raise,
@@ -3399,7 +3398,7 @@ def kill_cli(conn, connection_id, mode="connection", assume_yes=False, quiet=Fal
     decision = dbops.decide(dbops.classify(statement), safety["type"], safety["read_only"],
                             safety.get("profile_name"))
     # Confirmation follows the target description; read-only is enforced here
-    # too, for callers other than workspace_cli._kill_command.
+    # too, so a caller that skipped dbops.gate is still blocked.
     blocked = dbops.gate(decision, confirmed=assume_yes)
     if blocked and blocked[0] == "refused":
         result = refused_result(connection_id, mode, blocked[1])
@@ -3462,8 +3461,8 @@ def kill_cli(conn, connection_id, mode="connection", assume_yes=False, quiet=Fal
         "\n".join(lines), "End it with %s? [y/N] " % (verb % connection_id),
         assume_yes=assume_yes, quiet=quiet, stdin=stdin, stderr=stderr,
         passwords=(audit.password,) if audit is not None else (),
-        no_terminal_message="Not sent: stdin is not a terminal, so myflames cannot ask you to confirm. "
-                            "Re-run with --yes to end connection %d." % connection_id,
+        no_terminal_message="Not sent: stdin is not a terminal, so myflames cannot ask you to confirm; "
+                            "pass assume_yes to end connection %d without asking." % connection_id,
         decline_message="Nothing was ended.")
     if problem:
         result["status"], result["message"] = problem[0], problem[2]
@@ -3477,8 +3476,8 @@ def kill_cli(conn, connection_id, mode="connection", assume_yes=False, quiet=Fal
     except KeyboardInterrupt:
         # kill_session has already finished the audit, so the outer CLI's
         # pending-record check cannot detect this uncertain send anymore.
-        raise ValueError("Cancelled. The KILL may already have reached the server; check with: "
-                         "myflames sessions --all") from None
+        raise ValueError("Cancelled. The KILL may already have reached the server; check the "
+                         "Sessions view.") from None
     if result["status"] != "killed":
         return 1, result
     if waiting:

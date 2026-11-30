@@ -1772,7 +1772,7 @@ class TestDDLBlockers(LockCase):
                      '3m20s, transaction open 3m20s, 0 rows changed',
                      '    usual culprit: a transaction left open after using the table',
                      '    last statement: SELECT COUNT(*) FROM m',
-                     '    end it: myflames locks --kill 26',
+                     '    end it: Kill blocker in the Locks tab',
                      '  queued behind it: connection 29 SELECT * FROM m (10s)'):
             self.assertIn(line, text)
 
@@ -2080,8 +2080,8 @@ class TestKillPrivilege(LockCase):
                                     "another user's session needs CONNECTION_ADMIN or SUPER."))
         self.assertEqual([t['kill_allowed'] for t in r['transactions']], [True, False, True, True, True])
         text = locks.format_text(r)
-        self.assertIn('or, after a confirmation: myflames locks --kill 23', text)
-        self.assertNotIn('myflames locks --kill 26', text)
+        self.assertIn('or with Kill blocker, after a confirmation', text)
+        self.assertNotIn('myflames locks --kill', text)
         self.assertIn('ending it needs another account (see notes): KILL 26', text)
 
     def test_mysql_system_user_note(self):
@@ -3063,7 +3063,7 @@ class TestKillCLI(LockCase):
             else:
                 audit.outcome([tagged], 'declined', outcome='declined', message='Cancelled before sending.')
             return fail('Cancelled.' + (' The KILL may already have reached the server, so its outcome is '
-                                        'unknown; check with: myflames sessions --all' if audit.pending else ''))
+                                        'unknown; check the Sessions view.' if audit.pending else ''))
         except EOFError:
             audit.outcome([tagged], 'declined', outcome='declined', message='Password prompt cancelled.')
             return fail('Password prompt cancelled.')
@@ -3120,7 +3120,7 @@ class TestKillCLI(LockCase):
         code, out, err = self.call(scenario, '--kill', '41', stdin=stdin)
         self.assertEqual((code, scenario.kills(), stdin.read), (2, [], 0))
         self.assertIn('Not sent: stdin is not a terminal', err)
-        self.assertIn('Re-run with --yes to end connection 41.', err)
+        self.assertIn('pass assume_yes to end connection 41 without asking.', err)
         self.assertIn('Connection 41: app@172.17.0.1', err, 'the details are shown even when refusing')
 
     def test_yes_skips_the_prompt_and_json_and_quiet(self):
@@ -3260,7 +3260,7 @@ class TestKillAudit(LockCase):
         self.assertEqual(scenario.conn.calls, [])
         self.assertEqual(out, '')
         self.assertIn('Connection prod is read-only in myflames', err)
-        self.assertIn('myflames profiles set prod --read-write', err)
+        self.assertIn('turn off Read-only in its settings', err)
         [record] = self.records()
         self.assertEqual((record['status'], record['outcome'], record['connection']['profile_name'],
                           record['connection']['read_only']), ('refused', 'read_only', 'prod', True))

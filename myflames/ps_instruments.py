@@ -1,8 +1,8 @@
 """Performance Schema instruments: what is on, what each part gives myflames
 and the DBA, what it costs, and the statements that change it.
 
-:func:`instruments_report` returns the ``instruments-1.0`` envelope shared by
-``myflames instruments`` and the workspace's Server > Instruments tab. It
+:func:`instruments_report` returns the ``instruments-1.0`` envelope behind
+the workspace's Server > Instruments tab. It
 reads ``setup_instruments``, ``setup_consumers``, ``setup_actors``,
 ``setup_objects``, a few variables and Performance Schema's own memory, and
 nothing else. Every UPDATE, INSERT or DELETE in the report is text for the
@@ -1315,7 +1315,7 @@ def _notes(server, report, notes):
     if objects and objects["state"] != "default":
         notes.append("setup_objects is not the default; tables in disabled schemas are not recorded.")
 
-# ---- text output for the CLI -----------------------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 
 _STATE_TEXT = {"on": "on", "off": "off", "partial": "partly on", "counted": "on, not timed", "absent": "absent",
@@ -1357,7 +1357,7 @@ def format_text(report):
         rows.append([c["name"], state, "ON" if c["default"] else "OFF", c["cost"]["level"]])
     lines.extend("  " + l for l in table_text(["CONSUMER", "STATE", "DEFAULT", "COST"], rows).split("\n"))
     lines.append("")
-    lines.append("PRESETS (myflames instruments --preset NAME prints the statements)")
+    lines.append("PRESETS (choose one in the Instruments view to see its statements)")
     rows = []
     for p in report["presets"]:
         state = {True: "already in place", False: "would change this server", None: "?"}[p["applied"]]

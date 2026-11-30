@@ -375,7 +375,7 @@ def _version_index(catalog, text):
     match = _VERSION_TEXT.search(text.strip())
     version = match.group(0) if match else None
     if version not in catalog.by_version:
-        raise ValueError('%s is not a cataloged %s release; list them with: myflames config versions list.'
+        raise ValueError('%s is not a cataloged %s release; the Versions tab of the Parameters view lists them.'
                          % (text, catalog.product))
     return catalog.by_version[version]
 

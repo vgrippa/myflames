@@ -1,4 +1,4 @@
-"""myflames teach — interactive database algorithm lessons.
+"""Interactive database algorithm lessons (the workspace's Learn place).
 
 Self-contained HTML files that animate database algorithms with correct
 MySQL 8.4 and MariaDB 11.x cost models. Every lesson is a single HTML
@@ -81,7 +81,7 @@ CURRICULUM = [
 ]
 
 
-def render_catalog_html(title: str = "myflames teach: algorithm catalog") -> str:
+def render_catalog_html(title: str = "myflames Learn: algorithm catalog") -> str:
     """Render the full lesson catalog as a self-contained HTML index page.
 
     This is the "myteach" hub — the central entry-point every report
@@ -172,7 +172,7 @@ def render_catalog_html(title: str = "myflames teach: algorithm catalog") -> str
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{_html.esc(title)}</title>
-  <meta name="description" content="Catalog of interactive myflames teach lessons: join strategies, index access, scans, cache.">
+  <meta name="description" content="Catalog of interactive myflames lessons: join strategies, index access, scans, cache.">
   <style>
     {_html._THEME_CSS}
     * {{ box-sizing: border-box; }}

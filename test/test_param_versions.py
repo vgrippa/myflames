@@ -548,7 +548,7 @@ class HttpApiTest(Cataloged):
              'Could not complete the request: Choose engine mysql or mariadb.'),
             ({'engine': 'mysql', 'from': '8.0.30', 'to': '8.9.9'},
              'Could not complete the request: 8.9.9 is not a cataloged MySQL release; '
-             'list them with: myflames config versions list.'),
+             'the Versions tab of the Parameters view lists them.'),
             ({'engine': 'mysql', 'from': '8.0.30'},
              'Could not complete the request: Choose a cataloged version for to, at most 32 characters.'),
             ({'engine': 'mysql', 'from': '8.0.30', 'to': 'x' * 33},

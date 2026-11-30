@@ -1,8 +1,8 @@
 """Full analysis: one read-only report over every Server view, with ranked
 findings, per-area sections, and the statements behind the numbers.
 
-:func:`analysis_report` returns the ``report-1.0`` envelope shared by
-``myflames report`` and ``POST /api/live/report``. It runs the existing
+:func:`analysis_report` returns the ``report-1.0`` envelope behind
+``POST /api/live/report``. It runs the existing
 views once on one connection (each statement is its own short client call):
 Health, Waits and I/O first (they sample over a window, so the total time is
 the longest window, not the sum), then Parameters, InnoDB, Sessions,
@@ -1379,7 +1379,7 @@ def _table_rows_state(t):
 
 
 def format_text(report):
-    """The default terminal output (server strings are escaped by the CLI)."""
+    """The default terminal output (server strings are escaped with terminal_text)."""
     wrap = textwrap.TextWrapper(width=_WRAP, initial_indent="    ", subsequent_indent="    ")
     s = report["summary"]
     h = report["header"]
@@ -1769,7 +1769,7 @@ def export(report, fmt, source=None):
         raise ValueError("Choose a format: json, %s." % ", ".join(FORMATS))
     # Server strings (statement text, object names, errors) can carry
     # terminal control characters; they print as visible \uXXXX escapes in
-    # every text format, as on the CLI (connector.terminal_text).
+    # every text format (connector.terminal_text).
     return terminal_text(FORMATS[fmt](report))
 
 

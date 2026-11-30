@@ -1109,8 +1109,7 @@ def _render_token_savings(sidecar, raw_plan_text):
                 sonnet["saved_usd_per_1k_queries"]))
     parts.append('  </dl>')
     parts.append(
-        '  <p class="tok-note">Estimate ({}). Prices as of {} ({} input). '
-        'Generate the digest with <code>myflames digest</code>.</p>'.format(
+        '  <p class="tok-note">Estimate ({}). Prices as of {} ({} input).</p>'.format(
             xml_escape(c["method"]), c["pricing_as_of"], sonnet.get("label", "Sonnet 4.6")))
     parts.append('</section>')
     return "\n".join(parts)

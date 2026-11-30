@@ -10,7 +10,7 @@ engine-specific name is simply absent; ``SELECT @@x`` would fail), a few
 Schema off; ``information_schema.SYSTEM_VARIABLES`` on MariaDB), and the
 InnoDB tablespace sizes (needs PROCESS). Nothing is changed: suggested
 statements are text for the user to run, each with why and a caveat. Changing
-a setting is variables.py (``myflames config set``, the inspector's Change),
+a setting is variables.py (the inspector's Change),
 one confirmed statement at a time; each setting carries ``dynamic`` from
 :func:`variables.static_dynamic` so the inspector can label it.
 
@@ -893,8 +893,9 @@ def compute_config(server, status, raw, notes=None):
                  "FLUSH STATUS on MySQL and MariaDB 11.4 or older, and with FLUSH GLOBAL STATUS on MariaDB 11.5 "
                  "and later, which also resets the temporary-table and tables-opened counts.")
     notes.append("Statuses are rules of thumb, not verdicts; each check says which rule it uses. The review never "
-                 "changes a setting: read a suggestion's caveat first, then change it yourself or with Change "
-                 "(myflames config set), which shows the exact statement and asks before sending it.")
+                 "changes a setting: read a suggestion's caveat first, then change it yourself or with "
+                 "'Change this parameter…' in the Parameters view, which shows the exact statement and asks "
+                 "before sending it.")
     report = base_report(SCHEMA_VERSION, server)
     report.update({"summary": summary, "groups": [{"key": k, "label": l} for k, l in GROUPS], "checks": checks,
                    "notes": notes})
@@ -905,7 +906,7 @@ def at_or_worse(report, level):
     floor = SEVERITY[level]
     return [c for c in report["checks"] if SEVERITY.get(c["status"], -1) >= floor]
 
-# ---- text output for the CLI -------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 _MARK = {"ok": "ok", "watch": "WATCH", "problem": "PROBLEM", "info": "-", "unknown": "?"}
 

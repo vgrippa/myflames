@@ -3199,8 +3199,7 @@ def decide(verdict, connection_type=DEFAULT_CONNECTION_TYPE, read_only=False, na
         action, title, text = "allow", "Read", "Reads only, so it runs without a confirmation."
     elif read_only:
         action, title = "refuse", "Read-only connection"
-        how = ("turn off Read-only in its settings, or run: myflames profiles set %s --read-write" % _quote_arg(name)
-               if name else "turn off Read-only in its settings")
+        how = "turn off Read-only in its settings"
         text = "%s is read-only in myflames, so %s %s not sent. To allow writes, %s." % (
             label, what, "were" if count > 1 else "was", how)
     elif ctype == "production":
@@ -3217,11 +3216,6 @@ def decide(verdict, connection_type=DEFAULT_CONNECTION_TYPE, read_only=False, na
             "read_only": read_only, "tone": tone, "title": title, "text": text,
             "reasons": list(verdict.get("reasons") or []), "statements": statements,
             "session_guard": list(READ_ONLY_SESSION_GUARD) if read_only else []}
-
-
-def _quote_arg(value):
-    value = str(value)
-    return value if re.match(r"^[\w.@:-]+$", value) else "'%s'" % value.replace("'", "'\\''")
 
 
 def policy_summary(decision):
@@ -3249,7 +3243,7 @@ def cli_confirm(description, prompt, assume_yes=False, quiet=False, stdin=None, 
     Callers own policy checks and the audit record, including refusals before
     a plan exists. They must record this result before reporting an unsent
     failure. No execution or policy override occurs here. ``expected`` makes
-    this an exact typed guard; only its line terminator is removed. ``--yes``
+    this an exact typed guard; only its line terminator is removed. ``assume_yes``
     bypasses yes/no input, never a typed guard without a matching ``supplied``.
     """
     from .connector import terminal_text
@@ -3273,7 +3267,8 @@ def cli_confirm(description, prompt, assume_yes=False, quiet=False, stdin=None, 
                 clean(mismatch_message or "Not sent: the typed target must match exactly."))
     if not stdin.isatty():
         return ("refused", "no_terminal", clean(no_terminal_message or
-                "Not sent: stdin is not a terminal, so myflames cannot ask you to confirm. Re-run with --yes."))
+                "Not sent: stdin is not a terminal, so myflames cannot ask you to confirm; pass assume_yes "
+                "to pre-confirm."))
     if not ask:
         return None
     stderr.write(clean(prompt))

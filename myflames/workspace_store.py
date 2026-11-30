@@ -1120,7 +1120,8 @@ class WorkspaceStore:
         if len(matches) > 1:
             raise ValueError('Several connection profiles are named %r; use the profile ID instead.' % name_or_id)
         if not matches:
-            raise ValueError('No saved connection profile named %r. List them with: myflames profiles list' % name_or_id)
+            raise ValueError('No saved connection profile named %r. The Connections section of Home lists '
+                             'the saved connections.' % name_or_id)
         return matches[0]
 
     def save(self, kind, payload, key=None, password=None, remember=None):
@@ -2529,7 +2530,8 @@ class WorkspaceStore:
             items = self._versions(where, args, 'ORDER BY number DESC, saved_at DESC LIMIT 1' if source is not None
                                    else 'ORDER BY saved_at DESC, number DESC LIMIT 1')
             if not items:
-                raise ValueError('No saved schema version of %s yet. Save one with: myflames schema save'
+                raise ValueError('No saved schema version of %s yet. Save one with Save version… in '
+                                 'Schema versions.'
                                  % (source or 'this database'))
             return items[0]
         exact = self._versions(['id = ?'], [ref])
@@ -2542,10 +2544,10 @@ class WorkspaceStore:
         if not matches:
             matches = self._versions(['name = ?'], [ref], 'LIMIT 2')
         if len(matches) > 1:
-            raise ValueError('%d saved schema versions match %r; use the ID instead (myflames schema list).'
+            raise ValueError('%d saved schema versions match %r; choose the exact one in Schema versions.'
                              % (len(matches), ref))
         if not matches:
-            raise ValueError('No saved schema version matches %r. List them with: myflames schema list' % ref)
+            raise ValueError('No saved schema version matches %r; Schema versions lists them.' % ref)
         return matches[0]
 
     # -- Parameter snapshots (param_compare.py) -------------------------------
@@ -2608,7 +2610,8 @@ class WorkspaceStore:
         if not ref:
             raise ValueError('Choose a parameter snapshot ID or latest.')
         if not self.path.exists():
-            raise ValueError('No saved parameter snapshots. Save one with: myflames config snapshot save')
+            raise ValueError('No saved parameter snapshots. Save one with Save snapshot… in the Compare tab '
+                             'of the Parameters view.')
         # Match IDs in SQLite, without imposing the list endpoint's page limit.
         with closing(self._connect()) as conn, conn:
             if ref == 'latest':
@@ -2618,7 +2621,8 @@ class WorkspaceStore:
             else:
                 row = conn.execute('SELECT id FROM parameter_snapshots WHERE id = ?', (ref,)).fetchone()
         if row is None:
-            raise ValueError('No saved parameter snapshot matches this ID; use myflames config snapshot list.')
+            raise ValueError('No saved parameter snapshot matches this ID; the Compare tab of the Parameters '
+                             'view lists them.')
         return self.parameter_snapshot_get(row[0])
 
     def parameter_snapshot_delete(self, key):

@@ -462,8 +462,8 @@ class TestGroupReplication(ReplicationCase):
         self.assertIsNone(channel(report, 'group_replication_applier'))
         self.assertEqual(report['summary']['channels'], 0)
         self.assertRegex(report['message'], r'not a replica: SHOW REPLICA STATUS returned no asynchronous channel\. '
-                                            r'Its group_replication_applier channel belongs to Group Replication: Cluster '
-                                            r'\(myflames cluster\) shows the group\.')
+                                            r'Its group_replication_applier channel belongs to Group Replication: the Cluster '
+                                            r'place shows the group\.')
         self.assertEqual(rp.format_text(report), report['message'] + '\n')
         with self.assertRaisesRegex(ValueError, 'no replication channel named'):
             rp.plan_skip(report, 'group_replication_applier')

@@ -126,9 +126,8 @@ def build_findings(payload):
     return findings
 
 
-#: The rule catalog: one entry per warning category, in display order.
-#: ``myflames check --list-rules`` / ``advise --list-rules`` print it, and
-#: ``advise --json`` attaches the matching ``docs`` link to each finding.
+#: The rule catalog: one entry per warning category, in display order. A rule
+#: listing prints it, and each finding carries the matching ``docs`` link.
 #: Modeled on MySQL Shell's upgrade checker, where every check has a stable
 #: ID, a title, and a documentation link.
 RULES = (

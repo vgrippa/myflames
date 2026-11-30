@@ -387,7 +387,7 @@ class TestRules(IndexCase):
                 report = indexes.compute_indexes(server(engine), raw(rows, usage=usage), 'shop')
                 text = indexes.format_text(report)
                 self.assertEqual(text.count('Statements: '), 1)
-                self.assertIn('Statements: myflames top --order no_index --table shop.u', text)
+                self.assertIn("Statements: the Top statements view, order 'Reads without an index', table shop.u", text)
                 self.assertGreater(text.index('Statements: '), text.index('TABLES READ WITHOUT AN INDEX'))
                 report['full_scans'] = []
                 self.assertNotIn('Statements: ', indexes.format_text(report))

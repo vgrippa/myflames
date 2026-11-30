@@ -9,7 +9,7 @@
  * passed and Python tests were green.
  *
  * For each lesson:
- *   1. Render to a temp file via `python3 -m myflames teach <name>`.
+ *   1. Render to a temp file via `myflames.teach.render_lesson`.
  *   2. Open the file in headless Chromium via Puppeteer.
  *   3. Capture every console error / page error — fail if any.
  *   4. Click the Play button.
@@ -24,7 +24,7 @@
  *   node verify-animations.mjs --headed       # show the browser
  */
 import puppeteer from "puppeteer";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,9 +47,12 @@ const TMP = mkdtempSync(join(tmpdir(), "myflames-verify-"));
 
 function renderLesson(slug) {
   const out = join(TMP, `${slug}.html`);
-  execSync(`python3 -m myflames teach ${slug} -o ${out}`, {
-    cwd: REPO, stdio: ["ignore", "ignore", "pipe"],
-  });
+  const html = execFileSync("python3", [
+    "-c",
+    "import sys; from myflames.teach import render_lesson; sys.stdout.write(render_lesson(sys.argv[1]))",
+    slug,
+  ], { cwd: REPO, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+  writeFileSync(out, html);
   return out;
 }
 

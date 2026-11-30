@@ -474,7 +474,7 @@ class TestDatabaseAndScript(unittest.TestCase):
         self.assertIn('Definitions use the database name shop_copy where the source says shop.', out['notes'])
         self.assertIn('A routine, trigger or event body names shop without backquotes: those references are not changed.',
                       out['notes'])
-        self.assertTrue(out['script'].startswith('-- myflames schema export\n-- Recreates shop as read from shop on '
+        self.assertTrue(out['script'].startswith('-- Schema export by myflames\n-- Recreates shop as read from shop on '
                                                  '127.0.0.1:3306 · MySQL 8.4.11, read 2026-10-31 12:00:00 UTC.\n'))
         self.assertIn('-- It creates the database shop_copy and its objects and drops nothing.', out['script'])
         self.assertEqual(out['filename'], 'schema-shop.sql')

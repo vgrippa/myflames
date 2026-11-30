@@ -979,9 +979,8 @@ def _join_job(process):
 
 
 #: The tunnels of this process. The workspace attaches its ToolGroups and
-#: closes them on shutdown; the CLI closes them at exit (cli.main makes
-#: SIGTERM and SIGHUP exit normally, so atexit runs); the watchdog (POSIX)
-#: or the job object (Windows) covers an exit without either.
+#: closes them on shutdown; atexit closes them at a normal exit; the watchdog
+#: (POSIX) or the job object (Windows) covers an exit without either.
 TUNNELS = TunnelManager()
 atexit.register(TUNNELS.close_all)
 

@@ -3,7 +3,7 @@
 Python 3.7+, standard library only. Nothing here connects to a server: the
 file reader (:func:`read_file`) and the mysql.slow_log table reader
 (slow_queries.py) feed the same :class:`Aggregator`, which builds the
-``slow-log-1.0`` report Query digest and ``myflames slow-log`` show.
+``slow-log-1.0`` report the Query digest view shows.
 
 The format, as the servers write it (paths relative to the mysql-server and
 mariadb-server checkouts):

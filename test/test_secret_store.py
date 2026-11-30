@@ -1105,7 +1105,7 @@ class TestProfilePasswords(IsolatedHome):
         saved = self.save()
         self.assertEqual(self.store.find_profile(saved['id'])['id'], saved['id'])
         self.assertEqual(self.store.find_profile('prod')['id'], saved['id'])
-        with self.assertRaisesRegex(ValueError, 'myflames profiles list'):
+        with self.assertRaisesRegex(ValueError, 'Connections section of Home'):
             self.store.find_profile('staging')
         self.save()
         with self.assertRaisesRegex(ValueError, 'Several'):

@@ -708,7 +708,7 @@ class LiveJob:
                     if self.cancelled.is_set(): raise ConnectorError('Capture cancelled.')
                     marker = '__myflames_' + uuid.uuid4().hex
                     tag = 'myflames:' + uuid.uuid4().hex
-                    # Every helper statement carries the capture tag so `myflames top`
+                    # Every helper statement carries the capture tag so Top statements
                     # can drop them from MySQL's digest samples (discover._excluded).
                     own = '/*myflames:capture*/ '
                     section = lambda key: "%sSELECT '%s:%s';\n" % (own, marker, key)

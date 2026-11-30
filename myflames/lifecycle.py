@@ -1352,7 +1352,7 @@ class LifecycleJob(object):
             if self.thread.is_alive():
                 self._terminate_tree(force=True)
                 # All owned subprocesses and bounded metadata work must finish
-                # before the CLI exits or the workspace closes.
+                # before the backend exits or the workspace closes.
                 self.thread.join()
         return self.snapshot()
 

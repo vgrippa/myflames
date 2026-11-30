@@ -13,6 +13,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Bug fixes
 
+- Messages that still told you to run a `myflames` command now name the place and control to use in the desktop app.
 - Settings: the help text under a select (Clusters > Host commands, Workspace > Diagram wheel zoom speed) no longer sits flush against the select; it keeps the same small gap a field and its hint have everywhere else.
 
 ### Security fixes

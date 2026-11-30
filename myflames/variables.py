@@ -1,7 +1,6 @@
 """Change server variables: SET GLOBAL, SET PERSIST, SET PERSIST_ONLY, RESET PERSIST and SET SESSION.
 
-The write side of the Parameters view and ``myflames config set`` /
-``myflames config reset-persist``. Every change follows the write contract
+The write side of the Parameters view. Every change follows the write contract
 in the db-operations skill (docs/DEVELOPER_REFERENCE.md, "Write safety and
 audit"), reusing :mod:`myflames.dbops`:
 
@@ -50,7 +49,7 @@ tag, Ma/ = mariadb-server 13.0 and the 10.11 and 11.4 tags):
   ``scripts/gen_mysql_sysvars.py`` extracts both tags, including plugin
   declarations and constructor flags. Conflicting facts stay unknown.
   A MySQL variable outside both maps has ``dynamic: None``: the UI offers
-  no change, the CLI tries and the server decides (1238 when read-only).
+  no change; the server decides when a change is attempted (1238 when read-only).
 * ``performance_schema.global_variables`` lists global and both-scope
   variables; ``session_variables`` (like SHOW SESSION VARIABLES) also lists
   global-only ones (non-strict scope, M/storage/perfschema/pfs_variable.cc:
@@ -2106,7 +2105,7 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
                        message=result["message"], after=after)
     return result
 
-# ---- text output for the CLI ----------------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 
 def describe_plan(plan, policy_text=None):
@@ -2163,9 +2162,6 @@ def format_change(result):
     alternative = plan.get("alternative") if result["status"] == "refused" else None
     if alternative:
         lines.append(alternative["text"])
-        flag = {"global": "", "session": " --session", "persist_only": " --persist-only"}.get(alternative.get("mode"))
-        if flag is not None:
-            lines.append("Run: myflames config set %s %s%s" % (result["name"], plan.get("value") or "VALUE", flag))
         if alternative.get("config_line"):
             lines.append("Option file line: %s" % alternative["config_line"])
     after = result.get("after") or {}
@@ -2177,7 +2173,7 @@ def format_change(result):
 
 def change_cli(conn, name, value, mode, assume_yes=False, quiet=False, stdin=None, stderr=None, audit=None,
                decision=None):
-    """``myflames config set`` / ``reset-persist``: plan, describe, confirm, apply.
+    """Plan, describe, confirm and apply a variable change (SET or RESET PERSIST).
 
     Returns ``(exit code, variable-change-1.0 result)``: 0 changed or already set, 1
     declined, refused (by myflames or the server), denied, not applied or

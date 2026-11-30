@@ -704,7 +704,7 @@ class TestThresholds(HealthCase):
                 self.assertIn(m['rule'], health.RULES.values())
 
     def test_full_join_text_hint_is_once_and_only_when_flagged(self):
-        hint = 'Statements: myflames top --order full_join'
+        hint = "Statements: the Top statements view, order 'Joins without an index'"
         for variables in (MYSQL_VARS, MARIADB_VARS):
             for status in ('ok', 'info', 'unknown', 'watch', 'problem'):
                 with self.subTest(engine=variables['version'], status=status):

@@ -89,7 +89,7 @@ class TestBuildDigest(unittest.TestCase):
         self.assertTrue(self.digest.strip())
 
     def test_digest_contains_header_and_summary(self):
-        self.assertIn("myflames digest", self.digest)
+        self.assertIn("# Query plan analysis", self.digest)
         self.assertIn(self.payload["executive_summary"], self.digest)
 
     def test_digest_carries_warning_text_verbatim(self):

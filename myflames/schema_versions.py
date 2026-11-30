@@ -1177,7 +1177,7 @@ def change_lines(change, kind=None):
 def _diff_lines(entry, limit=DIFF_LINES):
     lines = ['%s %s' % (op if op != '@' else '', text) if op != '@' else text for op, text in entry.get('diff') or []]
     if len(lines) > limit:
-        lines = lines[:limit] + ['... %d more lines (use --json or --markdown for all of them)' % (len(lines) - limit)]
+        lines = lines[:limit] + ['... %d more lines' % (len(lines) - limit)]
     return lines
 
 

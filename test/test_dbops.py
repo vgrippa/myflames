@@ -2556,8 +2556,7 @@ class TestPolicy(unittest.TestCase):
         refuse = dbops.decide(dbops.classify('KILL 41'), 'production', True, name='prod db')
         self.assertEqual(refuse['title'], 'Read-only connection')
         self.assertEqual(refuse['text'], "Connection prod db is read-only in myflames, so this statement was not "
-                                         "sent. To allow writes, turn off Read-only in its settings, or run: "
-                                         "myflames profiles set 'prod db' --read-write.")
+                                         "sent. To allow writes, turn off Read-only in its settings.")
         confirm = dbops.decide(dbops.classify('DELETE FROM t; DELETE FROM u'), 'production')
         self.assertEqual(confirm['text'], 'This is a Production connection, so myflames asks before every write.')
         self.assertEqual((confirm['tone'], confirm['statements']), ('danger', ['DELETE FROM t', 'DELETE FROM u']))
@@ -6531,7 +6530,7 @@ class TestCLIConfirmation(unittest.TestCase):
         for ask in (False, True):
             result, err, stream = self.confirm(tty=False, ask=ask)
             self.assertEqual(result[:2], ('refused', 'no_terminal'))
-            self.assertIn('--yes', result[2])
+            self.assertIn('assume_yes', result[2])
             stream.readline.assert_not_called()
         for quiet in (False, True):
             result, err, stream = self.confirm(tty=False, assume_yes=True, quiet=quiet)

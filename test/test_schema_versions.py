@@ -531,7 +531,7 @@ class TestSourceTargetContract(unittest.TestCase):
         self.assertEqual(report['sync']['database'], target['database'])
         self.assertEqual(report['sync']['statements'][0]['sql'], 'USE `sv_m`')
         self.assertEqual(report['sync']['script'].splitlines()[:3],
-                         ['-- myflames schema sync', '-- Changes the target: deployed',
+                         ['-- Schema sync by myflames', '-- Changes the target: deployed',
                           '-- To match the source: desired'])
         text = schema_versions.format_text(report)
         self.assertLess(text.index('Source: desired'), text.index('Target: deployed'))

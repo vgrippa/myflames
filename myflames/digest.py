@@ -232,7 +232,7 @@ def build_digest(payload):
             "{} examined".format(_fmt_int(rows_ex)) if rows_ex is not None else "examined not measured",
         )
 
-    out.append("# Query plan analysis (myflames digest)")
+    out.append("# Query plan analysis")
     out.append("engine {} | {}".format(engine_str, vitals))
     out.append("")
 
@@ -305,7 +305,7 @@ def build_compare_digest(compare_sidecar):
     summary = compare_sidecar.get("summary") or {}
     deltas = compare_sidecar.get("deltas") or []
 
-    out = ["# Plan comparison (myflames diff)"]
+    out = ["# Plan comparison"]
     tb = before.get("total_time_ms")
     ta = after.get("total_time_ms")
     pct = summary.get("time_delta_pct")

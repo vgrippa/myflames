@@ -15,8 +15,8 @@ was not measured: a Galera node other than this one has no state here,
 because the server exposes only its own (``state`` is null and the member is
 not judged).
 
-One severity scale for every kind (the CLI, JSON, MCP, the place, the sidebar
-and ``--fail-on`` all read it): ``ok`` with quorum and every expected member
+One severity scale for every kind (the JSON envelope, the place and the
+sidebar all read it): ``ok`` with quorum and every expected member
 present and healthy; ``watch`` while quorum holds but a member is missing (a
 Galera node not in the component, an InnoDB Cluster member MISSING from the
 group or UNREACHABLE), a member is in a transitional state (Donor/Desynced,
@@ -3621,7 +3621,7 @@ def state_text(report, member):
 
 def check_in_text(router):
     """'last check-in 4 s ago (2026-10-20 15:47:23 UTC)', the one format for
-    the CLI and MCP text (the workspace shows the same parts)."""
+    the text output (the workspace shows the same parts)."""
     if not router.get("last_check_in"):
         return "last check-in not recorded"
     age = age_text(router.get("last_check_in_age_s"))

@@ -1128,7 +1128,7 @@ def at_or_worse(report, level):
                         "why": "%s free (%.0f%%)" % (_bytes_text(f["free_bytes"] or 0), f["free_pct"])})
     return out
 
-# ---- text output for the CLI -------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 _MARK = {"ok": "ok", "info": "info", "watch": "WATCH", "problem": "PROBLEM", "shared": "shared", "unknown": "?"}
 # The deprecated CLI keeps its established text; workspace guidance uses RULES.
@@ -1194,7 +1194,7 @@ def format_text(report):
                   for m in report["missing_primary_keys"] if m["fixes"]]
     statements += [(f, {"sql": f["fix_sql"]}) for f in flagged]
     if statements:
-        lines += ["", "STATEMENTS TO REVIEW (never run by myflames; --json has the checks and caveats)"]
+        lines += ["", "STATEMENTS TO REVIEW (never run by myflames; the report carries the checks and caveats)"]
         for item, fix in statements:
             lines.append("  %s" % fix["sql"])
     return "\n".join(lines) + "\n"

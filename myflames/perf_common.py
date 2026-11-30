@@ -1,12 +1,12 @@
 """Shared plumbing for the Performance workspace's live server views.
 
-``myflames waits`` (waits.py), ``indexes`` (indexes.py), ``io`` (io_stats.py)
+``waits`` (waits.py), ``indexes`` (indexes.py), ``io`` (io_stats.py)
 and ``config`` (config_review.py) all read a live MySQL or MariaDB server the
 same way, so the parts they share live here:
 
 * :class:`Reader` runs tagged, read-only SQL on one connection. Every
   statement carries a ``/*myflames:<view>*/`` prefix (kept with
-  ``--comments``) so ``myflames top`` leaves it out.
+  ``--comments``) so Top statements leaves it out.
 * :func:`preflight` reads the server version, ``performance_schema`` and a
   few other variables with ``SHOW GLOBAL VARIABLES WHERE Variable_name IN
   (...)``, which never fails for a name the server does not have (``SELECT

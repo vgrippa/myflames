@@ -14,7 +14,6 @@ import sys
 import threading
 import time
 from http.cookies import CookieError, SimpleCookie
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -1302,7 +1301,7 @@ def _lifecycle_response(path, payload, workspace):
     if path == "/api/lifecycle/tools" and not isinstance(payload.get("connection"), dict):
         return _dump_tool_capabilities(lc.detect_tools(check_updates=payload.get("check_updates") is True))
     if path in ("/api/lifecycle/upgrade-check", "/api/lifecycle/prepare") and payload.get("config_path") is not None:
-        raise ValueError("config_path is not accepted over HTTP; use the CLI --config-path option.")
+        raise ValueError("config_path is not accepted over HTTP.")
     connection = payload.get("connection")
     passwords = [connection.get("password")] if isinstance(connection, dict) else []
     if isinstance(payload.get("donor"), dict):
@@ -2430,8 +2429,8 @@ def _variable_plan(payload, workspace):
     name = variables.check_name(payload.get("name"))
     mode = variables.check_mode(payload.get("mode", "global"))
     if mode == "session" and dbops.sensitive(name):
-        # The workspace saves Query tabs. The CLI and direct apply use their
-        # own connections, so this restriction belongs only at this boundary.
+        # The workspace saves Query tabs. Other apply paths use their own
+        # connections, so this restriction belongs only at this boundary.
         return {"schema_version": variables.PLAN_SCHEMA, "name": name, "mode": mode,
                 "sensitive": True, "status": "refused", "statement": None, "expect": None,
                 "problems": [{"code": "mode_unavailable", "message": _SECRET_SESSION_REASON}]}
@@ -3940,10 +3939,10 @@ def _unexpected_error_message(path):
     if path in _SQL_OUTCOME_PATHS:
         return "The request could not be completed. Its outcome is unknown. Check the server state before trying again."
     if path in _PLAN_PATHS:
-        return "Could not render this plan. Try another view or the CLI."
+        return "Could not render this plan. Try another view."
     if path.startswith("/api/live/"):
-        return "Could not read this from the server. Try Refresh or the CLI."
-    return "Could not complete the request. Try again or use the CLI."
+        return "Could not read this from the server. Try Refresh."
+    return "Could not complete the request. Try again."
 
 
 #: A message that already says what failed ("Could not read the server
@@ -4384,7 +4383,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
 def cmd_ui(argv):
     parser = argparse.ArgumentParser(
         prog="myflames ui",
-        description="Open the local Performance workspace in your browser.",
+        description="Run the local backend of the myflames desktop workspace.",
         epilog="The workspace (open plans, query tabs, connection settings without passwords, "
                "and the current screen) is autosaved to ~/.myflames/workspace.sqlite3 and "
                "restored on the next launch. Turn this off in the UI under Settings, "
@@ -4392,7 +4391,7 @@ def cmd_ui(argv):
     parser.add_argument("--port", type=int, default=0, metavar="PORT",
                         help="Listen on this local port (default: choose an available port).")
     parser.add_argument("--no-browser", action="store_true",
-                        help="Print the local URL without opening a browser.")
+                        help="Kept for the desktop launch command; the backend never opens a browser.")
     parser.add_argument("--no-restore", action="store_true",
                         help="Start with a clean workspace for this launch. The saved session "
                              "is kept for the next launch, and this launch does not autosave.")
@@ -4421,12 +4420,6 @@ def cmd_ui(argv):
         parser.exit(2, "Cannot start the UI: %s. Try --port 0.\n" % exc)
     with server:
         sys.stderr.write("myflames UI: %s\nPress Ctrl+C to stop.\n" % server.launch_url)
-        if not args.no_browser:
-            try:
-                if not webbrowser.open(server.launch_url):
-                    sys.stderr.write("Open the URL above in your browser.\n")
-            except webbrowser.Error:
-                sys.stderr.write("Open the URL above in your browser.\n")
         try:
             server.serve_forever()
         except KeyboardInterrupt:

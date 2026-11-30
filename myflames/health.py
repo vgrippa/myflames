@@ -2,7 +2,7 @@
 
 :func:`health_report` reads a few ``SHOW GLOBAL VARIABLES``, takes two samples
 of ``SHOW GLOBAL STATUS`` *interval* seconds apart (1 to 60, default 5), and
-returns the ``health-1.0`` envelope shared by ``myflames health`` and the
+returns the ``health-1.0`` envelope behind the
 workspace's Server > Health tab: throughput, connections, the InnoDB buffer
 pool, row locks, temporary tables and sorts, the table cache, and redo/IO,
 each as a delta over the window and a per-second rate with a status.
@@ -296,7 +296,7 @@ WARMUP_SECONDS = 3600
 # ---- rules of thumb ---------------------------------------------------------
 # (watch, problem) limits, "higher is worse" unless noted. They are deliberately
 # conservative: a status should point at something worth a look, not page
-# someone. The UI and the CLI show RULES text with every status.
+# someone. The UI shows RULES text with every status.
 #: Counters that should stay at zero: watch on any, problem at 1 per second.
 SHOULD_BE_ZERO = (0, 1.0)
 #: Joins without an index: watch on any, problem at 10 per second (a MySQL
@@ -1348,7 +1348,7 @@ def _diag_buffer_pool(w, metrics):
             recommendation = {
                 "text": "Look for queries that scan large tables first (Top statements). If the reads are data the "
                         "workload really needs, a larger innodb_buffer_pool_size keeps more of it in memory; the "
-                        "Parameters view (myflames config) shows how this server can resize it.",
+                        "Parameters view shows how this server can resize it.",
                 "caveat": "Leave memory for connections, the operating system and other processes: a buffer pool "
                           "that makes the server swap is far worse than disk reads. One window can catch a one-off "
                           "scan, so watch the trend over several refreshes before changing anything."}
@@ -2196,13 +2196,13 @@ def at_or_worse(report, level):
     items = list(report.get("diagnostics") or []) + list(report["metrics"])
     return [m for m in items if SEVERITY.get(m["status"], -1) >= floor]
 
-# ---- text output for the CLI -------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 _MARK = {"ok": "ok", "watch": "WATCH", "problem": "PROBLEM", "info": "-", "unknown": "?"}
 
 
 def format_value(metric):
-    """The headline value with its unit, as the CLI prints it."""
+    """The headline value with its unit, as the text report prints it."""
     value, unit = metric["value"], metric["unit"]
     if value is None:
         return "—"
@@ -2255,7 +2255,7 @@ def format_text(report):
             lines.append("  %s %s: %s" % (_MARK[m["status"]], m["label"], m["why"]))
     if any(item["key"] == "select_full_join" and item["status"] in ("watch", "problem")
            for item in report["metrics"] + (report.get("diagnostics") or [])):
-        lines.append("Statements: myflames top --order full_join")
+        lines.append("Statements: the Top statements view, order 'Joins without an index'")
     return "\n".join(lines) + "\n"
 
 
