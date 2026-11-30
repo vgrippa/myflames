@@ -312,6 +312,10 @@ def ssh_argv(binary, spec, local_port):
             '-o', 'LogLevel=DEBUG1',
             # myflames never changes known_hosts, and runs no LocalCommand.
             '-o', 'UpdateHostKeys=no', '-o', 'PermitLocalCommand=no',
+            # Agent and X11 forwarding stay off whatever ~/.ssh/config says;
+            # the SFTP and host-key scan sessions pin the same (sftp.py
+            # ssh_options, ssh_connections.py scan).
+            '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
             '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3']
     if os.name == 'posix':
         # A shared master from the user's ControlMaster settings would own the

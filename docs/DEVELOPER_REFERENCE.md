@@ -3100,6 +3100,8 @@ desktop launcher.
   client-side twin; Use refuses while it reports a problem.
 - Process: `ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o
   LogLevel=DEBUG1 -o UpdateHostKeys=no -o PermitLocalCommand=no -o
+  ForwardAgent=no -o ForwardX11=no (agent and X11 forwarding stay off whatever
+  ~/.ssh/config says, as the SFTP and scan sessions pin them) -o
   ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3`, plus
   `-o ControlMaster=no -o ControlPath=none` on POSIX (no shared master outlives
   myflames), `-p PORT` and `-l USER` as separate arguments when set, then
@@ -13448,6 +13450,14 @@ folder (one STAT per link, at most 200 per listing). `.` and `..` from
 READDIR are skipped (every OpenSSH folder has them: refusing `..` broke every
 real listing, found live); any other name with `/` or NUL is refused. Local
 listings stop at 100000 entries and skip entries that cannot be read.
+Remote names and paths are answered exactly as the server sent them: they are
+the keys of every later request, so secret redaction covers error text only,
+never a listing's names or paths (a name that happens to hold the saved
+secret must stay openable). Browsing sessions are cached per connection
+(idle 120 s, at most 8); the cache lock covers only lookup and bookkeeping,
+the sign-in and each remote operation run under the session's own lock, and a
+connection edit's drop closes a busy session's process, so one slow server
+blocks neither other listings nor connection edits.
 
 Remote: `mkdir` (no permission attribute, so the server's umask decides),
 `rename`, and `remove` `{paths}`: folders with their contents, counted first

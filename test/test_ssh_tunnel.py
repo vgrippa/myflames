@@ -233,7 +233,10 @@ class TestCommandLine(unittest.TestCase):
                        # Readiness comes from ssh's own words (see TestReadiness).
                        'LogLevel=DEBUG1',
                        # myflames never changes known_hosts and runs no LocalCommand.
-                       'UpdateHostKeys=no', 'PermitLocalCommand=no'):
+                       'UpdateHostKeys=no', 'PermitLocalCommand=no',
+                       # Agent and X11 forwarding stay off whatever ~/.ssh/config
+                       # says, as the SFTP and scan sessions pin them.
+                       'ForwardAgent=no', 'ForwardX11=no'):
             self.assertIn(option, options)
         # ClearAllForwardings would also clear this tunnel's own -L.
         self.assertFalse(any(option.startswith('ClearAllForwardings') for option in options))

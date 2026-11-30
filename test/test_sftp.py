@@ -1298,6 +1298,103 @@ class TestApi(Isolated):
         self.assertEqual(factory.call_count, 2)
         self.assertEqual(factory.call_args[0][0]['host'], 'other.test')
 
+    def test_listing_names_matching_the_secret_are_answered_unchanged(self):
+        # SA4-4: a remote name or path containing the saved secret is the
+        # server's own data and the key of later requests; redacting it made
+        # the entry impossible to open and let a server test secret guesses.
+        session = self.fake_session()
+        session._password = 'mysql'
+        session.realpath.side_effect = lambda path: '/var/lib/mysql' if path == '.' else posixpath.normpath(path)
+        session.listdir.return_value = [
+            dict(name='mysql', mode=0o40750, size=0, mtime=1),
+            dict(name='backup-mysql-full', mode=0o40750, size=0, mtime=1),
+            dict(name='ordinary.log', mode=0o100640, size=3, mtime=1)]
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            result = api.api_listdir(self.store, self.key, '')
+        self.assertEqual((result['path'], result['home']), ('/var/lib/mysql', '/var/lib/mysql'))
+        self.assertEqual([entry['name'] for entry in result['entries']],
+                         ['mysql', 'backup-mysql-full', 'ordinary.log'])
+        # The follow-up request for such an entry reaches the peer with the
+        # exact path, not a rewritten one.
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            api.api_listdir(self.store, self.key, '/var/lib/mysql/mysql')
+        session.realpath.assert_any_call('/var/lib/mysql/mysql')
+        session.listdir.assert_called_with('/var/lib/mysql/mysql')
+        # mkdir and rename echo the validated path unchanged too.
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            self.assertEqual(api.api_mkdir(self.store, self.key, '/var/lib/mysql/mysql'), {'path': '/var/lib/mysql/mysql'})
+            self.assertEqual(api.api_rename(self.store, self.key, '/a/mysql', '/b/mysql'), {'path': '/b/mysql'})
+
+    def test_error_text_keeps_secret_redaction(self):
+        # SA4-4 companion: only the listing answers are unredacted now. Session
+        # errors still pass through safe(), which removes the secret.
+        from myflames import dbops
+        session = self.fake_session()
+        session._password = 'Summer2026'
+        session.safe.side_effect = lambda text: dbops.redact(text, session._password)
+
+        def fail(path):
+            raise sftp.SftpError(session.safe('Permission denied reading /srv/share/Summer2026'))
+        session.listdir.side_effect = fail
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            with self.assertRaises(sftp.SftpError) as caught:
+                api.api_listdir(self.store, self.key, '')
+        self.assertIn('[redacted]', str(caught.exception))
+        self.assertNotIn('Summer2026', str(caught.exception))
+        # The failed session is dropped: the next listing opens a fresh one.
+        replacement = self.fake_session()
+        with mock.patch.object(ssh, 'open_session', return_value=replacement) as factory:
+            api.api_listdir(self.store, self.key, '')
+        factory.assert_called_once()
+        session.close.assert_called()
+
+    def test_slow_listing_blocks_neither_other_connections_nor_drop(self):
+        # SA4-5: the cache lock no longer covers the remote operation, so one
+        # slow server cannot stall every Files listing, and drop() (SSH
+        # connection save/delete) closes the busy session instead of waiting.
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        slow = self.fake_session()
+
+        def slow_listdir(path):
+            entered.set()
+            release.wait(30)
+            raise sftp.SftpError('transport ended')
+        slow.listdir.side_effect = slow_listdir
+        slow.close.side_effect = lambda: release.set()
+        other = ssh.save(self.store, {'connection': dict(self.draft, name='Other', host='other.test')})['connection']
+        sessions = {self.key: slow, other['id']: self.fake_session()}
+        outcomes = {}
+
+        def browse(key):
+            try:
+                outcomes[key] = ('ok', api.api_listdir(self.store, key, ''))
+            except Exception as exc:
+                outcomes[key] = ('error', exc)
+
+        with mock.patch.object(ssh, 'open_session', side_effect=lambda record: sessions[record['id']]):
+            blocked = threading.Thread(target=browse, args=(self.key,), daemon=True)
+            blocked.start()
+            self.assertTrue(entered.wait(5))
+            fast = threading.Thread(target=browse, args=(other['id'],), daemon=True)
+            fast.start()
+            fast.join(1.0)
+            fast_waited = fast.is_alive()
+            dropped = threading.Thread(target=api.drop, args=(self.key,), daemon=True)
+            dropped.start()
+            dropped.join(1.0)
+            drop_waited = dropped.is_alive()
+            release.set()
+            for thread in (blocked, fast, dropped):
+                thread.join(5.0)
+                self.assertFalse(thread.is_alive())
+        self.assertFalse(fast_waited, 'a listing on another connection waited on the slow one')
+        self.assertFalse(drop_waited, 'drop() waited on the slow listing')
+        self.assertEqual(outcomes[other['id']][0], 'ok')
+        # The drop closed the busy session's process under the in-flight listing.
+        self.assertEqual(outcomes[self.key][0], 'error')
+        self.assertIsInstance(outcomes[self.key][1], sftp.SftpError)
+
     def test_local_home_and_link_shapes(self):
         os.mkdir(os.path.join(self.root, 'folder'))
         source = self.local('file')
