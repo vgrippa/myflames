@@ -112,6 +112,17 @@ try {
   assert.equal(await page.$eval("#diagram-zoom-speed", e => e.value), "100");
   assert.deepEqual(await page.$$eval("#diagram-zoom-speed option", els => els.map(e => [e.value,e.textContent])),
     [["25","Slowest"],["50","Slow"],["100","Normal"],["150","Fast"],["200","Fastest"]]);
+  await openSection("Clusters");
+  assert.equal(await text('label[for="galera-host-commands"]'), "Host commands");
+  assert.equal(await text("#galera-host-commands-hint"),
+    "Show commands lists each host command with Copy. Run over SSH after review runs it on the node after a review that requires typing the node name.");
+  // The hint keeps the field gap (settings.css settings-select-row + .hint)
+  // below the select, which is flush with the row's bottom edge.
+  assert.ok(await page.evaluate(() => {
+    const select = document.querySelector("#galera-host-commands").getBoundingClientRect();
+    const hint = document.querySelector("#galera-host-commands-hint").getBoundingClientRect();
+    return hint.top - select.bottom >= 4;
+  }), "the Clusters hint keeps a visible gap under its select");
   await openSection("Updates and news");
   assert.equal(await text("#update-auto-hint"), "Asks GitHub for the latest release when myflames opens and once a day.");
   // The installed version, update status and actions moved here from the

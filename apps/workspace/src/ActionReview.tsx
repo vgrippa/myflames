@@ -54,7 +54,7 @@ export type ReviewedPlan = {
   target_text: string;
   statements: string[];
   /** Automatically derived identity check sent first on the same session
-   * (reviewed_writes.session_guard: SQL or MySQL Shell JavaScript). */
+   * (reviewed_writes.session_guard: SQL or MySQL Shell Python). */
   session_guard?: string[];
   /** Execution transport when present (sql, udf, mysqlsh). */
   via?: string;
