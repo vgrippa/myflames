@@ -1338,6 +1338,8 @@ def _lifecycle_response(path, payload, workspace):
     if path in ("/api/lifecycle/upgrade-check", "/api/lifecycle/prepare") and payload.get("config_path") is not None:
         raise ValueError("config_path is not accepted over HTTP.")
     connection = payload.get("connection")
+    if connection is not None and not isinstance(connection, dict):
+        raise ValueError("connection must be an object.")
     passwords = [connection.get("password")] if isinstance(connection, dict) else []
     if isinstance(payload.get("donor"), dict):
         passwords.append(payload["donor"].get("password"))
@@ -4072,7 +4074,7 @@ def _secret_values(value, found=None, depth=0):
         return found
     if isinstance(value, dict):
         for key, item in value.items():
-            if isinstance(key, str) and ("password" in key.lower() or key.lower() == "secret") and isinstance(item, str) and item:
+            if isinstance(key, str) and ("password" in key.lower() or key.lower() in ("secret", "passphrase")) and isinstance(item, str) and item:
                 found.add(item)
             else:
                 _secret_values(item, found, depth + 1)
@@ -4080,6 +4082,23 @@ def _secret_values(value, found=None, depth=0):
         for item in value:
             _secret_values(item, found, depth + 1)
     return found
+
+
+def _content_length(headers):
+    """The request's Content-Length as decimal digits only.
+
+    int() also accepts "1_0", "+2" and surrounding spaces; those raise
+    ValueError here, the same answer as any other non-numeric length.
+    """
+    value = headers.get("Content-Length", "0")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,9}", value):
+        raise ValueError("Content-Length must be a decimal number.")
+    return int(value)
+
+
+#: C0 controls other than tab and newline, and DEL: exception text is server
+#: and user text, and must not move a terminal's cursor or ring its bell.
+_LOG_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def _log_unexpected_error(path, exc_info, payload=None):
@@ -4104,7 +4123,8 @@ def _log_unexpected_error(path, exc_info, payload=None):
         text = redact(text)
         if len(text) > 64 * 1024:
             text = text[:64 * 1024] + "\n[traceback truncated]\n"
-        sys.stderr.write("myflames: unexpected error in POST %s\n%s" % (path, text))
+        text = _LOG_CONTROLS.sub("?", text)
+        sys.stderr.write("myflames: unexpected error in POST %s\n%s" % (_LOG_CONTROLS.sub("?", str(path)), text))
         sys.stderr.flush()
     except Exception:
         pass
@@ -4123,7 +4143,7 @@ def _log_transport_error(exc_info):
         text = redact("%s: %s" % (getattr(exc_type, "__name__", str(exc_type)), exc))
         if len(text) > 4096:
             text = text[:4096] + " [truncated]"
-        sys.stderr.write("myflames: request transport error: %s\n" % text)
+        sys.stderr.write("myflames: request transport error: %s\n" % _LOG_CONTROLS.sub("?", text))
         sys.stderr.flush()
     except Exception:
         pass
@@ -4310,7 +4330,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self._send(415, {"error": "Send application/json."})
             return
         try:
-            size = int(self.headers.get("Content-Length", "0"))
+            size = _content_length(self.headers)
             if not 0 < size <= 1024 or self.headers.get("Transfer-Encoding"):
                 self._send(413, {"error": "Invalid authentication request size."})
                 return
@@ -4463,7 +4483,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         payload = None
         sending = False
         try:
-            size = int(self.headers.get("Content-Length", "0"))
+            size = _content_length(self.headers)
             if not 0 < size <= (MAX_SESSION_BODY if large else MAX_BODY) or self.headers.get("Transfer-Encoding"):
                 self._send(413, {"error": "The workspace is larger than 64 MiB. Remove some plans so it can be saved."
                                  if session and size > 0 else "Request must be between 1 byte and %s."
@@ -4481,6 +4501,16 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 result = self._cancellable_read(payload)
             else:
                 result = api_response(self.path, payload, self.server)
+            if self.path in _SQL_OUTCOME_PATHS and isinstance(result, dict):
+                # Check the encoding before the send phase: the statement
+                # already ran, so an unencodable result (a NaN) is an unknown
+                # outcome (500), never a 400 refusal. Outcome answers are small.
+                try:
+                    json.dumps(result, allow_nan=False)
+                except (TypeError, ValueError):
+                    _log_unexpected_error(self.path, sys.exc_info(), payload)
+                    self._send_error(500, {"error": _unexpected_error_message(self.path)})
+                    return
             sending = True
             self._send(200, result)
         except read_cancel.CancelledRead:

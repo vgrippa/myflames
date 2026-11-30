@@ -79,6 +79,18 @@ def _topology_probe_observation(profile):
 SESSION_MAX_BYTES = 64 * 1024 * 1024
 SESSION_MAX_DEPTH = 200
 SECRET_KEYS = ('password',)
+
+
+def _secret_session_key(key, value):
+    """Keys the session snapshot never keeps: the same rule the request-log
+    redactor uses (ui._secret_values), a name holding "password" or equal to
+    "secret" or "passphrase" with a text value; flags such as
+    remember_password stay."""
+    lowered = key.lower()
+    if lowered in SECRET_KEYS:
+        return True
+    return (("password" in lowered or lowered in ("secret", "passphrase")) and isinstance(value, str)
+            and value != "")
 #: Records of the Query editor's run history (editor_session.py).
 HISTORY_KIND = 'editor_history'
 #: Records of the Query editor's saved queries (editor_session.py).
@@ -352,7 +364,7 @@ def validate_session_state(state):
             for key, value in source.items():
                 if not isinstance(key, str):
                     raise ValueError('Workspace session keys must be text.')
-                if key.lower() in SECRET_KEYS:
+                if _secret_session_key(key, value):
                     continue
                 items.append((key, value))
         else:
