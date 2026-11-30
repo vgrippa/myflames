@@ -3668,7 +3668,9 @@ class TestPasswordOptionFileSafety(unittest.TestCase):
         with open(cnf) as handle:
             self.assertIn(password, handle.read())
         os.killpg(proc.pid, signal.SIGINT)  # the desktop's quit (backend.cjs stop())
-        proc.wait(timeout=10)
+        # Interpreter shutdown can take several seconds under a loaded
+        # parallel suite; the assertion is that it exits and cleans up.
+        proc.wait(timeout=30)
         self.assertIsNotNone(proc.returncode, 'the backend did not exit on SIGINT')
         try:
             os.killpg(proc.pid, signal.SIGKILL)

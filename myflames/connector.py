@@ -894,12 +894,20 @@ def option_line_bytes_limit(engine, version_tuple):
 
 
 def check_option_lines(content, engine, version_tuple):
-    """Refuse, before any file exists, a defaults file a client would split."""
+    """Refuse, before any file exists, a defaults file a client would split.
+
+    *version_tuple* may be a callable: the client's version is looked up only
+    when a line is over the budget, so ordinary calls never probe the client.
+    """
+    sizes = [len(line.encode('utf-8')) for line in content.splitlines()]
+    if not sizes or max(sizes) <= OPTION_LINE_BYTES:
+        return
+    if callable(version_tuple):
+        version_tuple = version_tuple()
     limit = option_line_bytes_limit(engine, version_tuple)
     if limit is None:
         return
-    for line in content.splitlines():
-        size = len(line.encode('utf-8'))
+    for size in sizes:
         if size > limit:
             raise ConnectorError(
                 "This client reads at most %d bytes per option-file line (every MariaDB "
@@ -1484,7 +1492,7 @@ class MySQLConnection:
             os.chmod(home.name, 0o700)
             self._defaults_file_path = self._create_defaults_file(
                 endpoint, directory=home.name,
-                client_version=(self._client_version_tuple(self._binary_cached)
+                client_version=((lambda: self._client_version_tuple(self._binary_cached))
                                 if self._binary_cached else None))
         except BaseException:
             home.cleanup()
@@ -1608,7 +1616,7 @@ class MySQLConnection:
                 path = self._create_defaults_file(
                     None if lease is None else ("127.0.0.1", lease.port),
                     client_engine=engine, directory=home,
-                    client_version=self._client_version_tuple(binary, used))
+                    client_version=lambda: self._client_version_tuple(binary, used))
                 try:
                     yield _InvocationDefaults(path, binary, client_engine, used)
                 finally:
