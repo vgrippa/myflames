@@ -355,7 +355,10 @@ class GaleraPeerTests(unittest.TestCase):
                     client_tools.remember_server(client_tools.endpoint_key(self.profiles[1]),
                                                  'mysql', '8.4.13')
                 # Select MariaDB explicitly, so the hint must honor its setting.
-                with mock.patch.dict(connector._CLIENT_CHOICES, {'mariadb': binaries['mariadb']}):
+                # A loaded machine must not let the request deadline expire
+                # mid-read: this test asserts hint selection, not the budget.
+                with mock.patch.dict(connector._CLIENT_CHOICES, {'mariadb': binaries['mariadb']}), \
+                        mock.patch.object(galera_peers, 'REQUEST_SECONDS', 3600):
                     result = galera_peers.read_peers(
                         self.store, 'G', self.active['id'], self.active, 'generation-one',
                         self.report, self.guard, self.active_conn)
