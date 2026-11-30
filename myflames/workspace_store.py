@@ -751,10 +751,12 @@ class WorkspaceStore:
                                 rowid = row[0]
                                 try:
                                     if table == 'audit':
-                                        changes = _scrub_audit_row(*row[1:7], operation=row[7])
+                                        changes = _scrub_audit_row(*row[1:7], operation=row[7],
+                                                                   status=row[8], error_code=row[9])
                                     else:
-                                        scrub = (_scrub_history_row if table == 'records'
-                                                 else _scrub_parameter_snapshot)
+                                        scrub = {'history_': _scrub_history_row,
+                                                 'saved_': _scrub_saved_query_row,
+                                                 }.get(prefix, _scrub_parameter_snapshot)
                                         payload = scrub(row[1])
                                         changes = {'payload': payload} if payload is not None else {}
                                 except Exception:
@@ -1682,6 +1684,8 @@ class WorkspaceStore:
                 count = conn.execute('DELETE FROM records WHERE id=? AND kind=?', (str(key), kind)).rowcount
                 if count and kind == HISTORY_KIND:
                     _reset_scrub_source(conn, 'history_')
+                if count and kind == SAVED_QUERY_KIND:
+                    _reset_scrub_source(conn, 'saved_')
                 if kind == 'investigation':
                     conn.execute('DELETE FROM investigation_summaries WHERE id=?', (str(key),))
         return {'deleted': True}
@@ -2352,6 +2356,7 @@ class WorkspaceStore:
 
     def saved_query_list(self, limit=500):
         """Saved queries, the most recently saved, renamed or moved first."""
+        from .dbops import redact
         if not self.path.exists():
             return []
         with closing(self._connect()) as conn, conn:
@@ -2363,6 +2368,11 @@ class WorkspaceStore:
                 value = json.loads(payload)
             except ValueError:
                 continue
+            # Older versions stored a query before its credential shape was
+            # redacted. Reapply today's policy on read, as history_list does.
+            for field in ('sql', 'name', 'note'):
+                if isinstance(value.get(field), str):
+                    value[field] = redact(value[field])
             value['id'] = key
             items.append(value)
             if len(items) >= limit:
@@ -2412,8 +2422,11 @@ class WorkspaceStore:
         if not self.path.exists():
             return 0
         with closing(self._connect()) as conn, conn:
-            return conn.execute('DELETE FROM records WHERE kind = ? AND id = ?',
-                                (SAVED_QUERY_KIND, record_id)).rowcount
+            count = conn.execute('DELETE FROM records WHERE kind = ? AND id = ?',
+                                 (SAVED_QUERY_KIND, record_id)).rowcount
+            if count:
+                _reset_scrub_source(conn, 'saved_')
+            return count
 
     # -- Schema versions (schema_versions.py) ----------------------------------
 
@@ -2865,12 +2878,16 @@ _AUDIT_REDACTION_SETTING = 'audit.redaction_inventory'
 _AUDIT_SCRUB_BATCH = 200
 _AUDIT_SCRUB_BUDGET_SECONDS = 0.5
 # Version 3 revisits truncation previews that earlier scans treated as safe.
+# Version 4 redacts every audit row (not only rows naming an inventory
+# variable), stores the credential message for failed credential statements,
+# and adds saved queries as a scrub source.
 # SQL fragments here are constants, never data loaded from the marker.
-_AUDIT_SCRUB_VERSION = 3
+_AUDIT_SCRUB_VERSION = 4
 _AUDIT_SCRUB_SOURCES = (
-    ('', 'audit', 'statements, target, verified, policy, message, after, operation', '', ()),
+    ('', 'audit', 'statements, target, verified, policy, message, after, operation, status, error_code', '', ()),
     ('history_', 'records', 'payload', ' AND kind = ?', (HISTORY_KIND,)),
     ('snapshots_', 'parameter_snapshots', 'payload', '', ()),
+    ('saved_', 'records', 'payload', ' AND kind = ?', (SAVED_QUERY_KIND,)),
 )
 _SENSITIVE_AUDIT_MESSAGE = 'Sensitive variable change: values are redacted.'
 
@@ -2983,6 +3000,25 @@ def _scrub_history_row(payload):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
+def _scrub_saved_query_row(payload):
+    """Rewrite a saved query's SQL, name and note, preserving clean bytes."""
+    from .dbops import redact
+    value = json.loads(payload)
+    if not isinstance(value, dict):
+        return None
+    changed = False
+    for field in ('sql', 'name', 'note'):
+        text = value.get(field)
+        if isinstance(text, str):
+            clean = redact(text)
+            if clean != text:
+                value[field] = clean
+                changed = True
+    if not changed:
+        return None
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
 def _parameter_snapshot_json(payload):
     """Bound inflation identically for snapshot reads and the at-rest scrub."""
     from .param_compare import MAX_FILE_BYTES
@@ -3092,12 +3128,14 @@ def _redact_strings(value, redact_fn):
 
 
 def _redact_audit_fields(statements, target, verified, policy, message, after,
-                         operation=None, raw_fields=None, unreadable=()):
+                         operation=None, raw_fields=None, unreadable=(), always=False):
     """Redact secret rows, preserving unrelated historical values exactly.
 
     Raw fields identify secret rows even when a JSON column is truncated.
     Only variable operations get value-based redaction; other rows mentioning
     inventory names still get the shared SQL/diagnostic text redaction.
+    ``always`` (the at-rest scrub) applies the text redaction to every row:
+    copies stored before a redactor fix name no inventory variable at all.
     """
     from .dbops import redact, sensitive
     from .variables import OPERATIONS, _SensitiveAudit
@@ -3120,7 +3158,7 @@ def _redact_audit_fields(statements, target, verified, policy, message, after,
         candidate = found[0]
         if candidate and operation in OPERATIONS.values():
             secret_target = True
-    if not candidate:
+    if not candidate and not always:
         return fields
 
     clean = []
@@ -3164,7 +3202,7 @@ def _audit_loads(text):
         return text, False
 
 
-def _audit_details(raw_fields, operation=None):
+def _audit_details(raw_fields, operation=None, always=False):
     fields, unreadable = [], set()
     for column, raw in zip(_AUDIT_DETAIL_COLUMNS, raw_fields):
         if column == 'message':
@@ -3175,14 +3213,23 @@ def _audit_details(raw_fields, operation=None):
         if not readable:
             unreadable.add(column)
     clean = _redact_audit_fields(*fields, operation=operation,
-                                 raw_fields=raw_fields, unreadable=unreadable)
+                                 raw_fields=raw_fields, unreadable=unreadable,
+                                 always=always)
     return fields, clean, unreadable
 
 
-def _scrub_audit_row(statements, target, verified, policy, message, after, *, operation=None):
-    """Return only changed columns, without one malformed field blocking others."""
+def _scrub_audit_row(statements, target, verified, policy, message, after, *, operation=None,
+                     status=None, error_code=None):
+    """Return only changed columns, without one malformed field blocking others.
+
+    Every row goes through text redaction: copies stored before a redactor
+    fix can carry a credential in any shape. When a statement changed and the
+    outcome is error or unknown, the message keeps only the error code prefix
+    and the credential sentence, as AuditTrail.complete stores it now.
+    """
+    from .dbops import _credential_message
     raw_fields = (statements, target, verified, policy, message, after)
-    fields, clean, unreadable = _audit_details(raw_fields, operation=operation)
+    fields, clean, unreadable = _audit_details(raw_fields, operation=operation, always=True)
     changes = {}
     for column, raw, parsed, value in zip(_AUDIT_DETAIL_COLUMNS, raw_fields, fields, clean):
         original = raw if column in unreadable else parsed
@@ -3201,6 +3248,8 @@ def _scrub_audit_row(statements, target, verified, policy, message, after, *, op
                                    json.dumps(value, ensure_ascii=False, allow_nan=False))
             except (ValueError, TypeError, RecursionError):
                 changes[column] = json.dumps(_UNREADABLE_AUDIT_DETAILS)
+    if 'statements' in changes and status in ('error', 'unknown') and isinstance(message, str) and message:
+        changes['message'] = _credential_message(message, error_code)
     return changes
 
 

@@ -3743,6 +3743,7 @@ REDACTED = "[redacted]"
 # Names describe policy, paths and plugin tuning too, so never infer a secret
 # from a name fragment. Parameter comparison re-exports this same inventory.
 _SECRET_VARIABLES = frozenset((
+    'authentication_ldap_sasl_bind_root_pwd', 'authentication_ldap_simple_bind_root_pwd',
     'wsrep_sst_auth', 'report_password', 'audit_log_encryption_password',
     'keyring_encrypted_file_password', 'keyring_hashicorp_secret_id', 's3_secret_key',
     'handlersocket_plain_secret', 'handlersocket_plain_secret_wr', 'utility_user_password',

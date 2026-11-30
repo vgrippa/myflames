@@ -4835,15 +4835,18 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   (`_UNREADABLE_AUDIT_DETAILS`), and so does a truncation wrapper
   (`{"truncated", "original_length", "preview"}`) in its `target`, `verified`
   or `after` column. Editor history SQL is redacted on read
-  (`history_list`). Opening the store (`WorkspaceStore._connect` calling
+  (`history_list`), and so are a saved query's SQL, name and note
+  (`saved_query_list`). Opening the store (`WorkspaceStore._connect` calling
   `_scrub_audit_secrets`) also rewrites the same secrets at rest in three
-  phases, `scan`, `vacuum` and `done`. Three sources are scanned, each with
+  phases, `scan`, `vacuum` and `done`. Four sources are scanned, each with
   its own rowid watermark: the audit table, editor history (`records` rows of
-  kind `editor_history`) and parameter snapshots. Every open checks for rows
+  kind `editor_history`), parameter snapshots and saved queries (`records`
+  rows of kind `saved_query`). Every open checks for rows
   above the watermarks, so rows added later by an older version are scrubbed;
   a full audit purge (`audit_purge` with 0 days) resets the watermark
   atomically. Deleting editor history (one entry, a profile's history or all
-  of it) or a parameter snapshot resets that source's watermark in the same
+  of it), a saved query or a parameter snapshot resets that source's
+  watermark in the same
   transaction, so reused rowids are scanned again. The scan runs in batches of
   `_AUDIT_SCRUB_BATCH` (200 rows), checking `_AUDIT_SCRUB_BUDGET_SECONDS`
   (0.5 s per open) after each row, not only after each batch, and saving
@@ -4851,7 +4854,12 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   `BEGIN IMMEDIATE` with a short lock wait (`PRAGMA busy_timeout = 250`) and
   `PRAGMA secure_delete = ON`, updating only rows whose redacted serialization
   changed (`_scrub_audit_row` for the audit table, `_scrub_history_row` for
-  editor history, `_scrub_parameter_snapshot` for snapshots). A row whose
+  editor history, `_scrub_parameter_snapshot` for snapshots,
+  `_scrub_saved_query_row` for saved queries). Since scrub version 4 the audit
+  scan redacts every row (`always=True` in `_redact_audit_fields`), not only
+  rows naming an inventory variable, and stores `dbops._credential_message`
+  when a statement changed and the status is `error` or `unknown`, as
+  `AuditTrail.complete` does at write time. A row whose
   details cannot be read is blanked, and any error leaves the store usable:
   lock contention or `sqlite3.Error` restores connection state, clears
   `_audit_secret_scrubbed`, never blocks opening the store, and retries on the
@@ -4862,7 +4870,7 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   marker is stored in `settings` under `_AUDIT_REDACTION_SETTING`
   (`audit.redaction_inventory`, the SHA-256 `_secret_inventory_hash()` of
   sorted `dbops._SECRET_VARIABLES`) together with a scrub version
-  (`_AUDIT_SCRUB_VERSION`, currently 3), so adding a secret variable later or
+  (`_AUDIT_SCRUB_VERSION`, currently 4), so adding a secret variable later or
   bumping the version scans stores already scrubbed once more without changing
   `STORE_VERSION`
   (`PRAGMA user_version`), allowing older myflames versions to keep reading
@@ -11033,7 +11041,9 @@ logs in.
     `base_port`, `base_dir`, `gcache.dir`, `gcache.name`, `gmcast.listen_addr`,
     `ist.recv_addr`, `ist.recv_bind`, `socket.ssl_cert`, `socket.ssl_key`,
     `pc.weight`, `gmcast.segment`), treating malformed or duplicate-key strings
-    as `'missing'`. Secret settings (`_SECRET_VARIABLES`: `wsrep_sst_auth`,
+    as `'missing'`. Secret settings (`_SECRET_VARIABLES`:
+    `authentication_ldap_sasl_bind_root_pwd`,
+    `authentication_ldap_simple_bind_root_pwd`, `wsrep_sst_auth`,
     `report_password`, `audit_log_encryption_password`,
     `keyring_encrypted_file_password`, `keyring_hashicorp_secret_id`,
     `s3_secret_key`, `handlersocket_plain_secret`,
