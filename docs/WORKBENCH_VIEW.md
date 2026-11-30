@@ -111,8 +111,7 @@ join nodes remain unknown because its flat input list does not reliably identify
 logical join semantics. The inspector gives a text explanation for each symbol.
 
 The README's [execution plan examples](../README.md#1-analyze-execution-plans)
-show both shadings on the same `users` and `orders` tables. Interactive copies
-live in [`docs/demos/mysql-joins/`](demos/mysql-joins/).
+show both shadings on the same `users` and `orders` tables.
 
 ## Interactions
 

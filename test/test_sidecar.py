@@ -559,8 +559,8 @@ class TestSidecarRoundtrip(unittest.TestCase):
 class TestSidecarPathFor(unittest.TestCase):
 
     def test_svg_extension(self):
-        self.assertEqual(sidecar_path_for("docs/demos/foo.svg"),
-                         "docs/demos/foo.json")
+        self.assertEqual(sidecar_path_for("out/foo.svg"),
+                         "out/foo.json")
 
     def test_html_extension(self):
         self.assertEqual(sidecar_path_for("x.html"), "x.json")

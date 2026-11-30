@@ -1,6 +1,6 @@
 ---
 name: renderer-builder
-description: Implements changes to the myflames SVG/HTML renderers (flamegraph.py, output_bargraph.py, output_diagram.py, output_html_report.py) and the demos in docs/demos/. Use when adding or modifying a visualization, fixing SVG layout, or wiring renderer output. Knows the SVG invariants (height + viewBox together, _wrap() for panel text).
+description: Implements changes to the myflames SVG/HTML renderers (flamegraph.py, output_bargraph.py, output_diagram.py, output_html_report.py). Use when adding or modifying a visualization, fixing SVG layout, or wiring renderer output. Knows the SVG invariants (height + viewBox together, _wrap() for panel text).
 tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 

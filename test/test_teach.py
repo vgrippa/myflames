@@ -1463,18 +1463,6 @@ class TestLessonPageOrder(unittest.TestCase):
                 self.assertIn("closest('a[href^=\"#\"]')", page)
                 self.assertIn("event.preventDefault();\n    var heading", page)
 
-    def test_committed_lesson_pages_match_the_renderer(self):
-        # docs/teach holds every lesson as rendered; regenerate with
-        #   python3 -c "from myflames.teach import LESSONS, FAMILY_DIRS; [print(k, FAMILY_DIRS[v['family']]) for k, v in sorted(LESSONS.items())]" |
-        #     while read lesson dir; do python3 -m myflames teach "$lesson" -q -o "docs/teach/$dir/$lesson.html"; done
-        from myflames.teach import FAMILY_DIRS
-        for key, page in self.pages.items():
-            with self.subTest(lesson=key):
-                path = os.path.join(REPO_DIR, "docs", "teach",
-                                    FAMILY_DIRS[LESSONS[key]["family"]], key + ".html")
-                with open(path, encoding="utf-8") as handle:
-                    self.assertTrue(handle.read() == page, f"{path} is stale; regenerate it")
-
 
 class TestLessonGuides(unittest.TestCase):
     """Guided lessons: simplified code that follows the step, Check yourself

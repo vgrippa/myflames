@@ -28,8 +28,6 @@ Inspired by [Brendan Gregg's FlameGraph](https://github.com/brendangregg/FlameGr
 
 ![Server Health view showing diagnostics, throughput, connections, and InnoDB buffer pool metrics](docs/screenshots/server-health.png)
 
-Try a [MySQL plan demo](https://vgrippa.github.io/myflames/demos/live-mysql/live-mysql-derived-table-flamegraph.html) or a [MariaDB plan demo](https://vgrippa.github.io/myflames/demos/live-mariadb/live-mariadb-derived-table-flamegraph.html) in your browser.
-
 ## Highlights
 
 Follow the how-to guides for [Query editor](docs/handbook/howto.md), [Plans and schemas](docs/handbook/howto-plans.md), [Server and workload](docs/handbook/howto-server.md), [Connections and files](docs/handbook/howto-connections.md) and [Replication, clusters and proxies](docs/handbook/howto-topology.md).

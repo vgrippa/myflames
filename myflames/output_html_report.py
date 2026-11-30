@@ -177,8 +177,8 @@ def _chipify(text):
     "Learn →" link with ``data-teach-key`` is emitted after the chip
     (U4). The attribute lets the existing teach bridge route the click;
     as a graceful fallback the ``href`` points at ``./teach/{lesson}.html``
-    for users who unpack myflames outputs next to a ``docs/teach/``
-    mirror.
+    for users who unpack myflames outputs next to a rendered lesson
+    tree.
 
     Tooltip text (``<abbr title>``) is preserved via an inner ``<abbr>``
     nested inside the anchor so zero-JS hover tooltips still work.

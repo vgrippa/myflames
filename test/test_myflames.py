@@ -1726,7 +1726,6 @@ def _flatten_with_depth_for_test(node, depth=0):
 class TestDocumentation(unittest.TestCase):
     """Validate that README-documented features and links match the actual project state."""
 
-    DOCS_DEMOS = os.path.join(REPO_DIR, "docs", "demos")
     README_PATH = os.path.join(REPO_DIR, "README.md")
     HASH_JOIN = os.path.join(TEST_DIR, "mysql-explain-hash-join.json")
 
@@ -1749,23 +1748,6 @@ class TestDocumentation(unittest.TestCase):
             self.assertTrue(
                 os.path.exists(os.path.join(REPO_DIR, ref)),
                 f"README references {ref!r} but it does not exist",
-            )
-
-    # ---- Demo HTML links ----
-
-    def test_readme_demo_html_files_exist_locally(self):
-        """Every GitHub Pages demo URL in the README must have a matching local file."""
-        import re
-        readme = self._readme()
-        linked = re.findall(
-            r'\(https://vgrippa\.github\.io/myflames/demos/([^)]+\.html)\)', readme
-        )
-        self.assertGreater(len(linked), 0, "No demo HTML links found in README")
-        for rel_path in linked:
-            local = os.path.join(self.DOCS_DEMOS, rel_path)
-            self.assertTrue(
-                os.path.exists(local),
-                f"README links to {rel_path!r} but docs/demos/{rel_path} does not exist",
             )
 
     # ---- CLI options match README ----
@@ -1985,55 +1967,6 @@ class TestDocumentation(unittest.TestCase):
         ]:
             self.assertIn("Query Analysis", svg, f"Query Analysis panel missing from {label}")
             self.assertIn("How to read", svg, f"How to read section missing from {label}")
-
-    # ---- GitHub Pages index and demo integrity ----
-
-    def test_docs_index_html_exists(self):
-        """docs/index.html must exist so https://vgrippa.github.io/myflames/ loads."""
-        self.assertTrue(
-            os.path.exists(os.path.join(REPO_DIR, "docs", "index.html")),
-            "docs/index.html is missing — root GitHub Pages URL will return 404",
-        )
-
-    def test_docs_index_html_references_exist(self):
-        """Every href/data in docs/index.html that points to demos/ or teach/ must exist locally."""
-        import re
-        index_path = os.path.join(REPO_DIR, "docs", "index.html")
-        if not os.path.exists(index_path):
-            self.skipTest("docs/index.html does not exist")
-        with open(index_path, encoding="utf-8") as f:
-            content = f.read()
-        refs = re.findall(r'(?:data|href)="((?:demos|teach)/[^"#?]+)"', content)
-        self.assertGreater(len(refs), 0, "No demos/ references found in docs/index.html")
-        for ref in refs:
-            local = os.path.join(REPO_DIR, "docs", ref)
-            self.assertTrue(
-                os.path.exists(local),
-                f"docs/index.html references '{ref}' but docs/{ref} does not exist",
-            )
-
-    def test_all_demo_html_files_reference_existing_svgs(self):
-        """Every .html in docs/demos/ (including subdirs) that embeds an SVG must have that SVG file present."""
-        import re
-        demos_dir = self.DOCS_DEMOS
-        if not os.path.isdir(demos_dir):
-            self.skipTest("docs/demos/ directory does not exist")
-        html_files = []
-        for dirpath, _dirs, files in os.walk(demos_dir):
-            for f in files:
-                if f.endswith(".html"):
-                    html_files.append(os.path.join(dirpath, f))
-        self.assertGreater(len(html_files), 0, "No HTML files found in docs/demos/")
-        for html_path in sorted(html_files):
-            with open(html_path, encoding="utf-8") as f:
-                content = f.read()
-            svgs = re.findall(r'<object[^>]+data="([^"]+\.svg)"', content)
-            for svg_ref in svgs:
-                svg_path = os.path.join(os.path.dirname(html_path), svg_ref)
-                self.assertTrue(
-                    os.path.exists(svg_path),
-                    f"{html_path} references '{svg_ref}' which does not exist",
-                )
 
 
 # ---------------------------------------------------------------------------

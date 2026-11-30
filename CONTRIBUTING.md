@@ -83,17 +83,13 @@ test/
   test_teach.py        # Cost-model + lesson HTML content tests
   fixtures/            # 140+ EXPLAIN JSON fixtures (MySQL + MariaDB)
 docs/
-  index.html           # GitHub Pages landing
   schemas/sidecar-v1.json    # Published JSON Schema for the sidecar
   schemas/compare-v1.json    # Published JSON Schema for the diff sidecar
   guide/               # Documentation pages
-  teach/               # Pre-generated lesson HTML + index.html (catalog hub)
-  demos/               # Pre-generated query plan demo files
   screenshots/         # Inline images linked from README
 scripts/
   generate-fixtures.sh          # MySQL 8.4 fixture generation (Docker)
   generate-mariadb-fixtures.sh  # MariaDB 11.4 fixture generation (Docker)
-  regenerate_docs_demos.py      # Rebuild docs/demos from sidecars + live restore
 .github/workflows/
   test.yml             # Python matrix unit tests (every PR)
   fixtures-drift.yml   # Nightly: regen fixtures, fail on drift vs pinned servers
@@ -114,8 +110,6 @@ scripts/
 2. **Lesson file** — add `teach/<family>/your_lesson.py` (or a top-level `teach/your_lesson.py` if it does not fit a family yet), following an existing lesson in that family.
 3. **Register** — add the lesson to the `LESSONS` dict in `teach/<family>/__init__.py` (merged into `teach/__init__.py` automatically).
 4. **Tests** — add cost-model unit tests and HTML content assertions to `test/test_teach.py`.
-5. **Generate HTML** — run `python3 -m myflames teach your_lesson -o docs/teach/<family>/your_lesson.html` (the folder is `FAMILY_DIRS` in `teach/__init__.py`).
-6. **Update docs** — add the lesson to `docs/teach/index.html` and the README.
 
 ## Adding a new advisor rule
 
@@ -134,20 +128,6 @@ Fixtures are captured from live MySQL/MariaDB Docker containers:
 ```
 
 These scripts create the test schema, run various query patterns, capture EXPLAIN ANALYZE output, and save it to `test/fixtures/`.
-
-## Regenerating demo files
-
-```bash
-# Full wipe + rebuild of docs/demos (keep a backup tree first — live-* demos restore from it)
-cp -a docs/demos /tmp/demos_bak
-rm -f docs/demos/*
-python3 scripts/regenerate_docs_demos.py /tmp/demos_bak
-
-# Regenerate all teach lessons into their family folders (docs/teach/<family>/;
-# test_teach.py fails while a committed page differs from the renderer)
-python3 -c "from myflames.teach import LESSONS, FAMILY_DIRS; [print(k, FAMILY_DIRS[v['family']]) for k, v in sorted(LESSONS.items())]" |
-  while read lesson dir; do python3 -m myflames teach "$lesson" -q -o "docs/teach/$dir/$lesson.html"; done
-```
 
 ## Editing lesson JavaScript
 

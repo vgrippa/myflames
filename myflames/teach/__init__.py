@@ -36,7 +36,7 @@ LESSON_FAMILIES: Dict[str, Dict[str, Lesson]] = {
     "planner_family": PLANNER_FAMILY_LESSONS,
 }
 
-# Map family keys to the output subdirectory name under docs/teach/.
+# Map family keys to the output subdirectory name of a rendered catalog tree.
 FAMILY_DIRS = {
     "join_family": "join",
     "index_family": "index",
@@ -96,11 +96,11 @@ def render_catalog_html(title: str = "myflames teach: algorithm catalog") -> str
     output is offline-first like every other myflames page.
     """
     def _href_for(lesson_key: str) -> str:
-        """Return the path from teach/index.html to the lesson HTML.
+        """Return the path from the catalog page to the lesson HTML.
 
-        Lessons are emitted into family subdirectories (docs/teach/join/,
-        /index/, /scan/, /cache/, /planner/) by the build scripts, so
-        the catalog has to include the family directory in its hrefs.
+        Lessons are emitted into family subdirectories (join/, index/,
+        scan/, cache/, planner/), so the catalog has to include the
+        family directory in its hrefs.
         """
         lesson = LESSONS.get(lesson_key) or {}
         family = lesson.get("family")
