@@ -981,6 +981,34 @@ def _needs_session_guard(unit):
             unit.get("mode_sensitive") or unit.get("client_status_sync"))
 
 
+def _non_ascii(send):
+    """True when a unit's wire text (a string, or a setup and unit pair) has
+    a non-ASCII character, whose UTF-8 bytes another client character set can
+    read differently from the classifier."""
+    texts = send if isinstance(send, tuple) else (send,)
+    return any(text and not text.isascii() for text in texts)
+
+
+def _client_charset_problem(charset, units):
+    """Why a run with non-ASCII text must not be sent while the session's
+    client character set is outside the UTF-8 family, or None."""
+    from . import dbops
+    if charset is None or charset.lower() in dbops.UTF8_CLIENT_CHARSETS:
+        return None
+    if not any(_non_ascii(unit["send"]) for unit in units):
+        return None
+    return ("This tab's client character set is %s. myflames sends UTF-8, and the server would read this text "
+            "differently, so nothing was sent. Run SET NAMES utf8mb4 first." % charset)
+
+
+def _unit_guarded(unit, charset_guard):
+    """A unit is sent behind the session guard when it needs bound facts, or
+    when the run may have changed the client character set and the unit has
+    non-ASCII text (the guard then also asserts a UTF-8 client set)."""
+    return _needs_session_guard(unit) or (charset_guard and (
+        _non_ascii(unit["send"]) or _non_ascii((unit.get("packet_setup") or {}).get("send") or "")))
+
+
 def _review_statements(units):
     """Exact user units and any separate quote-status helper, in wire order."""
     from . import dbops
@@ -1154,6 +1182,9 @@ class Run(object):
         self.history_id = None
         self.target_guard = None
         self.guard_failure = None
+        #: True when non-ASCII units must be guarded with the UTF-8 client
+        #: character set check (see _unit_guarded).
+        self.charset_guard = False
 
 
 class EditorSession(EditorInsights):
@@ -1216,6 +1247,12 @@ class EditorSession(EditorInsights):
         self.transaction_note = None
         self._init_insights()
         self.sql_mode = None
+        #: @@character_set_client read in refresh_state (None until read). The
+        #: editor sends UTF-8, so runs are refused while it is another set.
+        self.client_charset = None
+        #: True after a run that may have changed the client character set and
+        #: before the next successful refresh_state reads it again.
+        self.client_charset_stale = False
         #: The session's default database, read with DATABASE() in refresh_state.
         self.database_name = None
         # A new-session SHOW GRANTS report cannot describe this session
@@ -1597,6 +1634,14 @@ class EditorSession(EditorInsights):
             for name, enabled in checks:
                 guard = [guard[0][:-2] + " OR NOT ((FIND_IN_SET('%s', @@SESSION.sql_mode) > 0) <=> %d));"
                          % (name, int(enabled))]
+        if _non_ascii(send):
+            # The editor's UTF-8 bytes are read as the classifier read them
+            # only under a UTF-8 client set; the ASCII guard runs first in
+            # the packet, before the server lexes the unit.
+            if len(guard) != 1 or not guard[0].endswith(");"):
+                raise ValueError("Invalid editor target guard")
+            guard = [guard[0][:-2] + " OR NOT (LOWER(@@SESSION.character_set_client) IN (%s)));"
+                     % ", ".join("'%s'" % name for name in sorted(dbops.UTF8_CLIENT_CHARSETS))]
         if self.engine == "mariadb" and context["wsrep_on"] is False:
             # A cached OFF must not authorize /*!99997 after SET wsrep_on.
             # MariaDB sql/sys_vars.cc:6564-6570: session boolean wsrep_on.
@@ -2349,6 +2394,9 @@ class EditorSession(EditorInsights):
             self.sql_mode = row.get("sql_mode")
         if row.get("sql_safe_updates") is not None:
             self.safe_updates = row.get("sql_safe_updates") == "1"
+        if row.get("character_set_client") is not None:
+            self.client_charset = row.get("character_set_client")
+            self.client_charset_stale = False
         if row.get("in_transaction") is not None:
             self.in_transaction = row.get("in_transaction") == "1"
             self.transaction_source = "in_transaction"
@@ -2434,12 +2482,13 @@ class EditorSession(EditorInsights):
         token = secrets.token_hex(6)
         step = self._helper(TAG + "SELECT '%s' AS myflames_editor, CONNECTION_ID() AS connection_id, @@autocommit AS "
                                   "autocommit, @@sql_mode AS sql_mode, @@sql_safe_updates AS sql_safe_updates, "
-                                  "DATABASE() AS database_name%s"
+                                  "@@character_set_client AS character_set_client, DATABASE() AS database_name%s"
                             % (token, extra), **guard_options)
         row = self._helper_row(step) if step.marker and not step.real_errors() else None
         if row is not None and (row.get("autocommit") not in ("0", "1") or
                                 row.get("sql_safe_updates") not in ("0", "1") or
-                                not isinstance(row.get("sql_mode"), str) or "database_name" not in row):
+                                not isinstance(row.get("sql_mode"), str) or "database_name" not in row or
+                                not isinstance(row.get("character_set_client", ""), str)):
             # A cached setting is not a successful readback of this packet.
             row = None
         lost = False
@@ -2683,6 +2732,15 @@ class EditorSession(EditorInsights):
                 if self.run is not None and not self.run.done.is_set():
                     raise EditorError("A statement is already running in this tab. Wait for it or press Stop.",
                                       "busy")
+                charset_problem = _client_charset_problem(self.client_charset, run.units)
+                # A statement that is not a plain read can change the client
+                # character set (SET NAMES, CALL, EXECUTE): later non-ASCII
+                # units of this run, and of runs until the next state read,
+                # are checked by the server in their own packet.
+                may_change_charset = any(u.get("kind") != "read" for u in run.units)
+                run.charset_guard = self.client_charset_stale or may_change_charset
+            if charset_problem:
+                raise EditorError(charset_problem, "invalid_statement")
             context = _lexer_session_context(self)
             mode_unknown = context["sql_mode"] is None
             saved_modes = {}
@@ -2706,13 +2764,13 @@ class EditorSession(EditorInsights):
                 context["sql_mode"] = _next_sql_mode(unit, saved_modes, context["engine"],
                                                       context["identity_bound"])
                 mode_unknown = context["sql_mode"] is None
-            if run.audit is not None or any(_needs_session_guard(u) for u in run.units):
+            if run.audit is not None or any(_unit_guarded(u, run.charset_guard) for u in run.units):
                 statements = _review_statements(run.units)
                 try:
                     run.target_guard = self._write_session_guard()
                     # Refuse delimiter collisions before any user unit runs.
                     for unit in run.units:
-                        if _needs_session_guard(unit):
+                        if _unit_guarded(unit, run.charset_guard):
                             setup = unit.get("packet_setup")
                             send = (setup["send"], unit["send"]) if setup is not None else unit["send"]
                             self._guarded_statement(run.target_guard, send, unit.get("delimiter") or ";",
@@ -2869,10 +2927,15 @@ class EditorSession(EditorInsights):
                 setup = unit.get("packet_setup")
                 if setup is not None:
                     setup["status"] = "running"
-                kill_ok = run.kind == "run" and not _needs_session_guard(unit) and unit.get("single", True)
+                guarded = _unit_guarded(unit, run.charset_guard)
+                if unit.get("kind") != "read":
+                    # Until refresh_state reads it again, the client
+                    # character set may differ from the one last read.
+                    self.client_charset_stale = True
+                kill_ok = run.kind == "run" and not guarded and unit.get("single", True)
                 step = self._send(run.kind == "run" and "user" or "action", unit["send"], unit=unit["index"],
                                   limit=run.limit, kill_ok=kill_ok,
-                                  guard=run.target_guard if _needs_session_guard(unit) else None,
+                                  guard=run.target_guard if guarded else None,
                                   delimiter=unit.get("delimiter") or ";", setup=setup, sql_mode=unit["sql_mode"])
                 if step is None:
                     unit["status"] = "not_run"

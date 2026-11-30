@@ -1698,6 +1698,76 @@ def _set_value_writes(value, idents):
     return False
 
 
+#: Client character sets whose reading of the editor's UTF-8 bytes matches the
+#: classifier's (MySQL utf8 is utf8mb3; MariaDB utf8 is utf8mb3, or utf8mb4
+#: when old_mode drops UTF8_IS_UTF8MB3). Under a multibyte set such as gbk or
+#: big5 the server pairs the last byte of a UTF-8 character with a following
+#: backslash or backtick (mysql-server sql/sql_lex.cc, my_ismbchar; MariaDB
+#: the same), so a statement the classifier reads as one string can carry a
+#: second statement.
+UTF8_CLIENT_CHARSETS = frozenset(("utf8mb4", "utf8mb3", "utf8"))
+CLIENT_CHARSET_REASON = ("Changes the client character set. myflames sends UTF-8, and another character set "
+                         "changes how the server reads the statements that follow.")
+
+
+def _utf8_client_charset(value, idents, collate=False):
+    """True when *value* (the text after NAMES, CHARACTER SET, CHARSET or
+    character_set_client =) names a UTF-8 client character set.
+
+    Strings are masked in the code and DEFAULT, variables and expressions
+    name a set the classifier cannot see, so none of them count: only a
+    bare or backquoted name from UTF8_CLIENT_CHARSETS, with an optional
+    COLLATE of the same family after NAMES.
+    """
+    name = r"(`\d+`|[A-Z0-9_]+|'')"
+    m = re.match(r"\s*" + name + (r"(?:\s+COLLATE\s+" + name + r")?" if collate else "") + r"\s*$", value, re.I)
+    # A masked string counts only when every string literal of the statement
+    # is a UTF-8 character set or collation name (_Idents.utf8_strings_only).
+    quoted_ok = getattr(idents, "utf8_strings_only", False)
+    if not m:
+        return False
+    if m.group(1) == "''":
+        if not quoted_ok:
+            return False
+    elif _name(m.group(1), idents).lower() not in UTF8_CLIENT_CHARSETS:
+        return False
+    if collate and m.group(2):
+        if m.group(2) == "''":
+            return quoted_ok
+        return _name(m.group(2), idents).lower().split("_", 1)[0] in UTF8_CLIENT_CHARSETS
+    return True
+
+
+_UTF8_CHARSET_NAME = re.compile(r"(?:utf8mb4|utf8mb3|utf8)(?:_[A-Za-z0-9_]+)?", re.I)
+
+
+class _Idents(list):
+    """A statement's identifiers, plus whether every string literal in it is a
+    UTF-8 character set or collation name, so ``SET NAMES 'utf8mb4'`` keeps
+    its read verdict although strings are masked in the code."""
+    utf8_strings_only = False
+
+
+def _with_string_facts(stmt):
+    """*stmt*'s identifiers, marked when a SET statement's only string
+    literals are UTF-8 character set or collation names (token spans come from
+    the server lexer, so a masked '' is exactly one of them)."""
+    idents = stmt["idents"]
+    code = stmt["code"]
+    if "''" not in code or not re.match(r"\s*SET\b", code, re.I):
+        return idents
+    text, start, found = stmt["text"], stmt["start"], False
+    for kind, left, right in stmt.get("token_spans") or ():
+        if kind != "string":
+            continue
+        if not _UTF8_CHARSET_NAME.fullmatch(text[left - start + 1:right - start - 1]):
+            return idents
+        found = True
+    marked = _Idents(idents)
+    marked.utf8_strings_only = found
+    return marked
+
+
 def _set_items(rest, idents, scoped=True):
     """Verdicts for a comma list of SET assignments (*rest* is after SET).
 
@@ -1714,8 +1784,12 @@ def _set_items(rest, idents, scoped=True):
         if not piece.strip():
             found.append(_verdict("risky", "unknown", "myflames could not read this SET statement."))
             continue
-        if re.match(r"\s*(?:NAMES|CHARACTER\s+SET|CHARSET)\b", piece):
-            found.append(_verdict("read", "session", "Changes the character set of this session only."))
+        names = re.match(r"\s*(?:NAMES|CHARACTER\s+SET|CHARSET)\b", piece)
+        if names:
+            if _utf8_client_charset(piece[names.end():], idents, collate=True):
+                found.append(_verdict("read", "session", "Changes the character set of this session only."))
+            else:
+                found.append(_verdict("write", "session", CLIENT_CHARSET_REASON))
             continue
         m = _SET_ITEM.match(piece)
         if not m:
@@ -1752,6 +1826,8 @@ def _set_items(rest, idents, scoped=True):
                                                       "restart." % variable))
         elif variable in SESSION_RISKY_VARIABLES:
             found.append(_verdict("risky", "replication", SESSION_RISKY_VARIABLES[variable]))
+        elif variable == "character_set_client" and not _utf8_client_charset(piece[m.end():], idents):
+            found.append(_verdict("write", "session", CLIENT_CHARSET_REASON))
         elif variable in SESSION_READ_VARIABLES:
             if _set_value_writes(piece[m.end():], idents):
                 found.append(_verdict("write", "session", "The value calls a function, assigns a variable or runs a "
@@ -2054,7 +2130,8 @@ def _classify_statement(stmt, key_columns, native_functions=None):
         category = "server" if not stmt["unclosed"] and reasons == [REASON_READYSET_HINT] else "unknown"
         return {"kind": "risky", "category": category, "reasons": reasons}
     parts = [p for p in stmt["code"].upper().split(";") if p.strip()]
-    verdicts = [_classify_code(p, stmt["idents"], key_columns, native_functions) for p in parts]
+    idents = _with_string_facts(stmt)
+    verdicts = [_classify_code(p, idents, key_columns, native_functions) for p in parts]
     verdict = _worst(verdicts)
     if len(parts) > 1:
         verdict["reasons"].append(REASON_MULTI)
