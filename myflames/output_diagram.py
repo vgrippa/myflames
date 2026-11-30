@@ -1,7 +1,7 @@
 """Compatibility entry point for the unified Visual Explain renderer.
 
 The former diagram and Workbench views share one implementation. Existing
-Python callers and ``--type diagram`` continue to work.
+Python callers, and render.render_explain's "diagram" type, continue to work.
 """
 from .output_workbench import render_workbench
 
