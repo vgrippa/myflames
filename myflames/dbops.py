@@ -4120,8 +4120,8 @@ _SECRET_PATTERNS = tuple(
         r"(\bIDENTIFIED\s+(?:WITH\s+(?:`[^`]*`|'[^']*'|\"[^\"]*\"|\w+)\s+)?(?:BY|AS)\s+(?:PASSWORD\s+)?)",
         # MariaDB IDENTIFIED VIA plugin USING 'x' or USING PASSWORD('x').
         r"(\b(?:VIA|WITH)\s+(?:`[^`]*`|\w+)\s+USING\s+(?:PASSWORD\s*\(\s*)?)",
-        # PASSWORD('x'), OLD_PASSWORD('x').
-        r"(\b(?:OLD_)?PASSWORD\s*\(\s*)",
+        # PASSWORD('x'), OLD_PASSWORD('x'), VALIDATE_PASSWORD_STRENGTH('x').
+        r"(\b(?:VALIDATE_PASSWORD_STRENGTH|(?:OLD_)?PASSWORD)\s*\(\s*)",
         # Character-bounded account walk before recognizing an assignment.
         _SET_PASSWORD_BOUNDED,
         # SOURCE_PASSWORD = 'x', MASTER_PASSWORD = 'x', PASSWORD = 'x', OPTIONS (PASSWORD 'x'). Not a
@@ -4154,6 +4154,124 @@ _SECRET_PATTERNS_NO_BACKSLASH = {
 # alternative [redacted] prefix. Unicode inputs always take the full path.
 _SECRET_PATTERN_KEYWORDS = ('identified', 'using', 'password', 'password',
                             'password', None, 'replace')
+
+# Secret-argument rules (PW2): credentials whose position, not a keyword,
+# makes them secret, so _SECRET_PATTERNS cannot name them. One table beside
+# _SECRET_PATTERNS; every stored copy redact() touches hides these strings.
+_SECRET_ARGUMENT_STRING = re.compile(_STRING)
+_SECRET_ARGUMENT_STRING_NO_BACKSLASH = re.compile(_STRING_NO_BACKSLASH)
+_ARGUMENT_WS = re.compile(r"\s*")
+# CALL mysql.rds_set_external_master and its _source, _with_auto_position and
+# _with_delay forms, and CALL mysql.az_replication_change_master and its
+# _with_gtid form (AWS and Microsoft manuals): hide every string argument
+# after the first (user, password, log coordinates).
+_SECRET_ARGUMENT_CALL = re.compile(
+    r"\bCALL\s+(?:mysql\s*\.\s*)?(?:rds_set_external_master(?:_source|_with_auto_position|_with_delay)?"
+    r"|az_replication_change_master(?:_with_gtid)?)\s*\(", re.I)
+# A MariaDB CONNECT option list is one quoted literal of comma-separated
+# key=value pairs (storage/connect mysql-test jdbc_oracle.result): hide the
+# Password value up to the next comma or the closing quote.
+_SECRET_ARGUMENT_OPTION_LIST = re.compile(r"\bOPTION_LIST\s*=\s*(" + _STRING + r")", re.I)
+_SECRET_ARGUMENT_OPTION_LIST_NO_BACKSLASH = re.compile(
+    _SECRET_ARGUMENT_OPTION_LIST.pattern.replace(_STRING, _STRING_NO_BACKSLASH), re.I)
+_SECRET_CONNECT_PASSWORD = re.compile(r"\bpassword\s*=\s*", re.I)
+# ProxySQL INSERT/REPLACE INTO mysql_users (...) VALUES (...): hide every
+# string in the VALUES tuples (user names, passwords, hostnames).
+_SECRET_ARGUMENT_MYSQL_USERS = re.compile(
+    r"\b(?:INSERT|REPLACE)\s+INTO\s+(?:(?:`[^`]*`|[\w$]+)\s*\.\s*)?"
+    r"(?:`mysql_users`|mysql_users)(?![\w$])", re.I)
+_SECRET_ARGUMENT_VALUES = re.compile(r"\bVALUES\b", re.I)
+# Anchors guaranteed to appear (lowercased) in any ASCII text these rules match.
+_SECRET_ARGUMENT_ANCHORS = ('rds_set_external_master', 'az_replication_change_master',
+                            'option_list', 'mysql_users')
+# Free stage tag base for _redact_spans_pass (stages 0-8 are taken).
+_SECRET_ARGUMENT_STAGE = 9
+
+
+def _may_have_secret_argument(folded):
+    return any(anchor in folded for anchor in _SECRET_ARGUMENT_ANCHORS)
+
+
+def _secret_argument_spans(text, backslash_escapes=True):
+    """Sorted (start, end, quote) spans for the secret-argument rules."""
+    string_match = (_SECRET_ARGUMENT_STRING if backslash_escapes
+                    else _SECRET_ARGUMENT_STRING_NO_BACKSLASH).match
+    option_list = (_SECRET_ARGUMENT_OPTION_LIST if backslash_escapes
+                   else _SECRET_ARGUMENT_OPTION_LIST_NO_BACKSLASH)
+    ws_match = _ARGUMENT_WS.match
+    spans = []
+    n = len(text)
+    for call in _SECRET_ARGUMENT_CALL.finditer(text):
+        pos = call.end()
+        skipped_first = False
+        while pos < n:
+            pos = ws_match(text, pos).end()
+            if pos >= n or text[pos] == ')':
+                break
+            string = string_match(text, pos)
+            if string is not None:
+                if skipped_first:
+                    spans.append((pos, string.end(), text[pos]))
+                else:
+                    skipped_first = True
+                pos = string.end()
+            else:
+                end = pos
+                while end < n and text[end] not in ',()':
+                    end += 1
+                if end == pos or (end < n and text[end] == '('):
+                    break
+                pos = end
+            pos = ws_match(text, pos).end()
+            if pos < n and text[pos] == ',':
+                pos += 1
+    for value in option_list.finditer(text):
+        literal = value.group(1)
+        base = value.start(1)
+        limit = base + len(literal) - (1 if len(literal) > 1 and literal[-1] == literal[0] else 0)
+        for password in _SECRET_CONNECT_PASSWORD.finditer(literal):
+            start = base + password.end()
+            comma = literal.find(',', password.end())
+            end = min(base + comma if comma >= 0 else limit, limit)
+            if start < end:
+                spans.append((start, end, ''))
+    for users in _SECRET_ARGUMENT_MYSQL_USERS.finditer(text):
+        pos = ws_match(text, users.end()).end()
+        if pos < n and text[pos] == '(':
+            depth, pos = 1, pos + 1
+            while pos < n and depth:
+                string = string_match(text, pos) if text[pos] in "'\"" else None
+                if string is not None:
+                    pos = string.end()
+                    continue
+                if text[pos] == '(':
+                    depth += 1
+                elif text[pos] == ')':
+                    depth -= 1
+                pos += 1
+            pos = ws_match(text, pos).end()
+        values = _SECRET_ARGUMENT_VALUES.match(text, pos)
+        if values is None:
+            continue
+        pos = ws_match(text, values.end()).end()
+        while pos < n and text[pos] == '(':
+            depth, pos = 1, pos + 1
+            while pos < n and depth:
+                string = string_match(text, pos) if text[pos] in "'\"" else None
+                if string is not None:
+                    spans.append((pos, string.end(), text[pos]))
+                    pos = string.end()
+                    continue
+                if text[pos] == '(':
+                    depth += 1
+                elif text[pos] == ')':
+                    depth -= 1
+                pos += 1
+            pos = ws_match(text, pos).end()
+            if pos < n and text[pos] == ',':
+                pos = ws_match(text, pos + 1).end()
+    spans.sort()
+    return spans
 # Quotes and comments consume their whole span, including an unfinished
 # tail, before recognizing commands. Start at the beginning of the text so
 # SET PASSWORD inside a literal cannot shift the quote boundaries.
@@ -5891,6 +6009,12 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
         first_scan = len(scans)
         sql_folded = sql.lower() if sql.isascii() else None
         sql_has_eq = '=' in sql
+        if sql_folded is None or _may_have_secret_argument(sql_folded):
+            scans.append((start, end, quote, (_SECRET_ARGUMENT_STAGE << 1) | 1)
+                         for start, end, quote in _secret_argument_spans(sql, True))
+            if '\\' in sql:
+                scans.append((start, end, quote, _SECRET_ARGUMENT_STAGE << 1)
+                             for start, end, quote in _secret_argument_spans(sql, False))
         if sql_has_eq and (sql_folded is None or ('password' in sql_folded and 'set' in sql_folded)):
             spans = heapq.merge(_set_password_lexical_spans(sql),
                                 _set_password_separator_spans(sql),

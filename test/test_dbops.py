@@ -5915,7 +5915,71 @@ class TestConnectionErrorText(unittest.TestCase):
                 self.assertIsNone(dbops.connection_error_text(text))
 
 
-# ---- the audit trail ----------------------------------------------------------------------
+# ---- secret-argument redaction (PW2) ---------------------------------------------------------
+
+class TestSecretArgumentAndPasswordLiteralRedaction(TempHome):
+    """PW2 statement shapes the keyword rules cannot name: hidden in every
+    stored copy and in the audit message of a failed run."""
+
+    SECRET_ARGUMENT_CASES = (
+        ("rds_set_external_master",
+         "CALL mysql.rds_set_external_master('src.example.test', 3306, 'repl', 'ReplS3cret-RDS', "
+         "'mysql-bin.000012', 4, 1)", 'ReplS3cret-RDS'),
+        ("rds_set_external_master_source",
+         "CALL mysql.rds_set_external_master_source('src.example.test', 3306, 'repl', 'ReplS3cret-SRC', "
+         "'mysql-bin.000012', 4, 1)", 'ReplS3cret-SRC'),
+        ("rds_set_external_master_with_auto_position",
+         "CALL mysql.rds_set_external_master_with_auto_position('src.example.test', 3306, 'repl', "
+         "'ReplS3cret-AP', 1)", 'ReplS3cret-AP'),
+        ("rds_set_external_master_with_delay",
+         "CALL mysql.rds_set_external_master_with_delay('src.example.test', 3306, 'repl', 'ReplS3cret-DLY', "
+         "'mysql-bin.000012', 4, 3600)", 'ReplS3cret-DLY'),
+        ("az_replication_change_master",
+         "CALL mysql.az_replication_change_master('src.example.test', 'repl', 'ReplS3cret-AZ', 3306, "
+         "'mysql-bin.000002', 120, '')", 'ReplS3cret-AZ'),
+        ("az_replication_change_master_with_gtid",
+         "CALL mysql.az_replication_change_master_with_gtid('src.example.test', 'repl', 'ReplS3cret-GTID', "
+         "'aaaaaaaa-0000-0000-0000-aaaaaaaaaaaa:1-3')", 'ReplS3cret-GTID'),
+        ("validate_password_strength",
+         "SELECT VALIDATE_PASSWORD_STRENGTH('Candidate-Pw-2026!')", 'Candidate-Pw-2026!'),
+        ("connect option_list password",
+         "CREATE TABLE t ENGINE=CONNECT TABLE_TYPE=MYSQL CONNECTION='mysql://db.example.test/shop' "
+         "OPTION_LIST='User=system,Password=Conn3ct-Pw,Dbname=shop'", 'Conn3ct-Pw'),
+        ("proxysql insert mysql_users",
+         "INSERT INTO mysql_users (username, password) VALUES ('admin', 'AdminPw-1')", 'AdminPw-1'),
+        ("proxysql replace mysql_users",
+         "REPLACE INTO mysql_users (username, password) VALUES ('admin', 'AdminPw-2')", 'AdminPw-2'),
+    )
+
+    def test_secret_argument_shapes_are_hidden_in_every_stored_copy(self):
+        import types
+        from myflames import editor_session as ed
+        session = types.SimpleNamespace(tab_id='t1', profile_id='p1', name='rds-prod',
+                                        host='db.example.test', port=3306, engine='mysql')
+        snapshot = {'counts': {'statements': 1, 'run': 1, 'rows': 0, 'affected_rows': 0},
+                    'duration_ms': 3.2, 'state': 'done', 'error': None}
+        for label, sql, secret in self.SECRET_ARGUMENT_CASES:
+            with self.subTest(case=label):
+                self.assertNotIn(secret, dbops.redact(sql))
+                run = types.SimpleNamespace(sql_text=sql, started_at='2026-11-30T00:00:00+00:00',
+                                            kind='run', scope='all')
+                history = ed.history_entry(run, snapshot, session)
+                self.assertNotIn(secret, history['sql'])
+                saved = ed.saved_query_entry(label, '', sql, '', None)
+                self.assertNotIn(secret, saved['sql'])
+                statements = json.loads(dbops._row('editor_run', [sql], 'ui', 'pending')['statements'])
+                self.assertNotIn(secret, statements[0])
+                state = validate_session_state({'lab': {'tabs': [{'sql': sql}]}})
+                self.assertNotIn(secret, state['lab']['tabs'][0]['sql'])
+                trail = dbops.AuditTrail(self.store, 'editor_run', 'ui',
+                                         {'host': 'db.example.test', 'port': 3306, 'user': 'admin'})
+                audit_id = trail.attempt([sql])
+                trail.complete('error', outcome='error', error=1064,
+                               message="ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; "
+                                       "check the manual ... near '%s' at line 1" % sql[-60:])
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                self.assertIn(dbops.CREDENTIAL_MESSAGE_OMITTED, record['message'])
+                self.assertNotIn(secret, json.dumps(record))
 
 class TestAudit(TempHome):
     CONNECTION = {'host': 'db.internal', 'port': 3307, 'user': 'app', 'password': 'pw-not-stored'}
