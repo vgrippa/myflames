@@ -145,17 +145,6 @@ class EvidencePrefixTests(unittest.TestCase):
                     self.assertEqual(caught.exception.identity_outcome, 'identity_unavailable')
         self.assertEqual(dbops.target_error_text(marker), '[identity evidence]')
 
-    def test_mcp_read_wrapper_forwards_partial_output_opt_in(self):
-        from myflames.mcp_server import _ReadConnection
-        transport = StrictEvidenceTransport()
-        with mock.patch.object(transport, 'run', wraps=transport.run) as run:
-            bound = dbops.TargetEvidenceConnection(_ReadConnection(transport))
-            with self.assertRaisesRegex(ConnectorError, '1141'):
-                bound.run('SHOW GRANTS FOR `absent`@`%`')
-        self.assertTrue(run.call_args[1]['retain_partial_stdout'])
-        self.assertIsNone(bound.problem)
-        self.assertEqual(bound.variables, transport.identity)
-
     def test_connection_adapters_forward_partial_output_opt_in(self):
         import threading
         from myflames.lifecycle import _BoundedConnection

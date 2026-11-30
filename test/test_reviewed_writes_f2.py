@@ -3,12 +3,11 @@
 No live server coverage is claimed. Every account read below must be a
 single evidence packet; a router can switch its answering node at any read.
 """
-import io
 import types
 import unittest
 from unittest import mock
 
-from myflames import accounts, accounts_api, dbops, replication, ui, workspace_cli
+from myflames import accounts, accounts_api, dbops, replication, ui
 from myflames.connection_groups import ProfileReadError
 from myflames.connector import ConnectorError
 import test_accounts as account_fixtures
@@ -381,25 +380,3 @@ class ReplicationScopeTests(unittest.TestCase):
         self.assertTrue(loop._receiver_required)
         self.assertIsNone(loop._thread)
 
-    def test_cli_preserves_advertised_receiver_coverage_and_scope(self):
-        reader, _ = replica_fixtures.replay('replication', 'mysql-8.4-gtid-error')
-        scope_seen = []
-        def coverage(conn, report):
-            scope_seen.append(conn)
-            return {'receiver_guard': 'on'}
-        loop = mock.Mock()
-        loop.run.return_value = {'message': 'Stopped.', 'stop_reason': 'max_skips', 'needs_attention': False}
-        def connect(args, state, work):
-            return work(reader)
-        with mock.patch.object(workspace_cli, '_replication_connect', side_effect=connect), \
-                mock.patch.object(replication, 'receiver_guard_plan', side_effect=coverage), \
-                mock.patch.object(replication, 'SkipLoop', return_value=loop) as factory, \
-                mock.patch('sys.stdout', io.StringIO()), mock.patch('sys.stderr', io.StringIO()):
-            with self.assertRaises(SystemExit) as exit_code:
-                workspace_cli._replication_skip_loop(['--host', 'db', '--user', 'u', '--channel', '',
-                                                       '--errors', '1062', '--max', '1', '--yes'])
-        self.assertEqual(exit_code.exception.code, 0)
-        self.assertTrue(factory.call_args[1]['receiver_required'])
-        self.assertIs(factory.call_args[0][0], scope_seen[0])
-        self.assertIsInstance(scope_seen[0], dbops.TargetEvidenceConnection)
-        self.assertIsNotNone(scope_seen[0].variables)

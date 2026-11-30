@@ -24,7 +24,7 @@ import time
 import unittest
 from unittest import mock
 
-from myflames import dbops, ui, workspace_cli
+from myflames import dbops, ui
 from myflames.workspace_store import WorkspaceStore, validate_session_state
 from _reviewed_replay import evidence_options
 
@@ -6035,10 +6035,9 @@ class TestAudit(TempHome):
         # The process dies here: no complete(). A new store sees the pending record.
         record = WorkspaceStore(self.store.path).audit_records()[0]
         self.assertEqual((record['status'], record['outcome_unknown']), ('pending', True))
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            workspace_cli.cmd_audit([])
-        self.assertIn('unknown', out.getvalue())
+        workspace = type('Workspace', (), {'store': WorkspaceStore(self.store.path)})()
+        listed = ui.api_response('/api/audit/list', {}, workspace)
+        self.assertTrue(listed['records'][0]['outcome_unknown'])
 
     def test_unsent_completion_replaces_guard_and_finishes_atomically_with_redaction(self):
         trail = self.trail()
@@ -6344,113 +6343,6 @@ class TestProfileSafety(TempHome):
             self.assertEqual(conn.execute("SELECT payload FROM records WHERE id = 'p2'").fetchone()[0], 'not json')
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         self.assertTrue({'audit', 'settings'} <= tables)
-
-
-# ---- CLI ----------------------------------------------------------------------------------------
-
-def run_cli(command, argv, stdin=None):
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-            mock.patch.object(sys, 'stdin', stdin or io.StringIO('')):
-        try:
-            command(list(argv))
-        except SystemExit as exc:
-            code = exc.code
-    return code, out.getvalue(), err.getvalue()
-
-
-class TtyInput(io.StringIO):
-    def isatty(self):
-        return True
-
-
-class TestAuditCLI(TempHome):
-    def add(self, status='refused', host='db.internal', name='prod'):
-        safety = {'profile_id': None, 'profile_name': name, 'type': 'production', 'read_only': True}
-        return dbops.record_outcome(self.store, 'kill', ['/*myflames:kill*/ KILL CONNECTION 41'], 'cli', status,
-                                    outcome='read_only', connection={'host': host, 'port': 3306, 'user': 'app'},
-                                    safety=safety, message='Connection prod is read-only')
-
-    def test_list_text_json_csv(self):
-        code, out, err = run_cli(workspace_cli.cmd_audit, [])
-        self.assertEqual((code, out), (0, 'WHEN (UTC)  STATUS  FROM  OPERATION  SERVER  STATEMENT  ID\n'))
-        self.assertIn('No audit records yet', err)
-        audit_id = self.add()
-        code, out, err = run_cli(workspace_cli.cmd_audit, ['list'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('WHEN (UTC)', out)
-        self.assertIn('refused (read_only)', out)
-        self.assertIn(audit_id[:8], out)
-        self.assertIn('Kept for 90 days', err)
-        code, out, _ = run_cli(workspace_cli.cmd_audit, ['--since', '7', '--server', 'prod', '--json'])
-        data = json.loads(out)
-        self.assertEqual((data['schema_version'], len(data['records'])), ('audit-1.0', 1))
-        code, out, _ = run_cli(workspace_cli.cmd_audit, ['list', '--csv', '-q'])
-        self.assertTrue(out.startswith('id,attempted_at,'))
-        code, out, err = run_cli(workspace_cli.cmd_audit, ['list', '--server', 'nope'])
-        self.assertIn('No audit records match', err)
-
-    def test_export_to_a_file(self):
-        self.add()
-        path = Path(self.temp.name) / 'audit.csv'
-        code, out, err = run_cli(workspace_cli.cmd_audit, ['export', '--csv', '-o', str(path)])
-        self.assertEqual((code, out), (0, ''))
-        self.assertIn('KILL CONNECTION 41', path.read_text(encoding="utf-8"))
-        code, out, _ = run_cli(workspace_cli.cmd_audit, ['export'])
-        self.assertEqual(json.loads(out)['records'][0]['status'], 'refused')
-
-    def test_purge_needs_confirmation(self):
-        self.add()
-        code, _, err = run_cli(workspace_cli.cmd_audit, ['purge', '--older-than', '0'])
-        self.assertEqual(code, 1)
-        self.assertIn('Re-run with --yes', err)
-        code, _, err = run_cli(workspace_cli.cmd_audit, ['purge', '--older-than', '0'], stdin=TtyInput('n\n'))
-        self.assertEqual(code, 1)
-        self.assertIn('Nothing was deleted', err)
-        self.assertEqual(len(self.store.audit_records()), 1)
-        code, _, err = run_cli(workspace_cli.cmd_audit, ['purge', '--older-than', '0'], stdin=TtyInput('y\n'))
-        self.assertEqual(code, 0)
-        self.assertIn('Deleted 1 audit record.', err)
-        self.add()
-        code, _, err = run_cli(workspace_cli.cmd_audit, ['purge', '--older-than', '30', '--yes'])
-        self.assertEqual((code, len(self.store.audit_records())), (0, 1))
-
-    def test_usage_errors_exit_2(self):
-        for argv in (['purge'], ['purge', '--older-than', '-1'], ['list', '--since', '0'], ['list', '--json', '--csv'],
-                     ['bogus'], ['list', '--limit', '0']):
-            with self.subTest(argv=argv):
-                self.assertEqual(run_cli(workspace_cli.cmd_audit, argv)[0], 2)
-
-    def test_root_dispatch_and_help(self):
-        from myflames import cli
-        with mock.patch.object(sys, 'argv', ['myflames', 'audit', '--json']):
-            code, out, _ = run_cli(lambda argv: cli.main(), [])
-        self.assertEqual((code, json.loads(out)['schema_version']), (0, 'audit-1.0'))
-        with mock.patch.object(sys, 'argv', ['myflames', '--help']):
-            code, out, _ = run_cli(lambda argv: cli.main(), [])
-        self.assertIn('audit     Local audit trail of server writes', out)
-
-
-class TestProfilesSetCLI(TempHome):
-    def test_set_and_list(self):
-        saved = self.store.save('profile', {'name': 'prod', 'host': 'db', 'user': 'app'})
-        code, out, err = run_cli(workspace_cli.cmd_profiles, ['list'])
-        self.assertIn('TYPE', out)
-        self.assertIn('production  read-write', out)
-        code, out, err = run_cli(workspace_cli.cmd_profiles, ['set', 'prod', '--type', 'development', '--read-only'])
-        self.assertEqual((code, out), (0, ''))
-        self.assertIn("Profile 'prod' is now Development and read-only.", err)
-        code, out, _ = run_cli(workspace_cli.cmd_profiles, ['list', '--json'])
-        profile = json.loads(out)['profiles'][0]
-        self.assertEqual((profile['id'], profile['type'], profile['read_only']), (saved['id'], 'development', True))
-        code, _, err = run_cli(workspace_cli.cmd_profiles, ['set', saved['id'], '--read-write', '-q'])
-        self.assertEqual((code, err), (0, ''))
-        self.assertFalse(self.store.get('profile', saved['id'])['read_only'])
-        for argv in (['set', 'prod'], ['set', 'prod', '--type', 'staging'], ['set', 'nope', '--read-only'],
-                     ['set', 'prod', '--read-only', '--read-write']):
-            with self.subTest(argv=argv):
-                self.assertEqual(run_cli(workspace_cli.cmd_profiles, argv)[0], 2)
 
 
 # ---- endpoints ---------------------------------------------------------------------------------

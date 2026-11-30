@@ -7,7 +7,7 @@ from unittest import mock
 from myflames import ddl_progress as ddl, sessions, ui
 from myflames.connector import ConnectorError
 from myflames.perf_common import Server
-from _perf_replay import FakeFactory, ReplayConn, batch, run_cli
+from _perf_replay import FakeFactory, ReplayConn, batch
 
 
 def settings(engine='mysql', off=(), timed_off=()):
@@ -229,7 +229,7 @@ class TestDdlProgress(unittest.TestCase):
 
 
 class TestDdlSessions(unittest.TestCase):
-    def test_report_attaches_progress_and_cli_text(self):
+    def test_report_attaches_progress_and_api_projection(self):
         from test_sessions import synthetic
         conn = synthetic([[42, 'app', 'localhost', 'db', 'Query', 126, 'copy to tmp table', 'ALTER TABLE t ADD x INT', 24]],
                          ddl_rows=settings() + [stage()])
@@ -238,13 +238,16 @@ class TestDdlSessions(unittest.TestCase):
         text = sessions.format_text(result)
         self.assertIn('ALTER on 42: copying rows (stage/sql/copy to tmp table) 42%, about 2 min 54 s left (estimate)', text)
         self.assertEqual(sum('events_stages_current s JOIN' in sql for sql in conn.calls), 1)
-        # The actual CLI shares the same projection, including additive JSON.
-        code, out, err, _ = run_cli('sessions', ['-q'], conn)
-        self.assertEqual(code, 0, err)
-        self.assertIn('ALTER on 42:', out)
-        code, out, err, _ = run_cli('sessions', ['--json', '-q'], conn)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['ddl']['items'][0]['percent'], 42)
+        # The API shares the same projection, including additive JSON.
+        workspace = mock.Mock()
+        workspace.store.connection_with_saved_password.side_effect = lambda c: c
+        conn = synthetic([[42, 'app', 'localhost', 'db', 'Query', 126, 'copy to tmp table', 'ALTER TABLE t ADD x INT', 24]],
+                         ddl_rows=settings() + [stage()])
+        with mock.patch('myflames.connector.MySQLConnection', FakeFactory(conn)):
+            report = ui.api_response('/api/live/sessions',
+                                     {'connection': {'host': '127.0.0.1', 'port': 3306, 'user': 'root'}}, workspace)
+        self.assertEqual(report['ddl']['items'][0]['percent'], 42)
+        self.assertEqual(report['sessions'][0]['ddl'], report['ddl']['items'][0])
 
     def test_report_survives_progress_failure_and_cli_names_missing_consumer(self):
         from test_sessions import synthetic

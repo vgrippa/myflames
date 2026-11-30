@@ -480,10 +480,11 @@ class ClusterWindowAPITests(GroupCase):
             self.assert_schema(invalid)
 
     def test_no_cli_subcommand_or_mcp_tool_reaches_window_reader(self):
-        paths = [ROOT / 'myflames/cli.py', ROOT / 'myflames/workspace_cli.py'] + sorted(
-            (ROOT / 'myflames').glob('mcp*.py'))
-        self.assertGreater(len(paths), 1)
-        for path in paths:
-            with self.subTest(path=path.name):
-                source = path.read_text(encoding='utf-8')
-                self.assertNotRegex(source, r'galera_window|cluster/window|\bsample_window\b')
+        # The command line and MCP server are gone; the desktop backend and
+        # ui.py are the only entry points left, and ui.py routes the window
+        # reader through the API. backend.py must not reach it directly.
+        for name in ('cli.py', 'workspace_cli.py', 'mcp_server.py'):
+            with self.subTest(path=name):
+                self.assertFalse((ROOT / 'myflames' / name).exists())
+        source = (ROOT / 'myflames/backend.py').read_text(encoding='utf-8')
+        self.assertNotRegex(source, r'galera_window|cluster/window|\bsample_window\b')

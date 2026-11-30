@@ -1,12 +1,12 @@
 """Round O: client framing, bounded DELIMITER arguments and mode provenance.
 
-Real lexer, planner, policy and MCP read adapter; no mocked safety decisions.
+Real lexer, planner and policy; no mocked safety decisions.
 Client packets are independently checked against the tagged-source oracle.
 """
 import unittest
 
 from client_addline_oracle import client_packets
-from myflames import dbops, editor_session as ed, mcp_server
+from myflames import dbops, editor_session as ed
 from test_editor_session_j2 import SAFETY, bound_session
 from test_editor_session_m1 import SERVERS
 
@@ -66,8 +66,6 @@ class EditorPlanningO1Tests(unittest.TestCase):
                         verdict = dbops.classify(sql, engine=engine, server_version=version,
                                                 sql_mode="", client_engine=client)
                         self.assertNotEqual(verdict["kind"], "read")
-        with self.assertRaises(ValueError):
-            mcp_server._read_sql(DOLLAR_NEWLINE, engine="mysql", server_version="8.4.0")
 
     def test_quote_starting_delimiter_splits_at_the_second_doubled_quote(self):
         expected = ["SELECT '1'", "DELETE FROM t", "SELECT '2'"]
@@ -86,8 +84,6 @@ class EditorPlanningO1Tests(unittest.TestCase):
                     if client:
                         self.assertEqual(client_packets(QUOTE_DELIMITER, client, delimiter=";", append_delimiter=False),
                                          (expected, "", ["DELIMITER"]))
-        with self.assertRaises(ValueError):
-            mcp_server._read_sql(QUOTE_DELIMITER)
 
     def test_all_quote_characters_and_valid_quote_delimiters_keep_real_boundaries(self):
         for client in ("mysql", "mariadb", None):
@@ -128,8 +124,6 @@ class EditorPlanningO1Tests(unittest.TestCase):
             with self.assertRaises(ed.EditorError):
                 self.plan(LONG_DELIMITER, client=client)
             self.assertNotEqual(dbops.classify(LONG_DELIMITER, client_engine=client)["kind"], "read")
-        with self.assertRaises(ValueError):
-            mcp_server._read_sql(LONG_DELIMITER)
 
     def test_multibyte_first_delimiter_character_refuses_before_client_framing(self):
         # add_line copies a multibyte character and continues before its

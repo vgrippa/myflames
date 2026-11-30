@@ -475,13 +475,14 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.evidence(report, self.names[0], kind, facts={'seqno': '42'})
 
     def test_no_cli_or_mcp_path_reaches_recovery_or_host_runner(self):
-        paths = [ROOT / 'myflames/cli.py', ROOT / 'myflames/workspace_cli.py'] + sorted(
-            (ROOT / 'myflames').glob('mcp*.py'))
-        self.assertGreater(len(paths), 1)
-        for path in paths:
-            with self.subTest(path=path.name):
-                self.assertNotRegex(path.read_text(encoding='utf-8'),
-                                    r'cluster_recovery|galera_host|cluster/recovery')
+        # The command line and MCP server are gone; the desktop backend and
+        # ui.py are the only entry points left, and ui.py routes recovery
+        # through the API. backend.py must not reach recovery directly.
+        for name in ('cli.py', 'workspace_cli.py', 'mcp_server.py'):
+            with self.subTest(path=name):
+                self.assertFalse((ROOT / 'myflames' / name).exists())
+        self.assertNotRegex((ROOT / 'myflames/backend.py').read_text(encoding='utf-8'),
+                            r'cluster_recovery|galera_host|cluster/recovery')
 
     def test_review_run_mode_typed_name_and_untrusted_key_are_server_gates(self):
         report = self.prepare_stopped()
