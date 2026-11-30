@@ -1877,6 +1877,30 @@ class TestClassifyCache(unittest.TestCase):
               (len(sql), peaks[False], peaks[True], peaks[True] / peaks[False]), flush=True)
         self.assertLessEqual(peaks[True], peaks[False] * 1.5)
 
+    def test_classify_reuses_a_caller_owned_cache(self):
+        # A caller-owned _cache is shared by every lexer call in that
+        # classify pass: the Query editor passes one cache through its whole
+        # planning. Dropping it would rescan shared statements, and the
+        # caller's verdict must equal the uncached one.
+        sql = ('INSERT INTO t (a, b) VALUES\n' +
+               ',\n'.join("(%d, 'x')" % i for i in range(500)))
+        options = dict(engine="mysql", server_version="8.4.11", sql_mode="",
+                       client_engine="mysql")
+        real_lex = dbops.lex_sql
+        seen = []
+
+        def checking(sql_text, *args, **kwargs):
+            seen.append(kwargs.get("_cache"))
+            return real_lex(sql_text, *args, **kwargs)
+
+        cache = {}
+        with mock.patch.object(dbops, "lex_sql", checking):
+            first = dbops.classify(sql, _cache=cache, **options)
+        self.assertTrue(seen)
+        self.assertTrue(all(entry is cache for entry in seen))
+        self.assertEqual(first, dbops.classify(sql, _use_cache=False, **options))
+        self.assertEqual(first, dbops.classify(sql, _cache=cache, **options))
+
 
 class TestSelectFunctionSafety(unittest.TestCase):
     def test_administrative_and_unknown_calls_require_review_in_both_types(self):

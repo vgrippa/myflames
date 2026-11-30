@@ -356,11 +356,16 @@ def _lexer_session_context(session):
 
 
 def _check_executable_comments(sql, engine, server_version, backslash_escapes, identity_bound=False, wsrep_on=None,
-                               sql_mode=None, client_engine=None):
+                               sql_mode=None, client_engine=None, _cache=None):
     """Use the server lexer; refuse uncertainty, never a known skipped option."""
     from . import dbops
     for reading in dbops.lexer_readings(backslash_escapes, engine, sql_mode, server_version, client_engine, sql):
-        scan = dbops.lex_sql(sql, engine=engine, server_version=server_version, wsrep_on=wsrep_on, **reading)
+        # A server scan never reads the client family: drop it so this scan
+        # shares the splitter's cached server reading of the same text.
+        server_reading = dict(reading)
+        server_reading.pop("client_engine", None)
+        scan = dbops.lex_sql(sql, engine=engine, server_version=server_version, wsrep_on=wsrep_on,
+                             _cache=_cache, **server_reading)
         for comment in scan["comments"]:
             reason = comment.get("problem")
             if not identity_bound:
@@ -433,6 +438,14 @@ def _next_sql_mode(unit, saved_modes, engine=None, identity_bound=True):
     if not identity_bound:
         saved_modes.clear()
         return None if _unit_changes_mode(unit, engine) else current
+    # Without an assignment, variable, call or routine definition, the scans
+    # below find no save, restore or change: their only effect is discarding
+    # saved evidence (no part can start with SET), and the unit keeps its mode.
+    upper = code.upper()
+    if not any(word in upper for word in ("SET", "CALL", "EXECUTE", "SOURCE", "@", "CREATE", "ALTER")) \
+            and ":=" not in code:
+        saved_modes.clear()
+        return current
     # Routine definitions store their bodies without executing them. Keep the
     # saved value only for a complete, standalone CREATE definition: a
     # trailing SELECT/CALL in the same client packet can still change it.
@@ -542,7 +555,7 @@ def _check_discarded_delimiters(readings, before=None):
 
 def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=";", server_version=None,
                     identity_bound=None, wsrep_on=None, sql_mode=_PLAN_MODE_UNSET, client_engine=None,
-                    probe_delimiter=None):
+                    probe_delimiter=None, _cache=None):
     """Plan exact client units, classifying each under its server SQL mode.
 
     A literal SET or an unchanged saved mode can supply the later mode.
@@ -556,6 +569,11 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
     # callers always supply sql_mode, including None when it is unknown.
     if sql_mode is _PLAN_MODE_UNSET:
         sql_mode = None if backslash_escapes is None else ("" if backslash_escapes else "NO_BACKSLASH_ESCAPES")
+    # One scanner cache for this call: a large statement is split, compared
+    # and checked under the same readings several times below, and equal
+    # scans are shared instead of rescanned. A caller-owned cache (the run
+    # planner's) lives only for that request's planning.
+    cache = {} if _cache is None else _cache
     units, offset, pending, saved_modes = [], 0, [], {}
     current_mode, current_backslash = sql_mode, backslash_escapes
     # No session yet: _run_api must re-plan on the opened session before
@@ -573,16 +591,17 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
                                                                                    current_mode is not None))
             discarded = []
             pending = dbops.split_statements(sql[offset:], delimiter=delimiter, discarded_prefixes=discarded,
-                                             **dict(lexer_args, **readings[0]))
+                                             _cache=cache, **dict(lexer_args, **readings[0]))
             discarded_readings = [discarded]
             for reading in readings[1:]:
                 alternative_discarded = []
                 dbops.split_statements(sql[offset:], delimiter=delimiter,
-                                       discarded_prefixes=alternative_discarded, **dict(lexer_args, **reading))
+                                       discarded_prefixes=alternative_discarded,
+                                       _cache=cache, **dict(lexer_args, **reading))
                 discarded_readings.append(alternative_discarded)
             if "$" in sql[offset:]:
                 dollars = dbops.split_statements(sql[offset:], delimiter=delimiter, dollar_quotes=True,
-                                                 **dict(lexer_args, **readings[0]))
+                                                 _cache=cache, **dict(lexer_args, **readings[0]))
                 if dbops._target_reading(pending) != dbops._target_reading(dollars):
                     raise EditorError("Dollar-quoted text ($...$) changes how the client reads this run. "
                                       "The Query editor does not run dollar-quoted text yet.", "invalid_statement")
@@ -605,7 +624,7 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
         meanings, first_frame, count_mismatch = {}, None, False
         for reading in readings:
             checked = dbops.split_statements(stmt["text"], delimiter=stmt["delimiter"],
-                                             **dict(lexer_args, **reading))
+                                             _cache=cache, **dict(lexer_args, **reading))
             meaning = dbops._mode_reading(checked)
             frame = [(u["start"], u["end"], u["delimiter"], u["unclosed"], u["issues"]) for u in checked]
             if first_frame is None:
@@ -639,7 +658,7 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
             if not reasons:
                 if engine is not None or identity_bound is not None:
                     _check_executable_comments(stmt["text"], engine, server_version, current_backslash,
-                                               identity_bound, wsrep_on, current_mode)
+                                               identity_bound, wsrep_on, current_mode, _cache=cache)
                 reasons = ["Close every quoted string, quoted identifier and comment."]
             raise EditorError("Statement %d cannot run: %s" % (number, " ".join(reasons)), "invalid_statement")
         if count_mismatch:
@@ -682,7 +701,8 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
             dollar_readings = (False, True) if reading["client_engine"] != "mariadb" and "$" in send else (False,)
             for dollar_quotes in dollar_readings:
                 client_scan = dbops.lex_sql(send, client=True, client_delimiter=stmt["delimiter"],
-                                           dollar_quotes=dollar_quotes, **dict(lexer_args, **reading))
+                                           dollar_quotes=dollar_quotes, _cache=cache,
+                                           **dict(lexer_args, **reading))
                 for kind, start, end in client_scan["tokens"]:
                     if (kind == "comment" and send[start:start + 2] == "/*" and
                             send[end - 2:end] == "*/" and end < len(send) and
@@ -700,7 +720,7 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
                 start = end
             parts.append(send[start:])
             send = "".join(parts)
-            scan = dbops.lex_sql(send, **dict(lexer_args, **readings[0]))
+            scan = dbops.lex_sql(send, _cache=cache, **dict(lexer_args, **readings[0]))
             code, idents, tokens = dbops._masked_fragment(send, scan, 0, len(send))
             # A delimiter with internal whitespace can straddle a closer:
             # '/ +' was absent in '*/+2' but appears in '*/ +2'. Recheck
@@ -708,7 +728,7 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
             # the closing-slash framing rules for executable comments.
             for reading in readings:
                 normalized = dbops.split_statements(send, delimiter=stmt["delimiter"],
-                                                   **dict(lexer_args, **reading))
+                                                   _cache=cache, **dict(lexer_args, **reading))
                 if (len(normalized) != 1 or normalized[0]["text"] != send or
                         normalized[0]["unclosed"] or normalized[0]["issues"] or
                         _server_unit_count(send, normalized[0]) > 1):
@@ -728,24 +748,32 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
                               "command. Put DELIMITER on its own line." % number, "invalid_statement")
         if "$" in send:
             dollars = dbops.split_statements(send, delimiter=stmt["delimiter"], dollar_quotes=True,
-                                             **dict(lexer_args, **readings[0]))
-            plain = dbops.split_statements(send, delimiter=stmt["delimiter"], **dict(lexer_args, **readings[0]))
+                                             _cache=cache, **dict(lexer_args, **readings[0]))
+            plain = dbops.split_statements(send, delimiter=stmt["delimiter"], _cache=cache,
+                                           **dict(lexer_args, **readings[0]))
             if _DOLLAR_QUOTE.search(code) or dbops._target_reading(plain) != dbops._target_reading(dollars):
                 raise EditorError("Dollar-quoted text ($...$) changes how the client reads this run. "
                                   "The Query editor does not run dollar-quoted text yet.", "invalid_statement")
         if engine is not None or identity_bound is not None:
             _check_executable_comments(send, engine, server_version, current_backslash,
-                                       identity_bound, wsrep_on, current_mode)
+                                       identity_bound, wsrep_on, current_mode, _cache=cache)
         all_modes = dbops.lexer_readings(None, engine, server_version=server_version, client_engine=client_engine,
                                         sql=send)
         first_mode = dbops._mode_reading(dbops.split_statements(
-            send, delimiter=stmt["delimiter"], **dict(lexer_args, **all_modes[0])))
+            send, delimiter=stmt["delimiter"], _cache=cache, **dict(lexer_args, **all_modes[0])))
         sensitive = any(dbops._mode_reading(dbops.split_statements(
-            send, delimiter=stmt["delimiter"], **dict(lexer_args, **reading))) != first_mode
+            send, delimiter=stmt["delimiter"], _cache=cache, **dict(lexer_args, **reading))) != first_mode
                         for reading in all_modes[1:])
         probe_sql = (_status_probe_spec(engine, server_version, current_mode, client_engine,
                                         probe_delimiter or _probe_delimiter())[0]
                      if status_sync else None)
+        # Conditional SQL is exactly the special comments the server lexer
+        # collected (lex_sql appends a header only for a /*! or /*M! opener
+        # in a server scan): read it from this unit's own token spans
+        # instead of scanning the text again.
+        conditional_sql = any(kind in ("comment", "executable_open") and
+                              (send[start:start + 3] == "/*!" or send[start:start + 4] == "/*M!")
+                              for kind, start, end in tokens)
         unit = {"index": len(units), "text": stmt["text"], "start": base + send_offset,
                 "end": base + offset + stmt["end"], "send": send, "lead": lead, "code": code,
                 "mode_sensitive": sensitive, "delimiter": stmt["delimiter"],
@@ -753,7 +781,7 @@ def plan_statements(sql, backslash_escapes=True, engine=None, base=0, delimiter=
                 "idents": idents, "sql_mode": current_mode, "client_engine": client_engine,
                 "_tokens": tokens, "_comment_spaces": inserted,
                 "mode_unknown": current_mode is None and current_backslash is None,
-                "conditional_sql": bool(dbops.lex_sql(send, **dict(lexer_args, **readings[0]))["comments"])}
+                "conditional_sql": conditional_sql}
         if not provisional and oracle_possible and re.search(
                 r"(?:^|;)\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?|ALTER\s+)"
                 r"(?:DEFINER\s*=\s*[^;]+?\s+)?(?:AGGREGATE\s+)?"
@@ -796,6 +824,12 @@ def _unit_changes_mode(unit, engine=None):
     """Conservatively include indirect changes and quoted sql_mode names."""
     from . import dbops
     code = unit["code"]
+    # Only a SET-context assignment, a := lvalue or CALL/EXECUTE/SOURCE can
+    # change the mode below. Masked strings and identifiers cannot contain
+    # these words, so a plain DML unit skips the token walk.
+    upper = code.upper()
+    if ":=" not in code and not any(word in upper for word in ("SET", "CALL", "EXECUTE", "SOURCE")):
+        return False
     # ORACLE's top-level set_assign has no SET keyword. Without a known
     # non-ORACLE MariaDB mode, do not infer which name (or qualified name)
     # LEX::set_variable resolves. These assignments leave later mode unknown.
@@ -893,7 +927,7 @@ def _status_probe_spec(engine, server_version, sql_mode, client_engine, delimite
 
 
 def classify_units(units, backslash_escapes, sql, engine=None, server_version=None, wsrep_on=None,
-                   probe_delimiter=None):
+                   probe_delimiter=None, _cache=None):
     """A dbops verdict for the run: the worst statement, with ``statements``
     being exactly what will be sent (for the confirmation)."""
     from . import dbops
@@ -903,7 +937,7 @@ def classify_units(units, backslash_escapes, sql, engine=None, server_version=No
                                  engine=engine, server_version=server_version, wsrep_on=wsrep_on,
                                  sql_mode=unit.get("sql_mode"), client_engine=unit.get("client_engine"),
                                  client_status_synced=bool(unit.get("client_status_sync")),
-                                 delimiter=unit.get("delimiter") or ";")
+                                 delimiter=unit.get("delimiter") or ";", _cache=_cache)
         if unit.get("client_status_sync"):
             statements.append({"text": TAG + dbops.CLIENT_STATUS_SYNC, "kind": "read", "category": "read",
                                "reasons": [dbops.CLIENT_STATUS_SYNC_REASON]})
@@ -4978,7 +5012,12 @@ def _plan_run(payload, session, default_delimiter=";"):
     text = sql[start:end]
     engine, version = context["engine"], context["server_version"]
     probe_delim = _session_probe_delimiter(session)
-    units = plan_statements(text, backslash, base=start, delimiter=delimiter, probe_delimiter=probe_delim, **context)
+    # One scanner cache for this request's planning: planning splits, compares
+    # and classifies the same text under the same readings several times, and
+    # equal scans are shared instead of rescanned. Dropped when planning ends.
+    plan_cache = {}
+    units = plan_statements(text, backslash, base=start, delimiter=delimiter, probe_delimiter=probe_delim,
+                            _cache=plan_cache, **context)
     _check_oracle_compounds(units, engine, context["sql_mode"], context["identity_bound"])
     explain_format = payload.get("explain_format")
     if explain_format is not None:
@@ -4993,7 +5032,7 @@ def _plan_run(payload, session, default_delimiter=";"):
         unit_delimiter = unit.get("delimiter") or ";"
         if (len([part for part in unit["code"].split(";") if part.strip()]) != 1 or
                 len(plan_statements(unit["send"], backslash, delimiter=unit_delimiter,
-                                    probe_delimiter=probe_delim, **context)) != 1):
+                                    probe_delimiter=probe_delim, _cache=plan_cache, **context)) != 1):
             raise EditorError("Explain one statement at a time.", "invalid_statement")
         if re.match(r"\s*(?:(?:FORMAT\s*=\s*\w+|EXTENDED|PARTITIONS)\s+)*ANALYZE" + _SQL_BOUNDARY, unit["code"], re.I | re.ASCII):
             raise EditorError("ANALYZE runs the statement. Use Run analysis or Run.", "invalid_statement")
@@ -5016,7 +5055,7 @@ def _plan_run(payload, session, default_delimiter=";"):
             filled = _fill_explain_parameters(unit["send"], parameters, context, backslash, unit_delimiter)
             if filled != unit["send"]:
                 filled_units = plan_statements(filled, backslash, delimiter=unit_delimiter,
-                                               probe_delimiter=probe_delim, **context)
+                                               probe_delimiter=probe_delim, _cache=plan_cache, **context)
                 if (len(filled_units) != 1 or filled_units[0]["send"] != filled or
                         len([part for part in filled_units[0]["code"].split(";") if part.strip()]) != 1):
                     raise EditorError("Explain one statement at a time.", "invalid_statement")
@@ -5029,7 +5068,7 @@ def _plan_run(payload, session, default_delimiter=";"):
         # can be explained.
         statement = prefix + unit["send"]
         prefixed_units = plan_statements(statement, backslash, delimiter=unit_delimiter,
-                                         probe_delimiter=probe_delim, **context)
+                                         probe_delimiter=probe_delim, _cache=plan_cache, **context)
         if (len(prefixed_units) != 1 or prefixed_units[0]["send"] != statement or
                 len([part for part in prefixed_units[0]["code"].split(";") if part.strip()]) != 1):
             raise EditorError("Explain one statement at a time.", "invalid_statement")
@@ -5043,7 +5082,7 @@ def _plan_run(payload, session, default_delimiter=";"):
     guarded = []
     for unit in units:
         if _ALTER_TABLE.match(unit["code"]):
-            guard = plan_statements(ALTER_LOCK_WAIT, base=unit["start"])[0]
+            guard = plan_statements(ALTER_LOCK_WAIT, base=unit["start"], _cache=plan_cache)[0]
             guard.update(generated=True, start=unit["start"], end=unit["start"],
                          mode_unknown=unit.get("mode_unknown", False))
             unit["packet_setup"] = guard
@@ -5053,7 +5092,8 @@ def _plan_run(payload, session, default_delimiter=";"):
     for index, unit in enumerate(units):
         unit["index"] = index
     verdict = classify_units(units, backslash, text,
-                             engine, version, context["wsrep_on"], probe_delimiter=probe_delim)
+                             engine, version, context["wsrep_on"], probe_delimiter=probe_delim,
+                             _cache=plan_cache)
     return {"sql": sql, "text": text, "offsets": offsets, "scope": scope, "units": units, "verdict": verdict}
 
 

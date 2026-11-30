@@ -2077,7 +2077,8 @@ def _classify_reading(sql, backslash_escapes, key_columns, engine=None, server_v
 
 
 def classify(sql, backslash_escapes=None, key_columns=None, engine=None, server_version=None, wsrep_on=None,
-             sql_mode=None, client_engine=None, client_status_synced=False, delimiter=";", _use_cache=True):
+             sql_mode=None, client_engine=None, client_status_synced=False, delimiter=";", _use_cache=True,
+             _cache=None):
     """Classify every modelled server reading and keep the worst effect.
 
     Unknown engines or MySQL versions use all version-number grammars. Unknown quote modes
@@ -2092,7 +2093,8 @@ def classify(sql, backslash_escapes=None, key_columns=None, engine=None, server_
     # Never retain SQL (which can contain credentials) between requests or
     # share mutable scanner results with concurrent classifier calls. Tests
     # can disable reuse while exercising the same complete reading logic.
-    cache = {} if _use_cache else None
+    # A caller-owned _cache lives only for that caller's own planning pass.
+    cache = _cache if _cache is not None else ({} if _use_cache else None)
     readings = lexer_readings(backslash_escapes, engine, sql_mode, server_version, client_engine, sql,
                               client_status_synced=client_status_synced)
     units, statements = _classify_reading(sql, key_columns=key_columns, engine=engine,

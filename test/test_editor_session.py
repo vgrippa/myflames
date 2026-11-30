@@ -41,6 +41,12 @@ from myflames.workspace_store import WorkspaceStore, validate_session_state
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "editor"
 FAKE = Path(__file__).resolve().parent / "_fake_mysql_client.py"
 
+#: Upper bound of lexer calls over a >64 KB statement in one full run:
+#: measured at 54 (the run plans the same text more than once, a few passes
+#: each). A per-literal re-scanning regression would push this into the
+#: thousands.
+_LARGE_LEX_CALL_BUDGET = 120
+
 
 def _budget(seconds):
     """Return the absolute timing bound unchanged.
@@ -1503,6 +1509,86 @@ class PlanTests(unittest.TestCase):
         self.assertEqual((pos["offset"], pos["line"], pos["column"]), (sql.index("WHERE"), 3, 5))
         pos = ed.error_position("Table 't' doesn't exist", units[1], offsets)
         self.assertEqual((pos["offset"], pos["exact"]), (units[1]["start"], False))
+
+    def test_planning_reuses_one_scanner_cache_for_the_big_statement(self):
+        # Work-count proof of the shared planning cache: every lexer call
+        # during one plan must receive the caller's cache, equal scans are
+        # shared (the big statement is scanned once per pass, not once per
+        # phase), and planning the same text again adds no cache entry.
+        # Dropping the cache anywhere would rescan the big statement.
+        row = "(1, '" + "v" * 22000 + "')"
+        sql = ("INSERT INTO t (id, v) VALUES\n%s;\nALTER USER u IDENTIFIED BY 'pw'"
+               % ",\n".join([row] * 10))
+        context = dict(engine="mysql", server_version="8.4.11", identity_bound=True,
+                       sql_mode="STRICT_ALL_TABLES", client_engine="mysql")
+        real_lex = dbops.lex_sql
+        seen_caches, big_results = [], []
+
+        def checking(sql_text, *args, **kwargs):
+            result = real_lex(sql_text, *args, **kwargs)
+            seen_caches.append(kwargs.get("_cache"))
+            if len(sql_text) > 1024:
+                big_results.append(result)
+            return result
+
+        cache = {}
+        with mock.patch.object(dbops, "lex_sql", checking):
+            units = ed.plan_statements(sql, _cache=cache, **context)
+            ed.classify_units(units, True, sql, engine="mysql",
+                              server_version="8.4.11", _cache=cache)
+        self.assertTrue(seen_caches)
+        self.assertTrue(all(entry is cache for entry in seen_caches))
+        # Only the framing pass, its server pass and the executable-comment
+        # check scan the big statement; equal scans share one result.
+        self.assertLessEqual(len({id(result) for result in big_results}), 4)
+        entries = len(cache)
+        with mock.patch.object(dbops, "lex_sql", checking):
+            units2 = ed.plan_statements(sql, _cache=cache, **context)
+        self.assertEqual([unit["send"] for unit in units2], [unit["send"] for unit in units])
+        self.assertEqual(len(cache), entries)
+
+    def test_conditional_sql_flag_reads_the_unit_tokens_without_a_rescan(self):
+        # conditional_sql comes from the unit's own token spans: planning a
+        # comment-free big statement costs exactly one unframed server scan
+        # (the executable-comment check), never a second one for the flag.
+        row = "(1, '" + "v" * 22000 + "')"
+        sql = ("INSERT INTO t (id, v) VALUES\n%s;\n/*! SELECT 1 */"
+               % ",\n".join([row] * 10))
+        context = dict(engine="mysql", server_version="8.4.11", identity_bound=True,
+                       sql_mode="STRICT_ALL_TABLES", client_engine="mysql")
+        real_lex = dbops.lex_sql
+        unframed_server = []
+
+        def checking(sql_text, *args, **kwargs):
+            client = args[4] if len(args) > 4 else kwargs.get("client", False)
+            if len(sql_text) > 1024 and not client and not kwargs.get("framing"):
+                unframed_server.append(len(sql_text))
+            return real_lex(sql_text, *args, **kwargs)
+
+        with mock.patch.object(dbops, "lex_sql", checking):
+            units = ed.plan_statements(sql, **context)
+        self.assertEqual([unit["conditional_sql"] for unit in units], [False, True])
+        self.assertLessEqual(len(unframed_server), 1)
+
+    def test_mode_tracking_shortcuts_skip_the_token_walk_for_plain_dml(self):
+        # A large plain INSERT has no assignment, variable, call or routine
+        # word in its masked code: _unit_changes_mode and _next_sql_mode must
+        # answer without the masked-token walk. A removed shortcut would call
+        # finditer here and raise.
+        rows = ",\n".join("(%d, 'v%d')" % (i, i) for i in range(3000))
+        sql = "INSERT INTO t (a, b) VALUES\n%s" % rows
+        unit = ed.plan_statements(sql, engine="mysql", server_version="8.4.11",
+                                  identity_bound=True, sql_mode="", client_engine="mysql")[0]
+
+        class _NoTokenWalk(object):
+            def finditer(self, *args, **kwargs):
+                raise AssertionError("token walk on a plain DML unit")
+
+        with mock.patch.object(ed, "_MASKED_TOKEN", _NoTokenWalk()):
+            self.assertFalse(ed._unit_changes_mode(unit, "mysql"))
+            saved = {"saved_mode": "NO_BACKSLASH_ESCAPES"}
+            self.assertEqual(ed._next_sql_mode(unit, saved, "mysql", True), unit["sql_mode"])
+            self.assertEqual(saved, {})
 
 
 class ModeChangeGuardTests(unittest.TestCase):
@@ -3443,14 +3529,27 @@ class ProcessTests(unittest.TestCase):
         sql = ("INSERT INTO t (id, v) VALUES\n%s;\nALTER USER u IDENTIFIED BY '%s'"
                % (",\n".join([row] * 10), secret))
         self.assertGreater(len(sql), 210 * 1024)
+        # Count lexer calls over large text instead of asserting wall time:
+        # a planning regression that rescans per literal multiplies this
+        # count, and a loaded CI runner cannot flake it. The generous
+        # absolute bound below still catches a quadratic error path, which
+        # takes minutes at this size.
+        real_lex = dbops.lex_sql
+        large_scans = []
+
+        def counting(sql_text, *args, **kwargs):
+            if isinstance(sql_text, str) and len(sql_text) > 64 * 1024:
+                large_scans.append(len(sql_text))
+            return real_lex(sql_text, *args, **kwargs)
+
         began = time.monotonic()
-        result = self.run_sql(sql)
+        with mock.patch.object(dbops, "lex_sql", counting):
+            result = self.run_sql(sql)
         elapsed = time.monotonic() - began
-        print('LARGE_CREDENTIAL_TIMING %.6fs' % elapsed, flush=True)
-        # Most of this time is the editor's own planning of a 220 KB statement
-        # (about 1 s locally, up to 2.6 s on CI runners); the bound only has to
-        # catch a quadratic error path, which takes minutes at this size.
-        self.assertLess(elapsed, _budget(8.0))
+        print('LARGE_CREDENTIAL_TIMING %.6fs large_lex_calls=%d' % (elapsed, len(large_scans)),
+              flush=True)
+        self.assertLessEqual(len(large_scans), _LARGE_LEX_CALL_BUDGET)
+        self.assertLess(elapsed, _budget(60.0))
         self.assertEqual(result["status"], "error")
         record = next(r for r in self.store.audit_records() if r["id"] == result["run"]["audit_id"])
         self.assertEqual(record["error_code"], 1064)
