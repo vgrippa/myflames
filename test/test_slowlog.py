@@ -909,68 +909,34 @@ def _raise_stopped(stop):
 
 
 class TestCli(unittest.TestCase):
-    def run_cli(self, *args, stdin=None):
-        home = tempfile.mkdtemp()
-        env = dict(os.environ, HOME=home, USERPROFILE=home, MYFLAMES_SECRET_BACKEND='vault', PYTHONPATH=ROOT)
-        proc = subprocess.run([sys.executable, '-m', 'myflames', 'slow-log'] + list(args), input=stdin,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=ROOT)
-        return proc.returncode, proc.stdout.decode('utf-8'), proc.stderr.decode('utf-8')
+    """The slow log file report the removed ``slow-log`` command drove:
+    slowlog.read_file and its option checks (the /api/slow-log/read endpoint
+    builds the same report)."""
 
-    def test_table_output_and_notes(self):
+    def test_file_report_and_notes(self):
         path = os.path.join(FIXTURES, 'mysql-8.4.13-slow.log')
-        code, out, err = self.run_cli(path, '--limit', '3')
-        self.assertEqual(code, 0, err)
-        self.assertEqual(len(out.strip().splitlines()), 4)
-        self.assertIn('FINGERPRINT', out.splitlines()[0])
-        self.assertIn('source: Slow log file: mysql-8.4.13-slow.log', err)
-        self.assertIn('UTC-03:00', err)
-        code, out, err = self.run_cli(path, '--limit', '3', '-q')
-        self.assertEqual((code, err), (0, ''))
+        report = slowlog.read_file(path, None, None, None, None, 'total', 3)
+        validate(report, REPORT_SCHEMA)
+        self.assertEqual(len(report['statements']), 3)
+        self.assertEqual(report['source']['name'], 'mysql-8.4.13-slow.log')
+        self.assertTrue(report['notes'])
 
-    def test_json_output_file_stdin_and_filters(self):
+    def test_json_report_and_filters(self):
         path = os.path.join(FIXTURES, 'mariadb-11.4.13-slow.log')
-        code, out, err = self.run_cli(path, '--json', '--schema', 'crm', '--executed-by', 'report', '--order', 'count')
-        self.assertEqual(code, 0, err)
-        report = json.loads(out)
+        report = slowlog.read_file(path, None, None, 'report', 'crm', 'count', slowlog.DEFAULT_LIMIT)
         validate(report, REPORT_SCHEMA)
         self.assertEqual(report['filters'], {'user': 'report', 'database': 'crm'})
         self.assertEqual(report['totals']['executions'], 4)
-        target = os.path.join(tempfile.mkdtemp(), 'out.json')
-        code, out, err = self.run_cli(path, '--json', '-o', target)
-        self.assertEqual((code, out), (0, ''))
-        with open(target, encoding='utf-8') as handle:
-            self.assertEqual(json.load(handle)['schema_version'], 'slow-log-1.0')
-        with open(path, 'rb') as handle:
-            code, out, err = self.run_cli('-', '--json', stdin=handle.read())
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['source']['name'], 'stdin')
+        self.assertEqual(report['source']['kind'], 'file')
 
-    def test_bad_input_exits_2(self):
-        path = os.path.join(FIXTURES, 'mysql-5.7.44-slow.log')
-        for args, message in (((), 'name a slow log FILE'), ((path, '--from', 'soon'), 'From must be'),
-                              (('/no/such/slow.log',), 'No file exists'), ((path, '--table'), 'name a slow log FILE'),
-                              ((path, '--limit', '0'), 'Choose an integer')):
-            with self.subTest(args=args):
-                code, out, err = self.run_cli(*args)
-                self.assertEqual(code, 2)
-                self.assertEqual(out, '')
-                self.assertIn(message, err)
+    def test_bad_input_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'From must be'):
+            slowlog.check_range('soon', None)
+        with self.assertRaisesRegex(ValueError, 'No file exists'):
+            slowlog.check_path('/no/such/slow.log')
+        with self.assertRaisesRegex(ValueError, 'Choose a limit'):
+            slowlog.check_options('total', 0, None, None)
 
-    def test_standard_input_is_bounded_and_never_held_whole(self):
-        from myflames import slowlog_cli
-        stream = slowlog_cli._Bounded(io.BytesIO(b'0123456789\n' * 3))
-        with mock.patch.object(slowlog, 'MAX_FILE_BYTES', 20):
-            self.assertEqual(stream.readline(), b'0123456789\n')
-            with self.assertRaisesRegex(ValueError, 'larger than 4 GiB'):
-                stream.readline()
-                stream.readline()
-
-    def test_listed_in_the_root_help(self):
-        home = tempfile.mkdtemp()
-        env = dict(os.environ, HOME=home, USERPROFILE=home, PYTHONPATH=ROOT)
-        out = subprocess.run([sys.executable, '-m', 'myflames', '--help'], stdout=subprocess.PIPE, env=env,
-                             cwd=ROOT).stdout.decode('utf-8')
-        self.assertIn('slow-log  Sum a slow query log', out)
 
 
 if __name__ == '__main__':

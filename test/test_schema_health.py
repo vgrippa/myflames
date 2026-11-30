@@ -23,7 +23,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from _perf_replay import PASSWORD, FakeFactory, ReplayConn, batch, fixture, run_cli, run_main
+from _perf_replay import PASSWORD, FakeFactory, ReplayConn, batch, fixture
 from myflames import perf_common, schema_health, ui
 from myflames.connector import ConnectorError
 from myflames.perf_common import Server
@@ -799,32 +799,29 @@ class TestSchemaPicker(unittest.TestCase):
 
 
 class TestTablesCLI(unittest.TestCase):
-    def call(self, name, *argv, conn=None):
-        if conn is None:
-            conn, _ = replay(name)
-        return run_cli('tables', argv, conn) + (conn,)
+    """The report builder, gate and text renderer the removed ``tables``
+    command drove: schema_health.table_report, schema_health.at_or_worse and
+    schema_health.format_text (the /api/live/tables endpoint in TestTablesAPI
+    returns the same report)."""
 
-    def test_json_and_scope_flags(self):
-        code, out, err, factory, conn = self.call('mariadb-13.0', '--schema', 'mftab', '--schema', 'mfother', '--json',
-                                                  '-u', 'app', '-p' + PASSWORD)
-        self.assertEqual((code, err), (0, ''))
-        data = json.loads(out)
+    def test_report_and_scope(self):
+        conn, _ = replay('mariadb-13.0')
+        data = schema_health.table_report(conn, ['mftab', 'mfother'])
         self.assertEqual(data['schema_version'], 'schema-2.0')
         self.assertEqual(data['scope']['schemas'], ['mftab', 'mfother'])
-        self.assertEqual(factory.options['query_timeout'], 60)
+        self.assertNotIn(PASSWORD, json.dumps(data))
         assert_read_only(self, conn)
 
-    def test_fresh_text_notes_and_quiet(self):
-        code, out, err, _, _ = self.call('mysql-8.4', '--fresh')
-        self.assertEqual(code, 0)
+    def test_fresh_text_and_notes(self):
+        conn, _ = replay('mysql-8.4')
+        report = schema_health.table_report(conn, fresh=True)
+        out = schema_health.format_text(report)
         self.assertIn('statistics fresh', out.split('\n')[0])
-        self.assertIn('note: Fresh numbers', err)
-        code, out, err, _, _ = self.call('mysql-8.4', '--fresh', '-q')
-        self.assertEqual((code, err), (0, ''))
+        self.assertTrue(any('Fresh numbers' in note for note in report['notes']))
 
-    def test_fragmentation_rename_preserves_deprecated_cli_text(self):
-        code, out, _, _, _ = self.call('mysql-8.4', '--fresh')
-        self.assertEqual(code, 0)
+    def test_fragmentation_text(self):
+        conn, _ = replay('mysql-8.4')
+        out = schema_health.format_text(schema_health.table_report(conn, fresh=True))
         self.assertIn('free space: 2 informational observations', out)
         self.assertIn('FREE SPACE (InnoDB, file-per-table tablespaces)', out)
         self.assertIn('Informational: DATA_FREE is reusable space inside the tablespace. Its amount or percentage '
@@ -832,13 +829,15 @@ class TestTablesCLI(unittest.TestCase):
                       'headroom are not measured by this report.', out)
         self.assertNotIn('Prioritize fragmented', out)
 
-    def test_fail_on_exit_codes(self):
-        code, out, err, _, _ = self.call('mysql-8.4', '--fresh', '--fail-on', 'problem')
-        self.assertEqual(code, 1)
-        self.assertIn('FAIL:', err)
-        self.assertIn('[problem] mftab.no_key: no primary key', err)
-        code, _, err, _, _ = self.call('mysql-8.4', '--fresh', '--fail-on', 'watch', '-q')
-        self.assertEqual((code, err), (1, ''))
+    def test_at_or_worse(self):
+        conn, _ = replay('mysql-8.4')
+        report = schema_health.table_report(conn, fresh=True)
+        tripped = schema_health.at_or_worse(report, 'problem')
+        self.assertTrue(any(item['label'] == 'mftab.no_key' and item['why'] == 'no primary key'
+                            for item in tripped))
+        watch = schema_health.at_or_worse(report, 'watch')
+        self.assertGreaterEqual(len(watch), len(tripped))
+
         class Clean(ReplayConn):
             def run(self, sql, extra_flags=None, timeout=None):
                 self.calls.append((sql, list(extra_flags or [])))
@@ -851,40 +850,9 @@ class TestTablesCLI(unittest.TestCase):
                 if 'STATISTICS' in sql:
                     return batch([key('t', 'PRIMARY', 1, 'id')])
                 return ''
-        code, out, err, _, _ = self.call('', '--fail-on', 'watch', conn=Clean([]))
-        self.assertEqual(code, 0)
-        self.assertIn('OK: no table at --fail-on watch', err)
+        report = schema_health.table_report(Clean([]))
+        self.assertEqual(schema_health.at_or_worse(report, 'watch'), [])
 
-    def test_output_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'tables.json')
-            code, out, err, _, _ = self.call('mariadb-11.4', '--json', '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            self.assertIn('Written to', err)
-            with open(path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'schema-2.0')
-
-    def test_bad_arguments_and_failures_exit_2(self):
-        for argv in (['--limit', '0'], ['--fail-on', 'bad'], ['--schema', 'x' * 65]):
-            with self.subTest(argv=argv[0]):
-                conn = ReplayConn([])
-                code, out, _, factory, _ = self.call('', *argv, conn=conn)
-                self.assertEqual((code, out), (2, ''))
-                self.assertEqual(conn.calls, [])
-        conn = ReplayConn([], error=ConnectorError('mysql client exited 1: ERROR 1045: denied ' + PASSWORD))
-        code, out, err, _, _ = self.call('', '-p' + PASSWORD, conn=conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('Could not read table health', err)
-
-    def test_help(self):
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertIn('  tables    Tables without a primary key or usable unique key; InnoDB free space (--fresh)', out)
-        code, out, _ = run_main(['myflames', 'tables', '--help'])
-        self.assertEqual(code, 0)
-        for flag in ('--schema NAME', '--all-schemas', '--fresh', '--fail-on LEVEL', '--json', '--profile', '-o PATH',
-                     '-q', 'Exit codes: 0 success'):
-            self.assertIn(flag, out)
 
 
 class TestTablesAPI(unittest.TestCase):
@@ -984,17 +952,12 @@ class TestScaleLimits(unittest.TestCase):
         self.assertEqual(unknown['status'], 'unknown')
         self.assertTrue(any('deadline reached' in note for note in report['notes']))
 
-    def test_tables_cli_gate_and_explicit_override(self):
+    def test_all_schemas_override_skips_the_gate_count(self):
         for engine in ('mysql', 'mariadb'):
-            conn = TestSchemaPicker().catalog_conn(engine, 5000)
-            code, out, err, _ = run_cli('tables', ['--schema', 'shop', '-p' + PASSWORD], conn)
-            self.assertEqual(code, 2)
-            self.assertIn('5,000 tables', err)
-            self.assertFalse(any('STATISTICS' in sql for sql, _ in conn.calls))
             conn = TestSampling().conn(engine)
-            code, out, err, _ = run_cli('tables', ['--all-schemas', '--json', '-p' + PASSWORD], conn)
-            self.assertEqual(code, 0, err)
-            self.assertFalse(any('COUNT(*)' in sql for sql, _ in conn.calls))
+            with self.subTest(engine=engine):
+                schema_health.table_report(conn, None, require_choice_above=None)
+                self.assertFalse(any('COUNT(*)' in sql for sql, _ in conn.calls))
 
     def test_tables_http_gate_for_selected_schema(self):
         conn = TestSchemaPicker().catalog_conn('mysql', 5000)

@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from _perf_replay import (MARIADB_OFF, MARIADB_PS, MYSQL, PASSWORD, SERVERS, FakeFactory, ReplayConn,
-                          assert_read_only, replay, run_cli, run_main)
+                          assert_read_only, replay)
 from myflames import config_review, ui
 from myflames.advisor import advise, flush_log_durability
 from myflames.connector import ConnectorError
@@ -341,42 +341,11 @@ class TestRules(ConfigCase):
 
 
 class TestConfigCLIAndAPI(ConfigCase):
-    def call(self, name, *argv, conn=None):
-        if conn is None:
-            conn, _ = replay('config', name)
-        return run_cli('config', argv, conn)
-
-    def test_json_and_fail_on(self):
-        code, out, err, factory = self.call('mysql-8.4', '--json', '-u', 'app', '-p' + PASSWORD)
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['schema_version'], 'config-1.0')
-        self.assertEqual(factory.options['query_timeout'], 30)
-        code, out, err, _ = self.call('mysql-8.4', '--fail-on', 'watch')
-        self.assertEqual(code, 1)
-        self.assertIn('FAIL: 1 check(s) at --fail-on watch or worse:', err)
-        self.assertIn('  [watch] Slow query log: ', err)
-        code, out, err, _ = self.call('mysql-8.4', '--fail-on', 'problem')
-        self.assertEqual(code, 0)
-        self.assertIn('OK: no check at --fail-on problem', err)
-        code, out, err, _ = self.call('mysql-8.4', '--fail-on', 'watch', '-q', '--json')
-        self.assertEqual((code, err), (1, ''))
-
-    def test_bad_input_and_failures_exit_2(self):
-        conn = ReplayConn([])
-        code, out, _, factory = self.call('', '--fail-on', 'warn', conn=conn)
-        self.assertEqual((code, out, factory.options), (2, '', None))
-        conn = ReplayConn([], error=ConnectorError('mysql client exited 1: ERROR 1045: denied ' + PASSWORD))
-        code, out, err, _ = self.call('', '-p' + PASSWORD, '--fail-on', 'problem', conn=conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('Could not read the configuration', err)
-
-    def test_root_help(self):
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertIn('  config    Review key settings: engine default, source, ok/watch/problem (--fail-on)', out)
-        code, out, _ = run_main(['myflames', 'config', '--help'])
-        self.assertIn('--fail-on LEVEL', out)
-        self.assertIn('1 a check reached the --fail-on level', ' '.join(out.split()))
+    def test_json_shape(self):
+        conn, _ = replay('config', 'mysql-8.4')
+        report = config_review.config_report(conn)
+        self.assertEqual(report['schema_version'], 'config-1.0')
+        self.assertNotIn(PASSWORD, json.dumps(report))
 
     def test_api(self):
         from myflames.parameters import MARIADB_SQL
@@ -387,6 +356,7 @@ class TestConfigCLIAndAPI(ConfigCase):
             result = ui.api_response('/api/live/config', {'connection': {'host': '127.0.0.1', 'password': PASSWORD}},
                                      workspace=object())
         self.assertEqual(result['schema_version'], 'config-1.0')
+        self.assertEqual(factory.options['query_timeout'], 30)
         self.assertTrue(result['parameters']['complete'])
         assert_read_only(self, conn, TAG)
         self.assertIn('"/api/live/config"', inspect.getsource(ui.WorkspaceHandler.do_POST))

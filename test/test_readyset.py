@@ -16,7 +16,6 @@ from pathlib import Path
 from unittest import mock
 from xml.sax.saxutils import escape as xml_escape
 
-from _perf_replay import run_cli
 from myflames import dbops, readyset, reviewed_writes, topology_links, ui
 from myflames.connector import ConnectorError, MySQLConnection
 
@@ -4489,25 +4488,19 @@ class TestPlanActionCatalogRefusals(ReadysetBase):
 
 
 class TestCliSurface(ReadysetBase):
+    """The report, export, explain and gate the removed ``readyset`` command
+    drove (the /api/live/readyset* endpoints return the same data)."""
 
-    def test_cli_json_export_explain_and_fail_on(self):
+    def test_report_export_explain_and_gate(self):
         conn = FakeReadyset()
-        code, out, err, _ = run_cli("readyset", ["--json"], conn)
-        self.assertEqual(code, 0, err)
-        parsed = json.loads(out)
+        parsed = readyset.read_status(conn)
         assert_matches_schema(self, parsed, SCHEMA)
-
-        code, out, err, _ = run_cli("readyset", ["--export-caches"], conn)
-        self.assertEqual(code, 0, err)
-        self.assertIn("CREATE DEEP CACHE", out)
-
-        code, out, err, _ = run_cli("readyset", ["--explain-cache", "SELECT COUNT(*) FROM orders WHERE status = 'open'"], conn)
-        self.assertEqual(code, 0, err)
-        self.assertIn("Shallow cache: yes", out)
-
+        exported = readyset.export_caches(conn)
+        self.assertIn("CREATE DEEP CACHE", exported.get("sql") or exported.get("ddl") or "")
+        explained = readyset.explain_cache(conn, "SELECT COUNT(*) FROM orders WHERE status = 'open'")
+        self.assertEqual(explained["shallow"]["supported"], "yes")
         conn.repl_status = "Stopped"
-        code, out, err, _ = run_cli("readyset", ["--fail-on", "watch"], conn)
-        self.assertEqual(code, 1)
+        self.assertTrue(readyset.at_or_worse(readyset.read_status(conn), "watch"))
 
 
 if __name__ == "__main__":

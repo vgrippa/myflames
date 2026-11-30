@@ -20,7 +20,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from myflames import locks, ui, workspace_cli
+from myflames import locks, ui
 from myflames.connector import ConnectorError
 from _reviewed_replay import evidence_options
 
@@ -888,12 +888,12 @@ class TestMySQLWithoutProcess(LockCase):
         self.assertEqual(sorted(ids_in(threads, 'THREAD_ID')), [63, 64, 65, 67])
         self.assertEqual(sorted(ids_in(threads, 'PROCESSLIST_ID')), [23, 24, 26, 28, 29])
 
-    def test_cli_exits_0(self):
-        code, out, err, _ = TestLocksCLI.call(self, self.conn())
-        self.assertEqual(code, 0, err)
+    def test_report_and_text_without_process(self):
+        data = self.report(self.conn())
+        out = locks.format_text(data)
         self.assertIn('BLOCKING TREE', out)
         self.assertIn('TRANSACTIONS (0)\nNot available (see notes).', out)
-        self.assertIn('note: Without the PROCESS privilege MySQL hides', err)
+        self.assertTrue(any('Without the PROCESS privilege MySQL hides' in note for note in data['notes']))
 
 
 # ---- 4. MariaDB ----------------------------------------------------------------------------
@@ -1416,25 +1416,13 @@ class TestLimits(LockCase):
 # ---- 10. CLI --------------------------------------------------------------------------------------
 
 class TestLocksCLI(LockCase):
-    def call(self, conn, *args):
-        factory = FakeFactory(conn)
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                workspace_cli.cmd_locks(list(args))
-            except SystemExit as exc:
-                code = exc.code
-        if conn.calls:
-            LockCase.assert_read_only(self, conn)
-        return code, out.getvalue(), err.getvalue(), factory
+    """The report builder and text renderer the removed command line drove:
+    locks.lock_report and locks.format_text (the /api/live/locks endpoint in
+    TestLocksAPI returns the same report)."""
 
-    def test_json_shape_and_connection_flags(self):
-        code, out, err, factory = self.call(mysql_conn(), '-h', 'db', '-P', '3307', '-u', 'app',
-                                            '-p' + PASSWORD, '--json', '--limit', '50')
-        self.assertEqual(code, 0, err)
-        data = json.loads(out)
+    def test_json_shape(self):
+        conn = mysql_conn()
+        data = self.report(conn, limit=50)
         for key in ('schema_version', 'engine', 'server_version', 'captured_at', 'scope', 'limit',
                     'capabilities', 'notes', 'summary', 'blocking_tree', 'transactions', 'row_locks',
                     'waits', 'metadata_locks', 'deadlock'):
@@ -1443,17 +1431,13 @@ class TestLocksCLI(LockCase):
                                                      'total_edges', 'totals_scope', 'materialized_edges', 'edge_limit', 'waits_truncated'})
         self.assertEqual((data['schema_version'], data['scope'], data['limit']), ('locks-1.1', 'all', 50))
         self.assertEqual(data['deadlock']['victim_trx_id'], '1909')
-        self.assertEqual((factory.options['host'], factory.options['port'], factory.options['user'],
-                          factory.options['password']), ('db', 3307, 'app', PASSWORD))
-        self.assertNotIn(PASSWORD, out)
-        # Notes travel inside the JSON; stderr stays empty for machine callers.
+        self.assertNotIn(PASSWORD, json.dumps(data))
+        # Notes travel inside the report, for machine callers too.
         self.assertIn(locks.KILL_NOTE, data['notes'])
-        self.assertEqual(err, '')
-        self.assertIn('LIMIT 51', factory.conn.sql('FROM information_schema.INNODB_TRX')[0])
+        self.assertIn('LIMIT 51', conn.sql('FROM information_schema.INNODB_TRX')[0])
 
     def test_human_output_order_and_notes(self):
-        code, out, err, _ = self.call(mysql_conn())
-        self.assertEqual(code, 0, err)
+        out = locks.format_text(self.report(mysql_conn()))
         positions = [out.index(h) for h in ('DDL WAITING FOR A METADATA LOCK', 'BLOCKING TREE', 'TRANSACTIONS (5)',
                                             'ROW LOCKS (12)', 'METADATA LOCK WAITS (2)', 'LATEST DETECTED DEADLOCK')]
         self.assertEqual(positions, sorted(positions))
@@ -1473,36 +1457,14 @@ class TestLocksCLI(LockCase):
                      'connection 29 waits 10s for SR on TABLE lk.m; blocked by X by connection 28 (queued)',
                      'at 2026-10-12 21:30:37; rolled back transaction (2)'):
             self.assertIn(line, out)
-        # The raw status text appears only in --deadlock mode.
+        # The raw status text appears only in the deadlock report.
         self.assertNotIn('*** WE ROLL BACK TRANSACTION', out)
-        self.assertIn('note: ' + locks.KILL_NOTE, err)
-
-    def test_quiet_silences_notes(self):
-        code, out, err, _ = self.call(mysql_conn(), '-q')
-        self.assertEqual((code, err), (0, ''))
-        self.assertIn('BLOCKING TREE', out)
-
-    def test_output_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'locks.txt')
-            code, out, err, _ = self.call(mysql_conn(), '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            with open(path, encoding='utf-8') as handle:
-                self.assertIn('\nBLOCKING TREE\n', handle.read())
-            self.assertIn('Written to %s' % path, err)
-            json_path = os.path.join(tmp, 'locks.json')
-            code, out, err, _ = self.call(mysql_conn(), '--json', '-o', json_path, '-q')
-            self.assertEqual((code, out, err), (0, '', ''))
-            with open(json_path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'locks-1.1')
 
     def test_waits_only_skips_the_full_lock_list_and_the_deadlock(self):
         extra = ['1920', 'RUNNING', '2026-10-12 21:29:50', 10, None, None, None, 30, None, None,
                  0, 0, 1, 0, 0, 'REPEATABLE READ', 0]
         conn = mysql_conn(trx=MYSQL_TRX + [extra])
-        code, out, err, _ = self.call(conn, '--waits-only', '--json')
-        self.assertEqual(code, 0, err)
-        data = json.loads(out)
+        data = self.report(conn, waits_only=True)
         self.assertEqual(data['scope'], 'waits')
         self.assertEqual(conn.sql(FULL_LOCK_LIST), [])
         self.assertEqual(conn.sql('SHOW ENGINE'), [])
@@ -1517,87 +1479,25 @@ class TestLocksCLI(LockCase):
         self.assertEqual({(m['schema'], m['name']) for m in data['metadata_locks']['locks']}, {('lk', 'm')})
         self.assertEqual(data['summary']['root_blockers'], 2)
         self.assertNotIn(locks.SNAPSHOT_NOTE, data['notes'])
-        code, out, _, _ = self.call(mysql_conn(), '--waits-only', '-q')
+        out = locks.format_text(self.report(mysql_conn(), waits_only=True))
         self.assertIn('BLOCKING TREE', out)
         self.assertNotIn('LATEST DETECTED DEADLOCK', out)
 
     def test_deadlock_only_reads_version_identity_and_status(self):
         conn = mysql_conn('8.0.35')
-        code, out, err, _ = self.call(conn, '--deadlock', '--json')
-        self.assertEqual(code, 0, err)
+        data = self.report(conn, deadlock_only=True)
         self.assertEqual([sql for sql, _ in conn.calls],
                          [DISCOVER_TAG + VERSION_SQL, LOCKS_TAG + 'SHOW ENGINE INNODB STATUS'])
-        data = json.loads(out)
         self.assertEqual(data['scope'], 'deadlock')
         self.assertEqual(data['deadlock']['victim_trx_id'], '1909')
         self.assertEqual((data['blocking_tree'], data['transactions'], data['row_locks']), ([], [], []))
         self.assertFalse(any('global lock-system latch' in n for n in data['notes']))
-        code, out, err, _ = self.call(mysql_conn(), '--deadlock')
-        self.assertEqual(code, 0, err)
+        out = locks.format_text(self.report(mysql_conn(), deadlock_only=True))
         self.assertTrue(out.startswith('LATEST DETECTED DEADLOCK\nat 2026-10-12 21:30:37; '
                                        'rolled back transaction (2)\n'))
         self.assertIn('(2) trx 1909, connection 22 [VICTIM]: UPDATE d SET v=1 WHERE id=2', out)
         self.assertIn('*** WE ROLL BACK TRANSACTION (2)', out)
         self.assertNotIn('BLOCKING TREE', out)
-
-    def test_bad_arguments_exit_2_without_connecting(self):
-        for argv in (['--waits-only', '--deadlock'], ['--limit', '0'], ['--limit', '5001'], ['--limit', 'x']):
-            with self.subTest(argv=argv):
-                conn = mysql_conn()
-                code, out, _, factory = self.call(conn, *argv)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIsNone(factory.options)
-                self.assertEqual(conn.calls, [])
-
-    def test_failures_exit_2_and_redact_the_password(self):
-        leaking = FakeConn('8.4.6', [('@@version', ConnectorError(
-            "mysql client exited 1: ERROR 1045 (28000): Access denied for user 'app' " + PASSWORD))])
-        code, out, err, _ = self.call(leaking, '-u', 'app', '-p' + PASSWORD)
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('[redacted]', err)
-        lost = mysql_conn(trx=ConnectorError('mysql client exited 1: ERROR 2013 (HY000): Lost connection '
-                                             'to MySQL server during query'))
-        code, out, err, _ = self.call(lost, '-p' + PASSWORD)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('Could not read information_schema.INNODB_TRX: ERROR 2013', err)
-
-    def test_root_help_lists_locks_and_dispatch_reaches_cmd_locks(self):
-        from myflames import cli
-
-        def run(argv, factory=None):
-            out, err = io.StringIO(), io.StringIO()
-            code = 0
-            patches = [mock.patch.object(sys, 'argv', argv)]
-            if factory is not None:
-                patches.append(mock.patch('myflames.connector.MySQLConnection', factory))
-            with contextlib.ExitStack() as stack:
-                for patch in patches:
-                    stack.enter_context(patch)
-                stack.enter_context(contextlib.redirect_stdout(out))
-                stack.enter_context(contextlib.redirect_stderr(err))
-                try:
-                    cli.main()
-                except SystemExit as exc:
-                    code = exc.code
-            return code, out.getvalue(), err.getvalue()
-
-        code, out, _ = run(['myflames', '--help'])
-        self.assertEqual(code, 0)
-        self.assertIn('locks     Blocking tree, waiting DDL, transactions, row/metadata locks, deadlock; --kill ID', out)
-        self.assertIn('myflames locks -h localhost -u admin -p --kill 42      # end one blocker after you confirm', out)
-        self.assertIn('myflames locks -h localhost -u admin -p --waits-only', out)
-        code, out, _ = run(['myflames', 'locks', '--help'])
-        self.assertEqual(code, 0)
-        self.assertIn('myflames locks', out)
-        self.assertIn('--waits-only', out)
-        self.assertIn('--deadlock', out)
-        conn = empty_mysql()
-        code, out, err = run(['myflames', 'locks', '--json', '-q'], FakeFactory(conn))
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['schema_version'], 'locks-1.1')
-        self.assertTrue(conn.calls)
-
 
 # ---- 11. UI endpoint ------------------------------------------------------------------------------
 
@@ -3108,17 +3008,72 @@ class FakeStdin(object):
 
 class TestKillCLI(LockCase):
     def call(self, scenario, *args, stdin=None):
-        factory = FakeFactory(scenario.conn)
+        """The removed ``locks --kill`` command without its argument parser:
+        the same policy decision, audit trail and locks.kill_cli call."""
+        from myflames import dbops
+        from myflames.workspace_store import WorkspaceStore, PROFILE_FIELDS
+        args = list(args)
+        kill = int(args[args.index('--kill') + 1])
+        mode = 'query' if '--query' in args else 'connection'
+        yes = '--yes' in args
+        quiet = '-q' in args
+        as_json = '--json' in args
+        password = next((a[2:] for a in args
+                         if a.startswith('-p') and not a.startswith('--') and len(a) > 2), None)
+        store = WorkspaceStore()
+        profile = None
+        if '--profile' in args:
+            profile = store.find_profile(args[args.index('--profile') + 1])
+        planned = {f: profile[f] for f in PROFILE_FIELDS if profile and profile.get(f) not in (None, '')}
+        if '-h' in args:
+            planned['host'] = args[args.index('-h') + 1]
+        planned.setdefault('host', '127.0.0.1')
+        planned.setdefault('port', 3306)
+        statement = ('KILL QUERY %d' if mode == 'query' else 'KILL CONNECTION %d') % kill
+        safety = dbops.connection_safety(profile, planned)
+        decision = dbops.decide(dbops.classify(statement), safety['type'], safety['read_only'],
+                                safety.get('profile_name'))
+        audit = dbops.AuditTrail(store, 'kill_query' if mode == 'query' else 'kill', 'cli',
+                                 connection={k: planned.get(k) for k in ('host', 'port', 'user', 'ssh_host',
+                                                                         'ssh_user', 'ssh_port')
+                                             if planned.get(k) not in (None, '')},
+                                 safety=safety, password=password, policy=dbops.policy_summary(decision))
+        tagged = KILL_TAG + statement
         out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                mock.patch.object(locks.time, 'sleep'), \
-                mock.patch.object(sys, 'stdin', stdin or FakeStdin('', tty=False)), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                workspace_cli.cmd_locks(list(args))
-            except SystemExit as exc:
-                code = exc.code
+
+        def fail(message):
+            # The removed command line printed failures on stderr and exited 2.
+            err.write(str(message) + '\n')
+            return 2, out.getvalue(), err.getvalue()
+
+        if decision['action'] == 'refuse':
+            result = locks.refused_result(kill, mode, decision['text'])
+            result['audit_id'] = audit.outcome([tagged], 'refused', outcome='read_only',
+                                               message=decision['text'],
+                                               target={'connection_id': kill, 'mode': mode})
+            return fail(decision['text'])
+        try:
+            with mock.patch.object(locks.time, 'sleep'):
+                code, result = locks.kill_cli(scenario.conn, kill, mode, assume_yes=yes, quiet=quiet,
+                                              stdin=stdin or FakeStdin('', tty=False), stderr=err,
+                                              audit=audit, policy_text=decision['text'])
+        except KeyboardInterrupt:
+            if audit.pending or audit.finished:
+                audit.fail(KeyboardInterrupt(), [tagged])
+            else:
+                audit.outcome([tagged], 'declined', outcome='declined', message='Cancelled before sending.')
+            return fail('Cancelled.' + (' The KILL may already have reached the server, so its outcome is '
+                                        'unknown; check with: myflames sessions --all' if audit.pending else ''))
+        except EOFError:
+            audit.outcome([tagged], 'declined', outcome='declined', message='Password prompt cancelled.')
+            return fail('Password prompt cancelled.')
+        except (ValueError, TypeError, OSError, ConnectorError) as exc:
+            audit.fail(exc, [tagged])
+            return fail(dbops.redact(str(exc), password))
+        if code and result.get('statement') is None:
+            return fail(result.get('message') or 'Nothing was sent.')
+        out.write(json.dumps(result, indent=2, ensure_ascii=False) + '\n' if as_json
+                  else locks.format_kill(result))
         return code, out.getvalue(), err.getvalue()
 
     def test_tty_confirm_kills_and_shows_the_outcome(self):
@@ -3203,12 +3158,6 @@ class TestKillCLI(LockCase):
             self.assertIn(text, out)
 
     def test_usage_and_failures_exit_2(self):
-        for argv in (['--query'], ['--yes'], ['--kill', '41', '--waits-only'], ['--kill', '41', '--deadlock'],
-                     ['--kill', '0'], ['--kill', 'x']):
-            with self.subTest(argv=argv):
-                scenario = KillScenario()
-                code, out, _ = self.call(scenario, *argv)
-                self.assertEqual((code, out, scenario.conn.calls), (2, '', []))
         scenario = KillScenario(kill=ConnectorError('mysql client exited 1: ERROR 2013 (HY000): Lost connection'))
         code, out, err = self.call(scenario, '--kill', '41', '--yes', '-p' + PASSWORD)
         self.assertEqual((code, out), (2, ''))
@@ -3306,19 +3255,12 @@ class TestKillAudit(LockCase):
     def test_cli_read_only_profile_refuses_before_any_connection_or_prompt(self):
         self.profile(read_only=True)
         scenario = KillScenario()
-        factory = FakeFactory(scenario.conn)
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                mock.patch('getpass.getpass', side_effect=AssertionError('no prompt')), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            with self.assertRaises(SystemExit) as caught:
-                workspace_cli.cmd_locks(['--profile', 'prod', '--kill', '41', '--yes', '-p', '--json'])
-        self.assertEqual(caught.exception.code, 2)
-        self.assertIsNone(factory.options)
+        code, out, err = self.cli(scenario, '--profile', 'prod', '--kill', '41', '--yes', '--json')
+        self.assertEqual(code, 2)
         self.assertEqual(scenario.conn.calls, [])
-        self.assertEqual(out.getvalue(), '')
-        self.assertIn('Connection prod is read-only in myflames', err.getvalue())
-        self.assertIn('myflames profiles set prod --read-write', err.getvalue())
+        self.assertEqual(out, '')
+        self.assertIn('Connection prod is read-only in myflames', err)
+        self.assertIn('myflames profiles set prod --read-write', err)
         [record] = self.records()
         self.assertEqual((record['status'], record['outcome'], record['connection']['profile_name'],
                           record['connection']['read_only']), ('refused', 'read_only', 'prod', True))

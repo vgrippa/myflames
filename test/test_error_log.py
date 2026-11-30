@@ -20,9 +20,9 @@ from unittest import mock
 os.environ.setdefault("MYFLAMES_NO_DEPRECATION_WARNING", "1")
 
 try:
-    from _perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture, run_cli, run_main
+    from _perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture
 except ImportError:
-    from ._perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture, run_cli, run_main
+    from ._perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture
 from myflames import error_log as m, ui
 from myflames.connector import ConnectorError
 
@@ -367,10 +367,8 @@ class TestMySQL(LogCase):
         report = self.report(conn)
         table = m.format_text(report).split('\n\n', 1)[1]
         self.assertTrue(all(len(line) <= 100 for line in table.splitlines()))
-        code, out, _, _ = run_cli('error_log', ['--json'], conn)
-        self.assertEqual(code, 0)
-        self.assertIn('\x1b', json.loads(out)['entries'][0]['message'])
-        self.assertNotIn('\x1b', out)
+        self.assertIn('\x1b', report['entries'][0]['message'])
+        self.assertNotIn('\x1b', json.dumps(report))
 
     def test_summary_words_count_current_run_errors_and_warnings(self):
         more = [['2026-10-19 20:27:00', 1, 'Error', 'MY-000004', 'Server', 'second error'],
@@ -409,10 +407,6 @@ class TestMySQL(LogCase):
         self.assertEqual([row['prio'] for row in report['entries']], ['Note', 'System'])
         entries_sql = [sql for sql, _ in conn.calls if 'e.LOGGED' in sql][0]
         self.assertEqual(entries_sql.count("WHERE PRIO IN ('System', 'Note')"), 2)
-        code, out, err, _ = run_cli('error_log', ['--json', '-q', '--level', 'Note,SYSTEM,note'], LogConn())
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['levels'], ['System', 'Note'])
-        self.assertEqual([row['prio'] for row in json.loads(out)['entries']], ['Note', 'System'])
 
     def test_null_data_and_deeply_nested_json_stay_text(self):
         self.assertEqual(m.decode_data(None), '')
@@ -436,9 +430,6 @@ class TestMySQL(LogCase):
             with self.subTest(omit=omit), self.assertRaisesRegex(ValueError, message):
                 m.error_log_report(conn)
             self.assertFalse(any('FROM performance_schema.error_log' in sql for sql, _ in conn.calls))
-        code, out, err, _ = run_cli('error_log', ['--json'], SparseConn(('Uptime',)))
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('status counters (Uptime)', err)
 
     def test_notes_only_describe_filters_and_expiry_that_apply(self):
         conn = LogConn()
@@ -935,87 +926,42 @@ class TestLiveReplay(unittest.TestCase):
 
 
 class TestCLI(LogCase):
-    def test_unavailable_json_retains_documented_envelope(self):
-        for fail_on in ([], ['--fail-on', 'watch'], ['--fail-on', 'problem']):
-            code, out, err, _ = run_cli('error_log', ['--json'] + fail_on, LogConn(maria=True, path=''))
-            self.assertEqual(code, 2)
-            body = json.loads(out)
-            self.assertEqual(body['schema_version'], 'error-log-1.0')
-            self.assertFalse(body['available'])
-            self.assertTrue(body['reason'])
-            self.assertTrue(body['reason_text'])
-            self.assertIn('journalctl', body['how_to_view'])
-            self.assertIn(body['reason_text'], err)
+    """The report builder, gate and text renderer the removed ``error-log``
+    command drove: error_log.error_log_report, error_log.at_or_worse and
+    error_log.format_text (the /api/live/error-log endpoint in TestAPI
+    returns the same report)."""
 
-    def test_success_json_main_dispatch_and_output_file(self):
-        code, out, err = run_main(['myflames', 'error-log', '--json'], LogConn())
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['schema_version'], 'error-log-1.0')
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, 'error-log.json')
-            code, out, err, factory = run_cli('error_log', ['--json', '-o', path], LogConn())
-            self.assertEqual((code, out), (0, ''))
-            with open(path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'error-log-1.0')
-            self.assertEqual(factory.options['query_timeout'], 30)
+    def test_unavailable_retains_documented_envelope(self):
+        report = m.error_log_report(LogConn(maria=True, path=''))
+        self.assertEqual(report['schema_version'], 'error-log-1.0')
+        self.assertFalse(report['available'])
+        self.assertTrue(report['reason'])
+        self.assertTrue(report['reason_text'])
+        self.assertIn('journalctl', report['how_to_view'])
 
-    def test_fail_on_watch_one_problem_zero_and_quiet(self):
-        for level, expected in (('watch', 1), ('problem', 0)):
-            code, out, err, _ = run_cli('error_log', ['--fail-on', level, '--json', '-q', '--level', 'note'], LogConn())
-            self.assertEqual((code, err), (expected, ''))
-            self.assertEqual(json.loads(out)['summary']['status'], 'watch')
+    def test_at_or_worse(self):
+        report = m.error_log_report(LogConn(), levels=['note'])
+        self.assertEqual(report['summary']['status'], 'watch')
+        self.assertTrue(m.at_or_worse(report, 'watch'))
+        self.assertEqual(m.at_or_worse(report, 'problem'), [])
 
-    def test_invalid_input_returns_two_before_connecting(self):
-        for args in (['--level', 'fatal'], ['--level', 'error;DROP'], ['--limit', '0'], ['--limit', '1001'],
-                     ['--limit', '1.5'], ['--fail-on', 'error']):
-            conn = LogConn()
-            code, out, err, _ = run_cli('error_log', args, conn)
-            self.assertEqual((code, out), (2, ''))
-            self.assertTrue(err)
-            self.assertEqual(conn.calls, [])
-
-    def test_unavailable_json_is_two_even_with_fail_on_and_writes_envelope(self):
-        for level in ('watch', 'problem'):
-            with tempfile.TemporaryDirectory() as directory:
-                path = os.path.join(directory, 'existing.json')
-                for exists in (False, True):
-                    if exists:
-                        with open(path, 'w') as handle:
-                            handle.write('preserve me')
-                    conn = LogConn(maria=True, path='')
-                    code, out, err, _ = run_cli('error_log', ['--json', '-q', '-o', path, '--fail-on', level], conn)
-                    self.assertEqual((code, out), (2, ''))
-                    self.assertIn('standard error', err)
-                    self.assertIn('journalctl -u mariadb', err)
-                    if exists:
-                        with open(path) as handle:
-                            body = json.load(handle)
-                            self.assertFalse(body['available'])
-                    else:
-                        with open(path) as handle:
-                            self.assertFalse(json.load(handle)['available'])
-
-    def test_connection_failure_is_two_and_redacts_password(self):
+    def test_connection_failure_redacts_password(self):
         conn = LogConn(fail=('SHOW GLOBAL', 'ERROR 2003 failed secret'))
-        code, out, err, _ = run_cli('error_log', ['--json', '-q', '-psecret'], conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('[redacted]', err)
-        self.assertNotIn('secret', err)
+        with mock.patch('myflames.connector.MySQLConnection', FakeFactory(conn)):
+            with self.assertRaises(ValueError) as caught:
+                ui.api_response('/api/live/error-log', {'connection': {'host': 'db', 'user': 'root',
+                                                                       'password': 'secret'}}, workspace=object())
+        self.assertIn('[redacted]', str(caught.exception))
+        self.assertNotIn('secret', str(caught.exception))
 
     def test_text_payload_and_notes_are_separate(self):
-        code, out, err, _ = run_cli('error_log', [], LogConn())
-        self.assertEqual(code, 0)
+        report = self.report(LogConn())
+        out = m.format_text(report)
         self.assertIn('TIME', out)
         self.assertIn('current error', out)
-        self.assertIn('note: ', err)
+        self.assertTrue(report['notes'])
         self.assertNotIn('note: ', out)
 
-    def test_help(self):
-        code, out, err = run_main(['myflames', 'error-log', '--help'])
-        self.assertEqual((code, err), (0, ''))
-        for flag in ('--profile', '--json', '--limit', '--level', '--fail-on', '--quiet', '--output'):
-            self.assertIn(flag, out)
-        self.assertIn("never reports 'problem'", out)
 
 
 class TestAPI(LogCase):

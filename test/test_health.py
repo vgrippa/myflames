@@ -26,7 +26,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from myflames import health, ui, workspace_cli
+from myflames import health, ui
 from myflames.connector import ConnectorError
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures', 'health')
@@ -1441,136 +1441,63 @@ class TestSampling(HealthCase):
 # ---- 7. CLI ------------------------------------------------------------------------------------------
 
 class TestHealthCLI(HealthCase):
-    def call(self, conn, *args):
-        factory = FakeFactory(conn)
+    """The report builder, gate and text renderer the removed command line
+    drove: health.health_report, health.at_or_worse and health.format_text
+    (the /api/live/health endpoint in TestHealthAPI returns the same report)."""
+
+    def report(self, conn, interval=health.DEFAULT_INTERVAL):
         clock = conn.clock or FakeTime()
         conn.clock = clock
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                mock.patch.object(health, 'time', clock), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                workspace_cli.cmd_health(list(args))
-            except SystemExit as exc:
-                code = exc.code
+        with mock.patch.object(health, 'time', clock):
+            report = health.health_report(conn, interval)
         if conn.calls and conn.error is None:
             self.assert_read_only(conn)
-        return code, out.getvalue(), err.getvalue(), factory, clock
+        return report, clock
 
-    def test_json_shape_and_connection_flags(self):
-        code, out, err, factory, clock = self.call(conn_for('mysql-8.4'), '-h', 'db', '-P', '3307', '-u', 'app',
-                                                   '-p' + PASSWORD, '--json', '--interval', '7')
-        self.assertEqual((code, err), (0, ''))
-        data = json.loads(out)
+    def test_json_shape(self):
+        data, clock = self.report(conn_for('mysql-8.4'), 7)
         self.assert_shape(data)
         self.assertEqual(data['interval'], 7)
         self.assertAlmostEqual(clock.slept[0], 7.0)
-        self.assertEqual((factory.options['host'], factory.options['port'], factory.options['user'],
-                          factory.options['password']), ('db', 3307, 'app', PASSWORD))
-        self.assertNotIn(PASSWORD, out)
+        self.assertNotIn(PASSWORD, json.dumps(data))
 
     def test_human_output_and_notes(self):
-        code, out, err, _, _ = self.call(conn_for('mariadb-13.0'))
-        self.assertEqual(code, 0, err)
+        report, _ = self.report(conn_for('mariadb-13.0'))
+        out = health.format_text(report)
         self.assertTrue(out.startswith('MariaDB 13.0.2-MariaDB-ubu2604, up '))
         positions = [out.index('\n%s\n' % label.upper()) for _, label in health.GROUPS]
         self.assertEqual(positions, sorted(positions))
         self.assertRegex(out, r'\n  ok +Waits for a free page +0/s')
         self.assertRegex(out, r'\n  PROBLEM +Joins without an index')
-        self.assertIn('note: Statuses are rules of thumb, not verdicts', err)
-
-    def test_quiet_and_output_file(self):
-        code, out, err, _, _ = self.call(conn_for('mysql-9.7'), '-q')
-        self.assertEqual((code, err), (0, ''))
-        self.assertIn('INNODB BUFFER POOL', out)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'health.json')
-            code, out, err, _, _ = self.call(conn_for('mysql-26.7'), '--json', '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            self.assertIn('Written to ' + path, err)
-            with open(path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['server_version'], '26.7.0')
+        self.assertTrue(any('Statuses are rules of thumb, not verdicts' in note for note in report['notes']))
 
     def test_fail_on_problem_and_watch(self):
         # The live fixtures have problems (joins without an index, the long lock wait).
-        code, out, err, _, _ = self.call(conn_for('mysql-8.4'), '--fail-on', 'problem')
-        self.assertEqual(code, 1)
-        self.assertIn('MySQL 8.4.11', out)
-        self.assertRegex(err, r'FAIL: \d+ diagnostic\(s\) or metric\(s\) at --fail-on problem or worse:\n')
-        self.assertIn('  [problem] Joins without an index: ', err)
-        # A diagnostic prints its title and verdict, before the metrics.
-        self.assertIn('  [problem] Sorts that spill to disk: ', err)
-        self.assertLess(err.index('Sorts that spill to disk'), err.index('Joins without an index'))
-        code, out, err, _, _ = self.call(conn_for('mysql-8.4'), '--fail-on', 'problem', '--json', '-q')
-        self.assertEqual((code, err), (1, ''))
-        self.assertEqual(json.loads(out)['summary']['status'], 'problem')
+        report, _ = self.report(conn_for('mysql-8.4'))
+        self.assertIn('MySQL 8.4.11', health.format_text(report))
+        tripped = health.at_or_worse(report, 'problem')
+        self.assertTrue(tripped)
+        self.assertEqual(report['summary']['status'], 'problem')
+        texts = ['%s: %s' % (item.get('title') or item['label'], item.get('verdict') or item['why'])
+                 for item in tripped]
+        self.assertTrue(any(t.startswith('Joins without an index: ') for t in texts))
+        # A diagnostic comes with its title and verdict, before the metrics.
+        self.assertTrue(any(t.startswith('Sorts that spill to disk: ') for t in texts))
+        self.assertLess(next(i for i, t in enumerate(texts) if t.startswith('Sorts that spill to disk')),
+                        next(i for i, t in enumerate(texts) if t.startswith('Joins without an index')))
 
     def test_fail_on_passes_on_a_quiet_server(self):
         quiet = FakeConn('8.4.6', MYSQL_VARS, [BASE, after(Questions=3, Opened_tables=1)])
-        code, out, err, _, _ = self.call(quiet, '--fail-on', 'watch')
-        self.assertEqual(code, 0)
-        self.assertIn('OK: no diagnostic or metric at --fail-on watch', err)
+        report, _ = self.report(quiet)
+        self.assertEqual(health.at_or_worse(report, 'watch'), [])
         watch = FakeConn('8.4.6', MYSQL_VARS, [BASE, after(Innodb_log_waits=1)])
-        code, _, err, _, _ = self.call(watch, '--fail-on', 'problem')
-        self.assertEqual(code, 0)
+        report, _ = self.report(watch)
+        self.assertEqual(health.at_or_worse(report, 'problem'), [])
         watch = FakeConn('8.4.6', MYSQL_VARS, [BASE, after(Innodb_log_waits=1)])
-        code, _, err, _, _ = self.call(watch, '--fail-on', 'watch')
-        self.assertEqual(code, 1)
-        self.assertIn('[watch] Waits for the log buffer', err)
-
-    def test_bad_arguments_exit_2_without_connecting(self):
-        for argv in (['--interval', '0'], ['--interval', '61'], ['--interval', 'x'], ['--fail-on', 'warn'],
-                     ['--fail-on']):
-            with self.subTest(argv=argv):
-                conn = FakeConn('8.4.6', MYSQL_VARS, [BASE, BASE])
-                code, out, _, factory, _ = self.call(conn, *argv)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIsNone(factory.options)
-                self.assertEqual(conn.calls, [])
-
-    def test_failures_exit_2_and_redact_the_password(self):
-        conn = FakeConn('8.4.6', MYSQL_VARS, [], error=ConnectorError(
-            "mysql client exited 1: ERROR 1045 (28000): Access denied for user 'app' " + PASSWORD))
-        code, out, err, _, _ = self.call(conn, '-u', 'app', '-p' + PASSWORD, '--fail-on', 'problem')
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('[redacted]', err)
-        self.assertIn('Could not read the server status: ERROR 1045', err)
-
-    def test_root_help_lists_health_and_dispatch_reaches_cmd_health(self):
-        from myflames import cli
-
-        def run(argv, conn=None):
-            out, err = io.StringIO(), io.StringIO()
-            code = 0
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(sys, 'argv', argv))
-                if conn is not None:
-                    stack.enter_context(mock.patch('myflames.connector.MySQLConnection', FakeFactory(conn)))
-                    stack.enter_context(mock.patch.object(health, 'time', FakeTime()))
-                stack.enter_context(contextlib.redirect_stdout(out))
-                stack.enter_context(contextlib.redirect_stderr(err))
-                try:
-                    cli.main()
-                except SystemExit as exc:
-                    code = exc.code
-            return code, out.getvalue(), err.getvalue()
-
-        code, out, _ = run(['myflames', '--help'])
-        self.assertEqual(code, 0)
-        self.assertIn('  health    Sample global status twice: diagnostics and rates, ok/watch/problem (--fail-on)',
-                      out)
-        self.assertIn('myflames health -h localhost -u admin -p --interval 10', out)
-        code, out, _ = run(['myflames', 'health', '--help'])
-        self.assertEqual(code, 0)
-        for flag in ('--interval N', '--fail-on LEVEL', '--json', '--profile', '-q, --quiet'):
-            self.assertIn(flag, out)
-        self.assertIn('Exit codes: 0 success', ' '.join(out.split()))
-        conn = conn_for('mariadb-11.4')
-        code, out, err = run(['myflames', 'health', '--json', '-q'], conn)
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['engine'], 'mariadb')
+        report, _ = self.report(watch)
+        tripped = health.at_or_worse(report, 'watch')
+        self.assertTrue(any((item.get('title') or item['label']) == 'Waits for the log buffer'
+                            for item in tripped))
 
 
 # ---- 8. UI endpoint ------------------------------------------------------------------------------------

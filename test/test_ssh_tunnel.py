@@ -908,8 +908,8 @@ def note():
 atexit.register(note)  # before ssh_tunnel registers close_all, so it runs after it
 from myflames import ssh_tunnel
 if {cli!r}:
-    from myflames import cli
-    cli._close_on_termination_signals()  # what cli.main() does first
+    from myflames import backend
+    backend._close_on_termination_signals()  # what backend.main() does first
 ssh_tunnel.TUNNELS.binary = {binary!r}
 lease = ssh_tunnel.TUNNELS.acquire(ssh_tunnel.Spec('bastion', '', 0, '127.0.0.1', {port}))
 print('ready', flush=True)
@@ -952,7 +952,7 @@ class TestOwnerExit(ManagerCase):
         # the watchdog after that, so the group can outlive ssh briefly.
         self.assertTrue(self.gone_within(start['pgid'], 3, _group_alive), 'the tunnel group outlived ssh')
 
-    def test_cli_closes_its_tunnels_on_sigterm_and_sighup(self):
+    def test_backend_closes_its_tunnels_on_sigterm_and_sighup(self):
         for sig in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=sig):
                 if (self.temp / 'starts.jsonl').exists():
@@ -964,13 +964,15 @@ class TestOwnerExit(ManagerCase):
                     self.assertEqual(json.load(handle), {'open': 0})  # atexit ran close_all
                 self.assertTrue(self.gone_within(start['pid'], 3))
 
-    def test_cli_main_installs_the_handlers_first(self):
-        from myflames import cli
-        with mock.patch.object(cli, '_close_on_termination_signals') as install, \
-                mock.patch.object(cli, '_cmd_guide') as guide, mock.patch.object(sys, 'argv', ['myflames', 'guide']):
-            cli.main()
+    def test_backend_main_installs_the_handlers_first(self):
+        from myflames import backend
+        with mock.patch.object(backend, '_close_on_termination_signals') as install, \
+                mock.patch.object(sys, 'argv', ['myflames-backend']), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                backend.main()
+        self.assertEqual(caught.exception.code, 2)
         install.assert_called_once_with()
-        guide.assert_called_once_with([])
 
 
 def _group_alive(pgid):
@@ -1436,60 +1438,6 @@ class TestProfiles(StoreCase):
         self.assertEqual(store.audit_records()[0]['connection']['ssh'], 'b')
         with contextlib.closing(sqlite3.connect(str(path))) as conn:
             self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
-
-
-class TestCli(StoreCase):
-
-    def run_cli(self, *argv):
-        from myflames.workspace_cli import cmd_profiles
-        err = io.StringIO()
-        code = 0
-        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-            try:
-                cmd_profiles(list(argv))
-            except SystemExit as exc:
-                code = exc.code
-        return code, err.getvalue()
-
-    def test_profiles_set_ssh_and_no_ssh(self):
-        saved = self.store.save('profile', {'name': 'prod', 'host': '127.0.0.1', 'port': 3306, 'user': 'app'},
-                                password='db-secret', remember=True)
-        code, err = self.run_cli('set', 'prod', '--ssh', 'bastion', '--ssh-user', 'deploy', '--ssh-port', '2222')
-        self.assertEqual(code, 0, err)
-        self.assertIn("now connects to 127.0.0.1:3306 through SSH host deploy@bastion:2222", err)
-        self.assertIn('saved password was forgotten', err)
-        profile = self.store.get('profile', saved['id'])
-        self.assertEqual((profile['ssh_host'], profile['ssh_user'], profile['ssh_port']), ('bastion', 'deploy', 2222))
-        code, err = self.run_cli('set', 'prod', '--no-ssh', '--type', 'development')
-        self.assertEqual(code, 0, err)
-        self.assertIn('now connects directly to 127.0.0.1:3306, without SSH', err)
-        self.assertIn('is now Development', err)
-        profile = self.store.get('profile', saved['id'])
-        self.assertFalse(any(key.startswith('ssh_') for key in profile))
-
-    def test_profiles_set_refuses_bad_ssh_values(self):
-        self.store.save('profile', {'name': 'prod', 'host': '127.0.0.1', 'port': 3306, 'user': 'app'})
-        for argv, text in ((('--ssh', '-oProxyCommand=touch /tmp/x'), 'not starting with a hyphen'),
-                           (('--ssh=-oProxyCommand=x',), 'not starting with a hyphen'),
-                           (('--ssh-user', 'deploy'), 'need --ssh HOST'),
-                           (('--ssh', 'b', '--ssh-port', '0'), 'Choose an integer'),
-                           (('--ssh', 'b', '--no-ssh'), 'not allowed with'),
-                           ((), 'choose --type, --read-only, --read-write, --ssh or --no-ssh')):
-            with self.subTest(argv=argv):
-                code, err = self.run_cli('set', 'prod', *argv)
-                self.assertEqual(code, 2)
-                self.assertIn(text, err)
-        self.assertNotIn('ssh_host', self.store.find_profile('prod'))
-
-    def test_profiles_list_shows_the_ssh_target(self):
-        from myflames.workspace_cli import cmd_profiles
-        self.store.save('profile', {'name': 'prod', 'host': '127.0.0.1', 'port': 3306, 'ssh_host': 'bastion'})
-        self.store.save('profile', {'name': 'local', 'host': '127.0.0.1', 'port': 3306})
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            cmd_profiles(['list'])
-        self.assertIn('127.0.0.1:3306 via bastion', out.getvalue())
-        self.assertEqual(out.getvalue().count('via'), 1)
 
 
 # ---- features that assume the server is on this computer ------------------------------

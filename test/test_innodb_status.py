@@ -21,7 +21,7 @@ import os
 import unittest
 from unittest import mock
 
-from _perf_replay import FakeFactory, PASSWORD, ReplayConn, batch, fixture, run_cli, run_main
+from _perf_replay import FakeFactory, PASSWORD, ReplayConn, batch, fixture
 from myflames import innodb_status, ui
 from myflames.connector import ConnectorError
 from myflames.innodb_status import (compute_report, history_status, innodb_report, parse_status,
@@ -541,45 +541,38 @@ class TestLiveReplay(unittest.TestCase):
 
 
 class TestCLI(unittest.TestCase):
-    def call(self, conn, *args):
-        return run_cli('innodb', ['-h', 'db', '-u', 'admin', '-p' + PASSWORD] + list(args), conn)
+    """The report builder, gate and text renderer the removed ``innodb``
+    command drove: innodb_status.innodb_report, innodb_status.at_or_worse and
+    innodb_status.format_text (the /api/live/innodb endpoint in TestAPI
+    returns the same report)."""
 
     def replay(self, server='mysql-8.4'):
         return ReplayConn(fixture('innodb', server)['calls'])
 
     def test_text_report_and_notes(self):
-        code, out, err, factory = self.call(self.replay())
-        self.assertEqual(code, 0, err)
+        report = innodb_report(self.replay())
+        out = innodb_status.format_text(report)
         self.assertIn('TRANSACTIONS AND PURGE', out)
         self.assertIn('Rule of thumb:', out)
-        self.assertIn('note: ', err)
+        self.assertTrue(report['notes'])
         self.assertNotIn('INNODB MONITOR OUTPUT', out)
-        self.assertEqual(factory.options['query_timeout'], 30)
-        code, out, err, _ = self.call(self.replay(), '-q')
-        self.assertEqual((code, err), (0, ''))
 
     def test_json_shape(self):
-        code, out, _, _ = self.call(self.replay('mariadb-13.0'), '--json')
-        self.assertEqual(code, 0)
-        report = json.loads(out)
+        report = innodb_report(self.replay('mariadb-13.0'))
         self.assertEqual(report['schema_version'], 'innodb-1.0')
         self.assertEqual([s['key'] for s in report['sections']], list(SECTION_KEYS))
         self.assertIsNone(report['raw'])
 
-    def test_raw_prints_the_status_text_only_when_asked(self):
-        code, out, _, _ = self.call(self.replay(), '--raw')
-        self.assertEqual(code, 0)
-        self.assertIn('INNODB MONITOR OUTPUT', out)
-        self.assertTrue(out.endswith('============================\n'))
-        code, out, _, _ = self.call(self.replay(), '--raw', '--json')
-        self.assertIn('INNODB MONITOR OUTPUT', json.loads(out)['raw']['text'])
+    def test_raw_includes_the_status_text_only_when_asked(self):
+        report = innodb_report(self.replay(), raw=True)
+        self.assertIn('INNODB MONITOR OUTPUT', report['raw']['text'])
+        self.assertTrue(report['raw']['text'].endswith('============================\n'))
+        report = innodb_report(self.replay())
+        self.assertIsNone(report['raw'])
 
-    def test_fail_on_gate(self):
-        code, _, err, _ = self.call(self.replay(), '--fail-on', 'problem')
-        self.assertEqual(code, 1)
-        self.assertIn('FAIL:', err)
-        quiet_code, _, quiet_err, _ = self.call(self.replay(), '--fail-on', 'problem', '-q')
-        self.assertEqual((quiet_code, quiet_err), (1, ''))
+    def test_at_or_worse_gate(self):
+        report = innodb_report(self.replay())
+        self.assertTrue(innodb_status.at_or_worse(report, 'problem'))
         data = fixture('innodb', 'mysql-8.4')
         idle = text('mysql-8.4.11-idle')
 
@@ -589,34 +582,22 @@ class TestCLI(unittest.TestCase):
             if 'INNODB_TRX' in sql:
                 return ''
             return text_
-        code, _, err, _ = self.call(ReplayConn(data['calls'], edit=calm), '--fail-on', 'watch')
-        self.assertEqual(code, 0, err)
-        self.assertIn('OK: no section', err)
+        report = innodb_report(ReplayConn(data['calls'], edit=calm))
+        self.assertEqual(innodb_status.at_or_worse(report, 'watch'), [])
 
-    def test_no_process_exits_2_with_the_grant(self):
-        code, out, err, _ = self.call(self.replay('mysql-8.4-noproc'))
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('GRANT PROCESS', err)
+    def test_no_process_reports_the_grant(self):
+        report = innodb_report(self.replay('mysql-8.4-noproc'))
+        self.assertFalse(report['available'])
+        self.assertIn('GRANT PROCESS', json.dumps(report))
 
-    def test_output_file_and_password_redaction(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'innodb.json')
-            code, out, err, _ = self.call(self.replay(), '--json', '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            with open(path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'innodb-1.0')
+    def test_password_redaction(self):
         conn = ReplayConn([], error=ConnectorError('ERROR 1045: Access denied for user (password %s)' % PASSWORD))
-        code, _, err, _ = self.call(conn)
-        self.assertEqual(code, 2)
-        self.assertNotIn(PASSWORD, err)
+        with mock.patch('myflames.connector.MySQLConnection', FakeFactory(conn)):
+            with self.assertRaises(ValueError) as caught:
+                ui.api_response('/api/live/innodb', {'connection': {'host': 'db', 'user': 'root',
+                                                                    'password': PASSWORD}}, workspace=mock.Mock())
+        self.assertNotIn(PASSWORD, str(caught.exception))
 
-    def test_root_dispatch_and_help(self):
-        code, out, _ = run_main(['myflames', 'innodb', '-h', 'db', '-p' + PASSWORD, '--json'], self.replay())
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)['schema_version'], 'innodb-1.0')
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertIn('innodb    SHOW ENGINE INNODB STATUS parsed', out)
 
 
 class TestAPI(unittest.TestCase):

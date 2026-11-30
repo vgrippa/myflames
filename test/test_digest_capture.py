@@ -19,7 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from myflames import discover, ui, workspace_cli  # noqa: E402
+from myflames import discover, ui  # noqa: E402
 from myflames.live import (LiveJob, bind_query, capture_problem,  # noqa: E402
                            normalize_capture, normalize_source)
 from test_discover import (CONSUMERS_ON, MAX_TEXT, MYSQL_V2_PLAN, PASSWORD,  # noqa: E402
@@ -259,41 +259,11 @@ class TestCaptureSource(unittest.TestCase):
             normalize_source([])
 
 
-class FakeJob(object):
-    """Stands in for LiveJob in CLI tests: records payloads, echoes the source."""
-    payloads = []
-
-    def __init__(self, payload):
-        FakeJob.payloads.append(payload)
-        self.state, self.error = 'complete', ''
-        self.result = {'schema_version': 'capture-1.0', 'raw': MYSQL_V2_PLAN,
-                       'query': payload['query'], 'mode': payload['mode']}
-        if payload.get('source'):
-            self.result['source'] = payload['source']
-
-    def run(self):
-        pass
-
-    def cancel(self):
-        pass
-
-
 class TestCaptureDigestCLI(unittest.TestCase):
-    def setUp(self):
-        FakeJob.payloads = []
-
-    def call(self, conn, *args):
-        factory = FakeFactory(conn)
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                mock.patch.object(workspace_cli, 'LiveJob', FakeJob), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                workspace_cli.cmd_capture(list(args))
-            except SystemExit as exc:
-                code = exc.code
-        return code, out.getvalue(), err.getvalue(), factory
+    """The digest lookup and query derivation the removed
+    ``capture --digest`` command drove: discover.find_statement,
+    discover.digest_query and discover.digest_capture_problem (the workspace
+    reuses them for Top statements rows; see index_hint.py)."""
 
     def sample_conn(self, **kwargs):
         return mysql_conn([named_row('SELECT * FROM `orders` WHERE STATUS = ? ORDER BY `total` DESC LIMIT ?',
@@ -301,97 +271,52 @@ class TestCaptureDigestCLI(unittest.TestCase):
                                      **kwargs)])
 
     def test_sample_text_runs_in_the_digest_schema_and_records_the_source(self):
-        code, out, err, factory = self.call(self.sample_conn(), '-u', 'app', '-p' + PASSWORD,
-                                            '--digest', MYSQL_DIGEST[:12], '--mode', 'analyze')
-        self.assertEqual(code, 0, err)
-        payload = FakeJob.payloads[0]
-        self.assertEqual(payload['query'], "SELECT * FROM orders WHERE status = 'new' LIMIT 10")
-        self.assertEqual(payload['connection']['database'], 'shop')
-        self.assertEqual(payload['mode'], 'analyze')
-        self.assertEqual(payload['source'], {'kind': 'digest', 'digest': MYSQL_DIGEST, 'schema': 'shop'})
-        data = json.loads(out)
-        self.assertEqual(data['source']['digest'], MYSQL_DIGEST)
-        self.assertNotIn(PASSWORD, out + err)
-        # The lookup itself used the same connection settings.
-        self.assertEqual(factory.options['password'], PASSWORD)
+        conn = self.sample_conn()
+        found = discover.find_statement(conn, MYSQL_DIGEST[:12])
+        self.assertEqual(found['statement']['schema'], 'shop')
+        query = discover.digest_query(found['statement'])
+        self.assertEqual(query['text'], "SELECT * FROM orders WHERE status = 'new' LIMIT 10")
+        self.assertTrue(query['from_sample'])
+        self.assertIsNone(query['reason'])
+        source = {'kind': 'digest', 'digest': MYSQL_DIGEST, 'schema': 'shop'}
+        self.assertEqual(normalize_source(source), source)
 
-    def test_connection_schema_wins_over_the_digest_schema(self):
-        code, _, err, _ = self.call(self.sample_conn(), '-D', 'reporting', '--digest', MYSQL_DIGEST)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(FakeJob.payloads[0]['connection']['database'], 'reporting')
-        self.assertEqual(FakeJob.payloads[0]['source']['schema'], 'shop')
-
-    def test_normalized_text_exits_2_with_parameterized_sql(self):
+    def test_normalized_text_is_marked_for_parameter_filling(self):
         conn = maria_conn([named_row('SELECT * FROM `orders` WHERE `customer_id` IN (...) AND `created_at` > ? ',
                                      MARIA_DIGEST, with_sample=False)])
-        code, out, err, _ = self.call(conn, '-p' + PASSWORD, '--digest', MARIA_DIGEST)
-        self.assertEqual((code, out), (2, ''))
-        self.assertEqual(FakeJob.payloads, [])
-        self.assertIn('Digest d05d74f87385 (schema shop) has no runnable sample statement', err)
-        self.assertIn('only normalized text', err)
-        self.assertIn("-D shop -e 'SELECT * FROM `orders` WHERE `customer_id` IN (:p1) AND `created_at` > :p2'", err)
-        self.assertIn('--parameters \'{"p1": null, "p2": null}\'', err)
-        self.assertIn('p1 replaces a collapsed list', err)
-        self.assertIn('give it a JSON list, such as [1, 2], or write the list into the SQL', err)
-        self.assertNotIn(PASSWORD, err)
+        query = discover.digest_query(discover.find_statement(conn, MARIA_DIGEST)['statement'])
+        self.assertEqual(query['reason'], 'normalized')
+        self.assertEqual(query['names'], ['p1', 'p2'])
+        # p1 replaces a collapsed list.
+        self.assertEqual(query['lists'], ['p1'])
+        self.assertEqual(query['sql'],
+                         'SELECT * FROM `orders` WHERE `customer_id` IN (:p1) AND `created_at` > :p2')
+        self.assertIsNone(discover.digest_capture_problem(query))
 
-    def test_truncated_sample_exits_2(self):
+    def test_truncated_sample_uses_the_normalized_text(self):
         long_sample = 'SELECT * FROM orders WHERE id IN (' + ', '.join(str(i) for i in range(400))
         conn = mysql_conn([named_row('SELECT * FROM `orders` WHERE `id` IN (...)', MYSQL_DIGEST,
                                      sample=long_sample[:1024])])
-        code, out, err, _ = self.call(conn, '--digest', MYSQL_DIGEST)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('cut off at performance_schema_max_sql_text_length', err)
-        self.assertIn('IN (:p1)', err)
+        found = discover.find_statement(conn, MYSQL_DIGEST)
+        self.assertTrue(found['statement']['sample_truncated'])
+        query = discover.digest_query(found['statement'])
+        self.assertEqual(query['reason'], 'truncated')
+        self.assertIn('IN (:p1)', query['sql'])
 
-    def test_non_select_digest_exits_2(self):
+    def test_non_select_digest_cannot_be_captured(self):
         conn = mysql_conn([named_row('UPDATE `orders` SET STATUS = ?', MYSQL_DIGEST,
                                      sample="UPDATE orders SET status = 'x'")])
-        code, out, err, _ = self.call(conn, '--digest', MYSQL_DIGEST)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('cannot be captured: Capture accepts one SELECT', err)
+        query = discover.digest_query(discover.find_statement(conn, MYSQL_DIGEST)['statement'])
+        problem = discover.digest_capture_problem(query)
+        self.assertIn('Capture accepts one SELECT', problem)
 
-    def test_usage_errors_exit_2_without_connecting(self):
-        invalid_args = [[]]
-        for flag in ('--statement-digest', '--digest'):
-            invalid_args.extend(([flag, MYSQL_DIGEST, '-e', 'SELECT 1'], [flag, 'zz'],
-                                 [flag, '1234567']))
-        for argv in invalid_args:
-            with self.subTest(argv=argv):
-                code, out, err, factory = self.call(self.sample_conn(), *argv)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIsNone(factory.options)
-        _, _, err, _ = self.call(self.sample_conn())
-        self.assertIn('one of the arguments -e/--execute --statement-digest/--digest is required', err)
+    def test_lookup_failures(self):
+        with self.assertRaisesRegex(ValueError, 'No statement digest starting with'):
+            discover.find_statement(mysql_conn([]), MYSQL_DIGEST)
+        conn = FakeConn('11.4.3-MariaDB', [server('11.4.3-MariaDB', ps_on=False)])
+        with self.assertRaisesRegex(ValueError, 'performance_schema=ON'):
+            discover.find_statement(conn, MARIA_DIGEST)
 
-    def test_lookup_failures_exit_2(self):
-        code, out, err, _ = self.call(mysql_conn([]), '--digest', MYSQL_DIGEST)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('No statement digest starting with', err)
-        code, _, err, _ = self.call(FakeConn('11.4.3-MariaDB', [server('11.4.3-MariaDB', ps_on=False)]),
-                                    '--digest', MARIA_DIGEST)
-        self.assertEqual(code, 2)
-        self.assertIn('performance_schema=ON', err)
-
-    def test_help_documents_digest(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
-            workspace_cli.cmd_capture(['--help'])
-        text = ' '.join(out.getvalue().split())
-        self.assertIn('--digest HASH', text)
-        self.assertIn('source.kind "digest"', text)
-
-    def test_top_table_shows_the_short_digest(self):
-        conn = mysql_conn([named_row('SELECT 1', MYSQL_DIGEST, sample='SELECT 1')])
-        factory = FakeFactory(conn)
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            workspace_cli.cmd_top(['-q'])
-        header, row = out.getvalue().splitlines()[:2]
-        self.assertIn('DIGEST', header)
-        self.assertIn(MYSQL_DIGEST[:12], row)
-        self.assertNotIn(MYSQL_DIGEST[:13], row)
 
 
 if __name__ == '__main__':

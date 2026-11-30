@@ -908,23 +908,6 @@ class TestCaptureProtocol(unittest.TestCase):
         self.assertIsNone(job.process)
         self.assertIsNone(job.connection_id)
 
-    def test_capture_cli_ctrl_c_reaches_the_server(self):
-        from myflames import workspace_cli
-        events = []
-        proc = self._interrupted_client(events, '__myflames_fixed')
-        stderr = io.StringIO()
-        with patch('myflames.live.uuid.uuid4', return_value=MagicMock(hex='fixed')), \
-                patch('myflames.live.subprocess.Popen', return_value=proc), \
-                patch('myflames.live.threading.Thread', self._InlineThread), \
-                patch('myflames.live.threading.Timer'), patch('sys.stderr', stderr):
-            with self.assertRaises(SystemExit) as caught:
-                workspace_cli.cmd_capture(['-h', 'db.internal', '-u', 'app', '-pprivate-secret',
-                                           '-e', 'SELECT 1', '--mode', 'analyze'])
-        self.assertEqual(caught.exception.code, 2)
-        self.assertIn('Capture cancelled.', stderr.getvalue())
-        self.assertEqual([e for e in events if isinstance(e, tuple)], [('server', 'KILL QUERY 42')])
-        self.assertNotIn('private-secret', stderr.getvalue())
-
     def test_timeout_cancellation_prevents_partial_success(self):
         job = LiveJob(payload())
         self.conn._build_argv.return_value = ['mysql', '-e', '']
