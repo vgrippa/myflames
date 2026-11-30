@@ -2761,16 +2761,6 @@ def _action_response(path, payload, workspace):
         progress = _action_progress(workspace).start(payload.get("progress_id"), len(statements),
                                                      timeout, idle_timeout=idle_timeout)
 
-    def action_verdict(plan):
-        # This one fixed AdminAPI expression is read-only. Arbitrary Shell code and
-        # all other actions retain the risky policy floor. The complete plan
-        # and its derived guard still need a valid token and fresh match.
-        calls = plan.get("statements") or []
-        if (kind == "cluster" and plan.get("action") == "check_clusterset" and
-                calls == [module._shell_check_clusterset(module.SHELL_MIN_VERSION)]):
-            return {"kind": "read", "category": "read", "reasons": [], "statements": calls}
-        return reviewed_writes.worst_kind(calls)
-
     try:
         def make_audit(route, safety, decision):
             return dbops.AuditTrail(workspace.store, _ACTION_OPERATION[kind], "ui",
@@ -2790,7 +2780,7 @@ def _action_response(path, payload, workspace):
             target = workspace.store.get("profile", target_id) if isinstance(target_id, str) and len(target_id) <= 200 else None
             route = dict(target, group_name=plain.get("group_name")) if isinstance(target, dict) else plain
             safety = dbops.connection_safety(target, route, store=workspace.store)
-            decision = dbops.decide(action_verdict(reviewed), safety["type"], safety["read_only"],
+            decision = dbops.decide(reviewed_writes.plan_verdict(kind, reviewed), safety["type"], safety["read_only"],
                                     safety.get("profile_name"))
             audit = make_audit(route, safety, decision)
             out = reviewed_writes.result(module.ACTION_SCHEMA_VERSION, reviewed)
@@ -2961,14 +2951,14 @@ def _action_response(path, payload, workspace):
                     current_target()
             except (ValueError, ConnectorError) as exc:
                 _reraise_redacted(exc, options.get("password"))
-            decision = dbops.decide(action_verdict(plan), safety["type"], safety["read_only"],
+            decision = dbops.decide(reviewed_writes.plan_verdict(kind, plan), safety["type"], safety["read_only"],
                                     safety.get("profile_name"))
             plan["policy"] = {k: decision.get(k) for k in ("action", "tone", "title", "text", "connection_type",
                                                            "read_only")}
             plan["review_token"] = _review_tokens(workspace).issue(_ACTION_OPERATION[kind], identity,
                                                                    reviewed_writes.review_details(plan))
             return plan
-        decision = dbops.decide(action_verdict(reviewed), safety["type"], safety["read_only"],
+        decision = dbops.decide(reviewed_writes.plan_verdict(kind, reviewed), safety["type"], safety["read_only"],
                                 safety.get("profile_name"))
         audit = make_audit(route, safety, decision)
         out = reviewed_writes.result(module.ACTION_SCHEMA_VERSION, reviewed)
@@ -2995,7 +2985,7 @@ def _action_response(path, payload, workspace):
             now = dbops.connection_safety(_action_target(payload, plain, kind, workspace.store) if routed else
                                           _request_profile(connection, workspace.store), route, store=workspace.store)
             if dbops.connection_identity(plain, now) != identity or dbops.gate(dbops.decide(
-                    action_verdict(reviewed), now["type"], now["read_only"], now.get("profile_name")),
+                    reviewed_writes.plan_verdict(kind, reviewed), now["type"], now["read_only"], now.get("profile_name")),
                     confirmed=True):
                 raise reviewed_writes.Refusal("The connection's write policy changed after the review, so nothing was "
                                               "sent. Review the change again.", "policy_changed")

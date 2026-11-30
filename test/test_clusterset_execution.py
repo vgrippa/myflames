@@ -588,6 +588,16 @@ class EndpointExecutionTests(EndpointHarness):
         self.assertEqual(result["status"], "refused", result)
         self.assertEqual(self.sent, [])
 
+    def test_forged_status_plan_needs_the_normal_risky_confirmation(self):
+        # Only the exact status expression is read; anything else keeps the
+        # risky floor, so confirmed=False refuses before any token check.
+        plan = self.plan("check_clusterset")
+        forged = dict(plan, statements=[plan["statements"][0] + " /* forged */"])
+        result = self.apply(forged, confirmed=False)
+        self.assertEqual(result["status"], "refused", result)
+        self.assertEqual(result["outcome"], "needs_confirmation", result)
+        self.assertEqual(self.sent, [])
+
     def test_altered_script_and_replayed_token_are_refused_by_real_registry(self):
         plan = self.plan()
         tampered = copy.deepcopy(plan)
