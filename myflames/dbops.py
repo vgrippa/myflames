@@ -3392,64 +3392,6 @@ def gate(decision, confirmed=False):
     return None
 
 
-def cli_confirm(description, prompt, assume_yes=False, quiet=False, stdin=None, stderr=None,
-                ask=True, expected=None, supplied=None, passwords=(), no_terminal_message=None,
-                decline_message="Nothing was sent.", mismatch_message=None, mismatch_outcome="declined"):
-    """Return None on approval, else (audit status, outcome, message).
-
-    Callers own policy checks and the audit record, including refusals before
-    a plan exists. They must record this result before reporting an unsent
-    failure. No execution or policy override occurs here. ``expected`` makes
-    this an exact typed guard; only its line terminator is removed. ``assume_yes``
-    bypasses yes/no input, never a typed guard without a matching ``supplied``.
-    """
-    from .connector import terminal_text
-    stdin = sys.stdin if stdin is None else stdin
-    stderr = sys.stderr if stderr is None else stderr
-
-    def clean(text):
-        text = redact(str(text))
-        for password in passwords:
-            text = redact(text, password)
-        return terminal_text(text)
-
-    if description and not (quiet and assume_yes):
-        stderr.write(clean(description).rstrip("\n") + "\n")
-    if assume_yes:
-        if expected is None:
-            return None
-        if supplied == expected:
-            return None
-        return ("refused", "no_target" if supplied is None else "target_mismatch",
-                clean(mismatch_message or "Not sent: the typed target must match exactly."))
-    if not stdin.isatty():
-        return ("refused", "no_terminal", clean(no_terminal_message or
-                "Not sent: stdin is not a terminal, so myflames cannot ask you to confirm; pass assume_yes "
-                "to pre-confirm."))
-    if not ask:
-        return None
-    stderr.write(clean(prompt))
-    stderr.flush()
-    try:
-        answer = stdin.readline()
-    except (KeyboardInterrupt, EOFError):
-        answer = ""
-    if not answer:
-        return ("declined", "declined", clean(decline_message))
-    if expected is None:
-        accepted = answer.strip().lower() in ("y", "yes")
-    else:
-        # Do not silently accept extra spaces in an account or directory name.
-        answer = answer[:-1] if answer.endswith("\n") else answer
-        answer = answer[:-1] if answer.endswith("\r") else answer
-        accepted = answer == expected
-    if not accepted:
-        return (mismatch_outcome if expected is not None else "declined",
-                mismatch_outcome if expected is not None else "declined",
-                clean(mismatch_message if expected is not None and mismatch_message else decline_message))
-    return None
-
-
 # ---- privileges (a hint: the server decides) -----------------------------------------
 
 #: Tokens of SHOW GRANTS and SHOW CREATE USER output: quoted identifiers and
