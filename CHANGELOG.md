@@ -17,6 +17,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Security fixes
 
+- The workspace page sends a content security policy that blocks embedded plugins, a changed base address, framing by other pages and form posts to other sites.
 - The desktop app refuses to start with Chromium's remote debugging switches (`--remote-debugging-port`, `--remote-debugging-pipe`), which would let any local program control the workspace.
 - Windows: quitting the app runs the system `taskkill` by its full path, so a program placed earlier in `PATH` cannot stand in for it.
 - CSV and TSV exports protect against spreadsheet formulas by default: a value that starts with `=`, `+`, `-` or `@` gets a leading apostrophe, so a value stored in the database cannot run as a formula when the file is opened in a spreadsheet. This now also covers the Error log export and Copy as TSV; plain numbers such as `-5` are left as they are. In the Query editor you can still turn it off with **Protect spreadsheet formulas (CSV, TSV)**.

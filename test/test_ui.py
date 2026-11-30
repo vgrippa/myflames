@@ -1478,6 +1478,19 @@ class TestWorkspaceHTTP(unittest.TestCase):
         self.assertEqual(match.group(1), __version__)
         self.assertRegex(match.group(1), r'^\d+\.\d+')
 
+    @mock.patch('myflames.ui.ASSET_DIR', TEST_DIR / 'fixtures' / 'workspace')
+    def test_index_sends_minimal_content_security_policy(self):
+        from myflames.ui import CONTENT_SECURITY_POLICY
+        self.assertEqual(CONTENT_SECURITY_POLICY,
+                         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        status, body, headers = self.request('GET', '/')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['Content-Security-Policy'], CONTENT_SECURITY_POLICY)
+        # The policy is only for HTML pages; API and asset answers stay unchanged.
+        status, body, headers = self.request('GET', '/assets/missing.js')
+        self.assertEqual(status, 404)
+        self.assertIsNone(headers.get('Content-Security-Policy'))
+
     def test_missing_index_returns_plain_503_with_build_command_and_security_headers(self):
         with tempfile.TemporaryDirectory() as missing, mock.patch('myflames.ui.ASSET_DIR', Path(missing)):
             status, body, headers = self.request('GET', '/')

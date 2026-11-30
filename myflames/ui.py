@@ -36,6 +36,9 @@ MAX_BODY = 12 * 1024 * 1024
 # A session snapshot may reach SESSION_MAX_BYTES (64 MiB) plus request framing.
 MAX_SESSION_BODY = 65 * 1024 * 1024
 VIEWS = ("flamegraph", "diagram", "tree", "bargraph", "workbench")
+# Minimal policy for the workspace page; script-src and default-src come with
+# the stricter policy planned for the next release.
+CONTENT_SECURITY_POLICY = "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 
 
 def _operators(root):
@@ -4058,6 +4061,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        if content_type.startswith("text/html"):
+            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
