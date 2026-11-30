@@ -7,11 +7,17 @@ const crypto = require('node:crypto');
 const { backendEnvironment, startBackend, sameOrigin, externalLink, dataPath, isolatedBackendHome, toolGroupsFile } = require('./backend.cjs');
 const { SmokePhases } = require('./smoke-timing.cjs');
 const updater = require('./updater.cjs');
+const { guardWebContents } = require('./web-contents-guard.cjs');
 
 app.setName('myflames');
 process.on('SIGTERM', () => app.quit());
 process.on('SIGINT', () => app.quit());
 app.enableSandbox();
+// WebTransport (HTTP/3) bypasses session.webRequest just like WebRTC, and the
+// workspace uses neither API. Disable the Blink runtime feature so no
+// renderer can open a WebTransport session (the feature name comes from
+// Chromium's runtime_enabled_features.json5; security audit SA2).
+app.commandLine.appendSwitch('disable-blink-features', 'WebTransport');
 const dataFolderName = app.isPackaged ? 'myflames-desktop' : 'myflames-desktop-development';
 const customDataFolder = !!process.env.MYFLAMES_DESKTOP_DATA;
 const dataDirectory = dataPath(process.env.MYFLAMES_DESKTOP_DATA ||
@@ -212,6 +218,13 @@ async function start() {
   const launchUrl = backend.url;
   const origin = new URL(launchUrl).origin;
   backend.url = null; // Only the initial load needs this one-use secret.
+  // App-wide rules for every webContents, not only the workspace window's:
+  // deny window.open, refuse webview attach, refuse navigation and redirects
+  // off the workspace origin, and close the WebRTC path (security audit SA2).
+  // Registered before the window exists so its webContents is covered too;
+  // the window's own setWindowOpenHandler below then replaces the guard's,
+  // keeping its allowed-external-link behavior.
+  guardWebContents(app, { sameOrigin, origin });
   const browserSession = session.fromPartition(`desktop-${crypto.randomUUID()}`);
   await browserSession.setProxy({ mode: 'direct' });
   // One permission is granted, and only to the workspace's own page: the
