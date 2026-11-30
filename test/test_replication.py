@@ -1,5 +1,5 @@
 """Replication status, skipping one failed transaction, and the skip loop
-(myflames/replication.py, ``myflames replication``, /api/live/replication*).
+(myflames/replication.py, /api/live/replication*).
 
 Replays live captures in fixtures/perf/replication-*.json, recorded on
 2026-10-15 from throwaway Docker replicas: MySQL 8.4.11 with gtid_mode ON
@@ -13,7 +13,6 @@ matching ``*-skip`` fixture is skip_one's re-read, script and read after.
 with the version rewritten to 8.0.21, for the naming before 8.0.22.
 """
 import contextlib
-import io
 import json
 import os
 import re
@@ -22,7 +21,7 @@ import types
 import unittest
 from unittest import mock
 
-from _perf_replay import FakeFactory, FakeTime, ReplayConn, fixture as recorded_fixture, run_cli
+from _perf_replay import FakeFactory, FakeTime, ReplayConn, fixture as recorded_fixture
 from _reviewed_replay import ReplayConn
 from myflames import dbops, replication as rp, ui
 from myflames.connector import ConnectorError
@@ -177,24 +176,6 @@ class StrictReplay(ReplayConn):
         if self.seen.get(body, 0) >= len(self.answers.get(body, ())):
             raise AssertionError('no recorded answer left for: ' + sql)
         return ReplayConn.run(self, sql, extra_flags, timeout)
-
-
-def first_read(calls):
-    """The calls of the first read_status in a recording."""
-    seen, out = set(), []
-    for call in calls:
-        if call[0] in seen or call[0].startswith(rp.SKIP_TAG):
-            break
-        seen.add(call[0])
-        out.append(call)
-    return out
-
-
-def cli_conn(name):
-    """A recording replayed for a CLI command, which reads the status once
-    itself (to show the plan) before the write path reads it again."""
-    calls = fixture('replication', name)['calls']
-    return StrictReplay(first_read(calls) + calls)
 
 
 def status(name, edit=None):
@@ -1400,188 +1381,6 @@ class TestRegistry(unittest.TestCase):
             registry.status('server-a', 'f' * 32)
 
 
-# ---- CLI ----------------------------------------------------------------------------
-
-class TTYStdin(io.StringIO):
-    def isatty(self):
-        return True
-
-
-class TestCli(ReplicationCase):
-
-    def test_status_json_and_text(self):
-        conn, _ = replay('replication', 'mysql-8.4-healthy')
-        code, out, err, _f = run_cli('replication', ['--json'], conn)
-        self.assertEqual(code, 0, err)
-        self.assertEqual([c['name'] for c in json.loads(out)['channels']], ['', 'ch80'])
-        conn, _ = replay('replication', 'mysql-8.4-gtid-error')
-        code, out, err, _f = run_cli('replication', [], conn)
-        self.assertEqual(code, 0, err)
-        self.assertIn("myflames replication skip --channel ''", out)
-        conn, _ = replay('replication', 'mysql-8.4-healthy')
-        code, out, err, _f = run_cli('replication', ['--channel', 'ch80', '--json'], conn)
-        self.assertEqual([c['name'] for c in json.loads(out)['channels']], ['ch80'])
-
-    def test_status_bad_channel_and_denied_exit_2(self):
-        conn, _ = replay('replication', 'mysql-8.4-healthy')
-        code, out, err, _f = run_cli('replication', ['--channel', 'nope'], conn)
-        self.assertEqual(code, 2)
-        self.assertIn("no replication channel named 'nope'", err)
-        conn, _ = replay('replication', 'mysql-8.4-denied')
-        code, out, err, _f = run_cli('replication', [], conn)
-        self.assertEqual(code, 2)
-        self.assertIn('REPLICATION CLIENT', err)
-
-    def skip(self, argv, fixture='mysql-8.4-gtid-skip', stdin=None):
-        conn = cli_conn(fixture)
-        patches = [mock.patch('sys.stdin', stdin if stdin is not None else io.StringIO('')),
-                   mock.patch.object(rp, 'SETTLE_S', 0), mock.patch('myflames.replication.time.sleep')]
-        code, out, err, factory = run_cli('replication', ['skip'] + argv, conn, patches=patches)
-        return code, out, err, conn, factory
-
-    def test_skip_needs_yes_without_a_terminal(self):
-        code, out, err, conn, _ = self.skip(['--channel', ''])
-        self.assertEqual(code, 2)
-        self.assertIn('stdin is not a terminal', err)
-        self.assertIn('SET GTID_NEXT', err)
-        self.assertEqual(sent_scripts(conn), [])
-        self.store = WorkspaceStore()
-        self.assertEqual([(r['status'], r['outcome']) for r in self.records()], [('refused', 'no_terminal')])
-
-    def test_skip_yes(self):
-        code, out, err, conn, _ = self.skip(['--channel', '', '--yes', '--json'])
-        self.assertEqual(code, 0, out + err)
-        result = json.loads(out)
-        self.assertEqual(result['status'], 'skipped')
-        self.assertEqual(len(sent_scripts(conn)), 1)
-        self.store = WorkspaceStore()
-        self.assertEqual([(r['status'], r['surface']) for r in self.records()], [('ok', 'cli')])
-
-    def test_skip_declined_at_the_prompt(self):
-        code, out, err, conn, _ = self.skip(['--channel', ''], stdin=TTYStdin('n\n'))
-        self.assertEqual(code, 2)
-        self.assertIn('Skip this transaction? [y/N]', err)
-        self.assertEqual(sent_scripts(conn), [])
-        self.store = WorkspaceStore()
-        self.assertEqual([r['status'] for r in self.records()], ['declined'])
-
-    def test_skip_confirmed_at_the_prompt(self):
-        code, out, err, conn, _ = self.skip(['--channel', ''], stdin=TTYStdin('y\n'))
-        self.assertEqual(code, 0, out + err)
-        self.assertIn('Skipped transaction', out)
-
-    def test_skip_nothing_to_skip(self):
-        code, out, err, conn, _ = self.skip(['--channel', 'ch80', '--yes'], fixture='mysql-8.4-healthy')
-        self.assertEqual(code, 2)
-        self.assertIn('no failed transaction', err)
-
-    def test_skip_read_only_profile_refuses_before_connecting(self):
-        store = WorkspaceStore()
-        store.save('profile', {'name': 'prod', 'host': 'db', 'port': 3306, 'user': 'u', 'read_only': True})
-        conn, _ = replay('replication', 'mysql-8.4-gtid-skip')
-        code, out, err, factory = run_cli('replication', ['skip', '--profile', 'prod', '--channel', '', '--yes'],
-                                          conn)
-        self.assertEqual(code, 2)
-        self.assertIsNone(factory.options, 'no connection was opened')
-        self.assertIn('read-only', err)
-        self.store = store
-        self.assertEqual([(r['status'], r['outcome']) for r in self.records()], [('refused', 'read_only')])
-
-    def test_skip_requires_channel(self):
-        code, out, err, conn, _ = self.skip(['--yes'])
-        self.assertEqual(code, 2)
-        self.assertIn('--channel', err)
-
-    def loop(self, argv, fixture):
-        conn = cli_conn(fixture)
-        clock = FakeTime()
-
-        def sampled_time(sql, text, n):
-            # Playback time follows the captured Uptime, not test wall time.
-            match = re.search(r'Uptime\t(\d+)', text or '') if "'Uptime'" in sql else None
-            if match:
-                clock.now = max(clock.now, 1000.0 + int(match.group(1)))
-            return text
-
-        conn.edit = sampled_time
-        patches = [mock.patch('sys.stdin', io.StringIO('')), mock.patch.object(rp.SkipLoop, '_wait'),
-                   mock.patch('myflames.replication.time.sleep'),
-                   mock.patch('myflames.replication.time.monotonic', side_effect=clock.monotonic)]
-        return run_cli('replication', ['skip-loop'] + argv, conn, patches=patches) + (conn,)
-
-    def test_skip_loop_cap(self):
-        code, out, err, _f, conn = self.loop(['--channel', '', '--errors', '1062', '--max', '2', '--yes'],
-                                             'mysql-8.4-loop-max')
-        self.assertEqual(code, 0, err)
-        # Live events go to stderr; stdout (or -o) carries only the final result.
-        events = [line for line in err.splitlines() if re.search(r'  skip \d+: error ', line)]
-        self.assertEqual(len(events), 2)
-        self.assertNotRegex(out, r'  skip \d+: error ')
-        self.assertIn('Reached the maximum number of skips', out)
-        self.assertEqual(len(sent_scripts(conn)), 2)
-
-    def test_skip_loop_unselected_exits_1(self):
-        code, out, err, _f, conn = self.loop(['--channel', '', '--errors', '1062', '--yes', '--json'],
-                                             'mysql-8.4-loop-unselected')
-        self.assertEqual(code, 1)
-        self.assertEqual(json.loads(out)['stop_reason'], 'unselected_error')
-        self.assertIn('not in your list', err)
-
-    def test_skip_loop_receiver_guard_confirmation_and_json(self):
-        # Coverage is synthetic; the loop and confirmation use the same reader.
-        for engine, recording, instrument in (
-                ('mysql', 'mysql-8.4-loop-max', 'stage/sql/Checking source version'),
-                ('mariadb', 'mariadb-11.4-loop-max', 'stage/sql/Checking master version')):
-            for enabled in (True, False):
-                with self.subTest(engine=engine, enabled=enabled), \
-                        mock.patch.object(rp, 'read_receiver_identity',
-                                          return_value=((1, 'check', 1),) if enabled else None):
-                    code, out, err, _f, conn = self.loop(
-                        ['--channel', '', '--errors', '1062', '--max', '2', '--yes', '--json'], recording)
-                    self.assertEqual(code, 0, out + err)
-                    result = json.loads(out)
-                    self.assertEqual(result['receiver_guard'], 'on' if enabled else 'off')
-                    self.assertEqual(result['receiver_guard_instrument'], instrument)
-                    if enabled:
-                        self.assertIn('\n  Stops if a receiver reconnects.\n', err)
-                        self.assertIsNone(result['receiver_guard_reason'])
-                    else:
-                        self.assertIn('\n  ' + result['receiver_guard_note'] + '\n', err)
-                        self.assertIn(instrument, result['receiver_guard_note'])
-                        self.assertTrue(result['receiver_guard_reason'])
-                        self.assertNotIn('Stops if a receiver reconnects.', err)
-                    self.assertNotIn('Stops if a receiver reconnects.', out)
-                    self.assertEqual(len(sent_scripts(conn)), 2, 'missing coverage does not block Start')
-
-    def test_skip_loop_quiet_keeps_receiver_guard_json(self):
-        with mock.patch.object(rp, 'read_receiver_identity', return_value=None):
-            code, out, err, _f, _conn = self.loop(
-                ['--channel', '', '--errors', '1062', '--max', '2', '--yes', '--json', '--quiet'],
-                'mysql-8.4-loop-max')
-        self.assertEqual(code, 0, out + err)
-        self.assertEqual(err, '')
-        self.assertEqual(json.loads(out)['receiver_guard'], 'off')
-
-    def test_skip_loop_needs_yes_and_codes(self):
-        code, out, err, _f, conn = self.loop(['--channel', '', '--errors', '1062'], 'mysql-8.4-loop-max')
-        self.assertEqual(code, 2)
-        self.assertIn('stdin is not a terminal', err)
-        self.assertEqual(sent_scripts(conn), [])
-        for bad in (['--channel', '', '--yes'], ['--channel', '', '--errors', 'abc', '--yes'],
-                    ['--channel', '', '--errors', '1062', '--max', '0', '--yes']):
-            with self.subTest(argv=bad):
-                code, out, err, _f, conn = self.loop(bad, 'mysql-8.4-loop-max')
-                self.assertEqual(code, 2)
-                self.assertEqual(conn.calls, [])
-
-    def test_dispatched_by_main(self):
-        from _perf_replay import run_main
-        conn, _ = replay('replication', 'mysql-8.4-healthy')
-        code, out, err = run_main(['myflames', 'replication', '--json'], conn)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['schema_version'], 'replication-1.0')
-
-
 # ---- workspace API ----------------------------------------------------------------------
 
 class TestEndpoints(ReplicationCase):
@@ -2382,64 +2181,54 @@ class TestReviewGateSurfaces(ReplicationCase):
         conn.run.return_value = ''
         return conn
 
-    def test_ui_and_cli_preflight_failures_are_audited_without_sending(self):
+    def test_ui_preflight_failures_are_audited_without_sending(self):
         original = status('mysql-8.4-gtid-error')[0]
         plan = channel(original)['skip_plan']
-        for surface in ('ui', 'cli'):
-            for operation in ('skip', 'skip-loop'):
-                for failure in ('denied', 'missing', 'group', 'connection'):
-                    with self.subTest(surface=surface, operation=operation, failure=failure), private_home():
-                        self.store = WorkspaceStore()
-                        workspace = types.SimpleNamespace(store=self.store)
-                        conn = self.connection()
-                        report = json.loads(json.dumps(original))
-                        if failure == 'denied':
-                            report.update(available=False, message='Status privilege denied.')
-                        elif failure == 'missing':
-                            report['channels'] = []
-                        elif failure == 'group':
-                            channel(report)['kind'] = 'group_replication'
-                        connection = {'host': 'db', 'port': 3306, 'user': 'u', 'password': 'hunter2-not-real'}
-                        body = {'connection': connection, 'channel': '', 'confirmed': True,
-                                'expect': plan['identity'], 'statements': plan['statements'],
-                                'codes': [1062], 'max_skips': 2}
-                        factory = mock.patch('myflames.connector.MySQLConnection', return_value=conn)
-                        if failure == 'connection':
-                            factory = mock.patch('myflames.connector.MySQLConnection', side_effect=ConnectorError(
-                                'ERROR 2003 (HY000): connection failed hunter2-not-real'))
-                        with mock.patch.object(rp, 'read_status', return_value=report):
-                            if surface == 'ui':
-                                if operation == 'skip':
-                                    body['review_token'] = ui._review_tokens(workspace).issue('replication_skip',
-                                        ui._review_identity(connection, workspace),
-                                        {k: body.get(k) for k in ('channel', 'expect', 'statements')})
-                                else:
-                                    body.update(loop_review(workspace, connection, original))
-                                path = '/api/live/replication/' + ('skip' if operation == 'skip'
-                                                                  else 'skip-loop/start')
-                                with factory:
-                                    if operation == 'skip' and failure != 'connection':
-                                        result = ui._replication_response(path, body, workspace)
-                                        self.assertEqual(result['status'], 'refused')
-                                    else:
-                                        error = ConnectorError if failure == 'connection' else ValueError
-                                        with self.assertRaises(error):
-                                            ui._replication_response(path, body, workspace)
+        for operation in ('skip', 'skip-loop'):
+            for failure in ('denied', 'missing', 'group', 'connection'):
+                with self.subTest(operation=operation, failure=failure), private_home():
+                    self.store = WorkspaceStore()
+                    workspace = types.SimpleNamespace(store=self.store)
+                    conn = self.connection()
+                    report = json.loads(json.dumps(original))
+                    if failure == 'denied':
+                        report.update(available=False, message='Status privilege denied.')
+                    elif failure == 'missing':
+                        report['channels'] = []
+                    elif failure == 'group':
+                        channel(report)['kind'] = 'group_replication'
+                    connection = {'host': 'db', 'port': 3306, 'user': 'u', 'password': 'hunter2-not-real'}
+                    body = {'connection': connection, 'channel': '', 'confirmed': True,
+                            'expect': plan['identity'], 'statements': plan['statements'],
+                            'codes': [1062], 'max_skips': 2}
+                    factory = mock.patch('myflames.connector.MySQLConnection', return_value=conn)
+                    if failure == 'connection':
+                        factory = mock.patch('myflames.connector.MySQLConnection', side_effect=ConnectorError(
+                            'ERROR 2003 (HY000): connection failed hunter2-not-real'))
+                    with mock.patch.object(rp, 'read_status', return_value=report):
+                        if operation == 'skip':
+                            body['review_token'] = ui._review_tokens(workspace).issue('replication_skip',
+                                ui._review_identity(connection, workspace),
+                                {k: body.get(k) for k in ('channel', 'expect', 'statements')})
+                        else:
+                            body.update(loop_review(workspace, connection, original))
+                        path = '/api/live/replication/' + ('skip' if operation == 'skip'
+                                                           else 'skip-loop/start')
+                        with factory:
+                            if operation == 'skip' and failure != 'connection':
+                                result = ui._replication_response(path, body, workspace)
+                                self.assertEqual(result['status'], 'refused')
                             else:
-                                argv = [operation, '--channel', '', '--yes', '-p', 'hunter2-not-real']
-                                if operation == 'skip-loop':
-                                    argv += ['--errors', '1062']
-                                code, out, err, _ = run_cli('replication', argv, conn, patches=[factory])
-                                self.assertEqual(code, 2 if operation == 'skip' and failure == 'group' else 2,
-                                                 out + err)
-                                self.assertNotIn('hunter2-not-real', out + err)
-                        conn.run.assert_not_called()
-                        records = self.records()
-                        self.assertEqual(len(records), 1)
-                        self.assertEqual(records[0]['status'], 'refused')
-                        self.assertEqual(records[0]['target']['channel'], '')
-                        self.assertTrue(records[0]['finished_at'])
-                        self.assertNotIn('hunter2-not-real', json.dumps(records))
+                                error = ConnectorError if failure == 'connection' else ValueError
+                                with self.assertRaises(error):
+                                    ui._replication_response(path, body, workspace)
+                    conn.run.assert_not_called()
+                    records = self.records()
+                    self.assertEqual(len(records), 1)
+                    self.assertEqual(records[0]['status'], 'refused')
+                    self.assertEqual(records[0]['target']['channel'], '')
+                    self.assertTrue(records[0]['finished_at'])
+                    self.assertNotIn('hunter2-not-real', json.dumps(records))
 
     def test_ui_validation_and_profile_failures_are_audited_before_connecting(self):
         plan = channel(status('mysql-8.4-gtid-error')[0])['skip_plan']
@@ -2498,7 +2287,6 @@ class TestReviewGateSurfaces(ReplicationCase):
         self.assertEqual(len(registry.status(identity)['loops']), 1)
 
     def test_surface_callbacks_reload_saved_connection_policy_by_id(self):
-        from myflames import workspace_cli
         for ctype, read_only in (('development', True), ('production', False)):
             with self.subTest(connection_type=ctype, read_only=read_only), private_home():
                 store = WorkspaceStore()
@@ -2509,18 +2297,13 @@ class TestReviewGateSurfaces(ReplicationCase):
                 decision = dbops.decide('risky', safety['type'], safety['read_only'])
                 _, ui_state = ui._replication_audit(types.SimpleNamespace(store=store), rp.OPERATION_LOOP,
                                                    connection, safety, decision)
-                args = types.SimpleNamespace(profile=profile['id'], password=None, host=None, port=None,
-                                             user=None, database=None, ssl_mode=None, ssl_ca=None)
-                _, _, cli_state = workspace_cli._replication_policy(args, rp.OPERATION_LOOP)
-                for state in (ui_state, cli_state):
-                    self.assertEqual(state['decision_reader']()['connection_type'], 'development')
-                    self.assertIs(state['decision_reader']()['read_only'], False)
+                self.assertEqual(ui_state['decision_reader']()['connection_type'], 'development')
+                self.assertIs(ui_state['decision_reader']()['read_only'], False)
                 store.save('profile', dict(profile, name='renamed', type=ctype, read_only=read_only),
                            key=profile['id'])
-                for state in (ui_state, cli_state):
-                    current = state['decision_reader']()
-                    self.assertEqual(current['connection_type'], ctype)
-                    self.assertIs(current['read_only'], read_only)
+                current = ui_state['decision_reader']()
+                self.assertEqual(current['connection_type'], ctype)
+                self.assertIs(current['read_only'], read_only)
 
     def test_loop_reloads_policy_between_skips_and_on_profile_deletion(self):
         for change in ('read_only', 'type', 'delete', 'endpoint'):
@@ -2552,34 +2335,6 @@ class TestReviewGateSurfaces(ReplicationCase):
                     final = loop.run()
                 self.assertEqual((final['stop_reason'], final['skips_done']), ('policy_changed', 1))
                 self.assertEqual(skip.call_count, 1)
-
-    def test_cli_requires_verified_progress_and_maps_loop_disconnect_to_exit_2(self):
-        report = fixture('replication', 'mysql-8.4-gtid-error')['report']
-        report['global_skip_counter'] = 0
-        for after in (None, {}, {'passed': None}, {'passed': False}, {'passed': True}):
-            with self.subTest(after=after), private_home():
-                result = {'status': 'skipped', 'channel': '', 'after': after, 'message': 'Checked.',
-                          'statements': [], 'sent': True}
-                with mock.patch.object(rp, 'read_status', return_value=report), \
-                        mock.patch.object(rp, 'skip_one', return_value=result) as skip:
-                    code, out, err, _ = run_cli('replication', ['skip', '--channel', '', '--yes', '--json'],
-                                               NoConn())
-                self.assertEqual(code, 0 if after and after.get('passed') is True else 1, out + err)
-                self.assertTrue(callable(skip.call_args[1]['decision_reader']))
-        self.store = WorkspaceStore()
-        conn = self.connection()
-        conn.run.side_effect = ConnectorError('ERROR 2013 (HY000): Lost connection to server during query')
-        # Static fixture uptime must not drift against real wall time during SQLite audit setup.
-        clock = FakeTime()
-        with mock.patch.object(rp, 'read_status', return_value=report), \
-                mock.patch.object(rp, 'read_receiver_identity', return_value=('receiver', 1)), \
-                mock.patch('myflames.replication.time.monotonic', side_effect=clock.monotonic):
-            code, out, err, _ = run_cli('replication', ['skip-loop', '--channel', '', '--errors', '1062',
-                                                       '--yes', '--json'], conn)
-        self.assertEqual(code, 2, out + err)
-        self.assertEqual(json.loads(out)['stop_reason'], 'connection_lost')
-        self.assertEqual(conn.run.call_count, 1)
-        self.assertEqual([(r['status'], r['outcome']) for r in self.records()], [('unknown', 'unknown')])
 
 
 class TestReceiverGuardFallback(ReplicationCase):
@@ -3004,18 +2759,6 @@ with open(path, 'a+b') as handle:
         with mock.patch.object(rp, 'read_status', return_value=second):
             report = loop._read_status(NoConn())
         self.assertIsNone(loop._changed(report, channel(report)))
-
-    def test_cli_missing_profile_is_audited_before_connection_setup(self):
-        for operation in ('skip', 'skip-loop'):
-            with self.subTest(operation=operation), private_home():
-                self.store = WorkspaceStore()
-                argv = [operation, '--profile', 'missing', '--channel', '', '--yes']
-                if operation == 'skip-loop':
-                    argv += ['--errors', '1062']
-                code, _out, err, factory = run_cli('replication', argv, NoConn())
-                self.assertEqual(code, 2, err)
-                self.assertEqual([(r['status'], r['outcome']) for r in self.records()], [('refused', 'unsent')])
-                self.assertIsNone(factory.options)
 
 
 class TestReplicationAttachTiers(ReplicationCase):

@@ -33,7 +33,7 @@ import types
 import unittest
 from unittest import mock
 
-from _perf_replay import ReplayConn, fixture as recorded_fixture, run_cli
+from _perf_replay import ReplayConn, fixture as recorded_fixture
 from _reviewed_replay import ReplayConn
 from myflames import replication as rp, ui
 from myflames.connector import ConnectorError
@@ -842,28 +842,6 @@ class TestProcessCache(Fresh, ReplicationCase):
             found = attach([channel()], [stale], consented_opener(store))[0]
         self.assertEqual(found['version'], '8.4.7')
 
-    def test_cli_opens_the_source_once_per_run(self):
-        store = WorkspaceStore()
-        store.save('profile', {'name': 'Source 9.7', 'host': '127.0.0.1', 'port': 33297, 'user': 'probe', 'group': 'source-tests'}, None,
-                   password='source-secret-1', remember=True)
-        replica = ReplayConn(replica_calls('mysql-9.7-srcver-denied'))
-        replica.host = '127.0.0.1'
-        source = source_conn('mysql-9.7-srcver-profile')
-        opened = []
-
-        def factory(**options):
-            opened.append(options['port'])
-            return source if options.get('port') == 33297 else replica
-        current = store.save('profile', {'name': 'CLI replica', 'host': '127.0.0.1', 'port': 33298,
-            'user': 'root', 'group': 'source-tests'}, 'cli-replica')
-        for key in ('host', 'port', 'user', 'ssl_mode', 'ssl_ca', 'ssh_host', 'ssh_user', 'ssh_port'):
-            setattr(replica, key, current.get(key))
-        code, out, err, _f = run_cli('replication', ['--profile', current['id']], replica,
-                                     patches=[mock.patch('myflames.connector.MySQLConnection', factory)])
-        self.assertEqual(code, 0, err)
-        self.assertIn('  Source version: 9.7.2 (saved connection Source 9.7)\n', out)
-        self.assertEqual(opened.count(33297), 1)
-
 
 class TestConcurrentProfileChanges(Fresh, ReplicationCase):
     """A saved profile has one owner, including while its settings change."""
@@ -1331,15 +1309,13 @@ class TestMatching(unittest.TestCase):
 
 class TestSurfaces(Fresh, ReplicationCase):
 
-    def test_cli_text_and_json(self):
+    def test_text_and_json(self):
         conn = ReplayConn(fixture('replication', 'mysql-9.7-srcver-relay')['calls'])
-        code, out, err, _f = run_cli('replication', [], conn)
-        self.assertEqual(code, 0, err)
-        self.assertIn('  Source version: 9.7.2 (relay log)\n', out)
+        report = rp.read_status(conn, source_versions=True)
+        self.assertIn('  Source version: 9.7.2 (relay log)\n', rp.format_text(report))
         conn = ReplayConn(fixture('replication', 'mariadb-11.8-srcver-relay')['calls'])
-        code, out, err, _f = run_cli('replication', ['--json'], conn)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['channels'][0]['source_version']['engine'], 'mariadb')
+        report = rp.read_status(conn, source_versions=True)
+        self.assertEqual(report['channels'][0]['source_version']['engine'], 'mariadb')
 
     def save(self, store, profiles):
         saved = {}
