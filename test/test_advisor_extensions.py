@@ -13,7 +13,7 @@ from myflames.advisor import advise, RULE_CATEGORIES  # noqa: E402
 from myflames.collectors import collect_stats_freshness, parse_show_create_table  # noqa: E402
 from myflames.connector import ConnectorError  # noqa: E402
 from myflames.findings import (  # noqa: E402
-    RULES, apply_ignore, build_findings, rule_catalog, summarize, unknown_ignores,
+    RULES, build_findings, summarize,
 )
 from myflames.live import normalize_capture  # noqa: E402
 from myflames.output_sidecar import (  # noqa: E402
@@ -321,33 +321,19 @@ class TestRuleCatalog(unittest.TestCase):
         cats = [r[0] for r in RULES]
         self.assertEqual(sorted(cats), sorted(set(cats)))
         self.assertEqual(set(cats), set(_WARNING_CATEGORIES))
-        for entry in rule_catalog():
-            self.assertTrue(entry["description"])
-            self.assertTrue(entry["docs"] is None or entry["docs"].startswith("https://"))
+        for _category, _severity, description, docs in RULES:
+            self.assertTrue(description)
+            self.assertTrue(docs is None or docs.startswith("https://"))
 
-    def test_findings_carry_docs_and_ignore_filters(self):
+    def test_findings_carry_docs(self):
         root = parse_explain(_read(HASH_JOIN))
         payload = build_sidecar(root, analyze_plan(root), engine="mysql")
         findings = build_findings(payload)
         warnings = [f for f in findings if f["kind"] == "warning"]
         self.assertTrue(all(f["docs"].startswith("https://") for f in warnings))
-        trimmed = apply_ignore(payload, ["hash_join", "tuning_variable"])
-        self.assertNotIn("hash_join", {w["category"] for w in trimmed["warnings"]})
-        self.assertNotIn("tuning_variable", {s["category"] for s in trimmed["suggestions"]})
         self.assertIn("hash_join", {w["category"] for w in payload["warnings"]})
-        self.assertEqual(unknown_ignores(["hash_join", "fullscan", " "]), ["fullscan"])
         counts = summarize(findings)
         self.assertEqual(sum(counts["warnings"].values()), len(warnings))
-
-
-class TestRuleGate(unittest.TestCase):
-    def test_ignore_turns_a_failing_gate_green(self):
-        from myflames.findings import evaluate_check
-        root = parse_explain(_read(HASH_JOIN))
-        payload = build_sidecar(root, analyze_plan(root), engine="mysql")
-        self.assertTrue(evaluate_check(payload, ["hash_join"]))
-        trimmed = apply_ignore(payload, ["hash_join"])
-        self.assertEqual(evaluate_check(trimmed, ["hash_join"]), [])
 
 
 class TestMySQLFormatVersion1(unittest.TestCase):

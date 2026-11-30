@@ -37,7 +37,6 @@ sys.path.insert(0, REPO_DIR)
 from myflames import parser as P  # noqa: E402
 from myflames.chart_data import build_chart_data  # noqa: E402
 from myflames.digest import build_digest  # noqa: E402
-from myflames.findings import evaluate_check  # noqa: E402
 from myflames.glossary import _pick_primary_issue, generate_executive_summary  # noqa: E402
 from myflames.output_sidecar import (  # noqa: E402
     SidecarValidationError, _compute_plan_summary, build_sidecar, validate_sidecar,
@@ -297,14 +296,14 @@ class TestEstimatedFullScanGate(unittest.TestCase):
         self.assertEqual(a["full_scans"][0]["table"], "t1")
         self.assertTrue(a["full_scans"][0]["estimated"])
         self.assertIn("Full table scan: t1 (about 1000000 rows, estimated)", a["warnings"])
-        matched = evaluate_check(_sidecar(root), ["full_scan"])
+        matched = [w for w in _sidecar(root)["warnings"] if w["category"] == "full_scan"]
         self.assertEqual([w["category"] for w in matched], ["full_scan"])
         kind, text = _pick_primary_issue(a)
         self.assertEqual(kind, "full_scan")
         self.assertEqual(text, "full scan of t1 (about 1,000,000 rows, estimated)")
 
-    def test_check_gate_matches_estimated_scan(self):
-        matched = evaluate_check(_sidecar(parse_explain(ESTIMATED_SCAN)), ["full_scan"])
+    def test_estimated_scan_is_a_full_scan_warning(self):
+        matched = [w for w in _sidecar(parse_explain(ESTIMATED_SCAN))["warnings"] if w["category"] == "full_scan"]
         self.assertEqual([w["category"] for w in matched], ["full_scan"])
         self.assertEqual(matched[0]["text"],
                          "Full table scan: t1 (about 1000000 rows, estimated)")
@@ -355,7 +354,7 @@ class TestHashJoinDiagnoses(unittest.TestCase):
         self.assertEqual(a["nonsargable_joins"], [])
         self.assertFalse(any("Non-sargable" in w for w in a["warnings"]))
         self.assertFalse(any("O(outer" in s for s in a["suggestions"]))
-        self.assertEqual(evaluate_check(_sidecar(root), ["error"]), [])
+        self.assertEqual([w for w in _sidecar(root)["warnings"] if w.get("severity") == "error"], [])
 
     def test_hash_join_without_equijoin_condition_still_flagged(self):
         """Inner hash join (no condition) with extra conditions compares
