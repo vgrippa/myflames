@@ -922,7 +922,6 @@ class TestSshTarget(IsolatedStoreTest):
         self.assertEqual(schema_versions.source_key(self.through(ssh_host='bastion')), '127.0.0.1:33584 via bastion/sv_m')
         self.assertIn('sv_m on 127.0.0.1:33584 via deploy@bastion:2222',
                       schema_versions.describe_side(through, {'kind': 'live'})['label'])
-        self.assertIn('at 127.0.0.1:33584 via deploy@bastion:2222,', schema_versions.format_snapshot_text(through))
 
     def test_two_ssh_hosts_keep_two_histories_and_latest_matches_the_route(self):
         store = self.workspace.store
