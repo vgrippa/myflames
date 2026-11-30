@@ -1,15 +1,12 @@
-"""API side isolation, saved-password binding and real CLI dispatch/exit codes."""
-import contextlib
-import io
+"""API side isolation, saved-password binding and redaction in comparisons."""
 import json
 import os
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from myflames import cli, compare_api as API, compare_cli as CLI, param_compare as P, account_compare as A, ui
+from myflames import compare_api as API, param_compare as P, ui
 from myflames.connector import ConnectorError
 from myflames.workspace_store import WorkspaceStore
 from test_param_compare import snapshot, item
@@ -109,154 +106,50 @@ class ApiTest(Isolated):
                 API.side(value,self.store,None)
 
 
-class CliTest(Isolated):
-    def run_cli(self,args):
-        out,err=io.StringIO(),io.StringIO()
-        with mock.patch.object(sys,'argv',['myflames']+args),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
-            try:
-                cli.main(); code=0
-            except SystemExit as exc:
-                code=exc.code or 0
-        return code,out.getvalue(),err.getvalue()
+class PortedSafetyTest(Isolated):
+    """Safety properties the command line drove through compare_cli, now on the API path."""
 
-    def test_parameter_compare_json_fail_on_and_files(self):
-        a=self.store.parameter_snapshot_save(snapshot([item('x','1')]))
-        b=self.store.parameter_snapshot_save(snapshot([item('x','2')]))
-        args=['config','compare','snapshot:'+a['id'],'snapshot:'+b['id'],'--json']
-        code,out,err=self.run_cli(args)
-        self.assertEqual(code,0,err)
-        self.assertEqual(json.loads(out)['counts']['different'],1)
-        code,out,err=self.run_cli(args+['--fail-on','different'])
-        self.assertEqual(code,1)
-        code,out,err=self.run_cli(['config','compare','snapshot:'+a['id'],'snapshot:'+a['id'],'--fail-on','different'])
-        self.assertEqual(code,0,err)
-        path=self.temp/'snapshot.json';path.write_text(json.dumps(snapshot([item('x','1')])))
-        code,out,err=self.run_cli(['config','compare',str(path),'snapshot:'+a['id'],'--json'])
-        self.assertEqual(code,0,err)
-        self.assertTrue(json.loads(out)['identical'])
-        destination=self.temp/'out.json'
-        code,out,err=self.run_cli(args+['-o',str(destination)])
-        self.assertEqual(code,0,err);self.assertEqual(out,'')
-        self.assertEqual(json.loads(destination.read_text())['schema_version'],'parameter-compare-1.0')
-
-    def test_parameter_file_read_is_bounded_in_bytes_before_decoding(self):
-        path = self.temp / 'oversized.json'
-        path.write_bytes(('é' * 3000).encode('utf-8') + b'\xff')
+    def test_oversized_file_text_is_refused_and_the_other_side_is_kept(self):
         saved = self.store.parameter_snapshot_save(snapshot([item('x', '1')]))
-        real_open = open
-        handles = []
-        def tracked_open(*args, **kwargs):
-            handle = real_open(*args, **kwargs)
-            spy = mock.MagicMock(wraps=handle)
-            spy.__enter__.return_value = spy
-            spy.__exit__.side_effect = lambda *unused: handle.close()
-            handles.append(spy)
-            return spy
-        with mock.patch.object(P, 'MAX_FILE_BYTES', 4096), \
-                mock.patch.object(CLI, 'open', side_effect=tracked_open, create=True), \
-                mock.patch.object(CLI, 'MySQLConnection') as connect:
-            code, out, err = self.run_cli(['config', 'compare', str(path), 'snapshot:' + saved['id'], '--json'])
-        self.assertEqual(code, 2, (out, err))
-        self.assertIn('file of at most 8 MiB', out + err)
-        self.assertEqual(json.loads(out)['items'][0]['target']['value'], '1')
-        self.assertTrue(handles)
-        for handle in handles:
-            handle.read.assert_called_once_with(4097)
-        connect.assert_not_called()
+        with mock.patch.object(P, 'MAX_FILE_BYTES', 4096):
+            report = API.response('/api/config/compare', {
+                'source': {'file': 'é' * 3000}, 'target': {'snapshot': saved['id']}}, self.store)
+        self.assertEqual(report['items'][0]['status'], 'not_compared')
+        self.assertEqual(report['items'][0]['target']['value'], '1')
+        self.assertIn('file of at most 8 MiB', report['source']['error'])
 
-    def test_parameter_file_read_decodes_an_exact_byte_limit(self):
-        text = '{"note":"é"}'
-        data = text.encode('utf-8')
-        handle = mock.MagicMock()
-        handle.__enter__.return_value.read.return_value = data
-        sources = CLI.Sources(mock.Mock(), 'config')
-        with mock.patch.object(CLI, 'open', return_value=handle, create=True) as opened, \
-                mock.patch.object(P, 'MAX_FILE_BYTES', len(data)), \
-                mock.patch.object(API, 'parse_file', return_value={'validated': True}) as parse:
-            value, meta = sources.side('file:snapshot.json')
-        self.assertEqual(value, {'validated': True})
-        self.assertEqual(meta['kind'], 'file')
-        opened.assert_called_once_with('snapshot.json', 'rb')
-        handle.__enter__.return_value.read.assert_called_once_with(len(data) + 1)
-        parse.assert_called_once_with(text)
+    def test_file_size_limit_is_measured_in_bytes_with_an_inclusive_boundary(self):
+        saved = self.store.parameter_snapshot_save(snapshot([item('x', '1')]))
+        with mock.patch.object(P, 'MAX_FILE_BYTES', 4096):
+            # Exactly 4096 bytes of UTF-8: past the size gate, refused as JSON.
+            report = API.response('/api/config/compare', {
+                'source': {'file': 'é' * 2048}, 'target': {'snapshot': saved['id']}}, self.store)
+        self.assertIn('Invalid parameter-snapshot-1.0 file.', report['source']['error'])
 
-    def test_unreadable_sides_exit_2_keep_available_data_and_redact(self):
-        a=self.store.parameter_snapshot_save(snapshot([item('x','1')]))
-        with mock.patch.object(CLI,'MySQLConnection',side_effect=ConnectorError('denied secret-needle')):
-            code,out,err=self.run_cli(['config','compare','live','snapshot:'+a['id'],'-psecret-needle','--json','--fail-on','different'])
-        self.assertEqual(code,2)
-        report=json.loads(out)
-        self.assertEqual(report['items'][0]['status'],'not_compared')
-        self.assertNotIn('secret-needle',out+err)
-        code,out,err=self.run_cli(['config','compare','live','live'])
-        self.assertEqual(code,2);self.assertEqual(out,'')
-        code,out,err=self.run_cli(['config','compare','missing.json','bad.json','--json'])
-        self.assertEqual(code,2)
-        self.assertEqual(len(json.loads(out)['notes']),2)
+    def test_unreadable_sides_keep_their_errors_as_notes(self):
+        report = API.response('/api/config/compare', {
+            'source': {'file': 'not json'}, 'target': {'file': '{'}}, self.store)
+        self.assertEqual(len(report['notes']), 2)
+        self.assertFalse(report['identical'])
 
-    def test_a_redacted_secret_alone_does_not_fail_the_run(self):
-        # report_password exists on every MySQL and is redacted on purpose:
-        # an otherwise complete comparison exits 0, not 2.
-        a=self.store.parameter_snapshot_save(snapshot([item('x','1'),item('report_password','one')]))
-        b=self.store.parameter_snapshot_save(snapshot([item('x','1'),item('report_password','two')]))
-        code,out,err=self.run_cli(['config','compare','snapshot:'+a['id'],'snapshot:'+b['id'],'--json'])
-        report=json.loads(out)
-        self.assertEqual({r['name']:r['status'] for r in report['items']},{'report_password':'not_compared','x':'identical'})
-        self.assertEqual(code,0,(out,err))
-        self.assertNotIn('one',[r['source']['value'] for r in report['items'] if r['name']=='report_password'])
+    def test_a_redacted_secret_is_never_compared_and_never_leaks(self):
+        a = self.store.parameter_snapshot_save(snapshot([item('x', '1'), item('report_password', 'one')]))
+        b = self.store.parameter_snapshot_save(snapshot([item('x', '1'), item('report_password', 'two')]))
+        report = API.response('/api/config/compare', {
+            'source': {'snapshot': a['id']}, 'target': {'snapshot': b['id']}}, self.store)
+        rows = {r['name']: r for r in report['items']}
+        self.assertEqual(rows['report_password']['status'], 'not_compared')
+        self.assertEqual(rows['x']['status'], 'identical')
+        self.assertNotIn('one', json.dumps(report))
+        self.assertNotIn('two', json.dumps(report))
 
-    def test_a_value_redacted_for_its_shape_still_fails_the_run(self):
+    def test_a_value_redacted_for_its_shape_is_not_compared(self):
         # Two different cipher lists look like credentials (a:b) and are
-        # redacted, so they are not known to be equal: incomplete, exit 2.
-        a=self.store.parameter_snapshot_save(snapshot([item('tls_ciphersuites','TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384')]))
-        b=self.store.parameter_snapshot_save(snapshot([item('tls_ciphersuites','TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256')]))
-        code,out,err=self.run_cli(['config','compare','snapshot:'+a['id'],'snapshot:'+b['id'],'--json','--fail-on','different'])
-        self.assertEqual(json.loads(out)['items'][0]['status'],'not_compared')
-        self.assertEqual(code,2,(out,err))
-
-    def test_snapshot_save_list_show_delete(self):
-        with mock.patch.object(CLI.Sources,'capture',return_value=snapshot([item('x','1')])):
-            code,out,err=self.run_cli(['config','snapshot','save','--label','first','--json'])
-        self.assertEqual(code,0,err);saved=json.loads(out)
-        self.assertEqual(saved['label'],'first')
-        code,out,err=self.run_cli(['config','snapshot','list','--json'])
-        self.assertEqual(code,0,err);self.assertEqual(len(json.loads(out)['items']),1)
-        code,out,err=self.run_cli(['config','snapshot','show',saved['id'],'--json'])
-        self.assertEqual(code,0,err);self.assertEqual(json.loads(out)['schema_version'],'parameter-snapshot-1.0')
-        code,out,err=self.run_cli(['config','snapshot','delete',saved['id']])
-        self.assertEqual(code,2);self.assertIsNotNone(self.store.parameter_snapshot_get(saved['id']))
-        code,out,err=self.run_cli(['config','snapshot','delete',saved['id'],'--yes'])
-        self.assertEqual(code,0,err);self.assertIsNone(self.store.parameter_snapshot_get(saved['id']))
-
-    def test_accounts_compare_exit_codes_and_export(self):
-        a,b=side([account()]),side([account(roles=[{'name':'r','host':'%','admin_option':False}])])
-        with mock.patch.object(CLI.Sources,'side',side_effect=[(a,{'kind':'live'}),(b,{'kind':'live'})]):
-            code,out,err=self.run_cli(['accounts','compare','live','profile:target','--json','--fail-on','different'])
-        self.assertEqual(code,1,err);self.assertEqual(json.loads(out)['counts']['different'],1)
-        with mock.patch.object(CLI.Sources,'side',return_value=(a,{'kind':'live'})):
-            code,out,err=self.run_cli(['accounts','compare','live','profile:target','--json'])
-        self.assertEqual(code,0,err)
-        destination=self.temp/'grants.sql'
-        with mock.patch.object(CLI.Sources,'side',return_value=(a,{'kind':'live'})):
-            code,out,err=self.run_cli(['accounts','export','live','--account','app@%','-o',str(destination)])
-        self.assertEqual(code,0,err);self.assertIn('CREATE USER IF NOT EXISTS',destination.read_text())
-        with mock.patch.object(CLI.Sources,'side',return_value=(side([account(error='denied')]),{'kind':'live'})):
-            code,out,err=self.run_cli(['accounts','compare','live','profile:target','--json'])
-        self.assertEqual(code,2)
-
-    def test_usage_errors_help_and_output_preservation(self):
-        for args in (['config','snapshot'],['config','compare','live'],['accounts','export','live','--bad'],
-                     ['accounts','compare','live','profile:x','--fail-on','any']):
-            code,out,err=self.run_cli(args)
-            self.assertEqual(code,2,(args,out,err));self.assertEqual(out,'')
-        for args in (['config','compare','--help'],['accounts','compare','--help'],['accounts','export','--help'],
-                     ['config','snapshot','--help'],['config','snapshot','save','--help']):
-            code,out,err=self.run_cli(args)
-            self.assertEqual(code,0,err);self.assertIn('Exit codes: 0',out)
-        for args in (['config','--help'], ['accounts','--help']):
-            code,out,err=self.run_cli(args)
-            self.assertEqual(code,0,err)
-            self.assertIn('compare',out)
-        path=self.temp/'keep.sql';path.write_text('keep')
-        code,out,err=self.run_cli(['accounts','export','snapshot:bad','-o',str(path)])
-        self.assertEqual(code,2);self.assertEqual(path.read_text(),'keep')
+        # redacted, so they are not known to be equal.
+        a = self.store.parameter_snapshot_save(snapshot([item('tls_ciphersuites', 'TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384')]))
+        b = self.store.parameter_snapshot_save(snapshot([item('tls_ciphersuites', 'TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256')]))
+        report = API.response('/api/config/compare', {
+            'source': {'snapshot': a['id']}, 'target': {'snapshot': b['id']}}, self.store)
+        self.assertEqual(report['items'][0]['status'], 'not_compared')
+        self.assertNotIn('TLS_AES_256_GCM_SHA384', json.dumps(report))
+        self.assertNotIn('TLS_CHACHA20_POLY1305_SHA256', json.dumps(report))

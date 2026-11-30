@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from myflames import param_compare as P, compare_cli, parameters
+from myflames import param_compare as P, parameters
 from _perf_replay import ReplayConn, batch
 from myflames.connector import ConnectorError
 from myflames.workspace_store import WorkspaceStore
@@ -73,10 +73,6 @@ class NormalizeTest(unittest.TestCase):
         self.assertIsNone(rows['diff']['source_at_default'])
         self.assertEqual(rows['size']['group'], 'buffers')
         self.assertTrue(rows['server_id']['identity'])
-        self.assertNotIn('server_id', compare_cli.format_compare(report))
-        self.assertNotIn('same ', compare_cli.format_compare(report))
-        self.assertIn('server_id', compare_cli.format_compare(report, True))
-        self.assertIn('same', compare_cli.format_compare(report, True))
         self.assertNotIn('super-secret', json.dumps(report))
         self.assertEqual(rows['size']['source']['value'], '1M')
         self.assertEqual(json.loads(json.dumps(report)), report)

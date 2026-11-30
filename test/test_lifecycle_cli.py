@@ -1,4 +1,4 @@
-"""CLI (lifecycle_cli.py) and workspace endpoints (ui._lifecycle_*) for upgrade-check, dump, restore, clone.
+"""Workspace endpoints (ui._lifecycle_*) for upgrade-check, dump, restore, clone.
 
 Replays only: the server answers come from test/fixtures/lifecycle (recorded
 live) or ReplayConnection; tool runs are replaced by in-process jobs. HOME is
@@ -8,18 +8,17 @@ a temporary directory and the secret backend is the vault, so no test touches
 import io
 import json
 import os
-import sys
 import tempfile
 import threading
 import types
 import unittest
 from unittest import mock
 
-from myflames import dbops, cli, lifecycle as lc, lifecycle_cli as lcli, ui
+from myflames import dbops, lifecycle as lc, ui
 from myflames.connector import ConnectorError
 from myflames.workspace_store import WorkspaceStore
 
-from test_lifecycle import FIXTURES, ReplayConnection, StrictReplay, server_variables
+from test_lifecycle import ReplayConnection
 
 PASSWORD = 'pw with spaces'
 
@@ -53,31 +52,6 @@ class Isolated(unittest.TestCase):
         detect.start()
         self.addCleanup(detect.stop)
 
-    def store(self):
-        return WorkspaceStore()
-
-    def run_cli(self, argv, conn=None, tty=False, typed=''):
-        """cli.main() with lifecycle connections answered by *conn* (None: connecting fails the test)."""
-        out, err = io.StringIO(), io.StringIO()
-        stdin = mock.Mock() if isinstance(typed, BaseException) else io.StringIO(typed)
-        if isinstance(typed, BaseException):
-            stdin.readline.side_effect = typed
-        stdin.isatty = lambda: tty
-        def connect(factory, options):
-            if conn is None:
-                raise AssertionError('must not connect')
-            return conn
-        with mock.patch.object(lc, '_connect', side_effect=connect) as connected, \
-                mock.patch.object(sys, 'argv', ['myflames'] + argv), mock.patch.object(sys, 'stdout', out), \
-                mock.patch.object(sys, 'stderr', err), mock.patch.object(sys, 'stdin', stdin):
-            try:
-                cli.main()
-                code = 0
-            except SystemExit as exc:
-                code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
-        return code, out.getvalue(), err.getvalue(), connected
-
-
 class JobSnapshots(Isolated):
     def test_started_on_keeps_only_the_original_public_destination(self):
         for operation in ('dump', 'restore', 'clone'):
@@ -110,462 +84,16 @@ class JobSnapshots(Isolated):
                 self.assertEqual(lc.LifecycleJob('dump', lambda unused: None, connection).snapshot()['started_on'], expected)
 
 
-class UpgradeCheckCli(Isolated):
-    def replay(self):
-        data = json.loads((FIXTURES / 'native-8.0.46-to-8.4.0.json').read_text(encoding="utf-8"))
-        return StrictReplay(data['calls'] + data.get('synthetic_calls', []))
-
-    def test_native_report_text_json_and_fail_on(self):
-        argv = ['upgrade-check', '-u', 'root', '--target-version', '8.4.0', '--no-shell']
-        code, out, err, unused = self.run_cli(argv, self.replay())
-        self.assertEqual(code, 0, err)
-        self.assertIn('MySQL 8.0.46 -> 8.4.0 (native subset, partial)', out)
-        self.assertIn('ERROR    removed_variables', out)
-        self.assertIn('1 error, 4 warnings, 2 notices', out)
-        code, out, err, unused = self.run_cli(argv + ['--json'], self.replay())
-        report = json.loads(out)
-        self.assertEqual(report['schema_version'], 'upgrade-check-1.0')
-        self.assertNotIn('variables', report['server'])
-        self.assertEqual(self.run_cli(argv + ['--fail-on', 'error', '-q'], self.replay())[0], 1)
-        self.assertEqual(self.run_cli(argv + ['--fail-on', 'warning', '-q'], self.replay())[0], 1)
-
-    def test_shell_cannot_check_this_pair_exits_2_with_hint(self):
-        tools = {'tools': {'mysqlsh': {'available': True, 'version': 'mysqlsh Ver 9.6.0', 'engine': 'mysql',
-                                       'path': '/usr/bin/mysqlsh'}}}
-        with mock.patch.object(lc, 'detect_tools', return_value=tools):
-            code, out, err, unused = self.run_cli(['upgrade-check', '--target-version', '9.7.0'],
-                                                  ReplayConnection(server_variables(version='8.4.3')))
-        self.assertEqual(code, 2)
-        self.assertIn('--no-shell', err)
-
-    def test_mariadb_guidance_and_bad_target(self):
-        code, out, err, unused = self.run_cli(['upgrade-check', '--target-version', '11.8.0'],
-                                              ReplayConnection(server_variables('mariadb')))
-        self.assertEqual(code, 0, err)
-        self.assertIn('MariaDB guidance', out)
-        code, out, err, unused = self.run_cli(['upgrade-check', '--target-version', 'latest'], ReplayConnection())
-        self.assertEqual(code, 2)
-
-    def test_review_upgrade_status_without_problem_counts_trips_gate_and_renders(self):
-        for status in ('ERROR', 'CONFIGURATION_ERROR'):
-            report = lc.parse_upgrade_json(json.dumps({'checksPerformed': [
-                {'id': 'configFailure', 'title': 'Configuration failed', 'status': status,
-                 'description': 'Cannot inspect the configuration', 'detectedProblems': []}],
-                'errorCount': 0, 'warningCount': 0, 'noticeCount': 0}))
-            report.update(server=lc.read_server(ReplayConnection()), target_version='9.0.0', method='mysqlsh')
-            with mock.patch.object(lc, 'upgrade_check', return_value=report):
-                for threshold in ('error', 'warning'):
-                    code, out, err, unused = self.run_cli(['upgrade-check', '--target-version', '9.0.0',
-                                                           '--fail-on', threshold], ReplayConnection())
-                    self.assertEqual(code, 1, (status, out, err))
-                    self.assertIn('ERROR    configFailure', out)
-                    self.assertIn('Cannot inspect the configuration', out)
-
-
-class WriteCommandsCli(Isolated):
-    def setUp(self):
-        super(WriteCommandsCli, self).setUp()
-        self.out_dir = os.path.join(os.path.realpath(self.tmp.name), 'backup')
-        tools = {'tools': {'mysqldump': {'available': True, 'engine': 'mysql', 'version': 'mysqldump Ver 8.4.8',
-                                         'path': '/usr/bin/mysqldump', 'deprecated': False}}}
-        detect = mock.patch.object(lc, 'detect_tools', return_value=tools)
-        detect.start()
-        self.addCleanup(detect.stop)
-
-    def audit(self):
-        return [(r['operation'], r['status'], r['outcome']) for r in self.store().audit_records()]
-
-    def test_missing_schema_dump_failure_is_one_reason_line(self):
-        reason = "Tool exited 2: mysqldump: Unknown database 'missing'"
-        def fail(job):
-            raise lc.LifecycleError(reason)
-        job = lc.LifecycleJob('dump', fail)
-        with mock.patch.object(lc, 'prepare_dump', return_value=fake_plan('dump')), \
-                mock.patch.object(lc, 'dump_job', return_value=job):
-            code, out, err, unused = self.run_cli(
-                ['dump', self.out_dir, '--schema', 'missing', '--no-shell', '--yes'], ReplayConnection())
-        self.assertEqual(code, 1, err)
-        self.assertEqual(out.splitlines()[0], 'Dump: failed: ' + reason)
-        self.assertIn(job.partial_state, out)
-        self.assertEqual((out + err).count(reason), 1)
-        self.assertNotIn('operation:', out)
-        self.assertNotIn('(failed)', out)
-
-    def test_failure_format_keeps_distinct_verification_and_partial_state(self):
-        snapshot = {'operation': 'dump', 'state': 'failed', 'error': 'Unknown database',
-                    'result': {'status': 'failed', 'partial_state': 'Partial files remain.',
-                               'verification': [
-                                   {'check': 'operation', 'status': 'not_checked', 'reason': ''},
-                                   {'check': 'operation', 'status': 'not_checked', 'reason': 'Unknown database'},
-                                   {'check': 'manifest', 'status': 'failed', 'reason': 'Incomplete'}]}}
-        text = lcli.format_job(snapshot)
-        self.assertEqual(text.count('Unknown database'), 1)
-        self.assertNotIn('operation:', text)
-        self.assertIn('manifest: Incomplete', text)
-        self.assertIn('Partial files remain.', text)
-
-    def test_dump_without_terminal_needs_yes(self):
-        code, out, err, unused = self.run_cli(['dump', self.out_dir, '--schema', 'app', '-p' + PASSWORD],
-                                              ReplayConnection())
-        self.assertEqual(code, 2)
-        self.assertIn('Re-run with --yes', err)
-        self.assertIn('DUMP on MySQL', err)  # the plan is described on stderr
-        self.assertFalse(os.path.exists(self.out_dir))
-        self.assertEqual(self.audit(), [('dump', 'refused', 'no_terminal')])
-        self.assertNotIn(PASSWORD, json.dumps(self.store().audit_records()))
-
-    def test_dump_preflight_prints_the_plan_and_writes_nothing(self):
-        code, out, err, unused = self.run_cli(['dump', self.out_dir, '--schema', 'app', '--preflight', '--json'],
-                                              ReplayConnection())
-        self.assertEqual(code, 0, err)
-        plan = json.loads(out)
-        self.assertEqual(plan['schema_version'], 'lifecycle-plan-1.0')
-        self.assertEqual(plan['target'], self.out_dir)
-        self.assertFalse(os.path.exists(self.out_dir))
-        self.assertEqual(self.audit(), [])
-
-    def test_dump_no_data_maps_to_structure_only_and_says_so(self):
-        seen = []
-        real = lc.prepare_dump
-        def capture(*args, **kwargs):
-            seen.append(kwargs.get('options'))
-            return real(*args, **kwargs)
-        with mock.patch.object(lc, 'prepare_dump', side_effect=capture), \
-                mock.patch.object(lc, 'dump_job', return_value=finished_job('dump')):
-            code, out, err, unused = self.run_cli(
-                ['dump', self.out_dir, '--schema', 'app', '--no-shell', '--no-data', '--yes'], ReplayConnection())
-        self.assertEqual(code, 0, err)
-        self.assertEqual(seen, [{'structure_only': True}])
-        self.assertIn('Structure only', out + err)
-        with mock.patch.object(lc, 'prepare_dump', side_effect=capture), \
-                mock.patch.object(lc, 'dump_job', return_value=finished_job('dump')):
-            code, out, err, unused = self.run_cli(['dump', self.out_dir + '2', '--yes'], ReplayConnection())
-        self.assertEqual(code, 0, err)
-        self.assertEqual(seen[-1], None)
-        code, out, err, unused = self.run_cli(['dump', '--help'], ReplayConnection())
-        self.assertEqual(code, 0)
-        self.assertIn('--no-data', out)
-        self.assertIn('Dump table and object definitions only, no rows.', out)
-        code, out, err, unused = self.run_cli(
-            ['dump', self.out_dir, '--schema', 'app', '--no-shell', '--no-data', '--preflight'], ReplayConnection())
-        self.assertEqual(code, 0, err)
-        self.assertIn('Structure only', out)
-        self.assertFalse(os.path.exists(self.out_dir))
-        self.assertEqual(self.audit(), [])
-
-    def test_dump_interactive_yes_runs_the_job(self):
-        with mock.patch.object(lc, 'dump_job', return_value=finished_job('dump')) as make:
-            code, out, err, unused = self.run_cli(['dump', self.out_dir, '--schema', 'app'], ReplayConnection(),
-                                                  tty=True, typed='y\n')
-        self.assertEqual(code, 0, err)
-        self.assertIn('Dump: done (completed)', out)
-        self.assertEqual(make.call_args[1]['typed_target'], self.out_dir)
-        self.assertTrue(make.call_args[1]['confirmed'])
-        with mock.patch.object(lc, 'dump_job', return_value=finished_job('dump')):
-            code, out, err, unused = self.run_cli(['dump', self.out_dir + '2'], ReplayConnection(), tty=True,
-                                                  typed='n\n')
-        self.assertEqual(code, 2)
-        self.assertIn(('dump', 'declined', 'declined'), self.audit())
-
-    def test_failed_verification_exits_1(self):
-        with mock.patch.object(lc, 'dump_job', return_value=finished_job('dump', 'verification_failed')):
-            code, out, err, unused = self.run_cli(['dump', self.out_dir, '--yes', '-q'], ReplayConnection())
-        self.assertEqual(code, 1)
-        self.assertIn('expected 2, got 3', out)
-        self.assertEqual(err, '')
-
-    def test_read_only_profile_refuses_before_connecting(self):
-        store = self.store()
-        store.save('profile', {'name': 'ro', 'host': 'db1', 'port': 3306, 'user': 'u', 'read_only': True},
-                   password=PASSWORD, remember=True)
-        for argv in (['dump', self.out_dir, '--profile', 'ro', '--yes'],
-                     ['restore', self.out_dir, '--profile', 'ro', '--yes', '--confirm-target', 'db1:3306'],
-                     ['clone', '--profile', 'ro', '--donor-host', 'db2', '--yes', '--confirm-target', 'db1:3306']):
-            with self.subTest(command=argv[0]):
-                code, out, err, connected = self.run_cli(argv)
-                self.assertEqual(code, 2)
-                self.assertIn('read-only', err)
-                connected.assert_not_called()
-        self.assertEqual([a[1:] for a in self.audit()], [('refused', 'read_only')] * 3)
-
-    def test_restore_wrong_target_refuses_before_job_with_precise_message(self):
-        for flags, tty, typed in ((['--yes', '--confirm-target', 'wrong'], False, ''),
-                                  ([], True, 'wrong\n')):
-            with self.subTest(flags=flags), mock.patch.object(lc, 'prepare_restore', return_value=fake_plan()), \
-                    mock.patch.object(lc, 'restore_job') as make:
-                code, out, err, _ = self.run_cli(['restore', self.out_dir, '--json'] + flags,
-                                                ReplayConnection(), tty=tty, typed=typed)
-            self.assertEqual((code, out), (2, ''), err)
-            self.assertIn('Nothing was restored: the typed target does not match 127.0.0.1:3306.', err)
-            self.assertNotIn('Partial', err)
-            make.assert_not_called()
-            self.assertIn('Nothing was restored:', self.store().audit_records()[0]['message'])
-
-    def test_restore_typed_target(self):
-        with mock.patch.object(lc, 'prepare_restore', return_value=fake_plan()), \
-                mock.patch.object(lc, 'restore_job', return_value=finished_job('restore')) as make:
-            code, out, err, unused2 = self.run_cli(['restore', self.out_dir, '--yes'], ReplayConnection())
-            self.assertEqual(code, 2)
-            self.assertIn('--confirm-target 127.0.0.1:3306', err)
-            code, out, err, unused2 = self.run_cli(['restore', self.out_dir, '--yes', '--confirm-target', 'x'],
-                                                      ReplayConnection())
-            self.assertEqual(code, 2)
-            code, out, err, unused2 = self.run_cli(['restore', self.out_dir], ReplayConnection(), tty=True,
-                                                      typed='127.0.0.1:9999\n')
-            self.assertEqual(code, 2)
-            make.assert_not_called()
-            code, out, err, unused = self.run_cli(['restore', self.out_dir], ReplayConnection(), tty=True,
-                                                  typed='127.0.0.1:3306\n')
-            self.assertEqual(code, 0, err)
-            self.assertEqual(make.call_args[1]['typed_target'], '127.0.0.1:3306')
-        self.assertEqual([a[1:] for a in self.audit()][:3], [('declined', 'declined'), ('refused', 'target_mismatch'),
-                                                             ('refused', 'no_target')])
-        code, out, err, unused = self.run_cli(['restore', self.out_dir, '--confirm-target', 'x'], ReplayConnection())
-        self.assertEqual(code, 2)
-        record = next(row for row in self.store().audit_records()
-                      if row['outcome'] == 'target_mismatch')
-        self.assertEqual(record['target'], fake_plan()['server']['identity'])
-
-    def test_not_ready_plan_is_refused_and_preflight_exits_1(self):
-        with mock.patch.object(lc, 'prepare_restore', return_value=fake_plan(ready=False)):
-            code, out, err, unused2 = self.run_cli(['restore', self.out_dir, '--preflight'], ReplayConnection())
-            self.assertEqual(code, 1)
-            self.assertIn('Not ready', out)
-            code, out, err, unused2 = self.run_cli(['restore', self.out_dir, '--yes', '--confirm-target',
-                                                       '127.0.0.1:3306'], ReplayConnection())
-            self.assertEqual(code, 2)
-            self.assertIn('failed checks', err)
-
-    def test_refusal_at_preflight_and_connection_failure_are_exit_2(self):
-        os.mkdir(self.out_dir)
-        open(os.path.join(self.out_dir, 'keep'), 'w').close()
-        code, out, err, unused = self.run_cli(['dump', self.out_dir, '--yes', '-p' + PASSWORD], ReplayConnection())
-        self.assertEqual(code, 2)
-        self.assertIn('refusing to overwrite', err)
-
-        class Down(ReplayConnection):
-            def run(self, sql, extra_flags=None, timeout=None):
-                raise ConnectorError("ERROR 2003 (HY000): Can't connect to MySQL server")
-        code, out, err, unused = self.run_cli(['dump', self.out_dir + '2', '--yes'], Down())
-        self.assertEqual(code, 2)
-        self.assertIn("Can't connect", err)
-        self.assertIn(('dump', 'error', 'error'), self.audit())
-
-    def test_clone_needs_a_donor_and_mariadb_gets_guidance(self):
-        code, out, err, unused = self.run_cli(['clone', '--yes'])
-        self.assertEqual(code, 2)
-        self.assertIn('--donor-host', err)
-        code, out, err, unused = self.run_cli(['clone', '--donor-host', 'db2', '--preflight'],
-                                              ReplayConnection(server_variables('mariadb')))
-        self.assertEqual(code, 2)
-        self.assertIn('mariadb-backup', err)
-
-    def test_clone_donor_secret_redacted_from_preflight_failures(self):
-        secret = 'donor-secret-with-spaces'
-        self.store().save('profile', {'name': 'donor', 'host': 'db2', 'user': 'd'},
-                          password=secret, remember=True)
-        message = 'ERROR 1045: connection rejected ' + PASSWORD + ' and ' + secret
-        for failure in (ConnectorError, ValueError, OSError, lc.Refused):
-            for json_output in (False, True):
-                for source in ('saved', 'prompt'):
-                    with self.subTest(failure=failure, json=json_output, source=source):
-                        argv = ['clone', '--ssl-mode', 'REQUIRED', '--donor-profile', 'donor', '-p' + PASSWORD, '--yes']
-                        if json_output:
-                            argv.append('--json')
-                        if source == 'prompt':
-                            argv.append('--donor-password')
-                        with mock.patch.object(lc, 'prepare_clone', side_effect=failure(message)), \
-                                mock.patch.object(lcli.getpass, 'getpass', return_value=secret):
-                            code, out, err, unused = self.run_cli(argv, ReplayConnection())
-                        self.assertEqual((code, out), (2, ''), err)
-                        records = self.store().audit_records()
-                        self.assertTrue(records)
-                        text = out + err + json.dumps(records)
-                        for password in (PASSWORD, secret):
-                            self.assertNotIn(password, text)
-                        self.assertIn('[redacted]', out + err)
-                        self.assertEqual(out, '')
-
-    def test_clone_saved_donor_secret_tracked_before_option_validation(self):
-        secret = 'donor-validation-secret'
-        self.store().save('profile', {'name': 'donor', 'host': 'db2', 'user': 'd'},
-                          password=secret, remember=True)
-        original = lcli._options
-        def options(settings):
-            if settings.get('password') == secret:
-                raise ValueError('Invalid options for ' + secret)
-            return original(settings)
-        with mock.patch.object(lcli, '_options', side_effect=options):
-            code, out, err, connected = self.run_cli(['clone', '--ssl-mode', 'REQUIRED', '--donor-profile', 'donor', '--yes'])
-        self.assertEqual(code, 2)
-        connected.assert_not_called()
-        self.assertNotIn(secret, out + err + json.dumps(self.store().audit_records()))
-
-    def test_clone_job_construction_and_decline_scrub_plan_and_error(self):
-        secret = 'donor-job-secret'
-        self.store().save('profile', {'name': 'donor', 'host': 'db2', 'user': 'd'},
-                          password=secret, remember=True)
-        plan = fake_plan('clone')
-        plan['commands'] = ['echo ' + PASSWORD + ' ' + secret]
-        plan['warnings'] = [PASSWORD + ' ' + secret]
-        for failure in (ConnectorError, lc.Refused, None):
-            with self.subTest(failure=failure), mock.patch.object(lc, 'prepare_clone', return_value=plan), \
-                    mock.patch.object(lc, 'clone_job', side_effect=(failure('Failed ' + PASSWORD + ' ' + secret)
-                                                                  if failure else None)) as make:
-                argv = ['clone', '--ssl-mode', 'REQUIRED', '--donor-profile', 'donor', '-p' + PASSWORD, '--json']
-                if failure:
-                    argv += ['--yes', '--confirm-target', plan['target']]
-                code, out, err, unused = self.run_cli(argv, ReplayConnection())
-                self.assertEqual((code, out), (2, ''), err)
-                if not failure:
-                    make.assert_not_called()
-                records = self.store().audit_records()
-                self.assertTrue(records)
-                for password in (PASSWORD, secret):
-                    self.assertNotIn(password, out + err + json.dumps(records))
-                self.assertIn('[redacted]', err)
-
-    def test_clone_progress_rows_redacted_in_cli_json(self):
-        secret = 'donor-json-secret'
-        plan = fake_plan('clone')
-        progress = {'schema_version': 'clone-progress-1.0',
-                    'status': [['Failed', '1', PASSWORD + ' ' + secret]],
-                    'progress': [['FILE COPY', secret, '100', '10']]}
-        def make(donor, recipient, *args, **kwargs):
-            return lc.LifecycleJob('clone', lambda job: {'status': 'completed', 'clone_progress': progress},
-                                   recipient, passwords=(donor['password'],))
-        with mock.patch.object(lc, 'prepare_clone', return_value=plan), \
-                mock.patch.object(lc, 'clone_job', side_effect=make):
-            code, out, err, unused = self.run_cli(['clone', '--donor-host', 'db2', '--donor-password=' + secret,
-                                                  '-p' + PASSWORD, '--yes', '--confirm-target', plan['target'],
-                                                  '--json'], ReplayConnection())
-        self.assertEqual(code, 0, (out, err))
-        self.assertEqual(json.loads(out)['result']['clone_progress']['status'][0][2], '[redacted] [redacted]')
-        for password in (PASSWORD, secret):
-            self.assertNotIn(password, out + err)
-
-    def test_clone_cli_refuses_saved_donor_before_secret_lookup_without_recipient_tls(self):
-        self.store().save('profile', {'name': 'saved-donor', 'host': 'db2', 'user': 'd'},
-                          password='saved-donor-secret', remember=True)
-        for mode in ('DISABLED', 'PREFERRED'):
-            with self.subTest(mode=mode), \
-                    mock.patch.object(WorkspaceStore, 'connection_with_saved_password') as secret:
-                code, out, err, connected = self.run_cli([
-                    'clone', '--donor-profile', 'saved-donor', '--ssl-mode', mode, '--yes'])
-                self.assertEqual(code, 2, (out, err))
-                self.assertIn('recipient', out + err)
-                secret.assert_not_called()
-                connected.assert_not_called()
-
-    def test_clone_cli_saved_donor_tls_cannot_be_downgraded(self):
-        for mode in ('REQUIRED', 'VERIFY_CA', 'VERIFY_IDENTITY'):
-            with self.subTest(mode=mode):
-                self.store().save('profile', {'name': mode, 'host': 'db2', 'user': 'd', 'ssl_mode': mode},
-                                  password='donor-tls-secret', remember=True)
-                with mock.patch.object(WorkspaceStore, 'connection_with_saved_password') as secret:
-                    code, out, err, connected = self.run_cli([
-                        'clone', '--donor-profile', mode, '--donor-ssl-mode', 'DISABLED',
-                        '--no-require-ssl', '--yes'])
-                self.assertEqual(code, 2, (out, err))
-                self.assertIn('donor requires TLS', out + err)
-                secret.assert_not_called()
-                connected.assert_not_called()
-                records = self.store().audit_records()
-                self.assertEqual(records[0]['status'], 'refused')
-                self.assertNotIn('donor-tls-secret', out + err + json.dumps(records))
-
-    def test_clone_cli_preserves_saved_donor_policy_in_plan_and_job(self):
-        profile = self.store().save('profile', {'name': 'donor', 'host': 'db2', 'port': 3308,
-                                    'user': 'd', 'type': 'development', 'read_only': True},
-                                    password='donor-policy-secret', remember=True)
-        plan = fake_plan('clone')
-        with mock.patch.object(lc, 'prepare_clone', return_value=plan) as prepare, \
-                mock.patch.object(lc, 'clone_job', return_value=finished_job('clone')) as make:
-            code, out, err, unused = self.run_cli(['clone', '--donor-profile', 'donor', '--ssl-mode', 'REQUIRED', '--yes',
-                                                  '--confirm-target', plan['target']], ReplayConnection())
-        self.assertEqual(code, 0, (out, err))
-        for options in (prepare.call_args[0][2], make.call_args[0][0]):
-            self.assertEqual(options.get('profile_id'), profile['id'])
-            self.assertEqual(options.get('type'), 'development')
-            self.assertIs(options.get('read_only'), True)
-            self.assertEqual(options['password'], 'donor-policy-secret')
-        self.assertNotIn('donor-policy-secret', out + err)
-
-    def test_root_help_lists_the_commands(self):
-        code, out, unused, unused2 = self.run_cli(['--help'])
-        for name in ('upgrade-check', 'dump ', 'restore ', 'clone '):
-            self.assertIn('\n  ' + name, out)
-
-    def test_review_background_connection_and_input_errors_exit_2(self):
-        # Preflight succeeds; the worker's fresh connection then fails.
-        for exc in (ConnectorError('ERROR 2003: Cannot connect'), ValueError('Invalid input')):
-            conn = ReplayConnection()
-            conn.opens = 0
-            def enter():
-                conn.opens += 1
-                if conn.opens > 1:
+    def test_background_failure_categories_classify_connection_and_input(self):
+        for exc, category in ((ConnectorError('ERROR 2003: Cannot connect'), 'connection'),
+                              (ValueError('Invalid input'), 'input')):
+            with self.subTest(category=category):
+                def work(job):
                     raise exc
-                return conn
-            with mock.patch.object(ReplayConnection, '__enter__', side_effect=enter):
-                code, out, err, unused = self.run_cli(['dump', self.out_dir, '--schema', 'app', '--yes', '--json'], conn)
-            self.assertEqual(code, 2, (out, err))
-            self.assertIn(json.loads(out)['result']['failure_category'], ('input', 'connection'))
-        for status in ('refused', 'cancelled', 'verification_failed'):
-            self.assertEqual(lcli._exit_code({'state': status, 'result': {'status': status}}), 1)
-
-    def test_review_cancel_cli_joins_and_restores_signal_handler(self):
-        job = mock.Mock()
-        job.thread.is_alive.side_effect = [True, False]
-        job.thread.join.side_effect = KeyboardInterrupt
-        job.snapshot.return_value = {'state': 'cancelled'}
-        previous = object()
-        with mock.patch.object(lcli.signal, 'signal', return_value=previous) as signals:
-            self.assertEqual(lcli._run_job(types.SimpleNamespace(quiet=True), job)['state'], 'cancelled')
-        job.close.assert_called_once_with()
-        job.wait.assert_not_called()
-        self.assertEqual(signals.call_args[0], (lcli.signal.SIGINT, previous))
-
-    def test_review_system_table_acknowledgement_and_staging_cli(self):
-        plan = fake_plan()
-        required = 'REPLACE mysql SYSTEM TABLES ON ' + plan['target']
-        plan['required_acknowledgement'] = required
-        plan['checks'].append({'check': 'staging_space', 'status': 'passed',
-                               'reason': 'Private restore snapshot in /chosen requires 4096 bytes.'})
-        with mock.patch.object(lc, 'prepare_restore', return_value=plan) as prepare, \
-                mock.patch.object(lc, 'restore_job', return_value=finished_job('restore')) as make:
-            argv = ['restore', self.out_dir, '--yes', '--confirm-target', plan['target'], '--existing', 'drop']
-            code, out, err, unused = self.run_cli(argv, ReplayConnection())
-            self.assertEqual(code, 2)
-            make.assert_not_called()
-            code, out, err, unused = self.run_cli(argv + ['--acknowledge-system-tables', required,
-                                                         '--staging-directory', '/chosen'], ReplayConnection())
-            self.assertEqual(code, 0, (out, err))
-            self.assertEqual(make.call_args[1]['typed_acknowledgement'], required)
-            self.assertEqual(prepare.call_args[1]['staging_directory'], '/chosen')
-            self.assertIn('/chosen requires 4096 bytes', err)
-            self.assertIn(required, err)
-
-
-    def test_typed_target_exact_and_interrupted_acknowledgement_declined(self):
-        plan = fake_plan()
-        for value in (' 127.0.0.1:3306', '127.0.0.1:3306 '):
-            with self.subTest(value=value), mock.patch.object(lc, 'prepare_restore', return_value=plan), \
-                    mock.patch.object(lc, 'restore_job') as make:
-                code, out, err, _ = self.run_cli(['restore', self.out_dir, '--json'], ReplayConnection(),
-                                                 tty=True, typed=value + '\n')
-                self.assertEqual((code, out), (2, ''), err)
-                self.assertEqual(self.audit()[0][1:], ('declined', 'declined'))
-                make.assert_not_called()
-        plan['required_acknowledgement'] = 'REPLACE SYSTEM TABLES'
-        for exception in (EOFError, KeyboardInterrupt):
-            with self.subTest(exception=exception), mock.patch.object(lc, 'prepare_restore', return_value=plan), \
-                    mock.patch.object(lc, 'restore_job') as make:
-                code, out, err, _ = self.run_cli(['restore', self.out_dir, '--json'], ReplayConnection(),
-                                                 tty=True, typed=exception())
-                self.assertEqual((code, out), (2, ''), err)
-                self.assertEqual(self.audit()[0][1:], ('declined', 'declined'))
-                make.assert_not_called()
-
+                connection = {'host': '127.0.0.1', 'port': 3306, 'user': 'u'}
+                result = lc.LifecycleJob('dump', work, connection).run()
+                self.assertEqual(result['state'], 'failed')
+                self.assertEqual(result['result']['failure_category'], category)
 
 class Endpoints(Isolated):
     def setUp(self):
@@ -652,6 +180,35 @@ class Endpoints(Isolated):
         self.assertEqual([(r['status'], r['outcome']) for r in records], [('refused', 'target_mismatch')])
         self.assertEqual(records[0]['target'], payload['plan']['server']['identity'])
         self.assertNotIn('Partial', json.dumps(records))
+
+    def test_not_ready_plan_is_refused_before_anything_is_sent(self):
+        plan = fake_plan(ready=False)
+        # The job re-plans in its own thread: the doubles stay until cleanup.
+        for patcher in (mock.patch.object(lc, '_connect', return_value=ReplayConnection()),
+                        mock.patch.object(lc, 'read_server', return_value=plan['server']),
+                        mock.patch.object(lc, 'prepare_restore', return_value=dict(plan))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        started = self.call('/api/lifecycle/start', {'operation': 'restore', 'plan': plan,
+                                                     'connection': self.connection, 'confirmed': True,
+                                                     'typed_target': plan['target']})
+        job = self.workspace.lifecycle.get(started['id'])
+        job.wait(5)
+        snapshot = job.snapshot()
+        self.assertEqual(snapshot['state'], 'refused')
+        self.assertIn('Preflight has failed checks', snapshot['error'])
+        records = self.workspace.store.audit_records()
+        self.assertTrue(any(r['status'] == 'refused' for r in records))
+        self.assertNotIn(PASSWORD, json.dumps(records))
+
+    def test_prepare_dump_refuses_an_existing_nonempty_directory(self):
+        directory = os.path.join(os.path.realpath(self.tmp.name), 'occupied')
+        os.mkdir(directory)
+        open(os.path.join(directory, 'keep'), 'w').close()
+        with mock.patch.object(lc, '_connect', return_value=ReplayConnection()):
+            with self.assertRaisesRegex(lc.Refused, 'refusing to overwrite'):
+                self.call('/api/lifecycle/prepare', {'operation': 'dump', 'directory': directory,
+                                                     'connection': self.connection})
 
     def test_start_status_and_cancel(self):
         with mock.patch.object(lc, 'restore_job', return_value=finished_job('restore')) as make:
