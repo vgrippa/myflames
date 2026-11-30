@@ -16,6 +16,7 @@ import unittest
 
 from myflames import dbops, editor_session as ed
 import test_editor_session as _harness  # its harness only; importing the class would rerun its tests
+import test_alter_algorithm as _alter  # its fake session only
 
 HIDDEN = "SELECT '中\\'; DROP TABLE important; -- '"
 ENGINES = (("mysql", "8.4.6"), ("mariadb", "11.4.5"))
@@ -34,7 +35,8 @@ class ClassificationTests(unittest.TestCase):
                     "SET NAMES utf8mb4 COLLATE latin1_bin", "SET NAMES 'utf8mb4' COLLATE 'latin1_bin'",
                     "SET NAMES utf8mb4, character_set_client = gbk", "SET NAMES 'utf8mb4', @x = 'gbk'",
                     "SET NAMES 'utf8mb4_bin'", "SET character_set_client = 'utf8_x'",
-                    "SET NAMES 'utf8mb4_bin' COLLATE 'utf8mb4'"):
+                    "SET NAMES 'utf8mb4_bin' COLLATE 'utf8mb4'",
+                    "SET NAMES 'utf8mb4' COLLATE latin1_bin, character_set_results = 'utf8'"):
             for engine, version in ENGINES:
                 with self.subTest(sql=sql, engine=engine):
                     verdict = dbops.classify(sql, backslash_escapes=True, engine=engine, server_version=version)
@@ -90,6 +92,27 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(ed._unit_guarded(read_text, False))
         self.assertTrue(ed._unit_guarded(read_text, True))
         self.assertFalse(ed._unit_guarded({"send": "SELECT 1", "kind": "read", "category": "read"}, True))
+
+
+class AlterReviewTests(unittest.TestCase):
+    def test_review_sends_no_non_ascii_default_database_name_outside_utf8(self):
+        # Gate R2: an ASCII ALTER in a gbk tab whose default database has a
+        # non-ASCII name; the review's helpers would carry that name.
+        answers = [("SELECT DATABASE(), @@performance_schema", [["\u4e2d", "1"]])]
+        session = _alter._FakeSession("mysql", "8.4.11", answers)
+        session.client_charset = "gbk"
+        plan = ed._plan_run({"sql": "ALTER TABLE t1 ADD COLUMN c INT"}, None)
+        with self.assertRaises(ed.EditorError) as caught:
+            ed._alter_review(plan, session)
+        self.assertIn("client character set is gbk", str(caught.exception))
+        self.assertFalse(any("SHOW CREATE TABLE" in sql or "\u4e2d" in sql for sql in session.sent), session.sent)
+
+    def test_review_of_an_ascii_alter_in_an_ascii_database_still_runs_outside_utf8(self):
+        answers = [("SELECT DATABASE(), @@performance_schema", [["app", "1"]])]
+        session = _alter._FakeSession("mysql", "8.4.11", answers)
+        session.client_charset = "gbk"
+        plan = ed._plan_run({"sql": "ALTER TABLE t1 ADD COLUMN c INT"}, None)
+        self.assertIn("warnings", ed._alter_review(plan, session))
 
 
 class CharsetProcessTests(unittest.TestCase):
@@ -154,6 +177,32 @@ class CharsetProcessTests(unittest.TestCase):
                         # A CALL is already refused by the sql_mode rule.
                         self.assertIn("several statements in one request", result["message"])
                     self.assertFalse(any("DROP TABLE important" in p[2] for p in self.packets()[before:]))
+
+    def test_a_routine_followed_by_a_statement_with_text_is_refused(self):
+        self.assertEqual(self.run_sql("SELECT 1")["status"], "complete")
+        script = ("DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END; SELECT '\u4e2d' //\n"
+                  "DELIMITER ;\n")
+        result = self.call("/api/editor/run", sql=script)
+        self.assertEqual(result["status"], "invalid", result)
+
+    def test_a_failed_readback_keeps_the_next_lone_text_checked(self):
+        # Gate R1: when the end-of-run readback fails, the set may have
+        # changed (a read through a view can do it), so the next lone
+        # non-ASCII read carries the server-side check.
+        self.assertEqual(self.run_sql("SELECT 1")["status"], "complete")
+        session = self.registry.get("tab1")
+        real = session.refresh_state
+        session.refresh_state = lambda guard=None: False
+        try:
+            self.assertEqual(self.run_sql("SELECT 2")["status"], "complete")
+        finally:
+            session.refresh_state = real
+        self.assertTrue(session.client_charset_stale)
+        before = len(self.packets())
+        self.assertEqual(self.run_sql("SELECT '\u4e2d' AS t")["status"], "complete")
+        sent = [p[2] for p in self.packets()[before:] if "\u4e2d" in p[2]]
+        self.assertTrue(sent and all("@@SESSION.character_set_client" in p for p in sent), sent)
+        self.assertFalse(session.client_charset_stale)
 
     def test_a_routine_definition_with_text_stays_allowed(self):
         self.assertEqual(self.run_sql("SELECT 1")["status"], "complete")

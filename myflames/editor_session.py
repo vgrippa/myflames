@@ -2391,6 +2391,15 @@ class EditorSession(EditorInsights):
             raise ValueError("Invalid editor target guard")
         return [guard[0][:-len(suffix)] + " OR " + missing + suffix]
 
+    def _session_guard_available(self):
+        """Whether _write_session_guard can bind a packet (no I/O). A tab
+        without one (identity unavailable) runs as before, reads only."""
+        try:
+            self._write_session_guard()
+        except ValueError:
+            return False
+        return True
+
     def _write_session_guard(self):
         """Bind writes to the recorded server and backend session together.
 
@@ -2653,6 +2662,9 @@ class EditorSession(EditorInsights):
             # existing work on a backend chosen by a router.
             if not self.refresh_state(guard=plan_guard):
                 raise EditorError(self.end_message or "Could not read the session state.", "session_ended")
+            charset_problem = _client_charset_problem(self.client_charset, [{"send": statement}])
+            if charset_problem:
+                raise EditorError(charset_problem, "invalid_statement")
             if self.engine == "mysql" and (self.in_transaction is not False or self.autocommit is not True):
                 raise EditorError("Commit or roll back the tab's transaction and enable autocommit before "
                                   "planning. The transaction must be known to be closed; nothing was sent.",
@@ -2694,6 +2706,10 @@ class EditorSession(EditorInsights):
                 timer.daemon = True
                 timer.start()
             units[0]["status"] = "running"
+            # The statement runs (ANALYZE) or plans through views; nothing
+            # reads the state after it, so the next run's non-ASCII text is
+            # checked by the server until a readback clears this.
+            self.client_charset_stale = True
             step = self._send("user", statement, unit=0, limit=1, results=1, guard=plan_guard, delimiter=unit_delimiter)
             if step is None:
                 raise EditorError("Plan cancelled before it started.", "stopped")
@@ -2775,7 +2791,8 @@ class EditorSession(EditorInsights):
                 # stored function, so a later unit of the same run is checked
                 # by the server as well. A routed tab has no session guard to
                 # carry the check; it allows reads only.
-                later_units = len(run.units) > 1 and not self._routed_startup
+                later_units = (len(run.units) > 1 and not self._routed_startup and
+                               self._session_guard_available())
                 run.charset_guard = self.client_charset_stale or may_change_charset or later_units
             if charset_problem:
                 raise EditorError(charset_problem, "invalid_statement")
@@ -2966,10 +2983,11 @@ class EditorSession(EditorInsights):
                 if setup is not None:
                     setup["status"] = "running"
                 guarded = _unit_guarded(unit, run.charset_guard)
-                if unit.get("kind") != "read":
-                    # Until refresh_state reads it again, the client
-                    # character set may differ from the one last read.
-                    self.client_charset_stale = True
+                # Until refresh_state reads it again, the client character
+                # set may differ from the one last read: a read can change it
+                # through a view that calls a function. The end-of-run
+                # readback clears this, so a lone read stays killable.
+                self.client_charset_stale = True
                 kill_ok = run.kind == "run" and not guarded and unit.get("single", True)
                 step = self._send(run.kind == "run" and "user" or "action", unit["send"], unit=unit["index"],
                                   limit=run.limit, kill_ok=kill_ok,
@@ -4869,13 +4887,13 @@ def _alter_review(plan, session):
     """
     from . import locks
     unit = _alter_unit(plan)
-    # The review's helper carries the table name from the editor text, so it
-    # is refused like the run itself while the client set is not UTF-8.
-    if session.client_charset_stale:
-        session.refresh_state()
-    problem = _client_charset_problem(None if session.client_charset_stale else session.client_charset, [unit])
-    if problem:
-        raise EditorError(problem, "invalid_statement")
+
+    def charset_problem(text):
+        # The review's helpers carry the table name from the editor text and
+        # the default database name, so they are refused like a run while
+        # the client set is not UTF-8 (or not known).
+        known = None if session.client_charset_stale else session.client_charset
+        return _client_charset_problem(known, [{"send": text}])
     match = _ALTER_TABLE.match(unit["code"])
     names = [restore_idents(n, unit["idents"]) for n in match.groups() if n is not None]
 
@@ -4889,9 +4907,19 @@ def _alter_review(plan, session):
     if not session._acquire_run_lock():
         raise EditorError("A statement is already running in this tab. Wait for it or press Stop.", "busy")
     try:
+        # Under the run lock, so another run cannot change the set between
+        # this read and the helpers below.
+        if session.client_charset_stale:
+            session.refresh_state()
+        problem = charset_problem(unit["send"])
+        if problem:
+            raise EditorError(problem, "invalid_statement")
         reader = Reader()
         facts = reader.query_lock_rows(TAG + "SELECT DATABASE(), @@performance_schema")
         schema = names[0] if len(names) == 2 else (facts[0][0] if facts and facts[0] else None)
+        problem = charset_problem(schema) if isinstance(schema, str) else None
+        if problem:
+            raise EditorError(problem, "invalid_statement")
         ps_on = bool(facts and len(facts[0]) > 1 and str(facts[0][1]).upper() in ("1", "ON"))
         review = locks.alter_table_preflight(reader, schema, names[-1], session.engine,
                                              session.server_version, ps_on)

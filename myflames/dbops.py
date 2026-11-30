@@ -1740,7 +1740,9 @@ def _utf8_client_charset(value, idents, collate=False):
         if not all(s.lower() in UTF8_CLIENT_CHARSETS for s in strings):
             return False
         charset = strings[0] if m.group(1) == "''" else _name(m.group(1), idents)
-        collation = None
+        # A quoted COLLATE value is an exact set name here, never a
+        # collation; a bare one is still checked below.
+        collation = _name(m.group(2), idents) if collate and m.group(2) and m.group(2) != "''" else None
     else:
         charset = _name(m.group(1), idents)
         collation = _name(m.group(2), idents) if collate and m.group(2) else None

@@ -79,8 +79,11 @@ class EditorDdlGateTests(unittest.TestCase):
         try:
             plan = ed._plan_run({"sql": "DELIMITER //\n" + sql + "//"}, session)
         except ed.EditorError as exc:
-            # Refused while planning (for example several statements in one
-            # request with non-ASCII text): nothing can be sent either.
+            # Refused while planning because the request holds several
+            # statements and non-ASCII text: nothing can be sent either. Any
+            # other planning error is a regression of this gate.
+            if "several statements in one request" not in str(exc):
+                raise
             return {"action": "refuse", "planning_error": str(exc)}
         return ed._decision(plan, {"type": "production", "read_only": False}, session)
 
