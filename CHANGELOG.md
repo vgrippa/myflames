@@ -18,6 +18,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Security fixes
 
+- Query editor: changing the client character set to one outside UTF-8 (for example `SET NAMES gbk`) could make the server read a later statement differently from what myflames checked, so a statement hidden inside text could run without the Production confirmation or past a Read-only connection. Such a change now needs confirmation like other session changes, a tab whose character set is not UTF-8 refuses text with non-ASCII characters until you run `SET NAMES utf8mb4`, and text sent after such a change in the same run is checked by the server first. `SET NAMES utf8mb4` and the other UTF-8 forms run without confirmation as before.
 - The workspace page sends a content security policy that blocks embedded plugins, a changed base address, framing by other pages and form posts to other sites.
 - Windows: downloaded updates and the tools myflames downloads (such as MySQL Shell) now live in the machine-local profile (`%LOCALAPPDATA%`) instead of the roaming one, which can be a network share other people can write to. A staged update left in the old folder is deleted at startup without being opened. MySQL Shell is downloaded again the first time you need it; you can delete the old copy in `%APPDATA%\myflames-desktop\tools`.
 - An update you download yourself is now marked as coming from the internet, so Windows (SmartScreen) and macOS (Gatekeeper) apply their usual checks when you open it.

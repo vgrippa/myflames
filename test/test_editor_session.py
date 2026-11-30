@@ -97,6 +97,9 @@ def packet_client(source):
             expected_mode = re.search(r"FIND_IN_SET\('NO_BACKSLASH_ESCAPES', @@SESSION.sql_mode\) > 0\) <=> ([01])", guard)
             no_backslash = "NO_BACKSLASH_ESCAPES" in self.route_sql_mode.upper().split(",")
             mismatch = mismatch or bool(expected_mode and int(expected_mode.group(1)) != int(no_backslash))
+            # The UTF-8 client character set check of a non-ASCII packet.
+            mismatch = mismatch or ("@@SESSION.character_set_client" in guard and
+                                    self.client_charset not in ("utf8mb4", "utf8mb3", "utf8"))
             if mismatch:
                 self.error(line, 1242, "21000", "Subquery returns more than 1 row")
                 return

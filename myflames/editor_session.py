@@ -2960,7 +2960,11 @@ class EditorSession(EditorInsights):
                     # errors, but must never authorize a later packet here.
                     run.guard_failure = dict(failure, statement_index=unit["index"])
                     attempted = any(u.get("status") in ("ok", "error", "stopped") for u in run.units)
-                    run.message = (("The server session changed. " +
+                    # One guard error covers every bound fact; a non-ASCII
+                    # packet also checked the UTF-8 client character set.
+                    changed = ("The server session changed, or its client character set is no longer UTF-8. "
+                               if guarded and _non_ascii(unit["send"]) else "The server session changed. ")
+                    run.message = ((changed +
                                     ("Earlier statements were sent; this statement and later statements were not sent."
                                      if attempted else "No requested statements were sent."))
                                    if failure["outcome"] == "identity_mismatch" else failure["message"])
