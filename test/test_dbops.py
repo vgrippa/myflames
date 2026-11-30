@@ -6476,6 +6476,9 @@ class TestEndpoints(TempHome):
             ui.api_response('/api/profiles/save', {'value': {'host': 'db', 'type': 'qa'}}, self.workspace())
 
 
+# ---- the audit trail ----------------------------------------------------------------------
+
+
 class TestAuditSafetyRegressions(TempHome):
     def test_declined_refused_and_unknown_are_once_only_and_redacted(self):
         secret = 'audit-regression-secret'
