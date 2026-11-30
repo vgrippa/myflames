@@ -45,4 +45,5 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Packaging notes
 
+- Windows build: the Visual C++ runtime DLLs bundled with the MySQL client are copied only when Windows reports a valid Authenticode signature from Microsoft Corporation; any other DLL stops the build and names the file.
 - Releases are built with hash-pinned Python build tools, and the Windows installer attached to a release must be the one CI built and tested for the release commit.

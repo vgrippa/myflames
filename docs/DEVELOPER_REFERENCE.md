@@ -316,7 +316,10 @@ Windows, the Visual C++ runtime folder (DLL names must be plain file names;
 output paths never come from the archive and must stay inside the output
 folder; the runtime is found with
 `vswhere` in `VC\Redist\MSVC\<version>\x64\Microsoft.VC*.CRT`, or `--vc-runtime`),
-and writes `apps/desktop/build/mysql-client`. `package:mac`,
+and on Windows each runtime DLL is bundled only when `Get-AuthenticodeSignature`
+reports status Valid with signer organization Microsoft Corporation (a DLL that
+fails stops the build naming the file and the status; on other hosts the check
+cannot run and the DLLs are bundled unchecked), and writes `apps/desktop/build/mysql-client`. `package:mac`,
 `package-mac-release.sh` and the Windows workflow (archive cached by its SHA-256)
 run it before electron-builder; `release-mac.sh` points the cache at
 `MYFLAMES_MYSQL_CLIENT_CACHE` (default `~/.cache/myflames/mysql-client-cache`),
