@@ -56,7 +56,8 @@ class TestWorkspaceRefusalDrain(unittest.TestCase):
                     self.assertTrue(entered.wait(1), 'refused socket did not enter its drain')
                     self.assertEqual(request.method_calls[:3], [
                         mock.call.settimeout(0),
-                        mock.call.sendall(b'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'),
+                        mock.call.sendall(b'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n'
+                                          b'Cross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n'),
                         mock.call.shutdown(socket.SHUT_WR)])
                 close.assert_not_called()
                 self.assertEqual(spawn.call_count, server.MAX_REFUSAL_DRAINS)

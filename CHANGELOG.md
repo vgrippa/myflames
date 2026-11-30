@@ -18,6 +18,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Security fixes
 
+- Local server: a request for a bundled file is served only when its name is a plain file name inside the app's assets folder, so on Windows a name such as `D:secret.json` can no longer read a file from another drive. Every answer, error pages included, now carries headers that stop other web pages from loading the app's files or framing them, requests that a browser marks as coming from another site are refused, and answers no longer name the Python version.
 - Locks: the XA COMMIT and XA ROLLBACK commands offered for a prepared XA transaction are no longer shown when the transaction id holds a backslash, because on a session with `NO_BACKSLASH_ESCAPES` the pasted command could read as two statements. Cluster: the new primary's server UUID is checked again where the switchover statement is built.
 - Printing a table report now uses a frame where scripts cannot run, and previews of report and comparison pages keep their content security policy when the page has no head section or has a header element, so external images and form submissions stay blocked.
 - Desktop: every page the app creates, not only the workspace window, now follows the same navigation, redirect and window-opening rules, and WebRTC and WebTransport, which the app's local request filter cannot see, are turned off.

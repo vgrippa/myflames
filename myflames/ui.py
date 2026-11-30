@@ -39,6 +39,41 @@ VIEWS = ("flamegraph", "diagram", "tree", "bargraph", "workbench")
 # the stricter policy planned for the next release.
 CONTENT_SECURITY_POLICY = "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 
+#: Bundled asset names only: drive-qualified names (D:x.js), alternate data
+#: streams (app.js:s.js) and device names (CON.js) never reach the filesystem.
+_ASSET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_ASSET_TYPES = {".js": "text/javascript", ".css": "text/css", ".json": "application/json",
+                ".jpeg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml",
+                ".woff2": "font/woff2"}
+#: Windows opens these device names with any extension, from any folder.
+_WINDOWS_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"}
+                                  | {"COM%d" % number for number in range(1, 10)}
+                                  | {"LPT%d" % number for number in range(1, 10)})
+
+
+def _asset_candidate(name):
+    """The bundled asset *name* resolves to, or None.
+
+    Request text is never joined into a path unchecked: on Windows pathlib
+    drops the base when a segment names a drive, so /assets/D:secret.json
+    would serve D:secret.json without authentication. Only plain names,
+    never device names, that resolve to a real file directly inside the
+    assets folder are served.
+    """
+    if not name or not _ASSET_NAME.fullmatch(name):
+        return None
+    if name.split(".", 1)[0].upper() in _WINDOWS_DEVICE_NAMES:
+        return None
+    asset_dir = ASSET_DIR / "assets"
+    candidate = asset_dir / name
+    try:
+        resolved, folder = candidate.resolve(), asset_dir.resolve()
+    except OSError:
+        return None
+    if resolved.parent != folder or resolved.suffix not in _ASSET_TYPES or not resolved.is_file():
+        return None
+    return resolved
+
 
 def _operators(root):
     """UI projection of canonical parsed nodes; sidecar schema stays unchanged."""
@@ -3733,7 +3768,8 @@ class WorkspaceServer(ThreadingHTTPServer):
             # This runs on the accept loop. Even sending the small response
             # must not wait for a client that is not reading its socket.
             request.settimeout(0)
-            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n"
+                            b"Cross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n")
             request.shutdown(socket.SHUT_WR)
         except OSError:
             self.shutdown_request(request)
@@ -4048,6 +4084,30 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         # Plan text, filenames, and tokens must not end up in access logs.
         pass
 
+    def send_response(self, code, message=None):
+        # Never the stdlib Server banner naming the Python runtime.
+        self.log_request(code)
+        self.send_response_only(code, message)
+        self.send_header("Date", self.date_time_string())
+
+    def end_headers(self):
+        # Security headers on every answer, including the stdlib error pages
+        # (400, 414, 431, 501) that never pass through _send.
+        buffered = getattr(self, "_headers_buffer", [])
+        present = {line.split(b":", 1)[0].strip().lower() for line in buffered}
+        if any(line.lower().startswith(b"content-type: text/html") for line in buffered) and \
+                b"content-security-policy" not in present:
+            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        for key, name, value in (
+                (b"cache-control", "Cache-Control", "no-store"),
+                (b"x-content-type-options", "X-Content-Type-Options", "nosniff"),
+                (b"x-frame-options", "X-Frame-Options", "DENY"),
+                (b"referrer-policy", "Referrer-Policy", "no-referrer"),
+                (b"cross-origin-resource-policy", "Cross-Origin-Resource-Policy", "same-origin")):
+            if key not in present:
+                self.send_header(name, value)
+        super().end_headers()
+
     def _send(self, status, body, content_type="application/json; charset=utf-8", cookie=None):
         if isinstance(body, dict):
             body = json.dumps(body, allow_nan=False).encode("utf-8")
@@ -4081,6 +4141,14 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._local_request():
             return
+        # Fetch metadata hardens the unauthenticated static answers: a web
+        # page on another origin (or the same host on another port) must not
+        # learn this server exists by loading one of them. Requests without
+        # Sec-Fetch-Site (the desktop shell may not send it) keep working.
+        headers = getattr(self, "headers", None) or {}
+        if headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
+            self._send(403, {"error": "Cross-site requests are not allowed."})
+            return
         path = urlsplit(self.path).path
         if path == "/":
             try:
@@ -4106,14 +4174,13 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             index = index.replace('<div id="root"></div>', '<div id="root">' + _LAUNCH_REFUSAL_HTML + '</div>')
             self._send(200, index, "text/html; charset=utf-8")
             return
-        # Only flat bundled assets are exposed, never arbitrary local files.
+        # Only exact members of the bundled assets folder are exposed, never
+        # request text joined into a path (_asset_candidate).
         name = path[len("/assets/"):] if path.startswith("/assets/") else ""
-        if name and "/" not in name and "\\" not in name and name not in (".", ".."):
-            asset = ASSET_DIR / "assets" / name
-            types = {".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".jpeg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml", ".woff2": "font/woff2"}
-            if asset.is_file() and asset.suffix in types:
-                self._send(200, asset.read_bytes(), types[asset.suffix] + "; charset=utf-8")
-                return
+        asset = _asset_candidate(name)
+        if asset is not None:
+            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8")
+            return
         self._send(404, {"error": "Not found."})
 
     def _read_body(self, size):

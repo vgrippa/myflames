@@ -767,6 +767,94 @@ class TestWorkspaceAPI(unittest.TestCase):
         self.assertEqual(icon, (ASSET_DIR / 'assets' / 'myflames-logo.png').read_bytes())
         self.assertEqual(headers['Content-Type'].split(';')[0], 'image/png')
 
+    def test_asset_names_stay_inside_the_assets_folder(self):
+        # Drive-qualified names, alternate data streams and device names are
+        # refused before any filesystem lookup, on every OS (SA1-2).
+        calls = []
+        is_file, read_bytes = Path.is_file, Path.read_bytes
+
+        def recorded_is_file(path):
+            calls.append(path)
+            return is_file(path)
+
+        def recorded_read_bytes(path):
+            calls.append(path)
+            return read_bytes(path)
+
+        folder = (ASSET_DIR / 'assets').resolve()
+        with patch.object(Path, 'is_file', recorded_is_file), \
+                patch.object(Path, 'read_bytes', recorded_read_bytes):
+            for name in ('D:x.js', 'C:x.js', 'app.js:s.js', 'CON.js'):
+                with self.subTest(name=name):
+                    status, body, headers = self.request('/assets/' + name, method='GET')
+                    self.assertEqual(status, 404)
+                    self.assertEqual(headers['Cross-Origin-Resource-Policy'], 'same-origin')
+        for touched in calls:
+            resolved = Path(touched).resolve()
+            self.assertTrue(resolved == folder or folder in resolved.parents,
+                            'asset lookup touched %s outside %s' % (resolved, folder))
+
+    def test_every_answer_carries_resource_policy_without_a_server_banner(self):
+        fixtures = Path(__file__).parent / 'fixtures' / 'workspace'
+        with patch('myflames.ui.ASSET_DIR', fixtures):
+            checks = (
+                (200, self.request('/', method='GET')),
+                (404, self.request('/assets/missing.js', method='GET')),
+                (403, self.request('/', method='GET', headers={'Host': 'evil.example'})),
+            )
+        for expected, (status, unused, headers) in checks:
+            self.assertEqual(status, expected)
+            self.assertEqual(headers['Cross-Origin-Resource-Policy'], 'same-origin')
+            self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+            self.assertEqual(headers['X-Frame-Options'], 'DENY')
+            self.assertEqual(headers['Cache-Control'], 'no-store')
+            self.assertNotIn('Server', headers)
+        # The HTML page keeps its policy; non-HTML answers never grow one.
+        with patch('myflames.ui.ASSET_DIR', fixtures):
+            self.assertEqual(self.request('/', method='GET')[2]['Content-Security-Policy'],
+                             'object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'; form-action \'none\'')
+            self.assertIsNone(self.request('/assets/missing.js', method='GET')[2].get('Content-Security-Policy'))
+
+    def test_stdlib_error_answers_carry_security_headers(self):
+        # A request line beyond the stdlib limit is refused by send_error,
+        # which bypasses _send; it still gets the security headers (H-a).
+        connection = socket.create_connection(self.server.server_address, timeout=5)
+        try:
+            connection.sendall(b'GET /' + b'x' * 70000 + b' HTTP/1.1\r\nHost: x\r\n\r\n')
+            raw = connection.recv(65536)
+        finally:
+            connection.close()
+        lines = raw.split(b'\r\n\r\n', 1)[0].decode('latin-1').split('\r\n')
+        self.assertEqual(lines[0].split()[1], '414')
+        headers = dict(line.split(': ', 1) for line in lines[1:] if ': ' in line)
+        self.assertEqual(headers['Cross-Origin-Resource-Policy'], 'same-origin')
+        self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+        self.assertEqual(headers['X-Frame-Options'], 'DENY')
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertNotIn('Server', headers)
+
+    def test_sec_fetch_site_refuses_cross_site_gets(self):
+        # A web page on another origin must learn nothing (SA1-3). The
+        # desktop shell's own loads are same-origin and keep working.
+        fixtures = Path(__file__).parent / 'fixtures' / 'workspace'
+        with patch('myflames.ui.ASSET_DIR', fixtures):
+            for site in ('same-origin', 'none'):
+                with self.subTest(site=site):
+                    status, unused, headers = self.request('/', method='GET',
+                                                           headers={'Sec-Fetch-Site': site})
+                    self.assertEqual(status, 200)
+                    self.assertEqual(headers['Cross-Origin-Resource-Policy'], 'same-origin')
+            for site in ('cross-site', 'same-site'):
+                for path in ('/', '/assets/missing.js'):
+                    with self.subTest(site=site, path=path):
+                        status, body, headers = self.request(path, method='GET',
+                                                             headers={'Sec-Fetch-Site': site})
+                        self.assertEqual(status, 403)
+                        self.assertEqual(body, {'error': 'Cross-site requests are not allowed.'})
+                        self.assertEqual(headers['Cross-Origin-Resource-Policy'], 'same-origin')
+            # Without the header (older shells, direct fetches) nothing changes.
+            self.assertEqual(self.request('/', method='GET')[0], 200)
+
     def test_direct_workspace_routes_require_workspace_context(self):
         with self.assertRaisesRegex(ValueError, 'running workspace'):
             api_response('/api/investigations/list', {})
