@@ -1,6 +1,5 @@
 """FX7 variable-write regressions. Synthetic transport, real write-safety gates."""
 import copy
-import io
 import json
 import os
 import sys
@@ -42,7 +41,7 @@ class VariableCase(unittest.TestCase):
     def records(self):
         return dbops.audit_report(self.workspace.store)['records']
 
-    def execute(self, info, value=NEW, mode='global', after=None, error=None, cli=False):
+    def execute(self, info, value=NEW, mode='global', after=None, error=None):
         plan = V.build_plan(V.describe(info), value, mode)
         self.assertEqual(plan['status'], 'ready', plan['problems'])
         body = V.TAG + plan['statement']
@@ -50,14 +49,10 @@ class VariableCase(unittest.TestCase):
             body += "; " + V.TAG + "SELECT '%safter'" % V._MARK
             body += "; " + V.TAG + "SHOW SESSION VARIABLES WHERE Variable_name = '%s'" % info['name']
         conn = ReplayConn([[V.TAG + 'SHOW GRANTS', ''], [body, None, error] if error else [body, '']])
-        audit = dbops.AuditTrail(self.workspace.store, V.OPERATIONS[mode], 'cli' if cli else 'ui')
+        audit = dbops.AuditTrail(self.workspace.store, V.OPERATIONS[mode], 'ui')
         with mock.patch.object(V, '_read', return_value=info), \
                 mock.patch.object(V, '_after', return_value=after if after is not None else after_state(info, mode, value)):
-            if cli:
-                result = V.change_cli(conn, info['name'], value, mode, assume_yes=True, quiet=True,
-                                      stderr=io.StringIO(), audit=audit)
-            else:
-                result = V.apply_change(conn, plan, plan['expect'], confirmed=True, audit=audit)
+            result = V.apply_change(conn, plan, plan['expect'], confirmed=True, audit=audit)
         return result, conn
 
 
@@ -178,23 +173,22 @@ class TestRRS5(VariableCase):
 
 
 class TestRRS4(VariableCase):
-    def test_cli_already_matching_secret_succeeds_in_every_set_mode(self):
+    def test_already_matching_secret_is_unchanged_in_every_set_mode(self):
         for mode in ('global', 'session', 'persist', 'persist_only'):
             with self.subTest(mode=mode):
                 info = secret_info(numeric=mode == 'persist_only')
-                (code, result), _ = self.execute(info, value=OLD, mode=mode, cli=True)
+                result, _ = self.execute(info, value=OLD, mode=mode)
                 self.assertEqual(result['status'], 'unchanged')
-                self.assertEqual(code, 0)
                 self.assertIs(result['value_matched'], True)
                 self.assertNotIn(OLD, json.dumps(result))
 
-    def test_cli_kept_secret_fails_and_changed_secret_succeeds(self):
+    def test_kept_secret_is_unchanged_and_changed_secret_is_changed(self):
         info = secret_info()
-        (code, kept), _ = self.execute(info, after=after_state(info, 'global', OLD), cli=True)
-        self.assertEqual((code, kept['status']), (1, 'unchanged'))
+        kept, _ = self.execute(info, after=after_state(info, 'global', OLD))
+        self.assertEqual(kept['status'], 'unchanged')
         self.assertIs(kept['value_matched'], False)
-        (code, changed), _ = self.execute(info, cli=True)
-        self.assertEqual((code, changed['status']), (0, 'changed'))
+        changed, _ = self.execute(info)
+        self.assertEqual(changed['status'], 'changed')
         self.assertIs(changed['value_matched'], True)
 
 

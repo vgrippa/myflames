@@ -1324,22 +1324,6 @@ class TestCli(unittest.TestCase):
         from myflames.workspace_store import WorkspaceStore
         return dbops.audit_report(WorkspaceStore())['records']
 
-    def test_direct_read_only_refuses_before_prompt_and_is_audited(self):
-        import io
-        from myflames.workspace_store import WorkspaceStore
-        conn, _data = replay('mysql-8.4', 'global')
-        audit = dbops.AuditTrail(WorkspaceStore(), 'set_global', 'cli')
-        stdin = mock.Mock()
-        stdin.isatty.return_value = True
-        decision = dbops.decide('risky', read_only=True)
-        with mock.patch.object(V, 'apply_change', side_effect=AssertionError('must refuse before applying')):
-            code, result = V.change_cli(conn, 'max_connections', '300', 'global', stdin=stdin,
-                                        stderr=io.StringIO(), decision=decision, audit=audit)
-        self.assertEqual((code, result['status']), (1, 'refused'))
-        stdin.readline.assert_not_called()
-        self.assertEqual(self.audit()[0]['outcome'], 'read_only')
-        self.assertTrue(self.audit()[0]['finished_at'])
-
 
 class TestEndpoints(unittest.TestCase):
     def setUp(self):

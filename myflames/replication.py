@@ -142,8 +142,8 @@ from .connection_groups import ProfileReadError, grouped_read, probe_note, recor
 from .connector import ConnectorError, terminal_text
 from .perf_common import Reader, _duration_text, _version_tuple, denied, now, preflight, reason
 from .reviewed_writes import same_reviewed_value
-from .server_info import identity_from_version, product_identity, product_name, server_label
-from .topology_links import _host_key, _norm_host, is_loopback as _is_loopback
+from .server_info import identity_from_version, product_identity, server_label
+from .topology_links import _host_key, is_loopback as _is_loopback
 
 SCHEMA_VERSION = "replication-1.0"
 SKIP_SCHEMA_VERSION = "replication-skip-1.0"
@@ -3607,27 +3607,4 @@ def source_version_text(value):
         product = value.get("product") if value.get("flavor") == "percona" else None
         return "Source version: %s%s (%s)" % (product + " " if product else "", value["version"], how)
     return " ".join(part for part in ("Source version: unknown.", value.get("reason"), value.get("hint")) if part)
-
-
-def describe_plan(plan, label="channel"):
-    """The confirmation text for one skip: target, error, statements, drift."""
-    lines = ["Skip one failed transaction on %s %r (%s %s)." % (label, plan["channel"], plan["engine"],
-                                                               plan.get("server_version") or "?"),
-             "  Error %s: %s" % (plan["error"]["errno"], plan["error"]["message"] or "?")]
-    skip = plan["skip"]
-    if skip.get("gtid"):
-        lines.append("  Transaction: %s" % skip["gtid"])
-    if skip.get("exec_file"):
-        lines.append("  Applied up to: %s:%s%s" % (skip["exec_file"], skip.get("exec_pos"),
-                                                    ", failed transaction ends at %s" % skip["end_log_pos"]
-                                                    if skip.get("end_log_pos") else ""))
-    if skip.get("table"):
-        lines.append("  Table: %s" % skip["table"])
-    lines.append("  Statements (one client session):")
-    lines.extend("    %s;" % s for s in plan["statements"])
-    lines.append("  Privileges: %s" % plan["privileges"])
-    for note in plan["notes"]:
-        lines.append("  Note: %s" % note)
-    lines.append("  Warning: %s" % DRIFT_WARNING)
-    return terminal_text("\n".join(lines))
 

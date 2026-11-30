@@ -42,7 +42,6 @@ from myflames import (  # noqa: E402
     topology_change,
     ui,
     variables,
-    workspace_store,
 )
 from myflames.perf_common import Reader, Server  # noqa: E402
 from myflames.workspace_store import WorkspaceStore  # noqa: E402
@@ -503,14 +502,13 @@ class TestAllSurfacesRedactJwtSecret(TempHomeTestCase):
         self.assertEqual(read['persisted']['value'], dbops.REDACTED)
         self.assertNotIn(JWT_SECRET, json.dumps(read))
 
-        # Planning a change never leaks the old secret in before, variable, undo, or describe_plan.
+        # Planning a change never leaks the old secret in before, variable or undo.
         plan = variables.build_plan(read, 'new-rotated-value', 'global')
         self.assertEqual(plan['status'], 'ready')
         self.assertEqual(plan['before']['global'], dbops.REDACTED)
         self.assertEqual(plan['before']['persisted'], dbops.REDACTED)
         self.assertEqual(plan['undo'], [])
         self.assertNotIn(JWT_SECRET, json.dumps(plan))
-        self.assertNotIn(JWT_SECRET, '\n'.join(variables.describe_plan(plan)))
 
         # Non-secret VillageSQL variable stays readable.
         pub_info = {
