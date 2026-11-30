@@ -3624,7 +3624,7 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
         stop = threading.Event()
         monitor_refusals = []
         def monitor():
-            from .connection_groups import ProfileReadError
+            from .connection_groups import ProfileReadError, ProfileStoreUnavailable
             stage = None
             while not stop.wait(poll_interval):
                 try:
@@ -3634,6 +3634,11 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
                         if hasattr(control, 'connect_timeout'):
                             control.connect_timeout = 3
                         progress = clone_progress(control)
+                except ProfileStoreUnavailable:
+                    # The saved connections could not be read for this poll
+                    # (B25): no login was made, and consent was not lost, so
+                    # the next poll asks again.
+                    continue
                 except ProfileReadError as exc:
                     # A thread exception cannot finish the owner's audit. Keep
                     # this refusal even if a later verification login succeeds.

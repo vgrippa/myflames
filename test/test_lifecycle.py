@@ -3394,6 +3394,42 @@ class LifecycleTests(unittest.TestCase):
         for password in (PASSWORD, DONOR_PASSWORD):
             self.assertNotIn(password, json.dumps(owner) + json.dumps(result))
 
+    def test_clone_monitor_store_read_failure_is_retried_not_lost_consent(self):
+        # B25: a saved-connection store that cannot be read for one poll is a
+        # transient refusal (no login made); the next poll asks again and the
+        # clone's outcome does not turn unknown.
+        from myflames.connection_groups import ProfileStoreUnavailable
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        original_invoke, original_progress = lc._invoke, lc.clone_progress
+        owner_thread = threading.current_thread()
+        store_failed, polled_after = threading.Event(), threading.Event()
+
+        def progress(conn):
+            if threading.current_thread() is not owner_thread:
+                if not store_failed.is_set():
+                    store_failed.set()
+                    raise ProfileStoreUnavailable('store busy')
+                polled_after.set()
+            return original_progress(conn)
+
+        def invoke(*args, **kwargs):
+            self.assertTrue(polled_after.wait(5), 'The monitor must poll again after a store read failure.')
+            return original_invoke(*args, **kwargs)
+
+        with mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                mock.patch.object(lc, 'clone_progress', side_effect=progress):
+            job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                               factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                               start=False, poll_interval=0.1)
+            job.run()
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertTrue(store_failed.is_set() and polled_after.is_set())
+        self.assertNotEqual(owner['outcome'], 'unknown', owner)
+
     def test_clone_monitor_and_client_guard_refusals_before_spawn_stay_unsent(self):
         from myflames.connection_groups import ProfileReadError
 

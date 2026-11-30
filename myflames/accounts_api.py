@@ -341,7 +341,7 @@ def _group_login_guard(store, connection, identity=None):
         consent = dbops.identity_group(identity)
 
     def guard():
-        _profiles, current = connection_groups.request_profiles(store, connection)
+        _profiles, current = connection_groups.request_profiles(store, connection, strict=True)
         if current is None:
             raise connection_groups.ProfileReadError(
                 'This saved connection is outside the current connection group.')

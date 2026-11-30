@@ -1825,5 +1825,23 @@ class TestGroupConnect(GroupCase):
                                  'with no primary evidence the active member is the first member')
 
 
+
+class TestStrictProfileRead(unittest.TestCase):
+    def test_strict_mode_reports_a_store_read_failure(self):
+        # B25: a store read failure is not "no saved connection" for a
+        # per-login consent check; both still send nothing.
+        from myflames import connection_groups
+
+        class BrokenStore(object):
+            def list(self, kind):
+                raise OSError('database is locked')
+
+        connection = {'host': 'db', 'port': 3306, 'user': 'u', 'profile_id': 'p1', 'group_name': 'g'}
+        self.assertEqual(connection_groups.request_profiles(BrokenStore(), connection), ([], None))
+        with self.assertRaises(connection_groups.ProfileStoreUnavailable) as caught:
+            connection_groups.request_profiles(BrokenStore(), connection, strict=True)
+        self.assertIsInstance(caught.exception, connection_groups.ProfileReadError)
+
+
 if __name__ == '__main__':
     unittest.main()
