@@ -157,7 +157,7 @@ Use this on a VillageSQL connection to see which extensions are installed, what 
 2. Read the summary and the table: each extension's installed version, its negotiated protocol with its status, and counts of its registered types, functions and columns using its types.
 3. Select an extension to open its details: registered type and function names, SDK version and protocol, and the columns and routines using its types.
 
-![Open Server and choose the VillageSQL connection, open Setup > Extensions to read the installed extensions with their versions, protocols and registration counts, then select vsql_vector to inspect its protocol status, SDK version, registered types and functions, and the column using its SVECTOR type.](../screenshots/howto-villagesql-extensions.gif)
+![On a connection whose server is VillageSQL 0.0.8 (MySQL 8.4.11), open Server, open Setup > Extensions to read the installed extensions with their versions, protocols and registration counts, then select vsql_vector to inspect its protocol status, SDK version, registered types and functions, and the column using its SVECTOR type.](../screenshots/howto-villagesql-extensions.gif)
 
 ## Enable a Performance Schema preset
 
@@ -187,7 +187,7 @@ Use this before a server upgrade, or when you need a logical backup or restore w
 4. Switch to **Dump**, choose **Whole instance** or **Databases** in **Scope**, set an **Output folder** and click **Start dump…**. To load a dump later, use **Restore** and **Start restore…**.
 5. After the preflight checks, review the exact commands and confirm.
 
-![Open Server > Maintenance and read the Tools section, switch to Upgrade check, choose Other version… in Target version and enter 8.4.0, click Check upgrade, read the findings and select the first one, switch to Dump, keep Scope on Whole instance, set the Output folder, click Start dump…, review the exact mysqldump command in the sheet, confirm, and watch the job's progress until it completes and opens the dump folder.](../screenshots/howto-maintenance-upgrade-dump.gif)
+![Open Server > Maintenance and read the Tools section, switch to Upgrade check, choose Other version… in Target version and enter 9.7.0, click Check upgrade, read the findings and select the first one, switch to Dump, keep Scope on Whole instance, set the Output folder, click Start dump…, review the exact mysqldump command in the sheet, confirm, and watch the job's progress until it completes and opens the dump folder.](../screenshots/howto-maintenance-upgrade-dump.gif)
 
 What you see: the preflight runs reads only, then the review sheet shows the commands; a running job shows its progress, and a finished dump opens its folder.
 

@@ -2349,7 +2349,7 @@ const g1Member = (over) => ({
   profile_id: "", profile_name: "", host: "", port: 3306,
   safety: { type: "development", read_only: false },
   outcome: "read", message: "Read from this member.", elapsed_s: 0.1,
-  engine: "mysql", product: "MySQL", version: "8.4.6", version_comment: "MySQL Community Server - GPL",
+  engine: "mysql", product: "MySQL", version: "8.4.11", version_comment: "MySQL Community Server - GPL",
   server_uuid: null, server_id: null, hostname: null,
   read_only: false, read_only_value: "OFF", super_read_only: false,
   role: "standalone", state: "reachable", lag: null, behind: null, behind_reason: null, channels: [],
@@ -2360,17 +2360,17 @@ function g1TopologyMocks() {
   const lag = (value) => ({ kind: "gr_applier_queue", value, message: "Transactions waiting in this member's applier queue." });
   const behind = { kind: "mysql_gtid_transactions", value: 1204, message: "Transactions in the primary or source sample absent from this member sample." };
   const members = [
-    g1Member({ profile_id: "p-ic-2", profile_name: "db-2", host: "10.0.0.12", version: "8.4.6",
+    g1Member({ profile_id: "p-ic-2", profile_name: "db-2", host: "10.0.0.12", version: "8.4.11",
       safety: { type: "production", read_only: false },
       role: "primary", state: "ONLINE", server_uuid: "22222222-2222-2222-2222-222222222222", lag: lag(0), behind: { ...behind, value: 0 } }),
-    g1Member({ profile_id: "p-ic-1", profile_name: "db-1", host: "10.0.0.11", version: "8.4.4",
+    g1Member({ profile_id: "p-ic-1", profile_name: "db-1", host: "10.0.0.11", version: "8.4.11",
       role: "secondary", state: "ONLINE", server_uuid: "11111111-1111-1111-1111-111111111111",
       read_only: true, read_only_value: "ON", super_read_only: true, lag: lag(3), behind }),
-    g1Member({ profile_id: "p-ic-3", profile_name: "db-3", host: "10.0.0.13", version: "8.4.4",
+    g1Member({ profile_id: "p-ic-3", profile_name: "db-3", host: "10.0.0.13", version: "8.4.11",
       role: "secondary", state: "ONLINE", server_uuid: "33333333-3333-3333-3333-333333333333",
       read_only: true, read_only_value: "ON", super_read_only: true, lag: lag(1), behind }),
   ];
-  const summary = { read: 3, failed: 0, not_reached: 0, versions: ["8.4.4", "8.4.6"], text: "3 read." };
+  const summary = { read: 3, failed: 0, not_reached: 0, versions: ["8.4.11"], text: "3 read." };
   const compared = ["p-ic-2", "p-ic-1", "p-ic-3"];
   const report = (section, extra = {}) => ({
     schema_version: "topology-group-1.0", section, group_name: "mf-ic",
@@ -2428,8 +2428,14 @@ function g1TopologyMocks() {
       notes: [{ profile_id: "p-ic-2", message: "mysql.component lists components installed with INSTALL COMPONENT; components loaded from a manifest file are not listed." }],
     } }),
   };
+  const base = groupMocks();
   return {
-    ...groupMocks(),
+    ...base,
+    // The status bar names the connected server: agree with the members.
+    "/api/connect": (body) => {
+      const reply = base["/api/connect"](body);
+      return reply.status === 200 ? { ...reply, body: { ...reply.body, version: "8.4.11" } } : reply;
+    },
     "/api/live/topology": (body) => ok(reports[body.section] || reports.map),
   };
 }
@@ -2603,11 +2609,21 @@ const g2Uuid = {
   "p-ic-3": "10db71e2-cc92-11f1-aaa1-eec8cb922a3b",
 };
 const g2Compared = g2Profiles.map((p) => p.id);
+// groupMocks()'s connect reply predates the lab (8.4.3); the status bar names
+// the connected server, so answer with the members' 8.4.11.
+const g2GroupMocks = () => {
+  const base = groupMocks();
+  const connect = base["/api/connect"];
+  return { ...base, "/api/connect": (body) => {
+    const reply = connect(body);
+    return reply.status === 200 ? { ...reply, body: { ...reply.body, version: "8.4.11" } } : reply;
+  } };
+};
 const g2Members = g2Profiles.map((p) => ({
   profile_id: p.id, profile_name: p.name, host: p.host, port: 3306,
   safety: { type: p.type, read_only: false },
   outcome: "read", message: "Read from this member.", elapsed_s: 0.1,
-  engine: "mysql", product: "MySQL", version: "8.4.6", version_comment: "MySQL Community Server - GPL",
+  engine: "mysql", product: "MySQL", version: "8.4.11", version_comment: "MySQL Community Server - GPL",
   server_uuid: g2Uuid[p.id], server_id: null, hostname: p.host,
   read_only: p.role !== "primary", read_only_value: p.role === "primary" ? "OFF" : "ON",
   super_read_only: p.role !== "primary",
@@ -2623,7 +2639,7 @@ const g2Topology = (section) => {
     effective_safety: { type: "production", read_only: false },
     active_member_profile_id: "p-ic-2", primary_profile_id: "p-ic-2",
     members: g2Members,
-    summary: { read: 3, failed: 0, not_reached: 0, versions: ["8.4.6"], text: "3 read." },
+    summary: { read: 3, failed: 0, not_reached: 0, versions: ["8.4.11"], text: "3 read." },
   };
   if (section === "parameters") return { ...base, parameters: {
     rows: [
@@ -2636,7 +2652,7 @@ const g2Topology = (section) => {
   if (section === "plugins") return { ...base, plugins: { rows: [], compared: g2Compared, not_compared: [] } };
   if (section === "map") return { ...base, map: {
     nodes: g2Profiles.map((p) => ({ id: p.id, kind: "member", profile_id: p.id, label: p.name, host: p.host, port: 3306,
-      engine: "mysql", product: "MySQL", version: "8.4.6", role: p.role, state: "ONLINE", outcome: "read",
+      engine: "mysql", product: "MySQL", version: "8.4.11", role: p.role, state: "ONLINE", outcome: "read",
       server_uuid: g2Uuid[p.id], cluster_id: "gr:cccccccc-cccc-cccc-cccc-cccccccccccc", duplicate_of: null })),
     edges: [],
     clusters: [{ id: "gr:cccccccc-cccc-cccc-cccc-cccccccccccc", kind: "group_replication",
@@ -2660,7 +2676,7 @@ const g2PlanOrder = [g2PlanMember("p-ic-1", "500"), g2PlanMember("p-ic-3", "200"
 GUIDE_MOCKS.set("topology-change-every-member", () => {
   let progressTick = 0;
   return {
-    ...groupMocks(),
+    ...g2GroupMocks(),
     "/api/live/topology": (body) => ok(g2Topology(body.section)),
     "/api/live/topology/variable/plan": (body) => ok({
       schema_version: "topology-change-plan-1.0", plan_id: "g2-plan-1", change_set_id: "g2-cs-1",
@@ -2729,7 +2745,7 @@ function g2Cluster(connection) {
   return report;
 }
 GUIDE_MOCKS.set("cluster-action-other-member", () => ({
-  ...groupMocks(),
+  ...g2GroupMocks(),
   "/api/live/cluster": (body) => ok(g2Cluster(body.connection)),
   "/api/live/cluster/plan": (body) => {
     const report = g2Cluster(body.connection);
@@ -2904,7 +2920,7 @@ const csPlan = {
   typed_guard: null, warnings: [], next: null, parameters: {},
   verified: ["server identity", "ClusterSet membership and view", "target route UUID", "MySQL Shell installed"],
   facts: [["Runs on", "mf-ic-1:3306"], ["ClusterSet", "mfcs"], ["Metadata view", "4294967297"],
-    ["Runs with", "MySQL Shell 8.4.6 (/usr/local/bin/mysqlsh)"],
+    ["Runs with", "MySQL Shell 9.7.0 (/usr/local/bin/mysqlsh)"],
     ["Privilege", "The cluster administrator account: MySQL Shell connects to the members with this connection's user and password"],
     ["New primary cluster", "drcluster"], ["Previous primary cluster", "mfcluster"]],
   timeout_s: 600, target_text: "drcluster",
@@ -2972,7 +2988,7 @@ GUIDE_MOCKS.set("clusterset-manage", () => {
       const members = CS_PROFILES.filter((p) => p.group === name);
       if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
       return ok({
-        version: "8.4.3", engine: "mysql", flavor: "mysql", product: "MySQL",
+        version: "8.4.11", engine: "mysql", flavor: "mysql", product: "MySQL",
         databases: ["shop"], schemas: ["shop"],
         group_connection: {
           group_name: name,
@@ -3749,14 +3765,54 @@ GUIDES.push(
 // usable found, a download job steered by its status polls, done, and the
 // re-read client tools list naming the copy Downloaded by myflames. The
 // download job endpoints are mocked; nothing is ever downloaded.
-const g7Tools = await load("lifecycle-tools-mysql.json");
+// The recording's connection is MySQL 8.4.11 with the managed MySQL Shell
+// 9.7.0, so the recorded fixtures (server 8.4.3, Shell 9.6.0, a check of
+// 8.0.46 for target 8.4.0) are retagged to agree with it: every version,
+// version_tuple, path and label.
+const g7Retag = (value, pairs) => {
+  if (typeof value === "string") {
+    let out = value;
+    for (const [from, to] of pairs) out = out.split(from).join(to);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    const hit = pairs.find(([from]) => from === value.join("."));
+    return hit ? hit[1].split(".").map(Number) : value.map((item) => g7Retag(item, pairs));
+  }
+  if (value && typeof value === "object")
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, g7Retag(item, pairs)]));
+  return value;
+};
+const G7_SERVER = "8.4.11";
+// The managed copy the get-mysql-shell guide downloads (G7_PINNED 9.7.0).
+const G7_MANAGED_SHELL = { path: "/Users/dba/Library/Application Support/myflames/tools/mysqlsh/bin/mysqlsh",
+  origin: "managed", origin_label: "Downloaded by myflames" };
+const g7Tools = g7Retag(await load("lifecycle-tools-mysql.json"), [["8.4.3", G7_SERVER], ["9.6.0", "9.7.0"]]);
 g7Tools.default_dump_parent = "/Users/dba/maintenance";
-const g7Upgrade = await load("upgrade-shell-8.0.46-to-8.4.0.json");
+Object.assign(g7Tools.tools.mysqlsh, G7_MANAGED_SHELL, { realpath: G7_MANAGED_SHELL.path, installation: null });
+for (const copy of g7Tools.copies)
+  if (copy.name === "mysqlsh") Object.assign(copy, G7_MANAGED_SHELL, { realpath: G7_MANAGED_SHELL.path, installation: null });
+Object.assign(g7Tools.used.shell, { path: G7_MANAGED_SHELL.path, installation: null,
+  origin: G7_MANAGED_SHELL.origin, origin_label: G7_MANAGED_SHELL.origin_label });
+// The recorded Shell check of 8.0.46 for target 8.4.0, retagged to this
+// connection: server 8.4.11, target 9.7.0 (the next LTS, a direct upgrade
+// path the installed Shell 9.7.0 can check: lifecycle.py refuses only when
+// the source is not older than the Shell or the target is newer than it).
+const g7Upgrade = g7Retag(await load("upgrade-shell-8.0.46-to-8.4.0.json"), [["8.0.46", G7_SERVER], ["8.4.0", "9.7.0"]]);
 const g7Targets = await load("lifecycle-upgrade-targets-mysql-8.4.json");
-const g7DumpPlan = await load("lifecycle-plan-dump.json");
+g7Targets.server.version = G7_SERVER;
+// upgrade_paths skips releases at or below the server; with Shell 9.7.0 every
+// offered target is checkable (check[:2] <= shell[:2]).
+const g7Tuple = (v) => v.split(".").map(Number);
+const g7Newer = (a, b) => g7Tuple(a).some((n, i) => n !== g7Tuple(b)[i]) &&
+  g7Tuple(a).reduce((d, n, i) => (d === 0 ? Math.sign(n - g7Tuple(b)[i]) : d), 0) > 0;
+g7Targets.targets = g7Targets.targets
+  .filter((t) => g7Newer(t.check_version, G7_SERVER))
+  .map((t) => ({ ...t, shell: { ok: true, needs: null } }));
+const g7DumpPlan = g7Retag(await load("lifecycle-plan-dump.json"), [["8.4.3", G7_SERVER]]);
 g7DumpPlan.review_token = "review-dump";
-const g7JobRunning = await load("lifecycle-job-dump-running.json");
-const g7JobDone = await load("lifecycle-job-dump-done.json");
+const g7JobRunning = g7Retag(await load("lifecycle-job-dump-running.json"), [["8.4.3", G7_SERVER]]);
+const g7JobDone = g7Retag(await load("lifecycle-job-dump-done.json"), [["8.4.3", G7_SERVER]]);
 const g7Job = (base, extraFields = {}) => ({ ...structuredClone(base), id: "job-1",
   started_on: { host: "dev.example", port: 3306 }, owner_match: "endpoint", ...extraFields });
 GUIDE_MOCKS.set("maintenance-upgrade-dump", () => {
@@ -3862,8 +3918,8 @@ GUIDES.push(
     await rec.hold(1200);
     await rec.caption("Target version: Other version…");
     await page.select(`${view} select[aria-label="Target version"]`, "custom");
-    await rec.caption("Exact version: 8.4.0");
-    await g7Field(page, view, "Exact version", "8.4.0");
+    await rec.caption("Exact version: 9.7.0");
+    await g7Field(page, view, "Exact version", "9.7.0");
     await rec.hold(900);
     await rec.caption("Check upgrade");
     await clickText(page, `${view} .ops-actions button`, "Check upgrade");
@@ -4214,7 +4270,9 @@ GUIDES.push(
 // is the same KNN query without the custom index (Limit over Sort over a
 // table scan, so no KNN SCAN operator); the guide records
 // explain-cidx-8.4-s1-analyze-json-v2.json, whose finite Limit sits directly
-// above the custom-index distance scan, so the card shows K=10 inherited.
+// above the custom-index distance scan, so the card shows K=10 inherited. The
+// plan header shows the imported file's name, so the guide copies the fixture
+// to a throwaway folder as villagesql-nearest-products.json and imports that.
 const villageExtensions = JSON.parse(await fs.readFile(
   path.join(root, "test/fixtures/perf/extensions-villagesql-8.4.json"), "utf8")).report;
 // Identity the way extensions.mjs and villagesql-identity-unit.mjs establish
@@ -4234,7 +4292,7 @@ GUIDES.push(
     const view = '.server-view[data-view="extensions"]';
     await rec.caption("Server");
     await h.server();
-    await rec.caption("choose the VillageSQL connection");
+    await rec.caption("choose Dev MySQL (VillageSQL 0.0.8)");
     await chooseConnection(page, h.seeded["Dev MySQL"]);
     // The connection check stores the validated identity; only then does
     // Setup gain Extensions (extensions.mjs waits on the same record).
@@ -4262,8 +4320,12 @@ GUIDES.push(
     await page.waitForSelector("dialog[open] input[type=file]");
     await rec.hold(800);
     await rec.caption("choose the plan file");
-    await (await page.$("dialog[open] input[type=file]")).uploadFile(
-      path.join(root, "test/fixtures/villagesql/explain-cidx-8.4-s1-analyze-json-v2.json"));
+    // The plan header names the imported file: copy the recorded fixture to a
+    // neutral name first, so no fixture file name shows in the guide.
+    const knnFile = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "myflames-howto-knn-")),
+      "villagesql-nearest-products.json");
+    await fs.copyFile(path.join(root, "test/fixtures/villagesql/explain-cidx-8.4-s1-analyze-json-v2.json"), knnFile);
+    await (await page.$("dialog[open] input[type=file]")).uploadFile(knnFile);
     await page.waitForSelector(".plan-screen svg", { visible: true, timeout: 15000 });
     await page.waitForFunction(() => [...document.querySelectorAll(".plan-screen svg")]
       .map((svg) => svg.textContent).join(" ").includes("KNN SCAN"));

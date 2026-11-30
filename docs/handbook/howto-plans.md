@@ -61,7 +61,7 @@ Use this when a VillageSQL plan uses a custom-index nearest-neighbor scan and yo
 3. Find the **KNN SCAN** card: the requested K is part of its label (K=10 here, inherited from the Limit directly above the scan), while **Rows/loop** under the card keeps the measured rows apart from it.
 4. Select the card to inspect its measurements, then switch **Chart view** to **Flame graph** to place the scan's time in the plan.
 
-![Open Plans, click Import plan and choose the recorded VillageSQL plan file, see the KNN SCAN card with K=10 in its label and the measured rows below it in Visual Explain, select the card to inspect its measurements, then switch Chart view to Flame graph with the KNN SCAN frame selected.](../screenshots/howto-villagesql-knn-plan.gif)
+![Open Plans, click Import plan and choose the villagesql-nearest-products.json plan file, see the KNN SCAN card with K=10 in its label and the measured rows below it in Visual Explain, select the card to inspect its measurements, then switch Chart view to Flame graph with the KNN SCAN frame selected.](../screenshots/howto-villagesql-knn-plan.gif)
 
 ## Save and reopen an investigation
 
