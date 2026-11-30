@@ -14,8 +14,6 @@ from myflames.output_sidecar import build_sidecar
 from myflames.findings import (
     build_findings,
     primary_suggestion_index,
-    available_triggers,
-    known_triggers,
 )
 
 FIXTURE_DIR = os.path.join(TEST_DIR, "fixtures")

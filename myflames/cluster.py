@@ -218,7 +218,7 @@ import time
 
 from .connection_groups import grouped_read
 from .connector import ConnectorError, terminal_text
-from .perf_common import PREFLIGHT_VARIABLES, Reader, Server, _LOST_SQL, _number, denied, now, preflight, reason, show_variables
+from .perf_common import PREFLIGHT_VARIABLES, Reader, Server, _LOST_SQL, _number, denied, now, reason, show_variables
 from .server_info import galera_enabled, galera_provider_loaded, product_name, server_label
 
 SCHEMA_VERSION = "cluster-1.1"
@@ -493,13 +493,6 @@ def cluster_address_entries(address):
     return out
 
 
-def cluster_address_nodes(address):
-    """How many nodes wsrep_cluster_address names; 0 for a bootstrap
-    address, None when it is not a gcomm URL."""
-    entries = cluster_address_entries(address)
-    return None if entries is None else len(entries)
-
-
 _IPV4 = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
 
@@ -604,12 +597,6 @@ def galera_membership(variables, status, members=()):
         out["expected"] = len(entries) + (0 if listed else 1)
     out["unmatched"] = [e for e, v in zip(entries, verdicts) if v is not True and not other(e)]
     return out
-
-
-def configured_nodes(variables, status=None, members=()):
-    """The expected size wsrep_cluster_address gives, or None (bootstrap
-    address, no gcomm URL, or this node not identified)."""
-    return galera_membership(variables, status or {}, members)["expected"]
 
 
 def is_galera_node(variables):

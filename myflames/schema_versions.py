@@ -1250,9 +1250,3 @@ def format_markdown(report):
         out.extend(['', '## Notes', ''] + ['- %s' % _md(note) for note in report['notes']])
     return '\n'.join(out).rstrip('\n') + '\n'
 
-
-def counts_text(counts):
-    """'7 tables, 2 views, 1 procedure': the objects besides the database."""
-    return ', '.join('%d %s' % (counts[t], TYPE_LABELS[t] if counts[t] == 1 else TYPE_PLURALS[t])
-                     for t in TYPES if counts.get(t) and t != 'database') or 'no objects'
-

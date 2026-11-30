@@ -1781,16 +1781,6 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
     return open_profile
 
 
-def saved_profiles(store, current_profile_id=None):
-    """The saved connections (no secrets), or none when the store cannot be read."""
-    try:
-        from .connection_groups import current_profile, members
-        profiles = [p for p in store.list("profile") if isinstance(p, dict)]
-        return members(profiles, current_profile(profiles, current_profile_id))
-    except Exception:  # an unreadable workspace store must not fail a status read
-        return []
-
-
 def _worse(status, new):
     order = {"ok": 0, "unknown": 1, "watch": 2, "problem": 3}
     return new if order[new] > order[status] else status

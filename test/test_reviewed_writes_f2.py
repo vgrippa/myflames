@@ -94,7 +94,7 @@ class AccountScopeTests(unittest.TestCase):
         for engine in ('mysql', 'mariadb'):
             with self.subTest(engine=engine):
                 router = AccountRouter(engine, exists=False)
-                plan = accounts.plan_create(router, 'app', password='fixture-secret')
+                plan = accounts.plan_change(router, 'create', 'app', password='fixture-secret')
                 self.assertFalse(plan['before']['exists'])
                 self.assertTrue(plan['statements'])
                 self.assertEqual(router.writes, [])
@@ -105,7 +105,7 @@ class AccountScopeTests(unittest.TestCase):
         router.fail_at, router.read_error = 'SHOW CREATE USER', error
         scope = dbops.TargetEvidenceConnection(router)
         with self.assertRaises(ProfileReadError) as caught:
-            accounts.plan_lock(scope, 'app')
+            accounts.plan_change(scope, 'lock', 'app')
         self.assertIs(caught.exception, error)
         calls = len(router.packets)
         for operation in (scope.check, lambda: scope.run('SELECT 1'), lambda: scope.run_stdin('ALTER USER app')):
@@ -117,7 +117,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_apply_optional_identity_failure_is_refused_before_stale(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         router.route = lambda body, n: router.second if 'SHOW CREATE USER' in body else router.first
         out = accounts.apply(router, plan, plan['expect'], confirmed=True, store=self.store)
         self.assertEqual((out['status'], out['outcome']), ('refused', 'identity_unavailable'))
@@ -126,7 +126,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_apply_checks_guard_failure_before_requesting_a_typed_name(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         def optional_guard(*args, **kwargs):
             scope = kwargs['conn']
             router.route = lambda body, n: router.second
@@ -142,7 +142,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_post_write_identity_failure_is_unknown_in_result_and_audit(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         router.route = lambda body, n: router.second if router.writes and 'SHOW CREATE USER' in body else router.first
         out = accounts.apply(router, plan, plan['expect'], confirmed=True, store=self.store)
         self.assertEqual((out['status'], out['outcome']), ('unknown', 'unverified'))
@@ -154,7 +154,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_final_audit_remains_pending_until_readback_then_keeps_after_state(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         pending = []
         def route(body, n):
             if router.writes:
@@ -176,7 +176,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_post_write_consent_failure_keeps_unknown_result_and_audit(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         answer = router.answer
         def lose_consent(body, flags):
             if router.writes and 'SHOW CREATE USER' in body:
@@ -192,7 +192,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_verified_post_write_read_error_completes_as_sent(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         answer = router.answer
         def read_error(body, flags):
             if router.writes and 'SHOW GRANTS FOR `app`' in body:
@@ -207,7 +207,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_identity_error_without_server_error_code_is_audited(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         error = ConnectorError('The identity check could not run.')
         error.identity_outcome = 'identity_unavailable'
         with mock.patch.object(accounts, '_run_stdin', side_effect=error):

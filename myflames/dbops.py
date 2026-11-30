@@ -64,8 +64,7 @@ import uuid
 
 from .live import DASH_CONTROL
 from .server_info import parse_version_tuple
-from .workspace_store import (AUDIT_DEFAULT_RETENTION_DAYS as DEFAULT_RETENTION_DAYS,
-                              AUDIT_MAX_RETENTION_DAYS as MAX_RETENTION_DAYS, CONNECTION_TYPES)
+from .workspace_store import CONNECTION_TYPES
 
 KINDS = ("read", "write", "risky")
 _RANK = {"read": 0, "write": 1, "risky": 2}
@@ -2860,13 +2859,6 @@ def target_statement(sql, backslash_escapes=None, delimiter=";", engine=None, se
     return sql
 
 
-def _target_token_spans(sql, backslash_escapes=True, base=0, engine=None, server_version=None, wsrep_on=None,
-                        **quote_args):
-    """The shared lexer's quote, comment and code spans, including executed SQL."""
-    return tuple((kind, base + start, base + end) for kind, start, end in
-                 lex_sql(sql, backslash_escapes, engine, server_version, wsrep_on=wsrep_on, **quote_args)["tokens"])
-
-
 def _target_reading(units):
     """All semantic and framing evidence used to compare client grammars."""
     return [(u["start"], u["end"], u["delimiter"], u["code"], u["idents"], u["unclosed"], u["issues"],
@@ -4574,19 +4566,6 @@ def _may_have_set_secret_variables(folded):
 def _may_have_secret_variable_literals(folded):
     """Whether lowercased ASCII *folded* contains any inventory literal name."""
     return any(sub in folded for sub in _SECRET_VARIABLE_LITERAL_SUBSTRINGS)
-
-
-def _may_have_secret_variables(text):
-    """Skip inventory scans only when no supported name can start here."""
-    if '=' not in text:
-        return False
-    # Python's Unicode re.I also matches dotless i, long s and Kelvin sign.
-    # Keep that behavior, and leave executable version/name joins to the lexer.
-    if not text.isascii():
-        return True
-    folded = text.lower()
-    return (_may_have_secret_variable_literals(folded)
-            or _may_have_set_secret_variables(folded))
 
 
 def _secret_variable_spans(text, backslash_escapes=True, allow_custom_boundaries=True,

@@ -38,7 +38,7 @@ import uuid
 
 from . import dbops, privileges, reviewed_writes
 from .connection_groups import ProfileReadError
-from .connector import ConnectorError, MySQLConnection, unescape_mysql
+from .connector import ConnectorError, unescape_mysql
 from .perf_common import Reader, conn_identity, literal, system_schemas
 from .server_info import detect_flavor, product_identity
 
@@ -1576,51 +1576,6 @@ def plan_change(conn, operation, name, host='%', role=False, actor=None, connect
     plan._generated = generated
     plan._connection = copy.deepcopy(connection or _connection(conn))
     return plan
-
-
-def plan_create(conn, name, host='%', **options):
-    return plan_change(conn, 'create', name, host, **options)
-
-
-def plan_drop(conn, name, host='%', **options):
-    return plan_change(conn, 'drop', name, host, **options)
-
-
-def plan_rename(conn, name, new_name, host='%', new_host=None, **options):
-    return plan_change(conn, 'rename', name, host, new_name=new_name, new_host=host if new_host is None else new_host,
-                       **options)
-
-
-def plan_lock(conn, name, host='%', **options):
-    return plan_change(conn, 'lock', name, host, **options)
-
-
-def plan_unlock(conn, name, host='%', **options):
-    return plan_change(conn, 'unlock', name, host, **options)
-
-
-def plan_expire(conn, name, host='%', **options):
-    return plan_change(conn, 'expire', name, host, **options)
-
-
-def plan_password(conn, name, password=None, host='%', **options):
-    return plan_change(conn, 'password', name, host, password=password, **options)
-
-
-def plan_grant(conn, name, privileges, host='%', **options):
-    return plan_change(conn, 'grant', name, host, privileges=privileges, **options)
-
-
-def plan_revoke(conn, name, privileges, host='%', **options):
-    return plan_change(conn, 'revoke', name, host, privileges=privileges, **options)
-
-
-def plan_roles(conn, name, roles=(), host='%', **options):
-    return plan_change(conn, 'roles', name, host, roles=roles, **options)
-
-
-def plan_options(conn, name, host='%', **options):
-    return plan_change(conn, 'options', name, host, **options)
 
 
 def _safe_error(exc, passwords):

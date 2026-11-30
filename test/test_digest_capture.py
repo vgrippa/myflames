@@ -7,8 +7,6 @@ Top statements rows, lookup by digest, the optional capture ``source``, and
 ``myflames capture --digest``. Fake connections stand in for MySQL 8.4 and
 MariaDB 11.4, so no server is needed.
 """
-import contextlib
-import io
 import json
 import os
 import sys
@@ -23,7 +21,7 @@ from myflames import discover, ui  # noqa: E402
 from myflames.live import (LiveJob, bind_query, capture_problem,  # noqa: E402
                            normalize_capture, normalize_source)
 from test_discover import (CONSUMERS_ON, MAX_TEXT, MYSQL_V2_PLAN, PASSWORD,  # noqa: E402
-                           FakeConn, FakeFactory, batch, digest_row, server)
+                           FakeConn, batch, digest_row, server)
 
 SHARED = json.loads((Path(__file__).resolve().parent.parent / 'apps' / 'workspace' / 'test'
                      / 'fixtures' / 'digest-placeholders.json').read_text(encoding='utf-8'))
@@ -125,15 +123,15 @@ class TestDigestTextAggregates(unittest.TestCase):
                      'SELECT `u` . `country` , COUNT ( DISTINCTROW `o` . `id` ) FROM `u` GROUP BY `u` . `country`'):
             with self.subTest(text=text):
                 query = discover.digest_query({'digest_text': text})
-                self.assertIsNone(discover.digest_capture_problem(query))
+                self.assertIsNone(capture_problem(query['sql']))
                 self.assertIsNone(discover.top_statements(maria_conn([digest_row(text, with_sample=False)]))[0]['capture_problem'])
 
     def test_raw_sql_and_quoted_functions_stay_refused(self):
         self.assertIn('not a verified native reader', capture_problem('SELECT SUM (x) FROM t'))
         query = discover.digest_query({'digest_text': 'SELECT `sum` ( ? ) FROM `t`'})
-        self.assertIn('not a verified native reader', discover.digest_capture_problem(query))
+        self.assertIn('not a verified native reader', capture_problem(query['sql']))
         query = discover.digest_query({'digest_text': 'SELECT `db` . SUM ( ? ) FROM `t`'})
-        self.assertIn('not a verified native reader', discover.digest_capture_problem(query))
+        self.assertIn('not a verified native reader', capture_problem(query['sql']))
 
 
 class TestFindStatement(unittest.TestCase):
@@ -262,7 +260,7 @@ class TestCaptureSource(unittest.TestCase):
 class TestCaptureDigestCLI(unittest.TestCase):
     """The digest lookup and query derivation the removed
     ``capture --digest`` command drove: discover.find_statement,
-    discover.digest_query and discover.digest_capture_problem (the workspace
+    discover.digest_query and live.capture_problem on its SQL (the workspace
     reuses them for Top statements rows; see index_hint.py)."""
 
     def sample_conn(self, **kwargs):
@@ -291,7 +289,7 @@ class TestCaptureDigestCLI(unittest.TestCase):
         self.assertEqual(query['lists'], ['p1'])
         self.assertEqual(query['sql'],
                          'SELECT * FROM `orders` WHERE `customer_id` IN (:p1) AND `created_at` > :p2')
-        self.assertIsNone(discover.digest_capture_problem(query))
+        self.assertIsNone(capture_problem(query['sql']))
 
     def test_truncated_sample_uses_the_normalized_text(self):
         long_sample = 'SELECT * FROM orders WHERE id IN (' + ', '.join(str(i) for i in range(400))
@@ -307,7 +305,7 @@ class TestCaptureDigestCLI(unittest.TestCase):
         conn = mysql_conn([named_row('UPDATE `orders` SET STATUS = ?', MYSQL_DIGEST,
                                      sample="UPDATE orders SET status = 'x'")])
         query = discover.digest_query(discover.find_statement(conn, MYSQL_DIGEST)['statement'])
-        problem = discover.digest_capture_problem(query)
+        problem = capture_problem(query['sql'])
         self.assertIn('Capture accepts one SELECT', problem)
 
     def test_lookup_failures(self):

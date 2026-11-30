@@ -1385,12 +1385,6 @@ class TestSurfaces(Fresh, ReplicationCase):
         with self.assertRaisesRegex(ValueError, 'has no saved password'):
             connect()
 
-    def test_saved_profiles_survives_an_unreadable_store(self):
-        class Broken(object):
-            def list(self, kind):
-                raise OSError('locked')
-        self.assertEqual(rp.saved_profiles(Broken()), [])
-
 
 if __name__ == '__main__':
     unittest.main()

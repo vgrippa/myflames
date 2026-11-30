@@ -25,7 +25,6 @@ Top-level invariants
 """
 import datetime
 import json
-import os
 import re
 
 from . import __version__
@@ -790,28 +789,3 @@ def write_sidecar(path, payload):
         json.dump(payload, f, indent=2, ensure_ascii=False, sort_keys=False)
         f.write("\n")
 
-
-def load_sidecar(path):
-    """Load and re-validate a sidecar file. Used by HTML renderers and tests."""
-    with open(path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
-    validate_sidecar(payload)
-    return payload
-
-
-def sidecar_path_for(output_path):
-    """Return the sidecar path for a given output path.
-
-    Rules:
-      - ``foo.svg``  → ``foo.json``
-      - ``foo.html`` → ``foo.json`` (same base → both renderings share the sidecar)
-      - anything else → ``foo.json`` (append, not replace)
-
-    Returns ``None`` if *output_path* is falsy.
-    """
-    if not output_path:
-        return None
-    base, ext = os.path.splitext(output_path)
-    if ext.lower() in (".svg", ".html", ".htm"):
-        return base + ".json"
-    return output_path + ".json"

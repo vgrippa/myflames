@@ -104,8 +104,7 @@ mariadb-server checkouts):
 import datetime
 import re
 
-from .connector import ConnectorError, MySQLConnection, unescape_mysql
-from .live import capture_problem
+from .connector import ConnectorError, unescape_mysql
 # Compatibility exports for one release; these primitives no longer belong to discovery.
 from .perf_common import SERVER_STATE_SQL, _denied, _reason, _server, _version_tuple, conn_identity, text_rows
 
@@ -1097,22 +1096,6 @@ def parameterize(text):
             out.append(":" + name)
     out.append((text or "")[at:])
     return "".join(out), names, lists
-
-
-def digest_capture_problem(query):
-    """Why capture refuses a :func:`digest_query` result, or None.
-
-    The check reads ``query["sql"]``, not ``query["text"]``: digest text
-    writes every keyword token with a trailing space (MariaDB
-    sql/gen_lex_token.cc:81,103 sets m_append_space; MySQL
-    sql/gen_lex_token.cc:181), so a built-in aggregate prints as ``SUM (``.
-    A stored or user-defined function name is an identifier token, which
-    sql_digest.cc prints quoted (`name`, MariaDB sql_digest.cc:256-262),
-    so an unquoted ``SUM (`` in digest text can only be the built-in.
-    :func:`join_function_calls` therefore restores ``SUM(`` for statements
-    that came from digest text; raw SQL keeps the strict dbops check.
-    """
-    return capture_problem(query["sql"])
 
 
 def digest_query(item):

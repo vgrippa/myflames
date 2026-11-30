@@ -101,10 +101,8 @@ not see.
 import atexit
 import codecs
 import contextlib
-import csv
 import datetime
 import hashlib
-import io
 import json
 import os
 import re
@@ -3392,11 +3390,6 @@ class EditorSession(EditorInsights):
 
 class _Protocol(Exception):
     pass
-
-
-def _write_flags():
-    from . import dbops
-    return getattr(dbops, "WRITE_CLIENT_FLAGS", ("--comments", "--binary-mode"))
 
 
 def _int(value):

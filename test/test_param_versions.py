@@ -124,17 +124,6 @@ class LoadTest(Cataloged):
         with self.assertRaises(param_versions.CatalogError):
             param_versions.load('mysql', module=wrong)
 
-    def test_resolve_version(self):
-        self.assertEqual(param_versions.resolve_version('mysql', '8.0.30'), '8.0.30')
-        self.assertEqual(param_versions.resolve_version('mysql', 'mysql-8.0.30'), '8.0.30')
-        self.assertEqual(param_versions.resolve_version('mariadb', '11.4.0-MariaDB-log'), '11.4.0')
-        self.assertIsNone(param_versions.resolve_version('mysql', '8.4.6-6'))  # not cataloged
-        self.assertIsNone(param_versions.resolve_version('mysql', '11.4.5-MariaDB-log'))
-        self.assertIsNone(param_versions.resolve_version('mysql', '9.1.0'))  # skipped, not cataloged
-        self.assertIsNone(param_versions.resolve_version('mysql', '8.4'))
-        self.assertIsNone(param_versions.resolve_version('mysql', 'no version here'))
-        self.assertIsNone(param_versions.resolve_version('mysql', 8030))
-
 
 class CompareTest(Cataloged):
     def compare(self, source, target, engine='mysql'):

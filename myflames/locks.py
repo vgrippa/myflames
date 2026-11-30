@@ -3255,15 +3255,3 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
         audit.complete("ok", outcome="killed", message=result["message"], after=result["after"])
     return result
 
-
-def _find_view(report, cid):
-    """The richest view of a connection in a report (DDL blocker, transaction, tree node)."""
-    for d in report.get("ddl_waits") or []:
-        for b in d["blockers"]:
-            if b.get("connection_id") == cid:
-                return b
-    for t in report.get("transactions") or []:
-        if t.get("connection_id") == cid:
-            return t
-    return {}
-

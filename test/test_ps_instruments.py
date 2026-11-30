@@ -14,7 +14,6 @@ import inspect
 import json
 import os
 import re
-import tempfile
 import unittest
 from unittest import mock
 
@@ -646,9 +645,9 @@ class TestFeatureMapStaysInSync(unittest.TestCase):
 
 
 class InstrumentsCLI(unittest.TestCase):
-    """The report builder and text renderers the removed ``instruments``
-    command drove: ps_instruments.instruments_report, ps_instruments.format_text
-    and ps_instruments.preset_text (the /api/live/instruments endpoint in
+    """The report builder and text renderer the removed ``instruments``
+    command drove: ps_instruments.instruments_report and ps_instruments.format_text
+    (the /api/live/instruments endpoint in
     InstrumentsAPI returns the same report)."""
 
     def test_report_and_text(self):
@@ -662,25 +661,15 @@ class InstrumentsCLI(unittest.TestCase):
         self.assertIn('MYFLAMES VIEWS', out)
         self.assertTrue(any('MariaDB ships Performance Schema off' in note for note in report['notes']))
 
-    def test_preset_text_and_fields(self):
-        report = m.instruments_report(replay_conn('mariadb-13.0'))
-        out = m.preset_text(report, 'minimal')
-        self.assertTrue(out.startswith('-- Minimal for myflames (MariaDB 13.0.2'))
-        self.assertIn("UPDATE performance_schema.setup_consumers SET ENABLED = 'YES'", out)
-        self.assertIn("performance-schema-instrument = 'wait/lock/metadata/sql/mdl=ON'", out)
+    def test_preset_fields(self):
         report = m.instruments_report(replay_conn('mysql-8.4'))
         preset = next(p for p in report['presets'] if p['key'] == 'waits')
         self.assertEqual((preset['key'], preset['applied']), ('waits', False))
         self.assertIn('wait/synch', preset['undo'])
-        self.assertIn('wait/synch', m.preset_text(report, 'waits'))
-        out = m.preset_text(report, 'defaults')
-        self.assertIn('-- This server already matches this preset.', out)
 
     def test_performance_schema_off_reports_the_how_to(self):
         report = m.instruments_report(replay_conn('mariadb-13.0-default'))
         self.assertIn('Performance Schema: OFF', m.format_text(report))
-        out = m.preset_text(report, 'minimal')
-        self.assertIn('-- Performance Schema is off: turn it on in my.cnf and restart first', out)
 
 
 

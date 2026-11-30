@@ -59,7 +59,6 @@ sql/sql_yacc.yy ``text_string``, mariadb-server sql/sql_yacc.yy
 import codecs
 import csv
 import datetime
-import decimal
 import io
 import json
 import math
@@ -1473,9 +1472,3 @@ def preview_value(value):
 def number_text(value):
     return "{:,}".format(value)
 
-
-def decimal_ok(text):
-    try:
-        return decimal.Decimal(text).is_finite()
-    except decimal.InvalidOperation:
-        return False

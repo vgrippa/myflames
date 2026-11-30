@@ -169,16 +169,6 @@ def _registry_size(plans):
                                      for key, entry in plans.items())
 
 
-def _secrets(payload, options=None):
-    found = []
-    for source in (payload, (payload or {}).get('connection'), options or {}):
-        if isinstance(source, dict):
-            for key in ('password', 'current_password'):
-                if isinstance(source.get(key), str) and source[key]:
-                    found.append(source[key])
-    return found
-
-
 def _reraise(exc, secrets):
     """Re-raise *exc* with every secret and credential clause redacted."""
     text = privileges.redact(str(exc), secrets)

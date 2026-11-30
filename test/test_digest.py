@@ -18,11 +18,9 @@ sys.path.insert(0, os.path.dirname(TEST_DIR))
 from myflames.parser import parse_explain, analyze_plan
 from myflames.output_sidecar import build_sidecar
 from myflames.digest import (
-    estimate_tokens, build_digest, compare, format_report,
+    estimate_tokens, build_digest, compare,
     build_raw_prompt, build_digest_prompt, make_counter, PRICING,
-    build_compare_digest,
 )
-from myflames.output_compare_sidecar import build_compare_sidecar
 
 FIXTURE_DIR = os.path.join(TEST_DIR, "fixtures")
 # A non-trivial multi-table plan — the case where the digest wins big.
@@ -224,100 +222,6 @@ class TestCompare(unittest.TestCase):
         _, current = make_counter(tokenizer="gpt", model="gpt-5")
         self.assertIn("cl100k_base", legacy)   # GPT-4 / 3.5 family
         self.assertIn("o200k_base", current)   # GPT-4o / 4.1 / 5 family
-
-    def test_format_report_gpt_shows_tokens_not_claude_cost(self):
-        # The GPT exact path counts tokens but myflames prices only Claude, so the
-        # report must not attach a Claude $ figure to a GPT token count.
-        try:
-            import tiktoken  # noqa: F401
-        except Exception:
-            self.skipTest("tiktoken not installed")
-        count_fn, method = make_counter(tokenizer="gpt", model="gpt-4o")
-        comparison = compare(
-            build_raw_prompt(self.raw), build_digest_prompt(self.digest),
-            count=count_fn, method=method,
-        )
-        report = format_report(comparison)
-        self.assertIn("tiktoken", report)
-
-    def test_format_report_renders(self):
-        report = format_report(self.result)
-        self.assertIn("Token cost", report)
-        self.assertIn("myflames digest", report)
-        self.assertIn("$", report)  # cost is shown
-
-
-class TestCompareDigest(unittest.TestCase):
-
-    def setUp(self):
-        before = os.path.join(FIXTURE_DIR, "explain-001-table-scan-users-no-filter.json")
-        after = os.path.join(FIXTURE_DIR, "explain-008-index-scan-users-by-country.json")
-        with open(before, "r", encoding="utf-8") as f:
-            self.b = f.read()
-        with open(after, "r", encoding="utf-8") as f:
-            self.a = f.read()
-        self.sidecar = build_compare_sidecar(self.b, self.a)
-        self.digest = build_compare_digest(self.sidecar)
-
-    def test_digest_is_compact_text_with_header(self):
-        self.assertIsInstance(self.digest, str)
-        self.assertIn("Plan comparison", self.digest)
-        self.assertIn("total time", self.digest)
-
-    def test_digest_far_smaller_than_two_raw_plans(self):
-        # The whole point of the diff digest: cheaper than pasting both plans.
-        combined = estimate_tokens(self.b) + estimate_tokens(self.a)
-        self.assertLess(estimate_tokens(self.digest), combined)
-
-    def test_estimate_vs_analyze_uses_availability_not_placeholder_zero(self):
-        estimated = {"operation": "Table scan on users", "table_name": "users", "estimated_rows": 100}
-        measured = dict(estimated, actual_last_row_ms=2, actual_rows=100, actual_loops=1)
-        for before, after in ((estimated, measured), (measured, estimated)):
-            with self.subTest(before_measured="actual_last_row_ms" in before):
-                result = build_compare_sidecar(json.dumps(before), json.dumps(after))
-                digest = build_compare_digest(result)
-                self.assertIn("not measured", digest)
-                self.assertIn("2.0 ms", digest)
-                self.assertNotIn("0 ms", digest.replace("2.0 ms", ""))
-                self.assertIn("1 unmeasured", digest)
-                self.assertIn("UNMEASURED:", digest)
-                self.assertNotIn("REGRESSED:", digest)
-                self.assertNotIn("IMPROVED:", digest)
-                self.assertNotIn("%", digest)
-
-    def test_measured_zero_is_available_in_digest(self):
-        raw = json.dumps({"operation": "Table scan on users", "table_name": "users",
-                          "actual_last_row_ms": 0, "actual_rows": 0, "actual_loops": 1})
-        digest = build_compare_digest(build_compare_sidecar(raw, raw))
-        self.assertIn("total time 0.0 ms -> 0.0 ms", digest)
-        self.assertIn("1 unchanged", digest)
-        self.assertNotIn("not measured", digest)
-        self.assertNotIn("UNMEASURED:", digest)
-
-    def test_partial_self_time_is_unmeasured_while_total_is_available(self):
-        child = {"operation": "Table scan on users", "table_name": "users"}
-        before = {"operation": "Filter: id=1", "actual_last_row_ms": 5, "actual_loops": 1, "inputs": [child]}
-        after = dict(before, inputs=[dict(child, actual_last_row_ms=2, actual_loops=1)])
-        digest = build_compare_digest(build_compare_sidecar(json.dumps(before), json.dumps(after)))
-        self.assertIn("total time 5.0 ms -> 5.0 ms", digest)
-        self.assertIn("UNMEASURED:", digest)
-        self.assertIn("not measured -> 3.0 ms", digest)
-
-    def test_legacy_compare_sidecar_without_availability_fields_still_renders(self):
-        digest = build_compare_digest({"before": {"total_time_ms": 10},
-                                       "after": {"total_time_ms": 5},
-                                       "summary": {"time_delta_pct": -50}})
-        self.assertIn("total time 10 ms -> 5 ms (-50%)", digest)
-
-
-class TestCompareDigestRounding(unittest.TestCase):
-    def test_float_noise_is_rounded(self):
-        from myflames.digest import build_compare_digest
-        sidecar = {"before": {"total_time_ms": 0.20727341500000002, "timing_available": True},
-                   "after": {"total_time_ms": 0.6328760000000013, "timing_available": True},
-                   "summary": {}, "operator_deltas": []}
-        digest = build_compare_digest(sidecar)
-        self.assertIn("total time 0.2073 ms -> 0.6329 ms", digest)
 
 
 if __name__ == "__main__":

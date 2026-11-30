@@ -25,8 +25,6 @@ from myflames.output_sidecar import (
     build_sidecar,
     validate_sidecar,
     write_sidecar,
-    load_sidecar,
-    sidecar_path_for,
     _classify_plan_warning,
     _classify_suggestion,
     _split_action_why,
@@ -35,7 +33,6 @@ from myflames.output_sidecar import (
 )
 # Executive summary moved to glossary.py (mysql-expert skill owns the
 # domain knowledge; sidecar just calls it as a dependency).
-from myflames.glossary import generate_executive_summary as _executive_summary
 from myflames.parser import parse_explain, analyze_plan
 from myflames.advisor import advise
 
@@ -517,7 +514,7 @@ class TestValidateSidecarNegative(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# write_sidecar / load_sidecar roundtrip
+# write_sidecar roundtrip
 # ---------------------------------------------------------------------------
 
 class TestSidecarRoundtrip(unittest.TestCase):
@@ -531,7 +528,9 @@ class TestSidecarRoundtrip(unittest.TestCase):
             path = tf.name
         try:
             write_sidecar(path, payload)
-            loaded = load_sidecar(path)
+            with open(path, encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            validate_sidecar(loaded)
             # Semantic equality: every non-timestamp key should survive.
             payload.pop("generated_at")
             loaded.pop("generated_at")
@@ -552,25 +551,6 @@ class TestSidecarRoundtrip(unittest.TestCase):
             self.assertEqual(reparsed["schema_version"], SCHEMA_VERSION)
         finally:
             os.unlink(path)
-
-
-class TestSidecarPathFor(unittest.TestCase):
-
-    def test_svg_extension(self):
-        self.assertEqual(sidecar_path_for("out/foo.svg"),
-                         "out/foo.json")
-
-    def test_html_extension(self):
-        self.assertEqual(sidecar_path_for("x.html"), "x.json")
-
-    def test_no_extension_appends(self):
-        self.assertEqual(sidecar_path_for("/tmp/plan"), "/tmp/plan.json")
-
-    def test_none_returns_none(self):
-        self.assertIsNone(sidecar_path_for(None))
-
-    def test_empty_returns_none(self):
-        self.assertIsNone(sidecar_path_for(""))
 
 
 if __name__ == "__main__":

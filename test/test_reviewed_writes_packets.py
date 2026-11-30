@@ -692,7 +692,7 @@ class PacketTests(unittest.TestCase):
                            extra_flags=['--comments'])
             return evidence
         with mock.patch.object(privileges, 'read_privileges', side_effect=read_actor):
-            plan = accounts.plan_lock(conn, 'app')
+            plan = accounts.plan_change(conn, 'lock', 'app')
             self.assertEqual(plan['actor_server']['wsrep_gcomm_uuid'], UUID)
             other = dict(plan['actor_server'], wsrep_gcomm_uuid='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
             writer = RoutingTransport([other])
@@ -836,7 +836,7 @@ class PacketTests(unittest.TestCase):
             conn, writer = FakeConn(), Writer(error, guard_passed=True)
             conn.run_stdin = writer.run_write
             with mock.patch.object(privileges, 'read_privileges', return_value=actor()):
-                plan = accounts.plan_lock(conn, 'app')
+                plan = accounts.plan_change(conn, 'lock', 'app')
                 out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
             self.assertEqual(out['status'], 'refused_by_server')
             self.assertNotEqual(out.get('outcome'), 'identity_mismatch')

@@ -2109,20 +2109,3 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
 
 # ---- text output ------------------------------------------------------------
 
-
-def _before_text(plan):
-    before = plan["before"]
-    if plan["mode"] == "persist_only":
-        return _persisted_text(plan["variable"], before["persisted_state"])
-    if plan["mode"] == "session":
-        return _shown(plan["variable"], before["session"])
-    return _shown(plan["variable"], before["global"])
-
-
-def _persisted_text(v, state):
-    if not state.get("read"):
-        return "(unreadable)"
-    if not state.get("present"):
-        return "(not persisted)"
-    return "SQL NULL" if state.get("value") is None else _shown(v, state["value"])
-

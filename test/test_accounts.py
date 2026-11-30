@@ -543,7 +543,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(dbops.classify(plan['statements'][0])['count'], 1)
         for name, host in [('x\0y', '%'), ('x', 'bad@host'), ('x', ' host'), ('x', '\n'), (' x', '%')]:
             with self.subTest(name=name, host=host), self.assertRaises(ValueError):
-                a.plan_lock(self.conn, name, host)
+                a.plan_change(self.conn, 'lock', name, host)
 
     def test_regression_random_password_replace_uses_literal_mode(self):
         # MySQL alone supports RANDOM PASSWORD ... REPLACE.
@@ -557,10 +557,10 @@ class AccountsTest(unittest.TestCase):
         self.assertNotIn(password, json.dumps(plan))
         self.assertIn("REPLACE '[redacted]'", plan['statements'][0])
         with self.assertRaisesRegex(ValueError, 'empty host'):
-            a.plan_lock(FakeConn('mariadb'), 'app', '')
+            a.plan_change(FakeConn('mariadb'), 'lock', 'app', '')
         for bad in ('', 'NONE', 'r '):
             with self.assertRaises(ValueError):
-                a.plan_create(FakeConn('mariadb', exists=False), bad, role=True)
+                a.plan_change(FakeConn('mariadb', exists=False), 'create', bad, role=True)
         self.assertEqual(a.parse_account("'app'@'10.0.%'"), ('app', '10.0.%'))
         self.assertEqual(a.parse_account('`a@b`@`h`'), ('a@b', 'h'))
         self.assertEqual(a.parse_account('app'), ('app', '%'))
@@ -617,7 +617,7 @@ class AccountsTest(unittest.TestCase):
                              [a.TAG + 'ALTER USER `app`@`%` WITH MAX_USER_CONNECTIONS 5 PASSWORD EXPIRE INTERVAL 30 DAY'])
         conn = FakeConn('mariadb')
         conn.version = '12.0.2-MariaDB'
-        drop = a.plan_drop(conn, 'app', '%')
+        drop = a.plan_change(conn, 'drop', 'app', '%')
         self.assertIn('1446', ' '.join(drop['warnings']))
 
     def test_grant_scopes(self):

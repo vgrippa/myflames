@@ -3138,7 +3138,7 @@ class TestGalera(unittest.TestCase):
                  ({'wsrep_cluster_address': 'gcomm://a,A', 'hostname': 'b'}, (), None))
         for variables, members, expected in cases:
             with self.subTest(variables=variables, members=members):
-                self.assertEqual(m.configured_nodes(variables, {}, members), expected)
+                self.assertEqual(m.galera_membership(variables, {}, members)['expected'], expected)
         self.assertEqual(m.cluster_address_entries('gcomm://[fe80::1]:4567,B:4568?x=1'),
                          [('fe80::1', 4567), ('b', 4568)])
 

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import _html
 
 from .cache_family import LESSONS as CACHE_FAMILY_LESSONS
 from .index_family import LESSONS as INDEX_FAMILY_LESSONS
@@ -79,24 +78,6 @@ CURRICULUM = [
     "lru",             # cache_family
     "buffer_pool_warmup",  # cache_family: why cold queries hurt
 ]
-
-
-def curriculum_neighbors(lesson_key):
-    """Return ``(prev_key, next_key)`` for T1's Prev/Next footer.
-
-    Skips curriculum entries whose lessons don't exist yet. Returns
-    ``(None, None)`` for unknown lessons so callers can choose not to
-    render a nav bar for out-of-curriculum lessons.
-    """
-    if lesson_key not in LESSONS:
-        return (None, None)
-    track = [k for k in CURRICULUM if k in LESSONS]
-    if lesson_key not in track:
-        return (None, None)
-    i = track.index(lesson_key)
-    prev_key = track[i - 1] if i > 0 else None
-    next_key = track[i + 1] if i + 1 < len(track) else None
-    return (prev_key, next_key)
 
 
 def render_lesson(name: str) -> str:

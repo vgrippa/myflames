@@ -92,9 +92,9 @@ same defaults) and on live MySQL 8.4, 9.7 and 26.7 and MariaDB 11.4 and 13.0:
   type and enable everything else (M/storage/perfschema/pfs_defaults.cc:
   80-140, Ma/storage/perfschema/pfs_defaults.cc:55-100).
 """
-from .server_info import product_name, server_label
+from .server_info import server_label
 from .connector import ConnectorError
-from .perf_common import (Reader, _bytes_text, _count_text, _duration_text, _number, base_report, denied,
+from .perf_common import (Reader, _bytes_text, _duration_text, _number, base_report,
                           lost_note, preflight, reason, table_text)
 
 SCHEMA_VERSION = "instruments-1.0"
@@ -1368,30 +1368,3 @@ def format_text(report):
     lines.append(report["privileges"])
     return "\n".join(lines) + "\n"
 
-
-def preset_text(report, key):
-    """One preset as runnable SQL with comments, then its my.cnf lines."""
-    preset = next(p for p in report["presets"] if p["key"] == key)
-    engine = product_name(report)
-    out = ["-- %s (%s)" % (preset["label"], server_label(report)),
-           "-- %s" % preset["summary"],
-           "-- Gain: %s" % preset["gain"],
-           "-- Cost (%s, rule of thumb): %s" % (preset["cost"]["level"], preset["cost"]["text"])]
-    if preset.get("applied"):
-        out.append("-- This server already matches this preset.")
-    if not report["status"]["enabled"]:
-        out.append("-- Performance Schema is off: turn it on in my.cnf and restart first (see below).")
-    out.append("-- Takes effect at once and lasts until the server restarts. Review and confirm before execution.")
-    out.append(preset["runtime"])
-    if preset.get("restore_setup"):
-        out.append("-- setup_actors and setup_objects differ from the defaults; this restores them:")
-        out.append(preset["restore_setup"])
-    if preset.get("undo"):
-        out.append("-- When you are done:")
-        out.append(preset["undo"])
-    for note in preset["notes"]:
-        out.append("-- Note: %s" % note)
-    out.append("")
-    out.append("# my.cnf, to keep it after a restart:")
-    out.append(preset["config"])
-    return "\n".join(out) + "\n"

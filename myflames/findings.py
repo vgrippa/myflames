@@ -247,12 +247,6 @@ def _docs_for(warning, payload):
     return "https://dev.mysql.com/doc/refman/en/" + rest
 
 
-def known_ignores():
-    """Every token ``--ignore`` accepts: warning and suggestion categories."""
-    from . import output_sidecar
-    return set(output_sidecar._WARNING_CATEGORIES) | set(output_sidecar._SUGGESTION_CATEGORIES)
-
-
 def summarize(findings):
     """Counts by kind and severity, like the upgrade checker's summary."""
     counts = {}
@@ -261,32 +255,4 @@ def summarize(findings):
         counts.setdefault(key, {})
         counts[key][f["severity"]] = counts[key].get(f["severity"], 0) + 1
     return counts
-
-
-def available_triggers(payload):
-    """The set of categories + severities present in this plan's warnings —
-    what a meaningful ``--fail-on`` could match for this plan."""
-    cats = set()
-    for w in payload.get("warnings") or []:
-        cats.add(w.get("category"))
-        cats.add(w.get("severity"))
-    cats.discard(None)
-    return cats
-
-
-def known_triggers():
-    """Every ``--fail-on`` token that *could* match some plan: the full warning
-    category and severity vocabulary plus the special ``any``.
-
-    Distinct from :func:`available_triggers` (what is present in one plan): this
-    is the universe used to reject a misspelled trigger, so ``--fail-on
-    full_scan`` on a clean plan validates as a real (just-unmatched) trigger
-    while ``--fail-on fullscan`` is rejected as a typo. Sourced from the same
-    enum sets the sidecar schema enforces — one source of truth."""
-    # Imported lazily to avoid a module-load cycle (output_sidecar imports
-    # nothing from findings, but keep findings importable standalone).
-    from . import output_sidecar
-    return (set(output_sidecar._WARNING_CATEGORIES)
-            | set(output_sidecar._WARNING_SEVERITIES)
-            | {"any"})
 
