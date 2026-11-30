@@ -243,6 +243,14 @@ It does not connect to a database. Packaged test mode
 requires both `--smoke` and `MYFLAMES_DESKTOP_SMOKE=1`; normal Finder launches do
 not enter it.
 
+A packaged build refuses to start with Chromium's remote debugging switches
+(`--remote-debugging-port`, `--remote-debugging-pipe`): they open an
+unauthenticated loopback DevTools endpoint. The editor-settings and
+preferences smokes attach through that endpoint, so they set
+`MYFLAMES_DESKTOP_AUTOMATION=1` as the explicit opt-in; any other packaged
+launch with the switch quits instead. The variable has no effect on a
+development run.
+
 ## Build the signed release
 
 Releases ship `myflames-<version>-macos-arm64.dmg` and the update zip

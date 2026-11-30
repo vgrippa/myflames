@@ -314,6 +314,34 @@ test('Windows shutdown invokes only the owned process tree once', async () => {
   await Promise.all([backend.stop(), backend.stop()]);
   assert.deepEqual(killed, [12345]); assert.equal(f.calls[0][2].detached, false);
 });
+test('Windows tree kill runs taskkill from System32 by absolute path, never by bare name', async () => {
+  const { windowsTaskkillPath } = require('../backend.cjs');
+  // The launch environment supplies SystemRoot; its name compares without case.
+  assert.equal(windowsTaskkillPath({ SystemRoot: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.equal(windowsTaskkillPath({ SYSTEMROOT: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.equal(windowsTaskkillPath({ systemroot: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  if (!process.env.SystemRoot && !process.env.SYSTEMROOT) {
+    // Unset (or empty) falls back to the standard system folder.
+    assert.equal(windowsTaskkillPath({}), 'C:\\Windows\\System32\\taskkill.exe');
+    assert.equal(windowsTaskkillPath({ SystemRoot: '' }), 'C:\\Windows\\System32\\taskkill.exe');
+  }
+  // The default killTree (no injected one) spawns that absolute path.
+  const f = fixture();
+  const helper = new EventEmitter();
+  helper.kill = () => {};
+  const calls = [];
+  const spawn = (...args) => { calls.push(args); return calls.length === 1 ? f.child : helper; };
+  f.child.kill = () => { setImmediate(() => f.child.emit('exit', 0)); return true; };
+  const ready = startBackend({ ...settings, env: { SystemRoot: 'D:\\WinNT' } }, { platform: 'win32', spawn });
+  f.child.stderr.write('myflames UI: ' + url + '\n');
+  const backend = await ready;
+  const stopping = backend.stop();
+  setImmediate(() => helper.emit('exit', 0));
+  await stopping;
+  assert.equal(calls[1][0], 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.deepEqual(calls[1][1], ['/PID', '12345', '/T', '/F']);
+  assert.equal(calls[1][2].windowsHide, true);
+});
 test('data paths reject symlinks into the protected CLI store', () => {
   const fs = require('node:fs'), os = require('node:os');
   const { dataPath } = require('../backend.cjs');

@@ -255,12 +255,22 @@ function readToolGroups(file, exclude = [], required = false) {
   finally { fs.closeSync(fd); }
 }
 
+// Windows shutdown runs taskkill on the owned process tree. Never resolve it
+// through PATH, where a writable directory placed early would supply the
+// program: use the System32 copy under the inherited SystemRoot (its name
+// compares without case), with C:\Windows as the fallback when it is unset.
+function windowsTaskkillPath(env) {
+  const source = env || {};
+  const key = Object.keys(source).find(name => name.toLowerCase() === 'systemroot');
+  const root = (key && source[key]) || process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
+  return path.win32.join(root, 'System32', 'taskkill.exe');
+}
 function startBackend({ command, args, cwd, env, timeout = 20000, grace = 5000, killWait = 2000, groupsFile = null }, dependencies = {}) {
   const spawnChild = dependencies.spawn || spawn;
   const platform = dependencies.platform || process.platform;
   const killGroup = dependencies.killGroup || ((pid, signal) => process.kill(-pid, signal));
   const killTree = dependencies.killTree || (pid => new Promise((resolve, reject) => {
-    const helper = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    const helper = spawnChild(windowsTaskkillPath(env), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
     const timer = setTimeout(() => { helper.kill(); reject(new Error('Timed out stopping the owned backend process tree.')); }, grace);
     helper.once('error', () => { clearTimeout(timer); reject(new Error('Could not run taskkill to stop the owned backend.')); });
     helper.once('exit', code => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error('Could not stop the owned backend process tree.')); });
@@ -379,4 +389,4 @@ function startBackend({ command, args, cwd, env, timeout = 20000, grace = 5000, 
   return ready;
 }
 module.exports = { parseLaunchLine, sameOrigin, externalLink, backendEnvironment, dataPath, isolatedBackendHome,
-  toolGroupsFile, readToolGroups, startBackend, MAX_TOOL_GROUPS };
+  toolGroupsFile, readToolGroups, startBackend, windowsTaskkillPath, MAX_TOOL_GROUPS };

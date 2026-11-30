@@ -47,7 +47,20 @@ let backend, launching, window, quitting = false, exiting = false, fatal = false
 // macOS restart that lets Squirrel.Mac quit the app itself.
 let preparedUpdate = null, preparing = null, restartingForUpdate = false;
 const smoke = process.argv.includes('--smoke') && (!app.isPackaged || process.env.MYFLAMES_DESKTOP_SMOKE === '1');
-if (!app.requestSingleInstanceLock()) app.quit();
+// A packaged app must never open the unauthenticated loopback DevTools
+// endpoint these Chromium switches create. The packaged smokes attach through
+// it, so they set MYFLAMES_DESKTOP_AUTOMATION=1 as the explicit opt-in; any
+// other packaged launch with the switch refuses to start instead of serving
+// the endpoint (security audit SA2-3).
+function refuseRemoteDebugging(application, env) {
+  if (!application.isPackaged || env.MYFLAMES_DESKTOP_AUTOMATION) return false;
+  return application.commandLine.hasSwitch('remote-debugging-port') ||
+    application.commandLine.hasSwitch('remote-debugging-pipe');
+}
+if (refuseRemoteDebugging(app, process.env)) {
+  process.stderr.write('Refusing to start: the packaged myflames app does not accept remote debugging switches.\n');
+  app.quit();
+} else if (!app.requestSingleInstanceLock()) app.quit();
 else {
   // After the lock: a second launch must not remove an update being staged.
   updater.removeStale(updatesDirectory, app.getVersion());

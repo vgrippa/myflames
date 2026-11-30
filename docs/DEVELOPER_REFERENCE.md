@@ -227,7 +227,13 @@ the updater's (`preload.cjs` exposes `window.myflamesDesktop.update` with
 `myflames:update-restart`, with no arguments; the main process answers only the
 workspace origin's top frame and refuses anything else). Its session refuses
 every permission request except the Fullscreen API for the workspace origin
-(Learn's Full screen).
+(Learn's Full screen). A packaged build refuses to start when
+`--remote-debugging-port` or `--remote-debugging-pipe` is present (an
+unauthenticated loopback DevTools endpoint), unless the launch sets
+`MYFLAMES_DESKTOP_AUTOMATION=1`, the explicit opt-in the editor-settings and
+preferences smokes use to attach. On Windows the owned-tree stop runs
+`taskkill` by absolute path from `%SystemRoot%\System32` (`C:\Windows` when
+SystemRoot is unset), never by bare name through PATH.
 Quitting sends SIGINT to the backend's process group and waits 5 s; `backend.cjs`
 then kills the dump, restore and clone tool groups the backend listed in its
 `runtime/tool-groups-<launch id>.json` file, kills the backend's group and stops
@@ -664,7 +670,8 @@ Windows runner, packages the installer, runs the packaged smoke on
 that artifact (`myflames-<version>-windows-x64-setup.exe` and its `.sha256`,
 from the workflow run of the release commit) as an unsigned preview until
 Windows crash supervision and signing land. Windows quits with
-`taskkill /PID backend /T /F` and is unsigned. Crash supervision is partial
+`taskkill /PID backend /T /F`, run by absolute path from `%SystemRoot%\System32`,
+and is unsigned. Crash supervision is partial
 there: an SSH tunnel's ssh.exe ends with the backend however the backend ends
 (its kill-on-close job object; Windows tunnels are not listed in
 `tool-groups-1.0`), while dump, restore and clone tools still outlive a backend
