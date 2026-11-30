@@ -123,6 +123,49 @@ test('an installed or unreadable staged update is removed at start; a newer one 
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
+test('on Windows the updates and tools folders are machine-local, never the roaming share', () => {
+  // Security audit SA2-4: the roaming AppData can be a redirected share, and
+  // a staged installer there is run without an owner or ACL check.
+  const roaming = 'C:\\Users\\dba\\AppData\\Roaming\\myflames-desktop';
+  const local = 'C:\\Users\\dba\\AppData\\Local';
+  const root = updater.machineDataRoot({ platform: 'win32', dataDirectory: roaming, localAppData: local, folder: 'myflames-desktop' });
+  assert.equal(root, path.join(local, 'myflames-desktop'));
+  assert.ok(!root.startsWith(roaming), 'the updates folder is never under the roaming AppData');
+  // A custom MYFLAMES_DESKTOP_DATA root keeps everything under itself (in-place updates stay refused there).
+  assert.equal(updater.machineDataRoot({ platform: 'win32', dataDirectory: roaming, localAppData: local, folder: 'myflames-desktop', customDataFolder: true }), roaming);
+  // Without a machine-local folder the roaming root is the fallback, not a made-up path.
+  assert.equal(updater.machineDataRoot({ platform: 'win32', dataDirectory: roaming, localAppData: '', folder: 'myflames-desktop' }), roaming);
+  for (const platform of ['darwin', 'linux']) {
+    assert.equal(updater.machineDataRoot({ platform, dataDirectory: '/data/myflames-desktop', localAppData: '/local', folder: 'myflames-desktop' }), '/data/myflames-desktop', platform);
+  }
+});
+
+test('a staged installer left in the old roaming updates folder is deleted, never read or run', () => {
+  // Security audit SA2-4: the pre-move Windows location is emptied of the
+  // updater's own files at startup, and they are never parsed or launched.
+  const dir = folder();
+  stage(dir, {}, 'win32'); // a valid, newer staged installer
+  fs.writeFileSync(path.join(dir, '.myflames-stage-1.part'), 'x');
+  fs.writeFileSync(path.join(dir, 'notes.txt'), 'mine');
+  assert.equal(updater.purgeLegacy(dir, 'win32'), true);
+  assert.deepEqual(fs.readdirSync(dir), ['notes.txt']);
+  // An unreadable record is removed too: the files are never parsed first.
+  const broken = folder();
+  fs.writeFileSync(path.join(broken, updater.MANIFEST), '{');
+  fs.writeFileSync(path.join(broken, 'myflames-3.4.0-windows-x64-setup.exe'), bytes);
+  assert.equal(updater.purgeLegacy(broken, 'win32'), true);
+  assert.deepEqual(fs.readdirSync(broken), []);
+  assert.equal(updater.purgeLegacy(path.join(folder(), 'absent'), 'win32'), false);
+  // A link to the user's own files is never emptied (the POSIX check runs for an injected platform).
+  const documents = folder();
+  fs.writeFileSync(path.join(documents, 'notes.txt'), 'mine');
+  fs.writeFileSync(path.join(documents, updater.MANIFEST), '{');
+  const link = path.join(folder(), 'updates');
+  fs.symlinkSync(documents, link);
+  assert.equal(updater.purgeLegacy(link, 'darwin'), false);
+  assert.deepEqual(fs.readdirSync(documents).sort(), ['notes.txt', updater.MANIFEST].sort());
+});
+
 test('only packaged apps update in place, and on macOS only from Applications', () => {
   const base = { platform: 'darwin', packaged: true, inApplications: true, bundleWritable: true };
   assert.equal(updater.unsupportedReason(base), null);

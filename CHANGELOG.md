@@ -18,6 +18,8 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Security fixes
 
 - The workspace page sends a content security policy that blocks embedded plugins, a changed base address, framing by other pages and form posts to other sites.
+- Windows: downloaded updates and the tools myflames downloads (such as MySQL Shell) now live in the machine-local profile (`%LOCALAPPDATA%`) instead of the roaming one, which can be a network share other people can write to. A staged update left in the old folder is deleted at startup without being opened. MySQL Shell is downloaded again the first time you need it; you can delete the old copy in `%APPDATA%\myflames-desktop\tools`.
+- An update you download yourself is now marked as coming from the internet, so Windows (SmartScreen) and macOS (Gatekeeper) apply their usual checks when you open it.
 - The desktop app refuses to start with Chromium's remote debugging switches (`--remote-debugging-port`, `--remote-debugging-pipe`), which would let any local program control the workspace.
 - Windows: quitting the app runs the system `taskkill` by its full path, so a program placed earlier in `PATH` cannot stand in for it.
 - Files: a remote file or folder whose name contains the saved SSH password or key passphrase is no longer rewritten to `[redacted]` in listings, so it stays openable and a server cannot use planted names to test secret guesses. Secret redaction still covers error messages.

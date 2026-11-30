@@ -818,7 +818,12 @@ establishment and TLS-context construction precede socket registration and
 cannot be interrupted by this watchdog. The destination is `MYFLAMES_DOWNLOADS_DIR` when it names an
 absolute existing directory (the desktop app sets it to the user's Downloads
 folder, because its backend runs with an isolated HOME), else `~/Downloads`,
-else the temporary directory.
+else the temporary directory. A completed download is then marked so the
+operating system's own checks still apply to it (security audit SA2-2): on
+Windows a `Zone.Identifier` stream (the Mark of the Web) with `ZoneId=3` and
+the source URL, on macOS the `com.apple.quarantine` attribute
+(`0083;<epoch hex>;myflames;<UUID>`) written by `/usr/bin/xattr`; a failure
+to mark is logged and never fails the download.
 
 The Software update dialog's **Update** button stages the release's update file
 (`POST /api/app/update/stage`, `app-update-stage-1.0`): the backend first reads
@@ -830,7 +835,10 @@ redirect, host and 200 MiB rules as Download, within 900 seconds
 (`STAGE_DEADLINE`), checks size and SHA-256, publishes the file atomically into
 the desktop app's private updates folder (`MYFLAMES_UPDATES_DIR`, which
 `main.cjs` sets to the updates folder inside the desktop data folder and makes
-mode 0700), removes the updater's own older files there (`staged-update.json`,
+mode 0700; on Windows the updates, tools and runtime folders live in the
+machine-local folder under `%LOCALAPPDATA%` instead, because the roaming data
+folder can be a redirected share whose owner cannot be checked (security audit
+SA2-4)), removes the updater's own older files there (`staged-update.json`,
 release file names and `.myflames-stage-*.part`; anything else stays) and writes `staged-update.json`
 (`staged-update-1.0`: `version`, `platform`, `file`, `size`, `sha256`,
 `staged_at`) atomically. Staging answers at once and runs in a background
@@ -848,10 +856,14 @@ refuse it and touch nothing.
 `active_operations` (dump, restore and clone jobs queued or running). At
 startup, after the single-instance lock, the desktop app removes a staged
 update that is not newer than itself (installed) or whose record cannot be
-read. In development only (never a frozen backend, and the desktop's environment
+read. On Windows it also deletes the updater's own files left in the roaming
+updates folder used before the machine-local move, without reading or running
+them. In development only (never a frozen backend, and the desktop's environment
 allowlist drops both variables), when `MYFLAMES_TEST_UPDATE` and
 `MYFLAMES_TEST_UPDATE_FILE` (an absolute path to a regular file) are set,
-staging copies that file instead of downloading.
+staging copies that file instead of downloading. The simulated release that
+`MYFLAMES_TEST_UPDATE` makes `check_for_updates` return is likewise ignored
+by a frozen backend.
 The page then calls `window.myflamesDesktop.update.prepare()`.
 `updater.cjs` reads `staged-update.json` from the fixed folder only (no links
 followed, at most 4096 bytes, the file name pattern above, this platform, a

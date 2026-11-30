@@ -12,14 +12,25 @@ app.setName('myflames');
 process.on('SIGTERM', () => app.quit());
 process.on('SIGINT', () => app.quit());
 app.enableSandbox();
+const dataFolderName = app.isPackaged ? 'myflames-desktop' : 'myflames-desktop-development';
+const customDataFolder = !!process.env.MYFLAMES_DESKTOP_DATA;
 const dataDirectory = dataPath(process.env.MYFLAMES_DESKTOP_DATA ||
-  path.join(app.getPath('appData'), app.isPackaged ? 'myflames-desktop' : 'myflames-desktop-development'), os.homedir());
+  path.join(app.getPath('appData'), dataFolderName), os.homedir());
 fs.mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
 app.setPath('userData', dataDirectory);
 app.setPath('sessionData', path.join(dataDirectory, 'chromium'));
+// On Windows the default data folder is the roaming AppData, which can be a
+// redirected share: the folders the app executes files from (updates, tools,
+// runtime) live under the machine-local folder instead (security audit
+// SA2-4). macOS and Linux keep one root, covered by the owner and mode
+// checks; app.getPath('localAppData') exists only on Windows.
+const machineDirectory = dataPath(updater.machineDataRoot({ platform: process.platform, dataDirectory,
+  localAppData: process.platform === 'win32' ? app.getPath('localAppData') : null,
+  folder: dataFolderName, customDataFolder }), os.homedir());
+fs.mkdirSync(machineDirectory, { recursive: true, mode: 0o700 });
 // The backend downloads and checks an update here (MYFLAMES_UPDATES_DIR);
 // updater.cjs reads it back from this fixed folder only.
-const updatesDirectory = path.join(dataDirectory, 'updates');
+const updatesDirectory = path.join(machineDirectory, 'updates');
 fs.mkdirSync(updatesDirectory, { recursive: true, mode: 0o700 });
 // mkdir leaves an existing folder's mode alone; updater.checkFolder refuses
 // one that is shared, owned by someone else or a link.
@@ -41,7 +52,7 @@ function prepareToolsDirectory(dataDirectory) {
   }
   return directory;
 }
-const toolsDirectory = prepareToolsDirectory(dataDirectory);
+const toolsDirectory = prepareToolsDirectory(machineDirectory);
 let backend, launching, window, quitting = false, exiting = false, fatal = false, blockedSmokeRequests = 0;
 // The update the person chose to install ({ version, relaunch }), and the
 // macOS restart that lets Squirrel.Mac quit the app itself.
@@ -64,6 +75,9 @@ if (refuseRemoteDebugging(app, process.env)) {
 else {
   // After the lock: a second launch must not remove an update being staged.
   updater.removeStale(updatesDirectory, app.getVersion());
+  // A staged installer left in the roaming updates folder Windows used
+  // before the machine-local move must never run: it is deleted unread.
+  if (machineDirectory !== dataDirectory) updater.purgeLegacy(path.join(dataDirectory, 'updates'), process.platform);
   // An autoUpdater error with no listener would throw in the main process;
   // prepareMac listens while it works, and this keeps any later one harmless.
   autoUpdater.on('error', () => {});
@@ -189,7 +203,7 @@ async function start() {
     cwd: app.isPackaged ? process.resourcesPath : root, env,
     // Where the backend lists the dump, restore and clone tool process groups
     // it owns, so quitting stops them even if the backend must be killed.
-    groupsFile: process.platform === 'win32' ? null : toolGroupsFile(dataDirectory),
+    groupsFile: process.platform === 'win32' ? null : toolGroupsFile(machineDirectory),
   });
   backend = await launching;
   if (quitting) { await backend.stop(); return; }

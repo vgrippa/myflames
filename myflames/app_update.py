@@ -20,6 +20,7 @@ import socket
 import ssl
 import stat
 import string
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from . import __version__
 from .tls import Watchdog, WatchedHTTPSHandler, https_context
@@ -217,7 +219,9 @@ def check_for_updates(force=False):
         if not force and "result" in _CACHE and (now - _CACHE["timestamp"]) < CACHE_TTL:
             return dict(_CACHE["result"])
 
-    test_override = os.environ.get("MYFLAMES_TEST_UPDATE")
+    # Development and tests only: a frozen (packaged) backend never honors
+    # the hook, as in stage_update (security audit SA2, hardening).
+    test_override = os.environ.get("MYFLAMES_TEST_UPDATE") if not getattr(sys, "frozen", False) else None
     if test_override:
         plat, _ = detect_system_target()
         update_name = ("myflames-%s-macos-arm64.zip" % test_override if plat == "darwin" else
@@ -849,6 +853,40 @@ def _downloads_directory():
     return Path(os.environ.get("TMPDIR", "/tmp"))
 
 
+def _zone_identifier(source_url):
+    """The Mark of the Web stream content for a file saved from *source_url*:
+    ZoneId=3 (the internet zone) and the address it came from."""
+    return "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=%s\r\n" % source_url
+
+
+def _quarantine_value():
+    """A com.apple.quarantine attribute value as browsers write it:
+    flags;epoch-seconds-in-hex;agent;UUID (0083 marks a download from the
+    internet the operating system should check before it is opened)."""
+    return "%04x;%x;myflames;%s" % (0x0083, int(time.time()), str(uuid.uuid4()).upper())
+
+
+def _mark_downloaded_from_internet(path, source_url, platform=None, runner=None):
+    """Mark a saved download so the operating system's own reputation check
+    still applies to it: the Mark of the Web (a Zone.Identifier stream) on
+    Windows, the com.apple.quarantine attribute on macOS. Best effort: a
+    failure is logged and never fails the download (security audit SA2-2)."""
+    platform = sys.platform if platform is None else platform
+    try:
+        if platform == "win32":
+            with open(str(path) + ":Zone.Identifier", "w", encoding="ascii") as stream:
+                stream.write(_zone_identifier(source_url))
+        elif platform == "darwin":
+            # CPython exposes no setxattr on macOS; the xattr tool by its
+            # fixed path writes the attribute.
+            run = subprocess.run if runner is None else runner
+            run(["/usr/bin/xattr", "-w", "com.apple.quarantine", _quarantine_value(), str(path)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        sys.stderr.write("myflames: the downloaded update could not be marked for the "
+                         "operating system's checks (%s).\n" % exc)
+
+
 def download_binary_update(asset_url=None, release_url=None):
     """Download update asset or return release page url for user."""
     if release_url:
@@ -937,6 +975,7 @@ def download_binary_update(asset_url=None, release_url=None):
             except FileExistsError:
                 index += 1
                 dest_file = downloads_dir / ("%s (%d)%s" % (stem, index, extension))
+        _mark_downloaded_from_internet(str(dest_file), asset_url)
         return {
             "status": "downloaded",
             "download_path": str(dest_file),
