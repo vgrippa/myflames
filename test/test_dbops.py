@@ -5872,6 +5872,17 @@ class TestConnectionErrorText(unittest.TestCase):
     the client's own error line (libmysql/errmsg.cc and MariaDB
     sql-common/errmsg.c texts)."""
 
+    def test_only_the_client_error_line_counts(self):
+        # B31: text shaped like an error (a password, a statement) is not one.
+        for text in ("Could not apply: ALTER USER u IDENTIFIED BY 'ERROR 2003 x'",
+                     "The note reads ERROR 1045 somewhere", "ERROR 20031 is not a code"):
+            with self.subTest(text=text):
+                self.assertIsNone(dbops.connection_error_text(text))
+        lead = dbops.connection_error_text("mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL "
+                                           "server on 'db:3306' (61)")
+        self.assertTrue(lead.startswith("Could not connect to the server."), lead)
+        self.assertIn("ERROR 2003 (HY000)", lead)
+
     def test_cannot_connect_mysql_and_mariadb(self):
         mysql = "ERROR 2003 (HY000): Can't connect to MySQL server on '127.0.0.1:3306' (61)"
         text = dbops.connection_error_text("Could not read the server status: " + mysql)

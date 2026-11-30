@@ -6301,11 +6301,14 @@ def connection_error_text(text):
     problem.
     """
     raw = re.sub(r"mysql client exited \d+:\s*", "", str(text or ""))
-    m = re.search(r"\bERROR\s+(\d{3,5})\b", raw)
+    # The client's own error line (error_code's shapes), never statement or
+    # password text that merely reads like one.
+    m = _ERROR_LINE.search(raw)
     if not m:
         return None
-    code = int(m.group(1))
-    tail = " ".join(raw[m.start():].split())
+    code = int(next(g for g in m.groups() if g is not None))
+    start = m.start() + max(0, m.group(0).find("ERROR"))
+    tail = " ".join(raw[start:].split())
     if code in (2002, 2003):
         lead = _CANNOT_CONNECT_SOCKET if "through socket" in tail else _CANNOT_CONNECT
     elif code == 2005:
