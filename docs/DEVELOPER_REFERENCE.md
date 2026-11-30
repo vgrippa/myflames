@@ -9572,7 +9572,7 @@ schema. The view obtains database names from the connected server, accepts a typ
 JSON without a database connection. `POST /api/schema-diagram/export
 {format, diagram}` generates SQL or Mermaid as `{text, warnings}`. All routes
 use the normal authentication boundary. Imports and exports never execute SQL.
-Text and model input are capped at 2 MiB; the model caps are 200 tables,
+Text and model input are capped at 4 MiB; the model caps are 200 tables,
 10,000 columns, 1,000 relationships, and 20,000 index key parts. SQL parsing is
 bounded to 100,000 tokens, 64 nesting levels, and 2,000 statements. Live reads
 use four schema-scoped metadata queries sharing a 30-second budget. The frontend validates the model before rendering and

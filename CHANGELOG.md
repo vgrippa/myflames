@@ -8,6 +8,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Improvements
 
+- Database diagram: imports and diagrams can now be up to 4 MiB (was 2 MiB), so large schemas with long or punctuation-heavy names import as Mermaid.
 - Query editor: large scripts start running sooner. The checks myflames runs before sending a script read each statement once instead of several times, so a 15,000-row INSERT is ready in about a quarter of the time.
 - Readyset: exporting cache definitions that contain backslashes is faster on large exports; the password redaction reads such definitions once instead of twice when the backslashes cannot change where a quoted value ends.
 

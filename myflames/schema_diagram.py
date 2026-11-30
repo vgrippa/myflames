@@ -18,7 +18,7 @@ from .connector import ConnectorError
 from .perf_common import check_schema, literal, named_rows
 
 SCHEMA_VERSION = 'schema-diagram-1.0'
-MAX_BYTES = 2 * 1024 * 1024
+MAX_BYTES = 4 * 1024 * 1024
 MAX_TABLES, MAX_COLUMNS, MAX_RELATIONSHIPS, MAX_KEY_PARTS = 200, 10000, 1000, 20000
 MAX_TOKENS, MAX_DEPTH, MAX_STATEMENTS = 100000, 64, 2000
 READ_SECONDS = 30
@@ -41,7 +41,7 @@ def _text(value, label, limit=256, empty=False):
 def _input_text(text):
     _text(text, 'diagram text', MAX_BYTES, empty=True)
     if len(text.encode('utf-8')) > MAX_BYTES:
-        raise ValueError('Diagram input exceeds 2 MiB.')
+        raise ValueError('Diagram input exceeds 4 MiB.')
     return text
 
 
@@ -104,12 +104,12 @@ def validate_diagram(value):
         else:
             raise ValueError('Diagram values must be JSON values.')
         if size > MAX_BYTES:
-            raise ValueError('Diagram input exceeds 2 MiB.')
+            raise ValueError('Diagram input exceeds 4 MiB.')
     # The traversal bounds memory and recursion before serialization. Its
     # estimate is not exact JSON punctuation accounting; enforce the wire
     # byte limit too, using compact UTF-8 rather than character count.
     if len(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > MAX_BYTES:
-        raise ValueError('Diagram input exceeds 2 MiB.')
+        raise ValueError('Diagram input exceeds 4 MiB.')
     if not isinstance(value, dict) or value.get('schema_version') != SCHEMA_VERSION:
         raise ValueError('Expected schema-diagram-1.0 JSON.')
     tables, relationships = value.get('tables'), value.get('relationships')

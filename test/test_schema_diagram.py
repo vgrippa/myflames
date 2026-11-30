@@ -246,7 +246,7 @@ class TestDiagramJSON(unittest.TestCase):
         dumps = json.dumps
         with mock.patch.object(d, 'MAX_BYTES', len(wire) - 1):
             with mock.patch.object(d.json, 'dumps', wraps=dumps) as serialized:
-                with self.assertRaisesRegex(ValueError, '2 MiB'): d.validate_diagram(model)
+                with self.assertRaisesRegex(ValueError, '4 MiB'): d.validate_diagram(model)
                 self.assertTrue(serialized.called)
         with mock.patch.object(d, 'MAX_BYTES', len(wire)):
             self.assertEqual(d.validate_diagram(model), model)

@@ -247,8 +247,8 @@ try{
  const jsonFile=path.join(temp,"layout.json");await fs.writeFile(jsonFile,JSON.stringify(exported));
  await click("Import");const chooser=await page.waitForSelector('input[type="file"]');await chooser.uploadFile(jsonFile);await page.waitForFunction(()=>document.querySelector(".diagram-paste textarea").value.includes("schema-diagram-1.0"));
  await click("Import diagram");await page.waitForFunction(()=>!document.querySelector("dialog[open]"));assert.deepEqual(await page.evaluate(()=>window.diagramDocument.diagram.layout.positions.customers),moved);
- const huge=path.join(temp,"large.sql");await fs.writeFile(huge,"x".repeat(2*1024*1024+1));await click("Import");await page.$('input[type="file"]').then(e=>e.uploadFile(huge));
- await page.waitForFunction(()=>document.querySelector("dialog")?.textContent.includes("2 MiB"));await click("Cancel");
+ const huge=path.join(temp,"large.sql");await fs.writeFile(huge,"x".repeat(4*1024*1024+1));await click("Import");await page.$('input[type="file"]').then(e=>e.uploadFile(huge));
+ await page.waitForFunction(()=>document.querySelector("dialog")?.textContent.includes("4 MiB"));await click("Cancel");
  // Parser failure retains the diagram and stays in the import sheet.
  importFailure=true;await click("Import");await input(".diagram-paste textarea","DROP DATABASE shop");await click("Import diagram");await page.waitForFunction(()=>document.querySelector("dialog")?.textContent.includes("Unsupported SQL"));
  assert.equal(await page.$$(".diagram-table").then(x=>x.length),6);await click("Cancel");importFailure=false;
