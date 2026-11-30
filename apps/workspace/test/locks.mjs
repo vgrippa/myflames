@@ -136,6 +136,14 @@ try {
     const body = JSON.parse(request.postData() || "{}");
     if (pathname === "/api/live/kill") assert.match(body.review_token, /^[A-Za-z0-9_-]{43}$/);
     seen.push({ path: pathname, ...body });
+    // A passthrough entry is recorded like a mock but answered by the real
+    // server, held back until its wait promise resolves (a review prepared late).
+    if (mock.passthrough) {
+      const pass = () => void request.continue();
+      if (mock.wait) void mock.wait.then(pass);
+      else pass();
+      return;
+    }
     // A lock report is captured when its read ends: a moment after the request,
     // as a real read takes time. The Kill note only trusts reports read after its answer.
     const payload = () => (pathname === "/api/live/locks" && mock.body && typeof mock.body === "object"
@@ -641,6 +649,46 @@ try {
     [declined()[2].operation, declined()[2].statements, declined()[2].target.mode],
     ["kill_query", ["/*myflames:kill*/ KILL QUERY 53"], "query"],
   );
+
+  // A review that arrives only after its sheet was dismissed goes back to the
+  // server: hold the prepare answer, dismiss the sheet (Escape, then Cancel),
+  // then release it. The page posts the late review's token to
+  // /api/review/revoke, the real backend revokes it, and no KILL is sent.
+  const revokeCalls = () => seen.filter((s) => s.path === "/api/review/revoke");
+  mocks["/api/review/revoke"] = { passthrough: true };
+  const killsBeforeRevoke = killCalls().length;
+  const lateTokens = [];
+  for (const dismiss of ["Escape", "Cancel"]) {
+    let releasePrepare;
+    mocks["/api/live/kill/prepare"] = { passthrough: true, wait: new Promise((resolve) => { releasePrepare = resolve; }) };
+    await page.locator(killButton).click();
+    await page.waitForSelector("dialog.kill-dialog[open]");
+    // The review is still on its way: the confirm button says so and cannot confirm.
+    await page.waitForFunction(
+      () => document.querySelector("dialog.kill-dialog .sheet-actions .danger-solid")?.getAttribute("aria-disabled") === "true",
+    );
+    assert.equal(await page.$eval("dialog.kill-dialog .sheet-actions .danger-solid", (e) => e.title),
+      "Preparing the action for review.");
+    const prepareAnswered = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/live/kill/prepare");
+    if (dismiss === "Escape") await page.keyboard.press("Escape");
+    else await page.locator(".sheet-actions ::-p-text(Cancel)").click();
+    await page.waitForFunction(() => !document.querySelector("dialog.kill-dialog"));
+    const revokeAnswered = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/review/revoke");
+    releasePrepare();
+    const review = await (await prepareAnswered).json();
+    assert.match(review.review_token, /^[A-Za-z0-9_-]{43}$/, `the late review (${dismiss}) carries the server's token`);
+    lateTokens.push(review.review_token);
+    assert.equal((await (await revokeAnswered).json()).revoked, true, `the backend revoked the token that arrived after ${dismiss}`);
+    assert.equal(revokeCalls().at(-1).review_token, review.review_token,
+      `the page handed back the token of the review that arrived after ${dismiss}`);
+    assert.equal(killCalls().length, killsBeforeRevoke, "a dismissed sheet never sends the KILL");
+  }
+  delete mocks["/api/live/kill/prepare"];
+  // Each late review goes back exactly once (an earlier section's own
+  // decline may also revoke its review here).
+  for (const token of lateTokens)
+    assert.equal(revokeCalls().filter(c => c.review_token === token).length, 1, "each late review goes back exactly once");
+
   await page.locator(killButton).click();
   await page.waitForSelector("dialog.kill-dialog[open]");
   mocks["/api/live/kill"] = { status: 200, body: { schema_version: "kill-1.0", status: "refused", connection_id: 53,
