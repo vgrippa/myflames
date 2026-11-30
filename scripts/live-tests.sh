@@ -104,6 +104,8 @@ pxc_lane=""
 writes_lane=""
 ga_lane=""
 kill_lane=""
+proxysql_lane=""
+proxysql_labs=""
 ic_labs=""
 galera_labs=""
 pxc_labs=""
@@ -123,8 +125,11 @@ case "$selection" in
   ga)       labs="";                    ga_lane="live_writes_ga" ;;
   kill)     labs="galera pxc";          kill_lane="live_kill"; kill_labs="galera pxc" ;;
   all)      labs="ic galera pxc proxysql"
-            ic_lane="live_ic_group_routing live_topology_ic live_shell live_editor_proxysql"
+            ic_lane="live_ic_group_routing live_topology_ic live_shell"
             ic_labs="ic proxysql"
+            # ProxySQL fronts Galera: its health gate needs the Galera nodes the
+            # galera lane crashes and recovers, so it runs after that lane (B1).
+            proxysql_lane="live_editor_proxysql"; proxysql_labs="ic galera proxysql"
             galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera"; galera_labs="galera"
             pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
             writes_lane="live_writes"; writes_labs="ic galera"
@@ -218,6 +223,10 @@ pids=""
 rc=0
 for pid in $pids; do wait "$pid" || rc=1; done
 
+# The ProxySQL editor suite needs every Galera and InnoDB Cluster node back,
+# so it starts once the membership-changing lanes are done.
+[ -n "$proxysql_lane" ] && run_lane proxysql "$proxysql_labs" $proxysql_lane
+
 # Writes to one member of each cluster run only once the membership-changing
 # suites on both clusters are done.
 [ -n "$writes_lane" ] && run_lane writes "$writes_labs" $writes_lane
@@ -226,7 +235,7 @@ for pid in $pids; do wait "$pid" || rc=1; done
 # and its lock-wait tests hold locks, so it never overlaps another suite.
 [ -n "$kill_lane" ] && run_lane kill "$kill_labs" $kill_lane
 
-for lane in ic galera pxc writes kill ga; do
+for lane in ic galera pxc proxysql writes kill ga; do
   [ -f "$tmp/$lane.log" ] || continue
   grep -E '^(PASS|FAIL|ERROR|SKIP) ' "$tmp/$lane.log" || true
   [ "$(cat "$tmp/$lane.rc" 2>/dev/null || echo 1)" = "0" ] || {
