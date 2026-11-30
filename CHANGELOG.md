@@ -6,6 +6,10 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ## [Unreleased]
 
+### Improvements
+
+- Readyset: exporting cache definitions that contain backslashes is faster on large exports; the password redaction reads such definitions once instead of twice when the backslashes cannot change where a quoted value ends.
+
 ### Bug fixes
 
 - Settings: the help text under a select (Clusters > Host commands, Workspace > Diagram wheel zoom speed) no longer sits flush against the select; it keeps the same small gap a field and its hint have everywhere else.

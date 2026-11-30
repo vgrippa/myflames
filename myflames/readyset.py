@@ -1326,6 +1326,23 @@ _EXPORT_URL_UNSAFE_CHARS = frozenset("\\'\"`/*-#\r\n\v\f\x1c\x1d\x1e\x85\u2028\u
 _EXPORT_URL_CODE_UNSAFE = re.compile(
     r"[\\'\"`#\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029;=,]|/\*|\*/|--"
 )
+# In lex_sql's server pass the escapes flag is read only while scanning a
+# string body, where a backslash consumes the next char (identifiers escape
+# only by doubling). The two backslash readings can therefore diverge only
+# at an odd-length backslash run immediately before a quote char; an even
+# run leaves the quote a delimiter under both readings. The lookbehind starts
+# a match only at the first backslash of a run, so a long run that ends in no
+# quote is scanned once (without it, every position inside the run retries
+# the whole run: quadratic on server-provided text).
+_EXPORT_BACKSLASH_RUN_QUOTE = re.compile(r"(?<!\\)\\+['\"]")
+
+
+def _export_backslash_inert(sql):
+    """True when *sql* lexes identically with and without backslash escapes."""
+    for match in _EXPORT_BACKSLASH_RUN_QUOTE.finditer(sql):
+        if (match.end() - match.start()) % 2 == 0:
+            return False
+    return True
 
 
 def _export_url_spans(sql, backslash_escapes=True, prefixes=None, scan=None, skipped=None):
@@ -1487,15 +1504,16 @@ def _export_literal_password_spans(sql, password, backslash_escapes=True, scan=N
         scan = dbops.lex_sql(sql, backslash_escapes=backslash_escapes)
     unclosed = set(scan["unclosed"])
     for kind, start, end in scan["tokens"]:
-        tok = sql[start:end]
         replacement = None
         if kind == "string":
+            tok = sql[start:end]
             closed = (start, end) not in unclosed and len(tok) >= 2 and tok[-1] == tok[0]
             quote = tok[0] if tok[:1] in ("'", '"') else "'"
             body = tok[1:-1] if closed else tok[1:]
             if _export_token_has_password(body, password, quote):
                 replacement = quote + dbops.REDACTED + quote
         elif kind == "comment":
+            tok = sql[start:end]
             closed = (start, end) not in unclosed
             if tok.startswith("/*"):
                 body = tok[2:-2] if closed and tok.endswith("*/") and len(tok) >= 4 else tok[2:]
@@ -1511,12 +1529,20 @@ def _export_literal_password_spans(sql, password, backslash_escapes=True, scan=N
             yield start, end, replacement
 
 
-def _merge_export_literal_spans(sql, password, scan1=None, scan2=None):
-    """Merge password-bearing string/comment spans across both backslash readings."""
+def _merge_export_literal_spans(sql, password, scan1=None, scan2=None, second_reading=None):
+    """Merge password-bearing string/comment spans across both backslash readings.
+
+    *second_reading* defaults to "any backslash present"; callers that can
+    prove the two readings lex identically (see :func:`_export_backslash_inert`)
+    pass False, which is safe because both generators then yield identical
+    spans and merging a stream with its own duplicate collapses to it.
+    """
     if not isinstance(password, str) or not password:
         return []
+    if second_reading is None:
+        second_reading = "\\" in sql
     spans = _export_literal_password_spans(sql, password, True, scan=scan1)
-    if "\\" in sql:
+    if second_reading:
         spans = heapq.merge(spans, _export_literal_password_spans(sql, password, False, scan=scan2))
     merged, pending = [], None
     for start, end, replacement in spans:
@@ -1892,9 +1918,14 @@ def _redact_export_sql(sql, password=None):
     raw_sql = sql
     has_backslash = "\\" in raw_sql
     scan1 = dbops.lex_sql(raw_sql, backslash_escapes=True)
-    scan2 = dbops.lex_sql(raw_sql, backslash_escapes=False) if has_backslash else scan1
+    # The escapes=False reading is computed only when a backslash can change
+    # a quote boundary; otherwise scan2 would equal scan1 (see
+    # _export_backslash_inert), so every second-reading pass reuses scan1.
+    second_reading = has_backslash and not _export_backslash_inert(raw_sql)
+    scan2 = dbops.lex_sql(raw_sql, backslash_escapes=False) if second_reading else scan1
 
-    lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2)
+    lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2,
+                                            second_reading=second_reading)
 
     url_spans1, url_spans2 = [], []
     url_skipped1, url_skipped2 = [], []
@@ -1903,21 +1934,21 @@ def _redact_export_sql(sql, password=None):
         if prefixes:
             url_spans1 = list(_export_url_spans(raw_sql, True, prefixes, scan=scan1, skipped=url_skipped1))
             url_spans2 = (list(_export_url_spans(raw_sql, False, prefixes, scan=scan2, skipped=url_skipped2))
-                          if has_backslash else url_spans1)
-            if not has_backslash:
+                          if second_reading else url_spans1)
+            if not second_reading:
                 url_skipped2 = url_skipped1
     if (_has_uncovered_url_prefix(url_skipped1, url_spans1) or
-            (has_backslash and _has_uncovered_url_prefix(url_skipped2, url_spans2))):
+            (second_reading and _has_uncovered_url_prefix(url_skipped2, url_spans2))):
         return _EXPORT_AMBIGUOUS_COMMENT, True
     url_disagree = url_spans1 != url_spans2
-    url_spans = _merge_export_url_spans(url_spans1, url_spans2 if has_backslash else None)
+    url_spans = _merge_export_url_spans(url_spans1, url_spans2 if second_reading else None)
 
     ident_spans1 = _export_identifier_spans(raw_sql, True, scan=scan1)
-    ident_spans2 = _export_identifier_spans(raw_sql, False, scan=scan2) if has_backslash else ident_spans1
+    ident_spans2 = _export_identifier_spans(raw_sql, False, scan=scan2) if second_reading else ident_spans1
 
     if url_spans:
         if (not _export_url_spans_safe(raw_sql, url_spans, scan1, ident_spans1) or
-                (has_backslash and not _export_url_spans_safe(raw_sql, url_spans, scan2, ident_spans2))):
+                (second_reading and not _export_url_spans_safe(raw_sql, url_spans, scan2, ident_spans2))):
             return _EXPORT_AMBIGUOUS_COMMENT, True
 
     if url_disagree:

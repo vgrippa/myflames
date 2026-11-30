@@ -2691,6 +2691,59 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
                             label, small, large, ratio),
                     )
 
+    def test_export_redaction_skips_inert_second_backslash_reading(self):
+        # Counts lexer work instead of wall time, so CI load cannot flake it.
+        # Backslashes in even runs before non-quotes lex identically under
+        # both backslash_escapes readings (lex_sql's server pass escapes only
+        # inside string bodies), so the export redactor must scan once; a
+        # second full pass over large definitions made redaction superlinear
+        # in wall time on slow runners.
+        self.assertTrue(readyset._export_backslash_inert("'a\\\\b'"))
+        self.assertTrue(readyset._export_backslash_inert("'a\\\\'"))
+        self.assertFalse(readyset._export_backslash_inert("'a\\'b'"))
+        self.assertFalse(readyset._export_backslash_inert("'a\\\\\\'b'"))
+
+        header = "CREATE CACHE FROM SELECT * FROM t WHERE "
+        unit = ("`col` = 1 AND `mysql://u:id@h` = 2 AND d = 'a\\\\b' AND "
+                "u = 'mysql://u:pw@h/db' AND ")
+        sql = header + unit * ((512 * 1024) // len(unit)) + "1 = 1"
+
+        real_lex = dbops.lex_sql
+        calls = []
+
+        def counting_lex(*args, **kwargs):
+            calls.append(kwargs.get("backslash_escapes", True))
+            return real_lex(*args, **kwargs)
+
+        with mock.patch.object(dbops, "lex_sql", counting_lex):
+            output, changed = readyset._redact_export_sql(sql, "PW")
+        self.assertTrue(changed)
+        self.assertNotEqual(output, readyset._EXPORT_AMBIGUOUS_COMMENT)
+        self.assertNotIn("pw@h", output)
+        self.assertEqual(calls, [True])
+
+        # An odd backslash run before a quote can move the quote boundary, so
+        # both readings must still be scanned (fail-closed contract intact).
+        active = header + "d = 'a\\\\\\'b' AND u = 'mysql://u:pw@h/db'"
+        del calls[:]
+        with mock.patch.object(dbops, "lex_sql", counting_lex):
+            output2, changed2 = readyset._redact_export_sql(active, "PW")
+        self.assertEqual(calls, [True, False])
+        self.assertTrue(changed2)
+        self.assertNotIn("pw@h", output2)
+
+    def test_export_backslash_inertness_check_is_linear_on_long_runs(self):
+        # A long backslash run that ends in no quote must be scanned once,
+        # not retried from every position inside it (quadratic: 80,000
+        # backslashes took 20 s before the lookbehind).
+        sql = "CREATE CACHE FROM SELECT * FROM t WHERE d = '" + "\\" * (2 * 1024 * 1024) + "x'"
+        started = time.perf_counter()
+        self.assertTrue(readyset._export_backslash_inert(sql))
+        self.assertLess(time.perf_counter() - started, 2.0)
+        # A run's parity is still judged from its first backslash.
+        self.assertFalse(readyset._export_backslash_inert("'" + "\\" * 5 + "'b'"))
+        self.assertTrue(readyset._export_backslash_inert("'" + "\\" * 4 + "'"))
+
     def test_export_redaction_password_matches_redaction_marker(self):
         # An existing marker counts as a credential only in a credential form
         # when the connection password is unrelated; when the connection
