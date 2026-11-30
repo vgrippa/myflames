@@ -3641,7 +3641,12 @@ class TestPasswordOptionFileSafety(unittest.TestCase):
                          'exit 1\n')
         os.chmod(stub, 0o700)
         password = 'Interrupted-Thread-Pw-7'
-        child = ("import sys, threading, time\n"
+        child = ("import sys, threading, time, faulthandler, signal\n"
+                 "faulthandler.register(signal.SIGUSR1, all_threads=True)\n"
+                 # A suite started in the background inherits SIGINT ignored,
+                 # and Python then installs no Ctrl-C handler; the desktop
+                 # starts the backend with the default disposition.
+                 "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
                  "sys.path.insert(0, %r)\n"
                  "from myflames.connector import MySQLConnection\n"
                  "conn = MySQLConnection('127.0.0.1', port=9, user='u', password=%r, binary=%r)\n"
@@ -3670,7 +3675,14 @@ class TestPasswordOptionFileSafety(unittest.TestCase):
         os.killpg(proc.pid, signal.SIGINT)  # the desktop's quit (backend.cjs stop())
         # Interpreter shutdown can take several seconds under a loaded
         # parallel suite; the assertion is that it exits and cleans up.
-        proc.wait(timeout=30)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.kill(proc.pid, signal.SIGUSR1)  # dump every thread's stack to stderr
+            time.sleep(1)
+            proc.kill()
+            proc.wait()
+            self.fail('the backend did not exit on SIGINT; its threads:\n%s' % proc.stderr.read().decode()[-6000:])
         self.assertIsNotNone(proc.returncode, 'the backend did not exit on SIGINT')
         try:
             os.killpg(proc.pid, signal.SIGKILL)
