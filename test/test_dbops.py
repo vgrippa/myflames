@@ -5491,12 +5491,22 @@ class TestRedaction(unittest.TestCase):
         for raw, expected in preserved:
             with self.subTest(preserved=raw):
                 self.assertEqual(dbops.redact(raw), expected)
-        # Fail-closed rules remain intact for unproven delimiters, REPLACE 'old-password',
-        # non-credential strings ending in password, and cut/unbalanced overlaps.
+        # 3.7.0 (PW5): a literal that ends in a credential word and closes under
+        # both quote readings opens no value, so the text after it is kept
+        # (before, stored copies lost it). The value itself stays hidden.
+        for raw, expected in (
+            ("ALTER USER u IDENTIFIED BY 'dev-password'$$ SELECT 'S3cr3t'",
+             "ALTER USER u IDENTIFIED BY '[redacted]'$$ SELECT 'S3cr3t'"),
+            ("ALTER USER u IDENTIFIED BY 'a' REPLACE 'old-password'; SELECT 1;",
+             "ALTER USER u IDENTIFIED BY '[redacted]' REPLACE '[redacted]'; SELECT 1;"),
+            ("INSERT INTO notes VALUES (1, 'reset the password'); SELECT 1;",
+             "INSERT INTO notes VALUES (1, 'reset the password'); SELECT 1;"),
+        ):
+            with self.subTest(kept=raw[:60]):
+                self.assertEqual(dbops.redact(raw), expected)
+        # Fail-closed rules remain intact for unproven delimiters and cut or
+        # unbalanced overlaps.
         for raw, forbidden in (
-            ("ALTER USER u IDENTIFIED BY 'dev-password'$$ SELECT 'S3cr3t'", "S3cr3t"),
-            ("ALTER USER u IDENTIFIED BY 'a' REPLACE 'old-password'; SELECT 1;", "SELECT 1;"),
-            ("INSERT INTO notes VALUES (1, 'reset the password'); SELECT 1;", "SELECT 1;"),
             ("CREATE USER app IDENTIFIED BY X'2c48;ALTER USER u IDENTIFIED BY ',S3cr3t,x;SELECT 1", "S3cr3t"),
             ('DELIMITER $$\nSET CHARACTER SET utf8mb4$$\nSET PERSIST_ONLY report_password :=  "a\\\\$$\n'
              'ALTER USER \'\'@\'localhost\' IDENTIFIED WITH ed25519  AS ";S3cr3t-T', "S3cr3t"),

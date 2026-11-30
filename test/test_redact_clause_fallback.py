@@ -61,3 +61,38 @@ class TestClauseFallback(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLiteralsEndingInACredentialWord(unittest.TestCase):
+    """PW5 (3.7.0): a literal that ends in a credential word opens no value,
+    so stored copies keep the text after it."""
+
+    def test_text_after_such_a_literal_is_kept(self):
+        for sql in ("SHOW GLOBAL VARIABLES LIKE '%password'; SELECT 1",
+                    "SELECT 'my password' AS a, 'b' AS c",
+                    "INSERT INTO notes VALUES (1, 'reset the password'); SELECT 1;"):
+            with self.subTest(sql=sql):
+                self.assertEqual(dbops.redact(sql), sql)
+
+    def test_a_real_credential_after_it_is_still_hidden(self):
+        self.assertEqual(dbops.redact("SELECT 'my password'; ALTER USER a IDENTIFIED BY 'x'"),
+                         "SELECT 'my password'; ALTER USER a IDENTIFIED BY '[redacted]'")
+
+    def test_secret_variable_values_behind_a_function_are_hidden(self):
+        clean = dbops.redact("SET s3_secret_key=UNHEX('S3cr3t)")
+        self.assertNotIn("S3cr3t", clean)
+        # A statement being built in a string is not an assignment.
+        built = "SET @q = CONCAT('SET GLOBAL wsrep_sst_auth = ', QUOTE(@pw))"
+        self.assertEqual(dbops.redact(built), built)
+
+    def test_a_saved_draft_round_trips_unchanged(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from myflames.workspace_store import validate_session_state
+        draft = ("SHOW GLOBAL VARIABLES LIKE '%password';\nSELECT 'reset the password' AS note;\n"
+                 "SELECT id FROM t;\nSELECT 2;")
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home, "MYFLAMES_SECRET_BACKEND": "vault"}):
+            state = validate_session_state({"lab": {"tabs": [{"sql": draft}]}})
+        self.assertEqual(state["lab"]["tabs"][0]["sql"], draft)

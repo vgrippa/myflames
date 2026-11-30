@@ -5730,6 +5730,17 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
                 if not was_forced:
                     cursor = e_end
                 continue
+            # PW5: the keyword ends directly at the closed literal's own
+            # closing quote ('%password', 'reset the password'): that quote
+            # ends the literal and opens no value, so the text after it stays.
+            # A separator before the quote (white space or '=') keeps the
+            # server-echo rules (near 'PASSWORD 'x'' and near '...PASSWORD=');
+            # the lexer-independent clause pass still hides any real
+            # credential value later in the text.
+            if start == limit and closed and text[start - 1] not in "= \t\r\n\f\v":
+                if not was_forced:
+                    cursor = start + 1
+                continue
             # Different inner/outer quotes have an unambiguous value end.
             # Keep diagnostic punctuation after it, while preserving the
             # inventory fallback's older conservative enclosing-string rule.
@@ -6215,7 +6226,8 @@ def redact(text, password=None, quoted=True):
         text = "".join(parts) + text[kept:]
     if folded is None or '0x' in folded:
         text = _HEX_SECRET.sub(lambda m: m.group(1) + "'" + REDACTED + "'", text)
-    if folded is None or 'identified' in folded or 'using' in folded or 'password' in folded:
+    if (folded is None or 'identified' in folded or 'using' in folded or 'password' in folded
+            or any(name in folded for name in _SECRET_VARIABLES)):
         text = _redact_clause_fallback(text)
     return text
 
@@ -6227,6 +6239,16 @@ def redact(text, password=None, quoted=True):
 #: ...PASSWORD name followed by = or :=, PASSWORD( and SET PASSWORD FOR
 #: account = (SOURCE_PASSWORD, MASTER_PASSWORD, the main pass's shapes).
 _CLAUSE_KEYWORD = re.compile(r"\b(?:IDENTIFIED|USING|[A-Z0-9_]*PASSWORD)\b", re.I)
+#: Secret variables (the inventory) in an assignment: NAME = [FUNC(] 'value'.
+_CLAUSE_SECRET_VARIABLE = None
+
+
+def _clause_secret_variable():
+    global _CLAUSE_SECRET_VARIABLE
+    if _CLAUSE_SECRET_VARIABLE is None:
+        names = "|".join(sorted((re.escape(name) for name in _SECRET_VARIABLES), key=len, reverse=True))
+        _CLAUSE_SECRET_VARIABLE = re.compile(r"(?<![A-Za-z0-9_$])(?:" + names + r")(?![A-Za-z0-9_$])", re.I)
+    return _CLAUSE_SECRET_VARIABLE
 _CLAUSE_SPACE = re.compile(r"\s+")
 _CLAUSE_NAME_AT = re.compile(r"`[^`\n]{0,256}`|[A-Za-z0-9_$]{1,256}")
 _CLAUSE_GAP_STEPS = 16
@@ -6277,10 +6299,16 @@ def _phantom_value(text, keyword_start, value_at):
     words are text inside a literal ('password=', 'identified by'), and the
     quote is that literal's end, not a value opener."""
     quote = text[value_at]
+    if quote in text[keyword_start:value_at]:
+        return False
     before = keyword_start - 1
-    while before >= 0 and (text[before].isalnum() or text[before] in "_ $"):
+    while before >= 0 and keyword_start - before < 256 and (text[before].isalnum() or text[before] in "_ $@.="):
         before -= 1
-    return before >= 0 and text[before] == quote
+    if before < 0 or text[before] != quote:
+        return False
+    # An opening quote follows a separator or the start; a quote right after
+    # a value's last character closes that value instead ('[redacted]'SET).
+    return before == 0 or text[before - 1] in " \t\r\n(,="
 
 
 def _clause_value_start(gaps, keyword):
@@ -6288,6 +6316,21 @@ def _clause_value_start(gaps, keyword):
     text = gaps.text
     at = gaps.skip(keyword.end())
     word = keyword.group(0).upper()
+    if word.lower() in _SECRET_VARIABLES:
+        if text.startswith(":=", at):
+            at = gaps.skip(at + 2)
+        elif text.startswith("=", at):
+            at = gaps.skip(at + 1)
+        else:
+            return None
+        call = re.match(r"[A-Za-z_][A-Za-z0-9_]{0,63}", text[at:at + 64])
+        if call and text.startswith("(", gaps.skip(at + call.end())):
+            at = gaps.skip(gaps.skip(at + call.end()) + 1)
+        if at < gaps.size and text[at] in "'\"":
+            if _phantom_value(text, keyword.start(), at):
+                return None
+            return text[at], at + 1
+        return None
     if word.endswith("PASSWORD"):
         after_for = gaps.word(at, ("FOR",))
         if after_for is not None:
@@ -6365,16 +6408,28 @@ def _redact_clause_fallback(text):
     plugin USING. Linear: comment ends are looked up, never rescanned. A value
     already [redacted] stays as it is."""
     gaps, parts, kept = None, [], 0
-    for keyword in _CLAUSE_KEYWORD.finditer(text):
-        if keyword.start() < kept:
-            continue
+    keywords = sorted(list(_CLAUSE_KEYWORD.finditer(text)) + list(_clause_secret_variable().finditer(text)),
+                      key=lambda match: match.start())
+    for keyword in keywords:
         gaps = gaps or _ClauseGaps(text)
         opened = _clause_value_start(gaps, keyword)
         if opened is None:
             continue
         quote, start = opened
+        if start <= kept:
+            # Its value opens inside text already hidden.
+            continue
         end = _clause_value_end(text, start, quote)
         if text[start:end] == REDACTED:
+            # A hidden value whose closing quote is glued to more text (a
+            # letter or digit, not a separator) means an earlier pass merged
+            # a cut literal with what follows: hide that run to its quote too.
+            after = end + 1
+            if after < len(text) and (text[after].isalnum() or text[after] == "_"):
+                tail = text.find(quote, after)
+                tail = len(text) if tail < 0 else tail
+                parts.extend((text[kept:after], REDACTED))
+                kept = tail
             continue
         parts.extend((text[kept:start], REDACTED))
         kept = end
