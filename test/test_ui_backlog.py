@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from myflames.ui import WorkspaceServer
+from myflames.ui import ASSET_DIR, WorkspaceHandler, WorkspaceServer
 
 
 class TestWorkspaceRefusalDrain(unittest.TestCase):
@@ -253,6 +253,107 @@ class TestWorkspaceBacklog(unittest.TestCase):
             if response is not None:
                 response.close()
             slow.close()
+
+
+class TestWorkspaceWorkerStarvation(unittest.TestCase):
+    """Idle or non-reading connections must not hold every request worker."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        env = mock.patch.dict(os.environ, {'HOME': temp.name, 'USERPROFILE': temp.name,
+                                           'MYFLAMES_SECRET_BACKEND': 'vault'})
+        env.start()
+        self.addCleanup(env.stop)
+        self.server = WorkspaceServer(store_path=os.path.join(temp.name, 'workspace.sqlite3'))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 5)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def bootstrap(self):
+        secret = self.server.launch_url.split('#launch=')[1]
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+        try:
+            conn.request('POST', '/api/auth/session', json.dumps({'secret': secret}),
+                         {'Content-Type': 'application/json', 'Origin': self.server.origin,
+                          'X-Myflames-Bootstrap': '1'})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            cookie = response.getheader('Set-Cookie').split(';')[0]
+            token = json.loads(response.read())['token']
+            return cookie, token
+        finally:
+            conn.close()
+
+    def authenticated_post(self, cookie, token):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+        try:
+            conn.request('POST', '/api/profiles/list', '{}',
+                         {'Content-Type': 'application/json', 'Origin': self.server.origin,
+                          'Cookie': cookie, 'X-Myflames-Token': token})
+            response = conn.getresponse()
+            status = response.status
+            response.read()
+            return status
+        finally:
+            conn.close()
+
+    def wait_for_full_pool(self):
+        deadline = time.monotonic() + 5
+        while self.server._worker_slots._value > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.server._worker_slots._value, 0,
+                         'the pool did not fill with the idle connections')
+
+    def test_silent_sockets_neither_hold_workers_nor_stay_open(self):
+        cookie, token = self.bootstrap()
+        sockets = [socket.create_connection(self.server.server_address)
+                   for _ in range(self.server.MAX_REQUEST_WORKERS)]
+        try:
+            self.wait_for_full_pool()
+            started = time.monotonic()
+            status = self.authenticated_post(cookie, token)
+            elapsed = time.monotonic() - started
+            self.assertEqual(status, 200)
+            self.assertLess(elapsed, 1.0)
+            # Every silent socket is closed within the request-head deadline.
+            for sock in sockets:
+                sock.settimeout(WorkspaceHandler.timeout + 3)
+                self.assertEqual(sock.recv(4096), b'', 'silent socket was not closed')
+        finally:
+            for sock in sockets:
+                sock.close()
+
+    def test_nonreading_clients_do_not_hold_workers(self):
+        assets = ASSET_DIR / 'assets'
+        created_dir = not assets.is_dir()
+        if created_dir:
+            assets.mkdir(parents=True)
+            self.addCleanup(lambda: ASSET_DIR.rmdir())
+            self.addCleanup(lambda: assets.rmdir())
+        stub = assets / 'worker-starvation-stub.js'
+        stub.write_bytes(b'x' * (4 * 1024 * 1024))
+        self.addCleanup(stub.unlink)
+        cookie, token = self.bootstrap()
+        request = ('GET /assets/worker-starvation-stub.js HTTP/1.1\r\n'
+                   'Host: 127.0.0.1:%d\r\n\r\n' % self.server.server_address[1]).encode()
+        sockets = []
+        try:
+            for _ in range(self.server.MAX_REQUEST_WORKERS):
+                sock = socket.create_connection(self.server.server_address)
+                sock.sendall(request)
+                sockets.append(sock)
+            self.wait_for_full_pool()
+            started = time.monotonic()
+            status = self.authenticated_post(cookie, token)
+            elapsed = time.monotonic() - started
+            self.assertEqual(status, 200)
+            self.assertLess(elapsed, 1.0)
+        finally:
+            for sock in sockets:
+                sock.close()
 
 
 if __name__ == '__main__':

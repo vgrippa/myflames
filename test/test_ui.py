@@ -192,7 +192,7 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
         return thread
 
     def test_handler_socket_has_timeout(self):
-        self.assertEqual(WorkspaceHandler.timeout, 30)
+        self.assertEqual(WorkspaceHandler.timeout, 5)
         request = mock.Mock()
         # BaseHTTPRequestHandler's inherited setup applies the class timeout.
         handler = object.__new__(WorkspaceHandler)
@@ -230,7 +230,7 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
         handler = object.__new__(WorkspaceHandler)
         handler.connection = mock.Mock()
         def headers():
-            self.assertEqual(handler._header_deadline, 130)
+            self.assertEqual(handler._header_deadline, 100 + WorkspaceHandler.timeout)
             with mock.patch.object(BaseHTTPRequestHandler, 'parse_request', return_value=True):
                 self.assertTrue(handler.parse_request())
             self.assertIsNone(handler._header_deadline)
@@ -238,7 +238,8 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
                 mock.patch.object(BaseHTTPRequestHandler, 'handle_one_request', side_effect=headers):
             handler.handle_one_request()
             handler.handle_one_request()
-        self.assertEqual(handler.connection.settimeout.call_args_list, [mock.call(30), mock.call(30)])
+        self.assertEqual(handler.connection.settimeout.call_args_list,
+                         [mock.call(WorkspaceHandler.timeout), mock.call(WorkspaceHandler.timeout)])
 
     def test_admission_is_bounded_and_rejected_sockets_are_closed(self):
         from http.server import ThreadingHTTPServer

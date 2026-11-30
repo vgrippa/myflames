@@ -3733,6 +3733,12 @@ class WorkspaceServer(ThreadingHTTPServer):
         self.bootstrap_lock = threading.Lock()
         self._worker_slots = threading.BoundedSemaphore(self.MAX_REQUEST_WORKERS)
         self._refusal_drain_slots = threading.BoundedSemaphore(self.MAX_REFUSAL_DRAINS)
+        # Connections still reading their request, or writing an answer before
+        # any authentication succeeded, oldest first. When the pool is full,
+        # the oldest of these is closed so the new connection gets its worker
+        # instead of a 503.
+        self._pending_lock = threading.Lock()
+        self._pending = {}
         super().__init__(("127.0.0.1", port), WorkspaceHandler)
         self.origin = "http://127.0.0.1:%s" % self.server_address[1]
         self.launch_url = self.origin + "/#launch=" + self.bootstrap_secret
@@ -3755,13 +3761,55 @@ class WorkspaceServer(ThreadingHTTPServer):
         # ThreadingHTTPServer otherwise creates an unbounded number of threads
         # before the handler can reject an unauthenticated slow client.
         if not self._worker_slots.acquire(blocking=False):
-            self._refuse_request(request)
-            return
+            # A connection that has not sent its request must not hold a
+            # worker while real requests wait: close the oldest one still
+            # reading its request (or writing an unauthenticated answer) and
+            # take its slot as its thread lets it go.
+            if (not self._reap_oldest_pending() or
+                    not self._worker_slots.acquire(timeout=1)):
+                self._refuse_request(request)
+                return
         try:
             super().process_request(request, client_address)
         except BaseException:
             self._worker_slots.release()
             raise
+
+    def _reap_oldest_pending(self):
+        """Close the oldest connection still reading its request.
+
+        Its handler thread ends the read with EOF (or the write with an
+        error) and releases its worker slot. Tests that build a bare server
+        have no registry, which reads as an empty one.
+        """
+        lock = getattr(self, "_pending_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            if not self._pending:
+                return False
+            request = next(iter(self._pending))
+            self._pending.pop(request, None)
+        try:
+            request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            request.close()
+        except OSError:
+            pass
+        return True
+
+    def _end_request_read(self, connection):
+        """Leave the reap registry: the request is read and authenticated."""
+        with self._pending_lock:
+            self._pending.pop(connection, None)
+
+    def handle_error(self, request, client_address):
+        # socketserver's default handle_error writes the full traceback,
+        # including the handler exception's chained context, which can hold
+        # request credentials, to stderr. Log the error itself, redacted.
+        _log_transport_error(sys.exc_info())
 
     def _refuse_request(self, request):
         try:
@@ -3811,9 +3859,17 @@ class WorkspaceServer(ThreadingHTTPServer):
                 self._refusal_drain_slots.release()
 
     def process_request_thread(self, request, client_address):
+        # Bare servers in unit tests have no reap registry.
+        lock = getattr(self, "_pending_lock", None)
+        if lock is not None:
+            with lock:
+                self._pending[request] = time.monotonic()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            if lock is not None:
+                with lock:
+                    self._pending.pop(request, None)
             self._worker_slots.release()
 
     def server_close(self):
@@ -4054,9 +4110,30 @@ def _log_unexpected_error(path, exc_info, payload=None):
         pass
 
 
+def _log_transport_error(exc_info):
+    """One redacted stderr line for a request's transport-level failure.
+
+    Unlike _log_unexpected_error this never formats the traceback: a handler
+    exception's chained context can hold credential text, and by the time
+    socketserver reports the failure the request's redaction scope has closed.
+    """
+    from .dbops import redact
+    try:
+        exc_type, exc, _traceback = exc_info
+        text = redact("%s: %s" % (getattr(exc_type, "__name__", str(exc_type)), exc))
+        if len(text) > 4096:
+            text = text[:4096] + " [truncated]"
+        sys.stderr.write("myflames: request transport error: %s\n" % text)
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 class WorkspaceHandler(BaseHTTPRequestHandler):
-    # StreamRequestHandler.setup applies this before reading request headers.
-    timeout = 30
+    # Total request-head deadline and, after parsing, the socket timeout for
+    # the response write, so a client that stops reading cannot hold the
+    # worker for longer than this either.
+    timeout = 5
     BODY_TIMEOUT = 15
 
     def setup(self):
@@ -4126,6 +4203,16 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_error(self, status, body):
+        # An error answer to a client that already went away ends quietly,
+        # like the 200 path, instead of surfacing the transport error as an
+        # unexpected failure.
+        try:
+            self._send(status, body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                TimeoutError, socket.timeout):
+            self.close_connection = True
 
     def _local_request(self):
         # Host checking also prevents DNS rebinding. No wildcard bind or CORS.
@@ -4301,6 +4388,13 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 watcher.join()
             self.connection.settimeout(timeout)
 
+    def _end_request_read(self):
+        # In-memory request adapters have no reap registry.
+        end = getattr(self.server, "_end_request_read", None)
+        connection = getattr(self, "connection", None)
+        if end is not None and connection is not None:
+            end(connection)
+
     @request_secrets.scoped
     def do_POST(self):
         if not self._local_request():
@@ -4312,6 +4406,11 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if not self._authenticated() or not secrets.compare_digest(token.encode("utf-8"), self.server.token.encode("ascii")):
             self._send(403, {"error": "Session expired. Open the launch URL printed by myflames ui."})
             return
+        # The request is authenticated: it keeps its worker through endpoint
+        # work. Overload reaping may close only connections that never reached
+        # this point (a request still being read or an unauthenticated answer
+        # still being written).
+        self._end_request_read()
         if self.path not in ("/api/analyze", "/api/render", "/api/report", "/api/compare",
                              "/api/teach/catalog", "/api/teach/lesson",
                              "/api/investigations/list", "/api/investigations/get", "/api/investigations/save", "/api/investigations/delete",
@@ -4389,19 +4488,19 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         except SessionConflict as exc:
-            self._send(409, {"error": str(exc), "code": "session_conflict", "revision": exc.revision})
+            self._send_error(409, {"error": str(exc), "code": "session_conflict", "revision": exc.revision})
         except SessionTooLarge as exc:
-            self._send(413, {"error": str(exc), "code": "session_too_large"})
+            self._send_error(413, {"error": str(exc), "code": "session_too_large"})
         except EditorError as exc:
             # busy, identity_mismatch, too_many_sessions, no_session, ...
-            self._send(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
-                       {"error": str(exc), "code": exc.code})
+            self._send_error(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
+                             {"error": str(exc), "code": exc.code})
         except Exception as exc:
             if self.path == '/api/live/cluster/recovery/run':
                 from .cluster_recovery import RunOutcomeUnknown
                 if isinstance(exc, RunOutcomeUnknown):
-                    self._send(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',
-                                     'audit_id': exc.audit_id, 'progress_id': exc.progress_id})
+                    self._send_error(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',
+                                           'audit_id': exc.audit_id, 'progress_id': exc.progress_id})
                     return
             if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                 TimeoutError, socket.timeout)) and (sending or payload is None):
@@ -4418,20 +4517,20 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 exc, (ConnectorError, ValueError))
                 else None)
             if missing is not None:
-                self._send(400, {"error": str(missing), "code": missing.code})
+                self._send_error(400, {"error": str(missing), "code": missing.code})
             elif isinstance(reason, str) and reason:
-                self._send(400, {"error": request_error_text(exc, prefix=False), "code": reason})
+                self._send_error(400, {"error": request_error_text(exc, prefix=False), "code": reason})
             elif isinstance(exc, ValueError):
-                self._send(400, {"error": request_error_text(exc)})
+                self._send_error(400, {"error": request_error_text(exc)})
             elif isinstance(exc, ConnectorError):
-                self._send(400, {"error": request_error_text(exc, prefix=False)})
+                self._send_error(400, {"error": request_error_text(exc, prefix=False)})
             elif self.path in _SQL_OUTCOME_PATHS:
                 # An internal error can follow a successful SQL send (for
                 # example during read-back). Only explicit refusals above
                 # establish a 4xx outcome; an unexpected write failure is
                 # uncertain, including malformed-field exception types.
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(500, {"error": _unexpected_error_message(self.path)})
+                self._send_error(500, {"error": _unexpected_error_message(self.path)})
             elif isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                   TimeoutError, socket.timeout)):
                 self.close_connection = True
@@ -4441,10 +4540,10 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 # or using their expected type. Preserve the 400 contract,
                 # while logging redacted diagnostics for possible code bugs.
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(400, {"error": _unexpected_error_message(self.path)})
+                self._send_error(400, {"error": _unexpected_error_message(self.path)})
             else:
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(500, {"error": _unexpected_error_message(self.path)})
+                self._send_error(500, {"error": _unexpected_error_message(self.path)})
 
 
 def cmd_ui(argv):

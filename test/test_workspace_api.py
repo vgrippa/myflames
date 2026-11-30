@@ -600,6 +600,63 @@ class TestWorkspaceAPI(unittest.TestCase):
                 self.assertEqual(sends, [], 'no response is sent on the dead socket')
                 self.assertEqual(log.getvalue(), '')
 
+    def test_error_answer_to_a_reset_client_writes_no_traceback(self):
+        import struct
+        from myflames import ui
+        secret = 'reset-client-password-a91c'
+        sql_secret = 'reset-client-sql-literal-77f0'
+
+        def fail(path, payload, workspace=None):
+            time.sleep(0.4)  # the client resets while the request is worked on
+            try:
+                raise ConnectorError("client exited 1: ERROR 1064 near 'IDENTIFIED BY '%s'' "
+                                     "; option file password=%s" % (sql_secret, secret))
+            except ConnectorError as exc:
+                ui._reraise_redacted(exc, secret)
+
+        log = io.StringIO()
+        with patch.object(ui, 'api_response', side_effect=fail), \
+                patch.object(ui.sys, 'stderr', log):
+            conn = http.client.HTTPConnection(*self.server.server_address)
+            try:
+                conn.request('POST', '/api/connection/test',
+                             json.dumps({'connection': {'host': 'db.example', 'password': secret}}),
+                             {'Content-Type': 'application/json', 'X-Myflames-Token': self.server.token,
+                              'Origin': self.server.origin,
+                              'Cookie': self.server.cookie_name + '=' + self.server.session_secret})
+                # An aborted fetch: reset before the error answer is written.
+                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+            finally:
+                conn.close()
+            deadline = time.monotonic() + 5
+            while (self.server._worker_slots._value != self.server.MAX_REQUEST_WORKERS
+                   and time.monotonic() < deadline):
+                time.sleep(0.01)
+        self.assertEqual(self.server._worker_slots._value, self.server.MAX_REQUEST_WORKERS,
+                         'the reset request never released its worker')
+        text = log.getvalue()
+        self.assertNotIn('Exception occurred during processing', text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn(sql_secret, text)
+
+    def test_handle_error_logs_the_error_without_its_chained_traceback(self):
+        from myflames import ui
+        secret = 'handle-error-chain-secret-52e7'
+        log = io.StringIO()
+        try:
+            try:
+                raise ValueError('original text with ' + secret)
+            except ValueError:
+                raise BrokenPipeError('client closed the socket')
+        except BrokenPipeError:
+            with patch.object(ui.sys, 'stderr', log):
+                self.server.handle_error(object(), ('127.0.0.1', 1))
+        text = log.getvalue()
+        self.assertNotIn('Exception occurred during processing', text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn('ValueError', text)
+        self.assertIn('BrokenPipeError', text)
+
     def test_error_inside_api_response_on_lifecycle_cancel_keeps_500(self):
         from myflames import ui
         log = io.StringIO()
