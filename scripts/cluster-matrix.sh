@@ -145,17 +145,15 @@
 # ssl_mode PREFERRED, password remembered (vault backend), and, while
 # mf-proxysql runs, proxysql-admin (127.0.0.1:36032, user radmin, same
 # settings). profiles refuses a home that is, contains, or stores into your real
-# home or ~/.myflames, then smokes each one with
-# `myflames health --profile NAME --interval 1` (proxysql-admin: the read the
+# home or ~/.myflames, then smokes each one with the workspace's Health read
+# (/api/live/health -> health.health_report; proxysql-admin: the read the
 # workspace's ProxySQL place makes, /api/live/proxysql, since ProxySQL Admin
-# answers neither the server views nor `myflames sql`). An optional lab
+# answers neither the server views nor the Query editor). An optional lab
 # selection (positional LAB..., or MYFLAMES_LIVE_LABS_ONLY, which
 # scripts/live-tests.sh exports per lane; comma- or space-separated) restricts
 # the saved profiles and the smokes to those labs, and then any selected smoke
 # that does not complete with a pass fails the command; with no selection
 # every lab is saved and smoked as before.
-# Use them with:
-#   HOME=DIR MYFLAMES_SECRET_BACKEND=vault python3 -m myflames health --profile cluster-ic-1
 #
 # fixtures STATE writes one JSON file per node (name: CLUSTER-STATE-NODE[-ROLE].json)
 # with the raw outputs a cluster view needs: identity (@@version, @@version_comment),
@@ -1940,7 +1938,31 @@ selected_profile_rows() {   # the profile_rows of the selected labs
   done < <(profile_rows)
 }
 
-mf() { ( cd "$MYFLAMES_SRC" && HOME="$MYFLAMES_HOME" MYFLAMES_SECRET_BACKEND=vault python3 -m myflames "$@" ); }
+# Health smoke through the workspace endpoint (/api/live/health ->
+# health.health_report, myflames/ui.py): the read the removed
+# `myflames health` command ran. Writes the report JSON to "$2".
+health_smoke() {
+  ( cd "$MYFLAMES_SRC" && HOME="$MYFLAMES_HOME" MYFLAMES_SECRET_BACKEND=vault PYTHONPATH="$MYFLAMES_SRC" \
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+from myflames import ui
+from myflames.workspace_store import WorkspaceStore
+name, out = sys.argv[1:3]
+
+
+class Workspace(object):
+    store = WorkspaceStore()
+
+
+profile = [p for p in Workspace.store.list('profile') if p['name'] == name][0]
+connection = dict((k, profile.get(k)) for k in ('host', 'port', 'user', 'ssl_mode', 'ssl_ca', 'type', 'read_only'))
+connection['profile_id'] = profile['id']
+report = ui.api_response('/api/live/health', {'connection': connection, 'interval': 1}, Workspace())
+with open(out, 'w') as f:
+    json.dump(report, f, indent=1)
+PY
+  )
+}
 
 # physical_path PATH: PATH with symlinks, "." and ".." resolved by the kernel
 # (cd -P, pwd -P), also when it does not exist yet: the physical path of its
@@ -2157,7 +2179,7 @@ cmd_profiles() {
   selected_profile_rows | {
     while read -r p n port; do
       is_up "$n" || { echo "skipped (node down)" > "$STATE/smoke/$p.result"; continue; }
-      ( mf health --profile "$p" --interval 1 --json -q -o "$STATE/smoke/$p.json" > "$STATE/smoke/$p.out" 2>&1 \
+      ( health_smoke "$p" "$STATE/smoke/$p.json" > "$STATE/smoke/$p.out" 2>&1 \
           && echo pass > "$STATE/smoke/$p.result" || echo "fail ($(tail -1 "$STATE/smoke/$p.out"))" > "$STATE/smoke/$p.result" ) &
     done
     # ProxySQL Admin answers neither the server views nor the Query editor

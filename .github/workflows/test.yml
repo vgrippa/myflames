@@ -84,7 +84,7 @@ jobs:
                    test_waits.py test_io_stats.py test_indexes.py test_schema_health.py \
                    test_config_review.py test_ps_instruments.py test_discover.py test_report.py \
                    test_variables.py test_replication.py test_schema_browser.py test_live.py \
-                   test_mcp_server.py test_workspace_store.py test_editor_session.py; do
+                   test_workspace_store.py test_editor_session.py; do
             python -m unittest discover -s test -p "$t" -v || exit 1
           done
       # test_ui.py as a whole is not run on Windows yet.
@@ -95,11 +95,9 @@ jobs:
           export HOME="$(mktemp -d)"
           export USERPROFILE="$HOME"
           python -m unittest discover -s test -p "test_ui.py" -k TestWorkspaceListenerPort -v
-      - name: CLI smoke test
+      - name: Backend entry smoke test
         run: |
           python -m myflames --version
-          python -m myflames check test/mysql-explain-hash-join.json --fail-on error
-          python -m myflames advise test/mysql-explain-hash-join.json --json > advise.json
-          python -m myflames --type tree test/mysql-explain-hash-join.json -o tree.svg --no-teach-bundle
-          python -m myflames test/mysql-explain-hash-join.json -o report.html --no-teach-bundle
-          python -m myflames profiles list --json
+          python -m myflames ui --help
+          rc=0; python -m myflames frobnicate 2> /dev/null || rc=$?
+          [ "$rc" -eq 2 ] || { echo "unknown command exited $rc, expected 2"; exit 1; }

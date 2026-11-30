@@ -6,8 +6,8 @@
 # ProxySQL, Readyset and Replication, live EXPLAIN CREATE CACHE, CREATE/FLUSH/DROP
 # SHALLOW & DEEP CACHE, collision detection, cached vs upstream execution and
 # latency telemetry, dynamic ALTER READYSET parameters, allowlists, maintenance
-# mode, table re-snapshot, CLI (`myflames readyset`), MCP (`readyset_status`),
-# and Admin SQL port (6036) shutdown.
+# mode, table re-snapshot, the Readyset workspace reads (status and
+# export-caches), and Admin SQL port (6036) shutdown.
 #
 # Never touches the developer's real ~/.myflames or OS keychain: all profiles
 # and vault secrets live inside a throwaway directory cleaned up on exit.
@@ -16,7 +16,7 @@
 #   scripts/readyset-matrix.sh              # up -> test -> down (full CI gate)
 #   scripts/readyset-matrix.sh --keep       # up -> test (keep containers up; skips shutdown step)
 #   scripts/readyset-matrix.sh up           # start Primary + Replica + Readyset + ProxySQL
-#   scripts/readyset-matrix.sh test         # run live Python/CLI/MCP/HTTP assertions
+#   scripts/readyset-matrix.sh test         # run live workspace-endpoint assertions
 #   scripts/readyset-matrix.sh status       # print container states
 #   scripts/readyset-matrix.sh down         # remove containers, volumes and network
 
@@ -355,7 +355,6 @@ cmd_test() {
   python3 - <<'PY' || rc=$?
 import json
 import os
-import subprocess
 import sys
 import time
 
@@ -366,7 +365,7 @@ sys.path.insert(0, os.path.join(repo, "test"))
 from test_readyset import assert_matches_schema
 import unittest
 
-from myflames import connector, dbops, mcp_server, proxysql, readyset, replication, reviewed_writes, topology_group, ui
+from myflames import connector, dbops, proxysql, readyset, replication, reviewed_writes, topology_group, ui
 from myflames.live import connection_options
 from myflames.workspace_store import WorkspaceStore
 
@@ -607,31 +606,17 @@ tc.assertEqual(ddl["count"], 2, ddl)
 tc.assertIn("c_live_shallow", ddl["sql"])
 tc.assertIn("c_live_deep", ddl["sql"])
 
-print("[5/7] Verifying CLI (`myflames readyset`) and MCP (`readyset_status`) against live Readyset...")
-cli_json = subprocess.check_output(
-    [sys.executable, "-m", "myflames", "readyset", "--profile", "rs-adapter", "--json"],
-    cwd=repo,
-    text=True,
-)
-cli_parsed = json.loads(cli_json)
-assert_matches_schema(tc, cli_parsed, RS_SCHEMA)
-tc.assertNotIn(admin_pw, cli_json)
+print("[5/7] Verifying the Readyset workspace reads (status, export-caches) against live Readyset...")
+# The reads the Readyset place makes (/api/live/readyset -> readyset.read_status,
+# /api/live/readyset/export-caches -> readyset.export_caches, myflames/ui.py):
+# what the removed `myflames readyset` command and MCP tool printed.
+rs_status = ui.api_response("/api/live/readyset", {"connection": c_rs_sql}, ws)
+assert_matches_schema(tc, rs_status, RS_SCHEMA)
+tc.assertNotIn(admin_pw, json.dumps(rs_status))
 
-cli_export = subprocess.check_output(
-    [sys.executable, "-m", "myflames", "readyset", "--profile", "rs-adapter", "--export-caches"],
-    cwd=repo,
-    text=True,
-)
-tc.assertIn("c_live_shallow", cli_export)
-tc.assertIn("c_live_deep", cli_export)
-
-mcp_compact = mcp_server.readyset_status_tool(profile="rs-adapter")
-tc.assertIsInstance(mcp_compact, str)
-tc.assertIn("Readyset", mcp_compact)
-tc.assertNotIn(admin_pw, mcp_compact)
-mcp_full = mcp_server.readyset_status_tool(profile="rs-adapter", detail="full")
-assert_matches_schema(tc, mcp_full, RS_SCHEMA)
-tc.assertNotIn(admin_pw, json.dumps(mcp_full))
+rs_export = ui.api_response("/api/live/readyset/export-caches", {"connection": c_rs_sql}, ws)
+tc.assertIn("c_live_shallow", rs_export["sql"])
+tc.assertIn("c_live_deep", rs_export["sql"])
 
 print("[6/7] Exercising dynamic ALTER READYSET parameters, allowlists, maintenance mode, resnapshot, and flush/drop...")
 run_reviewed_action(c_rs_sql, "set_log_level", target={"directives": "info"})
