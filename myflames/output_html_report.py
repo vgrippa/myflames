@@ -1180,8 +1180,8 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
     ----------
     live_artifacts : dict, optional
         When myflames ran in live-connection mode, the caller passes the
-        ``{"schema", "stats", "variables"}`` dict produced by
-        :func:`myflames.cli._run_live_explain`. We run the advisor on it
+        ``{"schema", "stats", "variables"}`` dict produced by the live
+        capture. We run the advisor on it
         so the HTML includes the Collected Environment section and the
         advisor-generated environment warnings / suggestions. When the
         caller doesn't supply it, the report is file-mode only.

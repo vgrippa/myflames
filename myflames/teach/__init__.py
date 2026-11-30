@@ -6,17 +6,14 @@ page with in-page sliders; no CLI parameters, no re-running.
 
 Public surface::
 
-    from myflames.teach import render_lesson, cmd_teach, LESSONS
+    from myflames.teach import render_lesson, LESSONS
 
     html = render_lesson("btree")
     # → complete HTML document string
 """
 from __future__ import annotations
 
-import argparse
-import sys
-from pathlib import Path
-from typing import Callable, Dict, List
+from typing import Dict
 
 from . import _html
 
@@ -312,75 +309,3 @@ _FAMILY_LABELS = {
     "cache_family": "Cache and memory family",
     "planner_family": "Planner and optimizer family",
 }
-
-
-def _print_catalog(stream=sys.stdout) -> None:
-    """Print the list of available lessons grouped by family.
-
-    Also emits the curriculum (T1) at the top so first-time readers
-    get a "start here" path instead of dict-insertion order.
-    """
-    print("myflames teach \u2014 interactive database algorithm lessons\n", file=stream)
-    print("Usage: myflames teach <lesson> [-o out.html]\n", file=stream)
-
-    track = [k for k in CURRICULUM if k in LESSONS]
-    if track:
-        print("  Start here (recommended order):", file=stream)
-        print("    " + " → ".join(track), file=stream)
-        print("", file=stream)
-
-    for family_key in (
-        "join_family", "index_family", "scan_family", "cache_family", "planner_family",
-    ):
-        family_lessons = LESSON_FAMILIES[family_key]
-        if not family_lessons:
-            continue
-        print(f"  {_FAMILY_LABELS[family_key]}:", file=stream)
-        for name, lesson in family_lessons.items():
-            print(f"    {name:<22} {lesson['summary']}", file=stream)
-        print("", file=stream)
-    print(
-        "Every lesson is a self-contained HTML page with in-page sliders \u2014\n"
-        "no CLI parameters required.",
-        file=stream,
-    )
-
-
-def cmd_teach(argv) -> None:
-    """Dispatch `myflames teach ...` with the shared artifact-output contract."""
-    import io
-    from ..cli import _add_quiet_flag, _write_output
-    parser = argparse.ArgumentParser(
-        prog="myflames teach",
-        description="Render an interactive database algorithm lesson as self-contained HTML.",
-    )
-    parser.add_argument("lesson", nargs="?", choices=sorted(LESSONS.keys()),
-                        help="Which lesson to render. Pass --index for the catalog hub.")
-    parser.add_argument("--index", "--catalog", action="store_true", help="Emit the myteach catalog HTML.")
-    parser.add_argument("--output", "-o", default=None, metavar="PATH",
-                        help="Write HTML to PATH. If omitted, writes to stdout.")
-    parser.add_argument("--title", default=None, help="Override the lesson's title (optional).")
-    _add_quiet_flag(parser)
-    try:
-        args = parser.parse_args(argv)
-        if args.index and args.lesson:
-            parser.error("choose a lesson or --index, not both")
-    except SystemExit as e:
-        if e.code == 2:
-            _print_catalog(stream=sys.stderr)
-        raise
-    if args.index:
-        _write_output(render_catalog_html(), args.output, quiet=args.quiet)
-        return
-    if args.lesson is None:
-        catalog = io.StringIO()
-        _print_catalog(stream=catalog)
-        _write_output(catalog.getvalue(), args.output, quiet=args.quiet)
-        return
-    html = render_lesson(args.lesson)
-    if args.title:
-        html = html.replace(
-            f"<title>{LESSONS[args.lesson]['title']}</title>",
-            f"<title>{args.title}</title>", 1,
-        )
-    _write_output(html, args.output, quiet=args.quiet)

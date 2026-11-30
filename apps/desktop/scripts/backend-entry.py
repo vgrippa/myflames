@@ -1,4 +1,4 @@
-"""PyInstaller entry point; the regular CLI remains available in the bundle."""
+"""PyInstaller entry point for the desktop backend."""
 import atexit
 import os
 import signal
@@ -8,11 +8,11 @@ import time
 
 if __name__ == '__main__' and sys.argv[1:2] == ['__myflames_ssh_watchdog']:
     # One SSH tunnel's watchdog (myflames/ssh_watchdog.py): started per
-    # tunnel, so it starts before the CLI is even imported.
+    # tunnel, so it starts before the backend is even imported.
     from myflames.ssh_watchdog import main as watchdog_main
     sys.exit(watchdog_main(sys.argv[2:]))
 
-from myflames.cli import main
+from myflames.backend import main
 
 
 def _kill_owned_groups(own_group):

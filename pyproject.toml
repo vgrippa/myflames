@@ -15,14 +15,6 @@ classifiers = [
     "Topic :: Database",
 ]
 
-[project.optional-dependencies]
-# Exact Claude token counts for `myflames tokens --exact` (Anthropic SDK).
-# Without it, token counts fall back to the offline heuristic.
-tokens = ["anthropic>=0.40"]
-# Exact GPT token counts for `myflames tokens --tokenizer gpt` (tiktoken).
-# Keyless and offline (after a one-time vocab download).
-gpt = ["tiktoken>=0.7"]
-
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["myflames*"]

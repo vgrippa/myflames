@@ -4379,7 +4379,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
 def cmd_ui(argv):
     parser = argparse.ArgumentParser(
         prog="myflames ui",
-        description="Open the local Performance workspace in your browser (deprecated; use the desktop application).",
+        description="Open the local Performance workspace in your browser.",
         epilog="The workspace (open plans, query tabs, connection settings without passwords, "
                "and the current screen) is autosaved to ~/.myflames/workspace.sqlite3 and "
                "restored on the next launch. Turn this off in the UI under Settings, "
@@ -4415,8 +4415,6 @@ def cmd_ui(argv):
     except OSError as exc:
         parser.exit(2, "Cannot start the UI: %s. Try --port 0.\n" % exc)
     with server:
-        if not os.environ.get("MYFLAMES_DESKTOP_DATA"):
-            sys.stderr.write("warning: 'myflames ui' (browser workspace) is deprecated; use the standalone desktop application (myflames.app).\n")
         sys.stderr.write("myflames UI: %s\nPress Ctrl+C to stop.\n" % server.launch_url)
         if not args.no_browser:
             try:
