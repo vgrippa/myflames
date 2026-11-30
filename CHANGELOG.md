@@ -9,3 +9,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Security fixes
 
 - The desktop app runs on Electron 45.5.0 (Chromium 156, Node.js 24.22), up from Electron 44.11.5, for the current browser engine security fixes.
+
+### Packaging notes
+
+- The workspace is built with Vite 6.4.6 (was 5.4.21). This clears two advisories in the Vite development server, which never ships in the app.
