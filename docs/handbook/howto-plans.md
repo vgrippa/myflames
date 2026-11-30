@@ -57,7 +57,7 @@ Good to know:
 Use this when a VillageSQL plan uses a custom-index nearest-neighbor scan and you want to read its requested K against the measured rows.
 
 1. Open **Plans** in the sidebar.
-2. Choose **Import plan** and pick the plan file. The plan opens in **Visual Explain**.
+2. Choose **Import plan** and pick the plan file. The plan opens in the current **Chart view** (**Visual Explain** by default).
 3. Find the **KNN SCAN** card: the requested K is part of its label (K=10 here, inherited from the Limit directly above the scan), while **Rows/loop** under the card keeps the measured rows apart from it.
 4. Select the card to inspect its measurements, then switch **Chart view** to **Flame graph** to place the scan's time in the plan.
 
@@ -94,7 +94,7 @@ Use this when you need to share a plan while hiding its SQL literal values.
 3. Turn on **Hide literal values**.
 4. Choose **HTML report** for a readable report, or **JSON** for a data file.
 
-![With the sample plan open in Plans > Explore, open Export in the plan header, check that Hide literal values is on, and choose HTML report: the status line confirms the report was saved with the literal values hidden.](../screenshots/howto-report-hide-literals.gif)
+![With the sample plan open in Plans > Explore, open Export in the plan header, check that Hide literal values is on, and choose HTML report: the status line reads Saved sample-plan-report.html.](../screenshots/howto-report-hide-literals.gif)
 
 What you see: the app downloads a copy with literal values hidden while keeping the open plan unchanged.
 

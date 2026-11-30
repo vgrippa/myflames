@@ -78,13 +78,13 @@ Use this to copy logs, dumps or configuration files between this computer and a 
 
 1. Open **File transfer** in the sidebar.
 2. Click **New SSH connection** (or **New** above the **SSH connections** list when you already have some).
-3. Fill **Host**, **Port** and **User**, or pick a **Start from** entry to copy them from a saved database connection or a ~/.ssh/config alias. Choose the sign-in under **Authentication**.
-4. Click **Test connection**, then **Save**.
-5. Select the connection in the list. On the first connection to a server, compare the fingerprint under **Trust this server?** and click **Trust and connect**.
+3. Fill **Host**, **Port** and **User**, or pick a **Start from** entry: a saved database connection copies its host (and its SSH port and user when it uses an SSH tunnel), and a ~/.ssh/config alias fills **Host** with the alias, whose settings apply when connecting. Choose the sign-in under **Authentication**.
+4. Click **Test connection**. On the first connection to a server, compare the fingerprint in the **Trust <host>?** sheet and click **Trust and connect**.
+5. Click **Save**, then select the connection in the list.
 6. Select files in **This computer** or in the server pane and click **Upload** or **Download**, or drag rows from one pane to the other.
 7. Watch progress in the **Transfers** panel below the panes.
 
-![Open File transfer, click New SSH connection, fill Host and User from a saved database connection with Start from and keep the SSH agent sign-in, click Test connection and then Save, compare the fingerprint under Trust this server? and click Trust and connect, select mysql-error.log in the server pane and click Download, then watch the transfer finish in the Transfers panel.](../screenshots/howto-file-transfer.gif)
+![Open File transfer, click New SSH connection, copy Host from a saved database connection with Start from, type the User and keep the SSH agent sign-in, click Test connection, compare the fingerprint under Trust dev.example? and click Trust and connect, click Save, select mysql-error.log in the server pane and click Download, then watch the transfer finish in the Transfers panel.](../screenshots/howto-file-transfer.gif)
 
 What you see: the two panes show this computer and the server side by side; each transfer lists its progress, rate and time left when known, with **Cancel** while it runs and **Retry** after a failure.
 

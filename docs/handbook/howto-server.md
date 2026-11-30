@@ -153,7 +153,7 @@ Good to know:
 
 Use this on a VillageSQL connection to see which extensions are installed, what they register and whether their protocol is still supported.
 
-1. Open **Server** on a VillageSQL connection. Once the connection check identifies the server as VillageSQL, **Setup** gains the **Extensions** view, which reads the server when opened.
+1. Open **Server** on a VillageSQL connection. Once a read on this connection (the connection check, for example) identifies the server as VillageSQL, **Setup** gains the **Extensions** view, which reads the server when opened.
 2. Read the summary and the table: each extension's installed version, its negotiated protocol with its status, and counts of its registered types, functions and columns using its types.
 3. Select an extension to open its details: registered type and function names, SDK version and protocol, and the columns and routines using its types.
 

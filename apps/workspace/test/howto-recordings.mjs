@@ -4117,7 +4117,12 @@ GUIDE_MOCKS.set("file-transfer", () => {
     "/api/ssh/connections/list": () => ok({ connections: saved ? [saved] : [], known_hosts_file: "/Users/lab/.myflames/known_hosts" }),
     "/api/ssh/hosts": ok({ hosts: [], ssh_found: true, message: "" }),
     "/api/ssh/keys": ok({ keys: [] }),
-    "/api/ssh/connections/test": () => ({ ...ok({ ok: true, home: "/home/dba", elapsed_ms: 240 }), delay: 300 }),
+    // The real backend checks host keys strictly (sftp.py): the first test of
+    // an unknown host fails with host_key_unknown, which turns the sheet into
+    // the trust step; the retest after Trust and connect succeeds.
+    "/api/ssh/connections/test": () => trusted
+      ? { ...ok({ ok: true, home: "/home/dba", elapsed_ms: 240 }), delay: 300 }
+      : { status: 400, body: { error: "dev.example is not a trusted host yet.", code: "host_key_unknown" }, delay: 300 },
     "/api/ssh/connections/save": (body) => {
       saved = { id: "ssh-1", key_path: "", remote_dir: "", local_dir: "", has_secret: false, updated: CLOCK, ...body.connection };
       return ok({ connection: saved });
@@ -4168,8 +4173,12 @@ GUIDES.push(
     await rec.caption("choose HTML report");
     await clickButton(page, "HTML report", ".export-menu-items ");
     await page.waitForFunction(() => /Saved sample-plan-report\.html/.test(document.querySelector(".plan-export-status")?.textContent || ""), { timeout: 20000 });
-    const files = await fs.readdir(h.downloads);
-    const report = files.find((f) => f.endsWith("-report.html"));
+    // "Saved" can show before Chrome moves the finished download into place.
+    let report;
+    for (let tries = 0; !report && tries < 50; tries += 1) {
+      report = (await fs.readdir(h.downloads)).find((f) => f.endsWith("-report.html"));
+      if (!report) await pause(200);
+    }
     assert.ok(report, "the report was downloaded");
     const html = await fs.readFile(path.join(h.downloads, report), "utf8");
     assert.ok(html.includes("limit ?"), "literals are hidden in the exported report");
@@ -4233,16 +4242,20 @@ GUIDES.push(
     await rec.hold(1200);
     await rec.caption("Test connection");
     await page.click("dialog.ssh-sheet .ssh-test-button");
+    // host_key_unknown turns the sheet itself into the trust step (the form is
+    // replaced, no second dialog), with the scanned fingerprint to compare.
+    await page.waitForSelector("dialog.ssh-sheet code.hostkey-fingerprint", { visible: true, timeout: 10000 });
+    await rec.caption("Trust this server? Compare the fingerprint");
+    await rec.hold(3000);
+    await rec.caption("Trust and connect");
+    await clickButton(page, "Trust and connect", "dialog.ssh-sheet ");
+    // After trust the sheet returns to the form and the test runs again on its
+    // own; then Save adds the connection and opens its panes.
     await page.waitForFunction(() => /Connected in/.test(document.querySelector("dialog.ssh-sheet .ssh-sheet-status")?.textContent || ""), { timeout: 10000 });
     await rec.hold(1500);
     await rec.caption("Save");
     await page.click("dialog.ssh-sheet .ssh-save-button");
-    await page.waitForSelector("dialog.hostkey-sheet[open] .hostkey-fingerprint", { visible: true, timeout: 10000 });
-    await rec.caption("Trust this server? Compare the fingerprint");
-    await rec.hold(3000);
-    await rec.caption("Trust and connect");
-    await clickButton(page, "Trust and connect", "dialog.hostkey-sheet ");
-    await page.waitForFunction(() => !document.querySelector("dialog.hostkey-sheet[open]"));
+    await page.waitForFunction(() => !document.querySelector("dialog.ssh-sheet[open]"), { timeout: 10000 });
     await page.waitForSelector('[data-side="remote"] [data-name="mysql-error.log"]', { visible: true, timeout: 10000 });
     await page.waitForFunction(() => document.querySelector(".files-identity .status-indicator")?.textContent === "Connected");
     await rec.hold(1500);
