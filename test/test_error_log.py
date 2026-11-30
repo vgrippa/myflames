@@ -3,17 +3,14 @@
 The formats follow the source-verified design spec; these tests do not claim
 to be live MySQL/MariaDB validation. No server or network is used.
 """
-import ast
 import calendar
 import datetime
 import email.message
 import inspect
 import json
 import os
-from pathlib import Path
 import re
 import shlex
-import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -1013,14 +1010,12 @@ class TestCLI(LogCase):
         self.assertIn('note: ', err)
         self.assertNotIn('note: ', out)
 
-    def test_help_and_python37_syntax(self):
+    def test_help(self):
         code, out, err = run_main(['myflames', 'error-log', '--help'])
         self.assertEqual((code, err), (0, ''))
         for flag in ('--profile', '--json', '--limit', '--level', '--fail-on', '--quiet', '--output'):
             self.assertIn(flag, out)
         self.assertIn("never reports 'problem'", out)
-        for path in (Path(m.__file__), Path(__file__)):
-            ast.parse(path.read_text(encoding="utf-8"), **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
 
 
 class TestAPI(LogCase):

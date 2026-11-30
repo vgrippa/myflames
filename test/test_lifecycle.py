@@ -779,7 +779,7 @@ class LifecycleTests(unittest.TestCase):
         return manifest
 
     def stop_detect(self):
-        # Python 3.7's patcher.stop() raises on a second call (3.8 made it a no-op).
+        # patcher.stop() is guarded: a second call raises on older interpreters.
         if self.detecting:
             self.detecting = False
             self.detect.stop()
@@ -3888,15 +3888,13 @@ class LifecycleTests(unittest.TestCase):
         new = lc.read_server(ReplayConnection(server_variables('mariadb', version='11.8.0-MariaDB')))
         self.assertTrue(lc._same_server(old, new))
 
-    def test_bounded_events_roundtrip_and_python37_syntax(self):
+    def test_bounded_events_roundtrip(self):
         job = lc.LifecycleJob('test', lambda j: {'status': 'completed'})
         for index in range(250):
             job.emit('line %d' % index)
         self.assertEqual(len(job.snapshot()['events']), 200)
         self.assertIsNone(job.snapshot()['progress'])
         self.assertEqual(json.loads(json.dumps(job.snapshot())), job.snapshot())
-        if sys.version_info >= (3, 8):
-            ast.parse(Path(lc.__file__).read_text(encoding="utf-8"), feature_version=7)
         with self.assertRaises(ValueError):
             lc.clone_statement(dict(CONNECTION, password='a\\b'), redact=False)
 

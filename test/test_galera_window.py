@@ -4,7 +4,6 @@ Combines synthetic status pairs with the live MariaDB Galera and Percona
 XtraDB Cluster recordings in test/fixtures/cluster/ (building second samples by
 applying explicit deltas). No live server or Docker container is required.
 """
-import ast
 import copy
 import json
 import re
@@ -1449,42 +1448,6 @@ class WindowSchemaTests(unittest.TestCase):
                 validate(invalid, self.schema)
 
 
-class Python37SyntaxTests(unittest.TestCase):
-    def test_module_and_tests_are_python_37_compatible(self):
-        named_expr = getattr(ast, "NamedExpr", ())
-        match_stmt = getattr(ast, "Match", ())
-        stdlib_patterns = (
-            (re.compile(r"\.removeprefix\("), "str.removeprefix needs Python 3.9"),
-            (re.compile(r"\.removesuffix\("), "str.removesuffix needs Python 3.9"),
-            (re.compile(r"\bfunctools\.cache\b|from\s+functools\s+import[^\n]*\bcache\b"),
-             "functools.cache needs Python 3.9"),
-        )
-        fstring_re = re.compile(r"(?i)(?:^|[^\w])[rub]{0,2}f(\"[^\"\n]*\"|'[^'\n]*')")
-        self_doc_re = re.compile(r"=\s*[}:]")
-        with_paren_re = re.compile(r"^\s*(?:async\s+)?with\s*\((?:[^()]|\([^()]*\))*\bas\b")
-
-        for rel in ("myflames/galera_window.py", "test/test_galera_window.py"):
-            path = ROOT / rel
-            with self.subTest(file=rel):
-                source = path.read_text(encoding="utf-8")
-                try:
-                    tree = ast.parse(source, filename=str(path), feature_version=(3, 7))
-                except TypeError:
-                    tree = ast.parse(source, filename=str(path))
-                for node in ast.walk(tree):
-                    self.assertFalse(isinstance(node, named_expr), "walrus operator in %s" % rel)
-                    self.assertFalse(isinstance(node, match_stmt), "match statement in %s" % rel)
-                    if isinstance(node, ast.arguments):
-                        self.assertFalse(getattr(node, "posonlyargs", ()), "posonlyargs in %s" % rel)
-                for lineno, line in enumerate(source.splitlines(), 1):
-                    for pat, reason in stdlib_patterns:
-                        if pat.search(line) and "stdlib_patterns" not in line and "needs Python" not in line:
-                            self.fail("%s:%d: %s" % (rel, lineno, reason))
-                    for m in fstring_re.finditer(line):
-                        self.assertIsNone(self_doc_re.search(m.group(1)),
-                                          "%s:%d: f-string '=' needs Python 3.8" % (rel, lineno))
-                    self.assertIsNone(with_paren_re.match(line),
-                                      "%s:%d: parenthesized with needs Python 3.10" % (rel, lineno))
 
 
 if __name__ == "__main__":

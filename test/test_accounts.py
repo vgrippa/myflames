@@ -1,6 +1,5 @@
 """accounts.py: credential-free reads (live recordings), plans, guards and
 audited apply (fake connections; no server is ever written)."""
-import ast
 import copy
 from collections import deque
 import json
@@ -1653,9 +1652,6 @@ class AccountsTest(unittest.TestCase):
                 a._run_stdin(conn, 'new-secret')
             self.assertNotIn('new-secret', str(cm.exception))
 
-    def test_python37_syntax(self):
-        for path in (Path(a.__file__), Path(__file__)):
-            ast.parse(path.read_text(encoding="utf-8"), **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
 
 
 

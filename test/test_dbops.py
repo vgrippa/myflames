@@ -30,12 +30,13 @@ from _reviewed_replay import evidence_options
 
 
 def _budget(seconds):
-    """Scale absolute timing bounds for older, slower CI interpreters.
+    """Return the absolute timing bound unchanged.
 
-    Older interpreters on CI runners are several times slower; quadratic paths
-    still exceed the scaled budget by a wide margin.
+    Python 3.14 is the only supported interpreter, so no scaling for older,
+    slower interpreters is needed; quadratic paths still exceed the budget by
+    a wide margin.
     """
-    return seconds * (3 if sys.version_info < (3, 11) else 1)
+    return seconds
 
 
 class TargetGaleraIdentityTests(unittest.TestCase):
@@ -1459,9 +1460,8 @@ def _classify_cache_corpus():
     paths = [root / 'test/test_dbops.py'] + sorted((root / 'test').glob('test_editor_session*.py'))
     for path in paths:
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-            # Python 3.7 parses Str nodes; newer versions use Constant and
-            # Python 3.14 removes the deprecated ast.Str alias entirely.
-            value = node.value if isinstance(node, ast.Constant) else getattr(node, 's', None)
+            # String literals are Constant nodes on the supported interpreter.
+            value = node.value if isinstance(node, ast.Constant) else None
             if isinstance(value, str):
                 text_sql(value, '%s:%d' % (path.name, node.lineno))
     for sql, unused_kind, unused_category, unused_verbs in CASES:

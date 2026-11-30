@@ -25,12 +25,13 @@ SCHEMA = json.loads((ROOT / "docs" / "schemas" / "readyset-1.0.json").read_text(
 
 
 def _budget(seconds):
-    """Scale absolute timing bounds for older, slower CI interpreters.
+    """Return the absolute timing bound unchanged.
 
-    Older interpreters on CI runners are several times slower; quadratic paths
-    still exceed the scaled budget by a wide margin.
+    Python 3.14 is the only supported interpreter, so no scaling for older,
+    slower interpreters is needed; quadratic paths still exceed the budget by
+    a wide margin.
     """
-    return seconds * (3 if sys.version_info < (3, 11) else 1)
+    return seconds
 
 
 def xml_rows(rows):

@@ -203,16 +203,12 @@ elif mode == 'python3' and len(args) > 1 and args[1] == 'run':
                 self.assertIn('Cannot build the backend: ' + error, stderr.getvalue())
                 build.assert_not_called()
 
-    def test_workflow_workspace_builds_force_production_and_publish_compares_reference(self):
-        for name in ('publish.yml', 'macos-desktop.yml', 'windows-desktop.yml'):
+    def test_workflow_workspace_builds_force_production(self):
+        for name in ('macos-desktop.yml', 'windows-desktop.yml'):
             workflow = (ROOT / '.github' / 'workflows' / name).read_text(encoding='utf-8')
             build = workflow.split('- name: Build the workspace\n', 1)[1].split('\n      - ', 1)[0]
             with self.subTest(workflow=name):
                 self.assertRegex(build, r'(?m)^\s+NODE_ENV=production npm run build:ui$')
-        publish = (ROOT / '.github' / 'workflows' / 'publish.yml').read_text(encoding='utf-8')
-        self.assertIn('python scripts/check_ui_assets.py dist/*.whl dist/*.tar.gz --reference myflames/ui_assets',
-                      publish)
-
 
 class ReleaseStateTest(unittest.TestCase):
     def setUp(self):

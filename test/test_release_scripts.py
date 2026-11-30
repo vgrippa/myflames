@@ -747,8 +747,7 @@ class WorkspaceBuildWorkflowTest(unittest.TestCase):
     CLEAN_TREE_STEP = 'Check workspace build left a clean tree'
 
     def test_package_flows_build_workspace_before_consuming_it(self):
-        for name, consumer in (('publish.yml', 'Build sdist and wheel'),
-                               ('macos-desktop.yml', 'Build the backend'),
+        for name, consumer in (('macos-desktop.yml', 'Build the backend'),
                                ('windows-desktop.yml', 'Build the backend')):
             path = REPO / '.github' / 'workflows' / name
             workflow = path.read_text(encoding='utf-8')
@@ -763,15 +762,8 @@ class WorkspaceBuildWorkflowTest(unittest.TestCase):
                 self.assertIn('node-version: "22"', setup)
                 self.assertIn('apps/workspace/package-lock.json', setup)
 
-    def test_publish_checks_both_archives_before_upload(self):
-        workflow = (REPO / '.github/workflows/publish.yml').read_text(encoding='utf-8')
-        guard = 'python scripts/check_ui_assets.py dist/*.whl dist/*.tar.gz'
-        self.assertLess(workflow.index('python -m build'), workflow.index(guard))
-        self.assertLess(workflow.index(guard), workflow.index('uses: actions/upload-artifact'))
-
     def test_workspace_clean_tree_guard_runs_before_packaging(self):
-        for name, consumer in (('publish.yml', 'Build sdist and wheel'),
-                               ('windows-desktop.yml', 'Build the backend')):
+        for name, consumer in (('windows-desktop.yml', 'Build the backend'),):
             with self.subTest(workflow=name):
                 workflow = (REPO / '.github/workflows' / name).read_text(encoding='utf-8')
                 steps = workflow.split('\n      - ')
@@ -787,7 +779,7 @@ class WorkspaceBuildWorkflowTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('bash') and shutil.which('git'), 'needs bash and git')
     def test_workspace_clean_tree_guard_rejects_source_drift(self):
-        for name in ('publish.yml', 'windows-desktop.yml'):
+        for name in ('windows-desktop.yml',):
             with self.subTest(workflow=name), tempfile.TemporaryDirectory(dir=str(REPO)) as tmp:
                 script = workflow_step(REPO / '.github/workflows' / name, self.CLEAN_TREE_STEP)
                 # Isolate Git identity, configuration and shell startup from the host.
@@ -836,21 +828,6 @@ class WorkspaceBuildWorkflowTest(unittest.TestCase):
                 ignored.mkdir()
                 (ignored / 'index.html').write_text('built\n', encoding='utf-8')
                 check_tree(0)
-
-    def test_only_publish_job_can_request_an_oidc_token(self):
-        workflow = (REPO / '.github/workflows/publish.yml').read_text(encoding='utf-8')
-        header, jobs = workflow.split('\njobs:\n', 1)
-        self.assertNotIn('id-token:', header)
-        job = None
-        writers = []
-        for line in jobs.splitlines():
-            # Job keys have exactly two spaces; permissions are nested below them.
-            if line.startswith('  ') and not line.startswith('   ') and line.endswith(':'):
-                job = line.strip()[:-1]
-            if line.split('#', 1)[0].strip() == 'id-token: write':
-                writers.append(job)
-        self.assertEqual(writers, ['publish'])
-
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
 class DocsSyncWorkflowTest(unittest.TestCase):

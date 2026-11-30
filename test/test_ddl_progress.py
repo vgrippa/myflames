@@ -1,8 +1,6 @@
 """DDL reads use synthetic counters/configuration, never a database write."""
-import ast
 import json
 import os
-import sys
 import unittest
 from unittest import mock
 
@@ -219,9 +217,7 @@ class TestDdlProgress(unittest.TestCase):
         self.assertIn('cannot connect', result['reason'])
         self.assertEqual(result['schema_version'], 'ddl-progress-1.0')
 
-    def test_python_37_syntax_and_schema_shape(self):
-        with open(ddl.__file__, encoding='utf8') as source:
-            ast.parse(source.read(), **({"feature_version": (3, 7)} if sys.version_info >= (3, 8) else {}))
+    def test_schema_shape(self):
         with open(os.path.join(os.path.dirname(__file__), '..', 'docs', 'schemas', 'ddl-progress-1.0.json')) as source:
             schema = json.load(source)
         result = dict(ddl.read_progress(Reader(settings() + [stage()]), server()), schema_version='ddl-progress-1.0')

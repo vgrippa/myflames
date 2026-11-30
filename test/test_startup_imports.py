@@ -181,7 +181,7 @@ class TestWarmupClose(unittest.TestCase):
                 server.server_close()
         # close() signals the probe to stop and joins it (bounded, 2 s), so the
         # probe never outlives the server (commit 6abb5f36: a leftover probe's
-        # temporary folder raced test cleanup on Python 3.7), and a probe that
+        # temporary folder raced test cleanup), and a probe that
         # honors the signal lets close return at once.
         self.assertFalse(alive_after_close)
         self.assertLess(elapsed, 0.5)

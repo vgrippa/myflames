@@ -294,10 +294,6 @@ class TestServerWrapper(unittest.TestCase):
                 mock.patch('builtins.__import__', side_effect=importing):
             self.assertIn('unknown', mcp._mcp_version())
 
-    def test_optional_extra_stays_on_verified_sdk_major(self):
-        with open(os.path.join(os.path.dirname(TEST_DIR), 'pyproject.toml'), encoding='utf-8') as f:
-            self.assertIn('mcp>=1.2,<2', f.read())
-
     def test_build_server_succeeds_or_raises_clean_importerror(self):
         try:
             server = mcp.build_server()

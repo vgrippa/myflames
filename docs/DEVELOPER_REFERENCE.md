@@ -1154,8 +1154,8 @@ the window-open handler always denies a new app window. Tests:
   covers the Server place. The workspace sidebar, Home, About and favicon use the 128 px `myflames-app-logo.png`, derived from `myflames-logo.svg`. Vite emits the stable
   `/assets/myflames-logo.png` URL. Run `npm ci` and `npm run build` in `apps/workspace`
   to generate `myflames/ui_assets/` for a source checkout; its index and assets
-  are not tracked. Publish and desktop release flows build them before packaging.
-  Installed PyPI packages and the desktop app include them and need no Node.js.
+  are not tracked. Desktop release flows build them before packaging.
+  The desktop app includes them and needs no Node.js.
   The UI API reuses the parser, sidecars, and renderers. Investigations are
   saved only on request. Investigations and saved connections (profiles) use
   `~/.myflames/workspace.sqlite3`; remembered connection passwords are stored separately.
@@ -1751,13 +1751,10 @@ Page-handler tests use a small fixture. A GET of the local workspace page withou
 an index returns a plain-text 503 naming the build commands, after the existing
 Host and Origin checks and with the usual response headers.
 
-Publish and desktop release flows build the workspace before the Python
-distributions or backend bundle. Publish runs
-`python scripts/check_ui_assets.py --reference myflames/ui_assets dist/*.whl dist/*.tar.gz`
-after building: the complete relative file list and every file's SHA-256 must
-match the fresh reference build, including lazy chunks not named in the index.
-Both archives must contain `myflames/ui_assets/index.html` and at least one flat
-`myflames/ui_assets/assets/*.js`, and their index stamps must match the checkout's
+Desktop release flows build the workspace before the backend bundle and run
+`scripts/check_ui_assets.py` against it: the complete relative file list and
+every file's SHA-256 must match the fresh reference build, including lazy
+chunks not named in the index, and the index stamps must match the checkout's
 sources. Every local script `src` and link `href` in the page must name an
 existing file that the page handler serves: `/` for the index, or a file directly
 under `/assets/` with a supported suffix. Leading `/` or `./` is normalized;
@@ -11677,7 +11674,7 @@ The Query editor's keyword suggestions come from a generated per-release
 catalog of the engines' own vocabularies, which also records every native
 function's argument-count bounds; nothing is hand-kept. Files:
 `scripts/gen_sql_words.py` (the generator, Python
-3.7, stdlib only), the generated
+3.14, stdlib only), the generated
 `apps/workspace/src/editor/engineWords.generated.ts` (committed; its own lazy
 chunk, loaded the first time completion needs it), the decoder and resolver
 `apps/workspace/src/editor/engineWords.ts`, and the consumers
@@ -12050,7 +12047,7 @@ escapes C0, and the C1/DEL escapes are JSON escapes for the same characters.
 Use `terminal_text` for any new plain-text output of server strings.
 ### MCP server
 
-- **MCP server** (agent tools, deprecated with the CLI: see [Command line deprecation](#command-line-deprecation); no new tools): `myflames-mcp` (optional extra: `pip install myflames[mcp]`, constrained to `mcp>=1.2,<2` for the verified `mcp.server.fastmcp.FastMCP` API). MCP 2.x is not supported by this transport. Import failures report the installed SDK version (or not installed; unknown when version metadata is unavailable on Python 3.7), the original import error and the install command. Tool imports stay lazy and the core needs no SDK. Exposes `analyze_plan`, `digest_plan`, `compare_plans`, `explain_optimizer_switch`, `explain_query` (one SELECT only, checked by `live.bind_query` before any connection; `MySQLConnection.explain_analyze` sends `SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY;`, the EXPLAIN ANALYZE (MariaDB `ANALYZE`) and `ROLLBACK` in one client session like capture, the client stopping at the first error so the query never runs outside the transaction; the transaction refuses writes to ordinary tables, not changes to existing temporary tables, GET_LOCK or variables set inside a stored function). Tool logic in `myflames/mcp_server.py` is stdlib + tested; only the transport needs the extra. Register: `claude mcp add myflames -- myflames-mcp`. `analyze_plan` defaults to `detail="core"` (token-cheap decision-grade sidecar); `detail="full"` restores the complete record (adds `collected`/`query`/`teach_hooks`). The `detail` gate lives on `build_sidecar` in `output_sidecar.py` (single source of truth, shared with the CLI `--sidecar` path, which stays `full`); the digest path (`digest_plan_tool`) also stays `full`.
+- **MCP server** (agent tools, deprecated with the CLI: see [Command line deprecation](#command-line-deprecation); no new tools): `myflames-mcp` (constrained to `mcp>=1.2,<2` for the verified `mcp.server.fastmcp.FastMCP` API). MCP 2.x is not supported by this transport. Import failures report the installed SDK version (or not installed; unknown when version metadata is unavailable) and the original import error. Tool imports stay lazy and the core needs no SDK. Exposes `analyze_plan`, `digest_plan`, `compare_plans`, `explain_optimizer_switch`, `explain_query` (one SELECT only, checked by `live.bind_query` before any connection; `MySQLConnection.explain_analyze` sends `SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY;`, the EXPLAIN ANALYZE (MariaDB `ANALYZE`) and `ROLLBACK` in one client session like capture, the client stopping at the first error so the query never runs outside the transaction; the transaction refuses writes to ordinary tables, not changes to existing temporary tables, GET_LOCK or variables set inside a stored function). Tool logic in `myflames/mcp_server.py` is stdlib + tested; only the transport needs the extra. Register: `claude mcp add myflames -- myflames-mcp`. `analyze_plan` defaults to `detail="core"` (token-cheap decision-grade sidecar); `detail="full"` restores the complete record (adds `collected`/`query`/`teach_hooks`). The `detail` gate lives on `build_sidecar` in `output_sidecar.py` (single source of truth, shared with the CLI `--sidecar` path, which stays `full`); the digest path (`digest_plan_tool`) also stays `full`.
 
 `analyze_plan_tool` and `digest_plan_tool` accept raw EXPLAIN JSON and `capture-1.0` JSON text. Captures use the same `live.normalize_capture` validator as the CLI, then the bounded `plan_input._plan` reader; missing or invalid raw plans raise `ValueError`. Raw-plan engine identity comes from the parsed plan, including query-plan envelopes. Captures retain their recorded engine and server version and feed schema, table statistics, variables and freshness evidence into the same advisor path as CLI digest/check/advise; both MCP plan tools preserve those findings.
 
@@ -12555,13 +12552,7 @@ named files (paths relative to the repository root), or without arguments the
 files changed against `git merge-base HEAD origin/master` plus staged,
 unstaged and untracked files; with neither it prints usage and exits 2. Each
 step reports `PASS`, `FAIL` or `SKIP` lines (per file for shell and workflow
-files; `workflow-yaml` is silent when no workflow changed): `python-3.7-syntax` checks changed Python
-files under `myflames/`, `scripts/`, `test/` and `apps/desktop/scripts/`
-against Python 3.7 syntax and refuses constructs only newer versions have
-(`str.removeprefix`/`removesuffix`, `functools.cache`, self-documenting
-f-strings, parenthesized `with (` item lists); it is a fast local
-approximation, and the CI `python37` job remains the authority for 3.7
-compatibility. `python-tests` runs `test/test_<m>.py` for each changed
+files; `workflow-yaml` is silent when no workflow changed): `python-tests` runs `test/test_<m>.py` for each changed
 `myflames/<m>.py`, plus each changed test module itself, each in a throwaway
 HOME with the vault backend and `MYFLAMES_LIVE_DOCKER=0`, up to four at a
 time. `typescript` runs `tsc --noEmit -p .` in `apps/workspace` when its
@@ -12574,26 +12565,21 @@ step fails.
 **Workflows** (`.github/workflows/`). Every workflow scopes its permissions
 (`contents: read`, except where noted); runs serialize per workflow and ref
 with in-progress pull-request runs cancelled, except runner retry, which
-evaluates each completed desktop run separately, and publish, which groups
-per tag and never cancels.
+evaluates each completed desktop run separately.
 
 - `test.yml` (Test): push and pull requests to master. The matrix job runs
-  `./run-tests.sh` on ubuntu-24.04 with Python 3.9, 3.11, 3.13 and 3.14 (3.14
-  is the version the desktop app ships) under `MYFLAMES_LIVE_DOCKER=0` (live
-  classes stay out) and `MYFLAMES_SKIP_BUDGET=1`. The `python37` job runs the
-  same suite on ubuntu-22.04 with Python 3.7 under `MYFLAMES_REQUIRE_LIVE=1`
-  and `MYFLAMES_SKIP_BUDGET=1`, so the oldest supported Python keeps
-  end-to-end coverage against real servers. The `windows` job
-  (windows-latest, Python 3.12) runs `test_secret_store.py` against the real
+  `./run-tests.sh` on ubuntu-24.04 with Python 3.14 (the version the desktop
+  app ships and the only supported version) under `MYFLAMES_LIVE_DOCKER=0`
+  (live classes stay out) and `MYFLAMES_SKIP_BUDGET=1`. The `windows` job
+  (windows-latest, Python 3.14) runs `test_secret_store.py` against the real
   Windows Credential Manager, `test_connector.py`, the platform-neutral
   server-view modules and a CLI smoke.
 - `integration.yml` (Live connector integration): pull requests to master and
-  manual runs. Python 3.11 on ubuntu-24.04 with `MYFLAMES_REQUIRE_LIVE=1`; a
+  manual runs. Python 3.14 on ubuntu-24.04 with `MYFLAMES_REQUIRE_LIVE=1`; a
   per-engine matrix runs the connector and schema-version live classes
   against the MySQL 8.4 and MariaDB 11.4 containers the classes boot
   themselves. The unit matrix in `test.yml` opts out of the live classes
-  (`MYFLAMES_LIVE_DOCKER=0`); the `python37` job opts in with
-  `MYFLAMES_REQUIRE_LIVE=1`.
+  (`MYFLAMES_LIVE_DOCKER=0`).
 - `workspace.yml` (Workspace suites): push and pull requests to master, plus
   manual runs, without path filters. Six duration-balanced shards on
   ubuntu-24.04 use Node 22 and Python 3.14, with one suite at a time and one
@@ -12683,18 +12669,9 @@ per tag and never cancels.
   from the working tree: a committed generator-managed fixture the
   generators no longer produce, or a produced fixture that was never
   committed, is drift too.
-- `publish.yml` (Publish to PyPI): a published GitHub release, or a manual
-  run with the required `tag` input. The tag must match `vX.Y.Z` exactly and
-  equal the `pyproject.toml` version at that tag, which is checked out (never
-  a moving master). Concurrency groups runs per tag with cancellation
-  disabled, so a running publish never stops mid-upload and two runs for one
-  tag never overlap. The build job makes the sdist and the wheel and checks
-  them with twine; the publish job uploads through a Trusted Publisher
-  (OpenID Connect, `id-token: write`, environment `pypi`), with no token
-  stored anywhere.
 
-**Required checks**: master's branch protection requires `test (3.9)`,
-`test (3.11)`, `test (3.13)`, `test (3.14)`, `python37`, `windows`,
+**Required checks**: master's branch protection requires `test (3.14)`,
+`windows`,
 `integration (mysql, TestLiveMySQL84, TestLiveSchemaVersionsMySQL84)`,
 `integration (mariadb, TestLiveMariaDB114, TestLiveSchemaVersionsMariaDB114)`
 and `changelog`, all pinned to GitHub Actions. Renaming one of these jobs or

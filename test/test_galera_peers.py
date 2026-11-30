@@ -4,7 +4,6 @@ The fake store never reads the user's profiles or secrets. Only the connector
 boundary is replaced; group consent, Reader decoding and SQL classification
 remain real. Mutated recordings identify the synthetic failure or drift.
 """
-import ast
 import copy
 import contextlib
 import io
@@ -12,7 +11,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import threading
 import types
@@ -1708,12 +1706,6 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertIn('reset', finding['text'])
         self.assertIn('since start', finding['text'])
         self.assertNotIn('Writes waited', finding['text'])
-
-    def test_python_37_syntax(self):
-        for module in (galera_peers, connection_groups, topology_group, connector, group_members):
-            with Path(module.__file__).open(encoding='utf-8') as handle:
-                options = {'feature_version': 7} if sys.version_info >= (3, 8) else {}
-                ast.parse(handle.read(), filename=module.__file__, **options)
 
     def test_error_logging_after_revocation_never_looks_up_another_secret(self):
         secret = self.store.secrets[self.names[1]]

@@ -611,7 +611,7 @@ def preflight(root, commit, python, venv, cache):
     if tuple(int(part) for part in version.split('.')[:2]) < (22, 12):
         raise ValueError('Node.js 22.12 or newer is required')
     subprocess.check_output(['npm', '--version'], timeout=5)
-    subprocess.check_output([python, '-c', 'import venv, sys; assert sys.version_info >= (3, 7)'], timeout=5)
+    subprocess.check_output([python, '-c', 'import venv, sys; assert sys.version_info >= (3, 14)'], timeout=5)
     lock = read_json(root / 'apps' / 'desktop' / 'mysql-client.lock.json')
     url = urlparse(lock['archives']['darwin-arm64']['url'])
     if url.scheme != 'https' or not url.hostname or url.username or url.password:

@@ -9,12 +9,6 @@
 # and untracked files are checked. With neither, print usage and exit 2.
 #
 # Steps (each prints one PASS/FAIL line, details on the lines above it):
-#   python-3.7-syntax   ast.parse(feature_version=(3, 7)), AST checks for
-#                       newer syntax, plus regexes for
-#                       str.removeprefix/removesuffix, functools.cache,
-#                       f-string "=" and parenthesized `with (` on changed
-#                       .py files under myflames/, scripts/, test/ and
-#                       apps/desktop/scripts/.
 #   python-tests        test/test_<m>.py for each changed myflames/<m>.py,
 #                       and each changed test/test_*.py itself, each in its
 #                       own throwaway HOME with MYFLAMES_SECRET_BACKEND=vault
@@ -28,8 +22,7 @@
 #                       file (skipped with a message when ruby is missing).
 #
 # Exit status: 0 when every step passes, 1 when any step fails, 2 on usage
-# errors. python-3.7-syntax is a fast local approximation: the CI python37
-# job remains the authority.
+# errors.
 
 set -u
 
@@ -92,107 +85,6 @@ files=$checked
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-
-# --- python-3.7-syntax ---------------------------------------------------
-: > "$tmp/py-files"
-for f in $files; do
-  case "$f" in
-    myflames/*.py|scripts/*.py|test/*.py|apps/desktop/scripts/*.py)
-      printf '%s\n' "$f" >> "$tmp/py-files" ;;
-  esac
-done
-if [ -s "$tmp/py-files" ]; then
-  if command -v python3 >/dev/null 2>&1; then
-    if python3 - "$tmp/py-files" <<'PYEOF'
-import ast
-import re
-import sys
-
-failures = 0
-named_expr = getattr(ast, "NamedExpr", ())
-match_statement = getattr(ast, "Match", ())
-
-def report(path, lineno, reason):
-    global failures
-    failures += 1
-    print("FAIL python-3.7-syntax %s:%d: %s" % (path, lineno, reason))
-
-# Things ast.parse(feature_version=(3, 7)) cannot see on a newer host:
-# newer stdlib calls, f-string "=", parenthesized with ( items.
-stdlib_checks = [
-    (re.compile(r"\.removeprefix\("), "str.removeprefix needs Python 3.9"),
-    (re.compile(r"\.removesuffix\("), "str.removesuffix needs Python 3.9"),
-    (re.compile(r"\bfunctools\.cache\b|from\s+functools\s+import[^\n]*\bcache\b"),
-     "functools.cache needs Python 3.9"),
-]
-fstring = re.compile(r"(?i)(?:^|[^\w])[rub]{0,2}f(\"[^\"\n]*\"|'[^'\n]*')")
-self_documenting = re.compile(r"=\s*[}:]")
-# Only an "as" inside the first parentheses is the 3.10 form: a 3.7-valid
-# parenthesized expression such as with (root / "a").open() as f stays legal.
-with_paren = re.compile(r"^\s*(?:async\s+)?with\s*\((?:[^()]|\([^()]*\))*\bas\b")
-
-with open(sys.argv[1], encoding="utf-8") as handle:
-    paths = [line.strip() for line in handle if line.strip()]
-
-for path in paths:
-    try:
-        with open(path, encoding="utf-8") as handle:
-            source = handle.read()
-    except OSError as exc:
-        print("FAIL python-3.7-syntax %s: unreadable: %s" % (path, exc))
-        failures += 1
-        continue
-    try:
-        try:
-            tree = ast.parse(source, filename=path, feature_version=(3, 7))
-        except TypeError:
-            # Python 3.7 has no feature_version: use its native parser.
-            tree = ast.parse(source, filename=path)
-    except SyntaxError as exc:
-        report(path, exc.lineno or 0, "not Python 3.7 syntax: %s" % exc.msg)
-        continue
-    # feature_version is best-effort; some hosts still accept newer syntax.
-    # The optional node classes and posonlyargs do not exist on Python 3.7.
-    for node in ast.walk(tree):
-        if isinstance(node, named_expr):
-            report(path, node.lineno,
-                   "not Python 3.7 syntax: assignment expressions need Python 3.8")
-        elif isinstance(node, ast.arguments) and getattr(node, "posonlyargs", ()):
-            # arguments has no lineno; its first positional-only argument does.
-            report(path, node.posonlyargs[0].lineno,
-                   "not Python 3.7 syntax: positional-only parameters need Python 3.8")
-        elif isinstance(node, match_statement):
-            report(path, node.lineno,
-                   "not Python 3.7 syntax: match statements need Python 3.10")
-    for lineno, line in enumerate(source.splitlines(), 1):
-        for pattern, reason in stdlib_checks:
-            if pattern.search(line):
-                report(path, lineno, reason)
-        for match in fstring.finditer(line):
-            if self_documenting.search(match.group(1)):
-                report(path, lineno, "self-documenting f-string \"=\" needs Python 3.8")
-                break
-        if with_paren.match(line):
-            report(path, lineno,
-                   "parenthesized with ( items need Python 3.10 "
-                   "(a single parenthesized context manager is 3.7-legal: drop the parens)")
-
-sys.exit(1 if failures else 0)
-PYEOF
-    then
-      echo "PASS python-3.7-syntax"
-    else
-      echo "FAIL python-3.7-syntax"
-      mark_failed python-3.7-syntax
-    fi
-    echo "note: python-3.7-syntax is a fast local approximation; the CI python37 job remains the authority."
-  else
-    echo "FAIL python-3.7-syntax (python3 not found)"
-    mark_failed python-3.7-syntax
-  fi
-else
-  echo "PASS python-3.7-syntax (no Python files to check)"
-fi
 
 # --- python-tests --------------------------------------------------------
 : > "$tmp/test-files-raw"

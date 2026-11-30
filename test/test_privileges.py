@@ -1,7 +1,6 @@
 """privileges.py: SHOW GRANTS model, has/can rules and the privileges-1.0
 report, on live recordings (test/fixtures/accounts, see PROVENANCE.txt) and
 on hand-written lines for the edges a recording cannot hold."""
-import ast
 import json
 from pathlib import Path
 import sys
@@ -511,9 +510,6 @@ class Rules(unittest.TestCase):
         self.assertEqual(p.requirements('error_log', 'mariadb')['alternatives'], [[]])
         self.assertTrue(p.can(self.model([], 'mariadb', '11.4.13-MariaDB'), 'error_log')['allowed'])
 
-    def test_python37_syntax(self):
-        for path in (Path(p.__file__), Path(__file__), Path(replay.__file__)):
-            ast.parse(path.read_text(encoding="utf-8"), **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
 
 
 class AdvisoryGrants(unittest.TestCase):

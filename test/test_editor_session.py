@@ -43,8 +43,13 @@ FAKE = Path(__file__).resolve().parent / "_fake_mysql_client.py"
 
 
 def _budget(seconds):
-    """Scale absolute timing bounds for older, slower CI interpreters."""
-    return seconds * (3 if sys.version_info < (3, 11) else 1)
+    """Return the absolute timing bound unchanged.
+
+    Python 3.14 is the only supported interpreter, so no scaling for older,
+    slower interpreters is needed; quadratic paths still exceed the budget by
+    a wide margin.
+    """
+    return seconds
 
 
 def packet_client(source):

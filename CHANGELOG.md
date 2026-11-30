@@ -17,3 +17,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Security fixes
 
 - Audit log: the recorded error number comes only from the mysql or MariaDB client's own error line, so a password that looks like an error message cannot become the error number, and a record whose outcome is unknown no longer keeps the server's echo of a statement that holds a password.
+
+### Deprecations and removals
+
+- myflames is no longer published to PyPI. The desktop app is the only way to install it; its backend runs on the Python 3.14 it bundles, and older Python versions are no longer supported or tested.

@@ -1,5 +1,4 @@
 """Recursive transfer contracts with an in-memory SFTP tree, never SSH."""
-import ast
 import json
 import os
 import pathlib
@@ -889,15 +888,6 @@ class TestJobs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unavailable'):
                 manager.start_download(opener, LABEL, ['/log'], self.root, 'fail')
         opener.assert_not_called()
-
-    def test_python37_syntax(self):
-        for filename in ('myflames/sftp_jobs.py', 'test/test_sftp_jobs.py'):
-            with self.subTest(filename=filename):
-                source = pathlib.Path(filename).read_text()
-                try:
-                    ast.parse(source, filename=filename, feature_version=(3, 7))
-                except TypeError:  # Python 3.7's parser uses its own grammar.
-                    ast.parse(source, filename=filename)
 
     def test_depth_64_folder_accepts_its_file_children(self):
         for direction in ('upload', 'download'):

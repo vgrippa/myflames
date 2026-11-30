@@ -1549,7 +1549,7 @@ class TestApi(Isolated):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'running workspace'):
                 ui.api_response(path, {})
 
-    def test_new_modules_parse_as_python37_and_only_stdlib_dependencies(self):
+    def test_new_modules_only_use_stdlib_dependencies(self):
         allowed = {'atexit', 'collections', 'contextlib', 'copy', 'ctypes', 'datetime', 'errno', 'hashlib', 'hmac',
                    'os', 'posixpath',
                    'queue', 're', 'secrets', 'shlex', 'shutil', 'signal', 'stat', 'struct', 'subprocess', 'sys',
@@ -1558,7 +1558,7 @@ class TestApi(Isolated):
         for module in ('sftp.py', 'sftp_jobs.py', 'sftp_api.py', 'ssh_connections.py'):
             with open(os.path.join(root, 'myflames', module), encoding='utf-8') as stream:
                 source = stream.read()
-            tree = ast.parse(source, feature_version=(3, 7)) if sys.version_info >= (3, 8) else ast.parse(source)
+            tree = ast.parse(source)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     self.assertTrue(all(n.name.split('.')[0] in allowed for n in node.names), module)

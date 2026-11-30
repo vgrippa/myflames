@@ -10,7 +10,6 @@ matrix does not run (standalone servers, Performance Schema off, a denied
 account, multi-primary, a read replica, metadata 2.4.0). See
 test/_cluster_fixtures.py for where each comes from.
 """
-import ast
 import contextlib
 import copy
 import importlib.util
@@ -18,7 +17,6 @@ import inspect
 import io
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -3838,9 +3836,6 @@ class TestCLI(unittest.TestCase):
         code, out, err = run_main(['myflames', '--help'])
         self.assertIn('cluster', out)
 
-    def test_python37_syntax(self):
-        for path in (Path(m.__file__), Path(__file__), Path(F.__file__)):
-            ast.parse(path.read_text(encoding="utf-8"), **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
 
 
 class TestAPI(unittest.TestCase):

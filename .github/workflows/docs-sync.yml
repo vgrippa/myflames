@@ -48,7 +48,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: CHANGELOG entry for user-facing changes
         env:
           NO_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
@@ -123,7 +123,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Release notes are the release notes page
         run: |
           if ! python3 scripts/release_notes.py "$VERSION" > "$RUNNER_TEMP/notes.md"; then

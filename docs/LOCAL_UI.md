@@ -2125,9 +2125,9 @@ npm run build
 
 The build writes `myflames/ui_assets/index.html` and `myflames/ui_assets/assets/`.
 These workspace files are not tracked, so a source checkout needs the commands
-above before opening the workspace. Publish and desktop release flows build
-them before packaging; installed PyPI packages and the desktop app include the
-build and need no Node.js. Packaging refuses missing output or a source stamp
+above before opening the workspace. Desktop release flows build
+them before packaging; the desktop app includes the
+build and needs no Node.js. Packaging refuses missing output or a source stamp
 that does not match the current sources. A running local server whose index
 is missing returns a plain-text 503 naming the build commands.
 

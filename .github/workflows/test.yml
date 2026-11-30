@@ -15,14 +15,14 @@ permissions:
 
 jobs:
   test:
-    # ubuntu-latest (26.04) has no Python 3.9 build for setup-python.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # 3.14 is the version the desktop app ships.
-        python-version: ["3.9", "3.11", "3.13", "3.14"]
+        # 3.14 is the version the desktop app ships and the only supported
+        # version.
+        python-version: ["3.14"]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -36,18 +36,17 @@ jobs:
           MYFLAMES_SKIP_BUDGET: "1"
         run: ./run-tests.sh
 
-  # The package promises Python 3.7+; ubuntu-latest no longer ships 3.7.
-  # MYFLAMES_REQUIRE_LIVE keeps the live Docker tests running here: the
-  # oldest supported Python keeps end-to-end coverage against real servers.
-  python37:
-    runs-on: ubuntu-22.04
+  # The whole suite with the live Docker classes required (never skipped):
+  # end-to-end coverage against real servers on the shipped Python.
+  live:
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.7"
-      - name: Run Python tests on 3.7
+          python-version: "3.14"
+      - name: Run Python tests with live servers required
         env:
           MYFLAMES_REQUIRE_LIVE: "1"
           MYFLAMES_SKIP_BUDGET: "1"
@@ -66,7 +65,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Credential Manager and vault tests
         run: python -m unittest discover -s test -p "test_secret_store.py" -v
       # The client defaults file (password, TLS options) is built without

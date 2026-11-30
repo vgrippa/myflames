@@ -7,12 +7,9 @@ IF/LOOP/WHILE/REPEAT/CASE blocks without an outer BEGIN, parenthesized or
 post-DECLARE AS/IS in MariaDB packages, dotted name parts and quoted
 identifiers must not change that counting.
 """
-import ast
 import os
-import sys
 import threading
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import test_editor_session as process_fixtures
@@ -76,10 +73,6 @@ def parts_count(sql, engine):
 
 
 class EditorDdlGateTests(unittest.TestCase):
-    def test_editor_backend_keeps_python_37_syntax(self):
-        source = Path(ed.__file__).read_text(encoding="utf-8")
-        ast.parse(source, **({"feature_version": 7} if sys.version_info >= (3, 8) else {}))
-
     def decision(self, sql, engine="mysql"):
         from test_sql_lexer import session as bound_session
         session = bound_session(engine, "8.4.11" if engine == "mysql" else "11.8.9-MariaDB", client_engine=engine)
