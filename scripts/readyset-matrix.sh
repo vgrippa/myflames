@@ -53,6 +53,11 @@ ensure_creds() {
     . "$CREDS_FILE"
     return 0
   fi
+  # New passwords would not match a lab created earlier (another worktree, a
+  # lost file): every check would then fail with an access error (B5).
+  if docker ps -a --format '{{.Names}}' | grep -q '^mf-rs-'; then
+    die "the mf-rs-* lab exists but its credentials file $CREDS_FILE is missing; point READYSET_LAB at the folder that holds it, or recreate the lab: $0 down && $0 up"
+  fi
   umask 077
   ROOT_PW="rsRoot_$(openssl rand -hex 8)"
   ADMIN_PW="rsAdmin_$(openssl rand -hex 8)"
@@ -557,6 +562,12 @@ def run_reviewed_action(conn_dict, action, target=None, value=None, typed=None, 
     return res
 
 print("[4/7] Creating live Shallow & Deep caches, checking collisions, telemetry, and DDL export...")
+# A run stopped before its drop step leaves these caches behind; a second run
+# must not depend on a fresh lab (B5).
+leftover = {c["name"] for c in ui.api_response("/api/live/readyset", {"connection": c_rs_sql}, ws)["caches"]}
+for name in ("c_live_shallow", "c_live_deep"):
+    if name in leftover:
+        run_reviewed_action(c_rs_sql, "drop_cache", target={"name": name})
 run_reviewed_action(c_rs_sql, "create_cache", target={
     "cache_type": "shallow",
     "name": "c_live_shallow",
