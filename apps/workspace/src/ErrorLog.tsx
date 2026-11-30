@@ -10,6 +10,7 @@ import { Icon } from "./components";
 import { engineName } from "./OpsShared";
 import { bytes, CompactNumber, count, engineLabel } from "./PerfShared";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
+import { formulaGuard } from "./reportTableExport";
 import {
   Checkbox, DataTable, Disclosure, EmptyState, FactStrip, Fields, InspectorSection,
   Popover, SearchField, Segmented, StatusPill, SummaryLine, ToolbarSelect, ViewLayout, ViewStatus,
@@ -88,7 +89,9 @@ export function parseLogTimestamp(val: string): number {
 
 export function escapeCsv(val: unknown): string {
   if (val === null || val === undefined) return "";
-  const str = String(val);
+  // The shared spreadsheet formula guard: error log text is untrusted
+  // server output and Excel would run = + - @ and tab/CR-led values.
+  const str = formulaGuard(String(val));
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

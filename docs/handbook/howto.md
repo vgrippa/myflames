@@ -211,7 +211,7 @@ Good to know:
 
 - Filtering and sorting apply to loaded rows only. **Load more** runs the statement again with a larger row limit, so the rows can differ.
 - Sorting changes the grid's display order. Export keeps the loaded row order; use ORDER BY in SQL when the exported order matters.
-- CSV writes NULL as an empty field. Before choosing **CSV**, turn on **Protect spreadsheet formulas (CSV)** if values could be interpreted as spreadsheet formulas.
+- CSV writes NULL as an empty field. **Protect spreadsheet formulas (CSV, TSV)** starts on and prefixes values a spreadsheet would read as a formula (starting with `=`, `+`, `-` or `@`, or a tab) with a single quote; plain numbers such as `-5` or `-1.5e3` stay unchanged. Turn it off if you need the values exactly as the server returned them.
 
 ## Explain a query with named parameters
 

@@ -3516,7 +3516,27 @@ NUMERIC_TYPES = ("tinyint", "smallint", "mediumint", "int", "integer", "bigint",
 # turns out not to be numeric (a type inferred from another table, a shadowing
 # temporary table): no leading zeros, no exponent, no negative zero.
 _NUMBER = re.compile(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
-_FORMULA = ("=", "+", "-", "@", "\t", "\r")
+# A plain number for the spreadsheet formula guard (optional sign, digits,
+# optional decimal part and exponent). Only a leading minus is part of it: a
+# spreadsheet reads a leading plus as a formula entry, so +1 stays guarded.
+_PLAIN_NUMBER = re.compile(r"\A-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+_FORMULA_LEAD = ("=", "+", "-", "@")
+_FORMULA_TAB_LEAD = ("\t", "\r", "\n")
+
+
+def _needs_formula_guard(text):
+    """A spreadsheet would evaluate the value: = + - @ after leading spaces
+    or control characters (plain numbers such as -5 or -1.5e3 excepted), or
+    a leading tab, CR or LF."""
+    if text[:1] in _FORMULA_TAB_LEAD:
+        return True
+    pos = 0
+    while pos < len(text) and (ord(text[pos]) <= 32 or text[pos].isspace()):
+        pos += 1
+    stripped = text[pos:]
+    if stripped[:1] in _FORMULA_LEAD:
+        return _PLAIN_NUMBER.match(stripped) is None
+    return False
 
 
 def _check_result(result):
@@ -3559,18 +3579,20 @@ def _csv_field(value, delimiter, guard):
     if value is None:
         return ""
     text = value
-    if guard and text[:1] in _FORMULA:
+    if guard and _needs_formula_guard(text):
         text = "'" + text
     if text == "" or any(c in text for c in (delimiter, '"', "\r", "\n")):
         return '"' + text.replace('"', '""') + '"'
     return text
 
 
-def to_csv(columns, rows, header=True, formula_guard=False, bom=False, delimiter=","):
+def to_csv(columns, rows, header=True, formula_guard=True, bom=False, delimiter=","):
     """RFC 4180: CRLF between records, a field with the delimiter, a double
     quote, CR or LF in double quotes with quotes doubled. NULL is an empty
-    unquoted field, an empty string is ``""``. *formula_guard* prefixes cells
-    starting with = + - @ (or tab, CR) with ' against spreadsheet formulas."""
+    unquoted field, an empty string is ``""``. *formula_guard* (on by
+    default) prefixes cells a spreadsheet would read as a formula (= + - @
+    after leading spaces or control characters, tab, CR or LF) with ';
+    plain numbers such as -5 or -1.5e3 stay unchanged."""
     lines = []
     if header:
         lines.append(delimiter.join(_csv_field(c["name"], delimiter, formula_guard) for c in columns))
@@ -3580,9 +3602,10 @@ def to_csv(columns, rows, header=True, formula_guard=False, bom=False, delimiter
     return ("﻿" + text) if bom else text
 
 
-def to_tsv(columns, rows, header=True):
-    """Tab separated for the clipboard: the CSV rules with a tab."""
-    return to_csv(columns, rows, header=header, delimiter="\t")
+def to_tsv(columns, rows, header=True, formula_guard=True):
+    """Tab separated for the clipboard: the CSV rules with a tab, including
+    the spreadsheet formula guard (on by default)."""
+    return to_csv(columns, rows, header=header, formula_guard=formula_guard, delimiter="\t")
 
 
 def to_json(columns, rows, objects=False):
@@ -3680,9 +3703,11 @@ def export_result(fmt, result, table=None, schema=None, engine="mysql", options=
     columns, rows = _check_result(result)
     if fmt == "csv":
         content = to_csv(columns, rows, header=options.get("header", True) is not False,
-                         formula_guard=options.get("formula_guard") is True, bom=options.get("bom") is True)
+                         formula_guard=options.get("formula_guard") is not False,
+                         bom=options.get("bom") is True)
     elif fmt == "tsv":
-        content = to_tsv(columns, rows, header=options.get("header", True) is not False)
+        content = to_tsv(columns, rows, header=options.get("header", True) is not False,
+                         formula_guard=options.get("formula_guard") is not False)
     elif fmt == "json":
         content = to_json(columns, rows, objects=options.get("objects") is True)
     elif fmt == "sql":

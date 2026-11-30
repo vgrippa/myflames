@@ -759,8 +759,9 @@ outcome. Cancelling or failing a save or close keeps unsaved edits.
   once). At most 500 saved queries and 4 MB are kept; a full list refuses a
   new one rather than drop an old one.
 - **Export** on a result: CSV (RFC 4180; NULL is an empty field, an empty
-  string `""`; an option prefixes values that start with `=`, `+`, `-` or `@`
-  against spreadsheet formulas), JSON (`columns` and `rows`, NULL as null, every
+  string `""`; an option (on by default) prefixes values that start with
+  `=`, `+`, `-` or `@` against spreadsheet formulas, plain numbers such as
+  `-5` unchanged), JSON (`columns` and `rows`, NULL as null, every
   value as text), SQL INSERT (you name the table; columns you mark **Treat as
   binary** are written as `X'..'`, because hex is only a guess), Markdown, and
   **Copy as TSV**. Exports use the values as loaded and never include

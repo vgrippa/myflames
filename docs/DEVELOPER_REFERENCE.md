@@ -5862,8 +5862,9 @@ planner, write gate and session engine from the CLI.
   port, time, duration, statement and row counts, status and error code; the
   oldest are dropped beyond 1,000 runs or 4 MiB.
 - Export (`export_result`, pure): CSV (RFC 4180, CRLF, NULL empty and
-  unquoted, `""` for an empty string, optional BOM and formula guard), TSV for
-  the clipboard, JSON (`{columns, rows}` arrays by default, objects with
+  unquoted, `""` for an empty string, optional BOM and the formula guard, on
+  by default; plain numbers such as `-5` or `-1.5e3` stay unchanged), TSV for
+  the clipboard (the same rules with a tab, including the formula guard), JSON (`{columns, rows}` arrays by default, objects with
   repeated names suffixed), SQL INSERT (backtick identifiers with doubled
   backticks; NULL; numbers unquoted only for columns the caller types numeric;
   `X'..'` for columns marked `binary: true`; `'..'` with doubled quotes, or `_utf8mb4 X'..'` when

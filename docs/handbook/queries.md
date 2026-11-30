@@ -50,7 +50,7 @@ In **Settings** (the gear at the bottom of the sidebar, **⌘,** / **Ctrl+,**, o
 
 A result can be searched without running the query again: the filter field matches the loaded rows, and a cell's menu offers **Show only this value** and **Hide this value** as removable chips. Selection totals, copy and export then work on the filtered rows. **Pin result** keeps a result in the tab (up to 5,000 rows), and **Compare with pinned** lines a later result with the same columns up against it by a key column, marking added, removed and changed rows. The row inspector lays out larger values, including JSON, with **Copy JSON**.
 
-The **Export** menu of a result saves the rows as **CSV**, **JSON** or **Markdown**, copies them as **Copy as TSV**, or writes **SQL INSERT** statements for a table name you choose. **Protect spreadsheet formulas (CSV)** prefixes values starting with `=`, `+`, `-` or `@` with a single quote. NULL is an empty CSV field and JSON null.
+The **Export** menu of a result saves the rows as **CSV**, **JSON** or **Markdown**, copies them as **Copy as TSV**, or writes **SQL INSERT** statements for a table name you choose. **Protect spreadsheet formulas (CSV, TSV)** starts on and prefixes values starting with `=`, `+`, `-` or `@` (or a tab) with a single quote; plain numbers such as `-5` or `-1.5e3` stay unchanged. Turn it off to keep the values exactly as returned. NULL is an empty CSV field and JSON null.
 
 ## Browse and edit table data
 
