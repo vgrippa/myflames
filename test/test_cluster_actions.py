@@ -914,6 +914,21 @@ class TestPlans(Home):
         self.assertIsNone(plan['typed_guard'])
         self.assertEqual(dict(plan['facts'])['Server'], 'MySQL 8.4.11')
 
+    def test_switchover_plan_validates_the_uuid_at_the_format_site(self):
+        # A forged member that skips the catalog (which refuses a non-UUID
+        # member earlier) must still be refused where the uuid is formatted
+        # into the statement, as _plan_shell already does.
+        report = F.report('ic-8.4-healthy')
+        for forged in ({'name': 'db-2:3306', 'uuid': "x'); DROP TABLE important; -- ",
+                        'role': 'SECONDARY', 'state': 'ONLINE'},
+                       {'name': 'db-2:3306', 'uuid': None, 'role': 'SECONDARY', 'state': 'ONLINE'}):
+            with self.subTest(uuid=forged['uuid']):
+                plan = {'warnings': [], 'facts': []}
+                with self.assertRaises(ValueError) as ctx:
+                    m._plan_group(report, plan, 'switchover', forged, None, {}, {})
+                self.assertIn('server UUID is missing or invalid', str(ctx.exception))
+                self.assertNotIn('statements', plan)
+
     def test_plan_refuses_what_is_not_offered(self):
         report = F.report('galera-11.8-healthy')
         other = next(x for x in report['members'] if not x['local'])

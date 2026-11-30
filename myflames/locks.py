@@ -1290,8 +1290,12 @@ def _read_metadata_lock_info(conn, r):
 # ---- prepared XA transactions (MySQL) ----------------------------------------------
 
 #: One part of an xid as written in XA statements: a quoted string, a hex
-#: literal, or the integer format id.
-_XID_PART = r"(?:'(?:[^'\\\n]|''|\\[^\n])*'|[Xx]'[0-9A-Fa-f]*'|0x[0-9A-Fa-f]+|\d+)"
+#: literal, or the integer format id. A quoted part never holds a backslash:
+#: under NO_BACKSLASH_ESCAPES a backslash is an ordinary character, so a part
+#: read with escapes could copy into a command that splits into two statements
+#: on a server without them (ST5). Such an xid is still ended by hand from
+#: XA RECOVER; the commands are just not offered.
+_XID_PART = r"(?:'(?:[^'\\\n]|'')*'|[Xx]'[0-9A-Fa-f]*'|0x[0-9A-Fa-f]+|\d+)"
 _XA_PREPARE = re.compile(r"XA\s+PREPARE\s+(%s(?:\s*,\s*%s){0,2})\s*;?\s*$" % (_XID_PART, _XID_PART), re.I)
 _XA_PREPARE_ANY = re.compile(r"XA\s+PREPARE\b", re.I)
 
@@ -1300,8 +1304,9 @@ def xa_prepared_from(statement):
     """``{"xid", "commit", "rollback"}`` when *statement* is XA PREPARE, else None.
 
     The xid is copied from the statement only when it is a well-formed xid
-    (quoted strings, hex literals, a numeric format id), so the commands shown
-    can be pasted as they are; otherwise ``xid`` is None.
+    (quoted strings without backslashes, hex literals, a numeric format id),
+    so the commands shown can be pasted as they are under any
+    NO_BACKSLASH_ESCAPES setting; otherwise ``xid`` is None.
     """
     if not statement:
         return None

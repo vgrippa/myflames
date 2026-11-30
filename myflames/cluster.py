@@ -5745,7 +5745,9 @@ def _plan_group(report, plan, action, member, local, checks, expect, server_name
     primary = next((m for m in _group_members(report) if m.get("role") == "PRIMARY"), None)
     online = [m for m in _group_members(report) if m.get("state") == "ONLINE"]
     if action == "switchover":
-        uuid = member.get("uuid") or ""
+        uuid = member.get("uuid")
+        if not isinstance(uuid, str) or not _UUID.fullmatch(uuid):
+            raise ValueError("The new primary's server UUID is missing or invalid. Refresh before reviewing it.")
         plan.update(eyebrow="SELECT group_replication_set_as_primary", title="Make %s the primary?" % name,
                     confirm_label="Make %s primary" % name, target_text=name,
                     description="The current primary becomes a read-only secondary once its running transactions "

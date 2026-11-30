@@ -20,7 +20,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from myflames import locks, ui
+from myflames import dbops, locks, ui
 from myflames.connector import ConnectorError
 from _reviewed_replay import evidence_options
 
@@ -2921,6 +2921,29 @@ class TestXaPrepare(unittest.TestCase):
                 self.assertEqual(xa['rollback'], 'XA ROLLBACK %s' % xid if xid else None)
         for statement in (None, '', 'SELECT 1', "XA COMMIT 'x'", "/* XA PREPARE 'x' */ SELECT 1"):
             self.assertIsNone(locks.xa_prepared_from(statement), statement)
+
+    def test_xid_with_a_backslash_is_not_offered(self):
+        # ST5: under NO_BACKSLASH_ESCAPES this text is XA PREPARE 'a\' followed
+        # by a second statement; offering the copied xid as XA ROLLBACK would
+        # paste two statements.
+        injected = "XA PREPARE 'a\\' ; DROP TABLE important; -- '"
+        xa = locks.xa_prepared_from(injected)
+        self.assertIsNotNone(xa)
+        self.assertIsNone(xa['xid'])
+        self.assertIsNone(xa['commit'])
+        self.assertIsNone(xa['rollback'])
+        # A plain three-part xid is still offered, and every offered command
+        # reads as exactly one statement with and without backslash escapes.
+        offered = ["XA PREPARE 'gtrid','bqual',1", "XA PREPARE 'mf1'", "XA PREPARE X'00ff'",
+                   "XA PREPARE 'it''s'", "XA PREPARE 0x6162, 0x63, 7", "XA PREPARE 'g','b',2"]
+        for statement in offered:
+            with self.subTest(statement=statement):
+                xa = locks.xa_prepared_from(statement)
+                self.assertIsNotNone(xa['xid'])
+                for command in (xa['commit'], xa['rollback']):
+                    for escapes in (True, False):
+                        units = dbops.split_statements(command, backslash_escapes=escapes)
+                        self.assertEqual(len(units), 1, (command, escapes))
 
 
 class TestKillAPI(LockCase):
