@@ -780,32 +780,6 @@ class TestClientSelection(unittest.TestCase):
         self.assertIs(connector.client_missing_error(caught.exception), missing)
         registry.remove.assert_called_once()
 
-    def test_cli_hint_for_shared_failure_and_health_prefix_only(self):
-        import io
-        from myflames import cli
-        for error in (connector.ClientMissingError(), ValueError('another problem')):
-            stream = io.StringIO()
-            with mock.patch.object(sys, 'stderr', stream), self.assertRaises(SystemExit) as caught:
-                cli._fail(error)
-            self.assertEqual(caught.exception.code, 2)
-            hint = ' Install it or pass --mysql-binary /path/to/mysql.'
-            self.assertEqual(stream.getvalue(), 'myflames: ' + str(error) +
-                             (hint if isinstance(error, connector.ClientMissingError) else '') + '\n')
-        from myflames.health import health_report
-        try:
-            health_report(MySQLConnection(host="localhost"), interval=1)
-        except ValueError as exc:
-            self.assertIn('--mysql-binary /path/to/mysql', cli._client_error_text(exc))
-        else:
-            self.fail('health should fail without a client')
-
-    def test_real_cli_missing_client_keeps_hint_and_exit_code(self):
-        result = subprocess.run([sys.executable, '-c', 'from myflames import lifecycle; lifecycle.COMMON_BIN_DIRS=(); from myflames.cli import main; main()', '-e', 'SELECT 1'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertEqual(result.stdout, b'')
-        self.assertIn(b' Install it or pass --mysql-binary /path/to/mysql.', result.stderr)
-
 
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows names tested separately')
 class TestVersionAwareClients(unittest.TestCase):

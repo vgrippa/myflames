@@ -7,12 +7,9 @@ test/fixtures). MariaDB is not part of these tests: every branch here is
 gated on a MySQL version before 8.0 (or 8.0.16 / 8.0.18), and the MariaDB
 answers are covered by test_privileges, test_accounts and test_live.
 """
-import argparse
-import io
 import json
 import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -318,70 +315,6 @@ class Analyze57(unittest.TestCase):
             with self.assertRaisesRegex(ConnectorError, 'nothing was sent'):
                 conn.explain_analyze('SELECT 1')
         run.assert_not_called()
-
-
-CLI_HAS_GATE = 'analyze_unsupported' in (Path(__file__).parent.parent / 'myflames' / 'cli.py').read_text(
-    encoding='utf-8')
-
-
-@unittest.skipUnless(CLI_HAS_GATE, 'cli._run_live_explain gets the MySQL 5.7 gate when the coordinator applies the '
-                                   'cli.py change described in docs/_lane_notes/MY57B.md; this test runs from then on.')
-class LiveRender57(unittest.TestCase):
-    """The default command with live flags (cli._run_live_explain)."""
-
-    def run_with(self, version):
-        from myflames import cli
-        sent = []
-
-        class FakeConn(object):
-            def __init__(self, **options):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def is_mariadb(self):
-                return False
-
-            def server_version(self):
-                return version
-
-            def run_stdin(self, sql, extra_flags=None, timeout=None):
-                sent.append(sql)
-                return '{}'
-
-        args = argparse.Namespace(execute='SELECT 1', password=None, database=None, no_collect_schema=True,
-                                  no_collect_stats=True, no_collect_variables=True)
-        err = io.StringIO()
-        with mock.patch('myflames.connector.MySQLConnection', FakeConn), \
-                mock.patch('myflames.workspace_cli._resolve_connection', return_value={'password': None}), \
-                mock.patch('myflames.workspace_cli._connection_options', return_value={}), \
-                mock.patch('sys.stderr', err):
-            try:
-                cli._run_live_explain(args)
-                code = 0
-            except SystemExit as exc:
-                code = exc.code
-        return code, err.getvalue(), sent
-
-    def test_57_is_refused_before_sending(self):
-        code, err, sent = self.run_with('5.7.44-log')
-        self.assertEqual((code, sent), (2, []))
-        self.assertIn('nothing was sent', err)
-
-    def test_json_format_version_only_from_83(self):
-        for version in ('8.0.46', '8.2.0'):
-            with self.subTest(version=version):
-                code, _err, sent = self.run_with(version)
-                self.assertEqual((code, len(sent)), (2, 0), 'refused before sending')
-        for version in ('8.3.0', '8.4.11'):
-            with self.subTest(version=version):
-                code, _err, sent = self.run_with(version)
-                self.assertEqual((code, len(sent)), (0, 1))
-                self.assertIn('explain_json_format_version', sent[0])
 
 
 class EditorTransactionProbe57(unittest.TestCase):

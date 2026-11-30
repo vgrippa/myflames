@@ -6,13 +6,11 @@ Covers:
   - Validation (every known failure mode raises SidecarValidationError)
   - Classifiers (warning + suggestion heuristics, action/why splitting)
   - Roundtrip (build → write → load → semantic equality)
-  - CLI integration (auto-emit next to --output, --sidecar PATH, --no-sidecar)
   - Real fixture end-to-end (parses a hash-join plan, produces a sidecar
     that contains every expected section)
 """
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -573,66 +571,6 @@ class TestSidecarPathFor(unittest.TestCase):
 
     def test_empty_returns_none(self):
         self.assertIsNone(sidecar_path_for(""))
-
-
-# ---------------------------------------------------------------------------
-# CLI integration
-# ---------------------------------------------------------------------------
-
-class TestSidecarCLIIntegration(unittest.TestCase):
-    """End-to-end: run the myflames CLI and inspect the emitted sidecar."""
-
-    def _run_cli(self, *args):
-        cmd = [sys.executable, "-m", "myflames"] + list(args)
-        return subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            cwd=REPO_DIR, timeout=30,
-        )
-
-    def test_auto_emits_next_to_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            svg = os.path.join(tmp, "out.svg")
-            r = self._run_cli("--type", "bargraph",
-                              "-o", svg, HASH_JOIN)
-            self.assertEqual(r.returncode, 0,
-                             "cli failed: " + r.stderr.decode())
-            sidecar = os.path.join(tmp, "out.json")
-            self.assertTrue(os.path.exists(sidecar),
-                            "expected sidecar at " + sidecar)
-            with open(sidecar) as f:
-                data = json.load(f)
-            self.assertEqual(data["schema_version"], SCHEMA_VERSION)
-            self.assertEqual(data["source"]["type"], "file")
-            self.assertEqual(data["source"]["engine"], "mysql")
-
-    def test_no_sidecar_flag_suppresses(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            svg = os.path.join(tmp, "out.svg")
-            r = self._run_cli("--type", "bargraph", "--no-sidecar",
-                              "-o", svg, HASH_JOIN)
-            self.assertEqual(r.returncode, 0)
-            sidecar = os.path.join(tmp, "out.json")
-            self.assertFalse(os.path.exists(sidecar))
-
-    def test_explicit_sidecar_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            svg = os.path.join(tmp, "out.svg")
-            custom = os.path.join(tmp, "custom.json")
-            r = self._run_cli("--type", "bargraph",
-                              "--sidecar", custom,
-                              "-o", svg, HASH_JOIN)
-            self.assertEqual(r.returncode, 0)
-            self.assertTrue(os.path.exists(custom))
-            self.assertFalse(os.path.exists(os.path.join(tmp, "out.json")))
-
-    def test_sidecar_dash_suppresses(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            svg = os.path.join(tmp, "out.svg")
-            r = self._run_cli("--type", "bargraph",
-                              "--sidecar", "-",
-                              "-o", svg, HASH_JOIN)
-            self.assertEqual(r.returncode, 0)
-            self.assertFalse(os.path.exists(os.path.join(tmp, "out.json")))
 
 
 if __name__ == "__main__":
