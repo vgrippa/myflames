@@ -415,7 +415,7 @@ def _detect_port_mode(conn, schema_name, timeout=None):
             # A shallow copy must not own the original connection's cleanup
             # resources: MySQLConnection.__del__ closes leases and its legacy
             # defaults file. The probe acquires its own transport if needed.
-            for name in ("_held_lease", "_legacy_lease", "_defaults_file_path"):
+            for name in ("_held_lease", "_legacy_lease", "_defaults_file_path", "_defaults_file_home"):
                 setattr(probe_conn, name, None)
             probe_conn.database = None
             if getattr(probe_conn, "database", None) is not None:

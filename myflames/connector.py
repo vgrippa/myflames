@@ -872,6 +872,43 @@ def client_tls_options(options, engine, public_key=False):
     return lines
 
 
+#: MariaDB clients, and MySQL clients before 8.0.28, read one option-file
+#: line into a fixed 4,096-byte buffer (mariadb-server mysys/my_default.c:602,
+#: :670): a longer line is split, and the rest is parsed as another option,
+#: which the client names in its "unknown option" error. Keep encoded lines
+#: under 4,000 bytes so no password tail is ever parsed or printed. MySQL
+#: 8.0.28 and later grows the line buffer (mysql-server
+#: mysys/my_default.cc:1279-1315) and has no practical limit.
+OPTION_LINE_BYTES = 4000
+
+
+def option_line_bytes_limit(engine, version_tuple):
+    """The option-file line budget for this client family, or None without one."""
+    if engine == 'mariadb':
+        return OPTION_LINE_BYTES
+    if engine == 'mysql' and (version_tuple is None or tuple(version_tuple) < (8, 0, 28)):
+        # An unprobed MySQL-family client gets the safe budget too: when the
+        # version check cannot run, the client cannot run either.
+        return OPTION_LINE_BYTES
+    return None
+
+
+def check_option_lines(content, engine, version_tuple):
+    """Refuse, before any file exists, a defaults file a client would split."""
+    limit = option_line_bytes_limit(engine, version_tuple)
+    if limit is None:
+        return
+    for line in content.splitlines():
+        size = len(line.encode('utf-8'))
+        if size > limit:
+            raise ConnectorError(
+                "This client reads at most %d bytes per option-file line (every MariaDB "
+                "client, and MySQL clients before 8.0.28); one of this connection's option "
+                "lines is %d bytes, and the client would split it and print the tail of the "
+                "password in its error. Use a shorter password or a MySQL 8.0.28+ client; "
+                "nothing was written." % (limit, size))
+
+
 def probe_client(path, check_trust=True, chosen=None):
     """Validate one absolute client path and return its bounded version banner.
 
@@ -1027,6 +1064,7 @@ class MySQLConnection:
         self._binary_candidate = None
         self._binary_identity = None
         self._defaults_file_path = None
+        self._defaults_file_home = None
         self._version_cache = None
         self._version_comment_cache = None
         self._villagesql_version_cache = None
@@ -1401,6 +1439,22 @@ class MySQLConnection:
             lines.append("connect-timeout=" + str(int(self.connect_timeout)))
         return "\n".join(lines) + "\n"
 
+    def _drop_legacy_file(self):
+        """Remove the legacy helper's option file and its private folder."""
+        path, self._defaults_file_path = self._defaults_file_path, None
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        home = getattr(self, "_defaults_file_home", None)
+        self._defaults_file_home = None
+        if home is not None:
+            try:
+                home.cleanup()
+            except OSError:
+                pass
+
     def _ensure_defaults_file(self):
         """Legacy option-file helper; callers own it until :meth:`close`.
 
@@ -1413,50 +1467,76 @@ class MySQLConnection:
             # program's: never connect there again. A new tunnel, a new file.
             self._legacy_lease = None
             lease.release()
-            if self._defaults_file_path:
-                try:
-                    os.unlink(self._defaults_file_path)
-                except OSError:
-                    pass
-                self._defaults_file_path = None
+            self._drop_legacy_file()
         if self._defaults_file_path and os.path.exists(self._defaults_file_path):
             return self._defaults_file_path
         if getattr(self, "ssh_host", None):
             # The tunnel stays held until close(), like the file.
             if getattr(self, "_legacy_lease", None) is None:
                 self._legacy_lease = self._acquire_tunnel()
-            self._defaults_file_path = self._create_defaults_file(("127.0.0.1", self._legacy_lease.port))
+            endpoint = ("127.0.0.1", self._legacy_lease.port)
         else:
-            self._defaults_file_path = self._create_defaults_file()
+            endpoint = None
+        # The folder object stays on the connection: its cleanup (or, at the
+        # latest, its interpreter-exit finalizer) removes file and folder.
+        home = tempfile.TemporaryDirectory(prefix="myflames-cnf-")
+        try:
+            os.chmod(home.name, 0o700)
+            self._defaults_file_path = self._create_defaults_file(
+                endpoint, directory=home.name,
+                client_version=(self._client_version_tuple(self._binary_cached)
+                                if self._binary_cached else None))
+        except BaseException:
+            home.cleanup()
+            raise
+        self._defaults_file_home = home
         return self._defaults_file_path
 
-    def _create_defaults_file(self, endpoint=None, client_engine=None):
-        """Write a fresh, private option file without storing shared state."""
+    def _create_defaults_file(self, endpoint=None, client_engine=None, directory=None,
+                              client_version=None):
+        """Write a fresh, private option file without storing shared state.
+
+        The file lives in a private mode-0700 folder (*directory* when the
+        caller owns one, a new one otherwise) so an interrupted process leaves
+        no password file in the shared temp folder."""
         self._check_login_consent()
         # mkstemp creates the file with mode 0600 on POSIX. Windows has no
-        # os.fchmod and ignores the mode; the file sits in the user's own
-        # %TEMP% directory, whose ACL keeps other accounts out.
+        # os.fchmod and ignores the mode; the file sits in a private folder of
+        # the user's own %TEMP% directory, whose ACL keeps other accounts out.
         if client_engine is None and self._binary_cached:
             client_engine = self._defaults_engine(self._binary_cached)
-        fd, path = tempfile.mkstemp(prefix="myflames-", suffix=".cnf")
+        if client_engine is not None:
+            content = self._build_defaults_file_content(endpoint, client_engine=client_engine)
+        else:
+            content = (self._build_defaults_file_content() if endpoint is None
+                       else self._build_defaults_file_content(endpoint))
+        check_option_lines(content, client_engine, client_version)
+        owned = directory is None
+        if owned:
+            directory = tempfile.mkdtemp(prefix="myflames-cnf-")
+            os.chmod(directory, 0o700)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                if hasattr(os, "fchmod"):
-                    os.fchmod(handle.fileno(), 0o600)
-                if client_engine is not None:
-                    content = self._build_defaults_file_content(endpoint, client_engine=client_engine)
-                else:
-                    content = (self._build_defaults_file_content() if endpoint is None
-                               else self._build_defaults_file_content(endpoint))
-                handle.write(content.encode("utf-8"))
-        except BaseException:
-            # Never leave a file that may hold the password behind.
+            fd, path = tempfile.mkstemp(prefix="myflames-", suffix=".cnf", dir=directory)
             try:
-                os.unlink(path)
-            except OSError:
-                pass
+                with os.fdopen(fd, "wb") as handle:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(handle.fileno(), 0o600)
+                    handle.write(content.encode("utf-8"))
+            except BaseException:
+                # Never leave a file that may hold the password behind.
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
+            return path
+        except BaseException:
+            if owned:
+                try:
+                    os.rmdir(directory)
+                except OSError:
+                    pass
             raise
-        return path
 
     def _acquire_tunnel(self):
         """A lease on this connection's SSH tunnel (ssh_tunnel.TUNNELS)."""
@@ -1489,6 +1569,22 @@ class MySQLConnection:
         """The actual binary's family, independent of its filename or server."""
         return self._client_engine_facts(binary, used)[1]
 
+    def _client_version_tuple(self, binary, used=None):
+        """The selected client's probed version, when a probe knows it."""
+        if not binary:
+            return None
+        used = used or getattr(self, '_client_use', None)
+        if used and os.path.realpath(used['path']) == os.path.realpath(binary):
+            fields = used
+        else:
+            # Probe the program like _client_engine_facts; never infer the
+            # version from the filename or the server's version.
+            from . import client_tools
+            name = os.path.splitext(os.path.basename(binary))[0]
+            fields = client_tools.probe(name, binary) if os.path.isfile(binary) else {}
+        version = fields.get('version_tuple')
+        return tuple(version) if version else None
+
     def _defaults_engine(self, binary, used=None):
         return self._client_engine_facts(binary, used)[0]
 
@@ -1497,7 +1593,9 @@ class MySQLConnection:
         """Keep credentials local to one invocation, including spawn failures.
 
         Through SSH the option file names the tunnel's local end, and the
-        invocation holds the tunnel until it ends."""
+        invocation holds the tunnel until it ends. The option file lives in a
+        private TemporaryDirectory: its interpreter-exit finalizer removes the
+        password file even when a daemon request thread never runs again."""
         self._check_login_consent()
         binary = binary or self._resolve_binary()
         used = used or getattr(self, '_client_use', None)
@@ -1505,15 +1603,19 @@ class MySQLConnection:
         engine, client_engine = self._client_engine_facts(binary, used)
         lease = self._acquire_tunnel() if getattr(self, "ssh_host", None) else None
         try:
-            path = self._create_defaults_file(None if lease is None else ("127.0.0.1", lease.port),
-                                              client_engine=engine)
-            try:
-                yield _InvocationDefaults(path, binary, client_engine, used)
-            finally:
+            with tempfile.TemporaryDirectory(prefix="myflames-cnf-") as home:
+                os.chmod(home, 0o700)
+                path = self._create_defaults_file(
+                    None if lease is None else ("127.0.0.1", lease.port),
+                    client_engine=engine, directory=home,
+                    client_version=self._client_version_tuple(binary, used))
                 try:
-                    os.unlink(path)
-                except FileNotFoundError:
-                    pass
+                    yield _InvocationDefaults(path, binary, client_engine, used)
+                finally:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
         finally:
             if lease is not None:
                 lease.release()
@@ -1535,12 +1637,7 @@ class MySQLConnection:
     def close(self):
         """Delete only the legacy helper's file. Idempotent; calls own theirs.
         Releases the SSH tunnel this object held (legacy file, editor session)."""
-        if self._defaults_file_path and os.path.exists(self._defaults_file_path):
-            try:
-                os.unlink(self._defaults_file_path)
-            except OSError:
-                pass
-        self._defaults_file_path = None
+        self._drop_legacy_file()
         for name in ("_legacy_lease", "_held_lease"):
             lease = getattr(self, name, None)
             if lease is not None:

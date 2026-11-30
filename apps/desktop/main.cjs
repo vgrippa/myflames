@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { backendEnvironment, startBackend, sameOrigin, externalLink, dataPath, isolatedBackendHome, toolGroupsFile } = require('./backend.cjs');
+const { backendEnvironment, startBackend, sameOrigin, externalLink, dataPath, isolatedBackendHome, toolGroupsFile, launchTempDirectory } = require('./backend.cjs');
 const { SmokePhases } = require('./smoke-timing.cjs');
 const updater = require('./updater.cjs');
 const { guardWebContents } = require('./web-contents-guard.cjs');
@@ -210,6 +210,10 @@ async function start() {
     // Where the backend lists the dump, restore and clone tool process groups
     // it owns, so quitting stops them even if the backend must be killed.
     groupsFile: process.platform === 'win32' ? null : toolGroupsFile(machineDirectory),
+    // A private per-launch temp folder (TEMP, TMP, TMPDIR) for the backend's
+    // client option files: removed when the backend exits; earlier launches'
+    // folders are swept inside launchTempDirectory.
+    tempDirectory: launchTempDirectory(machineDirectory),
   });
   backend = await launching;
   if (quitting) { await backend.stop(); return; }

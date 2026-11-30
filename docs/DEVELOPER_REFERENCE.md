@@ -2255,10 +2255,20 @@ Lifecycle control queries use the same 64 MiB stdout and 1 MiB stderr caps as
 the connector. Editor hello reads both `@@version` and `@@version_comment`
 and calls the shared flavor detector. Editor credentials are removed
 once the client handshake completes. Every short-lived client invocation owns a
-fresh mode-0600 option file, removed in a finally block when its subprocess
-exits (including failures and cancellation). Concurrent calls on one connection
+fresh mode-0600 option file inside a private mode-0700 TemporaryDirectory,
+removed in a finally block when its subprocess exits (including failures and
+cancellation); the folder's interpreter-exit finalizer removes it even when a
+quit strands the request thread inside the client call, and the desktop starts
+the backend with TEMP, TMP and TMPDIR pointing at a private per-launch folder
+under the machine-local runtime folder, removed when the backend exits, with
+earlier launches' folders swept at start, so a forced stop leaves no password
+file in the shared temp folder. Concurrent calls on one connection
 never share option files; close() remains idempotent and cannot remove another
-invocation's credentials.
+invocation's credentials. Clients that read an option-file line into a fixed
+buffer (every MariaDB client, and MySQL clients before 8.0.28: 4,096 bytes,
+mariadb-server mysys/my_default.c) refuse a connection whose encoded option
+line exceeds 4,000 bytes before any file is written, because the split tail of
+a password line would be printed in the client's "unknown option" error.
 
 `connection_with_saved_password` copies and validates connection fields and
 profile policy metadata before looking up a secret. Returned passwords enter

@@ -101,7 +101,7 @@ class _ProbeBudgetConnection(object):
             return self
         # The cleanup resources belong to the original transport. Clearing
         # attributes on this wrapper would leave its inner copy owning them.
-        for name in ('_held_lease', '_legacy_lease', '_defaults_file_path'):
+        for name in ('_held_lease', '_legacy_lease', '_defaults_file_path', '_defaults_file_home'):
             setattr(connection, name, None)
         return _ProbeBudgetConnection(connection, self.remaining)
 

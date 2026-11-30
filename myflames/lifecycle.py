@@ -651,38 +651,41 @@ def _credentials(connection, tool):
 
 @contextlib.contextmanager
 def _credential_file(options, tool, shell):
+    from .connector import check_option_lines, client_tls_options
     with tempfile.TemporaryDirectory(prefix='myflames-lifecycle-') as home:
         os.chmod(home, 0o700)
         path = os.path.join(home, 'connection.cnf')
+        lines = ['[client]']
+        # Shell has no --protocol option: its explicit port selects
+        # TCP, including localhost. Classic clients need this option
+        # because a port read from my.cnf does not force TCP.
+        if not shell:
+            lines.append('protocol=%s' % ('SOCKET' if options.get('socket') else 'TCP'))
+        wrote_password = False
+        for key, value in options.items():
+            if value is None or key == 'database':
+                continue  # database is a client argument, not a shared tool option
+            if key in MySQLConnection._SSL_KEYS or (shell and key in ('ssl_capath', 'ssl_crl', 'ssl_crlpath')):
+                continue
+            if key == 'password':
+                wrote_password = True
+            text = _option_file_escape(value)
+            lines.append('%s="%s"' % (key.replace('_', '-'), text))
+        if shell and not wrote_password:
+            # Without an explicit password line, mysqlsh invokes the
+            # system credential helper and prompts on stdin, consuming
+            # script lines for passwordless accounts.
+            lines.append('password=""')
+        tls_options = (_shell_tls_options(options, home) if shell else
+                       client_tls_options(options, tool.get('engine')))
+        lines.extend(tls_options)
+        # A client with a fixed option-line buffer must refuse an overlong
+        # password line before the option file exists (PW6).
+        check_option_lines('\n'.join(lines), tool.get('engine'), tool.get('version_tuple'))
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                handle.write('[client]\n')
-                # Shell has no --protocol option: its explicit port selects
-                # TCP, including localhost. Classic clients need this option
-                # because a port read from my.cnf does not force TCP.
-                if not shell:
-                    handle.write('protocol=%s\n' % ('SOCKET' if options.get('socket') else 'TCP'))
-                wrote_password = False
-                for key, value in options.items():
-                    if value is None or key == 'database':
-                        continue  # database is a client argument, not a shared tool option
-                    if key in MySQLConnection._SSL_KEYS or (shell and key in ('ssl_capath', 'ssl_crl', 'ssl_crlpath')):
-                        continue
-                    if key == 'password':
-                        wrote_password = True
-                    text = _option_file_escape(value)
-                    handle.write('%s="%s"\n' % (key.replace('_', '-'), text))
-                if shell and not wrote_password:
-                    # Without an explicit password line, mysqlsh invokes the
-                    # system credential helper and prompts on stdin, consuming
-                    # script lines for passwordless accounts.
-                    handle.write('password=""\n')
-                from .connector import client_tls_options
-                tls_options = (_shell_tls_options(options, home) if shell else
-                               client_tls_options(options, tool.get('engine')))
-                for line in tls_options:
-                    handle.write(line + '\n')
+                handle.write('\n'.join(lines) + '\n')
             yield [tool['path'], '--defaults-file=' + path], _clean_env(home, shell=shell)
         finally:
             if os.path.exists(path):

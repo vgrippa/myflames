@@ -3549,3 +3549,133 @@ class TestClientSecurityFixes(unittest.TestCase):
                     else:
                         self.assertIn('ssl-mode="' + mode + '"', content)
                         self.assertEqual('get-server-public-key=ON' in content, mode != 'DISABLED')
+
+
+class TestPasswordOptionFileSafety(unittest.TestCase):
+    """PW1/PW6: private option-file folders and the client's line buffer."""
+    setUp = TestClientSelection.setUp
+    binary = TestClientSelection.binary
+
+    def _versioned_binary(self, banner, answer="print('1')"):
+        body = ("import sys\n"
+                "if '--version' in sys.argv: print(%r)\n"
+                "else:\n"
+                "    path = sys.argv[1].split('=', 1)[1]\n"
+                "    content = open(path, encoding='utf-8').read()\n"
+                "    %s" % (banner, answer))
+        return self.binary(body=body)
+
+    def test_invocation_option_file_lives_in_a_private_folder(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            conn = MySQLConnection('h', password='secret', binary=self.binary())
+            with conn._invocation_defaults() as path:
+                parent = os.path.dirname(path)
+                self.assertEqual(os.path.realpath(os.path.dirname(parent)),
+                                 os.path.realpath(directory))
+                self.assertTrue(os.path.basename(parent).startswith('myflames-cnf-'))
+                if os.name == 'posix':
+                    self.assertEqual(stat.S_IMODE(os.stat(parent).st_mode), 0o700)
+                self.assertTrue(os.path.isfile(path))
+            self.assertFalse(os.path.exists(parent))
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_legacy_option_file_and_its_folder_go_on_close(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            with MySQLConnection('h', password='secret') as conn:
+                path = conn._ensure_defaults_file()
+                parent = os.path.dirname(path)
+                self.assertTrue(os.path.basename(parent).startswith('myflames-cnf-'))
+                self.assertTrue(os.path.isfile(path))
+            self.assertFalse(os.path.exists(path))
+            self.assertFalse(os.path.exists(parent))
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_mariadb_client_refuses_a_password_line_beyond_its_buffer(self):
+        binary = self._versioned_binary('mariadb Ver 11.4.13-MariaDB',
+                                        answer="raise AssertionError('the client must never run')")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            conn = MySQLConnection('h', password='x' * 4090, binary=binary)
+            with mock.patch.object(connector.tempfile, 'mkstemp',
+                                   side_effect=AssertionError('no option file')) as create:
+                with self.assertRaisesRegex(ConnectorError,
+                                            '4000 bytes per option-file line') as caught:
+                    conn.run('SELECT 1')
+            self.assertIn('nothing was written', str(caught.exception))
+            create.assert_not_called()
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_mysql_client_before_8_0_28_refuses_a_long_password_line(self):
+        binary = self._versioned_binary('mysql Ver 8.0.27',
+                                        answer="raise AssertionError('the client must never run')")
+        conn = MySQLConnection('h', password='x' * 4090, binary=binary)
+        with self.assertRaisesRegex(ConnectorError, '4000 bytes per option-file line'):
+            conn.run('SELECT 1')
+
+    def test_mysql_8_4_client_accepts_a_4096_character_password(self):
+        binary = self._versioned_binary(
+            'mysql Ver 8.4.13',
+            answer=("assert 'password=\"' + 'y' * 4096 + '\"' in content, 'password line missing'\n"
+                    "    print('1')"))
+        conn = MySQLConnection('h', password='y' * 4096, binary=binary)
+        self.assertEqual(conn.run('SELECT 1'), '1\n')
+
+    @unittest.skipUnless(os.name == 'posix', 'SIGINT process-group semantics')
+    def test_interrupted_request_thread_leaves_no_option_file(self):
+        """A quit that strands a daemon thread inside conn.run() (the client
+        ignores SIGINT) still removes the password file at interpreter exit."""
+        base = tempfile.mkdtemp(prefix='connector-quit-')
+        self.addCleanup(lambda: __import__('shutil').rmtree(base, ignore_errors=True))
+        tmp = os.path.join(base, 'tmp')
+        os.makedirs(tmp, mode=0o700)
+        stub = os.path.join(base, 'mysql')
+        with open(stub, 'w') as handle:
+            handle.write('#!/bin/sh\n'
+                         'case " $* " in *" --version "*) echo "mysql  Ver 8.0.45 (stub)"; exit 0;; esac\n'
+                         "trap '' INT\n"
+                         'for a in "$@"; do case "$a" in --defaults-file=*) '
+                         'echo "${a#--defaults-file=}" > "$TMPDIR/stub-record.txt";; esac; done\n'
+                         'i=0; while [ $i -lt 50 ]; do /bin/sleep 0.1; i=$((i+1)); done\n'
+                         'exit 1\n')
+        os.chmod(stub, 0o700)
+        password = 'Interrupted-Thread-Pw-7'
+        child = ("import sys, threading, time\n"
+                 "sys.path.insert(0, %r)\n"
+                 "from myflames.connector import MySQLConnection\n"
+                 "conn = MySQLConnection('127.0.0.1', port=9, user='u', password=%r, binary=%r)\n"
+                 "threading.Thread(target=lambda: conn.run('SELECT 1'), daemon=True).start()\n"
+                 "time.sleep(60)\n" % (os.path.dirname(TEST_DIR), password, stub))
+        env = {'HOME': base, 'USERPROFILE': base, 'MYFLAMES_SECRET_BACKEND': 'vault',
+               'TMPDIR': tmp, 'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8'}
+        proc = subprocess.Popen([sys.executable, '-c', child], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        record = os.path.join(tmp, 'stub-record.txt')
+        deadline = time.time() + 30
+        while not os.path.exists(record) and time.time() < deadline:
+            if proc.poll() is not None:
+                self.fail('child exited before the client ran: %s' % proc.stderr.read().decode()[-400:])
+            time.sleep(0.05)
+        if not os.path.exists(record):
+            self.fail('the stub client never started: %s' % proc.stderr.read().decode()[-400:])
+        time.sleep(0.3)
+        with open(record) as handle:
+            cnf = handle.read().strip()
+        self.assertTrue(os.path.isfile(cnf))
+        with open(cnf) as handle:
+            self.assertIn(password, handle.read())
+        os.killpg(proc.pid, signal.SIGINT)  # the desktop's quit (backend.cjs stop())
+        proc.wait(timeout=10)
+        self.assertIsNotNone(proc.returncode, 'the backend did not exit on SIGINT')
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.stdout.close()
+        proc.stderr.close()
+        time.sleep(0.3)
+        self.assertEqual(__import__('glob').glob(os.path.join(tmp, 'myflames-*')), [])
+        self.assertFalse(os.path.exists(cnf))

@@ -694,3 +694,60 @@ test('optional tools storage errors and foreign ownership never throw at startup
     assert.deepEqual(calls, cause === 'mkdir' ? ['mkdir'] : cause === 'chmod' ? ['chmod'] : [], cause);
   }
 });
+// The backend's client option files (myflames connector.py) live under
+// tempfile.gettempdir(): every launch gets a private TEMP/TMP/TMPDIR folder,
+// removed when the backend exits (security audit PW1).
+test('the backend gets a private per-launch temp folder, removed when it exits', async () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const tempDirectory = launchTempDirectory(root);
+    fs.writeFileSync(path.join(tempDirectory, 'myflames-left.cnf'), 'password="secret"');
+    const f = fixture();
+    const ready = startBackend({ ...settings, env: { TEMP: '/shared', TMP: '/shared', TMPDIR: '/shared' }, tempDirectory }, f.dependencies);
+    f.child.stderr.write('myflames UI: ' + url + '\n');
+    const backend = await ready;
+    assert.equal(f.calls[0][2].env.TEMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMPDIR, tempDirectory);
+    assert.ok(fs.existsSync(tempDirectory));
+    await backend.stop();
+    assert.equal(fs.existsSync(tempDirectory), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('Windows shutdown also passes and removes the per-launch temp folder', async () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const tempDirectory = launchTempDirectory(root);
+    const f = fixture();
+    const ready = startBackend({ ...settings, env: {}, tempDirectory },
+      { ...f.dependencies, platform: 'win32', killTree: async () => { f.child.emit('exit', 0); } });
+    f.child.stderr.write('myflames UI: ' + url + '\n');
+    const backend = await ready;
+    assert.equal(f.calls[0][2].env.TEMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMPDIR, tempDirectory);
+    await backend.stop();
+    assert.equal(fs.existsSync(tempDirectory), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('a stale per-launch temp folder from an earlier launch is removed at start', () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const stale = path.join(directory, 'runtime', 'temp-12345678-1234-1234-1234-123456789abc');
+    fs.mkdirSync(stale, { recursive: true });
+    fs.writeFileSync(path.join(stale, 'myflames-left.cnf'), 'password="secret"');
+    fs.writeFileSync(path.join(directory, 'runtime', 'keep.txt'), 'other');
+    const fresh = launchTempDirectory(directory);
+    assert.equal(fs.existsSync(stale), false);
+    assert.ok(fs.existsSync(path.join(directory, 'runtime', 'keep.txt')));
+    assert.match(path.basename(fresh), /^temp-/);
+    assert.equal(fs.statSync(fresh).mode & 0o777, 0o700);
+    assert.notEqual(fresh, stale);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
