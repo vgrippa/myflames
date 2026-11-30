@@ -2157,22 +2157,6 @@ def _persisted_text(v, state):
     return "SQL NULL" if state.get("value") is None else _shown(v, state["value"])
 
 
-def format_change(result):
-    """Human text for a variable-change-1.0 result."""
-    lines = [result["message"] or result["status"]]
-    plan = result.get("plan") or {}
-    alternative = plan.get("alternative") if result["status"] == "refused" else None
-    if alternative:
-        lines.append(alternative["text"])
-        if alternative.get("config_line"):
-            lines.append("Option file line: %s" % alternative["config_line"])
-    after = result.get("after") or {}
-    if after.get("persisted_state", {}).get("present") and result["mode"] in ("persist", "persist_only"):
-        lines.append("mysqld-auto.cnf: %s = %s" % (
-            result["name"], _persisted_text(plan.get("variable") or {}, after["persisted_state"])))
-    return "\n".join(lines) + "\n"
-
-
 def change_cli(conn, name, value, mode, assume_yes=False, quiet=False, stdin=None, stderr=None, audit=None,
                decision=None):
     """Plan, describe, confirm and apply a variable change (SET or RESET PERSIST).

@@ -258,17 +258,6 @@ def rule_catalog():
             for c, s, d, u in RULES]
 
 
-def format_rule_catalog():
-    """Human-readable rule catalog for ``--list-rules``."""
-    width = max(len(r[0]) for r in RULES)
-    lines = []
-    for category, severity, description, docs in RULES:
-        lines.append("{}  {:<5}  {}".format(category.ljust(width), severity, description))
-        if docs:
-            lines.append("{}         {}".format(" " * width, docs))
-    return "\n".join(lines) + "\n"
-
-
 def known_ignores():
     """Every token ``--ignore`` accepts: warning and suggestion categories."""
     from . import output_sidecar

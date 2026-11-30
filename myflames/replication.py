@@ -3631,19 +3631,3 @@ def describe_plan(plan, label="channel"):
     lines.append("  Warning: %s" % DRIFT_WARNING)
     return terminal_text("\n".join(lines))
 
-
-def format_skip(result):
-    """Human text for a replication-skip-1.0 result."""
-    out = [result.get("message") or result.get("status") or "?"]
-    if result.get("status") == "skipped":
-        out.append("Next: " + " ".join(AFTER_SKIP_STEPS))
-    return terminal_text("\n".join(out)) + "\n"
-
-
-def format_loop_event(event):
-    if event.get("event") == "skip":
-        what = event.get("gtid") or ("%s:%s" % (event.get("exec_file"), event.get("exec_pos")))
-        return terminal_text("%s  skip %d: error %s on %s%s" % (
-            event.get("at", "")[11:19], event.get("count", 0), event.get("errno"), what,
-            " (table %s)" % event["table"] if event.get("table") else "")) + "\n"
-    return terminal_text(event.get("message") or "") + "\n"

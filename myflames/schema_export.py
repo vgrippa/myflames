@@ -652,15 +652,3 @@ def _script(export, statements, side, stamp):
         lines.extend('--   %s' % _one_line(n) for n in export.notes)
     return '\n'.join(lines) + '\n', warnings
 
-
-def format_summary(export):
-    """One line for a terminal: what the script creates and its warnings."""
-    counts = export['summary']['objects']
-    what = ', '.join(_plural(counts[t], schema_versions.TYPE_LABELS[t], schema_versions.TYPE_PLURALS[t])
-                     for t in schema_versions.TYPES if counts.get(t) and t != 'database') or 'no objects'
-    parts = ['%s for %s: %s' % (_plural(export['summary']['statements'], 'statement'), export['database'], what)]
-    if export['summary']['not_exported']:
-        parts.append('%d not exported' % export['summary']['not_exported'])
-    if export['summary']['warnings']:
-        parts.append(_plural(export['summary']['warnings'], 'warning'))
-    return '; '.join(parts) + '.'
