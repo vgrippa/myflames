@@ -1234,6 +1234,25 @@ class TestApply(unittest.TestCase):
         self.assertNotIn(old_secret, json.dumps(records))
         self.assertNotIn(new_secret, json.dumps(records))
 
+    def test_setting_the_current_value_is_audited_ok_unchanged(self):
+        variable = mysql_variable('max_connections', global_value='300', session_value='300')
+        plan = V.build_plan(variable, '300', 'global')
+        self.assertEqual(plan['status'], 'ready')
+        after = {'global': '300', 'global_read': True, 'session': '300', 'session_read': True,
+                 'persisted': None, 'persisted_state': {'state': 'absent', 'read': True,
+                                                        'present': False, 'value': None},
+                 'engine': variable['engine'], 'server_version': variable['server_version'],
+                 'server_identity': variable['server_identity']}
+        conn = ReplayConn([[TAG + plan['statement'], '']])
+        with mock.patch.object(V, 'read_variable', return_value=variable), \
+                mock.patch.object(V, '_after', return_value=after):
+            result = V.apply_change(conn, plan, plan['expect'], confirmed=True, audit=self.audit('global'))
+        self.assertEqual(result['status'], 'unchanged')
+        self.assertIn('unchanged', result['message'])
+        self.assertEqual(self.sent(conn), [(TAG + plan['statement'], list(dbops.WRITE_CLIENT_FLAGS))])
+        record = next(r for r in self.records() if r['id'] == result['audit_id'])
+        self.assertEqual((record['status'], record['outcome']), ('ok', 'unchanged'))
+
     def test_lost_connection_is_unknown_not_an_error(self):
         from myflames.connector import ConnectorError
         conn, plan, _data = plan_from('mysql-8.4', 'global')
@@ -1519,6 +1538,19 @@ class TestEndpoints(unittest.TestCase):
         self.assertEqual(len(conn.calls), calls)
         statuses = [(r['status'], r['outcome']) for r in dbops.audit_report(self.workspace.store)['records']]
         self.assertEqual(sorted(statuses), [('refused', 'needs_confirmation'), ('refused', 'read_only')])
+
+    def test_mariadb_persist_plan_is_refused_with_the_option_file_line(self):
+        conn, _data = replay('mariadb-11.4', 'persist')
+        plan, factory = self.call('/api/live/variable/plan', {
+            'connection': self.connection, 'name': 'max_connections', 'value': '300', 'mode': 'persist'}, conn)
+        self.assertEqual(plan['status'], 'refused')
+        self.assertEqual(plan['problems'][0]['message'], 'MariaDB has no SET PERSIST.')
+        self.assertEqual(plan['alternative']['config_line'], 'max_connections = 300')
+        self.assertIsNone(plan['expect'], 'a refused plan issues no review token')
+        assert_reads_only(self, conn)
+        self.assertFalse(any('SET PERSIST' in sql for sql, _flags in conn.calls))
+        self.assertEqual(dbops.audit_report(self.workspace.store)['records'], [],
+                         'planning is a read: a refused plan writes no audit record')
 
     def test_bad_requests(self):
         conn = ReplayConn([])

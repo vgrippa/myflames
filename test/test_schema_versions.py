@@ -971,6 +971,19 @@ class TestApi(IsolatedStoreTest):
                                          'user': 'root'},
                           'database': 'sv_m', 'name': name, 'note': 'n'})
 
+    def test_connection_failure_redacts_the_password(self):
+        from myflames.connector import ConnectorError
+        password = 'schema-versions-secret'
+        with mock.patch('myflames.schema_versions_api.MySQLConnection',
+                        side_effect=ConnectorError('ERROR 1045: Access denied, password %s' % password)):
+            with self.assertRaises(ConnectorError) as caught:
+                self.call('/api/schema-versions/save',
+                          {'connection': {'host': '127.0.0.1', 'port': 33584, 'user': 'root',
+                                          'password': password},
+                           'database': 'sv_m', 'name': '', 'note': ''})
+        self.assertNotIn(password, str(caught.exception))
+        self.assertIn('[redacted]', str(caught.exception))
+
     def test_paths_are_registered_in_the_ui_allowlist(self):
         # ui.py imports PATHS as _SCHEMA_VERSION_PATHS and adds that name to
         # the do_POST allowlist expression; the concrete path strings live in
