@@ -28,7 +28,7 @@ from _perf_replay import (PASSWORD, FakeFactory, FakeTime, ReplayConn, _Refused,
                           replay as raw_replay, simulated_index_partitioning)
 from myflames import cluster, discover, report, server_checks, ui, ddl_progress, dbops
 from myflames.connector import ConnectorError, MySQLConnection
-from myflames.perf_common import Server, _table_count_sql, scope_sql
+from myflames.perf_common import Server, _table_count_sql, preflight, scope_sql
 from test_connector import option_file_client
 
 RECORDINGS = ('mysql-8.4-replica', 'mysql-8.0', 'mariadb-11.4', 'mariadb-11.4-default', 'mysql-8.0-limited')
@@ -1874,7 +1874,7 @@ class TestAdditionalCheckFamilies(ReportShape):
                 place = m.read_status(F.recorded(name, edit=edit)[0]) if changes else F.report(name)
                 conn = F.recorded(name, edit=edit)[0] if changes else F.conn(name)
                 reader = cl.Reader(conn, cl.CLUSTER_TAG)
-                pre = cl.preflight(reader, cl.EXTRA_VARIABLES)
+                pre = preflight(reader, cl.EXTRA_VARIABLES)
                 status = reader.pairs(cl.WSREP_STATUS_SQL)
                 table = reader.optional(cl.WSREP_MEMBERS_SQL, 'members', [])
                 pxc = reader.optional(cl.PXC_VIEW_SQL, 'pxc', []) if cl.galera_kind(pre.variables) == 'pxc' else None
