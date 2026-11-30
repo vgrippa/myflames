@@ -115,12 +115,24 @@ jobs:
           NODE
       - uses: actions/upload-artifact@v7
         name: Upload suite receipt
+        id: receipt_upload
         if: always()
+        # The artifact service can time out (ETIMEDOUT, F4): one retry below.
+        continue-on-error: true
         with:
           name: workspace-suites-receipt-${{ matrix.shard }}
           path: local/workspace-suites/shard-${{ matrix.shard }}.json
           retention-days: 14
           if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        name: Upload suite receipt (retry)
+        if: always() && steps.receipt_upload.outcome == 'failure'
+        with:
+          name: workspace-suites-receipt-${{ matrix.shard }}
+          path: local/workspace-suites/shard-${{ matrix.shard }}.json
+          retention-days: 14
+          if-no-files-found: warn
+          overwrite: true
       - uses: actions/upload-artifact@v7
         name: Upload suite logs
         if: failure() || steps.receipt.outputs.flaky == 'true'
