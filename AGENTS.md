@@ -77,11 +77,11 @@ Development: `python3 -m myflames ui --port 0 --no-browser` (what the desktop ap
 
 - Workspace shell: Local UI, Shared view presentation, Chart runtime, Bundle and lazy loading, Local authentication and request limits, Client and local-storage boundaries, Workspace navigation and configuration controls, Action feedback, Workspace interaction correctness.
 - Connections: Profiles, Saved connections and Database diagram Load, Topology: Group connection reads and rolling changes.
-- Server writes: Write safety and audit, Shared CLI confirmation, Reviewed actions and session ownership, Reviewed SELECT projections and server actions.
-- SQL workspace: SQL CLI, Query editor sessions, Completion and table-data contracts, Import CSV, Database diagram, Schema versions, Export as SQL and Table structure.
-- Plans: Run, Plan Stats and shared-plan literal hiding, Digest, Plan diff, CI gate, Advise, Rule controls, Advisor evidence rules, Visual Explain (merged Diagram / Workbench), Investigation engine.
+- Server writes: Write safety and audit, Reviewed actions and session ownership, Reviewed SELECT projections and server actions.
+- SQL workspace: Query editor sessions, Completion and table-data contracts, Import CSV, Database diagram, Schema versions, Export as SQL and Table structure.
+- Plans: Run, Plan Stats and shared-plan literal hiding, Digest, Plan diff, Advise, Advisor evidence rules, Visual Explain (merged Diagram / Workbench), Investigation engine.
 - Workload: Find slow queries, Query digest sources and Time range, Locks, Sessions.
 - Server views: InnoDB, Error log, Server identity: Percona Server, Server identity: VillageSQL, Server health, Waits, Indexes, Tables, I/O, Config, Tables and indexes: browse and export, Server variables: config set, reset-persist, Instruments, Extensions (VillageSQL), Full analysis report, Database Tuning Advisor, Parameter version catalogs, Compare servers: parameters and accounts, MySQL 5.7 support.
 - Operations: Server lifecycle: upgrade-check, dump, restore, clone, Structure-only dumps, MySQL Shell, Replication: status, skip, skip-loop, Cluster: Galera, Percona XtraDB Cluster, InnoDB Cluster, ProxySQL, Readyset, Users and roles: privileges, accounts, Privilege catalogs and adding scopes, File transfer: SSH connections and SFTP.
-- Learn and output: Learn guided lessons, Command line deprecation, JSON and expected failures, `--quiet` / `-q`, MCP server, Test runner and CI, MySQL Fixtures, MariaDB Fixtures.
+- Learn and output: Learn guided lessons, Command line removed (3.7.0), Test runner and CI, MySQL Fixtures, MariaDB Fixtures.
 - Releases: Release sync (versions, release notes, README screenshots, release files, `docs-sync.yml`, the website sync), Release notes (format and writing style).
