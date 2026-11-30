@@ -2269,7 +2269,7 @@ EOF
   PX_MONITOR="$PROXYSQL_MONITOR_USER" \
   GALERA_OPTS="$(opt_line galera)" PXC_OPTS="$(opt_line pxc)" SSHD_ROWS="$sshd_rows" EXEC_ROWS="$exec_rows" \
   IMAGES="galera=$(wsrep_image galera) pxc=$(wsrep_image pxc) ic=$IC_IMAGE" python3 - <<'PY'
-import json, os
+import json, os, re
 images = dict(kv.split("=", 1) for kv in os.environ["IMAGES"].split())
 opts = {}
 for cluster, key in (("galera", "GALERA_OPTS"), ("pxc", "PXC_OPTS")):
@@ -2300,8 +2300,13 @@ for line in os.environ["ROWS"].splitlines():
     c = out["clusters"].setdefault(cluster, {"image": images[cluster], "cluster_name": names[cluster],
                                              "network": "mf-%s-net" % cluster, "nodes": []})
     if cluster in opts:
-        c["version"] = images[cluster].rsplit(":", 1)[-1]
+        c.setdefault("version", images[cluster].rsplit(":", 1)[-1])
         c["options"] = {k: v == "1" for k, v in opts[cluster].items()}
+        # The running servers are the truth: after a version swap the recorded
+        # image tag can lag behind (B4). Keep the tag's major.minor shape.
+        live = re.match(r"(\d+\.\d+)", version or "")
+        if live and not c.get("version_live"):
+            c["version"], c["version_live"] = live.group(1), True
     r = os.path.join(os.environ["STATEDIR"], "smoke", profile + ".result")
     entry = {"name": node, "container": container, "host": "127.0.0.1", "port": int(port), "profile": profile,
              "up": bool(version), "version": version or None,
