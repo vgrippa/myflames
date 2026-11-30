@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from myflames import client_tools, cluster, connection_groups, connector, dbops, galera_peers, group_members, read_cancel, request_secrets, topology_group, ui
+from myflames import client_tools, cluster, connection_groups, connector, dbops, galera_peers, group_members, read_cancel, request_secrets, server_info, topology_group, ui
 from myflames.perf_common import Server
 from myflames.accounts_api import _group_login_guard
 from _perf_replay import batch
@@ -255,14 +255,23 @@ class GaleraPeerTests(unittest.TestCase):
         from myflames import lifecycle
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             root = Path(directory).resolve()
+            banners = {'mysql': 'mysql Ver 8.4.13', 'mariadb': 'mariadb Ver 11.8.9-MariaDB'}
             binaries = {}
-            for name, banner in (('mysql', 'mysql Ver 8.4.13'),
-                                 ('mariadb', 'mariadb Ver 11.8.9-MariaDB')):
+            for name, banner in banners.items():
                 folder = private_client_dir(root / name / 'bin')
                 binary = folder / name
                 binary.write_text('#!/bin/sh\nprintf "%s\\n" "' + banner + '"\n')
                 binary.chmod(0o700)
                 binaries[name] = str(binary)
+            # Seed the probe's own result cache for these trusted scripts, so
+            # the version probe cannot lose to fork/exec timing under load.
+            # Snapshot, trust, selection and consent still run for real.
+            probe_results = {}
+            for name, banner in banners.items():
+                version = server_info.tool_version_tuple(banner)
+                probe_results[client_tools._probe_key(name, binaries[name])] = dict(
+                    version=banner, version_tuple=list(version),
+                    engine=server_info.detect_flavor(banner), available=True)
             calls = []
             lock = threading.Lock()
 
@@ -297,6 +306,7 @@ class GaleraPeerTests(unittest.TestCase):
                                                {'mysql': None, 'mariadb': None}, clear=True))
             stack.enter_context(mock.patch.dict(connector._CLIENT_RESOLUTIONS, clear=True))
             stack.enter_context(mock.patch.dict(client_tools._FACTS, clear=True))
+            stack.enter_context(mock.patch.dict(client_tools._PROBE_CACHE, probe_results))
             stack.enter_context(mock.patch.object(connector, '_run_bounded', side_effect=spawn))
             yield calls, binaries
 
@@ -355,10 +365,7 @@ class GaleraPeerTests(unittest.TestCase):
                     client_tools.remember_server(client_tools.endpoint_key(self.profiles[1]),
                                                  'mysql', '8.4.13')
                 # Select MariaDB explicitly, so the hint must honor its setting.
-                # A loaded machine must not let the request deadline expire
-                # mid-read: this test asserts hint selection, not the budget.
-                with mock.patch.dict(connector._CLIENT_CHOICES, {'mariadb': binaries['mariadb']}), \
-                        mock.patch.object(galera_peers, 'REQUEST_SECONDS', 3600):
+                with mock.patch.dict(connector._CLIENT_CHOICES, {'mariadb': binaries['mariadb']}):
                     result = galera_peers.read_peers(
                         self.store, 'G', self.active['id'], self.active, 'generation-one',
                         self.report, self.guard, self.active_conn)
