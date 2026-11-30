@@ -873,8 +873,10 @@ class LifecycleTests(unittest.TestCase):
                 mock.patch.object(lc.subprocess, 'run', side_effect=subprocess.TimeoutExpired('mysqlsh', 8)) as run:
             for _ in range(2):
                 report = lc.detect_tools(path=str(self.bin), common_dirs=())
-                self.assertEqual(report['tools']['mysqlsh']['error'], 'TimeoutExpired')
-            self.assertEqual(run.call_count, 2)
+                self.assertIn('did not answer --version', report['tools']['mysqlsh']['error'])
+            # Never cached; each probe tries the longer limit once more (B30).
+            from myflames import client_tools
+            self.assertEqual(run.call_count, 2 * len(client_tools._PROBE_TIMEOUTS))
         (self.bin / 'mysqlsh').unlink()
         self.assertFalse(lc.detect_tools(path=str(self.bin), common_dirs=())['tools']['mysqlsh']['available'])
 

@@ -329,8 +329,11 @@ class DiscoveryTests(unittest.TestCase):
         with mock.patch.object(ct.subprocess, 'run', side_effect=subprocess.TimeoutExpired('mysql', 8)) as run:
             self.discover(self.root)
             report = self.discover(self.root)
-            self.assertEqual(run.call_count, 2)
-            self.assertEqual(report['skipped'][0]['error'], 'TimeoutExpired')
+            # Each discovery probes again (nothing cached), and a timed-out
+            # probe tries once more with the longer limit (B30).
+            self.assertEqual(run.call_count, 2 * len(ct._PROBE_TIMEOUTS))
+            self.assertEqual([call.kwargs['timeout'] for call in run.call_args_list[:2]], list(ct._PROBE_TIMEOUTS))
+            self.assertIn('did not answer --version', report['skipped'][0]['error'])
 
     def test_stop_event_kills_and_reaps_running_discovery_probe(self):
         binary = self.make(self.root / 'slow/bin')

@@ -13,6 +13,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Bug fixes
 
+- A database client that answers its version check slowly on a busy computer is no longer reported as missing: the check waits longer once before giving up, and when it does time out the message says so.
 - Configuration: a variable change the server refuses with an error numbered 3000 or above (for example 3630 or 3615) now shows as refused or denied with the server's message, instead of failing with an unexpected error; the audit log records the same. Users and roles: such an error inside a group of statements is named in the message instead of being described as a lost connection.
 - Messages that still told you to run a `myflames` command now name the place and control to use in the desktop app.
 - Settings: the help text under a select (Clusters > Host commands, Workspace > Diagram wheel zoom speed) no longer sits flush against the select; it keeps the same small gap a field and its hint have everywhere else.
