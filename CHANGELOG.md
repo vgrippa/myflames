@@ -24,3 +24,4 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 - myflames is no longer published to PyPI. The desktop app is the only way to install it; its backend runs on the Python 3.14 it bundles, and older Python versions are no longer supported or tested.
 - The online plan demos and lessons on GitHub Pages are removed. The lessons are in the desktop app's **Learn** place.
+- The MySQL Shell plugin (`contrib/mysqlsh-plugin`) is removed. It needed myflames installed from PyPI into MySQL Shell's Python; use the desktop app to explain plans.
