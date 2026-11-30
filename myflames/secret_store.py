@@ -58,6 +58,40 @@ _WINDOWS_ACL_CACHE_SECONDS = 60
 _WINDOWS_ACL_CACHE = OrderedDict()
 _WINDOWS_ACL_LOCK = threading.Lock()
 
+_PRIVATE_FOLDERS_LOCK = threading.Lock()
+_PRIVATE_FOLDERS = []
+
+
+def register_private_folder(folder):
+    """Remember a folder the workspace's typed-path file readers must never
+    serve: a workspace store folder other than the vault's (the vault folder
+    is always covered)."""
+    resolved = os.path.realpath(str(folder))
+    with _PRIVATE_FOLDERS_LOCK:
+        if resolved not in _PRIVATE_FOLDERS:
+            _PRIVATE_FOLDERS.append(resolved)
+
+
+def private_folders():
+    """Resolved paths of the vault folder and every registered workspace
+    store folder."""
+    with _PRIVATE_FOLDERS_LOCK:
+        folders = list(_PRIVATE_FOLDERS)
+    vault = os.path.realpath(str(Vault().directory))
+    if vault not in folders:
+        folders.append(vault)
+    return folders
+
+
+def check_public_path(resolved):
+    """Refuse a resolved path that is, or lies inside, the vault folder or a
+    workspace store folder (ValueError). The message names no file."""
+    candidate = os.path.normcase(os.path.realpath(str(resolved)))
+    for folder in private_folders():
+        folder = os.path.normcase(folder)
+        if candidate == folder or candidate.startswith(folder + os.sep):
+            raise ValueError('This path is private to myflames and cannot be opened here.')
+
 
 class _VaultLock(object):
     """Thread lock plus an advisory file lock on ``vault.lock``, so a UI save

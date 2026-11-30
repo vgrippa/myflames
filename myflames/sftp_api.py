@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 
-from . import request_secrets, sftp, sftp_jobs, ssh_connections, ssh_tunnel
+from . import request_secrets, secret_store, sftp, sftp_jobs, ssh_connections, ssh_tunnel
 
 IDLE_SECONDS = 120.0
 MAX_SESSIONS = 8
@@ -304,6 +304,7 @@ def _local_realpath(path):
 def api_local_list(path):
     home = _local_realpath(ssh_tunnel.ssh_home())
     resolved = home if path == '' else _local_realpath(_local(path))
+    secret_store.check_public_path(resolved)
     if not os.path.isdir(resolved):
         raise ValueError('There is no local folder at this path.')
     entries, links = [], 0
@@ -333,9 +334,11 @@ def _local_target(path):
     path = _local(path, True)
     # Resolve the parent only: rename operates on a link itself, not its target.
     parent = _local_realpath(os.path.dirname(path))
+    target = os.path.join(parent, os.path.basename(path))
+    secret_store.check_public_path(target)
     if not os.path.isdir(parent):
         raise ValueError('The local parent folder must exist.')
-    return os.path.join(parent, os.path.basename(path))
+    return target
 
 
 def _absent(path):

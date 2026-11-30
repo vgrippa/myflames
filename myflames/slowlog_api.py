@@ -138,9 +138,11 @@ class SlowLogFiles(object):
 
     def add_file(self, path):
         import secrets
+        from . import file_picker
         source = slowlog.file_source(path)
         entry = {"file_id": secrets.token_urlsafe(18), "path": path, "name": source["name"],
-                 "size": source["size_bytes"], "modified": source["modified"], "added": time.monotonic()}
+                 "size": source["size_bytes"], "modified": source["modified"], "added": time.monotonic(),
+                 "identity": file_picker.file_identity(path)}
         with self.lock:
             self._prune()
             while len(self.files) >= FILE_LIMIT:
@@ -231,7 +233,8 @@ def response(path, payload, workspace):
         try:
             report = slowlog.read_file(entry["path"], payload.get("from"), payload.get("to"), user, database,
                                        order, limit, progress=progress.update,
-                                       stop=lambda: progress.stop_requested, label=entry["name"])
+                                       stop=lambda: progress.stop_requested, label=entry["name"],
+                                       identity=entry["identity"])
             report["source"]["file_id"] = entry["file_id"]
             report["source"]["name"] = entry["name"]
             phase = "done"

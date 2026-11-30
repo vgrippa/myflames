@@ -60,7 +60,6 @@ import codecs
 import csv
 import datetime
 import decimal
-import hashlib
 import io
 import json
 import math
@@ -1469,17 +1468,6 @@ def preview_value(value):
     if value is None:
         return None
     return value if len(value) <= VALUE_PREVIEW else value[:VALUE_PREVIEW - 1] + "…"
-
-
-def sha256_file(path, chunk=1 << 20):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            data = handle.read(chunk)
-            if not data:
-                break
-            digest.update(data)
-    return digest.hexdigest()
 
 
 def number_text(value):

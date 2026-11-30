@@ -604,6 +604,8 @@ _ORPHAN_SUMMARIES = ("SELECT s.id FROM investigation_summaries s LEFT JOIN recor
 class WorkspaceStore:
     def __init__(self, path=None):
         self.path = Path(path) if path else Path.home() / '.myflames' / 'workspace.sqlite3'
+        from . import secret_store
+        secret_store.register_private_folder(self.path.parent)
 
     def _connect(self):
         from .secret_store import _ensure_private_directory, _open_private_file

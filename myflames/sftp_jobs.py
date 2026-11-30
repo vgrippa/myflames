@@ -19,7 +19,7 @@ import stat
 import threading
 import time
 
-from . import dbops
+from . import dbops, secret_store
 from .sftp import SftpCancelled, SftpError, remote_path
 
 TERMINAL = ('finished', 'failed', 'cancelled')
@@ -97,9 +97,15 @@ def _resolved(path, leaf=True):
     is kept as given: a selected link is skipped, never followed.
     """
     path = _local_path(path)
+    if not (os.name == 'posix' and hasattr(os, 'O_NOFOLLOW')):
+        # The same refusal _LocalDirectory gives, before any path work.
+        raise ValueError('Safe local file transfer is unavailable on this platform.')
     if not leaf:
-        return _trusted_realpath(path)
-    return os.path.join(_trusted_realpath(os.path.dirname(path)), os.path.basename(path))
+        resolved = _trusted_realpath(path)
+    else:
+        resolved = os.path.join(_trusted_realpath(os.path.dirname(path)), os.path.basename(path))
+    secret_store.check_public_path(resolved)
+    return resolved
 
 
 def _target_name(name):
