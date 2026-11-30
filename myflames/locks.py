@@ -124,11 +124,10 @@ Verified against server source (mysql-server 9.7 trunk "M/", mariadb-server
 """
 import datetime
 import re
-import sys
 import time
 
 from . import dbops
-from .connector import ConnectorError, MySQLConnection, terminal_text, unescape_mysql
+from .connector import ConnectorError, unescape_mysql
 from .perf_common import _denied, _reason, _server, conn_identity
 from .reviewed_writes import same_reviewed_value
 
@@ -509,7 +508,7 @@ def lock_report(conn, limit=500, waits_only=False, deadlock_only=False, identity
     r = _Report(engine, version, ver, ps_on, limit, scope)
     r.identity = conn_identity(conn, engine, version)
     # Bind a later Kill confirmation to the server that supplied this report.
-    # Only the workspace asks (identity=True); kill_cli re-reads it.
+    # Only the workspace asks (identity=True).
     r.server_identity = {}
     if identity:
         try:
@@ -1370,11 +1369,6 @@ def parse_kill_privilege(engine, ver, grants, user=None, account=None):
     return {"checked": True, "user": user, "account": account, "can_kill_others": via is not None,
             "via": via, "system_user": system_user,
             "super_only": engine == "mariadb" and via is None and "SUPER" in privs}
-
-
-def _report_ver(report):
-    from .server_info import server_version_tuple
-    return server_version_tuple(report.get("server_version") or "")
 
 
 def kill_needs(engine, ver=None):
@@ -3262,60 +3256,6 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
     return result
 
 
-def blocked_by(report, connection_id):
-    """Connection ids waiting on *connection_id*: below it in the blocking tree, and DDL
-    statements that list it as a blocker. Returns (ids, the DDL entries)."""
-    ids = []
-
-    def walk(node, under):
-        mine = under or node.get("connection_id") == connection_id
-        for child in node.get("blocked") or []:
-            cid = child.get("connection_id")
-            if mine and cid and cid != connection_id and cid not in ids:
-                ids.append(cid)
-            if not child.get("repeat"):
-                walk(child, mine)
-    for root in report.get("blocking_tree") or []:
-        walk(root, False)
-    ddls = [d for d in report.get("ddl_waits") or []
-            if any(b.get("connection_id") == connection_id for b in d["blockers"])]
-    for d in ddls:
-        if d["connection_id"] not in ids:
-            ids.append(d["connection_id"])
-    return ids, ddls
-
-
-def kill_outcome(report, waiting_ids, ddl_kinds=None):
-    """After a KILL: for each session that waited, is it still waiting, and on whom?
-
-    *ddl_kinds* maps the waiting DDL statements' connection ids (from the
-    report read before the KILL) to their kind, such as ALTER TABLE.
-    """
-    ddl_kinds = ddl_kinds or {}
-    parents = {}
-
-    def walk(node, parent):
-        cid = node.get("connection_id")
-        if parent and cid:
-            parents.setdefault(cid, set()).add(parent)
-        if not node.get("repeat"):
-            for child in node.get("blocked") or []:
-                walk(child, cid)
-    for root in report.get("blocking_tree") or []:
-        walk(root, None)
-    ddl = {d["connection_id"]: d for d in report.get("ddl_waits") or []}
-    out = []
-    for cid in waiting_ids:
-        blockers = set(parents.get(cid, ()))
-        entry = ddl.get(cid)
-        if entry:
-            blockers |= {b["connection_id"] for b in entry["blockers"] if b.get("connection_id")}
-        out.append({"connection_id": cid, "waiting": cid in parents or entry is not None,
-                    "blocked_by": sorted(blockers), "ddl": entry["kind"] if entry else ddl_kinds.get(cid),
-                    "precision": entry["precision"] if entry else None})
-    return out
-
-
 def _find_view(report, cid):
     """The richest view of a connection in a report (DDL blocker, transaction, tree node)."""
     for d in report.get("ddl_waits") or []:
@@ -3327,184 +3267,3 @@ def _find_view(report, cid):
             return t
     return {}
 
-
-def describe_target(report, target, cid, mode):
-    """Lines that describe a session before ending it (the confirmation prompt)."""
-    view = _find_view(report, cid)
-    trx = (target or {}).get("trx")
-    lines = ["Connection %d: %s@%s%s" % (cid, target.get("user") or "?", target.get("host") or "?",
-                                         ", db %s" % target["db"] if target.get("db") else "")]
-    if _running(target):
-        lines.append("  running for %s: %s" % (_secs(target.get("time_s")), _one_line(target.get("info"), 100)))
-    else:
-        lines.append("  %s for %s%s" % (target.get("command") or "?", _secs(target.get("time_s")),
-                                       " (idle in transaction)" if trx and target.get("command") == "Sleep" else ""))
-    if trx:
-        rows = trx.get("rows_modified")
-        lines.append("  transaction open %s, %s, %s locked, %s changed" % (
-            _secs(trx.get("age_s")), trx.get("state") or "?", _rows(trx.get("rows_locked")), _rows(rows)))
-        if rows is not None and rows >= LARGE_ROLLBACK_ROWS and mode == "connection":
-            lines.append("  WARNING: it changed %s rows. Rolling them back can take a long time, and it "
-                         "keeps its locks until the rollback finishes." % "{:,}".format(rows))
-    elif target.get("trx_checked"):
-        lines.append("  no open InnoDB transaction")
-    else:
-        lines.append("  transaction unknown (reading INNODB_TRX needs PROCESS)")
-    if not target.get("info") and view.get("last_statement"):
-        lines.append("  last statement: %s" % _one_line(view["last_statement"], 100))
-    ids, ddls = blocked_by(report, cid)
-    if ddls:
-        for d in ddls:
-            lines.append("  %s DDL: connection %d, %s" % (
-                "may be blocking" if d["precision"] == "likely" else "blocking", d["connection_id"],
-                _one_line(d["statement"], 80)))
-    others = [i for i in ids if i not in {d["connection_id"] for d in ddls}]
-    if others:
-        lines.append("  blocking connection%s %s" % ("s" if len(others) > 1 else "",
-                                                      ", ".join(str(i) for i in others)))
-    if not ids:
-        lines.append("  not blocking any session right now")
-    if mode == "query":
-        lines.append("  KILL QUERY %d stops only the running statement; its transaction stays open with "
-                     "its locks unless it runs in autocommit mode." % cid)
-    else:
-        lines.append("  KILL CONNECTION %d closes the connection and rolls back its open transaction." % cid)
-    return lines
-
-
-@dbops.target_evidence
-def _kill_cli_review(conn, connection_id):
-    """Keep the displayed locks, privileges and target on the same node."""
-    report = lock_report(conn, waits_only=True, identity=True)
-    target, own = read_target(conn, report["engine"], report["capabilities"]["performance_schema"],
-                              connection_id, server_identity=True)
-    return report, target, own
-
-
-def kill_cli(conn, connection_id, mode="connection", assume_yes=False, quiet=False, stdin=None, stderr=None,
-             audit=None, policy_text=None):
-    """Show the session, confirm, end it, show the outcome.
-
-    Returns ``(exit code, kill-1.0 result)``: 0 ended, 1 declined or refused
-    (by myflames or by the server). Bad input and connection failures raise,
-    and the caller maps them to exit 2. Without a terminal it refuses unless
-    *assume_yes*. *audit* records every attempt, declined and refused ones
-    included; *policy_text* (the connection type's confirmation rule) is shown
-    with the description.
-    """
-    stdin = stdin if stdin is not None else sys.stdin
-    stderr = stderr if stderr is not None else sys.stderr
-    from . import dbops
-    safety = (audit.safety if audit is not None else None) or dbops.connection_safety()
-    connection = {key: getattr(conn, key, None) for key in ("host", "port", "user", "ssl_mode", "ssl_ca",
-                                                             "ssh_host", "ssh_user", "ssh_port")}
-    connection["profile_id"] = safety.get("profile_id")
-    statement = KILL_TAG + ("KILL QUERY %d" if mode == "query" else "KILL CONNECTION %d") % connection_id
-    decision = dbops.decide(dbops.classify(statement), safety["type"], safety["read_only"],
-                            safety.get("profile_name"))
-    # Confirmation follows the target description; read-only is enforced here
-    # too, so a caller that skipped dbops.gate is still blocked.
-    blocked = dbops.gate(decision, confirmed=assume_yes)
-    if blocked and blocked[0] == "refused":
-        result = refused_result(connection_id, mode, blocked[1])
-        if audit is not None:
-            result["audit_id"] = audit.outcome([statement], "refused", outcome="read_only", message=blocked[1],
-                                               target={"connection_id": connection_id, "mode": mode})
-        return 1, result
-    try:
-        report, target, own = _kill_cli_review(conn, connection_id)
-    except ConnectorError as exc:
-        message = dbops.redact(dbops.target_error_text(exc), getattr(conn, "password", None))
-        message = dbops.redact(message, audit.password if audit is not None else None)
-        result = refused_result(connection_id, mode, "Could not read the server identity. " + message)
-        result.update(outcome="identity_unavailable", sent=[])
-        if audit is not None:
-            result["audit_id"] = audit.outcome([statement], "refused", outcome="identity_unavailable",
-                                               message=result["message"],
-                                               target={"connection_id": connection_id, "mode": mode})
-        return 1, result
-    engine = report["engine"]
-    if audit is not None:
-        audit.server(engine, report["server_version"])
-    result = {"schema_version": KILL_SCHEMA_VERSION, "engine": engine, "server_version": report["server_version"],
-              "connection_id": connection_id, "mode": mode, "statement": None, "status": None, "message": None,
-              "verified": [], "target": target, "after": None}
-    seen = _confirmed({"user": (target or {}).get("user"), "host": (target or {}).get("host"),
-                       "ps_thread_id": (target or {}).get("ps_thread_id"),
-                       "trx_started": ((target or {}).get("trx") or {}).get("started")}, connection_id, mode)
-
-    def unsent(status, outcome, code=1):
-        if audit is not None:
-            result["audit_id"] = audit.outcome([statement], status, outcome=outcome, message=result["message"],
-                                               target=seen)
-        return code, result
-    problem = _kill_problem(target, own, connection_id, mode, None)
-    if problem:
-        result["status"], result["message"] = problem
-        return unsent("refused", problem[0])
-    if kill_allowed(report["kill_privilege"], target.get("user")) is False:
-        notes = _privilege_notes(engine, report["kill_privilege"], _report_ver(report))
-        result["status"] = "refused"
-        result["message"] = ("Not sent: connection %d belongs to user %s. %s" % (
-            connection_id, target.get("user"), notes[0] if notes else ""))
-        return unsent("refused", "privilege")
-    if not target.get("host"):
-        result["status"] = "refused"
-        result["message"] = ("Connection %d has no host in the process list, so myflames cannot confirm it. "
-                             "Nothing was sent." % connection_id)
-        return unsent("refused", "identity")
-    seen["connection_identity"] = dbops.connection_identity(connection, safety)
-    seen["server_identity"] = target.get("server_identity") or {}
-    if not seen["server_identity"]:
-        result["status"], result["message"] = "refused", "Could not read the server identity; nothing was sent."
-        return unsent("refused", "identity")
-    lines = describe_target(report, target, connection_id, mode)
-    if policy_text:
-        lines.append("  " + policy_text)
-    verb = "KILL QUERY %d" if mode == "query" else "KILL CONNECTION %d"
-    problem = dbops.cli_confirm(
-        "\n".join(lines), "End it with %s? [y/N] " % (verb % connection_id),
-        assume_yes=assume_yes, quiet=quiet, stdin=stdin, stderr=stderr,
-        passwords=(audit.password,) if audit is not None else (),
-        no_terminal_message="Not sent: stdin is not a terminal, so myflames cannot ask you to confirm; "
-                            "pass assume_yes to end connection %d without asking." % connection_id,
-        decline_message="Nothing was ended.")
-    if problem:
-        result["status"], result["message"] = problem[0], problem[2]
-        return unsent(problem[0], problem[1])
-    waiting, _ddls = blocked_by(report, connection_id)
-    expect = dict(seen, user=target["user"], host=target["host"], ps_thread_id=target.get("ps_thread_id"),
-                  trx_started=(target.get("trx") or {}).get("started"))
-    try:
-        result = kill_session(conn, connection_id, mode, expect, audit=audit, decision=decision, confirmed=True,
-                              connection=connection)
-    except KeyboardInterrupt:
-        # kill_session has already finished the audit, so the outer CLI's
-        # pending-record check cannot detect this uncertain send anymore.
-        raise ValueError("Cancelled. The KILL may already have reached the server; check the "
-                         "Sessions view.") from None
-    if result["status"] != "killed":
-        return 1, result
-    if waiting:
-        kinds = {d["connection_id"]: d["kind"] for d in report.get("ddl_waits") or []}
-        result["outcome"] = kill_outcome(lock_report(conn, waits_only=True), waiting, kinds)
-    return 0, result
-
-
-def format_kill(result):
-    """Human text for a kill-1.0 result."""
-    out = [result["message"] or result["status"]]
-    for item in (result.get("outcome") if isinstance(result.get("outcome"), list) else []):
-        what = ("The %s on connection %d" % (item["ddl"], item["connection_id"]) if item["ddl"]
-                else "Connection %d" % item["connection_id"])
-        if not item["waiting"]:
-            out.append("%s no longer waits%s." % (what, " for a lock; it is running or done" if item["ddl"] else ""))
-        elif item["blocked_by"]:
-            out.append("%s still waits, %s connection%s %s." % (
-                what, "probably for" if item["precision"] == "likely" else "now for",
-                "s" if len(item["blocked_by"]) > 1 else "", ", ".join(str(i) for i in item["blocked_by"])))
-        else:
-            out.append("%s still waits." % what)
-    # Server values can contain terminal escape sequences (including OSC 52).
-    # Keep tab/newline layout, but strip the remaining C0 controls and all C1.
-    return re.sub(r"[\x00-\x08\x0b-\x1f\x80-\x9f]", "", "\n".join(out) + "\n")

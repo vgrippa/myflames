@@ -841,7 +841,7 @@ class GuardTests(unittest.TestCase):
             self.assert_mismatch(out, writer)
             self.assertEqual(guarded_packets(writer.writes[0])[0][0],
                              dbops.target_session_guard(engine, expect['server_identity'])[0])
-            self.assertEqual(locks.format_kill(out).strip(), dbops.TARGET_IDENTITY_MISMATCH)
+            self.assertEqual(out['message'], dbops.TARGET_IDENTITY_MISMATCH)
 
     def test_locks_non_mismatch_packet_error_uses_existing_failure_contract(self):
         from test_locks import KillScenario, bound_kill_expect

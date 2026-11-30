@@ -4,7 +4,6 @@ The strict transport below models one COM_QUERY and stop-on-error, using
 explicit synthetic identity values. It is not a live-server validation.
 """
 import copy
-import io
 import re
 import subprocess
 import unittest
@@ -354,21 +353,6 @@ class ReviewScopeTests(unittest.TestCase):
             self.assertEqual(self.records()[0]['status'], 'refused')
             if stage == 'final_status':
                 self.assertIn(replication.REPLICATION_TAG + 'SHOW GLOBAL VARIABLES', router.packets[-1][0])
-
-    def test_kill_cli_review_cannot_mix_report_and_target_nodes(self):
-        from test_locks import KillScenario
-        scenario = KillScenario()
-        first, second = dict(MYSQL, version='8.4.6'), dict(server_uuid=OTHER_UUID, version='8.4.6')
-        router = PacketRouter(scenario.conn, lambda body, n: second if 'CONNECTION_ID()' in body else first)
-        stdin = mock.Mock()
-        stdin.readline.side_effect = AssertionError('an inconsistent review must not prompt')
-        code, result = locks.kill_cli(router, 41, stdin=stdin, stderr=io.StringIO(), audit=self.audit())
-        self.assertEqual((code, result['status'], result['outcome'], result['sent']),
-                         (1, 'refused', 'identity_unavailable', []))
-        self.assertEqual(router.writes, [])
-        self.assertIn('CONNECTION_ID()', router.packets[-1][0])
-        self.assertEqual(self.records()[0]['outcome'], 'identity_unavailable')
-        stdin.readline.assert_not_called()
 
     def test_skip_loop_receiver_callback_uses_the_same_node_scope(self):
         from test_replication import replay

@@ -11,11 +11,9 @@ MariaDB 11.4.13 / 13.0.2.
 """
 import contextlib
 import inspect
-import io
 import json
 import os
 import re
-import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -3015,182 +3013,6 @@ class TestKillAPI(LockCase):
             ui.api_response('/api/live/kill', {'connection': self.connection()})
 
 
-class FakeStdin(object):
-    def __init__(self, answer, tty=True):
-        self.answer, self.tty, self.read = answer, tty, 0
-
-    def isatty(self):
-        return self.tty
-
-    def readline(self):
-        self.read += 1
-        if isinstance(self.answer, BaseException):
-            raise self.answer
-        return self.answer
-
-
-class TestKillCLI(LockCase):
-    def call(self, scenario, *args, stdin=None):
-        """The removed ``locks --kill`` command without its argument parser:
-        the same policy decision, audit trail and locks.kill_cli call."""
-        from myflames import dbops
-        from myflames.workspace_store import WorkspaceStore, PROFILE_FIELDS
-        args = list(args)
-        kill = int(args[args.index('--kill') + 1])
-        mode = 'query' if '--query' in args else 'connection'
-        yes = '--yes' in args
-        quiet = '-q' in args
-        as_json = '--json' in args
-        password = next((a[2:] for a in args
-                         if a.startswith('-p') and not a.startswith('--') and len(a) > 2), None)
-        store = WorkspaceStore()
-        profile = None
-        if '--profile' in args:
-            profile = store.find_profile(args[args.index('--profile') + 1])
-        planned = {f: profile[f] for f in PROFILE_FIELDS if profile and profile.get(f) not in (None, '')}
-        if '-h' in args:
-            planned['host'] = args[args.index('-h') + 1]
-        planned.setdefault('host', '127.0.0.1')
-        planned.setdefault('port', 3306)
-        statement = ('KILL QUERY %d' if mode == 'query' else 'KILL CONNECTION %d') % kill
-        safety = dbops.connection_safety(profile, planned)
-        decision = dbops.decide(dbops.classify(statement), safety['type'], safety['read_only'],
-                                safety.get('profile_name'))
-        audit = dbops.AuditTrail(store, 'kill_query' if mode == 'query' else 'kill', 'cli',
-                                 connection={k: planned.get(k) for k in ('host', 'port', 'user', 'ssh_host',
-                                                                         'ssh_user', 'ssh_port')
-                                             if planned.get(k) not in (None, '')},
-                                 safety=safety, password=password, policy=dbops.policy_summary(decision))
-        tagged = KILL_TAG + statement
-        out, err = io.StringIO(), io.StringIO()
-
-        def fail(message):
-            # The removed command line printed failures on stderr and exited 2.
-            err.write(str(message) + '\n')
-            return 2, out.getvalue(), err.getvalue()
-
-        if decision['action'] == 'refuse':
-            result = locks.refused_result(kill, mode, decision['text'])
-            result['audit_id'] = audit.outcome([tagged], 'refused', outcome='read_only',
-                                               message=decision['text'],
-                                               target={'connection_id': kill, 'mode': mode})
-            return fail(decision['text'])
-        try:
-            with mock.patch.object(locks.time, 'sleep'):
-                code, result = locks.kill_cli(scenario.conn, kill, mode, assume_yes=yes, quiet=quiet,
-                                              stdin=stdin or FakeStdin('', tty=False), stderr=err,
-                                              audit=audit, policy_text=decision['text'])
-        except KeyboardInterrupt:
-            if audit.pending or audit.finished:
-                audit.fail(KeyboardInterrupt(), [tagged])
-            else:
-                audit.outcome([tagged], 'declined', outcome='declined', message='Cancelled before sending.')
-            return fail('Cancelled.' + (' The KILL may already have reached the server, so its outcome is '
-                                        'unknown; check the Sessions view.' if audit.pending else ''))
-        except EOFError:
-            audit.outcome([tagged], 'declined', outcome='declined', message='Password prompt cancelled.')
-            return fail('Password prompt cancelled.')
-        except (ValueError, TypeError, OSError, ConnectorError) as exc:
-            audit.fail(exc, [tagged])
-            return fail(dbops.redact(str(exc), password))
-        if code and result.get('statement') is None:
-            return fail(result.get('message') or 'Nothing was sent.')
-        out.write(json.dumps(result, indent=2, ensure_ascii=False) + '\n' if as_json
-                  else locks.format_kill(result))
-        return code, out.getvalue(), err.getvalue()
-
-    def test_tty_confirm_kills_and_shows_the_outcome(self):
-        scenario = KillScenario()
-        stdin = FakeStdin('y\n')
-        code, out, err = self.call(scenario, '--kill', '41', stdin=stdin)
-        self.assertEqual(code, 0, err)
-        self.assertEqual((stdin.read, scenario.kills()), (1, [KILL_TAG + 'KILL CONNECTION 41']))
-        for line in ('Connection 41: app@172.17.0.1, db lk', '  Sleep for 2m00s (idle in transaction)',
-                     '  transaction open 2m00s, RUNNING, 1 row locked, 1 row changed',
-                     '  last statement: UPDATE t SET v = v + 1 WHERE id = 1',
-                     '  blocking DDL: connection 42, ALTER TABLE t ADD COLUMN c INT',
-                     '  blocking connection 43',
-                     '  KILL CONNECTION 41 closes the connection and rolls back its open transaction.',
-                     'End it with KILL CONNECTION 41? [y/N] '):
-            self.assertIn(line, err)
-        self.assertEqual(out, 'Ended connection 41. Its open transaction was rolled back (1 row changed) and its locks were released.\n'
-                              'The ALTER TABLE on connection 42 no longer waits for a lock; it is running or done.\n'
-                              'Connection 43 no longer waits.\n')
-
-    def test_target_text_cannot_rewrite_the_confirmation(self):
-        """The target's last statement comes from the server: a carriage
-        return and an erase-line sequence in it must not overwrite what the
-        user confirms."""
-        spoof = 'UPDATE t SET v = 1 /*\x1b[2K\rConnection 99: harmless\x07*/'
-        scenario = KillScenario(last=last_answer([[41, spoof, 10]]))
-        code, out, err = self.call(scenario, '--kill', '41', stdin=FakeStdin('n\n'))
-        self.assertEqual((code, scenario.kills()), (2, []))
-        self.assertIsNone(re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', err))
-        # describe_target already folds the carriage return into a space.
-        self.assertIn('last statement: UPDATE t SET v = 1 /*\\u001b[2K Connection 99: harmless\\u0007*/', err)
-        self.assertIn('End it with KILL CONNECTION 41? [y/N] ', err)
-
-    def test_tty_decline_and_interrupt_send_nothing(self):
-        for answer in ('n\n', '\n', 'yes please\n', KeyboardInterrupt(), EOFError()):
-            with self.subTest(answer=answer):
-                scenario = KillScenario()
-                code, out, err = self.call(scenario, '--kill', '41', stdin=FakeStdin(answer))
-                self.assertEqual((code, out, scenario.kills()), (2, '', []))
-
-    def test_non_tty_refuses_without_yes(self):
-        scenario = KillScenario()
-        stdin = FakeStdin('y\n', tty=False)
-        code, out, err = self.call(scenario, '--kill', '41', stdin=stdin)
-        self.assertEqual((code, scenario.kills(), stdin.read), (2, [], 0))
-        self.assertIn('Not sent: stdin is not a terminal', err)
-        self.assertIn('pass assume_yes to end connection 41 without asking.', err)
-        self.assertIn('Connection 41: app@172.17.0.1', err, 'the details are shown even when refusing')
-
-    def test_yes_skips_the_prompt_and_json_and_quiet(self):
-        scenario = KillScenario()
-        code, out, err = self.call(scenario, '--kill', '41', '--yes', '--json', '-q')
-        self.assertEqual((code, err), (0, ''))
-        result = json.loads(out)
-        self.assertEqual((result['schema_version'], result['status'], result['statement']),
-                         ('kill-1.0', 'killed', 'KILL CONNECTION 41'))
-        self.assertEqual(result['outcome'], [
-            {'connection_id': 42, 'waiting': False, 'blocked_by': [], 'ddl': 'ALTER TABLE', 'precision': None},
-            {'connection_id': 43, 'waiting': False, 'blocked_by': [], 'ddl': None, 'precision': None}])
-
-    def test_query_mode_on_an_idle_session_is_refused(self):
-        scenario = KillScenario()
-        code, out, err = self.call(scenario, '--kill', '41', '--query', '--yes')
-        self.assertEqual((code, scenario.kills()), (2, []))
-        self.assertIn('KILL QUERY would do nothing', err)
-
-    def test_privilege_hint_refuses_before_asking(self):
-        scenario = KillScenario(grants=[['GRANT PROCESS ON *.* TO `viewer`@`%`']],
-                                who=[['viewer@localhost', 'viewer@%']])
-        stdin = FakeStdin('y\n')
-        code, out, err = self.call(scenario, '--kill', '41', stdin=stdin)
-        self.assertEqual((code, scenario.kills(), stdin.read), (2, [], 0))
-        self.assertIn("Not sent: connection 41 belongs to user app. This account (viewer@%) can end only sessions "
-                      "of its own user, viewer.", err)
-
-    def test_server_denial_and_gone_exit_1(self):
-        for error, text in (('ERROR 1095 (HY000) at line 1: You are not owner of thread 41', 'The server refused'),
-                            ('ERROR 1094 (HY000) at line 1: Unknown thread id: 41', 'ended before the KILL')):
-            scenario = KillScenario(kill=ConnectorError('mysql client exited 1: ' + error))
-            code, out, _ = self.call(scenario, '--kill', '41', '--yes')
-            self.assertEqual(code, 1)
-            self.assertIn(text, out)
-
-    def test_usage_and_failures_exit_2(self):
-        scenario = KillScenario(kill=ConnectorError('mysql client exited 1: ERROR 2013 (HY000): Lost connection'))
-        code, out, err = self.call(scenario, '--kill', '41', '--yes', '-p' + PASSWORD)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('Could not end connection 41', err)
-        leaking = FakeConn('8.4.6', [('@@version', ConnectorError('Access denied for ' + PASSWORD))])
-        code, out, err = self.call(type('S', (), {'conn': leaking})(), '--kill', '41', '--yes', '-p' + PASSWORD)
-        self.assertEqual(code, 2)
-        self.assertNotIn(PASSWORD, err)
-
-
 class TestKillAudit(LockCase):
     """locks --kill and POST /api/live/kill go through the write policy
     (dbops.decide) and write one audit record per attempt."""
@@ -3202,135 +3024,8 @@ class TestKillAudit(LockCase):
     def records(self):
         return self.store().audit_records()
 
-    def cli(self, scenario, *args, stdin=None):
-        return TestKillCLI.call(self, scenario, *args, stdin=stdin)
-
     def profile(self, **safety):
         return self.store().save('profile', dict({'name': 'prod', 'host': '127.0.0.1', 'user': 'app'}, **safety))
-
-    def test_cli_kill_is_recorded_pending_then_ok(self):
-        scenario = KillScenario()
-        seen = []
-        real = locks.kill_session
-
-        def spy(conn, *args, **kwargs):
-            # The pending record exists before the KILL reaches the server.
-            original_run = conn.run
-
-            @evidence_options
-            def run(sql, extra_flags=None, timeout=None):
-                if KILL_TAG in sql:
-                    seen.append([(r['status'], r['outcome_unknown']) for r in self.records()])
-                return original_run(sql, extra_flags, timeout)
-            conn.run = run
-            try:
-                return real(conn, *args, **kwargs)
-            finally:
-                conn.run = original_run
-        with mock.patch.object(locks, 'kill_session', spy):
-            code, out, err = self.cli(scenario, '--kill', '41', '--yes', '--json', '-p' + PASSWORD)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(seen, [[('pending', True)]])
-        result = json.loads(out)
-        [record] = self.records()
-        self.assertEqual(result['audit_id'], record['id'])
-        self.assertEqual((record['status'], record['outcome'], record['surface'], record['operation']),
-                         ('ok', 'killed', 'cli', 'kill'))
-        self.assertEqual(record['statements'], result['session_guard'] + [KILL_TAG + 'KILL CONNECTION 41'])
-        self.assertEqual(record['target'], dict(bound_kill_expect(scenario.conn), connection_id=41, mode='connection'))
-        self.assertEqual(record['verified'], ['connection', 'server identity', 'user', 'host', 'not this session', 'server thread', 'transaction'])
-        self.assertEqual(record['policy'], {'action': 'confirm', 'kind': 'risky', 'category': 'kill',
-                                            'connection_type': 'production', 'read_only': False})
-        self.assertEqual({k: record['connection'][k] for k in ('type', 'host', 'port', 'user', 'engine')},
-                         {'type': 'production', 'host': '127.0.0.1', 'port': 3306, 'user': None, 'engine': 'mysql'})
-        self.assertNotIn(PASSWORD.encode(), self.store().path.read_bytes())
-
-    def test_cli_declined_refused_and_failed_attempts_are_recorded(self):
-        cases = (
-            (KillScenario(), ['--kill', '41'], FakeStdin('n\n'), ('declined', 'declined')),
-            (KillScenario(), ['--kill', '41'], FakeStdin('y\n', tty=False), ('refused', 'no_terminal')),
-            (KillScenario(), ['--kill', '41', '--query', '--yes'], None, ('refused', 'refused')),
-            (KillScenario(grants=[['GRANT PROCESS ON *.* TO `viewer`@`%`']], who=[['viewer@localhost', 'viewer@%']]),
-             ['--kill', '41'], FakeStdin('y\n'), ('refused', 'privilege')),
-            (KillScenario(kill=ConnectorError('mysql client exited 1: ERROR 1095 (HY000) at line 1: You are not '
-                                              'owner of thread 41')), ['--kill', '41', '--yes'], None,
-             ('error', 'denied')),
-        )
-        for scenario, argv, stdin, expected in cases:
-            with self.subTest(argv=argv, expected=expected):
-                before = len(self.records())
-                code, _, _ = self.cli(scenario, *argv, stdin=stdin)
-                self.assertEqual(code, 1 if expected[0] == 'error' else 2)
-                records = self.records()
-                self.assertEqual(len(records), before + 1)
-                self.assertEqual((records[0]['status'], records[0]['outcome']), expected)
-                self.assertTrue(records[0]['finished_at'])
-        self.assertEqual(self.records()[0]['error_code'], 1095)
-        scenario = KillScenario(kill=ConnectorError('mysql client exited 1: ERROR 2013 (HY000): Lost ' + PASSWORD))
-        code, _, _ = self.cli(scenario, '--kill', '41', '--yes', '-p' + PASSWORD)
-        self.assertEqual(code, 2)
-        record = self.records()[0]
-        # A connection lost during the KILL leaves unknown whether it ran.
-        self.assertEqual((record['status'], record['error_code'], record['outcome_unknown']), ('unknown', 2013, True))
-        self.assertNotIn(PASSWORD, record['message'])
-        self.assertNotIn(PASSWORD.encode(), self.store().path.read_bytes())
-
-    def test_cli_read_only_profile_refuses_before_any_connection_or_prompt(self):
-        self.profile(read_only=True)
-        scenario = KillScenario()
-        code, out, err = self.cli(scenario, '--profile', 'prod', '--kill', '41', '--yes', '--json')
-        self.assertEqual(code, 2)
-        self.assertEqual(scenario.conn.calls, [])
-        self.assertEqual(out, '')
-        self.assertIn('Connection prod is read-only in myflames', err)
-        self.assertIn('turn off Read-only in its settings', err)
-        [record] = self.records()
-        self.assertEqual((record['status'], record['outcome'], record['connection']['profile_name'],
-                          record['connection']['read_only']), ('refused', 'read_only', 'prod', True))
-        self.assertTrue(record['id'])
-
-    def test_cli_development_still_confirms_a_kill(self):
-        self.profile(type='development')
-        code, out, err = self.cli(KillScenario(), '--profile', 'prod', '--kill', '41',
-                                  stdin=FakeStdin('y\n', tty=False))
-        self.assertEqual(code, 2)
-        self.assertIn('Not sent: stdin is not a terminal', err)
-        self.assertIn('Connection prod is a Development connection. myflames asks only before risky writes, and '
-                      'this statement is one.', err)
-        scenario = KillScenario()
-        code, _, err = self.cli(scenario, '--profile', 'prod', '--kill', '41', stdin=FakeStdin('y\n'))
-        self.assertEqual((code, scenario.kills()), (0, [KILL_TAG + 'KILL CONNECTION 41']))
-        self.assertEqual(self.records()[0]['policy']['connection_type'], 'development')
-
-    def test_production_policy_line_is_shown_with_the_description(self):
-        _, _, err = self.cli(KillScenario(), '--kill', '41', stdin=FakeStdin('n\n'))
-        self.assertIn('  This is a Production connection, so myflames asks before every write.\n', err)
-
-    def test_nothing_is_sent_when_the_audit_record_cannot_be_written(self):
-        import sqlite3
-        from myflames.workspace_store import WorkspaceStore
-        scenario = KillScenario()
-        with mock.patch.object(WorkspaceStore, 'audit_insert', side_effect=sqlite3.OperationalError('disk I/O error')):
-            code, out, err = self.cli(scenario, '--kill', '41', '--yes')
-        self.assertEqual((code, out, scenario.kills()), (2, '', []))
-        self.assertIn('Could not write the audit record (disk I/O error), so nothing was sent.', err)
-
-    def test_kill_is_sent_with_binary_mode(self):
-        scenario = KillScenario()
-        self.cli(scenario, '--kill', '41', '--yes')
-        [flags] = [f for sql, f in scenario.conn.calls if KILL_TAG in sql]
-        self.assertEqual(flags, ['--comments', '--binary-mode'])
-
-    def test_a_timeout_or_lost_connection_on_the_kill_is_outcome_unknown(self):
-        for error in ('Query timed out after 12s: /*myflames:kill*/ KILL CONNECTION 41',
-                      'mysql client exited 1: ERROR 2013 (HY000): Lost connection to MySQL server during query'):
-            with self.subTest(error=error):
-                code, _, err = self.cli(KillScenario(kill=ConnectorError(error)), '--kill', '41', '--yes')
-                self.assertEqual(code, 2)
-                self.assertIn('The KILL may have reached the server, so its outcome is unknown', err)
-                record = self.records()[0]
-                self.assertEqual((record['status'], record['outcome'], record['outcome_unknown']),
-                                 ('unknown', 'timeout', True))
 
     def test_an_interrupt_after_the_kill_was_accepted_is_recorded_ok(self):
         scenario = KillScenario()
@@ -3341,25 +3036,6 @@ class TestKillAudit(LockCase):
         record = self.records()[0]
         self.assertEqual((record['status'], record['outcome']), ('ok', 'killed'))
         self.assertIn('interrupted before checking', record['message'])
-
-    def test_an_interrupt_while_the_kill_is_on_its_way_is_outcome_unknown(self):
-        scenario = KillScenario(kill=KeyboardInterrupt())
-        code, _, err = self.cli(scenario, '--kill', '41', '--yes')
-        self.assertEqual(code, 2)
-        self.assertIn('Cancelled. The KILL may already have reached the server', err)
-        record = self.records()[0]
-        self.assertEqual((record['status'], record['outcome']), ('unknown', 'interrupted'))
-
-    def test_a_development_profile_pointed_elsewhere_is_production(self):
-        self.profile(type='development')
-        self.cli(KillScenario(), '--profile', 'prod', '-h', '127.0.0.2', '-ppw', '--kill', '41',
-                 stdin=FakeStdin('n\n'))
-        record = self.records()[0]
-        self.assertEqual((record['status'], record['policy']['connection_type']), ('declined', 'production'))
-        saved = self.store().find_profile('prod')
-        scenario = KillScenario()
-        self.api(scenario, {'profile_id': saved['id'], 'host': '127.0.0.9', 'user': 'app', 'password': 'pw'})
-        self.assertEqual(self.records()[0]['policy']['connection_type'], 'production')
 
     def trail(self):
         from myflames import dbops
@@ -3390,6 +3066,65 @@ class TestKillAudit(LockCase):
         result, _ = self.api(scenario, {'host': '127.0.0.1', 'port': 3306, 'user': 'app'}, mode='query')
         self.assertEqual((result['status'], self.records()[0]['status'], self.records()[0]['operation']),
                          ('refused', 'refused', 'kill_query'))
+
+    def test_api_kill_is_recorded_pending_before_it_is_sent(self):
+        scenario = KillScenario()
+        seen = []
+        real = locks.kill_session
+
+        def spy(conn, *args, **kwargs):
+            original_run = conn.run
+
+            @evidence_options
+            def run(sql, extra_flags=None, timeout=None):
+                if KILL_TAG in sql:
+                    seen.append([(r['status'], r['outcome_unknown']) for r in self.records()])
+                return original_run(sql, extra_flags, timeout)
+            conn.run = run
+            try:
+                return real(conn, *args, **kwargs)
+            finally:
+                conn.run = original_run
+        with mock.patch.object(locks, 'kill_session', spy):
+            result, _ = self.api(scenario, {'host': '127.0.0.1', 'port': 3306, 'user': 'app', 'password': PASSWORD})
+        self.assertEqual(seen, [[('pending', True)]])
+        [record] = self.records()
+        self.assertEqual((record['status'], record['outcome'], record['operation']), ('ok', 'killed', 'kill'))
+        self.assertEqual(record['statements'], result['session_guard'] + [KILL_TAG + 'KILL CONNECTION 41'])
+        self.assertEqual(record['verified'], ['connection', 'server identity', 'user', 'host', 'not this session',
+                                              'server thread', 'transaction'])
+
+    def test_api_sends_nothing_when_the_audit_record_cannot_be_written(self):
+        import sqlite3
+        from myflames.workspace_store import WorkspaceStore
+        scenario = KillScenario()
+        with mock.patch.object(WorkspaceStore, 'audit_insert', side_effect=sqlite3.OperationalError('disk I/O error')), \
+                self.assertRaises(ValueError) as caught:
+            self.api(scenario, {'host': '127.0.0.1', 'port': 3306, 'user': 'app'})
+        self.assertIn('Could not write the audit record (disk I/O error), so nothing was sent.', str(caught.exception))
+        self.assertEqual(scenario.kills(), [])
+
+    def test_api_kill_is_sent_with_binary_mode(self):
+        scenario = KillScenario()
+        self.api(scenario, {'host': '127.0.0.1', 'port': 3306, 'user': 'app'})
+        [flags] = [f for sql, f in scenario.conn.calls if KILL_TAG in sql]
+        self.assertEqual(flags, ['--comments', '--binary-mode'])
+
+    def test_api_timeout_or_lost_connection_on_the_kill_is_outcome_unknown(self):
+        for error in ('Query timed out after 12s: /*myflames:kill*/ KILL CONNECTION 41',
+                      'mysql client exited 1: ERROR 2013 (HY000): Lost connection to MySQL server during query'):
+            with self.subTest(error=error):
+                with self.assertRaises(ValueError) as caught:
+                    self.api(KillScenario(kill=ConnectorError(error)), {'host': '127.0.0.1', 'port': 3306, 'user': 'app'})
+                self.assertIn('The KILL may have reached the server, so its outcome is unknown', str(caught.exception))
+                record = self.records()[0]
+                self.assertEqual((record['status'], record['outcome'], record['outcome_unknown']),
+                                 ('unknown', 'timeout', True))
+
+    def test_api_development_profile_pointed_elsewhere_is_production(self):
+        saved = self.profile(type='development')
+        self.api(KillScenario(), {'profile_id': saved['id'], 'host': '127.0.0.9', 'user': 'app', 'password': 'pw'})
+        self.assertEqual(self.records()[0]['policy']['connection_type'], 'production')
 
     def test_api_read_only_refuses_without_connecting(self):
         saved = self.profile(read_only=True)
@@ -3522,61 +3257,6 @@ class TestKillAudit(LockCase):
                     self.assertEqual(record['statements'], [KILL_TAG + 'KILL CONNECTION 41'])
                     self.assertNotIn(PASSWORD, json.dumps(result) + json.dumps(self.records()))
 
-    def test_cli_missing_server_identity_is_refused_and_audited_before_prompt(self):
-        scenario = KillScenario()
-        scenario.conn.responses = [(p, '' if p == 'SELECT @@server_uuid' else value)
-                                   for p, value in scenario.conn.responses]
-        stdin = mock.Mock()
-        stdin.readline.side_effect = AssertionError('must refuse before prompting')
-        code, out, err = self.cli(scenario, '--kill', '41', stdin=stdin)
-        self.assertEqual(code, 2)
-        self.assertIn('Could not read the server identity', err)
-        self.assertEqual(scenario.kills(), [])
-        self.assertEqual((self.records()[0]['status'], self.records()[0]['outcome']), ('refused', 'identity_unavailable'))
-
-    def test_cli_identity_projection_error_refuses_before_prompt_and_sends_nothing(self):
-        for engine in ('mysql', 'mariadb'):
-            with self.subTest(engine=engine):
-                scenario = KillScenario(ma_waits=[])
-                if engine == 'mariadb':
-                    scenario.conn.responses[0] = (VERSION_SQL, batch([['11.4.13-MariaDB', 1]]))
-                audit = self.trail()
-                audit.password = PASSWORD
-                scenario.conn.password = 'connection-secret'
-                original = scenario.conn.run
-
-                def fail_identity(sql, **kwargs):
-                    if "WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid'" in sql:
-                        raise ConnectorError('ERROR 1142 (42000) at line 1: SELECT denied for ' +
-                                             PASSWORD + ' connection-secret')
-                    return original(sql, **kwargs)
-
-                stdin = mock.Mock()
-                stdin.readline.side_effect = AssertionError('must refuse before prompting')
-                with mock.patch.object(scenario.conn, 'run', side_effect=fail_identity), \
-                        mock.patch.object(scenario.conn, 'run_write') as send:
-                    code, result = locks.kill_cli(scenario.conn, 41, stdin=stdin, audit=audit)
-                send.assert_not_called()
-                self.assertEqual((code, result['status'], result['outcome'], result['sent']),
-                                 (1, 'refused', 'identity_unavailable', []))
-                self.assertIsNone(result['statement'])
-                self.assertIn('Nothing was sent', result['message'])
-                self.assertIn('SELECT denied', result['message'])
-                self.assertEqual(self.records()[0]['outcome'], 'identity_unavailable')
-                visible = json.dumps(result) + json.dumps(self.records())
-                self.assertNotIn(PASSWORD, visible)
-                self.assertNotIn('connection-secret', visible)
-
-    def test_direct_cli_read_only_gate_precedes_all_reads(self):
-        from myflames import dbops
-        scenario = KillScenario()
-        audit = self.trail()
-        audit.safety = dbops.connection_safety(connection={'read_only': True})
-        code, result = locks.kill_cli(scenario.conn, 41, assume_yes=True, audit=audit)
-        self.assertEqual((code, result['status']), (1, 'refused'))
-        self.assertEqual(scenario.conn.calls, [])
-        self.assertEqual(self.records()[0]['outcome'], 'read_only')
-
     def test_direct_interrupt_and_timeout_complete_pending_audit_as_unknown(self):
         for error in (KeyboardInterrupt(), ConnectorError('Query timed out after 12s')):
             with self.subTest(error=type(error).__name__):
@@ -3590,42 +3270,6 @@ class TestKillAudit(LockCase):
                 self.assertEqual(record['status'], 'unknown')
                 self.assertTrue(record['finished_at'])
                 self.assertEqual(record['outcome'], 'interrupted' if isinstance(error, KeyboardInterrupt) else 'timeout')
-
-    def test_cli_pre_prompt_refusals_are_audited(self):
-        targets = [('gone', []), ('own', K_TARGET[:9] + [41]),
-                   ('system', K_TARGET[:2] + ['system user'] + K_TARGET[3:]),
-                   ('idle', K_TARGET), ('missing_host', K_TARGET[:3] + [None] + K_TARGET[4:])]
-        for label, target in targets:
-            with self.subTest(label=label):
-                scenario = KillScenario(target=target)
-                args = ['--kill', '41'] + (['--query'] if label == 'idle' else [])
-                stdin = mock.Mock()
-                stdin.isatty.return_value = True
-                stdin.readline.side_effect = AssertionError('refuse before prompting')
-                before = len(self.records())
-                code, _, _ = self.cli(scenario, *args, stdin=stdin)
-                self.assertEqual(code, 2)
-                self.assertEqual(scenario.kills(), [])
-                stdin.readline.assert_not_called()
-                self.assertEqual(len(self.records()), before + 1)
-                record = self.records()[0]
-                self.assertEqual(record['status'], 'refused')
-                self.assertTrue(record['finished_at'])
-
-    def test_cli_refuses_a_server_switch_during_confirmation(self):
-        scenario = KillScenario()
-        class SwitchOnConfirm(FakeStdin):
-            def readline(self):
-                scenario.conn.responses = [(p, batch([['aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'OFF', None]])
-                                           if p == 'SELECT @@server_uuid' else value)
-                                           for p, value in scenario.conn.responses]
-                return super(SwitchOnConfirm, self).readline()
-
-        code, out, err = self.cli(scenario, '--kill', '41', stdin=SwitchOnConfirm('yes\n'))
-        self.assertEqual(code, 2)
-        self.assertIn('server identity', err)
-        self.assertEqual(scenario.kills(), [])
-        self.assertEqual(self.records()[0]['outcome'], 'identity')
 
 
 
@@ -3801,22 +3445,6 @@ class TestTransactionVerification(unittest.TestCase):
                     self.assertIs(session['info_truncated'], expected)
                     result = locks.transaction_scope(session, {'age_s': 3, 'rows_modified': 1})
                     self.assertEqual(result, (None, None) if expected else ('multi', 'earlier_changes'))
-
-    def test_format_kill_strips_terminal_controls_but_keeps_layout(self):
-        after = {'present': True, 'command': 'Sleep', 'trx_checked': True, 'same_trx': True,
-                 'trx_started': '2026-11-13 10:00:00\x1b]52;c;ZXZpbA==\x07\u009b31m\u009d52;c;x\x07',
-                 'rows_locked': 1}
-        result = {'schema_version': 'kill-1.0', 'status': 'killed', 'after': after,
-                  'message': locks._kill_message('query', 41, {'trx': {}}, after)}
-        formatted = locks.format_kill(result)
-        self.assertIn('2026-11-13 10:00:00', formatted)
-        self.assertNotIn('\x1b', formatted)
-        self.assertNotIn('\x07', formatted)
-        self.assertNotIn('\u009b', formatted)
-        self.assertNotIn('\u009d', formatted)
-        result['message'] = 'start' + ''.join(chr(c) for c in range(32)) + \
-            ''.join(chr(c) for c in range(0x80, 0xa0)) + 'end'
-        self.assertEqual(locks.format_kill(result), 'start\t\nend\n')
 
     def test_scope_earlier_changes_table(self):
         multi = ('multi', 'earlier_changes')
