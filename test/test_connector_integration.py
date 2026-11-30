@@ -30,6 +30,7 @@ sys.path.insert(0, TEST_DIR)
 
 import _live_switches
 
+from myflames import live
 from myflames.connector import MySQLConnection, ConnectorError
 from myflames.collectors import (
     collect_schema,
@@ -316,17 +317,20 @@ class BaseLiveServerTest(unittest.TestCase):
             version = conn.server_version()
             self.assertTrue(version)
 
-            # 2. EXPLAIN ANALYZE returns something parse_explain can digest.
-            # We use parse_explain (instead of json.loads directly) because
-            # that's exactly the path the CLI takes in live mode — it tolerates
-            # MySQL ``EXPLAIN:`` prefixes, MariaDB ``ANALYZE`` column headers,
-            # and escaped newlines automatically.
+            # 2. Run analysis (the workspace capture job) returns a plan
+            # parse_explain can digest.
             sql = (
                 "SELECT u.country, COUNT(*) FROM users u "
                 "JOIN orders o ON o.user_id = u.id "
                 "WHERE u.status = 'active' GROUP BY u.country"
             )
-            raw = conn.explain_analyze(sql)
+            job = live.LiveJob({'connection': {
+                'host': '127.0.0.1', 'port': self.port, 'user': user, 'password': password,
+                'database': 'testdb', 'ssl_mode': 'DISABLED' if self.IS_MARIADB else 'REQUIRED'},
+                'query': sql, 'mode': 'analyze'})
+            job.run()
+            self.assertEqual(job.state, 'complete', job.error)
+            raw = job.result['raw']
             self.assertTrue(raw.strip(), "EXPLAIN ANALYZE returned empty output")
 
             # 3. Parser digests it and analyze_plan runs

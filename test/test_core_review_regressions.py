@@ -1,7 +1,7 @@
 """Regression coverage for live connection and range-advisor review findings."""
+import io
 import json
 import unittest
-import subprocess
 from unittest import mock
 
 from myflames.advisor import _rule_tmp_table_size_vs_materialize
@@ -79,21 +79,30 @@ class TestTemporaryTableEngineLimits(unittest.TestCase):
 
 
 class TestLiveExplainEscaping(unittest.TestCase):
-    def test_explain_preserves_json_escapes_with_raw_client_output(self):
+    def test_capture_preserves_json_escapes_with_raw_client_output(self):
+        from myflames import live
         plan = {'operation': 'Filter: (t.name = "a\\b")',
                 'condition': 't.name = "a\\b"', 'actual_last_row_ms': 1}
         raw = json.dumps(plan, indent=2)
         # mysql's default batch mode escapes every backslash, including
-        # JSON's own escapes. --raw must apply only to this one-column call.
+        # JSON's own escapes. The capture script must run the client with --raw.
         escaped = raw.replace('\\', '\\\\').replace('\n', '\\n')
-        def fake_run(argv, **kwargs):
-            stdout = raw if '--raw' in argv else escaped
-            return subprocess.CompletedProcess(argv, 0, stdout.encode(), b'')
-        with MySQLConnection(host='localhost', binary='/bin/mysql') as conn:
-            conn._is_mariadb_cache = False
-            # The connector runs the client through _run_bounded (Popen with output caps).
-            with mock.patch('myflames.connector._run_bounded', side_effect=fake_run):
-                result = parse_explain(conn.explain_analyze('SELECT * FROM t'))
+        marker = '__myflames_test'
+
+        def popen(argv, **kwargs):
+            proc = mock.MagicMock()
+            proc.stdin.write.side_effect = len
+            body = raw if '--raw' in argv else escaped
+            proc.stdout = io.BytesIO(('%s:plan\n%s\n' % (marker, body)).encode())
+            proc.stderr = io.BytesIO()
+            proc.poll.return_value = proc.returncode = proc.wait.return_value = 0
+            return proc
+        job = live.LiveJob({'connection': {'host': 'localhost'}, 'query': 'SELECT * FROM t', 'mode': 'analyze'})
+        with MySQLConnection(host='localhost', binary='/bin/mysql') as conn, \
+                mock.patch('myflames.live.subprocess.Popen', side_effect=popen), \
+                mock.patch('myflames.live.threading.Timer'):
+            output, _ = job._run_script(conn, 'SELECT 1;', marker)
+        result = parse_explain(live._sections(output, marker)['plan'])
         self.assertEqual(result['details']['condition'], plan['condition'])
 
 

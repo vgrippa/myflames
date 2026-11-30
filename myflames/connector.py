@@ -39,7 +39,7 @@ import tempfile
 import threading
 import time
 
-from .server_info import detect_flavor, product_identity, server_version_tuple
+from .server_info import detect_flavor, product_identity
 
 # Bound both pipes independently: stderr can be large even for a tiny result.
 MAX_STDOUT_BYTES = 64 * 1024 * 1024
@@ -1681,8 +1681,8 @@ class MySQLConnection:
         Note: ``--raw`` is deliberately NOT used. Without ``--raw`` the
         client escapes embedded newlines/tabs as ``\\n`` / ``\\t`` so each
         row stays on one physical line — which is what :meth:`query_rows`
-        expects. Callers that want raw bytes (like :meth:`explain_analyze`)
-        use :meth:`run` directly and unescape there if needed.
+        expects. Callers that want raw bytes (like the Run analysis capture
+        in live.py) pass ``--raw`` themselves.
 
         Pass an invocation-owned ``defaults_path`` when starting a client.
         Omitting it retains the legacy helper's close()-managed lifetime.
@@ -2080,55 +2080,6 @@ class MySQLConnection:
             from . import client_tools
             client_tools.remember_server(self._endpoint_key(), detect_flavor(ver, comment), ver)
         return self._is_mariadb_cache
-
-    def explain_analyze(self, sql):
-        """Run an EXPLAIN ANALYZE FORMAT=JSON against *sql* and return the
-        raw JSON text (already stripped of MySQL CLI decorations because we
-        use --batch --raw --skip-column-names).
-
-        - MySQL: prefixes ``SET explain_json_format_version=2`` on 8.3+
-          (where the variable was introduced), then runs ``EXPLAIN ANALYZE
-          FORMAT=JSON``.
-        - MariaDB: runs ``ANALYZE FORMAT=JSON``.
-
-        EXPLAIN ANALYZE runs the statement, so it runs inside the same
-        read-only transaction as capture (live.LiveJob.run): ``SET SESSION
-        TRANSACTION READ ONLY; START TRANSACTION READ ONLY; ...; ROLLBACK``.
-        The client stops at the first failing statement (no ``--force``), so
-        a failed wrapper never lets the query run outside the transaction; on
-        any error the session ends with the client and its transaction rolls
-        back. The newline before ``;`` ends a trailing ``--`` comment.
-        Callers validate *sql* first (``live.bind_query``: one SELECT, no
-        backslash commands or DELIMITER lines, every comment closed); it is
-        sent with ``-e`` and without ``--binary-mode``.
-        """
-        maria = self.is_mariadb()
-        version = self.server_version()
-        from .live import analyze_unsupported
-        refused = analyze_unsupported(version, maria)
-        if refused:
-            # MySQL before 8.3 refuses EXPLAIN ANALYZE FORMAT=JSON: send nothing.
-            raise ConnectorError(refused)
-        if maria:
-            stmt = "ANALYZE FORMAT=JSON " + sql
-            prefix = ""
-        else:
-            stmt = "EXPLAIN ANALYZE FORMAT=JSON " + sql
-            prefix = ("SET explain_json_format_version=2; "
-                      if server_version_tuple(version) >= (8, 3, 0) else "")
-        script = (prefix + "SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY; "
-                  + stmt + "\n;\nROLLBACK")
-        try:
-            return self.run(script, extra_flags=["--raw"])
-        except ConnectorError as exc:
-            from .live import client_error_text
-            message = client_error_text(str(exc), mode="analyze", version=version, maria=maria)
-            if message == str(exc):
-                raise
-            error = ConnectorError(message)
-            if hasattr(exc, "server_error_code"):
-                error.server_error_code = exc.server_error_code
-            raise error from None
 
 
 #: Module-level name for the batch-mode unescape, so modules that import it

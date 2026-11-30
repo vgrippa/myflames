@@ -8,7 +8,6 @@ gated on a MySQL version before 8.0 (or 8.0.16 / 8.0.18), and the MariaDB
 answers are covered by test_privileges, test_accounts and test_live.
 """
 import json
-import os
 import sys
 import unittest
 from pathlib import Path
@@ -18,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import _accounts_replay as replay  # noqa: E402
 
 from myflames import accounts as a, live, privileges as p  # noqa: E402
-from myflames.connector import ConnectorError, MySQLConnection  # noqa: E402
+from myflames.connector import ConnectorError  # noqa: E402
 from myflames.parser import flatten_nodes, parse_explain  # noqa: E402
 
 SERVER = 'mysql-5.7'
@@ -306,15 +305,6 @@ class Analyze57(unittest.TestCase):
         script.assert_not_called()
         self.assertEqual(job.state, 'failed')
         self.assertEqual(job.error, live.analyze_unsupported('5.7.44-log'))
-
-    def test_connector_sends_nothing(self):
-        conn = MySQLConnection('127.0.0.1', 3306, 'root', 'pw')
-        with mock.patch.object(conn, 'server_version', return_value='5.7.44-log'), \
-                mock.patch.object(conn, 'is_mariadb', return_value=False), \
-                mock.patch.object(conn, 'run') as run:
-            with self.assertRaisesRegex(ConnectorError, 'nothing was sent'):
-                conn.explain_analyze('SELECT 1')
-        run.assert_not_called()
 
 
 class EditorTransactionProbe57(unittest.TestCase):
