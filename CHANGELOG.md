@@ -21,6 +21,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Security fixes
 
+- Readyset: exporting cache definitions no longer shows the connection's password when a stray unbalanced quote earlier in a definition moved it out of its string; such a definition is hidden in the export.
 - Query editor history, saved queries and the Audit log now hide passwords in the shapes listed as known issues in 3.6.0: a value written right after its keyword (`IDENTIFIED BY'x'`), MariaDB `IDENTIFIED VIA ... OR ... USING` chains, a commented-out credential clause that itself contains a comment, a password separated from its keyword by a comment after an unmatched quote, and a credential literal cut off before its closing quote.
 - Local server hardening: a request length must be plain digits; a server action whose answer cannot be encoded now reports its outcome as unknown instead of refused; error lines in the backend's output carry no terminal control characters; the saved workspace session never keeps a passphrase or secret field; a malformed connection in a maintenance request is refused cleanly.
 - File pickers (Import CSV, the Slow log file source and the Files local browser) refuse myflames' own private folder, so its saved-password vault and workspace database can no longer be read through them. A chosen file that is replaced afterwards by a pipe or a link is refused at once instead of holding a request open.

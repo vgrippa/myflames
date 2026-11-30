@@ -1600,6 +1600,24 @@ class TestExplainAndExportCaches(ReadysetBase):
                     self.assertFalse(readyset._has_ctl_or_fmt(result["caches"][0]["statement"]))
                     self.assertEqual(conn.writes, [])
 
+    def test_export_hides_a_password_a_stray_quote_moved_into_code(self):
+        # B18: an unbalanced quote shifts the literal boundaries, so the
+        # password written as a literal lands in code, where identifiers
+        # equal to the password are kept by design; such a definition is hidden.
+        pw = 'S3cr3tPw'
+        text, changed = readyset._redact_export_sql(
+            "CREATE CACHE c FROM SELECT * FROM t WHERE b = 'x AND a = 'S3cr3tPw'", password=pw)
+        self.assertNotIn(pw, text)
+        self.assertTrue(changed)
+        # A password still inside a literal before the stray quote keeps the
+        # precise redaction; a stray quote without the password changes nothing.
+        text, _ = readyset._redact_export_sql(
+            "CREATE CACHE c FROM SELECT * FROM t WHERE a = 'S3cr3tPw' AND b = 'x", password=pw)
+        self.assertIn("'[redacted]'", text)
+        text, changed = readyset._redact_export_sql(
+            "CREATE CACHE c FROM SELECT * FROM t WHERE b = 'x AND c = 'y'", password=pw)
+        self.assertFalse(changed)
+
     def test_export_redacts_password_in_every_token_kind(self):
         # Bare words, identifiers and executable SQL tokens equal to the
         # password stay visible; string literals and comments containing it

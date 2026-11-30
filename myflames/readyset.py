@@ -1902,6 +1902,20 @@ def _has_uncovered_url_prefix(skipped, spans):
     return False
 
 
+def _password_outside_literals(sql, password, *scans):
+    """True when an occurrence of *password* in *sql* is not inside one string
+    token of every reading (a stray quote moved it into code)."""
+    start = sql.find(password)
+    while start >= 0:
+        end = start + len(password)
+        for scan in scans:
+            if not any(kind == "string" and left <= start and end <= right
+                       for kind, left, right in scan.get("tokens") or ()):
+                return True
+        start = sql.find(password, start + 1)
+    return False
+
+
 def _redact_export_sql(sql, password=None):
     """Redact credential syntax and password-bearing literals or comments.
 
@@ -1923,6 +1937,15 @@ def _redact_export_sql(sql, password=None):
     # _export_backslash_inert), so every second-reading pass reuses scan1.
     second_reading = has_backslash and not _export_backslash_inert(raw_sql)
     scan2 = dbops.lex_sql(raw_sql, backslash_escapes=False) if second_reading else scan1
+    # A stray unbalanced quote shifts every literal boundary after it, so a
+    # password written as a literal can land in code, where it is not
+    # scrubbed (identifiers may equal the password). With the password in the
+    # text and an unclosed quote in either reading, hide the definition (B18).
+    stray_quote = any(raw_sql[at[0]:at[0] + 1] in ("'", '"')
+                      for scan in (scan1, scan2) for at in scan.get("unclosed") or ())
+    if (password and password in raw_sql and stray_quote
+            and _password_outside_literals(raw_sql, password, scan1, scan2)):
+        return _EXPORT_AMBIGUOUS_COMMENT, True
 
     lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2,
                                             second_reading=second_reading)
