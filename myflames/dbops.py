@@ -5950,10 +5950,43 @@ def redact_value(value, password=None):
     return value
 
 
+#: The mysql and MariaDB clients print an error only as a line that begins
+#: ``ERROR n`` (client/mysql.cc put_info in both families), with an optional
+#: SQLSTATE in parentheses, an optional ``at line N`` (and its
+#: ``in file: 'name'`` tail) and a closing colon, all optional parts in this
+#: order. The myflames wrapper ("mysql client exited 1: ") may precede it.
+#: Accepted: the full client line at a line start; the SQLSTATE shape
+#: anywhere (an app prefix such as "The identity check could not run: " can
+#: precede the client's line, and a fake client's stderr can drop the colon,
+#: which _safe_error still classifies); the no-SQLSTATE colon shape anywhere
+#: (the same app prefix, built from a client's ``ERROR n:`` line); and the
+#: app's own ``(ERROR n)`` embed (variables.py safe messages). A bare
+#: ``ERROR n`` without any of these shapes, such as an error-shaped password
+#: inside echoed statement text, never becomes the recorded code.
+_ERROR_LINE = re.compile(
+    r"(?:^(?:(?:mysql client|mysqlsh) exited -?[0-9]+:[ \t]*)?"
+    r"ERROR[ \t]+([0-9]{3,5})(?:[ \t]+\([0-9A-Za-z]{5}\))?"
+    r"(?:[ \t]+at[ \t]+line[ \t]+[0-9]+(?:[ \t]+in[ \t]+file:[ \t]*'[^'\r\n]*')?)?[ \t]*:"
+    r"|\bERROR[ \t]+([0-9]{3,5})[ \t]+\([0-9A-Za-z]{5}\)"
+    r"(?:[ \t]+at[ \t]+line[ \t]+[0-9]+(?:[ \t]+in[ \t]+file:[ \t]*'[^'\r\n]*')?)?"
+    r"|\bERROR[ \t]+([0-9]{3,5})[ \t]*:"
+    r"|\bERROR[ \t]+([0-9]{3,5})\))",
+    re.M)
+
+
 def error_code(text):
-    """The server error number in a client error message, or None."""
-    m = re.search(r"\bERROR\s+(\d{3,5})\b", str(text or ""))
-    return int(m.group(1)) if m else None
+    """The server error number in a client error message, or None.
+
+    The client's own error line counts: ``ERROR 1064 (42000) at line 1: ...``,
+    ``ERROR 2002 (HY000): ...``, the same without a SQLSTATE (``ERROR 1045: ...``)
+    and MariaDB's ``at line N in file: 'name'`` variant, at a line start (also
+    behind the ``mysql client exited N:`` wrapper); the SQLSTATE shape and the
+    no-SQLSTATE colon shape also behind an app's one-line prefix; and the
+    app's own ``(ERROR n)`` embed. A bare password or statement text shaped
+    like an error (``IDENTIFIED BY 'ERROR 1045'``) is not one.
+    """
+    m = _ERROR_LINE.search(str(text or ""))
+    return int(next(g for g in m.groups() if g is not None)) if m else None
 
 
 #: The connection errors any read can meet (connection_error_text), in plain
@@ -6212,10 +6245,12 @@ class AuditTrail(object):
             return
         self.finished = True
         duration = (time.monotonic() - self.started) * 1000.0 if self.started is not None else None
-        # Only an error message can carry the server's echo of the failed
-        # statement; every other status's message is written by the app.
-        if status == "error" and message and any(redact(s, self.password) != s
-                                                 for s in self._attempt_statements):
+        # An error message can carry the server's echo of the failed
+        # statement, and an unknown outcome can be built from raw client text
+        # (fail() uses str(exc)) that may quote it the same way; every other
+        # status's message is written by the app.
+        if status in ("error", "unknown") and message and any(redact(s, self.password) != s
+                                                              for s in self._attempt_statements):
             message = _credential_message(message, error)
         try:
             complete(self.store, self.id, status, outcome=outcome, error=error, message=message,

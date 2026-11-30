@@ -4648,7 +4648,8 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   credential (redaction changed it), `AuditTrail.complete` and the Query
   editor store the error code prefix (matched only at the start of the
   message) and the fixed sentence `CREDENTIAL_MESSAGE_OMITTED` instead of the
-  server text for `error` records, in any
+  server text for `error` and `unknown` records (an unknown outcome can be
+  built from raw client text, which can quote the statement the same way), in any
   `lc_messages` language, because the echo can start at `BY`, `AS`,
   `REPLACE`, `=` or inside the value (known limits: a value glued to its
   keyword with no separator, such as `IDENTIFIED BY'x'`, stays visible,

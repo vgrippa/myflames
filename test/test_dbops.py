@@ -5718,6 +5718,54 @@ class TestRedaction(unittest.TestCase):
         self.assertEqual(dbops.error_code('mysql client exited 1: ERROR 1095 (HY000) at line 1: x'), 1095)
         self.assertIsNone(dbops.error_code('Lost connection'))
 
+    def test_error_code_reads_only_the_clients_own_error_line(self):
+        # The formats the mysql and MariaDB clients print (client/mysql.cc
+        # put_info in both families), also behind the myflames wrapper.
+        real = (
+            ("ERROR 1064 (42000) at line 1: You have an error in your SQL syntax", 1064),
+            ("ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/tmp/s' (2)", 2002),
+            ("ERROR 1045 (28000): Access denied for user 'u'@'localhost' (using password: YES)", 1045),
+            ("ERROR 2003: Cannot connect", 2003),
+            ("ERROR 1045: Access denied", 1045),
+            ("ERROR 1064 (42000) at line 3 in file: 'load.sql': near 'nope'", 1064),
+            ("mysql client exited 1: ERROR 1095 (HY000) at line 1: x", 1095),
+            ("mysql client exited 1: ERROR 1045 (28000): Access denied", 1045),
+            ("mysqlsh exited 1: ERROR 1045 (28000): Access denied", 1045),
+            ("Warning: something\nERROR 3707 (HY000) at line 2: Restart server failed", 3707),
+            ("ERROR 1862 (HY000): Your password has expired.", 1862),
+            ("The identity check could not run: ERROR 1045 (28000): Access denied for user "
+             "'u'@'h' (using password: YES). Review evidence did not come from one identified "
+             "server. Nothing was sent. Refresh and review again.", 1045),
+            ("Could not complete the sensitive variable change (ERROR 1045) ([redacted]). "
+             "Review the variable before retrying.", 1045),
+            ("The identity check could not run: ERROR 1045: Access denied for user "
+             "'u'@'h' (using password: YES). Review evidence did not come from one "
+             "identified server.", 1045),
+            # A fake client can drop the colon; the code is still classified,
+            # and the text itself is never echoed by the caller.
+            ("ERROR 1064 (42000) near 'x' AS 0x414243", 1064),
+        )
+        for text, expected in real:
+            with self.subTest(text=text):
+                self.assertEqual(dbops.error_code(text), expected)
+        # An error-shaped password or statement text without the client's
+        # shape is never a code: the real code wins, and without one there is
+        # none.
+        fake = (
+            ("mysql client exited 1: ERROR 1064 (42000) at line 1: near 'IDENTIFIED BY \"ERROR 1045\"'", 1064),
+            ("IDENTIFIED BY 'ERROR 1045'", None),
+            ("x ERROR 1045 y", None),
+            ("ERROR 1045", None),
+            ("ERROR: Access denied for user 'u'@'localhost'", None),
+            ("mysql client exited 1: no stderr", None),
+            ("Lost connection to MySQL server during query", None),
+            ("Query timed out after 30s: SHOW GLOBAL STATUS", None),
+            ("mysql client exited 1: ERROR " + "7" * 5000 + ": forged", None),
+        )
+        for text, expected in fake:
+            with self.subTest(text=text[:80]):
+                self.assertEqual(dbops.error_code(text), expected)
+
 
 class OverlappingSpansStayLinear(unittest.TestCase):
     # Bounds: about 0.2 to 0.9 s locally and up to 3.4 s on CI runners for the
@@ -5909,26 +5957,30 @@ class TestAudit(TempHome):
             self.assertEqual(self.store.path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(self.store.path.parent.stat().st_mode & 0o777, 0o700)
 
-    def test_only_error_messages_are_replaced_for_a_credential_attempt(self):
-        # E2: only an error message can carry the server's echo of the failed
-        # statement; ok, refused and unknown messages are written by the app
-        # and are stored as they are.
+    def test_only_client_text_messages_are_replaced_for_a_credential_attempt(self):
+        # E2: an error message can carry the server's echo of the failed
+        # statement and an unknown message can be built from raw client text
+        # (fail() uses str(exc)); both are replaced when a statement carried a
+        # credential. ok and refused messages are written by the app and are
+        # stored as they are.
         statement = "ALTER USER app IDENTIFIED BY 'audit-secret-echo'"
-        for status in ('ok', 'refused', 'unknown'):
+        for status in ('ok', 'refused'):
             with self.subTest(status=status):
                 trail = self.trail()
                 audit_id = trail.attempt([statement])
                 trail.complete(status, message='app-written %s note' % status)
                 record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
                 self.assertEqual(record['message'], 'app-written %s note' % status)
-        trail = self.trail()
-        audit_id = trail.attempt([statement])
-        trail.complete('error', outcome='error', error=1064,
-                       message="ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; "
-                               "... near 'audit-secret-echo' at line 1")
-        record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
-        self.assertEqual(record['message'],
-                         "ERROR 1064 (42000) at line 1: " + dbops.CREDENTIAL_MESSAGE_OMITTED)
+        echo = ("ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; "
+                "... near 'audit-secret-echo' at line 1")
+        for status in ('error', 'unknown'):
+            with self.subTest(status=status):
+                trail = self.trail()
+                audit_id = trail.attempt([statement])
+                trail.complete(status, outcome=status, error=1064, message=echo)
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                self.assertEqual(record['message'],
+                                 "ERROR 1064 (42000) at line 1: " + dbops.CREDENTIAL_MESSAGE_OMITTED)
         self.assertNotIn(b'audit-secret-echo', self.store.path.read_bytes())
 
     def test_error_shaped_password_in_the_echo_cannot_become_the_prefix(self):
@@ -6050,6 +6102,39 @@ class TestAudit(TempHome):
         trail.attempt(['KILL 5'])
         trail.fail(ValueError('ERROR 1045: Access denied'))
         self.assertEqual(self.store.audit_records()[0]['status'], 'error')
+
+    def test_12_unknown_outcome_keeps_no_secret_from_client_text(self):
+        # An interrupted attempt finishes as unknown with raw client text in
+        # its message; a credential statement's echo must be dropped, and URL
+        # or session passwords redacted, in the record and every export.
+        secrets = ("x9secret", "mysql://u:x9secret@h", "pw-not-stored")
+        text = ("mysql client exited 1: ERROR 2013 (HY000): Lost connection to MySQL server during "
+                "query near 'IDENTIFIED BY \"x9secret\"' mysql://u:x9secret@h pw-not-stored")
+        trail = self.trail()
+        audit_id = trail.attempt(["ALTER USER u IDENTIFIED BY 'x9secret'"])
+        trail.fail(ValueError(text))
+        record = next(r for r in self.store.audit_records() if r['id'] == audit_id)
+        self.assertEqual((record['status'], record['outcome'], record['error_code']),
+                         ('unknown', 'timeout', 2013))
+        self.assertEqual(record['message'], "ERROR 2013: " + dbops.CREDENTIAL_MESSAGE_OMITTED)
+        self.assertEqual(record['statements'], ["ALTER USER u IDENTIFIED BY '[redacted]'"])
+        # Without a credential in the statements, the client text stays and
+        # ordinary redaction removes the URL and the session password.
+        trail = self.trail()
+        audit_id = trail.attempt(['KILL 41'])
+        trail.fail(ValueError("mysql client exited 1: ERROR 2006 (HY000): gone away "
+                              "mysql://u:x9secret@h pw-not-stored"))
+        plain = next(r for r in self.store.audit_records() if r['id'] == audit_id)
+        self.assertEqual(plain['status'], 'unknown')
+        self.assertIn('ERROR 2006 (HY000): gone away', plain['message'])
+        self.assertNotIn('x9secret', plain['message'])
+        self.assertNotIn('pw-not-stored', plain['message'])
+        for name, exported in (("record", json.dumps(self.store.audit_records())),
+                               ("audit_report", json.dumps(dbops.audit_report(self.store))),
+                               ("export json", json.dumps(dbops.audit_export(self.store, "json"))),
+                               ("export csv", json.dumps(dbops.audit_export(self.store, "csv")))):
+            for secret in secrets:
+                self.assertNotIn(secret, exported, name)
 
     def test_15_unsent_outcomes_are_written_in_one_transaction(self):
         with mock.patch.object(WorkspaceStore, 'audit_complete', side_effect=AssertionError('second write')):

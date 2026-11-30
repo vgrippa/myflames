@@ -9,3 +9,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Bug fixes
 
 - Settings: the help text under a select (Clusters > Host commands, Workspace > Diagram wheel zoom speed) no longer sits flush against the select; it keeps the same small gap a field and its hint have everywhere else.
+
+### Security fixes
+
+- Audit log: the recorded error number comes only from the mysql or MariaDB client's own error line, so a password that looks like an error message cannot become the error number, and a record whose outcome is unknown no longer keeps the server's echo of a statement that holds a password.
