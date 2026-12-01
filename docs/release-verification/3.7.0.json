@@ -1,0 +1,457 @@
+{
+ "version": "3.7.0",
+ "items": [
+  {
+   "entry": "Database diagram imports and diagrams can now be up to 4 MiB",
+   "section": "Improvements",
+   "needs": [
+    "tests",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: test_schema_diagram (validate_diagram refuses past 4 MiB) and, in the browser run, schema-diagram.mjs (a 4 MiB + 1 byte import is refused with the 4 MiB message)."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  },
+  {
+   "entry": "Improves the start of large scripts in the Query editor",
+   "section": "Improvements",
+   "needs": [
+    "tests",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: test_editor_session (planning reuses one scanner cache for the big statement, conditional SQL flag without a rescan, mode-tracking shortcuts for plain DML, large-script lexer call budget) and test_dbops (classify reuses a caller-owned cache); the 15,000-row INSERT measured 0.69 s before and 0.19 s after at 6c6918ff (ledger B21)."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  },
+  {
+   "entry": "Improves Readyset cache exports of definitions that contain backslashes",
+   "section": "Improvements",
+   "needs": [
+    "tests",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: test_readyset (export redaction skips the inert second backslash reading; the inertness check is linear on long runs; export URL redaction scales linearly to 1 MB with backslash identifiers)."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "Redaction security gate: Claude security-reviewer (Fable, effort max) on 3f328de9..95bf9cd9 (PW5 and the clause-pass safety net), three-way differential over 1.07 million grid inputs, 600,000 random inputs and 15,120 Readyset export inputs: fail with F1 (PW5 regression, Medium), F2 (quadratic last pass, Medium), F3 and F4 (older leaks partly closed, Low). Fixed in 203981b4 with test/test_redact_gate_370.py (mutation-checked). Fable re-review of 203981b4: one new Medium (Finding A, quadratic value-end walk), fixed in 08c85840 and checked with the reviewer's probe and a mutation-checked test. Per the review stopping rule the remaining Low edges went to the owner and are listed under Known issues. The release-wide gate then covered the merged code.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "Known issues in the 3.7.0 notes: a value starting with punctuation glued to a value already cut; a string literal ending in a password keyword followed by a comment can lose its text up to the next quote; text after a string ending in identified by, using, replace, password= or PASSWORD( followed by something other than a space, comma, parenthesis or semicolon; the malformed-text cases carried from 3.5.2; three Readyset export shapes with stray backticks or quotes."
+     ]
+    },
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  },
+  {
+   "entry": "Fixed an issue where Query editor history, saved queries and restored editor tabs lost the text after a string that ends in a password word",
+   "section": "Bug fixes",
+   "needs": [
+    "tests",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: test_redact_clause_fallback, test_redact_gate_370 (mutation-checked: 23 subtests fail on the pre-fix code) and test_dbops."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "Redaction security gate: Claude security-reviewer (Fable, effort max) on 3f328de9..95bf9cd9 (PW5 and the clause-pass safety net), three-way differential over 1.07 million grid inputs, 600,000 random inputs and 15,120 Readyset export inputs: fail with F1 (PW5 regression, Medium), F2 (quadratic last pass, Medium), F3 and F4 (older leaks partly closed, Low). Fixed in 203981b4 with test/test_redact_gate_370.py (mutation-checked). Fable re-review of 203981b4: one new Medium (Finding A, quadratic value-end walk), fixed in 08c85840 and checked with the reviewer's probe and a mutation-checked test. Per the review stopping rule the remaining Low edges went to the owner and are listed under Known issues. The release-wide gate then covered the merged code.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "Known issues in the 3.7.0 notes: a value starting with punctuation glued to a value already cut; a string literal ending in a password keyword followed by a comment can lose its text up to the next quote; text after a string ending in identified by, using, replace, password= or PASSWORD( followed by something other than a space, comma, parenthesis or semicolon; the malformed-text cases carried from 3.5.2; three Readyset export shapes with stray backticks or quotes."
+     ]
+    },
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  },
+  {
+   "entry": "Fixed an issue where a clone through a Group connection was reported as stopped for lost group consent",
+   "section": "Bug fixes",
+   "needs": [
+    "tests",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: test_lifecycle test_clone_monitor_store_read_failure_is_retried_not_lost_consent and test_connection_groups test_strict_mode_reports_a_store_read_failure."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  },
+  {
+   "entry": "Fixed an issue where a database client that answered its version check slowly",
+   "section": "Bug fixes",
+   "needs": [
+    "tests",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: test_client_tools and test_lifecycle (a timed-out version probe tries once more with the longer limit, is never cached, and the report says the client did not answer --version) and test_connector (the client version is looked up only for an overlong option line, 3803bdaf)."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  },
+  {
+   "entry": "Fixed an issue where a variable change the server refuses with an error numbered 3000 or above",
+   "section": "Bug fixes",
+   "needs": [
+    "tests",
+    "live",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: test_variables (3630 maps to denied and 3615 to refused_by_server with a matching audit row; 2000 to 2999 client errors still raise with an unknown outcome) and test_accounts (a grouped account packet names the server error)."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "live": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "outcome": "pass",
+     "driver": "python3 -I local/rel370/st3-live/probe.py (throwaway HOME, vault backend): variables.plan_change and variables.apply_change with a real mysql client against the lab container rel370-st1l-my84, as a probe account holding SYSTEM_VARIABLES_ADMIN but not PERSIST_RO_VARIABLES_ADMIN (dropped afterwards). Log local/rel370/st3-live/probe-d435dbbb.log.",
+     "servers": [
+      "MySQL 8.4.13 (Docker, rel370-st1l-my84)"
+     ],
+     "tools": [
+      "mysql client on the Mac (the connector's client subprocess)"
+     ],
+     "checks": [
+      {
+       "action": "plan SET PERSIST_ONLY innodb_buffer_pool_instances = 2 without reading grants",
+       "outcome": "status ready, the exact statement, no problems"
+      },
+      {
+       "action": "apply the confirmed plan",
+       "outcome": "status denied: 'The server refused it for lack of privileges: ERROR 3630 (42000): Access denied; you need SYSTEM_VARIABLES_ADMIN and PERSIST_RO_VARIABLES_ADMIN privileges for this operation.'; sent exactly the reviewed statement; no exception"
+      }
+     ]
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "Statements trust-boundary audit SA3b: Claude security-reviewer (Fable, effort max) found ST3 (Medium): variable and account changes treated server errors 3000 and above as client errors. Fixed in 6b35ca94 with paired tests; the release-wide security gate then covered the fix. Engine facts checked by the release coordinator against mysql-server share/messages_to_clients.txt: 3630 is ER_PERSIST_ONLY_ACCESS_DENIED_ERROR (sql/set_var.cc, SET PERSIST_ONLY on a static variable without PERSIST_RO_VARIABLES_ADMIN), 3615 is ER_VAR_DOES_NOT_EXIST, 3976 is ER_WRONG_VALUE_FOR_VAR_PLUS_ACTIONABLE_PART.",
+     "verdict": "ship"
+    },
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  },
+  {
+   "entry": "Fixed an issue where messages still told you to run a myflames command",
+   "section": "Bug fixes",
+   "needs": [
+    "tests",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: test_dbops, test_digest, test_health and the live expected text (product messages name the place and control in the desktop app, not a myflames command)."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  },
+  {
+   "entry": "Fixed an issue where the help text under a select in Settings",
+   "section": "Bug fixes",
+   "needs": [
+    "tests",
+    "layout",
+    "reviews"
+   ],
+   "tests": [
+    {
+     "command": "./run-tests.sh (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 11217,
+     "skipped": 17,
+     "outcome": "pass",
+     "result": "Ran 11217 tests in 248.589s, OK (skipped=17), clean tree (log local/rel370/fullsuite-d435dbbb-rerun.log). A first run on the same commit, alongside the browser suites with four parallel jobs, had one failure: test_ui_backlog test_nonreading_clients_do_not_hold_workers ('the pool did not fill with the idle connections', a 5 s wait under load); the module passed 3 of 3 alone and this run is the clean re-run on a quiet machine. Paired tests for this entry in that run: none in Python; the browser run includes settings-page.mjs, which asserts at least 4 px between the Clusters > Host commands select and its hint."
+    },
+    {
+     "command": "node scripts/run_workspace_suites.mjs --retries 0 (builds the workspace from this commit, then every registered workspace browser suite)",
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "executed": 179,
+     "skipped": 0,
+     "outcome": "pass",
+     "result": "179 of 179 suites ran: 179 passed, 0 flaky, 0 failed, 0 timed out, retries 0, clean tree (receipt local/rel370/browser/receipt-d435dbbb.json)."
+    }
+   ],
+   "layout": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "view": "Settings > Clusters (Host commands select and its hint), the d435dbbb build served by a throwaway-HOME WorkspaceServer, captured by local/rel370/shots/settings-hint.mjs: gap 4 px under the select at every width and theme, no horizontal overflow, no page errors",
+     "looked_at": true,
+     "shots": [
+      {
+       "width": 1440,
+       "theme": "light",
+       "file": "local/rel370/shots/d435dbbb/settings-clusters-1440-light.png",
+       "sha256": "052f4dbd9fcdbf338db02c02c95868ddf244e07b072597debe23844916ee9c71"
+      },
+      {
+       "width": 1440,
+       "theme": "dark",
+       "file": "local/rel370/shots/d435dbbb/settings-clusters-1440-dark.png",
+       "sha256": "8a225868f6854abde7c69d24a718b147540fe6da9793271a656f29e351c08669"
+      },
+      {
+       "width": 720,
+       "theme": "light",
+       "file": "local/rel370/shots/d435dbbb/settings-clusters-720-light.png",
+       "sha256": "40834660f0c6457ad4d5fe2833c4e7a2879bbd7e4886d46a8d112b91f6f1f656"
+      },
+      {
+       "width": 720,
+       "theme": "dark",
+       "file": "local/rel370/shots/d435dbbb/settings-clusters-720-dark.png",
+       "sha256": "7decee0c0fa5a380f1c88ded63bb8c93ae4791b44f933acc85b2253cb6245f65"
+      }
+     ]
+    },
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "view": "Settings > Workspace (Diagram wheel zoom speed select and its hint), same capture: gap 4 px, no horizontal overflow, no page errors",
+     "looked_at": true,
+     "shots": [
+      {
+       "width": 1440,
+       "theme": "light",
+       "file": "local/rel370/shots/d435dbbb/settings-workspace-1440-light.png",
+       "sha256": "30a5a802316e5e0026c46b6e00dbc14c765aa77d797656075dd477533fbb91e6"
+      },
+      {
+       "width": 1440,
+       "theme": "dark",
+       "file": "local/rel370/shots/d435dbbb/settings-workspace-1440-dark.png",
+       "sha256": "5346bb340fe36d74c749a49591b80df3a22b58cea00bb796a4b70154fbe76783"
+      },
+      {
+       "width": 720,
+       "theme": "light",
+       "file": "local/rel370/shots/d435dbbb/settings-workspace-720-light.png",
+       "sha256": "543dee99e81b726a787dbcdede6b79d9346f2accc91b81005e0ecf1dd34f0dd0"
+      },
+      {
+       "width": 720,
+       "theme": "dark",
+       "file": "local/rel370/shots/d435dbbb/settings-workspace-720-dark.png",
+       "sha256": "668818c7fb0598da5a208e314f9e0df74553c9ee404a11f851999342bea660c6"
+      }
+     ]
+    }
+   ],
+   "reviews": [
+    {
+     "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
+     "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
+     "verdict": "ship-with-follow-ups",
+     "follow_ups": [
+      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
+      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
+      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+     ]
+    }
+   ]
+  }
+ ]
+}
