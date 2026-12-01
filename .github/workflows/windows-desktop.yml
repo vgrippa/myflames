@@ -45,6 +45,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
@@ -264,9 +266,17 @@ jobs:
               publisher_name = root.findtext("m:Properties/m:PublisherDisplayName", namespaces=ns)
               if publisher_name != "Vinicius Grippa":
                   raise SystemExit(f"PublisherDisplayName is {publisher_name!r}")
-              capabilities = [c.get("Name") for c in root.findall("m:Capabilities/rescap:Capability", ns)]
-              if "runFullTrust" not in capabilities:
-                  raise SystemExit(f"runFullTrust missing from {capabilities!r}")
+              # Exactly runFullTrust, one application and no extensions: a new
+              # capability, protocol or file association must be a reviewed change.
+              capabilities = [c.get("Name") for c in root.iter() if c.tag.endswith("}Capability")]
+              if capabilities != ["runFullTrust"]:
+                  raise SystemExit(f"Capabilities are {capabilities!r}, expected only runFullTrust")
+              applications = root.findall("m:Applications/m:Application", ns)
+              if len(applications) != 1 or [e for e in root.iter() if e.tag.endswith("}Extensions")]:
+                  raise SystemExit("Expected one application and no extensions in AppxManifest.xml")
+              packaged_assets = sorted(n[len("assets/"):] for n in entries if n.startswith("assets/"))
+              if packaged_assets != sorted(os.listdir(os.path.join("..", "build", "appx"))):
+                  raise SystemExit(f"Package assets {packaged_assets!r} differ from apps/desktop/build/appx")
               if "AppxSignature.p7x" in entries:
                   raise SystemExit("The Store package is signed; the Store signs it at certification instead")
               # The tiles must be ours: a missing one falls back to

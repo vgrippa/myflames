@@ -434,6 +434,11 @@ try {
   await page.screenshot({ path: path.join(shots, "update-install-dialog-store-light-1440.png") });
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
+  // Settings names the next step Details…, never Download…, for a Store copy.
+  await openSettings();
+  await page.waitForSelector(".settings-page .settings-update-status .update-check-download");
+  assert.equal(await page.$eval(".settings-page .settings-update-status .update-check-download", (e) => e.textContent.trim()), "Details…");
+  await closeSettings();
 
   // R1 (review C1). A refresh that fails when the dialog opens: the dialog
   // says why and offers Check again, never "up to date".

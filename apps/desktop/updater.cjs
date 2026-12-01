@@ -167,6 +167,15 @@ function trustedLocalAppData(value) {
   return value;
 }
 
+// Whether the machine-local folder, as resolved after it was created, is
+// local on Windows: a folder of its own (not the roaming fallback) whose real
+// path is drive-absolute. A junction to a UNC share resolves to \\server\...
+// and fails, so in-place updates stay off. macOS and Linux keep one root.
+function machineFolderLocal({ platform, machineDirectory, dataDirectory }) {
+  if (platform !== 'win32') return true;
+  return machineDirectory !== dataDirectory && !!trustedLocalAppData(machineDirectory);
+}
+
 function machineDataRoot({ platform, dataDirectory, localAppData, folder, customDataFolder = false }) {
   const local = trustedLocalAppData(localAppData);
   if (platform === 'win32' && !customDataFolder && local) return path.join(local, folder);
@@ -289,5 +298,5 @@ function launchWindowsInstaller(file, relaunch, run = spawn) {
   return child;
 }
 
-module.exports = { MANIFEST, FILE_NAME, isNewer, checkFolder, readManifest, verifyStaged, removeStale, purgeLegacy, machineDataRoot, trustedLocalAppData,
+module.exports = { MANIFEST, FILE_NAME, isNewer, checkFolder, readManifest, verifyStaged, removeStale, purgeLegacy, machineDataRoot, trustedLocalAppData, machineFolderLocal,
   unsupportedReason, isWorkspaceSender, serveOnce, prepareMac, windowsInstallerArgs, launchWindowsInstaller };

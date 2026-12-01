@@ -438,12 +438,16 @@ A copy installed from the Store differs from the NSIS install:
   updates are off, and Software update shows "The Microsoft Store installs
   updates for this copy of myflames." without **Download update** (the GitHub
   installer would add a second, separate copy).
-- Windows redirects the app's writes under `%APPDATA%` and `%LOCALAPPDATA%`
-  (the data folder, and the machine-local updates and tools folders) into the
-  package's private folder. A Store copy does not share saved connections with
-  an NSIS install, and uninstalling it removes that data. The app therefore
-  resolves each data folder's real path after creating it
-  (`createDataFolder` in `backend.cjs`): resolved before, the path pointed
+- A Store copy keeps its data in its own folder, `myflames-desktop-store`
+  (under `%APPDATA%` and, for updates, tools and runtime files,
+  `%LOCALAPPDATA%`), and Windows creates both in the package's private
+  `LocalCache`. It never opens an NSIS install's `myflames-desktop` folder:
+  Windows would change existing files there in place but put new ones (a
+  SQLite journal, the vault's temporary file) in the package folder. So a
+  Store copy does not share saved connections with an NSIS install, and
+  uninstalling it removes its data.
+- The app resolves each data folder's real path after creating it
+  (`createDataFolder` in `backend.cjs`). Resolved before, the path pointed
   outside the package folder and the backend's isolation check refused to
   start ("Desktop backend data must remain inside its isolated application
   directory", seen in the lab on 2026-12-01).
@@ -461,8 +465,21 @@ Get-AppxPackage ViniciusGrippa.myflames | Remove-AppxPackage
 
 Check that the backend starts, saved connections and bundled clients work, an
 SSH tunnel connects, a dump, restore and clone run and stop on quit, a
-downloaded tool runs, and Software update offers no download. Then upload the
-same `.appx` in Partner Center (Product > Packages), together with the store
-listing, a privacy policy URL, the age rating and a justification for the
-`runFullTrust` restricted capability, which every Electron app needs. Each
-submission needs a higher version than the last.
+downloaded tool runs, and Software update offers no download.
+
+The Store signs whatever is uploaded, so a release submits the package built
+for the release commit itself, never one from a pull request run or another
+commit:
+
+```sh
+python3 scripts/fetch_store_package.py <release commit, full SHA> local/store-<version>
+```
+
+It picks the successful push run of `Windows desktop` on master for that
+commit, downloads its `myflames-windows-x64-store` artifact into the new
+folder and checks the package against its `.sha256`, the identity above and
+the commit's version. Upload that `.appx` in Partner Center (Product >
+Packages), together with the store listing, a privacy policy URL that covers
+the app, the age rating and a justification for the `runFullTrust` restricted
+capability, which every Electron app needs. Each submission needs a higher
+version than the last.

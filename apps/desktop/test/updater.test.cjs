@@ -132,6 +132,16 @@ test('only a drive-absolute %LOCALAPPDATA% without .. is machine-local; anything
     assert.equal(updater.machineDataRoot({ platform: 'win32', dataDirectory: roaming, localAppData: value, folder: 'myflames-desktop' }), roaming);
   }
   assert.match(updater.unsupportedReason({ platform: 'win32', packaged: true, machineLocal: false }), /LOCALAPPDATA/);
+  // machineLocal comes from the machine folder as resolved after creation: a
+  // junction to a UNC share resolves to \\server\..., and the roaming
+  // fallback is never local.
+  const local = 'C:\\Users\\a\\AppData\\Local\\myflames-desktop';
+  assert.equal(updater.machineFolderLocal({ platform: 'win32', machineDirectory: local, dataDirectory: roaming }), true);
+  for (const resolved of ['\\\\server\\share\\myflames-desktop', '\\\\?\\UNC\\server\\share\\x', roaming, '',
+    'C:\\Users\\a\\..\\Public\\myflames-desktop']) {
+    assert.equal(updater.machineFolderLocal({ platform: 'win32', machineDirectory: resolved, dataDirectory: roaming }), false, resolved);
+  }
+  assert.equal(updater.machineFolderLocal({ platform: 'darwin', machineDirectory: '/x', dataDirectory: '/x' }), true);
   assert.equal(updater.unsupportedReason({ platform: 'win32', packaged: true, machineLocal: true }), null);
   // macOS ignores the flag.
   assert.equal(updater.unsupportedReason({ platform: 'darwin', packaged: true, inApplications: true, bundleWritable: true,

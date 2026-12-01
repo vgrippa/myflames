@@ -18,7 +18,13 @@ app.enableSandbox();
 // renderer can open a WebTransport session (the feature name comes from
 // Chromium's runtime_enabled_features.json5; security audit SA2).
 app.commandLine.appendSwitch('disable-blink-features', 'WebTransport');
-const dataFolderName = app.isPackaged ? 'myflames-desktop' : 'myflames-desktop-development';
+// Electron sets process.windowsStore only in a copy installed from an
+// AppX/MSIX package (the Microsoft Store). The Store updates that copy, and it
+// keeps its own data folder name, so it never opens an NSIS install's data:
+// Windows would change existing files there in place but put new ones (a
+// SQLite journal, the vault's temporary file) in the package's LocalCache.
+const windowsStore = process.platform === 'win32' && process.windowsStore === true;
+const dataFolderName = !app.isPackaged ? 'myflames-desktop-development' : windowsStore ? 'myflames-desktop-store' : 'myflames-desktop';
 const customDataFolder = !!process.env.MYFLAMES_DESKTOP_DATA;
 // createDataFolder returns the folder's real path: a Microsoft Store copy's
 // AppData folders really live in its package's LocalCache.
@@ -129,14 +135,11 @@ function bundleWritable() {
   try { fs.accessSync(bundle, fs.constants.W_OK); fs.accessSync(path.dirname(bundle), fs.constants.W_OK); return true; }
   catch { return false; }
 }
-// Electron sets process.windowsStore only in a copy installed from an
-// AppX/MSIX package (the Microsoft Store): the Store updates that copy.
-const windowsStore = process.platform === 'win32' && process.windowsStore === true;
 function updateSupport() {
   const reason = updater.unsupportedReason({ platform: process.platform, packaged: app.isPackaged,
     inApplications: process.platform === 'darwin' && app.isInApplicationsFolder(), bundleWritable: bundleWritable(),
     customDataFolder: !!process.env.MYFLAMES_DESKTOP_DATA,
-    machineLocal: process.platform !== 'win32' || !!updater.trustedLocalAppData(localAppData), windowsStore });
+    machineLocal: updater.machineFolderLocal({ platform: process.platform, machineDirectory, dataDirectory }), windowsStore });
   return { ok: true, supported: !reason, reason, ready: preparedUpdate ? preparedUpdate.version : null, store: windowsStore };
 }
 // Check the staged update again and give it to the platform installer. The

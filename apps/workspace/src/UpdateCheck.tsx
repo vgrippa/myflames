@@ -20,7 +20,9 @@ export function UpdateCheckStatus() {
   const stale = !!s.last && (!when || when.stale);
   const outcome = s.checking ? "checking" : s.ready ? "ready" : s.last?.outcome || (s.loaded ? "never" : s.loadFailed ? "unknown" : "loading");
   const available = !!s.ready || s.installing || (s.last?.outcome === "available" && !stale);
-  const next = s.ready ? "Restart to update…" : s.installing ? "Updating…" : s.support?.supported ? "Update…" : "Download…";
+  // A Microsoft Store copy is updated by the Store: the dialog explains it, with no download.
+  const next = s.ready ? "Restart to update…" : s.installing ? "Updating…" : s.support?.supported ? "Update…"
+    : s.support?.store ? "Details…" : "Download…";
   return (
     <>
       <span className="update-check" data-outcome={outcome} data-stale={stale || undefined} role="status" aria-live="polite">

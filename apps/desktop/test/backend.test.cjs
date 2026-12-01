@@ -415,6 +415,23 @@ test('a data folder Windows creates elsewhere (a Microsoft Store copy) is used b
     assert.throws(() => createDataFolder(path.join(directory, '.myflames'), directory), /separate from the command-line workspace/);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+test('createDataFolder refuses a folder that turns out to be the command-line workspace', () => {
+  // The second check runs on the folder's real path: a link swapped in at
+  // creation that points into ~/.myflames is refused, directly or nested.
+  const fs = require('node:fs'), os = require('node:os');
+  const { createDataFolder } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-swap-'));
+  try {
+    fs.mkdirSync(path.join(directory, '.myflames', 'inner'), { recursive: true });
+    fs.mkdirSync(path.join(directory, 'Roaming'));
+    for (const target of [path.join(directory, '.myflames'), path.join(directory, '.myflames', 'inner')]) {
+      const asked = path.join(directory, 'Roaming', 'myflames-desktop');
+      const swapping = { mkdirSync: () => { fs.symlinkSync(target, asked, 'junction'); } };
+      assert.throws(() => createDataFolder(asked, directory, swapping), /separate from the command-line workspace/);
+      fs.unlinkSync(asked);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
 test('main.cjs creates both data folders through createDataFolder', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
   assert.match(source, /const dataDirectory = createDataFolder\(/);
