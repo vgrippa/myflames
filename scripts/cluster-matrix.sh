@@ -145,17 +145,15 @@
 # ssl_mode PREFERRED, password remembered (vault backend), and, while
 # mf-proxysql runs, proxysql-admin (127.0.0.1:36032, user radmin, same
 # settings). profiles refuses a home that is, contains, or stores into your real
-# home or ~/.myflames, then smokes each one with
-# `myflames health --profile NAME --interval 1` (proxysql-admin: the read the
+# home or ~/.myflames, then smokes each one with the workspace's Health read
+# (/api/live/health -> health.health_report; proxysql-admin: the read the
 # workspace's ProxySQL place makes, /api/live/proxysql, since ProxySQL Admin
-# answers neither the server views nor `myflames sql`). An optional lab
+# answers neither the server views nor the Query editor). An optional lab
 # selection (positional LAB..., or MYFLAMES_LIVE_LABS_ONLY, which
 # scripts/live-tests.sh exports per lane; comma- or space-separated) restricts
 # the saved profiles and the smokes to those labs, and then any selected smoke
 # that does not complete with a pass fails the command; with no selection
 # every lab is saved and smoked as before.
-# Use them with:
-#   HOME=DIR MYFLAMES_SECRET_BACKEND=vault python3 -m myflames health --profile cluster-ic-1
 #
 # fixtures STATE writes one JSON file per node (name: CLUSTER-STATE-NODE[-ROLE].json)
 # with the raw outputs a cluster view needs: identity (@@version, @@version_comment),
@@ -1363,6 +1361,18 @@ proxysql_up() {
   px_traffic
 }
 
+# px_refresh: after Galera or InnoDB Cluster nodes came up again as new
+# containers under a running mf-proxysql (up, recover), ProxySQL kept them
+# offline until its own up step (B6): it may have lost a recreated network
+# and holds the old servers in runtime. Re-attach, reload the servers and wait
+# for the hostgroups; a running ProxySQL is otherwise left alone.
+px_refresh() {
+  is_up proxysql || return 0
+  px_attach
+  pxq "LOAD MYSQL SERVERS TO RUNTIME" > /dev/null || true
+  px_wait_hostgroups 60 || log "proxysql: the rebuilt nodes are still offline; run: $0 up proxysql"
+}
+
 proxysql_down() {
   docker rm -fv "$(cname proxysql)" > /dev/null 2>&1 && log "removed $(cname proxysql)" || true
   docker volume rm "$(volume proxysql)" > /dev/null 2>&1 || true
@@ -1534,8 +1544,10 @@ cmd_up() {
   done
   # shellcheck disable=SC2086
   if [ -n "$clusters" ]; then up_groups $clusters; fi
-  # ProxySQL fronts Galera and InnoDB Cluster, so it starts after them.
-  if [ -n "$proxy" ]; then up_groups proxysql; fi
+  # ProxySQL fronts Galera and InnoDB Cluster, so it starts after them; when
+  # it is already running and not selected, it picks up the rebuilt nodes.
+  if [ -n "$proxy" ]; then up_groups proxysql
+  else case " $clusters " in *" galera "*|*" ic "*) px_refresh ;; esac; fi
   cmd_status
   [ "$UP_FAILED" -eq 0 ] || { log "$UP_FAILED cluster(s) failed; the rest are usable."; return 1; }
 }
@@ -1659,7 +1671,8 @@ cmd_recover() {
       if [ -z "$peer" ]; then log "$c: no node is running; bringing the cluster up instead"; wsrep_up "$c"; return; fi
       [ "$c" = pxc ] && pxc_certs
       run_wsrep_node "$n" join
-      wait_ready "$n" 400 && wait_synced "$n" 400 || die "$n did not rejoin" ;;
+      wait_ready "$n" 400 && wait_synced "$n" 400 || die "$n did not rejoin"
+      [ "$c" = galera ] && px_refresh ;;
     ic)
       if [ "$n" = ic-router ]; then router_up; return; fi
       docker start "$(cname "$n")" > /dev/null
@@ -1673,7 +1686,8 @@ shell.connect(U(getenv("MF_PRIMARY")))
 dba.get_cluster().rejoin_instance(U(getenv("MF_TARGET")))
 PY
         wait_ic_online 300 || die "$n did not rejoin"
-      fi ;;
+      fi
+      px_refresh ;;
   esac
   log "$n recovered"
 }
@@ -1940,7 +1954,31 @@ selected_profile_rows() {   # the profile_rows of the selected labs
   done < <(profile_rows)
 }
 
-mf() { ( cd "$MYFLAMES_SRC" && HOME="$MYFLAMES_HOME" MYFLAMES_SECRET_BACKEND=vault python3 -m myflames "$@" ); }
+# Health smoke through the workspace endpoint (/api/live/health ->
+# health.health_report, myflames/ui.py): the read the removed
+# `myflames health` command ran. Writes the report JSON to "$2".
+health_smoke() {
+  ( cd "$MYFLAMES_SRC" && HOME="$MYFLAMES_HOME" MYFLAMES_SECRET_BACKEND=vault PYTHONPATH="$MYFLAMES_SRC" \
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+from myflames import ui
+from myflames.workspace_store import WorkspaceStore
+name, out = sys.argv[1:3]
+
+
+class Workspace(object):
+    store = WorkspaceStore()
+
+
+profile = [p for p in Workspace.store.list('profile') if p['name'] == name][0]
+connection = dict((k, profile.get(k)) for k in ('host', 'port', 'user', 'ssl_mode', 'ssl_ca', 'type', 'read_only'))
+connection['profile_id'] = profile['id']
+report = ui.api_response('/api/live/health', {'connection': connection, 'interval': 1}, Workspace())
+with open(out, 'w') as f:
+    json.dump(report, f, indent=1)
+PY
+  )
+}
 
 # physical_path PATH: PATH with symlinks, "." and ".." resolved by the kernel
 # (cd -P, pwd -P), also when it does not exist yet: the physical path of its
@@ -2157,7 +2195,7 @@ cmd_profiles() {
   selected_profile_rows | {
     while read -r p n port; do
       is_up "$n" || { echo "skipped (node down)" > "$STATE/smoke/$p.result"; continue; }
-      ( mf health --profile "$p" --interval 1 --json -q -o "$STATE/smoke/$p.json" > "$STATE/smoke/$p.out" 2>&1 \
+      ( health_smoke "$p" "$STATE/smoke/$p.json" > "$STATE/smoke/$p.out" 2>&1 \
           && echo pass > "$STATE/smoke/$p.result" || echo "fail ($(tail -1 "$STATE/smoke/$p.out"))" > "$STATE/smoke/$p.result" ) &
     done
     # ProxySQL Admin answers neither the server views nor the Query editor
@@ -2231,7 +2269,7 @@ EOF
   PX_MONITOR="$PROXYSQL_MONITOR_USER" \
   GALERA_OPTS="$(opt_line galera)" PXC_OPTS="$(opt_line pxc)" SSHD_ROWS="$sshd_rows" EXEC_ROWS="$exec_rows" \
   IMAGES="galera=$(wsrep_image galera) pxc=$(wsrep_image pxc) ic=$IC_IMAGE" python3 - <<'PY'
-import json, os
+import json, os, re
 images = dict(kv.split("=", 1) for kv in os.environ["IMAGES"].split())
 opts = {}
 for cluster, key in (("galera", "GALERA_OPTS"), ("pxc", "PXC_OPTS")):
@@ -2262,8 +2300,13 @@ for line in os.environ["ROWS"].splitlines():
     c = out["clusters"].setdefault(cluster, {"image": images[cluster], "cluster_name": names[cluster],
                                              "network": "mf-%s-net" % cluster, "nodes": []})
     if cluster in opts:
-        c["version"] = images[cluster].rsplit(":", 1)[-1]
+        c.setdefault("version", images[cluster].rsplit(":", 1)[-1])
         c["options"] = {k: v == "1" for k, v in opts[cluster].items()}
+        # The running servers are the truth: after a version swap the recorded
+        # image tag can lag behind (B4). Keep the tag's major.minor shape.
+        live = re.match(r"(\d+\.\d+)", version or "")
+        if live and not c.get("version_live"):
+            c["version"], c["version_live"] = live.group(1), True
     r = os.path.join(os.environ["STATEDIR"], "smoke", profile + ".result")
     entry = {"name": node, "container": container, "host": "127.0.0.1", "port": int(port), "profile": profile,
              "up": bool(version), "version": version or None,

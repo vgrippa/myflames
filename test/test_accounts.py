@@ -1,6 +1,5 @@
 """accounts.py: credential-free reads (live recordings), plans, guards and
 audited apply (fake connections; no server is ever written)."""
-import ast
 import copy
 from collections import deque
 import json
@@ -544,7 +543,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(dbops.classify(plan['statements'][0])['count'], 1)
         for name, host in [('x\0y', '%'), ('x', 'bad@host'), ('x', ' host'), ('x', '\n'), (' x', '%')]:
             with self.subTest(name=name, host=host), self.assertRaises(ValueError):
-                a.plan_lock(self.conn, name, host)
+                a.plan_change(self.conn, 'lock', name, host)
 
     def test_regression_random_password_replace_uses_literal_mode(self):
         # MySQL alone supports RANDOM PASSWORD ... REPLACE.
@@ -558,10 +557,10 @@ class AccountsTest(unittest.TestCase):
         self.assertNotIn(password, json.dumps(plan))
         self.assertIn("REPLACE '[redacted]'", plan['statements'][0])
         with self.assertRaisesRegex(ValueError, 'empty host'):
-            a.plan_lock(FakeConn('mariadb'), 'app', '')
+            a.plan_change(FakeConn('mariadb'), 'lock', 'app', '')
         for bad in ('', 'NONE', 'r '):
             with self.assertRaises(ValueError):
-                a.plan_create(FakeConn('mariadb', exists=False), bad, role=True)
+                a.plan_change(FakeConn('mariadb', exists=False), 'create', bad, role=True)
         self.assertEqual(a.parse_account("'app'@'10.0.%'"), ('app', '10.0.%'))
         self.assertEqual(a.parse_account('`a@b`@`h`'), ('a@b', 'h'))
         self.assertEqual(a.parse_account('app'), ('app', '%'))
@@ -618,7 +617,7 @@ class AccountsTest(unittest.TestCase):
                              [a.TAG + 'ALTER USER `app`@`%` WITH MAX_USER_CONNECTIONS 5 PASSWORD EXPIRE INTERVAL 30 DAY'])
         conn = FakeConn('mariadb')
         conn.version = '12.0.2-MariaDB'
-        drop = a.plan_drop(conn, 'app', '%')
+        drop = a.plan_change(conn, 'drop', 'app', '%')
         self.assertIn('1446', ' '.join(drop['warnings']))
 
     def test_grant_scopes(self):
@@ -1625,6 +1624,34 @@ class AccountsTest(unittest.TestCase):
                 self.assertNotIn("Nothing was sent", result['message'])
                 self.assertEqual(self.store.audit_records()[-1]['status'], 'unknown')
 
+    def test_grouped_packet_server_error_at_3000_and_up_names_the_error(self):
+        # ST3 variant: in a grouped packet only 2000 to 2999 are client
+        # errors; a server error of 3000 or above keeps the outcome unknown
+        # but the message names the server error, not "connection lost".
+        packet_failed = 'The packet failed before its completed statements could be identified'
+        cases = ((3630, packet_failed + ' (ERROR 3630).'),
+                 (3615, packet_failed + ' (ERROR 3615).'),
+                 (1396, packet_failed + ' (ERROR 1396).'),
+                 (2013, 'The client stopped before the outcome was known (connection lost).'))
+        for code, expected in cases:
+            with self.subTest(code=code):
+                self.conn = FakeConn()
+                plan = self.plan('password', password="pa\\'ss")
+
+                def failing(script, extra_flags=None, timeout=None):
+                    packets = guarded_packets(script)
+                    self.assertGreater(len(dbops.split_statements(packets[-1][1])), 1,
+                                       'the failing packet must be a group for guarded_group')
+                    error = ConnectorError('mysql client exited 1: ERROR %d (42000) at line %d: refused'
+                                           % (code, packets[-1][2]))
+                    raise acknowledged_error(error, script)
+                self.conn.run_stdin = failing
+                result = self.apply(plan)
+                self.assertEqual(result['status'], 'unknown', result)
+                self.assertEqual(result['sent'], [])
+                self.assertIn(expected, result['message'])
+                self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
+
     def test_probe_row_is_stripped_without_hiding_random_password_row(self):
         self.conn = FakeConn('mysql', name='admin', host='localhost')
         plan = self.plan('password', random_password=True, current_password="cur\\'$$")
@@ -1653,9 +1680,6 @@ class AccountsTest(unittest.TestCase):
                 a._run_stdin(conn, 'new-secret')
             self.assertNotIn('new-secret', str(cm.exception))
 
-    def test_python37_syntax(self):
-        for path in (Path(a.__file__), Path(__file__)):
-            ast.parse(path.read_text(encoding="utf-8"), **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
 
 
 

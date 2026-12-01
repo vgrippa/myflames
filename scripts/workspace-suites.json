@@ -955,6 +955,20 @@
       "timeout": 180,
       "reason": "Report table export checks bundled with esbuild in Node; no browser needed."
     },
+    "report-teach-abuse.mjs": {
+      "kind": "suite",
+      "script": "test:report-teach-abuse",
+      "timeout": 180,
+      "safety": "Opens exported report files as file:// in headless Chrome and asserts injected markup gains no attribute on the report document (line 106) and adds no element to the lesson frame; the suite opens no sockets itself.",
+      "reason": "Abuse suite for SA2-1: a plan whose table name and alias hold \"</script><img src=x onerror=...>\" renders reports locally (spawns PYTHON), opens them as file:// and clicks every operator plus Learn This Operator on a fresh page each."
+    },
+    "safe-frames.mjs": {
+      "kind": "suite",
+      "script": "test:safe-frames",
+      "timeout": 180,
+      "safety": "Every external URL points at a reserved .invalid host and is aborted by request interception before any DNS or socket use; the suite opens no server and no listening socket.",
+      "reason": "Abuse suite for the SA2 print/preview frame hardening: a script and an onerror handler in printable report content never run in the sandboxed print frame while print() and afterprint still work, and safePreview keeps external image fetches and form submissions blocked when the previewed page has no <head> or only a <header> element."
+    },
     "report.mjs": {
       "kind": "suite",
       "script": "test:report",

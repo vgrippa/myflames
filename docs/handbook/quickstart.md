@@ -6,13 +6,13 @@ myflames is a desktop performance workspace for MySQL, MariaDB, Percona Server f
 
 ### macOS, Apple Silicon
 
-Download `myflames-3.6.0-macos-arm64.dmg` from [official downloads](https://github.com/vgrippa/myflames/releases/latest), open it, and drag `myflames.app` to Applications. Open `myflames.app` from Applications; it is signed with a Developer ID and notarized by Apple.
+Download `myflames-3.7.0-macos-arm64.dmg` from [official downloads](https://github.com/vgrippa/myflames/releases/latest), open it, and drag `myflames.app` to Applications. Open `myflames.app` from Applications; it is signed with a Developer ID and notarized by Apple.
 
 A macOS Intel binary is not advertised in this release. Application data lives under `~/Library/Application Support/myflames-desktop`.
 
 ### Windows x64, preview
 
-Download `myflames-3.6.0-windows-x64-setup.exe` from [official downloads](https://github.com/vgrippa/myflames/releases/latest) and run it. The installer is not code signed yet, so when Windows SmartScreen shows "Windows protected your PC", choose **More info**, then **Run anyway**. It installs for the current user without an administrator prompt and keeps its data in `%APPDATA%\myflames-desktop`.
+Download `myflames-3.7.0-windows-x64-setup.exe` from [official downloads](https://github.com/vgrippa/myflames/releases/latest) and run it. The installer is not code signed yet, so when Windows SmartScreen shows "Windows protected your PC", choose **More info**, then **Run anyway**. It installs for the current user without an administrator prompt and keeps its data in `%APPDATA%\myflames-desktop`.
 
 The Windows build is a preview tested on Windows 11 x64. SSH tunnels stop with the app, while an in-flight query or a running dump, restore or clone job can keep running on the server after an app crash until it finishes. Read [Server diagnostics & operations](server.md) and the [desktop reference](../DESKTOP.md) before running maintenance jobs on Windows.
 
@@ -34,7 +34,7 @@ On **Home** in **Connections**, choose **Add connection** (or open the **Connect
 
 1. Enter **Host**, **Port**, **User**, **Password** and an optional **Default database** (pasting a `host:port` value or `mysql://` URL into **Host** fills the matching fields).
 2. Choose a connection **Type**: **Production** (the default, which asks before every change) or **Development** (which asks before risky changes). Turn on **Read-only** to refuse every change on this connection.
-3. Expand **TLS settings** to set **TLS mode** (`PREFERRED`, `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY` or `DISABLED`) and an optional **CA file path**. Expand **Connect through SSH** when the database is reached through an SSH host; myflames uses your system `ssh`, `~/.ssh/config` aliases, keys and agent.
+3. Expand **TLS settings** to set **TLS mode** (`PREFERRED`, `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY` or `DISABLED`) and an optional **CA file path**. Only `VERIFY_CA` and `VERIFY_IDENTITY` check the server, so only they protect the password from an active network attacker; `PREFERRED` and `REQUIRED` encrypt the connection without checking who answers. Expand **Connect through SSH** when the database is reached through an SSH host; myflames uses your system `ssh`, `~/.ssh/config` aliases, keys and agent.
 4. Set an optional **Group** name (up to 80 characters) when this server belongs to a replication pair, cluster, ProxySQL tier or Readyset tier that you want topology views to read together. myflames never logs in to a saved connection outside the **Group** of the connection in use (see [Connection policies & write safety](safety.md)).
 5. Choose **Test connection** to verify connectivity and load the database list, then choose **Save connection** (which asks **Also save the password?**: **Save with password** stores it encrypted on this computer, and **Settings only** saves the connection without a password) or **Use without saving**.
 

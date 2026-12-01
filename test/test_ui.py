@@ -192,7 +192,7 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
         return thread
 
     def test_handler_socket_has_timeout(self):
-        self.assertEqual(WorkspaceHandler.timeout, 30)
+        self.assertEqual(WorkspaceHandler.timeout, 5)
         request = mock.Mock()
         # BaseHTTPRequestHandler's inherited setup applies the class timeout.
         handler = object.__new__(WorkspaceHandler)
@@ -230,7 +230,7 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
         handler = object.__new__(WorkspaceHandler)
         handler.connection = mock.Mock()
         def headers():
-            self.assertEqual(handler._header_deadline, 130)
+            self.assertEqual(handler._header_deadline, 100 + WorkspaceHandler.timeout)
             with mock.patch.object(BaseHTTPRequestHandler, 'parse_request', return_value=True):
                 self.assertTrue(handler.parse_request())
             self.assertIsNone(handler._header_deadline)
@@ -238,7 +238,8 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
                 mock.patch.object(BaseHTTPRequestHandler, 'handle_one_request', side_effect=headers):
             handler.handle_one_request()
             handler.handle_one_request()
-        self.assertEqual(handler.connection.settimeout.call_args_list, [mock.call(30), mock.call(30)])
+        self.assertEqual(handler.connection.settimeout.call_args_list,
+                         [mock.call(WorkspaceHandler.timeout), mock.call(WorkspaceHandler.timeout)])
 
     def test_admission_is_bounded_and_rejected_sockets_are_closed(self):
         from http.server import ThreadingHTTPServer
@@ -1315,10 +1316,10 @@ class TestWorkspaceHTTP(unittest.TestCase):
         from myflames import ui
         secret = 'hunter2-Pa55'
         cases = (
-            ('/api/live/sessions', 'Could not read this from the server. Try Refresh or the CLI.'),
-            ('/api/live/replication', 'Could not read this from the server. Try Refresh or the CLI.'),
-            ('/api/analyze', 'Could not render this plan. Try another view or the CLI.'),
-            ('/api/profiles/list', 'Could not complete the request. Try again or use the CLI.'),
+            ('/api/live/sessions', 'Could not read this from the server. Try Refresh.'),
+            ('/api/live/replication', 'Could not read this from the server. Try Refresh.'),
+            ('/api/analyze', 'Could not render this plan. Try another view.'),
+            ('/api/profiles/list', 'Could not complete the request. Try again.'),
         )
         for path, message in cases:
             with self.subTest(path=path):
@@ -1477,6 +1478,19 @@ class TestWorkspaceHTTP(unittest.TestCase):
         self.assertIsNotNone(match, 'the page has a myflames-version meta tag')
         self.assertEqual(match.group(1), __version__)
         self.assertRegex(match.group(1), r'^\d+\.\d+')
+
+    @mock.patch('myflames.ui.ASSET_DIR', TEST_DIR / 'fixtures' / 'workspace')
+    def test_index_sends_minimal_content_security_policy(self):
+        from myflames.ui import CONTENT_SECURITY_POLICY
+        self.assertEqual(CONTENT_SECURITY_POLICY,
+                         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        status, body, headers = self.request('GET', '/')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['Content-Security-Policy'], CONTENT_SECURITY_POLICY)
+        # The policy is only for HTML pages; API and asset answers stay unchanged.
+        status, body, headers = self.request('GET', '/assets/missing.js')
+        self.assertEqual(status, 404)
+        self.assertIsNone(headers.get('Content-Security-Policy'))
 
     def test_missing_index_returns_plain_503_with_build_command_and_security_headers(self):
         with tempfile.TemporaryDirectory() as missing, mock.patch('myflames.ui.ASSET_DIR', Path(missing)):

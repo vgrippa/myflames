@@ -4,14 +4,13 @@ Covers:
 1. Shared inventory membership, prefilter/anchor/full-regex equivalence and near-misses.
 2. extensions.py using dbops.sensitive(name) with no local secret list.
 3. Every variable-displaying and SQL-persisting surface (Parameters parameters-1.0,
-   single-variable variable-1.0 read and plan, parameter snapshots, parameter compare
-   and CLI/text exports, topology compare/rolling refusal, Extensions report,
-   editor history, saved queries, session restore, audit log and audit JSON/CSV/text exports).
+   single-variable variable-1.0 read and plan, parameter snapshots, parameter
+   compare API and group compare, topology compare/rolling refusal, Extensions
+   report, editor history, saved queries, session restore, audit log and audit
+   JSON/CSV exports).
 4. Abuse cases (50 KB values, values with redaction markers/quotes/newlines,
    double assignments, and mentions inside comments/strings).
 """
-import contextlib
-import io
 import json
 import os
 from pathlib import Path
@@ -33,9 +32,7 @@ from _reviewed_replay import (  # noqa: E402
     evidence_options,
 )
 from myflames import (  # noqa: E402
-    cli,
     compare_api,
-    compare_cli,
     config_review,
     dbops,
     editor_session,
@@ -45,8 +42,6 @@ from myflames import (  # noqa: E402
     topology_change,
     ui,
     variables,
-    workspace_cli,
-    workspace_store,
 )
 from myflames.perf_common import Reader, Server  # noqa: E402
 from myflames.workspace_store import WorkspaceStore  # noqa: E402
@@ -507,14 +502,13 @@ class TestAllSurfacesRedactJwtSecret(TempHomeTestCase):
         self.assertEqual(read['persisted']['value'], dbops.REDACTED)
         self.assertNotIn(JWT_SECRET, json.dumps(read))
 
-        # Planning a change never leaks the old secret in before, variable, undo, or describe_plan.
+        # Planning a change never leaks the old secret in before, variable or undo.
         plan = variables.build_plan(read, 'new-rotated-value', 'global')
         self.assertEqual(plan['status'], 'ready')
         self.assertEqual(plan['before']['global'], dbops.REDACTED)
         self.assertEqual(plan['before']['persisted'], dbops.REDACTED)
         self.assertEqual(plan['undo'], [])
         self.assertNotIn(JWT_SECRET, json.dumps(plan))
-        self.assertNotIn(JWT_SECRET, '\n'.join(variables.describe_plan(plan)))
 
         # Non-secret VillageSQL variable stays readable.
         pub_info = {
@@ -614,37 +608,6 @@ class TestAllSurfacesRedactJwtSecret(TempHomeTestCase):
         self.assertEqual(same_row['status'], 'not_compared')
         self.assertNotIn(JWT_SECRET, json.dumps(same_cmp))
 
-        # Text export via compare_cli.format_compare and real CLI snapshot/compare commands.
-        text_export = compare_cli.format_compare(api_cmp, show_all=True)
-        self.assertNotIn(JWT_SECRET, text_export)
-        self.assertNotIn('second-different-jwt-secret', text_export)
-        self.assertIn('vsql_rest.jwt_secret', text_export)
-        self.assertIn(dbops.REDACTED, text_export)
-
-        # CLI compare exits 0 when an explicit inventory secret is the only not_compared row.
-        def run_cli(argv):
-            out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(sys, 'argv', ['myflames'] + argv), \
-                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                try:
-                    cli.main()
-                    code = 0
-                except SystemExit as exc:
-                    code = exc.code or 0
-            return code, out.getvalue(), err.getvalue()
-
-        code, out, err = run_cli(['config', 'snapshot', 'show', saved_a['id']])
-        self.assertEqual(code, 0, err)
-        self.assertNotIn(JWT_SECRET, out + err)
-        self.assertIn(dbops.REDACTED, out)
-
-        code, out, err = run_cli(['config', 'compare', 'snapshot:' + saved_a['id'],
-                                  'snapshot:' + saved_b['id'], '--all'])
-        self.assertEqual(code, 0, (out, err))
-        self.assertNotIn(JWT_SECRET, out + err)
-        self.assertNotIn('second-different-jwt-secret', out + err)
-        self.assertIn(dbops.REDACTED, out)
-
         # Group comparison (compare_many) and rolling variable change refusal.
         group_rows = {r['name']: r for r in param_compare.compare_many({'a': raw_a, 'b': raw_b})}
         self.assertEqual(group_rows['vsql_rest.jwt_secret']['status'], 'missing')
@@ -728,15 +691,11 @@ class TestAllSurfacesRedactJwtSecret(TempHomeTestCase):
         }, self.workspace)
         self.assertEqual(result['status'], 'refused')
 
-        # Check raw SQLite file, audit_report, JSON export, CSV export, and CLI text output.
+        # Check raw SQLite file, audit_report, JSON export and CSV export.
         report = dbops.audit_report(self.store)
         self.assertEqual(len(report['records']), 2)
         export_json = dbops.audit_export(self.store, fmt='json')['content']
         export_csv = dbops.audit_export(self.store, fmt='csv')['content']
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            workspace_cli.cmd_audit(['list'])
-        cli_text = out.getvalue()
 
         raw_bytes = self.store.path.read_bytes()
         for secret in (JWT_SECRET, new_secret, new_secret.encode('utf-8').hex(),
@@ -744,10 +703,9 @@ class TestAllSurfacesRedactJwtSecret(TempHomeTestCase):
             self.assertNotIn(secret.encode('utf-8'), raw_bytes)
             for surface_name, text in (('audit_report', json.dumps(report)),
                                        ('audit_json', export_json),
-                                       ('audit_csv', export_csv),
-                                       ('audit_cli_text', cli_text)):
+                                       ('audit_csv', export_csv)):
                 self.assertNotIn(secret, text, (surface_name, secret))
-        for text in (export_json, export_csv, cli_text):
+        for text in (export_json, export_csv):
             self.assertIn(dbops.REDACTED, text)
 
 

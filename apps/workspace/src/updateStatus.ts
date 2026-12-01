@@ -32,7 +32,9 @@ const reloadUpdateDialog = (attempt: number): ReturnType<typeof loadUpdateDialog
 export const UpdateDialogView = lazyComponent(loadUpdateDialog, reloadUpdateDialog);
 
 /** What the desktop app answers about updating this copy in place. */
-export type DesktopUpdateSupport = { ok: boolean; supported: boolean; reason: string | null; ready: string | null };
+/** store: this copy came from the Microsoft Store, which updates it; the
+ * GitHub installer would add a second copy, so Download update is not offered. */
+export type DesktopUpdateSupport = { ok: boolean; supported: boolean; reason: string | null; ready: string | null; store?: boolean };
 type DesktopUpdateResult = { ok: boolean; reason?: string; version?: string };
 type DesktopUpdateBridge = {
   support(): Promise<DesktopUpdateSupport>;

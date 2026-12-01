@@ -1,5 +1,5 @@
 """Paired tests for lifecycle MySQL Shell Python-mode validation, error parsing,
-redaction, CRLF stderr handling, and CLI/handbook Python forms.
+redaction, CRLF stderr handling, and handbook Python forms.
 
 All child processes and files stay inside TemporaryDirectory; no live database
 server, real user ~/.myflames, or keychain is touched.
@@ -22,7 +22,7 @@ from unittest import mock
 from _client_tools_fixture import private_client_dir
 from test_lifecycle import CONNECTION, ReplayConnection, server_variables
 
-from myflames import client_tools, cluster_shell, connector, lifecycle as lc, lifecycle_cli
+from myflames import client_tools, cluster_shell, connector, lifecycle as lc
 
 
 class LoneSurrogateRefusalTests(unittest.TestCase):
@@ -431,18 +431,10 @@ class ToolErrorRedactionAndTracebackTests(unittest.TestCase):
                          'ERROR: denied for [redacted]')
 
 
-class ShellPythonDocsAndHelpTests(unittest.TestCase):
-    """CLI help and handbook use Python-mode MySQL Shell forms."""
+class ShellPythonDocsTests(unittest.TestCase):
+    """The handbook uses Python-mode MySQL Shell forms."""
 
-    def test_cli_help_and_handbook_use_python_shell_forms(self):
-        out = io.StringIO()
-        with mock.patch('sys.stdout', out), self.assertRaises(SystemExit) as caught:
-            lifecycle_cli.cmd_upgrade_check(['--help'])
-        self.assertEqual(caught.exception.code, 0)
-        help_text = out.getvalue()
-        self.assertIn('util.check_for_server_upgrade', help_text)
-        self.assertNotIn('util.checkForServerUpgrade', help_text)
-
+    def test_handbook_uses_python_shell_forms(self):
         handbook = (Path(__file__).resolve().parent.parent / 'docs' / 'handbook' / 'server.md').read_text(
             encoding='utf-8')
         self.assertIn('util.check_for_server_upgrade()', handbook)
@@ -891,7 +883,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
                 self.assertEqual(exc.server_error_code, expected_code)
                 self.assertEqual(snapshot['state'], 'failed')
                 self.assertEqual(snapshot['result']['failure_category'], 'operation')
-                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
 
     def test_earlier_error_1045_line_ignored_after_marker(self):
         cases = (
@@ -916,7 +907,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
                 self.assertTrue(exc.marker_seen)
                 self.assertIsNone(exc.server_error_code)
                 self.assertEqual(snapshot['result']['failure_category'], 'operation')
-                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
 
     def test_status_codes_1227_and_1317_after_marker_keep_status_and_operation_category(self):
         for code, expected_status in ((1227, 'denied'), (1317, 'interrupted')):
@@ -929,7 +919,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
                 self.assertEqual(exc.server_error_code, code)
                 self.assertEqual(snapshot['result']['status'], expected_status)
                 self.assertEqual(snapshot['result']['failure_category'], 'operation')
-                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
 
     def test_nothing_listening_before_marker_gives_connection_and_cli_exit_2(self):
         # Fake-tool unit check (no marker emitted -> connection).
@@ -940,7 +929,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
         self.assertFalse(exc.marker_seen)
         self.assertEqual(exc.server_error_code, 2003)
         self.assertEqual(snapshot['result']['failure_category'], 'connection')
-        self.assertEqual(lifecycle_cli._exit_code(snapshot), 2)
 
         # Real mysqlsh offline against an unbound ephemeral localhost port.
         tool = _discover_local_mysqlsh()
@@ -959,7 +947,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
         real_snapshot = job.run()
         self.assertEqual(real_snapshot['state'], 'failed')
         self.assertEqual(real_snapshot['result']['failure_category'], 'connection')
-        self.assertEqual(lifecycle_cli._exit_code(real_snapshot), 2)
 
 
 class LinearStdinLocationTrimmingTests(unittest.TestCase):

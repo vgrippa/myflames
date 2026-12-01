@@ -1,13 +1,13 @@
 """InnoDB: SHOW ENGINE INNODB STATUS, parsed and explained, never shown raw.
 
-:func:`innodb_report` returns the ``innodb-1.0`` envelope shared by
-``myflames innodb`` and the workspace's Server > InnoDB view. The text the
+:func:`innodb_report` returns the ``innodb-1.0`` envelope behind
+the workspace's Server > InnoDB view. The text the
 server prints is split into its sections (:func:`parse_status`, pure, needs no
 server); each section becomes structured numbers (``data``), a few key rows
 (``items``) with an ok / watch / problem status and the rule of thumb behind
 it, a one-line plain-language ``summary``, and ``links`` to the related views
 (Locks, Health, Sessions, I/O). The raw text is returned only when asked for
-(``raw=True``, ``myflames innodb --raw``), for support cases.
+(``raw=True``), for support cases.
 
 Reading the status needs PROCESS and changes nothing, except that InnoDB
 restarts its "per second averages" window for every reader (MariaDB also
@@ -1587,7 +1587,7 @@ def at_or_worse(report, level):
     return out
 
 
-# ---- text output for the CLI ----------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 _MARK = {"ok": "ok", "watch": "WATCH", "problem": "PROBLEM", "info": "-", "unknown": "?"}
 

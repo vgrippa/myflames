@@ -4,31 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "myflames"
-version = "3.6.0"
+version = "3.7.0"
 description = "MySQL and MariaDB performance workspace: EXPLAIN ANALYZE flame graphs and Visual Explain, an advisor, top and running queries, and lock views"
 readme = "README.md"
-requires-python = ">=3.7"
+requires-python = ">=3.14"
 license = { text = "Apache-2.0" }
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Topic :: Database",
 ]
-
-[project.optional-dependencies]
-# MCP server (agent-facing tools). Core myflames stays stdlib-only; this extra
-# pulls the Model Context Protocol SDK used only by myflames.mcp_server.
-mcp = ["mcp>=1.2,<2"]
-# Exact Claude token counts for `myflames tokens --exact` (Anthropic SDK).
-# Without it, token counts fall back to the offline heuristic.
-tokens = ["anthropic>=0.40"]
-# Exact GPT token counts for `myflames tokens --tokenizer gpt` (tiktoken).
-# Keyless and offline (after a one-time vocab download).
-gpt = ["tiktoken>=0.7"]
-
-[project.scripts]
-myflames = "myflames.cli:main"
-myflames-mcp = "myflames.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

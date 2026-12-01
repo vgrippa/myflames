@@ -14,11 +14,10 @@ import inspect
 import json
 import os
 import re
-import tempfile
 import unittest
 from unittest import mock
 
-from _perf_replay import PASSWORD, FakeFactory, ReplayConn, assert_read_only, fixture, replay, run_cli, run_main
+from _perf_replay import PASSWORD, FakeFactory, ReplayConn, assert_read_only, fixture, replay
 from myflames import ps_instruments as m
 from myflames import ui
 from myflames.connector import ConnectorError
@@ -646,74 +645,32 @@ class TestFeatureMapStaysInSync(unittest.TestCase):
 
 
 class InstrumentsCLI(unittest.TestCase):
-    def call(self, name, *argv, **kw):
-        conn = kw.get('conn') or replay_conn(name)
-        return run_cli('instruments', argv, conn) + (conn,)
+    """The report builder and text renderer the removed ``instruments``
+    command drove: ps_instruments.instruments_report and ps_instruments.format_text
+    (the /api/live/instruments endpoint in
+    InstrumentsAPI returns the same report)."""
 
-    def test_text_json_and_connection_flags(self):
-        code, out, err, factory, conn = self.call('mysql-8.4', '-h', 'db', '-P', '3307', '-u', 'app',
-                                                  '-p' + PASSWORD, '--json')
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)['schema_version'], 'instruments-1.0')
-        self.assertEqual((factory.options['host'], factory.options['port']), ('db', 3307))
-        self.assertNotIn(PASSWORD, out + err)
+    def test_report_and_text(self):
+        conn = replay_conn('mysql-8.4')
+        report = m.instruments_report(conn)
+        self.assertEqual(report['schema_version'], 'instruments-1.0')
         assert_read_only(self, conn, TAG)
-        code, out, err, _, _ = self.call('mariadb-13.0')
-        self.assertEqual(code, 0)
+        conn = replay_conn('mariadb-13.0')
+        report = m.instruments_report(conn)
+        out = m.format_text(report)
         self.assertIn('MYFLAMES VIEWS', out)
-        self.assertIn('note: MariaDB ships Performance Schema off', err)
+        self.assertTrue(any('MariaDB ships Performance Schema off' in note for note in report['notes']))
 
-    def test_preset_text_and_json(self):
-        code, out, err, _, _ = self.call('mariadb-13.0', '--preset', 'minimal')
-        self.assertEqual((code, err), (0, ''))
-        self.assertTrue(out.startswith('-- Minimal for myflames (MariaDB 13.0.2'))
-        self.assertIn("UPDATE performance_schema.setup_consumers SET ENABLED = 'YES'", out)
-        self.assertIn("performance-schema-instrument = 'wait/lock/metadata/sql/mdl=ON'", out)
-        code, out, _, _, _ = self.call('mysql-8.4', '--preset', 'waits', '--json')
-        preset = json.loads(out)
-        self.assertEqual((code, preset['key'], preset['engine'], preset['applied']), (0, 'waits', 'mysql', False))
+    def test_preset_fields(self):
+        report = m.instruments_report(replay_conn('mysql-8.4'))
+        preset = next(p for p in report['presets'] if p['key'] == 'waits')
+        self.assertEqual((preset['key'], preset['applied']), ('waits', False))
         self.assertIn('wait/synch', preset['undo'])
-        code, out, _, _, _ = self.call('mysql-8.4', '--preset', 'defaults')
-        self.assertIn('-- This server already matches this preset.', out)
 
-    def test_performance_schema_off_exits_0_with_the_how_to(self):
-        code, out, err, _, _ = self.call('mariadb-13.0-default')
-        self.assertEqual(code, 0)
-        self.assertIn('Performance Schema: OFF', out)
-        code, out, err, _, _ = self.call('mariadb-13.0-default', '--preset', 'minimal')
-        self.assertIn('-- Performance Schema is off: turn it on in my.cnf and restart first', out)
+    def test_performance_schema_off_reports_the_how_to(self):
+        report = m.instruments_report(replay_conn('mariadb-13.0-default'))
+        self.assertIn('Performance Schema: OFF', m.format_text(report))
 
-    def test_output_file_and_quiet(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, 'instruments.sql')
-            code, out, err, _, _ = self.call('mysql-8.4', '--preset', 'locks', '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            self.assertIn('Written to', err)
-            with open(path, encoding='utf-8') as handle:
-                self.assertIn('Lock troubleshooting', handle.read())
-            code, out, err, _, _ = self.call('mysql-8.4', '-o', path, '-q')
-            self.assertEqual((code, out, err), (0, '', ''))
-
-    def test_bad_arguments_and_failures_exit_2(self):
-        conn = ReplayConn([])
-        code, _, err, _ = run_cli('instruments', ['--preset', 'everything'], conn)
-        self.assertEqual(code, 2)
-        self.assertIn('invalid choice', err)
-        self.assertEqual(conn.calls, [])
-        conn = ReplayConn([], error=ConnectorError('mysql client exited 1: ERROR 1045: denied for ' + PASSWORD))
-        code, out, err, _ = run_cli('instruments', ['-u', 'app', '-p' + PASSWORD], conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('myflames: Could not read the Performance Schema setup', err)
-
-    def test_root_help_and_dispatch(self):
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertEqual(code, 0)
-        self.assertIn('instruments  Performance Schema instruments/consumers', out)
-        self.assertIn('myflames instruments -h localhost -u admin -p --preset minimal', out)
-        code, out, err = run_main(['myflames', 'instruments', '--json', '-q'], replay('instruments', 'mysql-26.7')[0])
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['server_version'], '26.7.0')
 
 
 class InstrumentsAPI(unittest.TestCase):

@@ -1,8 +1,7 @@
 """Parameter version catalogs: param_versions over the fixture catalog modules
 (test/fixtures/param_versions, the format of the generated sysvar_history
-modules), the config versions CLI and the /api/config/versions HTTP endpoints.
+modules) and the /api/config/versions HTTP endpoints.
 """
-import contextlib
 from email.message import Message
 import importlib.util
 import io
@@ -18,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_chart_data import validate  # noqa: E402
 
 import myflames  # noqa: E402
-from myflames import cli, param_versions, ui  # noqa: E402
+from myflames import param_versions, ui  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'param_versions'
 DOCS = Path(__file__).resolve().parent.parent / 'docs' / 'schemas'
@@ -124,17 +123,6 @@ class LoadTest(Cataloged):
         wrong = _adhoc_module('mariadb')
         with self.assertRaises(param_versions.CatalogError):
             param_versions.load('mysql', module=wrong)
-
-    def test_resolve_version(self):
-        self.assertEqual(param_versions.resolve_version('mysql', '8.0.30'), '8.0.30')
-        self.assertEqual(param_versions.resolve_version('mysql', 'mysql-8.0.30'), '8.0.30')
-        self.assertEqual(param_versions.resolve_version('mariadb', '11.4.0-MariaDB-log'), '11.4.0')
-        self.assertIsNone(param_versions.resolve_version('mysql', '8.4.6-6'))  # not cataloged
-        self.assertIsNone(param_versions.resolve_version('mysql', '11.4.5-MariaDB-log'))
-        self.assertIsNone(param_versions.resolve_version('mysql', '9.1.0'))  # skipped, not cataloged
-        self.assertIsNone(param_versions.resolve_version('mysql', '8.4'))
-        self.assertIsNone(param_versions.resolve_version('mysql', 'no version here'))
-        self.assertIsNone(param_versions.resolve_version('mysql', 8030))
 
 
 class CompareTest(Cataloged):
@@ -411,202 +399,6 @@ class HistoryTest(Cataloged):
                     param_versions.history('mysql', name)
 
 
-class CliTest(Cataloged):
-    def setUp(self):
-        super().setUp()
-        import tempfile
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        env = mock.patch.dict(os.environ, {'HOME': tmp.name, 'USERPROFILE': tmp.name,
-                                           'MYFLAMES_SECRET_BACKEND': 'vault'})
-        env.start()
-        self.addCleanup(env.stop)
-        self.temp = Path(tmp.name)
-
-    def run_cli(self, args):
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(sys, 'argv', ['myflames'] + args), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                cli.main()
-                code = 0
-            except SystemExit as exc:
-                code = exc.code or 0
-        return code, out.getvalue(), err.getvalue()
-
-    def test_list_text_json_engine_filter_and_output(self):
-        code, out, err = self.run_cli(['config', 'versions', 'list'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('MySQL', out)
-        self.assertIn('MariaDB', out)
-        self.assertIn('8.0.11', out)
-        code, out, err = self.run_cli(['config', 'versions', 'list', '--json'])
-        self.assertEqual(code, 0, err)
-        index = json.loads(out)
-        validate(index, CATALOG_SCHEMA)
-        code, out, err = self.run_cli(['config', 'versions', 'list', '--engine', 'mariadb', '--json'])
-        self.assertEqual(code, 0, err)
-        self.assertEqual([e['engine'] for e in json.loads(out)['engines']], ['mariadb'])
-        destination = self.temp / 'list.json'
-        code, out, err = self.run_cli(['config', 'versions', 'list', '--json', '-o', str(destination)])
-        self.assertEqual(code, 0, err)
-        self.assertEqual(out, '')
-        self.assertEqual(json.loads(destination.read_text())['schema'],
-                         'parameter-version-catalog-1.0')
-
-    def test_compare_infers_the_engine(self):
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.4.0', '--json'])
-        self.assertEqual(code, 0, err)
-        report = json.loads(out)
-        validate(report, COMPARE_SCHEMA)
-        self.assertEqual(report['engine'], 'mysql')
-        self.assertEqual(report['direction'], 'upgrade')
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '10.6.0', '10.11.0', '--json'])
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['engine'], 'mariadb')
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.0.30'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('the same version', out)
-
-    def test_compare_engine_inference_failures_name_the_flag(self):
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '10.11.0'])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, '')
-        self.assertIn('--engine', err)
-        _install(_adhoc_module('mysql'))
-        _install(_adhoc_module('mariadb'))
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '1.0.0', '2.0.0'])
-        self.assertEqual(code, 2)
-        self.assertIn('--engine', err)
-
-    def test_compare_bad_input_is_exit_2_with_empty_stdout(self):
-        for args in (['config', 'versions', 'compare', '8.0.30', '8.9.9'],
-                     ['config', 'versions', 'compare', '8.0.30'],
-                     ['config', 'versions', 'compare', '8.0.30', '8.4.0', '--engine', 'postgres'],
-                     ['config', 'versions', 'compare', '8.0.30', '8.4.0', '--kind', 'bogus'],
-                     ['config', 'versions']):
-            with self.subTest(args=args):
-                code, out, err = self.run_cli(args)
-                self.assertEqual(code, 2, (args, out))
-                self.assertEqual(out, '')
-                self.assertTrue(err)
-
-    def test_compare_kind_and_name_filters(self):
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.4.0',
-                                       '--engine', 'mysql', '--kind', 'default', '--json'])
-        self.assertEqual(code, 0, err)
-        report = json.loads(out)
-        self.assertTrue(report['changes'])
-        for change in report['changes']:
-            self.assertIn('default', change['kinds'])
-        names = [change['name'] for change in report['changes']]
-        self.assertIn('cache_size', names)
-        self.assertIn('host_sized', names)
-        self.assertNotIn('mystery_var', names)
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.4.0',
-                                       '--name', 'CACHE', '--json'])
-        self.assertEqual(code, 0, err)
-        filtered = json.loads(out)
-        self.assertEqual([change['name'] for change in filtered['changes']], ['cache_size'])
-        # counts and summary still describe the whole comparison; filter and shown say what is listed.
-        validate(filtered, COMPARE_SCHEMA)
-        self.assertEqual((filtered['filter'], filtered['shown']), ({'kinds': [], 'name': 'CACHE'}, 1))
-        self.assertGreater(filtered['counts']['changed'], filtered['shown'])
-
-    def test_columns_show_the_value_that_changed(self):
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'workers', '--engine', 'mysql', '--markdown'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('| 9.0.0 | range | 1 to 64 | 1 to 128 |', out)
-        self.assertIn('| 8.4.0 | dynamic | dynamic | static |', out)
-
-    def test_compare_text_markdown_and_output_file(self):
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.4.0'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('cache_size', out)
-        self.assertIn('Default changed from 400 to 800 in 8.4.0.', out)
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.4.0', '--markdown'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('| Parameter | Change | 8.0.30 | 8.4.0 | Since |', out)
-        destination = self.temp / 'compare.json'
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.4.0',
-                                       '--json', '-o', str(destination)])
-        self.assertEqual(code, 0, err)
-        self.assertEqual(out, '')
-        self.assertEqual(json.loads(destination.read_text())['schema'],
-                         'parameter-version-compare-1.0')
-
-    def test_history_every_engine_or_one(self):
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'always_on'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('MySQL', out)
-        self.assertIn('MariaDB', out)
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'always_on', '--json'])
-        self.assertEqual(code, 0, err)
-        reports = json.loads(out)
-        self.assertEqual([r['engine'] for r in reports], ['mysql', 'mariadb'])
-        for report in reports:
-            validate(report, HISTORY_SCHEMA)
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'mariadb_only', '--json'])
-        self.assertEqual(code, 0, err)
-        self.assertEqual([r['engine'] for r in json.loads(out)], ['mariadb'])
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'workers',
-                                       '--engine', 'mysql', '--json'])
-        self.assertEqual(code, 0, err)
-        report = json.loads(out)
-        self.assertEqual(report['schema'], 'parameter-history-1.0')
-        self.assertTrue(report['found'])
-        validate(report, HISTORY_SCHEMA)
-
-    def test_history_unknown_name_suggests_and_succeeds(self):
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'always-on',
-                                       '--engine', 'mysql'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('No parameter named always-on is cataloged for MySQL.', out)
-        self.assertIn('Did you mean: always_on?', out)
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'zzzzzz'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('No parameter named zzzzzz', out)
-
-    def test_history_markdown_and_output_file(self):
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'workers',
-                                       '--engine', 'mysql', '--markdown'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('| Version | Change | Before | After |', out)
-        destination = self.temp / 'history.json'
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'workers',
-                                       '--engine', 'mysql', '--json', '-o', str(destination)])
-        self.assertEqual(code, 0, err)
-        self.assertEqual(out, '')
-        validate(json.loads(destination.read_text()), HISTORY_SCHEMA)
-
-    def test_missing_catalogs(self):
-        _uninstall('mysql', block=True)
-        _uninstall('mariadb', block=True)
-        code, out, err = self.run_cli(['config', 'versions', 'list'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('not available', out)
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.4.0'])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, '')
-        self.assertIn('--engine', err)
-        code, out, err = self.run_cli(['config', 'versions', 'compare', '8.0.30', '8.4.0',
-                                       '--engine', 'mysql'])
-        self.assertEqual(code, 2)
-        self.assertIn('not available', err)
-        code, out, err = self.run_cli(['config', 'versions', 'history', 'always_on'])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, '')
-
-    def test_help(self):
-        for args in (['config', 'versions', '--help'], ['config', 'versions', 'list', '--help'],
-                     ['config', 'versions', 'compare', '--help'],
-                     ['config', 'versions', 'history', '--help']):
-            with self.subTest(args=args):
-                code, out, err = self.run_cli(args)
-                self.assertEqual(code, 0, err)
-                self.assertIn('Exit codes: 0', out)
-
-
 class NamesTest(Cataloged):
     """param_versions.names: the variable names of one release for the editor."""
 
@@ -745,7 +537,7 @@ class HttpApiTest(Cataloged):
              'Could not complete the request: Choose engine mysql or mariadb.'),
             ({'engine': 'mysql', 'from': '8.0.30', 'to': '8.9.9'},
              'Could not complete the request: 8.9.9 is not a cataloged MySQL release; '
-             'list them with: myflames config versions list.'),
+             'the Versions tab of the Parameters view lists them.'),
             ({'engine': 'mysql', 'from': '8.0.30'},
              'Could not complete the request: Choose a cataloged version for to, at most 32 characters.'),
             ({'engine': 'mysql', 'from': '8.0.30', 'to': 'x' * 33},

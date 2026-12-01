@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 
-from . import dbops, request_secrets, sftp, sftp_jobs, ssh_connections, ssh_tunnel
+from . import request_secrets, secret_store, sftp, sftp_jobs, ssh_connections, ssh_tunnel
 
 IDLE_SECONDS = 120.0
 MAX_SESSIONS = 8
@@ -36,58 +36,109 @@ def _cache_key(record):
 def _close_entry(entry):
     if entry.get('timer') is not None:
         entry['timer'].cancel()
-    entry['session'].close()
+    session = entry.get('session')
+    if session is not None:
+        # Safe while the session is busy: close kills its process and the
+        # in-flight operation fails with a transport error.
+        session.close()
 
 
 def drop(key):
+    # Closing runs outside the cache lock: a busy session's close must not
+    # block an edit or delete of any other SSH connection.
     with _CACHE_LOCK:
+        closing = []
         for cache_key, entry in list(_SESSIONS.items()):
             if cache_key[0] == key:
                 del _SESSIONS[cache_key]
-                _close_entry(entry)
+                closing.append(entry)
+    for entry in closing:
+        _close_entry(entry)
 
 
 def _expire(key, entry):
     with _CACHE_LOCK:
-        if _SESSIONS.get(key) is entry and time.monotonic() - entry['idle'] >= IDLE_SECONDS:
-            del _SESSIONS[key]
-            _close_entry(entry)
+        if _SESSIONS.get(key) is not entry or time.monotonic() - entry['idle'] < IDLE_SECONDS:
+            return
+        del _SESSIONS[key]
+    _close_entry(entry)
 
 
 @contextlib.contextmanager
 def _session(store, key):
-    # Fetch under the cache lock so an edit's drop cannot miss an older opener.
+    # The cache lock covers only lookup and bookkeeping, so one slow server
+    # never blocks Files browsing or SSH connection edits of the others. The
+    # sign-in and the remote operation run under the entry's own lock, which
+    # serializes callers sharing one session. Fetch under the cache lock so an
+    # edit's drop cannot miss an older opener.
     with _CACHE_LOCK:
         record = ssh_connections.get(store, key)
         cache_key, now = _cache_key(record), time.monotonic()
+        closing = []
         for old_key, old in list(_SESSIONS.items()):
-            if (now - old['idle'] >= IDLE_SECONDS or not old['session'].alive()
+            old_session = old['session']
+            if (now - old['idle'] >= IDLE_SECONDS
+                    or (old_session is not None and not old_session.alive())
                     or (old_key[0] == key and old_key != cache_key)):
                 del _SESSIONS[old_key]
-                _close_entry(old)
+                closing.append(old)
         entry = _SESSIONS.get(cache_key)
         if entry is None:
             if len(_SESSIONS) >= MAX_SESSIONS:
-                _, old = _SESSIONS.popitem(last=False)
-                _close_entry(old)
-            entry = {'session': ssh_connections.open_session(record), 'idle': now, 'timer': None}
+                # Never evict a session with an operation in flight (closing
+                # it would fail that operation); the cap is exceeded until an
+                # idle session can take its place.
+                for old_key, old in list(_SESSIONS.items()):
+                    if not old['lock'].locked():
+                        del _SESSIONS[old_key]
+                        closing.append(old)
+                        break
+            entry = {'session': None, 'idle': now, 'timer': None, 'lock': threading.Lock()}
             _SESSIONS[cache_key] = entry
         if entry['timer'] is not None:
             entry['timer'].cancel()
+        # A timer started before this acquisition can be running already:
+        # touching idle keeps its check from expiring a session in use.
+        entry['idle'] = now
         _SESSIONS.move_to_end(cache_key)
+    for old in closing:
+        _close_entry(old)
+    with entry['lock']:
+        with _CACHE_LOCK:
+            if _SESSIONS.get(cache_key) is not entry:
+                # Dropped, expired or evicted while waiting for the lock.
+                raise sftp.SftpError('The SSH connection changed while it was opened. Try again.')
         try:
+            if entry['session'] is None:
+                session = ssh_connections.open_session(record)
+                with _CACHE_LOCK:
+                    kept = _SESSIONS.get(cache_key) is entry
+                    if kept:
+                        entry['session'] = session
+                if not kept:
+                    # Dropped or evicted while the sign-in ran: never hand out
+                    # a session nothing owns.
+                    session.close()
+                    raise sftp.SftpError('The SSH connection changed while it was opened. Try again.')
             request_secrets.capture(entry['session']._password)
             yield entry['session']
         except BaseException:
-            _SESSIONS.pop(cache_key, None)
-            _close_entry(entry)
+            session = entry['session']
+            entry['session'] = None
+            with _CACHE_LOCK:
+                if _SESSIONS.get(cache_key) is entry:
+                    del _SESSIONS[cache_key]
+            if session is not None:
+                session.close()
             raise
         else:
-            entry['idle'] = time.monotonic()
-            timer = threading.Timer(IDLE_SECONDS, _expire, (cache_key, entry))
-            timer.daemon = True
-            entry['timer'] = timer
-            timer.start()
+            with _CACHE_LOCK:
+                entry['idle'] = time.monotonic()
+                if _SESSIONS.get(cache_key) is entry:
+                    timer = threading.Timer(IDLE_SECONDS, _expire, (cache_key, entry))
+                    timer.daemon = True
+                    entry['timer'] = timer
+                    timer.start()
 
 
 def _remote(path, mutation=False):
@@ -147,21 +198,25 @@ def api_listdir(store, ssh, path):
                     if exc.code not in (2, 3, 4):
                         raise
             entries.append(entry)
-        return dbops.redact_value({'path': resolved, 'home': home, 'entries': entries}, session._password)
+        # Names and paths are the server's own data and the keys of later
+        # requests: answer them unchanged (redacting a name that happens to
+        # contain the secret would rewrite the path every follow-up request
+        # uses). Redaction covers error text only (session.safe in sftp.py).
+        return {'path': resolved, 'home': home, 'entries': entries}
 
 
 def api_mkdir(store, ssh, path):
     path = _remote(path, mutation=True)
     with _session(store, ssh) as session:
         session.mkdir(path)
-        return {'path': session.safe(path)}
+        return {'path': path}
 
 
 def api_rename(store, ssh, source, target):
     source, target = _remote(source, True), _remote(target, True)
     with _session(store, ssh) as session:
         session.rename(source, target)
-        return {'path': session.safe(target)}
+        return {'path': target}
 
 
 def _paths(paths, label, check):
@@ -249,6 +304,7 @@ def _local_realpath(path):
 def api_local_list(path):
     home = _local_realpath(ssh_tunnel.ssh_home())
     resolved = home if path == '' else _local_realpath(_local(path))
+    secret_store.check_public_path(resolved)
     if not os.path.isdir(resolved):
         raise ValueError('There is no local folder at this path.')
     entries, links = [], 0
@@ -278,9 +334,11 @@ def _local_target(path):
     path = _local(path, True)
     # Resolve the parent only: rename operates on a link itself, not its target.
     parent = _local_realpath(os.path.dirname(path))
+    target = os.path.join(parent, os.path.basename(path))
+    secret_store.check_public_path(target)
     if not os.path.isdir(parent):
         raise ValueError('The local parent folder must exist.')
-    return os.path.join(parent, os.path.basename(path))
+    return target
 
 
 def _absent(path):
@@ -479,8 +537,8 @@ def close_sessions():
     with _CACHE_LOCK:
         entries = list(_SESSIONS.values())
         _SESSIONS.clear()
-        for entry in entries:
-            _close_entry(entry)
+    for entry in entries:
+        _close_entry(entry)
 
 
 atexit.register(close_sessions)

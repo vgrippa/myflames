@@ -25,10 +25,10 @@ import unittest
 from unittest import mock
 
 from _perf_replay import (PASSWORD, FakeFactory, FakeTime, ReplayConn, _Refused, batch, index_partition_keys,
-                          replay as raw_replay, run_cli, run_main, simulated_index_partitioning)
+                          replay as raw_replay, simulated_index_partitioning)
 from myflames import cluster, discover, report, server_checks, ui, ddl_progress, dbops
 from myflames.connector import ConnectorError, MySQLConnection
-from myflames.perf_common import Server, _table_count_sql, scope_sql
+from myflames.perf_common import Server, _table_count_sql, preflight, scope_sql
 from test_connector import option_file_client
 
 RECORDINGS = ('mysql-8.4-replica', 'mysql-8.0', 'mariadb-11.4', 'mariadb-11.4-default', 'mysql-8.0-limited')
@@ -1173,13 +1173,12 @@ class TestFormatsEscapeServerStrings(unittest.TestCase):
         self.assertEqual(report.md('0.01 s'), '0.01 s')
 
     def test_terminal_output_escapes_control_characters(self):
-        def edit(sql, text, n):
-            return text.replace('events_log', HOSTILE) if isinstance(text, str) and text else text
-        code, out, err, _ = replay_cli('mysql-8.4-replica', ['-q'], edit=edit)
-        self.assertEqual(code, 0, err)
-        self.assertNotIn('\x1b', out)
-        self.assertIn('\\u001b[31m', out)
-        self.assertIn('ev<img src=x onerror=alert(1)>', out)
+        # The text export is the terminal format: control characters print as
+        # visible escapes, HTML punctuation stays literal.
+        text = report.export(self.result, 'text')
+        self.assertNotIn('\x1b', text)
+        self.assertIn('\\u001b[31m', text)
+        self.assertIn('ev<img src=x onerror=alert(1)>', text)
 
     def test_digest_is_compact(self):
         text = report.export(self.result, 'digest')
@@ -1192,135 +1191,6 @@ class TestFormatsEscapeServerStrings(unittest.TestCase):
         self.assertTrue(any('(text match, not proof)' in l for l in lines))
         self.assertLess(len(text), len(report.export(self.result, 'text')))
 
-
-def replay_cli(name, argv, edit=None):
-    """Run myflames report with a replayed connection and a fake clock."""
-    clock = FakeTime()
-    conn, _ = replay('report', name, clock=clock, edit=edit)
-
-    def analysis(c, interval, **options):
-        return ORIGINAL_ANALYSIS(c, 5, workers=1, sleep=clock.sleep, clock=clock.monotonic, **options)
-    with mock.patch('myflames.report.analysis_report', side_effect=analysis):
-        return run_cli('report', argv, conn)
-
-
-class TestReportCLI(unittest.TestCase):
-    def test_all_views_failed_exit_2_without_output_or_file_replacement(self):
-        def broken(conn, jobs, workers, cancel, password):
-            def fail(_conn):
-                raise ConnectorError('client could not open its defaults file')
-            return {key: report._timed(key, fail, conn, password) for key, _ in jobs}
-
-        for flags in ([], ['--json'], ['--json', '-q', '--fail-on', 'watch']):
-            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
-                output = os.path.join(directory, 'report.json')
-                with open(output, 'w') as handle:
-                    handle.write('keep existing report')
-                with mock.patch.object(report, '_run_all', side_effect=broken):
-                    code, out, err, _ = replay_cli('mysql-8.4-replica', flags + ['-o', output])
-                self.assertEqual((code, out), (2, ''))
-                self.assertIn('all report views failed', err)
-                self.assertIn('client could not open its defaults file', err)
-                with open(output) as handle:
-                    self.assertEqual(handle.read(), 'keep existing report')
-
-    def test_partial_failures_keep_report_and_warn_on_stderr(self):
-        original = report._run_all
-
-        def partial(conn, jobs, *args):
-            def fail(_conn):
-                raise ConnectorError('health unavailable')
-            return original(conn, [(key, fail if key == 'health' else fn) for key, fn in jobs], *args)
-
-        for flags, expected_code in ((['--json'], 0), (['--json', '-q'], 0),
-                                     (['--json', '--fail-on', 'problem'], 1)):
-            with self.subTest(flags=flags), mock.patch.object(report, '_run_all', side_effect=partial):
-                code, out, err, _ = replay_cli('mysql-8.4-replica', flags)
-            self.assertEqual(code, expected_code)
-            self.assertEqual([f['view'] for f in json.loads(out)['header']['failures']], ['health'])
-            self.assertEqual(err.count('warning: Report views failed: Health\n'), 1)
-
-    def test_formats_and_flags(self):
-        code, out, err, factory = replay_cli('mysql-8.4-replica', ['-u', 'app', '-p' + PASSWORD, '--json'])
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['schema_version'], 'report-1.0')
-        self.assertEqual(factory.options['query_timeout'], 60)
-        code, out, err, _ = replay_cli('mysql-8.4-replica', [])
-        self.assertEqual(code, 0)
-        self.assertTrue(out.startswith('Full analysis: MySQL 8.4.11'))
-        for block in ('LOOK AT FIRST', 'FINDINGS (problem and watch, ranked)', 'SECTIONS',
-                      'STATEMENTS BEHIND THE NUMBERS', 'NOT CHECKED'):
-            self.assertIn(block, out)
-        self.assertIn('note: Statuses are rules of thumb', err)
-        code, out, err, _ = replay_cli('mysql-8.4-replica', ['-q'])
-        self.assertEqual((code, err), (0, ''))
-        for flag, start in (('--markdown', '# Full analysis'), ('--html', '<!DOCTYPE html>'),
-                            ('--digest', 'server: MySQL 8.4.11')):
-            code, out, err, _ = replay_cli('mysql-8.4-replica', [flag])
-            self.assertEqual(code, 0)
-            self.assertTrue(out.startswith(start), flag)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'r.html')
-            code, out, err, _ = replay_cli('mariadb-11.4', ['--html', '-o', path])
-            self.assertEqual((code, out), (0, ''))
-            self.assertIn('Written to', err)
-            with open(path, encoding='utf-8') as handle:
-                self.assertIn('Query cache', handle.read())
-
-    def test_fail_on_exit_codes(self):
-        code, out, err, _ = replay_cli('mysql-8.4-replica', ['--fail-on', 'problem', '--json'])
-        self.assertEqual(code, 1)
-        self.assertIn('FAIL: 5 finding(s) at --fail-on problem or worse:', err)
-        self.assertIn('  [problem] Accounts without a password: 2', err)
-        code, out, err, _ = replay_cli('mysql-8.4-replica', ['--fail-on', 'watch', '-q'])
-        self.assertEqual((code, err), (1, ''))
-        clean, _, _ = run_report('mysql-8.4-replica')
-        clean['findings'] = [f for f in clean['findings'] if f['status'] not in ('problem', 'watch')]
-        with mock.patch('myflames.report.analysis_report', return_value=clean):
-            code, out, err, _ = run_cli('report', ['--fail-on', 'watch', '--json'], ReplayConn([]))
-        self.assertEqual(code, 0)
-        self.assertIn('OK: no finding at --fail-on watch', err)
-
-    def test_bad_input_and_failures_exit_2(self):
-        for argv in (['--interval', '1'], ['--interval', '61'], ['--fail-on', 'warn'], ['--json', '--html']):
-            with self.subTest(argv=argv):
-                code, out, _, factory = run_cli('report', argv, ReplayConn([]))
-                self.assertEqual((code, out, factory.options), (2, '', None))
-        conn = ReplayConn([], error=ConnectorError('mysql client exited 1: ERROR 1045: denied ' + PASSWORD))
-        code, out, err, _ = run_cli('report', ['-p' + PASSWORD, '--fail-on', 'problem'], conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('Could not read the server', err)
-
-    def test_schema_flags_reach_the_views(self):
-        seen = {}
-
-        def analysis(conn, interval, **options):
-            seen.update(options, interval=interval)
-            return run_report('mysql-8.4-replica')[0]
-        with mock.patch('myflames.report.analysis_report', side_effect=analysis):
-            run_cli('report', ['--schema', 'a', '--schema', 'b', '--interval', '7', '-q'], ReplayConn([]))
-        self.assertEqual((seen['schemas'], seen['interval'], seen['require_choice_above']), (['a', 'b'], 7, 2000))
-        with mock.patch('myflames.report.analysis_report', side_effect=analysis):
-            run_cli('report', ['--all-schemas', '-q'], ReplayConn([]))
-        # With --schema, --all-schemas lifts the 2,000-table limit for those schemas only (the API's all_schemas).
-        seen.clear()
-        with mock.patch('myflames.report.analysis_report', side_effect=analysis):
-            code, _out, err, _ = run_cli('report', ['--schema', 'a', '--all-schemas', '-q'], ReplayConn([]))
-        self.assertEqual(code, 0, err)
-        self.assertEqual((seen['schemas'], seen['require_choice_above']), (['a'], None))
-        self.assertIsNone(seen['require_choice_above'])
-
-    def test_help(self):
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertIn('  report    Full analysis: every Server view once, ranked findings, sections (--html, --fail-on)',
-                      out)
-        code, out, _ = run_main(['myflames', 'report', '--help'])
-        self.assertEqual(code, 0)
-        text = ' '.join(out.split())
-        for phrase in ('--fail-on LEVEL', '--markdown', '--html', '--digest', '1 a finding reached the --fail-on level',
-                       'never password hashes'):
-            self.assertIn(phrase, text)
 
 
 class TestReportAPI(unittest.TestCase):
@@ -2004,7 +1874,7 @@ class TestAdditionalCheckFamilies(ReportShape):
                 place = m.read_status(F.recorded(name, edit=edit)[0]) if changes else F.report(name)
                 conn = F.recorded(name, edit=edit)[0] if changes else F.conn(name)
                 reader = cl.Reader(conn, cl.CLUSTER_TAG)
-                pre = cl.preflight(reader, cl.EXTRA_VARIABLES)
+                pre = preflight(reader, cl.EXTRA_VARIABLES)
                 status = reader.pairs(cl.WSREP_STATUS_SQL)
                 table = reader.optional(cl.WSREP_MEMBERS_SQL, 'members', [])
                 pxc = reader.optional(cl.PXC_VIEW_SQL, 'pxc', []) if cl.galera_kind(pre.variables) == 'pxc' else None

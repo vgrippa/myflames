@@ -1,4 +1,4 @@
-"""Tests for `myflames teach` — interactive algorithm lessons.
+"""Tests for the interactive algorithm lessons (myflames teach content).
 
 Three concentric rings:
 
@@ -6,7 +6,7 @@ Three concentric rings:
    version upgrade that changes an InnoDB or `join_buffer_size` default
    breaks loudly.
 2. Version-accuracy string checks on rendered HTML.
-3. CLI + HTML scaffolding checks.
+3. HTML scaffolding checks.
 """
 from __future__ import annotations
 
@@ -770,42 +770,17 @@ class TestLessonHTMLContent(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Ring 3 — CLI + HTML scaffolding
+# Ring 3 — HTML scaffolding
 # ---------------------------------------------------------------------------
 
-class TestTeachCLI(unittest.TestCase):
+class TestTeachHtml(unittest.TestCase):
 
-    def _run(self, *extra):
-        return subprocess.run(
-            [sys.executable, "-m", "myflames", "teach", *extra],
-            cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8",
-        )
-
-    def test_catalog_with_no_arg(self):
-        r = self._run()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        for name in LESSONS:
-            self.assertIn(name, r.stdout)
-        self.assertIn("Usage: myflames teach", r.stdout)
-
-    def test_unknown_lesson_exits_nonzero(self):
-        r = self._run("bogus")
-        self.assertNotEqual(r.returncode, 0)
-
-    def test_btree_writes_html_file(self):
-        with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as f:
-            path = f.name
-        try:
-            r = self._run("btree", "-o", path)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            with open(path, encoding="utf-8") as f:
-                content = f.read()
-            self.assertTrue(content.startswith("<!DOCTYPE html>"))
-            self.assertIn("<script>", content)
-            self.assertIn('<input type="range"', content)
-            self.assertIn('<section class="controls"', content)
-        finally:
-            os.unlink(path)
+    def test_btree_renders_html_document(self):
+        html = render_lesson("btree")
+        self.assertTrue(html.startswith("<!DOCTYPE html>"))
+        self.assertIn("<script>", html)
+        self.assertIn('<input type="range"', html)
+        self.assertIn('<section class="controls"', html)
 
     def test_all_lessons_render_via_python_api(self):
         """Every lesson in LESSONS renders a well-formed HTML document."""
@@ -1462,18 +1437,6 @@ class TestLessonPageOrder(unittest.TestCase):
             with self.subTest(lesson=key):
                 self.assertIn("closest('a[href^=\"#\"]')", page)
                 self.assertIn("event.preventDefault();\n    var heading", page)
-
-    def test_committed_lesson_pages_match_the_renderer(self):
-        # docs/teach holds every lesson as rendered; regenerate with
-        #   python3 -c "from myflames.teach import LESSONS, FAMILY_DIRS; [print(k, FAMILY_DIRS[v['family']]) for k, v in sorted(LESSONS.items())]" |
-        #     while read lesson dir; do python3 -m myflames teach "$lesson" -q -o "docs/teach/$dir/$lesson.html"; done
-        from myflames.teach import FAMILY_DIRS
-        for key, page in self.pages.items():
-            with self.subTest(lesson=key):
-                path = os.path.join(REPO_DIR, "docs", "teach",
-                                    FAMILY_DIRS[LESSONS[key]["family"]], key + ".html")
-                with open(path, encoding="utf-8") as handle:
-                    self.assertTrue(handle.read() == page, f"{path} is stale; regenerate it")
 
 
 class TestLessonGuides(unittest.TestCase):

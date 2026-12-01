@@ -432,11 +432,11 @@ try {
   assert.match(await h.text(".schema-migration-head"), new RegExp(`${made.report.sync.summary.statements} statements that would change sv_b \\(the target\\) to match sv_m \\(the source\\)`));
   assert.match(await h.text(".schema-migration"), /Drops data/);
   assert.equal(await page.$eval(".schema-migration-actions button.primary", (b) => b.disabled), false);
-  assert.match(await h.text(".schema-script"), /^-- myflames schema sync/);
+  assert.match(await h.text(".schema-script"), /^-- Schema sync by myflames/);
   assert.match(await h.text(".schema-script"), /-- ALGORITHM: INPLACE, rebuilds the table/);
   assert.match(await h.text(".schema-script"), /-- ALGORITHM: not predicted/);
   await page.click(".schema-migration-actions button.primary");
-  await page.waitForFunction(() => /-- myflames schema sync/.test(document.querySelector(".sql-editor")?.value || ""));
+  await page.waitForFunction(() => /-- Schema sync by myflames/.test(document.querySelector(".sql-editor")?.value || ""));
   assert.equal(await visible('.main-nav button[data-place="query"].active'), true, "the Query editor is on screen");
   assert.equal(state.other.filter((r) => r.path.startsWith("/api/editor/run")).length, 0, "nothing runs");
 

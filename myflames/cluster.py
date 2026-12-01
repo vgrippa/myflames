@@ -15,8 +15,8 @@ was not measured: a Galera node other than this one has no state here,
 because the server exposes only its own (``state`` is null and the member is
 not judged).
 
-One severity scale for every kind (the CLI, JSON, MCP, the place, the sidebar
-and ``--fail-on`` all read it): ``ok`` with quorum and every expected member
+One severity scale for every kind (the JSON envelope, the place and the
+sidebar all read it): ``ok`` with quorum and every expected member
 present and healthy; ``watch`` while quorum holds but a member is missing (a
 Galera node not in the component, an InnoDB Cluster member MISSING from the
 group or UNREACHABLE), a member is in a transitional state (Donor/Desynced,
@@ -218,7 +218,7 @@ import time
 
 from .connection_groups import grouped_read
 from .connector import ConnectorError, terminal_text
-from .perf_common import PREFLIGHT_VARIABLES, Reader, Server, _LOST_SQL, _number, denied, now, preflight, reason, show_variables
+from .perf_common import PREFLIGHT_VARIABLES, Reader, Server, _LOST_SQL, _number, denied, now, reason, show_variables
 from .server_info import galera_enabled, galera_provider_loaded, product_name, server_label
 
 SCHEMA_VERSION = "cluster-1.1"
@@ -493,13 +493,6 @@ def cluster_address_entries(address):
     return out
 
 
-def cluster_address_nodes(address):
-    """How many nodes wsrep_cluster_address names; 0 for a bootstrap
-    address, None when it is not a gcomm URL."""
-    entries = cluster_address_entries(address)
-    return None if entries is None else len(entries)
-
-
 _IPV4 = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
 
@@ -604,12 +597,6 @@ def galera_membership(variables, status, members=()):
         out["expected"] = len(entries) + (0 if listed else 1)
     out["unmatched"] = [e for e, v in zip(entries, verdicts) if v is not True and not other(e)]
     return out
-
-
-def configured_nodes(variables, status=None, members=()):
-    """The expected size wsrep_cluster_address gives, or None (bootstrap
-    address, no gcomm URL, or this node not identified)."""
-    return galera_membership(variables, status or {}, members)["expected"]
 
 
 def is_galera_node(variables):
@@ -3621,7 +3608,7 @@ def state_text(report, member):
 
 def check_in_text(router):
     """'last check-in 4 s ago (2026-10-20 15:47:23 UTC)', the one format for
-    the CLI and MCP text (the workspace shows the same parts)."""
+    the text output (the workspace shows the same parts)."""
     if not router.get("last_check_in"):
         return "last check-in not recorded"
     age = age_text(router.get("last_check_in_age_s"))
@@ -5745,7 +5732,9 @@ def _plan_group(report, plan, action, member, local, checks, expect, server_name
     primary = next((m for m in _group_members(report) if m.get("role") == "PRIMARY"), None)
     online = [m for m in _group_members(report) if m.get("state") == "ONLINE"]
     if action == "switchover":
-        uuid = member.get("uuid") or ""
+        uuid = member.get("uuid")
+        if not isinstance(uuid, str) or not _UUID.fullmatch(uuid):
+            raise ValueError("The new primary's server UUID is missing or invalid. Refresh before reviewing it.")
         plan.update(eyebrow="SELECT group_replication_set_as_primary", title="Make %s the primary?" % name,
                     confirm_label="Make %s primary" % name, target_text=name,
                     description="The current primary becomes a read-only secondary once its running transactions "

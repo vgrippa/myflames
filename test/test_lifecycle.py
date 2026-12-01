@@ -14,7 +14,6 @@ import re
 from pathlib import Path
 import shlex
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -779,7 +778,7 @@ class LifecycleTests(unittest.TestCase):
         return manifest
 
     def stop_detect(self):
-        # Python 3.7's patcher.stop() raises on a second call (3.8 made it a no-op).
+        # patcher.stop() is guarded: a second call raises on older interpreters.
         if self.detecting:
             self.detecting = False
             self.detect.stop()
@@ -873,8 +872,10 @@ class LifecycleTests(unittest.TestCase):
                 mock.patch.object(lc.subprocess, 'run', side_effect=subprocess.TimeoutExpired('mysqlsh', 8)) as run:
             for _ in range(2):
                 report = lc.detect_tools(path=str(self.bin), common_dirs=())
-                self.assertEqual(report['tools']['mysqlsh']['error'], 'TimeoutExpired')
-            self.assertEqual(run.call_count, 2)
+                self.assertIn('did not answer --version', report['tools']['mysqlsh']['error'])
+            # Never cached; each probe tries the longer limit once more (B30).
+            from myflames import client_tools
+            self.assertEqual(run.call_count, 2 * len(client_tools._PROBE_TIMEOUTS))
         (self.bin / 'mysqlsh').unlink()
         self.assertFalse(lc.detect_tools(path=str(self.bin), common_dirs=())['tools']['mysqlsh']['available'])
 
@@ -1073,10 +1074,6 @@ class LifecycleTests(unittest.TestCase):
             lc.prepare_clone(ReplayConnection(), self.target(), CONNECTION, CONNECTION, job=runner)
             self.assertEqual(detect.call_args[1]['server']['identity']['server_uuid'],
                              str(uuid.uuid5(uuid.NAMESPACE_DNS, 'recipient')))
-            self.assertIs(detect.call_args[1]['job'], runner)
-            lc.prepare_physical_backup(ReplayConnection(server_variables('mariadb')), CONNECTION,
-                                       self.output, job=runner)
-            self.assertEqual(detect.call_args[1]['server']['engine'], 'mariadb')
             self.assertIs(detect.call_args[1]['job'], runner)
 
     def test_option_file_escaping_and_permissions(self):
@@ -3392,6 +3389,42 @@ class LifecycleTests(unittest.TestCase):
         for password in (PASSWORD, DONOR_PASSWORD):
             self.assertNotIn(password, json.dumps(owner) + json.dumps(result))
 
+    def test_clone_monitor_store_read_failure_is_retried_not_lost_consent(self):
+        # B25: a saved-connection store that cannot be read for one poll is a
+        # transient refusal (no login made); the next poll asks again and the
+        # clone's outcome does not turn unknown.
+        from myflames.connection_groups import ProfileStoreUnavailable
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        original_invoke, original_progress = lc._invoke, lc.clone_progress
+        owner_thread = threading.current_thread()
+        store_failed, polled_after = threading.Event(), threading.Event()
+
+        def progress(conn):
+            if threading.current_thread() is not owner_thread:
+                if not store_failed.is_set():
+                    store_failed.set()
+                    raise ProfileStoreUnavailable('store busy')
+                polled_after.set()
+            return original_progress(conn)
+
+        def invoke(*args, **kwargs):
+            self.assertTrue(polled_after.wait(5), 'The monitor must poll again after a store read failure.')
+            return original_invoke(*args, **kwargs)
+
+        with mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                mock.patch.object(lc, 'clone_progress', side_effect=progress):
+            job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                               factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                               start=False, poll_interval=0.1)
+            job.run()
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertTrue(store_failed.is_set() and polled_after.is_set())
+        self.assertNotEqual(owner['outcome'], 'unknown', owner)
+
     def test_clone_monitor_and_client_guard_refusals_before_spawn_stay_unsent(self):
         from myflames.connection_groups import ProfileReadError
 
@@ -3735,40 +3768,6 @@ class LifecycleTests(unittest.TestCase):
         lc.LifecycleJob('clone', lambda j: None, CONNECTION, factory=no_id).cancel()
         no_id.assert_not_called()
 
-    def test_physical_backup_remote_guidance_and_local_backup_prepare(self):
-        variables = server_variables('mariadb')
-        remote = ReplayConnection(variables)
-        plan = lc.prepare_physical_backup(remote, CONNECTION, self.output, tools=self.tools)
-        self.assertFalse(plan['ready'])
-        self.assertFalse(lc.physical_backup_guidance(remote, CONNECTION, self.output)['local_files_detected'])
-        datadir = self.root / 'data'
-        datadir.mkdir()
-        sockpath = str(self.root / 'mysql.sock')
-        # Sandbox forbids binding AF_UNIX. Replay only the socket inode
-        # metadata, while all tools/files still run for real.
-        Path(sockpath).touch()
-        real_stat = os.stat
-        def socket_stat(path, *args, **kwargs):
-            result = real_stat(path, *args, **kwargs)
-            if os.fspath(path) == sockpath:
-                return os.stat_result((stat.S_IFSOCK | 0o600,) + tuple(result)[1:])
-            return result
-        with mock.patch.object(lc.os, 'stat', side_effect=socket_stat):
-            variables.update(socket=sockpath, datadir=str(datadir))
-            connection = dict(CONNECTION, host='localhost', socket=sockpath)
-            local = ReplayConnection(variables)
-            plan = lc.prepare_physical_backup(local, connection, self.output, tools=self.tools, same_host_confirmed=True)
-            self.assertTrue(plan['ready'], plan)
-            result = lc.physical_backup_job(connection, plan, True, plan['target'], self.audit('physical_backup', connection),
-                                             factory=lambda **kw: local, start=False).run()
-        self.assertEqual(result['state'], 'done', result)
-        self.assertTrue(lc.read_manifest(self.output)['complete'])
-        self.assertEqual(len(self.calls()), 2)
-        self.assertIn('--backup', self.calls()[0]['argv'])
-        self.assertIn('--prepare', self.calls()[1]['argv'])
-        with self.assertRaises(lc.Refused):
-            lc.prepare_restore(local, connection, self.output, tools=self.tools)
-
     def test_short_password_does_not_corrupt_manifest_hashes_or_schema_ids(self):
         connection = dict(CONNECTION, password='a')
         tools = self.native_tools()
@@ -3888,15 +3887,13 @@ class LifecycleTests(unittest.TestCase):
         new = lc.read_server(ReplayConnection(server_variables('mariadb', version='11.8.0-MariaDB')))
         self.assertTrue(lc._same_server(old, new))
 
-    def test_bounded_events_roundtrip_and_python37_syntax(self):
+    def test_bounded_events_roundtrip(self):
         job = lc.LifecycleJob('test', lambda j: {'status': 'completed'})
         for index in range(250):
             job.emit('line %d' % index)
         self.assertEqual(len(job.snapshot()['events']), 200)
         self.assertIsNone(job.snapshot()['progress'])
         self.assertEqual(json.loads(json.dumps(job.snapshot())), job.snapshot())
-        if sys.version_info >= (3, 8):
-            ast.parse(Path(lc.__file__).read_text(encoding="utf-8"), feature_version=7)
         with self.assertRaises(ValueError):
             lc.clone_statement(dict(CONNECTION, password='a\\b'), redact=False)
 

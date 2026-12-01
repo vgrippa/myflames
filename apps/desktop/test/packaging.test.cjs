@@ -17,6 +17,38 @@ const artifact = (template, arch, ext) => template
   .replace('${productName}', pkg.productName).replace('${version}', pkg.version)
   .replace('${arch}', arch).replace('${ext}', ext).toLowerCase();
 
+test('every shell module the app requires is packaged', () => {
+  // 3.7.0 shipped main.cjs requiring web-contents-guard.cjs without packaging
+  // it, so the built app could not start. Every local require of a packaged
+  // file must name a packaged file too.
+  const packaged = new Set(config.files);
+  const missing = [];
+  for (const file of config.files.filter((name) => name.endsWith('.cjs'))) {
+    const source = fs.readFileSync(path.join(desktop, file), 'utf8');
+    for (const match of source.matchAll(/require\(\s*['"]\.\/([^'"]+)['"]\s*\)/g)) {
+      if (!packaged.has(match[1])) missing.push(file + ' -> ' + match[1]);
+    }
+  }
+  assert.deepEqual(missing, []);
+});
+
+test('every app.getPath name the shell asks for exists in the installed Electron', () => {
+  // 3.7.0 asked for app.getPath('localAppData'), which Electron does not have:
+  // the Windows app threw at startup and its smoke timed out with no output.
+  const types = fs.readFileSync(require.resolve('electron/electron.d.ts'), 'utf8');
+  const signature = types.match(/getPath\(name: ([^)]*)\): string;/);
+  assert.ok(signature, 'electron.d.ts lists the getPath names');
+  const known = new Set([...signature[1].matchAll(/'([A-Za-z]+)'/g)].map((match) => match[1]));
+  const unknown = [];
+  for (const file of config.files.filter((name) => name.endsWith('.cjs'))) {
+    const source = fs.readFileSync(path.join(desktop, file), 'utf8');
+    for (const match of source.matchAll(/\.getPath\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      if (!known.has(match[1])) unknown.push(file + ': ' + match[1]);
+    }
+  }
+  assert.deepEqual(unknown, []);
+});
+
 test('local builds explicitly disable Developer ID signing and notarization', () => {
   assert.equal(config.mac.identity, null);
   assert.equal(config.mac.notarize, false);
@@ -144,4 +176,67 @@ test('every packaging path fetches the bundled client before electron-builder ru
   assert.ok(step > 0 && step < workflow.indexOf('npm run package:win'));
   assert.match(workflow, /key: mysql-client-win32-x64-\$\{\{ steps\.mysql-client\.outputs\.sha256 \}\}/);
   assert.match(workflow, /path: apps\/desktop\/build\/mysql-client-cache/);
+});
+
+// The Microsoft Store package (MSIX/AppX). The Store signs it at
+// certification, so it is built unsigned with the identity Partner Center
+// reserved for product 9NS0NZGL63LF; any other identity is rejected on upload.
+test('the Store package carries the reserved Partner Center identity and stays unsigned', () => {
+  assert.equal(config.appx.identityName, 'ViniciusGrippa.myflames');
+  assert.equal(config.appx.publisher, 'CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E');
+  assert.equal(config.appx.publisherDisplayName, 'Vinicius Grippa');
+  assert.equal(config.appx.applicationId, 'myflames');
+  assert.equal(config.appx.addAutoLaunchExtension, false);
+  for (const key of ['certificateFile', 'certificatePassword', 'certificateSubjectName', 'certificateSha1']) {
+    assert.equal(config.appx[key], undefined, key);
+    assert.equal(config.win[key], undefined, key);
+  }
+  assert.equal(config.cscLink, undefined);
+  // The NSIS installer stays the only default Windows target; the Store
+  // package has its own script.
+  assert.deepEqual(config.win.target, [{ target: 'nsis', arch: ['x64'] }]);
+  assert.match(pkg.scripts['package:win:store'], /^electron-builder --win appx --x64 --publish never --config electron-builder\.json$/);
+});
+
+test('the Store package name is never one the in-place updater installs', () => {
+  const name = artifact(config.appx.artifactName, 'x64', 'appx');
+  assert.equal(name, 'myflames-' + pkg.version + '-windows-x64-store.appx');
+  assert.equal(updateFile.exec(name), null);
+});
+
+// Width and height from a PNG's IHDR chunk, and whether it has an alpha channel.
+function pngInfo(file) {
+  const bytes = fs.readFileSync(file);
+  assert.equal(bytes.toString('latin1', 1, 4), 'PNG', file);
+  assert.equal(bytes.toString('latin1', 12, 16), 'IHDR', file);
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20), alpha: bytes[25] === 6 };
+}
+
+test('every Store tile image is present at its size, on a transparent background', () => {
+  // electron-builder reads build/appx; a missing tile becomes its SampleAppx placeholder.
+  const tiles = {
+    'StoreLogo.png': [50, 50], 'StoreLogo.scale-200.png': [100, 100],
+    'Square44x44Logo.png': [44, 44], 'Square44x44Logo.scale-200.png': [88, 88],
+    'Square150x150Logo.png': [150, 150], 'Square150x150Logo.scale-200.png': [300, 300],
+    'Wide310x150Logo.png': [310, 150], 'Wide310x150Logo.scale-200.png': [620, 300],
+  };
+  for (const size of [16, 24, 32, 48, 256]) tiles[`Square44x44Logo.targetsize-${size}_altform-unplated.png`] = [size, size];
+  const folder = path.join(desktop, 'build', 'appx');
+  assert.deepEqual(fs.readdirSync(folder).sort(), Object.keys(tiles).sort());
+  for (const [name, [width, height]] of Object.entries(tiles)) {
+    assert.deepEqual(pngInfo(path.join(folder, name)), { width, height, alpha: true }, name);
+  }
+});
+
+test('CI builds and checks the Store package only after the installer is uploaded, as its own artifact', () => {
+  // A Windows checkout may have CRLF line endings.
+  const workflow = fs.readFileSync(path.join(desktop, '..', '..', '.github', 'workflows', 'windows-desktop.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const installerUpload = workflow.indexOf('name: myflames-windows-x64\n');
+  const storeBuild = workflow.indexOf('npm run package:win:store');
+  assert.ok(installerUpload > 0 && storeBuild > installerUpload, 'the Store build runs after the installer artifact is uploaded');
+  assert.ok(workflow.indexOf('name: Check the Store package') > storeBuild);
+  assert.ok(workflow.indexOf('name: myflames-windows-x64-store\n') > storeBuild);
+  // The installer artifact, which releases take, never carries the Store package.
+  const installerPaths = workflow.slice(installerUpload, workflow.indexOf('if-no-files-found', installerUpload));
+  assert.doesNotMatch(installerPaths, /appx|msix/);
 });

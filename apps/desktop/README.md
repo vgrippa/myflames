@@ -2,8 +2,8 @@
 
 This launcher opens the existing React/TypeScript workspace in Electron and
 starts its own Python backend. The workspace ships only as this macOS app; there
-is no browser version and `myflames ui` is deprecated (the launcher still uses it
-as the backend entry point). The Python CLI remains available for command-line use.
+is no browser version. The launcher starts the backend (`myflames/backend.py`,
+its `ui` mode) itself.
 
 The implementation and verification target is macOS on Apple Silicon. The
 `.app` bundles Electron, Python and the workspace, and opens directly from
@@ -18,7 +18,7 @@ and [Tanel Poder's SQL Plan FlameGraphs](https://tanelpoder.com/posts/visualizin
 
 ## Run
 
-Use Node.js 22.12 or newer and Python 3.7 or newer. Build the workspace first if
+Use Node.js 22.12 or newer and Python 3.14. Build the workspace first if
 its bundled assets are missing or stale:
 
 ```sh
@@ -36,8 +36,8 @@ path if needed. It must be an executable path, without extra arguments.
 
 Development data lives in the platform application data folder under
 `myflames-desktop-development`. The Python HOME and USERPROFILE are set to its
-`backend-home` subfolder. The desktop uses the vault backend and does not import
-the CLI's connections, passwords or workspace. `MYFLAMES_DESKTOP_DATA` can select
+`backend-home` subfolder. The desktop uses the vault backend and keeps its own
+connections, passwords and workspace. `MYFLAMES_DESKTOP_DATA` can select
 another directory. Paths resolving into the real `~/.myflames` are rejected,
 including symlink aliases. Do not share the desktop data directory between users.
 
@@ -52,7 +52,9 @@ exposes `window.myflamesDesktop.update` (`support()`, `prepare()` and
 and the main process answers only the workspace origin's top frame. Network requests stay on the
 owned loopback origin. External HTTPS links to the supported documentation,
 download and inspiration sites open in the normal browser. Other navigation,
-popups and permission requests are denied. Native Edit menu copy/paste remains
+popups and permission requests are denied, for every page the app creates, not
+only the workspace window (`web-contents-guard.cjs`). WebRTC and WebTransport,
+which the request filter cannot see, are turned off. Native Edit menu copy/paste remains
 available; clipboard permissions and additional desktop integrations need
 separate review before release.
 
@@ -199,7 +201,7 @@ Apple Silicon build was verified with Python 3.14). From the repository root:
 
 ```sh
 python3 -m venv local/desktop-build-venv
-local/desktop-build-venv/bin/python -m pip install -r apps/desktop/requirements-build.txt
+local/desktop-build-venv/bin/python -m pip install --require-hashes -r apps/desktop/requirements-build.txt
 npm --prefix apps/workspace run build
 local/desktop-build-venv/bin/python apps/desktop/scripts/build-backend.py
 CSC_IDENTITY_AUTO_DISCOVERY=false npm --prefix apps/desktop run package:mac
@@ -215,7 +217,7 @@ Copy `apps/desktop/dist/mac-arm64/myflames.app` to your Applications folder and
 double-click it (Control-click and Open the first time, because the app is
 unsigned; or `xattr -dr com.apple.quarantine` on the copy). No terminal, Node.js
 or separately installed Python is required to run the bundle. Its data lives under `~/Library/Application Support/myflames-desktop`,
-separate from development data and the CLI workspace. Connections must be added
+separate from development data. Connections must be added
 there independently.
 
 The macOS configuration explicitly disables Developer ID signing and
@@ -242,6 +244,14 @@ the per-server choice).
 It does not connect to a database. Packaged test mode
 requires both `--smoke` and `MYFLAMES_DESKTOP_SMOKE=1`; normal Finder launches do
 not enter it.
+
+A packaged build refuses to start with Chromium's remote debugging switches
+(`--remote-debugging-port`, `--remote-debugging-pipe`): they open an
+unauthenticated loopback DevTools endpoint. The editor-settings and
+preferences smokes attach through that endpoint, so they set
+`MYFLAMES_DESKTOP_AUTOMATION=1` as the explicit opt-in; any other packaged
+launch with the switch quits instead. The variable has no effect on a
+development run.
 
 ## Build the signed release
 
@@ -367,7 +377,7 @@ run from the repository root in Git Bash:
 
 ```sh
 python -m venv local/desktop-build-venv
-local/desktop-build-venv/Scripts/python.exe -m pip install -r apps/desktop/requirements-build.txt
+local/desktop-build-venv/Scripts/python.exe -m pip install --require-hashes -r apps/desktop/requirements-build.txt
 npm --prefix apps/workspace ci
 npm --prefix apps/workspace run build
 local/desktop-build-venv/Scripts/python.exe apps/desktop/scripts/build-backend.py
@@ -383,7 +393,7 @@ installer is unsigned: SmartScreen says "Windows protected your PC" until you
 choose More info, then Run anyway. It installs for the current user without an
 administrator prompt, under `%LOCALAPPDATA%\Programs\myflames-desktop`, with Start menu
 and desktop shortcuts and an uninstaller in Settings > Apps. Its data lives in
-`%APPDATA%\myflames-desktop`, separate from the command-line workspace.
+`%APPDATA%\myflames-desktop`, separate from development data.
 
 Releases attach this installer and its `.sha256` from the workflow run of the release commit, as an unsigned preview. In-place updates stage that installer after checking it against the release's SHA-256; when the app quits, after the backend stopped, it runs the installer from the updates folder detached, without a shell (`<setup>.exe --updated /S`, silent, keeping the app's data, plus `--force-run` after **Restart to update** so the new version opens). Because the installer is unsigned, the update is trusted through HTTPS from GitHub's release hosts and the SHA-256 published in the same release; an Authenticode publisher check is to be added when Windows signing lands. Known gaps:
 
@@ -394,4 +404,82 @@ Releases attach this installer and its `.sha256` from the workflow run of the re
   Object supervision, and the parent watch in `scripts/backend-entry.py` is POSIX
   only. Ending `myflames.exe` in Task Manager during a 120 s query left the
   backend gone but its `mysql.exe` running the query to the end.
-- The installer and the app are not code signed.
+- The installer and the app are not code signed (the Microsoft Store package
+  below is signed by the Store).
+
+## Build the Microsoft Store package
+
+Windows signing goes through the Microsoft Store: the Store signs every
+package it certifies, so the package is built unsigned and no certificate is
+needed. The product is reserved in Partner Center as an "MSIX or PWA app"
+(Store ID `9NS0NZGL63LF`); `electron-builder.json` holds its identity in the
+`appx` block (`ViniciusGrippa.myflames`, publisher
+`CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E`), and the Store rejects an upload
+with any other identity.
+
+After the installer steps, the `Windows desktop` workflow runs
+`npm run package:win:store` (electron-builder's `appx` target), checks the
+package (identity, publisher, version `<version>.0`, the `runFullTrust`
+capability, no signature, and tile images identical to `build/appx`) and
+uploads `myflames-<version>-windows-x64-store.appx` with its `.sha256` as the
+`myflames-windows-x64-store` artifact. The package needs `makeappx.exe`, so it
+builds only on Windows, after the same steps as the installer. It is for Store
+submission and lab sideloading only: releases never attach it
+(`check_release_assets.py` refuses `.appx` and `.msix`).
+
+The tile images in `build/appx` (the one tracked folder under `build/`) are
+rendered from `docs/brand/myflames-app-icon.svg` on a transparent background.
+A missing tile would fall back to electron-builder's sample placeholder, which
+the Store rejects; `test/packaging.test.cjs` checks every name and size.
+
+A copy installed from the Store differs from the NSIS install:
+
+- Updates come from the Store. Electron sets `process.windowsStore`, in-place
+  updates are off, and Software update shows "The Microsoft Store installs
+  updates for this copy of myflames." without **Download update** (the GitHub
+  installer would add a second, separate copy).
+- A Store copy keeps its data in its own folder, `myflames-desktop-store`
+  (under `%APPDATA%` and, for updates, tools and runtime files,
+  `%LOCALAPPDATA%`), and Windows creates both in the package's private
+  `LocalCache`. It never opens an NSIS install's `myflames-desktop` folder:
+  Windows would change existing files there in place but put new ones (a
+  SQLite journal, the vault's temporary file) in the package folder. So a
+  Store copy does not share saved connections with an NSIS install, and
+  uninstalling it removes its data.
+- The app resolves each data folder's real path after creating it
+  (`createDataFolder` in `backend.cjs`). Resolved before, the path pointed
+  outside the package folder and the backend's isolation check refused to
+  start ("Desktop backend data must remain inside its isolated application
+  directory", seen in the lab on 2026-12-01).
+
+To test the package before a submission, on a Windows machine with Developer
+Mode on (Settings > System > For developers), in PowerShell:
+
+```powershell
+Rename-Item myflames-<version>-windows-x64-store.appx store.zip
+Expand-Archive store.zip store
+Add-AppxPackage -Register .\store\AppxManifest.xml
+# Open myflames from Start; when done:
+Get-AppxPackage ViniciusGrippa.myflames | Remove-AppxPackage
+```
+
+Check that the backend starts, saved connections and bundled clients work, an
+SSH tunnel connects, a dump, restore and clone run and stop on quit, a
+downloaded tool runs, and Software update offers no download.
+
+The Store signs whatever is uploaded, so a release submits the package built
+for the release commit itself, never one from a pull request run or another
+commit:
+
+```sh
+python3 scripts/fetch_store_package.py <release commit, full SHA> local/store-<version>
+```
+
+It picks the successful push run of `Windows desktop` on master for that
+commit, downloads its `myflames-windows-x64-store` artifact into the new
+folder and checks the package against its `.sha256`, the identity above and
+the commit's version; when any check fails it deletes the download. Upload that `.appx` in Partner Center (Product >
+Packages), together with the store listing, a privacy policy URL that covers
+the app, the age rating and a justification for the `runFullTrust` restricted
+capability, which every Electron app needs. Each submission needs a higher
+version than the last.

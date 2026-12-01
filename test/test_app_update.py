@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import socket
 import ssl
 import tempfile
@@ -155,6 +157,18 @@ class TestAppUpdate(unittest.TestCase):
             self.assertEqual(res["schema_version"], "app-update-1.0")
             self.assertEqual(res["latest_version"], "99.0.0")
             self.assertTrue(res["update_available"])
+
+    def test_check_for_updates_test_hook_is_ignored_by_a_frozen_backend(self):
+        # Security audit SA2 hardening: a packaged backend never simulates a
+        # release, whatever MYFLAMES_TEST_UPDATE says.
+        release = json.dumps({'tag_name': 'v98.0.0', 'assets': []}).encode()
+        with patch.dict("os.environ", {"MYFLAMES_TEST_UPDATE": "99.0.0"}), \
+                patch.dict("myflames.app_update._CACHE", clear=True), \
+                patch.object(app_update.sys, 'frozen', True, create=True), \
+                patch.object(app_update, '_read_release', return_value=release):
+            res = check_for_updates(force=True)
+        self.assertEqual(res["latest_version"], "98.0.0")
+        self.assertNotIn("Simulated", res["release_title"])
 
     def test_download_binary_update_without_asset(self):
         with patch("webbrowser.open") as mock_open:
@@ -1427,6 +1441,56 @@ class TestUpdateStaging(unittest.TestCase):
                     self.assertIn('The download does not match its published checksum.', result['message'])
                     self.browser.assert_called_once_with(app_update.GITHUB_RELEASES_URL + '/latest')
                 self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def test_manual_download_marks_the_saved_file_for_the_operating_system(self):
+        # Security audit SA2-2: the saved file gets the macOS quarantine
+        # attribute (this class patches sys.platform to darwin); a marking
+        # failure is logged and never fails the download.
+        self.replies()
+        with patch.object(app_update.subprocess, 'run') as runner:
+            result = download_binary_update(self.URL)
+        self.assertEqual(result['status'], 'downloaded')
+        runner.assert_called_once()
+        command = runner.call_args[0][0]
+        self.assertEqual(command[:3], ['/usr/bin/xattr', '-w', 'com.apple.quarantine'])
+        self.assertRegex(command[3], r'^0083;[0-9a-f]+;myflames;[0-9A-F-]{36}$')
+        self.assertEqual(command[4], result['download_path'])
+        Path(result['download_path']).unlink()
+        self.assertEqual(list(self.downloads.iterdir()), [])
+        self.replies()
+        with patch.object(app_update.subprocess, 'run', side_effect=OSError('read-only volume')), \
+                patch('sys.stderr', new_callable=io.StringIO) as err:
+            result = download_binary_update(self.URL)
+        self.assertEqual(result['status'], 'downloaded', 'a marking failure never fails the download')
+        self.assertIn('could not be marked', err.getvalue())
+        Path(result['download_path']).unlink()
+        self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def test_mark_of_the_web_stream_on_windows_and_quarantine_on_macos(self):
+        target = self.downloads / 'myflames-99.0.0-windows-x64-setup.exe'
+        target.write_bytes(self.BODY)
+        app_update._mark_downloaded_from_internet(str(target), self.URL, platform='win32')
+        stream = Path(str(target) + ':Zone.Identifier')
+        content = stream.read_text()
+        self.assertIn('[ZoneTransfer]', content)
+        self.assertIn('ZoneId=3', content)
+        self.assertIn('HostUrl=' + self.URL, content)
+        stream.unlink()
+        # A write that fails (no such folder) is logged, never raised.
+        with patch('sys.stderr', new_callable=io.StringIO) as err:
+            app_update._mark_downloaded_from_internet(
+                str(self.downloads / 'absent' / 'update.exe'), self.URL, platform='win32')
+        self.assertIn('could not be marked', err.getvalue())
+        # Other platforms are left alone.
+        app_update._mark_downloaded_from_internet(str(target), self.URL, platform='linux')
+        self.assertEqual([p.name for p in self.downloads.iterdir()], [target.name])
+        if hasattr(os, 'uname') and os.uname().sysname == 'Darwin':
+            # The real attribute on a real file: macOS accepts the value. (This
+            # class patches sys.platform, so ask the kernel.)
+            app_update._mark_downloaded_from_internet(str(target), self.URL, platform='darwin')
+            value = subprocess.check_output(
+                ['/usr/bin/xattr', '-p', 'com.apple.quarantine', str(target)]).decode('ascii')
+            self.assertRegex(value.strip(), r'^0083;[0-9a-f]+;myflames;[0-9A-F-]{36}$')
 
     def test_checksum_transport_rejects_oversize_wrong_name_and_unsafe_urls(self):
         for checksum in (b'x' * 1025, ('0' * 64 + '  other.zip\n').encode()):

@@ -7,11 +7,9 @@ These tests do not contact a database, inspect the user's saved connections,
 or execute the shell/SQL commands that the advisor returns for display.
 """
 
-import ast
 import copy
 import json
 import shlex
-import sys
 import unittest
 from pathlib import Path
 
@@ -2001,12 +1999,8 @@ class BootstrapGuardTests(unittest.TestCase):
 
 
 class ProjectInvariantTests(unittest.TestCase):
-    def test_python_37_syntax_and_plain_user_facing_text(self):
+    def test_plain_user_facing_text(self):
         text = Path(recovery.__file__).read_text(encoding="utf-8")
-        if sys.version_info >= (3, 8):
-            ast.parse(text, feature_version=(3, 7))
-        else:
-            ast.parse(text)
         self.assertNotIn("\u2014", text)
         self.assertNotIn("G" + "Cache", text)
         self.assertNotIn("local/", text)

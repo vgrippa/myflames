@@ -2,7 +2,8 @@
 // desktop app, Update downloads and verifies the update file and hands it to
 // the app; Restart to update installs it (or it installs when you quit).
 // Elsewhere, or when this copy cannot replace itself, Download update saves
-// the installer to the Downloads folder as before.
+// the installer to the Downloads folder as before. A Microsoft Store copy is
+// updated by the Store, so it shows the reason and offers no download.
 import { useEffect, useRef, useState } from "react";
 import { appUpdateStatus, appVersion, downloadAppUpdate, type AppUpdateInfo } from "./api";
 import { Icon } from "./components";
@@ -96,6 +97,8 @@ export function UpdateDialog({
   const unknownState = !updateInfo && !isNewer;
   // In place: the desktop app can replace this copy. Unknown (null) until it answers.
   const inPlace = desktopUpdate() ? (s.support ? s.support.supported : null) : false;
+  // A Microsoft Store copy gets its updates from the Store: no download here.
+  const storeCopy = !!desktopUpdate() && s.support?.store === true;
   const percent = stagingPercent(s.staging);
   const downloadingNow = s.installing && s.staging?.state === "running";
 
@@ -174,7 +177,7 @@ export function UpdateDialog({
 
         {isNewer && !s.ready && inPlace === false && s.support?.reason && (
           <p className="hint update-in-place-hint">
-            {s.support.reason} Download update saves the installer in your Downloads folder instead.
+            {storeCopy ? s.support.reason : `${s.support.reason} Download update saves the installer in your Downloads folder instead.`}
           </p>
         )}
 
@@ -249,7 +252,7 @@ export function UpdateDialog({
             {s.checking ? (<><span className="spinner" aria-hidden="true" /><span>Checking…</span></>) : <span>Check again</span>}
           </button>
         )}
-        {isNewer && !s.ready && (inPlace === false || s.installError) && (
+        {isNewer && !s.ready && !storeCopy && (inPlace === false || s.installError) && (
           <button
             type="button"
             className={inPlace === false ? "button primary" : "text-button"}

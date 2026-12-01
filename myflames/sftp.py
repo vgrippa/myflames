@@ -30,7 +30,7 @@ import tempfile
 import threading
 import time
 
-from . import dbops, ssh_tunnel
+from . import dbops, read_cancel, ssh_tunnel
 from .connector import ConnectorError, terminal_text
 
 INIT, VERSION, OPEN, CLOSE, READ, WRITE, LSTAT, FSTAT = 1, 2, 3, 4, 5, 6, 7, 8
@@ -45,6 +45,13 @@ CHUNK_SIZE = 256 * 1024
 SAFE_CHUNK = 32 * 1024
 PIPELINE = 8
 PACKET_TIMEOUT = 30.0
+# One packet timeout bounds each READ; a trickling peer (one byte per READ)
+# must not stretch a small evidence read beyond one shared deadline.
+READ_SMALL_DEADLINE = 30.0
+# A kill between askpass creation and sign-in leaves the 0600 secret file
+# behind; sign-in never legitimately takes an hour, so older helpers are
+# stale and swept.
+ASKPASS_MAX_AGE = 3600
 MAX_PACKET = 1024 * 1024
 MAX_ENTRIES = 100000
 _STATUS_NAMES = {1: 'End of file', 2: 'No such file', 3: 'Permission denied', 4: 'Failure',
@@ -219,6 +226,44 @@ class _Askpass(object):
 
     def close(self):
         shutil.rmtree(self.directory, ignore_errors=True)
+
+
+_ASKPASS_ENTRY = re.compile(r'(askpass|parent|[0-9a-f]{32})\Z')
+
+
+def sweep_askpass_folders(root=None, now=None):
+    """Remove askpass folders an earlier myflames process left behind (it was
+    killed between helper creation and sign-in): only folders named like ours,
+    owned by this user, past the age a sign-in could take, holding nothing but
+    the helper's own files, and never through a link. Returns the removed."""
+    root = root or tempfile.gettempdir()
+    now = time.time() if now is None else now
+    removed = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return removed
+    for name in names:
+        if not name.startswith('myflames-ssh-'):
+            continue
+        path = os.path.join(root, name)
+        try:
+            info = os.lstat(path)
+            if not statmod.S_ISDIR(info.st_mode):
+                continue
+            if hasattr(os, 'getuid') and info.st_uid != os.getuid():
+                continue
+            if now - info.st_mtime < ASKPASS_MAX_AGE:
+                continue
+            entries = os.listdir(path)
+            if any(not _ASKPASS_ENTRY.match(entry) or os.path.islink(os.path.join(path, entry))
+                   or not os.path.isfile(os.path.join(path, entry)) for entry in entries):
+                continue
+            shutil.rmtree(path)
+            removed.append(path)
+        except OSError:
+            continue
+    return removed
 
 
 def check_password(password):
@@ -510,6 +555,9 @@ def _ssh_environment(secret):
         if os.name == 'nt':
             raise SftpAuthError('SSH password and key passphrase sign-in are unavailable on Windows in this build. '
                                 'Use SSH keys without a passphrase or an agent.')
+        # A killed process never closed its helper: sweep stale leftovers
+        # before this login adds its own folder.
+        sweep_askpass_folders()
         try:
             helper = _Askpass(secret)
         except Exception:
@@ -862,7 +910,12 @@ class SftpSession(object):
                     if opened['size'] != size:
                         raise SftpError('The remote file changed while it was opened; read it again.', reason='changed')
                     output = bytearray()
+                    deadline = time.monotonic() + READ_SMALL_DEADLINE
                     while len(output) < size:
+                        read_cancel.check()
+                        if time.monotonic() >= deadline:
+                            raise SftpError('The SFTP server did not finish the file read within %g seconds.'
+                                            % READ_SMALL_DEADLINE, reason='io')
                         amount = min(self.read_chunk, size - len(output))
                         try:
                             packet = self._request(READ, _string(handle) + struct.pack('>QI', len(output), amount), DATA)

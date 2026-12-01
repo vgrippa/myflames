@@ -1,5 +1,5 @@
 """
-Metadata collectors used by the CLI when running against a live server.
+Metadata collectors used when running against a live server.
 
 Three collectors are exposed, each enabled by default and individually
 toggleable via CLI flags (``--no-collect-schema``, ``--no-collect-stats``,
@@ -281,7 +281,7 @@ def extract_table_references(sql, default_schema=None, limit=None):
 
 
 def extract_table_names(sql, default_schema=None):
-    """Deduplicated table names for the CLI's existing metadata collectors."""
+    """Deduplicated table names for the existing metadata collectors."""
     pairs, _ = extract_table_references(sql, default_schema)
     return [(schema + "." + table) if schema else table for schema, table in pairs]
 

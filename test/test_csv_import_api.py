@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from email.message import Message
@@ -325,6 +326,37 @@ class FileTest(Base):
             os.mkfifo(fifo)
             with self.assertRaisesRegex(ValueError, 'not a regular file'):
                 self.call('/api/import/csv/open-path', {'path': fifo})
+
+    def test_open_path_refuses_myflames_private_files(self):
+        # SA1-4: the vault and workspace store files are never opened, named
+        # directly, through a link outside the folder or through a .. spelling.
+        folder = os.path.join(self.home.name, '.myflames')
+        os.makedirs(os.path.join(folder, 'sub'), exist_ok=True)
+        for name in ('vault.key', 'credentials.vault', 'workspace.sqlite3'):
+            target = os.path.join(folder, name)
+            if not os.path.exists(target):
+                with open(target, 'w') as handle:
+                    handle.write('secret,material\n1,2\n')
+            spellings = [target, os.path.join(folder, 'sub', '..', name)]
+            if hasattr(os, 'symlink'):
+                link = os.path.join(self.home.name, 'looks-public-%s.csv' % name)
+                os.symlink(target, link)
+                spellings.append(link)
+            for spelling in spellings:
+                with self.subTest(path=spelling), self.assertRaisesRegex(ValueError, 'private to myflames'):
+                    self.call('/api/import/csv/open-path', {'path': spelling})
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'FIFOs required')
+    def test_a_fifo_swapped_in_after_open_answers_at_once(self):
+        # SA1-5: replacing the chosen file with a FIFO must not block a worker.
+        opened = self.open()
+        path = os.path.join(self.home.name, 'data.csv')
+        os.remove(path)
+        os.mkfifo(path)
+        started = time.monotonic()
+        with self.assertRaises(ValueError):
+            self.call('/api/import/csv/inspect', {'file_id': opened['file_id']})
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_unknown_file_id(self):
         with self.assertRaisesRegex(ValueError, 'no longer open'):

@@ -334,12 +334,19 @@ class TestQueryValidation(unittest.TestCase):
                 "SELECT JSON_EXTRACT(doc,'$.n'), ABS(n), DATE_FORMAT(NOW(),'%Y') FROM t",
                 'WITH c(n) AS (SELECT 1) SELECT * FROM c WHERE n IN (1,2)',
                 'WITH `c`(`n`) AS (SELECT 1) SELECT * FROM `c`',
-                'SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t',
                 'SELECT CAST(n AS DECIMAL(10,2)) FROM t',
                 "SELECT 'mutate_rows()', `mutate_rows` FROM t"):
             with self.subTest(query=query):
                 self.assertIsNone(capture_problem(query))
                 self.assertEqual(bind_query(query), query)
+        # Window and hash names are native only with established engine and
+        # version facts (dbops._native_read_functions): without facts the
+        # intersection over all supported versions excludes them.
+        for query in ('SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t', "SELECT MD5('a')"):
+            with self.subTest(query=query):
+                self.assertIsNone(capture_problem(query, engine='mysql', server_version='8.4.0'))
+                self.assertEqual(bind_query(query, engine='mysql', server_version='8.4.0'), query)
+                self.assertIsNotNone(capture_problem(query))
 
     def test_backslash_quote_cannot_split_statements_under_no_backslash_escapes(self):
         """With sql_mode NO_BACKSLASH_ESCAPES the mysql client reads '\\' as a
@@ -907,23 +914,6 @@ class TestCaptureProtocol(unittest.TestCase):
         self.assertTrue(job.cancelled.is_set())
         self.assertIsNone(job.process)
         self.assertIsNone(job.connection_id)
-
-    def test_capture_cli_ctrl_c_reaches_the_server(self):
-        from myflames import workspace_cli
-        events = []
-        proc = self._interrupted_client(events, '__myflames_fixed')
-        stderr = io.StringIO()
-        with patch('myflames.live.uuid.uuid4', return_value=MagicMock(hex='fixed')), \
-                patch('myflames.live.subprocess.Popen', return_value=proc), \
-                patch('myflames.live.threading.Thread', self._InlineThread), \
-                patch('myflames.live.threading.Timer'), patch('sys.stderr', stderr):
-            with self.assertRaises(SystemExit) as caught:
-                workspace_cli.cmd_capture(['-h', 'db.internal', '-u', 'app', '-pprivate-secret',
-                                           '-e', 'SELECT 1', '--mode', 'analyze'])
-        self.assertEqual(caught.exception.code, 2)
-        self.assertIn('Capture cancelled.', stderr.getvalue())
-        self.assertEqual([e for e in events if isinstance(e, tuple)], [('server', 'KILL QUERY 42')])
-        self.assertNotIn('private-secret', stderr.getvalue())
 
     def test_timeout_cancellation_prevents_partial_success(self):
         job = LiveJob(payload())

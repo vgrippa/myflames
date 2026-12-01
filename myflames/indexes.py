@@ -1,8 +1,8 @@
 """Index health: unused indexes, redundant indexes, and tables read mostly by
 full scans, for one schema or the whole server.
 
-:func:`index_report` returns the ``indexes-1.0`` envelope shared by
-``myflames indexes`` and the workspace's Server > Indexes tab. It is a single
+:func:`index_report` returns the ``indexes-1.0`` envelope behind
+the workspace's Server > Indexes tab. It is a single
 read, run only when the user asks: the Performance Schema tables it reads
 cost time proportional to the number of tables and open table handles.
 
@@ -811,7 +811,7 @@ def _notes(server, raw, report, schema, source, instrument_off, notes, partition
                      "information_schema.STATISTICS, which is slow on servers with many tables; choose a "
                      "schema next time.")
 
-# ---- text output for the CLI -------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 
 # Why a table is under No data, for the text output (Indexes.tsx NO_DATA).
@@ -875,10 +875,9 @@ def format_text(report):
                  ms_text(f["fetch_ms_without_index"]), "yes" if f["mostly"] else ""] for f in report["full_scans"]]
         lines.extend("  " + l for l in table_text(
             ["TABLE", ">NO INDEX", ">INDEXED", ">SHARE", ">READ TIME", "MOSTLY"], rows).split("\n"))
-        from shlex import quote
         first = report["full_scans"][0]
-        lines.append("  Statements: myflames top --order no_index --table %s" %
-                     quote("%s.%s" % (first["schema"], first["table"])))
+        lines.append("  Statements: the Top statements view, order 'Reads without an index', table %s" %
+                     "%s.%s" % (first["schema"], first["table"]))
     if report["no_data"]:
         lines.append("")
         lines.append("NO DATA (never listed as unused: there is nothing to judge)")

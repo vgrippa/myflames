@@ -1,7 +1,7 @@
 """Sessions: every connection on a MySQL or MariaDB server, post-processed.
 
-:func:`sessions_report` returns the ``sessions-1.0`` envelope shared by
-``myflames sessions`` and the workspace's Server > Sessions view: the process
+:func:`sessions_report` returns the ``sessions-1.0`` envelope behind
+the workspace's Server > Sessions view: the process
 list joined with InnoDB's open transactions, each session flagged
 (``long_running``, ``idle_in_trx``, ``lock_wait``, ``system_thread``,
 ``own_connection``) and graded ok / watch / problem, plus a server-wide
@@ -865,7 +865,7 @@ def at_or_worse(report, level):
     return [s for s in report["sessions"] if SEVERITY.get(s["status"], -1) >= floor]
 
 
-# ---- text output for the CLI ----------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 _MARK = {"ok": "", "watch": "WATCH", "problem": "PROBLEM", "unknown": "?"}
 

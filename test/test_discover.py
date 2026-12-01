@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from myflames import discover, ui, workspace_cli
+from myflames import discover, ui
 from myflames.connector import ConnectorError, PartialReadError
 from myflames.live import normalize_capture
 
@@ -430,153 +430,52 @@ class FakeFactory(object):
 
 
 class TestDiscoverCLI(unittest.TestCase):
-    def call(self, command, conn, *args):
-        factory = FakeFactory(conn)
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                getattr(workspace_cli, 'cmd_' + command)(list(args))
-            except SystemExit as exc:
-                code = exc.code
-        return code, out.getvalue(), err.getvalue(), factory
+    """The report builders the removed top/running commands drove
+    (discover.top_report, discover.running_report; the /api/live/top and
+    /api/live/running endpoints in TestDiscoverAPI return the same reports)."""
 
     def top_conn(self):
         return mysql_top('8.4.3', [digest_row('SELECT * FROM `orders`', no_index=1, examined=900,
                                               sent=3, sample='SELECT * FROM orders WHERE id > 5')])
 
-    def test_top_json_shape_and_connection_flags(self):
-        code, out, err, factory = self.call('top', self.top_conn(), '-h', 'db', '-P', '3307',
-                                            '-u', 'app', '-p' + PASSWORD, '--json', '--limit', '7',
-                                            '--order', 'avg')
-        self.assertEqual(code, 0)
-        data = json.loads(out)
+    def test_top_json_shape(self):
+        data = discover.top_report(self.top_conn(), 7, None, 'avg')
         self.assertEqual(data['schema_version'], 'top-1.0')
         self.assertEqual(data['order'], 'avg')
         self.assertEqual(data['limit'], 7)
         self.assertEqual(data['statements'][0]['flags'], ['no_index_used', 'low_selectivity'])
-        self.assertEqual((factory.options['host'], factory.options['port'], factory.options['user'],
-                          factory.options['password']), ('db', 3307, 'app', PASSWORD))
-        # Notes travel inside the JSON; stderr stays empty for machine callers.
+        # Notes travel inside the report, for machine callers too.
         self.assertTrue(data['notes'])
-        self.assertEqual(err, '')
+        self.assertNotIn(PASSWORD, json.dumps(data))
 
-    def test_top_human_table_goes_to_stdout_and_quiet_silences_notes(self):
-        code, out, err, _ = self.call('top', self.top_conn(), '-q')
-        self.assertEqual(code, 0)
-        self.assertIn('TOTAL', out.splitlines()[0])
-        self.assertIn('SELECT * FROM orders WHERE id > 5', out)
-        self.assertIn('no_index_used,low_selectivity', out)
-        self.assertEqual(err, '')
-
-    def test_top_writes_output_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'top.json')
-            code, out, err, _ = self.call('top', self.top_conn(), '--json', '-o', path)
-            self.assertEqual(code, 0)
-            self.assertEqual(out, '')
-            with open(path) as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'top-1.0')
-            self.assertIn('Written to', err)
-
-    def test_top_failures_exit_2_and_redact_the_password(self):
+    def test_top_performance_schema_off_is_a_value_error(self):
         conn = FakeConn('10.11.9-MariaDB', [server('10.11.9-MariaDB', ps_on=False)])
-        code, out, err, _ = self.call('top', conn, '-p' + PASSWORD)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('performance_schema=ON', err)
-        leaking = FakeConn('8.4.3', [('@@version', ConnectorError('bad login ' + PASSWORD))])
-        code, out, err, _ = self.call('top', leaking, '-p' + PASSWORD)
-        self.assertEqual(code, 2)
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('[redacted]', err)
-        for argv in (['--limit', '0'], ['--limit', '201'], ['--order', 'bogus']):
-            code, _, _, _ = self.call('top', self.top_conn(), *argv)
-            self.assertEqual(code, 2)
+        with self.assertRaisesRegex(ValueError, 'performance_schema=ON'):
+            discover.top_report(conn)
 
-    def test_server_text_cannot_drive_the_terminal(self):
+    def test_server_text_is_kept_exact_in_the_report(self):
         """A sample statement planted by another user carries an OSC 52
-        clipboard write, a CSI clear and a carriage return: text output shows
-        them escaped, JSON keeps the exact value, errors are escaped too."""
+        clipboard write, a CSI clear and a carriage return: the report keeps
+        the exact value."""
         planted = "SELECT * FROM orders /*\x1b]52;c;ZXZpbA==\x07\x9b2J\r*/"
-        controls = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+        conn = mysql_top('8.4.3', [digest_row('SELECT * FROM `orders`', sample=planted)])
+        data = discover.top_report(conn)
+        self.assertEqual(data['statements'][0]['sample_text'], planted)
 
-        def conn():
-            return mysql_top('8.4.3', [digest_row('SELECT * FROM `orders`', sample=planted)])
-        code, out, err, _ = self.call('top', conn())
-        self.assertEqual(code, 0)
-        self.assertIsNone(controls.search(out + err))
-        # The SQL column folds whitespace (the carriage return) into a space.
-        self.assertIn('\\u001b]52;c;ZXZpbA==\\u0007\\u009b2J */', out)
-        code, out, err, _ = self.call('top', conn(), '--json')
-        self.assertIsNone(controls.search(out))
-        self.assertEqual(json.loads(out)['statements'][0]['sample_text'], planted)
-        running = FakeConn('8.4.3', [server('8.4.3'), ('processlist', processlist([
-            [42, 'app\x1b[8m', 'h:1', 'shop', 'Query', 12, 'Sending data', planted]]))])
-        code, out, err, _ = self.call('running', running, '-q')
-        self.assertEqual(code, 0)
-        self.assertIsNone(controls.search(out))
-        self.assertIn('app\\u001b[8m', out)
-        failing = FakeConn('8.4.3', [('@@version', ConnectorError('ERROR 1045: \x1b]0;owned\x07denied'))])
-        code, out, err, _ = self.call('top', failing)
-        self.assertEqual(code, 2)
-        self.assertIsNone(controls.search(err))
-        self.assertIn('\\u001b]0;owned\\u0007denied', err)
-
-    def test_running_table_json_and_bad_min_seconds(self):
+    def test_running_report_and_min_seconds(self):
         def conn():
             return FakeConn('8.4.3', [server('8.4.3'), ('processlist', processlist([
                 [42, 'app', 'h:1', 'shop', 'Query', 12, 'Sending data', 'SELECT * FROM orders']]))])
-        code, out, err, _ = self.call('running', conn())
-        self.assertEqual(code, 0)
-        self.assertIn('SELECT * FROM orders', out)
-        self.assertIn('--explain ID', err)
-        code, out, _, _ = self.call('running', conn(), '--json', '--min-seconds', '5')
-        self.assertEqual(json.loads(out)['schema_version'], 'running-1.0')
-        code, _, _, _ = self.call('running', conn(), '--min-seconds', '-1')
-        self.assertEqual(code, 2)
-        code, out, err, _ = self.call('running', FakeConn('8.4.3', [server('8.4.3'), ('processlist', '')]))
-        self.assertEqual((code, out), (0, 'ID  TIME  USER  DB  STATE  SQL\n'))
-        self.assertIn('No statements are running', err)
+        report = discover.running_report(conn())
+        self.assertEqual(report['schema_version'], 'running-1.0')
+        self.assertEqual([s['info'] for s in report['statements']], ['SELECT * FROM orders'])
+        report = discover.running_report(conn(), 5)
+        self.assertEqual(report['min_seconds'], 5)
+        with self.assertRaises(ValueError):
+            discover.running_report(conn(), -1)
+        report = discover.running_report(FakeConn('8.4.3', [server('8.4.3'), ('processlist', '')]))
+        self.assertEqual(report['statements'], [])
 
-    def test_running_explain_prints_raw_plan_json_with_estimate_note(self):
-        code, out, err, factory = self.call('running', explain_conn('8.4.3', [('FOR CONNECTION', MYSQL_V2_PLAN)]),
-                                            '--explain', '42')
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out), json.loads(MYSQL_V2_PLAN))
-        self.assertIn('Estimated plan', err)
-        self.assertEqual(factory.options['query_timeout'], 40)
-        code, out, err, _ = self.call('running', explain_conn('8.4.3', [('FOR CONNECTION', MYSQL_V2_PLAN)]),
-                                      '--explain', '42', '--json', '-q')
-        data = json.loads(out)
-        self.assertEqual((data['schema_version'], data['mode']), ('explain-connection-1.0', 'explain'))
-        self.assertEqual(err, '')
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'plan.json')
-            code, out, _, _ = self.call('running', explain_conn('8.4.3', [('FOR CONNECTION', MYSQL_V2_PLAN)]),
-                                        '--explain', '42', '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            with open(path) as handle:
-                ui._plan({'plan': handle.read()})
-        code, out, err, _ = self.call('running', explain_conn('8.0.36', []), '--explain', '42')
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('MySQL 8.3', err)
-        code, _, _, _ = self.call('running', explain_conn('8.4.3', []), '--explain', '0')
-        self.assertEqual(code, 2)
-
-    def test_root_dispatch_and_help_list_the_subcommands(self):
-        from myflames import cli
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(sys, 'argv', ['myflames', 'top', '--help']), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            with self.assertRaises(SystemExit) as caught:
-                cli.main()
-        self.assertEqual(caught.exception.code, 0)
-        self.assertIn('myflames top', out.getvalue())
-        source = inspect.getsource(cli.main)
-        self.assertIn('top       List the heaviest statements', source)
-        self.assertIn('sessions  Every connection', source)
-        self.assertIn('running   Deprecated alias of sessions', source)
 
 
 class TestDiscoverAPI(unittest.TestCase):
@@ -630,13 +529,7 @@ class TestDiscoverAPI(unittest.TestCase):
 
 
 
-class TestProfileCLI(unittest.TestCase):
-    """--profile on capture/top/running and the profiles subcommand.
-
-    A temporary HOME and MYFLAMES_SECRET_BACKEND=vault keep the real keychain
-    and workspace untouched.
-    """
-
+class TestProfileStore(unittest.TestCase):
     def setUp(self):
         from myflames.workspace_store import WorkspaceStore
         self.temp = tempfile.TemporaryDirectory()
@@ -650,137 +543,13 @@ class TestProfileCLI(unittest.TestCase):
         self.profile = self.store.save('profile', {'name': 'prod', 'host': 'db.internal', 'port': 3307,
                                                    'user': 'app', 'database': 'shop', 'ssl_mode': 'REQUIRED'},
                                        password=PASSWORD, remember=True)
-        self.plain = self.store.save('profile', {'name': 'staging', 'host': 'stage.internal', 'user': 'app'})
-
-    def call(self, command, conn, *args):
-        return TestDiscoverCLI.call(self, command, conn, *args)
-
-    def running(self, *args):
-        return self.call('running', FakeConn('8.4.3', [server('8.4.3'), ('processlist', '')]), *args)
-
-    def test_profile_supplies_settings_and_the_saved_password(self):
-        for name in ('prod', self.profile['id']):
-            code, _, err, factory = self.running('--profile', name, '-q')
-            self.assertEqual(code, 0, err)
-            self.assertEqual({k: factory.options.get(k) for k in ('host', 'port', 'user', 'database', 'ssl_mode', 'password')},
-                             {'host': 'db.internal', 'port': 3307, 'user': 'app', 'database': 'shop',
-                              'ssl_mode': 'REQUIRED', 'password': PASSWORD})
-        code, _, _, factory = self.running('--profile', 'prod', '-D', 'other')
-        self.assertEqual(code, 0)
-        self.assertEqual((factory.options['database'], factory.options['password']), ('other', PASSWORD))
-        # A weaker TLS setting must not receive the saved password.
-        code, _, err, factory = self.running('--profile', 'prod', '--ssl-mode', 'DISABLED')
-        self.assertEqual(code, 2)
-        self.assertIn('TLS settings', err)
-        self.assertIsNone(factory.options)
-        code, _, _, factory = self.running('--profile', 'prod', '-ptyped')
-        self.assertEqual(factory.options['password'], 'typed')
-        code, _, _, factory = self.running('--profile', 'staging')
-        self.assertEqual((code, factory.options['host']), (0, 'stage.internal'))
-        self.assertNotIn('password', factory.options)
-
-    def test_saved_password_stays_with_its_endpoint(self):
-        for flags in (['-h', 'evil.example'], ['-P', '3306'], ['-u', 'root'], ['--ssl-mode', 'DISABLED']):
-            with self.subTest(flags=flags):
-                code, out, err, factory = self.running('--profile', 'prod', *flags)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIn('own host, port, user, and TLS settings', err)
-                self.assertNotIn(PASSWORD, err)
-                self.assertIsNone(factory.options)
-        code, _, _, factory = self.running('--profile', 'prod', '-h', 'evil.example', '-ptyped')
-        self.assertEqual((code, factory.options['host'], factory.options['password']), (0, 'evil.example', 'typed'))
-
-    def test_missing_profile_exits_2(self):
-        for command in ('running', 'top'):
-            code, out, err, factory = self.call(command, FakeConn('8.4.3'), '--profile', 'nope')
-            self.assertEqual((code, out), (2, ''))
-            self.assertIn("No saved connection profile named 'nope'", err)
-            self.assertIsNone(factory.options)
-
-    def test_top_and_capture_use_the_profile(self):
-        conn = mysql_top('8.4.3', [digest_row('SELECT 1', sample='SELECT 1')])
-        code, out, _, factory = self.call('top', conn, '--profile', 'prod', '--json')
-        self.assertEqual(code, 0)
-        self.assertEqual(factory.options['password'], PASSWORD)
-        self.assertNotIn(PASSWORD, out)
-        payloads = []
-
-        class FakeJob(object):
-            def __init__(self, payload):
-                payloads.append(payload)
-                self.state, self.error = 'complete', ''
-                self.result = {'schema_version': 'capture-1.0', 'raw': MYSQL_V2_PLAN, 'query': payload['query']}
-
-            def run(self):
-                pass
-
-            def cancel(self):
-                pass
-
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(workspace_cli, 'LiveJob', FakeJob), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            workspace_cli.cmd_capture(['--profile', 'prod', '-e', 'SELECT 1'])
-        connection = payloads[0]['connection']
-        self.assertEqual((connection['host'], connection['port'], connection['password']),
-                         ('db.internal', 3307, PASSWORD))
-        self.assertNotIn('profile_id', connection)
-        self.assertNotIn(PASSWORD, out.getvalue())
-        self.assertEqual(json.loads(out.getvalue())['query'], 'SELECT 1')
-
-    def profiles(self, *args):
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                workspace_cli.cmd_profiles(list(args))
-            except SystemExit as exc:
-                code = exc.code
-        return code, out.getvalue(), err.getvalue()
-
-    def test_profiles_list_forget_and_delete(self):
-        code, out, err = self.profiles('list')
-        self.assertEqual((code, err), (0, ''))
-        self.assertIn('saved (encrypted file)', out)
-        self.assertIn('not saved', out)
-        self.assertIn('db.internal:3307', out)
-        code, out, _ = self.profiles('list', '--json')
-        data = json.loads(out)
-        self.assertEqual(data['schema_version'], 'profiles-1.0')
-        self.assertEqual(data['secret_store']['backend'], 'vault')
-        self.assertEqual({p['name']: p['has_saved_password'] for p in data['profiles']},
-                         {'prod': True, 'staging': False})
-        self.assertNotIn(PASSWORD, out)
-        code, out, err = self.profiles('forget', 'prod')
-        self.assertEqual((code, out), (0, ''))
-        self.assertIn('Forgot the saved password', err)
-        self.assertFalse(self.store.find_profile('prod')['has_saved_password'])
-        code, _, err = self.profiles('forget', 'prod', '-q')
-        self.assertEqual((code, err), (0, ''))
-        code, _, err = self.profiles('delete', 'staging')
-        self.assertEqual(code, 0)
-        self.assertIn("Deleted profile 'staging'", err)
-        self.assertEqual([p['name'] for p in self.store.list('profile')], ['prod'])
-        for argv in (['forget', 'nope'], ['delete', 'nope'], [], ['bogus']):
-            with self.subTest(argv=argv):
-                self.assertEqual(self.profiles(*argv)[0], 2)
 
     def test_delete_removes_the_saved_password(self):
         from test_secret_store import saved_vault_password
         self.assertEqual(saved_vault_password(self.profile['id']), PASSWORD)
-        self.assertEqual(self.profiles('delete', 'prod')[0], 0)
+        self.store.delete('profile', self.profile['id'])
         self.assertIsNone(saved_vault_password(self.profile['id']))
 
-    def test_root_dispatch_and_help(self):
-        from myflames import cli
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(sys, 'argv', ['myflames', 'profiles', 'list', '--json']), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            cli.main()
-        self.assertEqual(json.loads(out.getvalue())['schema_version'], 'profiles-1.0')
-        source = inspect.getsource(cli.main)
-        self.assertIn('profiles  List saved connection profiles', source)
-        self.assertIn('--profile', source)
 
 
 class TestOwnStatementsExcluded(unittest.TestCase):
@@ -1017,22 +786,9 @@ class TestWorkloadAttribution(unittest.TestCase):
     def test_cli_table_filter_and_attribution_columns(self):
         rows = [attribution_row('SELECT * FROM `orders`', no_index=9, scan=9, full_join=1,
                                 sample='SELECT * FROM orders')]
-        cli = TestDiscoverCLI('test_top_json_shape_and_connection_flags')
-        code, out, err, _ = cli.call('top', mysql_top('8.4.3', rows), '--table', 'shop.orders', '--order', 'no_index')
-        self.assertEqual(code, 0)
-        header = out.splitlines()[0]
-        for column in ('FULL JOINS', 'SCANS', 'NO INDEX', 'MATCH'):
-            self.assertIn(column, header)
-        self.assertIn('unqualified', out)
-        self.assertIn('text match, not proof', err)
-        code, out, err, _ = cli.call('top', mysql_top('8.4.3', rows), '--table', 'shop.orders', '--json')
-        self.assertEqual(json.loads(out)['statements'][0]['table_match']['kind'], 'unqualified')
-        code, out, err, factory = cli.call('top', FakeConn('8.4.3'), '--table', 'orders')
-        self.assertEqual((code, out, factory.options), (2, '', None))
-        self.assertIn('SCHEMA.TABLE', err)
-        code, out, err, _ = cli.call('top', mysql_top('8.4.3', []), '--order', 'full_join')
-        self.assertEqual(code, 0)
-        self.assertIn('No recorded statement matches.', err)
+        report = discover.top_report(mysql_top('8.4.3', rows), order='no_index', table='shop.orders')
+        self.assertEqual(report['statements'][0]['table_match']['kind'], 'unqualified')
+        self.assertTrue(any('text match, not proof' in note for note in report['notes']))
 
     def test_api_accepts_the_table_and_new_orders(self):
         rows = [attribution_row('SELECT * FROM `shop` . `orders`', no_index=2, sample='x')]

@@ -353,7 +353,19 @@ export function safePreview(html: string) {
   // The iframe has an opaque origin. This policy also keeps report/plan content
   // from making external requests or submitting forms inside the preview.
   const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">`;
-  return html.replace(/<head[^>]*>/i, (match) => match + policy);
+  // Match a real <head> tag only: "<header ...>" must not swallow the policy,
+  // because a meta in the body is ignored by every browser.
+  const head = /<head(?:\s[^>]*)?>/i.exec(html);
+  if (head) {
+    const at = head.index + head[0].length;
+    return html.slice(0, at) + policy + html.slice(at);
+  }
+  // No <head> tag: put the policy after a leading doctype and <html> tag when
+  // they are present, else first. A parser treats a meta this early as head
+  // content, so the policy still takes effect.
+  const lead = /^(?:\s*<!doctype[^>]*>)?(?:\s*<html(?:\s[^>]*)?>)?/i.exec(html);
+  const at = lead ? lead[0].length : 0;
+  return html.slice(0, at) + policy + html.slice(at);
 }
 
 export type TeachHook = {

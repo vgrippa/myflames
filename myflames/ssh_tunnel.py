@@ -312,6 +312,10 @@ def ssh_argv(binary, spec, local_port):
             '-o', 'LogLevel=DEBUG1',
             # myflames never changes known_hosts, and runs no LocalCommand.
             '-o', 'UpdateHostKeys=no', '-o', 'PermitLocalCommand=no',
+            # Agent and X11 forwarding stay off whatever ~/.ssh/config says;
+            # the SFTP and host-key scan sessions pin the same (sftp.py
+            # ssh_options, ssh_connections.py scan).
+            '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
             '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3']
     if os.name == 'posix':
         # A shared master from the user's ControlMaster settings would own the
@@ -975,9 +979,8 @@ def _join_job(process):
 
 
 #: The tunnels of this process. The workspace attaches its ToolGroups and
-#: closes them on shutdown; the CLI closes them at exit (cli.main makes
-#: SIGTERM and SIGHUP exit normally, so atexit runs); the watchdog (POSIX)
-#: or the job object (Windows) covers an exit without either.
+#: closes them on shutdown; atexit closes them at a normal exit; the watchdog
+#: (POSIX) or the job object (Windows) covers an exit without either.
 TUNNELS = TunnelManager()
 atexit.register(TUNNELS.close_all)
 

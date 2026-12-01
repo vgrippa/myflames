@@ -709,7 +709,7 @@ class GuardTests(unittest.TestCase):
                 writer = Writer(MISMATCH)
                 conn.run_stdin = writer.run_stdin
                 with mock.patch.object(privileges, 'read_privileges', return_value=actor(engine)):
-                    plan = accounts.plan_lock(conn, 'app')
+                    plan = accounts.plan_change(conn, 'lock', 'app')
                     out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
                 self.assert_mismatch(out, writer)
                 guard = guarded_packets(writer.writes[0])[0][0]
@@ -722,7 +722,7 @@ class GuardTests(unittest.TestCase):
         writer = Writer('ERROR 1193 (HY000) at line 2: Unknown system variable')
         conn.run_stdin = writer.run_stdin
         with mock.patch.object(privileges, 'read_privileges', return_value=actor()):
-            plan = accounts.plan_lock(conn, 'app')
+            plan = accounts.plan_change(conn, 'lock', 'app')
             out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
         self.assert_packet_error(out, writer, 1193, 'refused_by_server')
 
@@ -740,7 +740,7 @@ class GuardTests(unittest.TestCase):
                     return writer.run_stdin(sql, **kwargs)
                 conn.run_stdin = send
                 with mock.patch.object(privileges, 'read_privileges', return_value=actor(engine)):
-                    plan = accounts.plan_password(conn, 'app', password='new-secret')
+                    plan = accounts.plan_change(conn, 'password', 'app', password='new-secret')
                     out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
                 self.assert_packet_error(out, writer, 1142, 'denied')
                 # Nothing was accepted, so no post-write readback runs.
@@ -762,7 +762,7 @@ class GuardTests(unittest.TestCase):
                     return ''
                 conn.run_stdin = send
                 with mock.patch.object(privileges, 'read_privileges', return_value=actor('mariadb')):
-                    plan = accounts.plan_create(conn, 'app', password='fixture-secret')
+                    plan = accounts.plan_change(conn, 'create', 'app', password='fixture-secret')
                     out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
                 self.assertEqual((out['status'], len(out['sent']), len(writes)), ('partial', 1, 2))
                 if outcome == 'identity_mismatch':
@@ -841,7 +841,7 @@ class GuardTests(unittest.TestCase):
             self.assert_mismatch(out, writer)
             self.assertEqual(guarded_packets(writer.writes[0])[0][0],
                              dbops.target_session_guard(engine, expect['server_identity'])[0])
-            self.assertEqual(locks.format_kill(out).strip(), dbops.TARGET_IDENTITY_MISMATCH)
+            self.assertEqual(out['message'], dbops.TARGET_IDENTITY_MISMATCH)
 
     def test_locks_non_mismatch_packet_error_uses_existing_failure_contract(self):
         from test_locks import KillScenario, bound_kill_expect

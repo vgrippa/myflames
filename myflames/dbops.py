@@ -64,8 +64,7 @@ import uuid
 
 from .live import DASH_CONTROL
 from .server_info import parse_version_tuple
-from .workspace_store import (AUDIT_DEFAULT_RETENTION_DAYS as DEFAULT_RETENTION_DAYS,
-                              AUDIT_MAX_RETENTION_DAYS as MAX_RETENTION_DAYS, CONNECTION_TYPES)
+from .workspace_store import CONNECTION_TYPES
 
 KINDS = ("read", "write", "risky")
 _RANK = {"read": 0, "write": 1, "risky": 2}
@@ -1403,8 +1402,8 @@ def _verb(upper):
     return first
 
 
-# Common native readers present in MySQL 8.0.11 and MariaDB 10.11.1
-# (sql/item_create.cc and sql/lex.h at those tags). Keep this deliberately
+# Native readers shared by every supported server: MySQL 5.7+, MariaDB
+# 10.11+ (VillageSQL follows the MySQL rules). Keep this deliberately
 # conservative: an unknown name can resolve to a stored function or a UDF
 # (MySQL 9.7 sql/parse_tree_items.cc:269-294). Do not add a version-specific
 # name here: on another supported server it could resolve to a stored routine.
@@ -1421,17 +1420,33 @@ GREATEST GROUP_CONCAT HEX HOUR IF IFNULL INSERT INSTR ISNULL JSON_ARRAY
 JSON_ARRAYAGG JSON_CONTAINS JSON_CONTAINS_PATH JSON_EXTRACT JSON_KEYS
 JSON_LENGTH JSON_OBJECT JSON_OBJECTAGG JSON_QUOTE JSON_TYPE JSON_UNQUOTE
 JSON_VALID LCASE LEAST LEFT LENGTH LN LOCATE LOG LOG10 LOG2 LOWER LPAD LTRIM
-MAKEDATE MAKETIME MAX MD5 MICROSECOND MID MIN MINUTE MOD MONTH MONTHNAME NOW
+MAKEDATE MAKETIME MAX MICROSECOND MID MIN MINUTE MOD MONTH MONTHNAME NOW
 NULLIF OCT OCTET_LENGTH ORD PI POSITION POW POWER QUARTER QUOTE RADIANS RAND
-REPEAT REPLACE REVERSE RIGHT ROUND RPAD RTRIM SCHEMA SECOND SESSION_USER SHA
-SHA1 SHA2 SIGN SIN SLEEP SPACE SQRT STD STDDEV STDDEV_POP STDDEV_SAMP STRCMP
+REPEAT REPLACE REVERSE RIGHT ROUND RPAD RTRIM SCHEMA SECOND SESSION_USER
+SHA2 SIGN SIN SLEEP SPACE SQRT STD STDDEV STDDEV_POP STDDEV_SAMP STRCMP
 STR_TO_DATE SUBDATE SUBSTR SUBSTRING SUBSTRING_INDEX SUM SYSDATE SYSTEM_USER
 TAN TIME TIME_FORMAT TIME_TO_SEC TIMEDIFF TIMESTAMP TIMESTAMPADD TIMESTAMPDIFF
 TO_BASE64 TO_DAYS TO_SECONDS TRIM TRUNCATE UCASE UNHEX UNIX_TIMESTAMP UPPER USER
 UTC_DATE UTC_TIME UTC_TIMESTAMP UUID UUID_SHORT VAR_POP VAR_SAMP VARIANCE VERSION WEEK WEEKDAY
-WEEKOFYEAR YEAR YEARWEEK CAST ROW ROW_COUNT ROW_NUMBER RANK DENSE_RANK LAG LEAD
-FIRST_VALUE LAST_VALUE NTH_VALUE NTILE CUME_DIST PERCENT_RANK
+WEEKOFYEAR YEAR YEARWEEK CAST ROW ROW_COUNT
 """.split())
+
+#: MySQL 9.6.0 moves these from sql/item_create.cc into the classic_hashing
+#: component (WL#16956, first tag mysql-9.6.0; mysql-9.5.0:sql/item_create.cc
+#: still lists them); without the component an unqualified name resolves to a
+#: stored function (sql/parse_tree_items.cc:276-292). MariaDB keeps them
+#: native (mariadb-10.11.1 sql/item_create.cc).
+_HASH_FUNCTIONS = frozenset(("MD5", "SHA", "SHA1"))
+#: Window functions: native from MySQL 8.0 (absent from mysql-5.7.44
+#: sql/lex.h, present in mysql-8.0.46) and on every supported MariaDB
+#: (mariadb-10.11.1 sql/lex.h, sql/item_create.cc).
+_WINDOW_FUNCTIONS = frozenset(("RANK", "LAG", "LEAD", "NTILE", "ROW_NUMBER", "CUME_DIST", "DENSE_RANK",
+                               "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "PERCENT_RANK"))
+#: Grammar words that can precede parentheses on MySQL 8.0 (mysql-8.0.46
+#: sql/lex.h:507,245,343; absent from mysql-5.7.44) and on every supported
+#: MariaDB (mariadb-10.11.1 sql/lex.h:467,230,298). On MySQL 5.7 they can
+#: name a stored function.
+_WINDOW_WORDS = frozenset(("OVER", "EXCEPT", "INTERSECT"))
 
 # These names depend on IGNORE_SPACE when separated from their opening
 # parenthesis (MySQL sql/sql_lex.cc:1618-1633; both engines sql/lex.h).
@@ -1446,9 +1461,10 @@ VARIANCE VAR_POP VAR_SAMP
 
 # These grammar words can precede parentheses without calling a function.
 # Only unqualified, unquoted words qualify; db.IN(...) remains unknown.
+# _select_parens adds OVER, EXCEPT and INTERSECT per engine and version.
 _SELECT_PARENS = frozenset("""
 SELECT FROM WHERE HAVING ON USING AS IN EXISTS NOT AND OR XOR ALL ANY SOME
-DISTINCT OVER PARTITION BY ORDER GROUP LIMIT OFFSET UNION INTERSECT EXCEPT
+DISTINCT PARTITION BY ORDER GROUP LIMIT OFFSET UNION
 JOIN INNER LEFT RIGHT CROSS NATURAL OUTER STRAIGHT_JOIN WHEN THEN ELSE
 CASE VALUES VALUE ROWS RANGE BETWEEN FOR FORCE USE IGNORE INDEX KEY
 DECIMAL NUMERIC SIGNED UNSIGNED BINARY NCHAR VARCHAR CHARSET
@@ -1470,11 +1486,26 @@ def _native_read_functions(engine, server_version):
     sql/sql_yacc.yy:9850. JSON_VALUE: mysql-8.0.21:sql/sql_yacc.yy:1261,
     10005-10010 adds JSON_VALUE_SYM (absent in mysql-8.0.20); MariaDB's
     checked floor is mariadb-10.11.1:sql/item_create.cc:5787. Other floors
-    are checked versions, not claims about first releases.
+    are checked versions, not claims about first releases. MD5, SHA and SHA1
+    leave sql/item_create.cc for the classic_hashing component in MySQL 9.6.0
+    (WL#16956, first tag mysql-9.6.0; mysql-9.5.0 still lists them); MariaDB
+    keeps them. The window functions are native from MySQL 8.0 (absent from
+    mysql-5.7.44 sql/lex.h, present in mysql-8.0.46) and on every supported
+    MariaDB (mariadb-10.11.1). Missing engine or version facts return the
+    intersection over all supported versions (MySQL 5.7+, MariaDB 10.11+),
+    which excludes both groups.
     """
     version = parse_version_tuple(server_version, leading=True,
                                   prefer_mariadb=engine == "mariadb", default=None)
     names = set(_READ_FUNCTIONS)
+    if engine == "mariadb" and (version is None or version >= (10, 11, 0)):
+        names.update(_HASH_FUNCTIONS)
+        names.update(_WINDOW_FUNCTIONS)
+    elif engine == "mysql" and version is not None:
+        if version >= (8, 0, 0):
+            names.update(_WINDOW_FUNCTIONS)
+        if version < (9, 6, 0):
+            names.update(_HASH_FUNCTIONS)
     if version is not None:
         if ((engine == "mysql" and version >= (8, 0, 11)) or
                 (engine == "mariadb" and version >= (10, 11, 1))):
@@ -1485,7 +1516,26 @@ def _native_read_functions(engine, server_version):
     return names
 
 
-def _select_function_checks(upper, idents, native_functions=None):
+def _select_parens(engine, server_version):
+    """Grammar words that can precede parentheses on this server.
+
+    OVER, EXCEPT and INTERSECT are keywords from MySQL 8.0 (mysql-8.0.46
+    sql/lex.h:507,245,343; mysql-5.7.44 lacks them, so there they can call a
+    stored function) and on every supported MariaDB (mariadb-10.11.1
+    sql/lex.h:467,230,298; window functions from 10.2, the set operators from
+    10.3). Missing facts keep the intersection over all supported versions.
+    """
+    version = parse_version_tuple(server_version, leading=True,
+                                  prefer_mariadb=engine == "mariadb", default=None)
+    names = set(_SELECT_PARENS)
+    if engine == "mariadb" and (version is None or version >= (10, 11, 0)):
+        names.update(_WINDOW_WORDS)
+    elif engine == "mysql" and version is not None and version >= (8, 0, 0):
+        names.update(_WINDOW_WORDS)
+    return names
+
+
+def _select_function_checks(upper, idents, native_functions=None, select_parens=None):
     """Inspect calls in the shared scanner's code, never strings/comments.
 
     Parenthesis pairs make CTE column declarations cheap to recognize without
@@ -1526,7 +1576,7 @@ def _select_function_checks(upper, idents, native_functions=None):
                               (i > 0 and tokens[i - 1] in ("AS", ")"))):
             continue
         if not qualified and not quoted:
-            if name in _SELECT_PARENS:
+            if name in (select_parens or _SELECT_PARENS):
                 continue
             if name in ("GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "NEXTVAL", "SETVAL"):
                 # The existing SELECT checks supply their precise category.
@@ -1549,10 +1599,10 @@ def _select_function_checks(upper, idents, native_functions=None):
     return found
 
 
-def _select_checks(upper, idents, into=True, native_functions=None):
+def _select_checks(upper, idents, into=True, native_functions=None, select_parens=None):
     """The SELECT expression checks; *into* False skips INTO (an explained
     INSERT INTO or SELECT ... INTO writes nothing)."""
-    found = _select_function_checks(upper, idents, native_functions)
+    found = _select_function_checks(upper, idents, native_functions, select_parens)
     if into and re.search(r"\bINTO\s+(?:OUTFILE|DUMPFILE)\b", upper):
         found.append(_verdict("write", "file", "INTO OUTFILE or DUMPFILE writes a file on the database server host "
                                                "(it needs the FILE privilege)."))
@@ -1698,6 +1748,93 @@ def _set_value_writes(value, idents):
     return False
 
 
+#: Client character sets whose reading of the editor's UTF-8 bytes matches the
+#: classifier's (MySQL utf8 is utf8mb3; MariaDB utf8 is utf8mb3, or utf8mb4
+#: when old_mode drops UTF8_IS_UTF8MB3). Under a multibyte set such as gbk or
+#: big5 the server pairs the last byte of a UTF-8 character with a following
+#: backslash or backtick (mysql-server sql/sql_lex.cc, my_ismbchar; MariaDB
+#: the same), so a statement the classifier reads as one string can carry a
+#: second statement.
+UTF8_CLIENT_CHARSETS = frozenset(("utf8mb4", "utf8mb3", "utf8"))
+CLIENT_CHARSET_REASON = ("Changes the client character set. myflames sends UTF-8, and another character set "
+                         "changes how the server reads the statements that follow.")
+
+
+def _utf8_client_charset(value, idents, collate=False):
+    """True when *value* (the text after NAMES, CHARACTER SET, CHARSET or
+    character_set_client =) names a UTF-8 client character set.
+
+    Strings are masked in the code and DEFAULT, variables and expressions
+    name a set the classifier cannot see, so none of them count: only a
+    bare or backquoted name from UTF8_CLIENT_CHARSETS, with an optional
+    COLLATE of the same family after NAMES.
+    """
+    name = r"(`\d+`|[A-Z0-9_]+|'')"
+    m = re.match(r"\s*" + name + (r"(?:\s+COLLATE\s+" + name + r")?" if collate else "") + r"\s*$", value, re.I)
+    if not m:
+        return False
+    # A masked string is read from the statement's string literals
+    # (_Idents.strings, lexer order). When the statement holds only this
+    # value's strings their order is known; otherwise every string must be
+    # an exact set name, so no masked value can be anything else.
+    strings = getattr(idents, "strings", None)
+    quoted = [g for g in m.groups() if g == "''"]
+    if quoted and strings is None:
+        return False
+    if quoted and len(strings) == len(quoted):
+        values = iter(strings)
+        charset = next(values) if m.group(1) == "''" else _name(m.group(1), idents)
+        collation = (next(values) if m.group(2) == "''" else _name(m.group(2), idents)) \
+            if collate and m.group(2) else None
+    elif quoted:
+        if not all(s.lower() in UTF8_CLIENT_CHARSETS for s in strings):
+            return False
+        charset = strings[0] if m.group(1) == "''" else _name(m.group(1), idents)
+        # A quoted COLLATE value is an exact set name here, never a
+        # collation; a bare one is still checked below.
+        collation = _name(m.group(2), idents) if collate and m.group(2) and m.group(2) != "''" else None
+    else:
+        charset = _name(m.group(1), idents)
+        collation = _name(m.group(2), idents) if collate and m.group(2) else None
+    if charset.lower() not in UTF8_CLIENT_CHARSETS:
+        return False
+    return collation is None or bool(_UTF8_CHARSET_NAME.fullmatch(collation))
+
+
+_UTF8_CHARSET_NAME = re.compile(r"(?:utf8mb4|utf8mb3|utf8)(?:_[A-Za-z0-9_]+)?", re.I)
+
+
+class _Idents(list):
+    """A statement's identifiers, plus its string literals in lexer order when
+    they are all UTF-8 character set or collation names, so
+    ``SET NAMES 'utf8mb4'`` keeps its read verdict although strings are masked
+    in the code (see _utf8_client_charset)."""
+    strings = None
+
+
+def _with_string_facts(stmt):
+    """*stmt*'s identifiers, marked when a SET statement's only string
+    literals are UTF-8 character set or collation names (token spans come from
+    the server lexer, so a masked '' is exactly one of them)."""
+    idents = stmt["idents"]
+    code = stmt["code"]
+    if "''" not in code or not re.match(r"\s*SET\b", code, re.I):
+        return idents
+    text, start, strings = stmt["text"], stmt["start"], []
+    for kind, left, right in stmt.get("token_spans") or ():
+        if kind != "string":
+            continue
+        body = text[left - start + 1:right - start - 1]
+        if not _UTF8_CHARSET_NAME.fullmatch(body):
+            return idents
+        strings.append(body)
+    if not strings or len(strings) != code.count("''"):
+        return idents
+    marked = _Idents(idents)
+    marked.strings = strings
+    return marked
+
+
 def _set_items(rest, idents, scoped=True):
     """Verdicts for a comma list of SET assignments (*rest* is after SET).
 
@@ -1714,8 +1851,12 @@ def _set_items(rest, idents, scoped=True):
         if not piece.strip():
             found.append(_verdict("risky", "unknown", "myflames could not read this SET statement."))
             continue
-        if re.match(r"\s*(?:NAMES|CHARACTER\s+SET|CHARSET)\b", piece):
-            found.append(_verdict("read", "session", "Changes the character set of this session only."))
+        names = re.match(r"\s*(?:NAMES|CHARACTER\s+SET|CHARSET)\b", piece)
+        if names:
+            if _utf8_client_charset(piece[names.end():], idents, collate=True):
+                found.append(_verdict("read", "session", "Changes the character set of this session only."))
+            else:
+                found.append(_verdict("write", "session", CLIENT_CHARSET_REASON))
             continue
         m = _SET_ITEM.match(piece)
         if not m:
@@ -1733,7 +1874,7 @@ def _set_items(rest, idents, scoped=True):
                                                           "subquery, which can change data."))
             if variable in SESSION_RISKY_VARIABLES:
                 found.append(_verdict("risky", "replication", SESSION_RISKY_VARIABLES[variable]))
-            elif variable in SESSION_GUARD_VARIABLES:
+            elif variable in SESSION_GUARD_VARIABLES or variable == "character_set_client":
                 found.append(_verdict("write", "session", "SET STATEMENT changes %s for the statement, which lifts "
                                                           "a protection of this session." % variable))
             elif scope or m.group(3) or m.group(4):
@@ -1752,6 +1893,8 @@ def _set_items(rest, idents, scoped=True):
                                                       "restart." % variable))
         elif variable in SESSION_RISKY_VARIABLES:
             found.append(_verdict("risky", "replication", SESSION_RISKY_VARIABLES[variable]))
+        elif variable == "character_set_client" and not _utf8_client_charset(piece[m.end():], idents):
+            found.append(_verdict("write", "session", CLIENT_CHARSET_REASON))
         elif variable in SESSION_READ_VARIABLES:
             if _set_value_writes(piece[m.end():], idents):
                 found.append(_verdict("write", "session", "The value calls a function, assigns a variable or runs a "
@@ -1817,7 +1960,7 @@ def _set_checks(upper, idents):
 _REPLICATION_WORDS = r"(?:REPLICA|SLAVE|SLAVES|GROUP_REPLICATION|ALL)"
 
 
-def _classify_code(upper, idents, key_columns, native_functions=None):
+def _classify_code(upper, idents, key_columns, native_functions=None, select_parens=None):
     """Verdict for one statement's masked code, upper-cased."""
     upper = upper.strip()
     text = upper
@@ -1830,19 +1973,19 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
     second = nxt.group(1) if nxt else ""
 
     if word in ("SELECT", "TABLE", "VALUES"):
-        return _select_checks(upper, idents, native_functions=native_functions)
+        return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
     if word == "WITH":
         flat = _flat(text)
         main = re.search(r"\b(SELECT|TABLE|VALUES|UPDATE|DELETE|INSERT|REPLACE)\b", flat[lead.end():])
         if not main:
-            return _select_checks(upper, idents, native_functions=native_functions)
+            return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
         verb = main.group(1)
         at = lead.end() + main.start()
         if verb in ("UPDATE", "DELETE"):
             return _update_delete(verb, text[at:], idents, key_columns)
         if verb in ("INSERT", "REPLACE"):
             return _verdict("write", "dml", "%s adds rows." % verb)
-        return _select_checks(upper, idents, native_functions=native_functions)
+        return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
     if word == "HANDLER":
         # Both engines retain OPEN's MDL ticket with MDL_EXPLICIT duration
         # (sql/sql_handler.cc). Match the operation after the table name,
@@ -1854,20 +1997,30 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
                                             "HANDLER CLOSE or the session ends")
         # HANDLER READ evaluates its WHERE expression on the server; apply
         # the SELECT expression checks (functions, :=, named locks) to it.
-        return _select_checks(upper, idents, native_functions=native_functions)
+        return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
     if word == "SHOW":
         # SHOW's WHERE and expression parts are evaluated by the server
         # (sql/sql_show.cc evaluates the condition like a SELECT WHERE), so
         # SHOW TABLES WHERE GET_LOCK('x', 0) would take a named lock. Apply
         # the SELECT expression checks instead of trusting the verb.
-        return _select_checks(upper, idents, native_functions=native_functions)
+        return _select_checks(upper, idents, native_functions=native_functions, select_parens=select_parens)
     if word == "GET":
         # GET DIAGNOSTICS only assigns variables (session state).
         return _verdict("write", "session", "GET DIAGNOSTICS assigns condition information to variables.")
     if word in ("HELP", "USE", "CHECKSUM", "SIGNAL", "RESIGNAL", "DEALLOCATE"):
         return _verdict("read", "session" if word in ("USE", "DEALLOCATE") else "read")
     if word == "PREPARE":
-        return _verdict("read", "session", "PREPARE only prepares a statement; EXECUTE runs it.")
+        # MariaDB accepts any expression after FROM and evaluates it at
+        # PREPARE (mariadb sql/sql_yacc.yy prepare, sql/sql_prepare.cc
+        # get_dynamic_sql_string), so GET_LOCK or := there already took
+        # effect. MySQL takes a string literal or a user variable only
+        # (mysql sql/sql_yacc.yy prepare). Only those two stay a read; every
+        # other source gets the SELECT expression checks.
+        source = re.match(r"\s*(?:`\d+`|''|[A-Z_$][A-Z0-9_$]*)\s+FROM\s+(.+)$", after, re.S)
+        if source and re.match(r"^(?:''|@(?:[\w$.]+|`\d+`|''))$", source.group(1)):
+            return _verdict("read", "session", "PREPARE only prepares a statement; EXECUTE runs it.")
+        expr = source.group(1) if source else after
+        return _select_checks(expr, idents, native_functions=native_functions, select_parens=select_parens)
     if word in ("EXPLAIN", "DESCRIBE", "DESC"):
         rest = after
         analyzed = False
@@ -1885,7 +2038,7 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
             # path as a parenthesized SET at the statement head.
             return _set_checks(rest, idents)
         if analyzed and rest.strip():
-            inner = _classify_code(rest, idents, key_columns, native_functions)
+            inner = _classify_code(rest, idents, key_columns, native_functions, select_parens)
             inner["reasons"] = ["EXPLAIN ANALYZE runs the statement."] + inner["reasons"]
             return inner
         # Plain EXPLAIN does not run the statement, but planning evaluates
@@ -1906,7 +2059,8 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
             close = rest.index(")", target.end())
             if "(" not in rest[target.end():close]:
                 rest = rest[:target.end() - 1] + " " + rest[close + 1:]
-        verdict = _select_checks(rest, idents, into=False, native_functions=native_functions)
+        verdict = _select_checks(rest, idents, into=False, native_functions=native_functions,
+                                 select_parens=select_parens)
         if verdict["kind"] != "read":
             verdict["reasons"] = ["EXPLAIN evaluates constant expressions and derived tables while it plans "
                                   "the statement."] + verdict["reasons"]
@@ -1914,7 +2068,7 @@ def _classify_code(upper, idents, key_columns, native_functions=None):
     if word == "ANALYZE":
         if re.match(r"\s*(?:SELECT|UPDATE|DELETE|INSERT|REPLACE|WITH|FORMAT\b|\()", after):
             inner_text = re.sub(r"^\s*FORMAT\s*=\s*[A-Z_]+", "", after)
-            inner = _classify_code(inner_text, idents, key_columns, native_functions)
+            inner = _classify_code(inner_text, idents, key_columns, native_functions, select_parens)
             inner["reasons"] = ["MariaDB ANALYZE runs the statement."] + inner["reasons"]
             return inner
         return _verdict("write", "maintenance", "ANALYZE TABLE updates index statistics.")
@@ -2043,7 +2197,7 @@ REASON_MULTI = ("The client sends this as one request and the server runs each '
                 "the worst one counts.")
 
 
-def _classify_statement(stmt, key_columns, native_functions=None):
+def _classify_statement(stmt, key_columns, native_functions=None, select_parens=None):
     """Verdict for one client statement. Under a DELIMITER other than ';' the
     text can hold several server statements (the client connects with
     CLIENT_MULTI_STATEMENTS), so each ';'-separated part is judged."""
@@ -2054,7 +2208,8 @@ def _classify_statement(stmt, key_columns, native_functions=None):
         category = "server" if not stmt["unclosed"] and reasons == [REASON_READYSET_HINT] else "unknown"
         return {"kind": "risky", "category": category, "reasons": reasons}
     parts = [p for p in stmt["code"].upper().split(";") if p.strip()]
-    verdicts = [_classify_code(p, stmt["idents"], key_columns, native_functions) for p in parts]
+    idents = _with_string_facts(stmt)
+    verdicts = [_classify_code(p, idents, key_columns, native_functions, select_parens) for p in parts]
     verdict = _worst(verdicts)
     if len(parts) > 1:
         verdict["reasons"].append(REASON_MULTI)
@@ -2068,8 +2223,9 @@ def _classify_reading(sql, backslash_escapes, key_columns, engine=None, server_v
                              wsrep_on=wsrep_on, _cache=_cache, **quote_args)
     statements = []
     native_functions = _native_read_functions(engine, server_version)
+    select_parens = _select_parens(engine, server_version)
     for stmt in units:
-        verdict = _classify_statement(stmt, key_columns, native_functions)
+        verdict = _classify_statement(stmt, key_columns, native_functions, select_parens)
         statements.append({"text": stmt["text"], "start": stmt["start"], "end": stmt["end"],
                            "verb": _verb(stmt["code"].upper()), "kind": verdict["kind"],
                            "category": verdict["category"], "reasons": verdict["reasons"]})
@@ -2077,7 +2233,8 @@ def _classify_reading(sql, backslash_escapes, key_columns, engine=None, server_v
 
 
 def classify(sql, backslash_escapes=None, key_columns=None, engine=None, server_version=None, wsrep_on=None,
-             sql_mode=None, client_engine=None, client_status_synced=False, delimiter=";", _use_cache=True):
+             sql_mode=None, client_engine=None, client_status_synced=False, delimiter=";", _use_cache=True,
+             _cache=None):
     """Classify every modelled server reading and keep the worst effect.
 
     Unknown engines or MySQL versions use all version-number grammars. Unknown quote modes
@@ -2092,7 +2249,8 @@ def classify(sql, backslash_escapes=None, key_columns=None, engine=None, server_
     # Never retain SQL (which can contain credentials) between requests or
     # share mutable scanner results with concurrent classifier calls. Tests
     # can disable reuse while exercising the same complete reading logic.
-    cache = {} if _use_cache else None
+    # A caller-owned _cache lives only for that caller's own planning pass.
+    cache = _cache if _cache is not None else ({} if _use_cache else None)
     readings = lexer_readings(backslash_escapes, engine, sql_mode, server_version, client_engine, sql,
                               client_status_synced=client_status_synced)
     units, statements = _classify_reading(sql, key_columns=key_columns, engine=engine,
@@ -2701,13 +2859,6 @@ def target_statement(sql, backslash_escapes=None, delimiter=";", engine=None, se
     return sql
 
 
-def _target_token_spans(sql, backslash_escapes=True, base=0, engine=None, server_version=None, wsrep_on=None,
-                        **quote_args):
-    """The shared lexer's quote, comment and code spans, including executed SQL."""
-    return tuple((kind, base + start, base + end) for kind, start, end in
-                 lex_sql(sql, backslash_escapes, engine, server_version, wsrep_on=wsrep_on, **quote_args)["tokens"])
-
-
 def _target_reading(units):
     """All semantic and framing evidence used to compare client grammars."""
     return [(u["start"], u["end"], u["delimiter"], u["code"], u["idents"], u["unclosed"], u["issues"],
@@ -3197,8 +3348,7 @@ def decide(verdict, connection_type=DEFAULT_CONNECTION_TYPE, read_only=False, na
         action, title, text = "allow", "Read", "Reads only, so it runs without a confirmation."
     elif read_only:
         action, title = "refuse", "Read-only connection"
-        how = ("turn off Read-only in its settings, or run: myflames profiles set %s --read-write" % _quote_arg(name)
-               if name else "turn off Read-only in its settings")
+        how = "turn off Read-only in its settings"
         text = "%s is read-only in myflames, so %s %s not sent. To allow writes, %s." % (
             label, what, "were" if count > 1 else "was", how)
     elif ctype == "production":
@@ -3217,11 +3367,6 @@ def decide(verdict, connection_type=DEFAULT_CONNECTION_TYPE, read_only=False, na
             "session_guard": list(READ_ONLY_SESSION_GUARD) if read_only else []}
 
 
-def _quote_arg(value):
-    value = str(value)
-    return value if re.match(r"^[\w.@:-]+$", value) else "'%s'" % value.replace("'", "'\\''")
-
-
 def policy_summary(decision):
     """The part of a decision the audit trail keeps."""
     return {k: decision.get(k) for k in ("action", "kind", "category", "connection_type", "read_only")}
@@ -3236,63 +3381,6 @@ def gate(decision, confirmed=False):
         return "refused", decision["text"]
     if decision["action"] == "confirm" and confirmed is not True:
         return "needs_confirmation", decision["text"]
-    return None
-
-
-def cli_confirm(description, prompt, assume_yes=False, quiet=False, stdin=None, stderr=None,
-                ask=True, expected=None, supplied=None, passwords=(), no_terminal_message=None,
-                decline_message="Nothing was sent.", mismatch_message=None, mismatch_outcome="declined"):
-    """Return None on approval, else (audit status, outcome, message).
-
-    Callers own policy checks and the audit record, including refusals before
-    a plan exists. They must record this result before reporting an unsent
-    failure. No execution or policy override occurs here. ``expected`` makes
-    this an exact typed guard; only its line terminator is removed. ``--yes``
-    bypasses yes/no input, never a typed guard without a matching ``supplied``.
-    """
-    from .connector import terminal_text
-    stdin = sys.stdin if stdin is None else stdin
-    stderr = sys.stderr if stderr is None else stderr
-
-    def clean(text):
-        text = redact(str(text))
-        for password in passwords:
-            text = redact(text, password)
-        return terminal_text(text)
-
-    if description and not (quiet and assume_yes):
-        stderr.write(clean(description).rstrip("\n") + "\n")
-    if assume_yes:
-        if expected is None:
-            return None
-        if supplied == expected:
-            return None
-        return ("refused", "no_target" if supplied is None else "target_mismatch",
-                clean(mismatch_message or "Not sent: the typed target must match exactly."))
-    if not stdin.isatty():
-        return ("refused", "no_terminal", clean(no_terminal_message or
-                "Not sent: stdin is not a terminal, so myflames cannot ask you to confirm. Re-run with --yes."))
-    if not ask:
-        return None
-    stderr.write(clean(prompt))
-    stderr.flush()
-    try:
-        answer = stdin.readline()
-    except (KeyboardInterrupt, EOFError):
-        answer = ""
-    if not answer:
-        return ("declined", "declined", clean(decline_message))
-    if expected is None:
-        accepted = answer.strip().lower() in ("y", "yes")
-    else:
-        # Do not silently accept extra spaces in an account or directory name.
-        answer = answer[:-1] if answer.endswith("\n") else answer
-        answer = answer[:-1] if answer.endswith("\r") else answer
-        accepted = answer == expected
-    if not accepted:
-        return (mismatch_outcome if expected is not None else "declined",
-                mismatch_outcome if expected is not None else "declined",
-                clean(mismatch_message if expected is not None and mismatch_message else decline_message))
     return None
 
 
@@ -3652,6 +3740,7 @@ REDACTED = "[redacted]"
 # Names describe policy, paths and plugin tuning too, so never infer a secret
 # from a name fragment. Parameter comparison re-exports this same inventory.
 _SECRET_VARIABLES = frozenset((
+    'authentication_ldap_sasl_bind_root_pwd', 'authentication_ldap_simple_bind_root_pwd',
     'wsrep_sst_auth', 'report_password', 'audit_log_encryption_password',
     'keyring_encrypted_file_password', 'keyring_hashicorp_secret_id', 's3_secret_key',
     'handlersocket_plain_secret', 'handlersocket_plain_secret_wr', 'utility_user_password',
@@ -4029,8 +4118,8 @@ _SECRET_PATTERNS = tuple(
         r"(\bIDENTIFIED\s+(?:WITH\s+(?:`[^`]*`|'[^']*'|\"[^\"]*\"|\w+)\s+)?(?:BY|AS)\s+(?:PASSWORD\s+)?)",
         # MariaDB IDENTIFIED VIA plugin USING 'x' or USING PASSWORD('x').
         r"(\b(?:VIA|WITH)\s+(?:`[^`]*`|\w+)\s+USING\s+(?:PASSWORD\s*\(\s*)?)",
-        # PASSWORD('x'), OLD_PASSWORD('x').
-        r"(\b(?:OLD_)?PASSWORD\s*\(\s*)",
+        # PASSWORD('x'), OLD_PASSWORD('x'), VALIDATE_PASSWORD_STRENGTH('x').
+        r"(\b(?:VALIDATE_PASSWORD_STRENGTH|(?:OLD_)?PASSWORD)\s*\(\s*)",
         # Character-bounded account walk before recognizing an assignment.
         _SET_PASSWORD_BOUNDED,
         # SOURCE_PASSWORD = 'x', MASTER_PASSWORD = 'x', PASSWORD = 'x', OPTIONS (PASSWORD 'x'). Not a
@@ -4063,6 +4152,124 @@ _SECRET_PATTERNS_NO_BACKSLASH = {
 # alternative [redacted] prefix. Unicode inputs always take the full path.
 _SECRET_PATTERN_KEYWORDS = ('identified', 'using', 'password', 'password',
                             'password', None, 'replace')
+
+# Secret-argument rules (PW2): credentials whose position, not a keyword,
+# makes them secret, so _SECRET_PATTERNS cannot name them. One table beside
+# _SECRET_PATTERNS; every stored copy redact() touches hides these strings.
+_SECRET_ARGUMENT_STRING = re.compile(_STRING)
+_SECRET_ARGUMENT_STRING_NO_BACKSLASH = re.compile(_STRING_NO_BACKSLASH)
+_ARGUMENT_WS = re.compile(r"\s*")
+# CALL mysql.rds_set_external_master and its _source, _with_auto_position and
+# _with_delay forms, and CALL mysql.az_replication_change_master and its
+# _with_gtid form (AWS and Microsoft manuals): hide every string argument
+# after the first (user, password, log coordinates).
+_SECRET_ARGUMENT_CALL = re.compile(
+    r"\bCALL\s+(?:mysql\s*\.\s*)?(?:rds_set_external_master(?:_source|_with_auto_position|_with_delay)?"
+    r"|az_replication_change_master(?:_with_gtid)?)\s*\(", re.I)
+# A MariaDB CONNECT option list is one quoted literal of comma-separated
+# key=value pairs (storage/connect mysql-test jdbc_oracle.result): hide the
+# Password value up to the next comma or the closing quote.
+_SECRET_ARGUMENT_OPTION_LIST = re.compile(r"\bOPTION_LIST\s*=\s*(" + _STRING + r")", re.I)
+_SECRET_ARGUMENT_OPTION_LIST_NO_BACKSLASH = re.compile(
+    _SECRET_ARGUMENT_OPTION_LIST.pattern.replace(_STRING, _STRING_NO_BACKSLASH), re.I)
+_SECRET_CONNECT_PASSWORD = re.compile(r"\bpassword\s*=\s*", re.I)
+# ProxySQL INSERT/REPLACE INTO mysql_users (...) VALUES (...): hide every
+# string in the VALUES tuples (user names, passwords, hostnames).
+_SECRET_ARGUMENT_MYSQL_USERS = re.compile(
+    r"\b(?:INSERT|REPLACE)\s+INTO\s+(?:(?:`[^`]*`|[\w$]+)\s*\.\s*)?"
+    r"(?:`mysql_users`|mysql_users)(?![\w$])", re.I)
+_SECRET_ARGUMENT_VALUES = re.compile(r"\bVALUES\b", re.I)
+# Anchors guaranteed to appear (lowercased) in any ASCII text these rules match.
+_SECRET_ARGUMENT_ANCHORS = ('rds_set_external_master', 'az_replication_change_master',
+                            'option_list', 'mysql_users')
+# Free stage tag base for _redact_spans_pass (stages 0-8 are taken).
+_SECRET_ARGUMENT_STAGE = 9
+
+
+def _may_have_secret_argument(folded):
+    return any(anchor in folded for anchor in _SECRET_ARGUMENT_ANCHORS)
+
+
+def _secret_argument_spans(text, backslash_escapes=True):
+    """Sorted (start, end, quote) spans for the secret-argument rules."""
+    string_match = (_SECRET_ARGUMENT_STRING if backslash_escapes
+                    else _SECRET_ARGUMENT_STRING_NO_BACKSLASH).match
+    option_list = (_SECRET_ARGUMENT_OPTION_LIST if backslash_escapes
+                   else _SECRET_ARGUMENT_OPTION_LIST_NO_BACKSLASH)
+    ws_match = _ARGUMENT_WS.match
+    spans = []
+    n = len(text)
+    for call in _SECRET_ARGUMENT_CALL.finditer(text):
+        pos = call.end()
+        skipped_first = False
+        while pos < n:
+            pos = ws_match(text, pos).end()
+            if pos >= n or text[pos] == ')':
+                break
+            string = string_match(text, pos)
+            if string is not None:
+                if skipped_first:
+                    spans.append((pos, string.end(), text[pos]))
+                else:
+                    skipped_first = True
+                pos = string.end()
+            else:
+                end = pos
+                while end < n and text[end] not in ',()':
+                    end += 1
+                if end == pos or (end < n and text[end] == '('):
+                    break
+                pos = end
+            pos = ws_match(text, pos).end()
+            if pos < n and text[pos] == ',':
+                pos += 1
+    for value in option_list.finditer(text):
+        literal = value.group(1)
+        base = value.start(1)
+        limit = base + len(literal) - (1 if len(literal) > 1 and literal[-1] == literal[0] else 0)
+        for password in _SECRET_CONNECT_PASSWORD.finditer(literal):
+            start = base + password.end()
+            comma = literal.find(',', password.end())
+            end = min(base + comma if comma >= 0 else limit, limit)
+            if start < end:
+                spans.append((start, end, ''))
+    for users in _SECRET_ARGUMENT_MYSQL_USERS.finditer(text):
+        pos = ws_match(text, users.end()).end()
+        if pos < n and text[pos] == '(':
+            depth, pos = 1, pos + 1
+            while pos < n and depth:
+                string = string_match(text, pos) if text[pos] in "'\"" else None
+                if string is not None:
+                    pos = string.end()
+                    continue
+                if text[pos] == '(':
+                    depth += 1
+                elif text[pos] == ')':
+                    depth -= 1
+                pos += 1
+            pos = ws_match(text, pos).end()
+        values = _SECRET_ARGUMENT_VALUES.match(text, pos)
+        if values is None:
+            continue
+        pos = ws_match(text, values.end()).end()
+        while pos < n and text[pos] == '(':
+            depth, pos = 1, pos + 1
+            while pos < n and depth:
+                string = string_match(text, pos) if text[pos] in "'\"" else None
+                if string is not None:
+                    spans.append((pos, string.end(), text[pos]))
+                    pos = string.end()
+                    continue
+                if text[pos] == '(':
+                    depth += 1
+                elif text[pos] == ')':
+                    depth -= 1
+                pos += 1
+            pos = ws_match(text, pos).end()
+            if pos < n and text[pos] == ',':
+                pos = ws_match(text, pos + 1).end()
+    spans.sort()
+    return spans
 # Quotes and comments consume their whole span, including an unfinished
 # tail, before recognizing commands. Start at the beginning of the text so
 # SET PASSWORD inside a literal cannot shift the quote boundaries.
@@ -4359,19 +4566,6 @@ def _may_have_set_secret_variables(folded):
 def _may_have_secret_variable_literals(folded):
     """Whether lowercased ASCII *folded* contains any inventory literal name."""
     return any(sub in folded for sub in _SECRET_VARIABLE_LITERAL_SUBSTRINGS)
-
-
-def _may_have_secret_variables(text):
-    """Skip inventory scans only when no supported name can start here."""
-    if '=' not in text:
-        return False
-    # Python's Unicode re.I also matches dotless i, long s and Kelvin sign.
-    # Keep that behavior, and leave executable version/name joins to the lexer.
-    if not text.isascii():
-        return True
-    folded = text.lower()
-    return (_may_have_secret_variable_literals(folded)
-            or _may_have_set_secret_variables(folded))
 
 
 def _secret_variable_spans(text, backslash_escapes=True, allow_custom_boundaries=True,
@@ -5457,6 +5651,20 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
                 if not was_forced:
                     cursor = e_end
                 continue
+            # PW5: the keyword's last letter ends directly at the closed
+            # literal's own closing quote ('%password', 'reset the password')
+            # and a separator follows that quote: the quote ends the literal
+            # and opens no value, so the text after it stays. Anything else
+            # keeps the older rules: a separator or '(' before the quote
+            # (near 'PASSWORD 'x'', near 'PASSWORD('x')') and text glued after
+            # it still open a value. The lexer-independent clause pass still
+            # hides any real credential value later in the text.
+            if (start == limit and closed and (text[start - 1].isalnum() or text[start - 1] == "_")
+                    and (start + 1 >= text_len or text[start + 1].isspace()
+                         or text[start + 1] in _CLAUSE_VALUE_SEPARATORS)):
+                if not was_forced:
+                    cursor = start + 1
+                continue
             # Different inner/outer quotes have an unambiguous value end.
             # Keep diagnostic punctuation after it, while preserving the
             # inventory fallback's older conservative enclosing-string rule.
@@ -5800,6 +6008,12 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
         first_scan = len(scans)
         sql_folded = sql.lower() if sql.isascii() else None
         sql_has_eq = '=' in sql
+        if sql_folded is None or _may_have_secret_argument(sql_folded):
+            scans.append((start, end, quote, (_SECRET_ARGUMENT_STAGE << 1) | 1)
+                         for start, end, quote in _secret_argument_spans(sql, True))
+            if '\\' in sql:
+                scans.append((start, end, quote, _SECRET_ARGUMENT_STAGE << 1)
+                             for start, end, quote in _secret_argument_spans(sql, False))
         if sql_has_eq and (sql_folded is None or ('password' in sql_folded and 'set' in sql_folded)):
             spans = heapq.merge(_set_password_lexical_spans(sql),
                                 _set_password_separator_spans(sql),
@@ -5936,7 +6150,296 @@ def redact(text, password=None, quoted=True):
         text = "".join(parts) + text[kept:]
     if folded is None or '0x' in folded:
         text = _HEX_SECRET.sub(lambda m: m.group(1) + "'" + REDACTED + "'", text)
+    if (folded is None or 'identified' in folded or 'using' in folded or 'password' in folded
+            or any(name in folded for name in _SECRET_VARIABLES)):
+        text = _redact_clause_fallback(text)
     return text
+
+
+#: The keywords whose next quoted value (after whitespace and comments) is a
+#: credential in the fail-closed last pass: IDENTIFIED [WITH plugin] BY|AS;
+#: USING (IDENTIFIED VIA|WITH plugin [OR plugin] USING; an ordinary USING is
+#: followed by a name or a parenthesis, never a quoted value); REPLACE (the
+#: current password in ALTER USER and SET PASSWORD; the REPLACE function and
+#: REPLACE INTO are never followed by a quote); and any
+#: ...PASSWORD name followed by = or :=, PASSWORD( and SET PASSWORD FOR
+#: account = (SOURCE_PASSWORD, MASTER_PASSWORD, the main pass's shapes).
+_CLAUSE_KEYWORD = re.compile(r"\b(?:IDENTIFIED|USING|REPLACE|[A-Z0-9_]*PASSWORD)\b", re.I)
+#: Secret variables (the inventory) in an assignment: NAME = [FUNC(] 'value'.
+_CLAUSE_SECRET_VARIABLE = None
+
+
+def _clause_secret_variable():
+    global _CLAUSE_SECRET_VARIABLE
+    if _CLAUSE_SECRET_VARIABLE is None:
+        names = "|".join(sorted((re.escape(name) for name in _SECRET_VARIABLES), key=len, reverse=True))
+        _CLAUSE_SECRET_VARIABLE = re.compile(r"(?<![A-Za-z0-9_$])(?:" + names + r")(?![A-Za-z0-9_$])", re.I)
+    return _CLAUSE_SECRET_VARIABLE
+_CLAUSE_SPACE = re.compile(r"\s+")
+_CLAUSE_NAME_AT = re.compile(r"`[^`\n]{0,256}`|'[^'\n]{0,256}'|\"[^\"\n]{0,256}\"|[A-Za-z0-9_$]{1,256}")
+#: A character-set introducer or national-string prefix before a value.
+_CLAUSE_INTRODUCER = re.compile(r"(?:[Nn]|_[A-Za-z0-9]{1,64})(?=['\"])")
+#: What may follow a literal's closing quote when that quote ends the literal.
+_CLAUSE_VALUE_SEPARATORS = ",);"
+
+
+class _ClauseGaps(object):
+    """Skips whitespace and comments: block comment closes, newlines and
+    quotes are indexed once, and every position a skip passes through
+    remembers where the skip ended, so keywords that share a gap (a long
+    whitespace run or comment chain) scan it once in total."""
+
+    def __init__(self, text):
+        self.text, self.size = text, len(text)
+        self.closes = array.array("q", (m.start() for m in re.finditer(r"\*/", text)))
+        self.newlines = array.array("q", (m.start() for m in re.finditer(r"\n", text)))
+        self.quotes = {}
+        self.ends = {}
+
+    def skip(self, at):
+        text, ends, passed = self.text, self.ends, []
+        while at < self.size:
+            known = ends.get(at)
+            if known is not None:
+                at = known
+                break
+            passed.append(at)
+            space = _CLAUSE_SPACE.match(text, at)
+            if space:
+                at = space.end()
+            elif text.startswith("/*", at):
+                index = bisect.bisect_left(self.closes, at + 2)
+                at = self.size if index == len(self.closes) else self.closes[index] + 2
+            elif text.startswith("--", at) or text.startswith("#", at):
+                index = bisect.bisect_left(self.newlines, at)
+                at = self.size if index == len(self.newlines) else self.newlines[index] + 1
+            else:
+                break
+        for position in passed:
+            ends[position] = at
+        return at
+
+    def word(self, at, words):
+        """The end of one of *words* at *at* (whole word), else None."""
+        for word in words:
+            end = at + len(word)
+            if (self.text[at:end].upper() == word and
+                    (end >= self.size or not (self.text[end].isalnum() or self.text[end] in "_$"))):
+                return end
+        return None
+
+    def has_quote(self, quote, start, end):
+        """True when *quote* occurs in text[start:end]."""
+        positions = self.quotes.get(quote)
+        if positions is None:
+            positions = self.quotes[quote] = array.array(
+                "q", (m.start() for m in re.finditer(re.escape(quote), self.text)))
+        index = bisect.bisect_left(positions, start)
+        return index < len(positions) and positions[index] < end
+
+    def separator_after(self, at):
+        """True when the character after *at* ends a literal: none, white
+        space, a comma, a closing parenthesis or a semicolon."""
+        after = at + 1
+        return after >= self.size or self.text[after].isspace() or self.text[after] in _CLAUSE_VALUE_SEPARATORS
+
+
+def _phantom_value(gaps, keyword_start, value_at):
+    """True when the quote at *value_at* follows its keyword with nothing
+    between, a separator follows it, and the keyword itself starts right
+    after the same quote: the words are text inside a literal ('password=',
+    'identified by'), and the quote is that literal's end, not a value
+    opener. Text glued after the quote (PASSWORD followed by 'x) is a value."""
+    text = gaps.text
+    quote = text[value_at]
+    if not gaps.separator_after(value_at) or gaps.has_quote(quote, keyword_start, value_at):
+        return False
+    before = keyword_start - 1
+    while before >= 0 and keyword_start - before < 256 and (text[before].isalnum() or text[before] in "_ $@.="):
+        before -= 1
+    if before < 0 or text[before] != quote:
+        return False
+    # An opening quote follows a separator or the start; a quote right after
+    # a value's last character closes that value instead ('[redacted]'SET).
+    return before == 0 or text[before - 1] in " \t\r\n(,="
+
+
+def _clause_quote(gaps, at):
+    """(quote, quote position, value start) when a quoted value opens at
+    *at*, else None. An introducer (N or _utf8mb4 before the quote) is
+    skipped. Two quotes followed by more text are a doubled quote inside
+    dynamic SQL, as in a PREPARE of ALTER USER u IDENTIFIED BY with the
+    value written between doubled quotes: that value ends at the next
+    doubled quote."""
+    text = gaps.text
+    introducer = _CLAUSE_INTRODUCER.match(text, at)
+    if introducer:
+        at = introducer.end()
+    if at >= gaps.size or text[at] not in "'\"":
+        return None
+    quote = text[at]
+    if text.startswith(quote, at + 1) and not gaps.separator_after(at + 1) and not text.startswith(quote, at + 2):
+        return quote * 2, at, at + 2
+    return quote, at, at + 1
+
+
+def _clause_value_start(gaps, keyword):
+    """The quote and the index after it that open *keyword*'s value, or None."""
+    text = gaps.text
+    at = gaps.skip(keyword.end())
+    word = keyword.group(0).upper()
+    if word.lower() in _SECRET_VARIABLES:
+        if text.startswith(":=", at):
+            at = gaps.skip(at + 2)
+        elif text.startswith("=", at):
+            at = gaps.skip(at + 1)
+        else:
+            return None
+        call = re.match(r"[A-Za-z_][A-Za-z0-9_]{0,63}", text[at:at + 64])
+        if call and text.startswith("(", gaps.skip(at + call.end())):
+            at = gaps.skip(gaps.skip(at + call.end()) + 1)
+        opened = _clause_quote(gaps, at)
+        if opened is None or _phantom_value(gaps, keyword.start(), opened[1]):
+            return None
+        return opened[0], opened[2]
+    if word.endswith("PASSWORD"):
+        after_for = gaps.word(at, ("FOR",))
+        if after_for is not None:
+            # SET PASSWORD FOR account = ...: the account ends at its '='.
+            equals = text.find("=", after_for, after_for + 512)
+            if equals < 0:
+                return None
+            at = equals
+        if text.startswith(":=", at):
+            operator_end = at + 2
+        elif text.startswith("=", at) or text.startswith("(", at):
+            operator_end = at + 1
+        else:
+            return None
+        at = gaps.skip(operator_end)
+        opened = _clause_quote(gaps, at)
+        if opened is None:
+            return None
+        if opened[1] == operator_end and _phantom_value(gaps, keyword.start(), opened[1]):
+            return None
+        return opened[0], opened[2]
+    if word == "IDENTIFIED":
+        after_with = gaps.word(at, ("WITH",))
+        if after_with is not None:
+            name = _CLAUSE_NAME_AT.match(text, gaps.skip(after_with))
+            if name is None:
+                return None
+            at = gaps.skip(name.end())
+        after_by = gaps.word(at, ("BY", "AS"))
+        if after_by is None:
+            return None
+        at = gaps.skip(after_by)
+    after_password = gaps.word(at, ("PASSWORD",))
+    if after_password is not None:
+        at = gaps.skip(after_password)
+        if text.startswith("(", at):
+            at = gaps.skip(at + 1)
+    opened = _clause_quote(gaps, at)
+    if opened is None:
+        return None
+    quote_at = opened[1]
+    if _phantom_value(gaps, keyword.start(), quote_at):
+        # After white space or a comment the quote is usually a value (a
+        # server echo near 'IDENTIFIED BY 'x''); it ends the literal only when
+        # a comma, parenthesis, semicolon or the end follows it, as in
+        # CONCAT('ALTER USER u IDENTIFIED BY ', QUOTE(@pw)).
+        spaced = text[quote_at - 1:quote_at] in (" ", "\t", "\n", "\r", "/")
+        after = quote_at + 1
+        if not spaced or after >= gaps.size or text[after] in _CLAUSE_VALUE_SEPARATORS:
+            return None
+    return opened[0], opened[2]
+
+
+def _clause_value_end(text, start, quote):
+    """Where a quoted value opened just before *start* ends: the later of its
+    ends under the two backslash readings (fail closed), or the text's end. A
+    doubled-quote opener ends at the next doubled quote."""
+    if len(quote) == 2:
+        found = text.find(quote, start)
+        return len(text) if found < 0 else found
+    ends = []
+    for escapes in (False, True):
+        at = start
+        while True:
+            found = text.find(quote, at)
+            if found < 0:
+                return len(text)
+            if escapes:
+                run = 0
+                while found - 1 - run >= start and text[found - 1 - run] == "\\":
+                    run += 1
+                if run % 2:
+                    at = found + 1
+                    continue
+            if text.startswith(quote, found + 1):
+                at = found + 2
+                continue
+            ends.append(found)
+            break
+    return max(ends)
+
+
+def _redact_clause_fallback(text):
+    """Last, lexer-independent pass (3.7.0: B11, B12, B13, B15): after a
+    credential keyword and any whitespace or comments, hide the next quoted
+    value whatever the lexer state around it: glued to its keyword, inside a
+    commented-out clause, after an unmatched quote, or after VIA ... OR
+    plugin USING. Every keyword's value is found on the same text and the
+    hidden ranges are merged, so a value inside a comment that another
+    keyword's gap skips is hidden too. Linear: comment ends and quotes are
+    looked up, gaps are scanned once. A value already [redacted] stays."""
+    spans, size, value_ends = [], len(text), {}
+    keywords = sorted(list(_CLAUSE_KEYWORD.finditer(text)) + list(_clause_secret_variable().finditer(text)),
+                      key=lambda match: match.start())
+    gaps = _ClauseGaps(text) if keywords else None
+    for keyword in keywords:
+        opened = _clause_value_start(gaps, keyword)
+        if opened is None:
+            continue
+        quote, start = opened
+        # Keywords whose gaps lead to the same quote share one value: find
+        # its end once (a long run of quotes is walked once in total).
+        end = value_ends.get((start, quote))
+        if end is None:
+            end = value_ends[(start, quote)] = _clause_value_end(text, start, quote)
+        if end - start == len(REDACTED) and text.startswith(REDACTED, start):
+            continue
+        spans.append((start, end))
+    # A hidden value whose closing quote is glued to more text (a letter,
+    # digit or underscore, not a separator) means an earlier pass merged a
+    # cut literal with what follows: hide that run to its quote too. This is
+    # checked at every marker, because the cut may have removed the keyword.
+    # Other letters (a localized server message: '[redacted]' followed by
+    # Chinese text) count only when a closing quote follows them.
+    at = text.find(REDACTED)
+    while at >= 0:
+        close = at + len(REDACTED)
+        after = close + 1
+        if after < size and text[close] in "'\"" and (text[after].isalnum() or text[after] == "_"):
+            # The run ends where a value opened by that quote would end
+            # (doubled quotes and both backslash readings, as for a value).
+            tail = _clause_value_end(text, after, text[close])
+            if tail < size or text[after].isascii():
+                spans.append((after, tail))
+        at = text.find(REDACTED, close)
+    if not spans:
+        return text
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    parts, kept = [], 0
+    for start, end in merged:
+        parts.extend((text[kept:start], REDACTED))
+        kept = end
+    return "".join(parts) + text[kept:]
 
 
 def redact_value(value, password=None):
@@ -5950,10 +6453,43 @@ def redact_value(value, password=None):
     return value
 
 
+#: The mysql and MariaDB clients print an error only as a line that begins
+#: ``ERROR n`` (client/mysql.cc put_info in both families), with an optional
+#: SQLSTATE in parentheses, an optional ``at line N`` (and its
+#: ``in file: 'name'`` tail) and a closing colon, all optional parts in this
+#: order. The myflames wrapper ("mysql client exited 1: ") may precede it.
+#: Accepted: the full client line at a line start; the SQLSTATE shape
+#: anywhere (an app prefix such as "The identity check could not run: " can
+#: precede the client's line, and a fake client's stderr can drop the colon,
+#: which _safe_error still classifies); the no-SQLSTATE colon shape anywhere
+#: (the same app prefix, built from a client's ``ERROR n:`` line); and the
+#: app's own ``(ERROR n)`` embed (variables.py safe messages). A bare
+#: ``ERROR n`` without any of these shapes, such as an error-shaped password
+#: inside echoed statement text, never becomes the recorded code.
+_ERROR_LINE = re.compile(
+    r"(?:^(?:(?:mysql client|mysqlsh) exited -?[0-9]+:[ \t]*)?"
+    r"ERROR[ \t]+([0-9]{3,5})(?:[ \t]+\([0-9A-Za-z]{5}\))?"
+    r"(?:[ \t]+at[ \t]+line[ \t]+[0-9]+(?:[ \t]+in[ \t]+file:[ \t]*'[^'\r\n]*')?)?[ \t]*:"
+    r"|\bERROR[ \t]+([0-9]{3,5})[ \t]+\([0-9A-Za-z]{5}\)"
+    r"(?:[ \t]+at[ \t]+line[ \t]+[0-9]+(?:[ \t]+in[ \t]+file:[ \t]*'[^'\r\n]*')?)?"
+    r"|\bERROR[ \t]+([0-9]{3,5})[ \t]*:"
+    r"|\bERROR[ \t]+([0-9]{3,5})\))",
+    re.M)
+
+
 def error_code(text):
-    """The server error number in a client error message, or None."""
-    m = re.search(r"\bERROR\s+(\d{3,5})\b", str(text or ""))
-    return int(m.group(1)) if m else None
+    """The server error number in a client error message, or None.
+
+    The client's own error line counts: ``ERROR 1064 (42000) at line 1: ...``,
+    ``ERROR 2002 (HY000): ...``, the same without a SQLSTATE (``ERROR 1045: ...``)
+    and MariaDB's ``at line N in file: 'name'`` variant, at a line start (also
+    behind the ``mysql client exited N:`` wrapper); the SQLSTATE shape and the
+    no-SQLSTATE colon shape also behind an app's one-line prefix; and the
+    app's own ``(ERROR n)`` embed. A bare password or statement text shaped
+    like an error (``IDENTIFIED BY 'ERROR 1045'``) is not one.
+    """
+    m = _ERROR_LINE.search(str(text or ""))
+    return int(next(g for g in m.groups() if g is not None)) if m else None
 
 
 #: The connection errors any read can meet (connection_error_text), in plain
@@ -5989,11 +6525,14 @@ def connection_error_text(text):
     problem.
     """
     raw = re.sub(r"mysql client exited \d+:\s*", "", str(text or ""))
-    m = re.search(r"\bERROR\s+(\d{3,5})\b", raw)
+    # The client's own error line (error_code's shapes), never statement or
+    # password text that merely reads like one.
+    m = _ERROR_LINE.search(raw)
     if not m:
         return None
-    code = int(m.group(1))
-    tail = " ".join(raw[m.start():].split())
+    code = int(next(g for g in m.groups() if g is not None))
+    start = m.start() + max(0, m.group(0).find("ERROR"))
+    tail = " ".join(raw[start:].split())
     if code in (2002, 2003):
         lead = _CANNOT_CONNECT_SOCKET if "through socket" in tail else _CANNOT_CONNECT
     elif code == 2005:
@@ -6212,10 +6751,12 @@ class AuditTrail(object):
             return
         self.finished = True
         duration = (time.monotonic() - self.started) * 1000.0 if self.started is not None else None
-        # Only an error message can carry the server's echo of the failed
-        # statement; every other status's message is written by the app.
-        if status == "error" and message and any(redact(s, self.password) != s
-                                                 for s in self._attempt_statements):
+        # An error message can carry the server's echo of the failed
+        # statement, and an unknown outcome can be built from raw client text
+        # (fail() uses str(exc)) that may quote it the same way; every other
+        # status's message is written by the app.
+        if status in ("error", "unknown") and message and any(redact(s, self.password) != s
+                                                              for s in self._attempt_statements):
             message = _credential_message(message, error)
         try:
             complete(self.store, self.id, status, outcome=outcome, error=error, message=message,

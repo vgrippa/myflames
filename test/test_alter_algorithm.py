@@ -842,6 +842,8 @@ class _FakeSession(object):
         self.run_lock = threading.Lock()
         self.ended = False
         self.sent = []
+        # The client character set refresh_state reads (a UTF-8 tab).
+        self.client_charset, self.client_charset_stale = "utf8mb4", False
 
     def _helper(self, sql):
         self.sent.append(sql)

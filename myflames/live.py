@@ -187,14 +187,14 @@ def connection_options(value):
     return out
 
 
-def bind_query(query, parameters=None):
+def bind_query(query, parameters=None, engine=None, server_version=None):
     """Fill ``:name`` placeholders with literals. A value may be a finite
     number, string, boolean or null; a JSON list of those expands to a
     comma-separated list for ``IN (:name)``."""
     if not isinstance(query, str) or not query.strip() or len(query) > 200000:
         raise ValueError('Enter a SELECT statement of at most 200,000 characters.')
     query = fill_parameters(query, parameters).strip().rstrip(';').strip()
-    problem = _select_problem(query)
+    problem = _select_problem(query, engine=engine, server_version=server_version)
     if problem:
         raise ValueError(problem)
     return query
@@ -234,7 +234,7 @@ def fill_parameters(query, parameters=None):
     return ''.join(parts)
 
 
-def _select_problem(query):
+def _select_problem(query, engine=None, server_version=None):
     """Why capture refuses an already trimmed *query*, or None.
 
     The mysql client splits the capture script into statements itself, and it
@@ -249,7 +249,9 @@ def _select_problem(query):
     escapes and '...' with them), and the checks below see what the server
     sees. Backslash sequences that do not move a boundary ('a\\nb', 'C:\\\\x')
     are accepted; a quote escaped with a backslash ('it\\'s') is not, so
-    double it instead ('it''s').
+    double it instead ('it''s'). Connected callers pass *engine* and
+    *server_version* so dbops can narrow the native read functions to the
+    server; without them the intersection over all supported versions applies.
     """
     if [m.span() for m in TOKEN.finditer(query)] != [m.span() for m in TOKEN_NO_BACKSLASH.finditer(query)]:
         return ("A backslash before a quote is read differently when sql_mode has NO_BACKSLASH_ESCAPES. "
@@ -268,7 +270,7 @@ def _select_problem(query):
         return 'Use a read-only SELECT without assignments, file output or locking clauses.'
     # Import after the lexical definitions are loaded: dbops reuses this scanner.
     from .dbops import classify
-    verdict = classify(query)
+    verdict = classify(query, engine=engine, server_version=server_version)
     if verdict['kind'] != 'read':
         return 'Capture requires a read-only SELECT. ' + ' '.join(verdict['reasons'])
     return None
@@ -325,7 +327,7 @@ def client_error_text(text, mode='explain', version='', maria=False):
     return text
 
 
-def capture_problem(query):
+def capture_problem(query, engine=None, server_version=None):
     """The reason capture would refuse *query*, or None when it is one
     read-only SELECT or WITH … SELECT. The same rule :func:`bind_query`
     enforces, without binding parameters, so ``?`` and ``:name``
@@ -334,7 +336,7 @@ def capture_problem(query):
         return 'No statement text was recorded.'
     if len(query) > 200000:
         return 'Enter a SELECT statement of at most 200,000 characters.'
-    return _select_problem(query.strip().rstrip(';').strip())
+    return _select_problem(query.strip().rstrip(';').strip(), engine=engine, server_version=server_version)
 
 
 #: Performance Schema statement digests: MD5 (32 hex, MySQL 5.7 and MariaDB)
@@ -708,7 +710,7 @@ class LiveJob:
                     if self.cancelled.is_set(): raise ConnectorError('Capture cancelled.')
                     marker = '__myflames_' + uuid.uuid4().hex
                     tag = 'myflames:' + uuid.uuid4().hex
-                    # Every helper statement carries the capture tag so `myflames top`
+                    # Every helper statement carries the capture tag so Top statements
                     # can drop them from MySQL's digest samples (discover._excluded).
                     own = '/*myflames:capture*/ '
                     section = lambda key: "%sSELECT '%s:%s';\n" % (own, marker, key)

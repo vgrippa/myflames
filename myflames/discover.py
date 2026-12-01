@@ -104,8 +104,7 @@ mariadb-server checkouts):
 import datetime
 import re
 
-from .connector import ConnectorError, MySQLConnection, unescape_mysql
-from .live import capture_problem
+from .connector import ConnectorError, unescape_mysql
 # Compatibility exports for one release; these primitives no longer belong to discovery.
 from .perf_common import SERVER_STATE_SQL, _denied, _reason, _server, _version_tuple, conn_identity, text_rows
 
@@ -1030,7 +1029,7 @@ def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=F
             item["examined_per_sent"] = round(item["rows_examined"] / float(item["rows_sent"]), 2)
         item["flags"] = _statement_flags(item)
         from .analysis_query import prepare
-        projection = prepare(digest_query(item)["sql"])
+        projection = prepare(digest_query(item)["sql"], engine=engine, server_version=version)
         item["capture_problem"] = projection["problem"] or None
         item["analysis_sql"] = projection["sql"] if projection["converted"] else None
         item["analysis_warning"] = projection["warning"]
@@ -1099,22 +1098,6 @@ def parameterize(text):
     return "".join(out), names, lists
 
 
-def digest_capture_problem(query):
-    """Why capture refuses a :func:`digest_query` result, or None.
-
-    The check reads ``query["sql"]``, not ``query["text"]``: digest text
-    writes every keyword token with a trailing space (MariaDB
-    sql/gen_lex_token.cc:81,103 sets m_append_space; MySQL
-    sql/gen_lex_token.cc:181), so a built-in aggregate prints as ``SUM (``.
-    A stored or user-defined function name is an identifier token, which
-    sql_digest.cc prints quoted (`name`, MariaDB sql_digest.cc:256-262),
-    so an unquoted ``SUM (`` in digest text can only be the built-in.
-    :func:`join_function_calls` therefore restores ``SUM(`` for statements
-    that came from digest text; raw SQL keeps the strict dbops check.
-    """
-    return capture_problem(query["sql"])
-
-
 def digest_query(item):
     """How a capture starts from a ``top-1.0`` statement.
 
@@ -1161,7 +1144,7 @@ def find_statement(conn, digest, schema=None):
     """
     if not isinstance(digest, str) or not re.match(r"\A[0-9a-fA-F]{8,64}\Z", digest):
         raise ValueError("Pass a statement digest: 8 to 64 hexadecimal characters "
-                         "(myflames top --json lists them).")
+                         "(the Top statements view lists them).")
     digest = digest.lower()
     engine, version, _, _, items, _ = _digest_rows(
         conn, ["DIGEST LIKE '%s%%'" % digest], "ORDER BY SUM_TIMER_WAIT DESC LIMIT 50")
@@ -1169,7 +1152,7 @@ def find_statement(conn, digest, schema=None):
         raise ValueError(
             "No statement digest starting with %s is in performance_schema."
             "events_statements_summary_by_digest. It may have been evicted or the table "
-            "truncated; run myflames top to list the current digests." % digest)
+            "truncated; the Top statements view lists the current digests." % digest)
     digests = sorted(set(item["digest"] for item in items))
     if len(digests) > 1:
         raise ValueError("Digest prefix %s matches %d statements (%s); use more characters."
@@ -1181,7 +1164,7 @@ def find_statement(conn, digest, schema=None):
 
 def top_report(conn, limit=20, schema=None, order="total", table=None, extra_metrics=False,
                server_context=True, with_identity=False):
-    """The ``top-1.0`` JSON envelope shared by the CLI and the UI.
+    """The ``top-1.0`` JSON envelope behind the workspace's Top statements view.
 
     *table* (``"schema.table"``, a pair, or ``{"schema", "table"}``) keeps
     only digests that read a table without an index and whose text names
@@ -1424,7 +1407,7 @@ def running_statements(conn, min_seconds=0):
 
 
 def running_report(conn, min_seconds=0):
-    """The ``running-1.0`` JSON envelope shared by the CLI and the UI."""
+    """The ``running-1.0`` JSON envelope behind the workspace's Sessions view."""
     if isinstance(min_seconds, bool) or not isinstance(min_seconds, (int, float)) \
             or not 0 <= min_seconds <= 31536000 or min_seconds != min_seconds:
         raise ValueError("Minimum seconds must be a number from 0 to 31536000.")

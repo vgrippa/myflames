@@ -676,7 +676,7 @@ class TestWindowsACL(unittest.TestCase):
         try:
             from ctypes import wintypes  # noqa: F401
         except ValueError:
-            # Off Windows, older Pythons (3.7 here) reject wintypes.VARIANT_BOOL's 'v' type
+            # Off Windows, some interpreters reject wintypes.VARIANT_BOOL's 'v' type
             # on import; the production code only runs this on Windows.
             self.skipTest('ctypes.wintypes cannot be imported on this non-Windows Python %d.%d' % sys.version_info[:2])
         for directory, error in ((False, 0), (True, 0), (False, 5)):
@@ -1105,7 +1105,7 @@ class TestProfilePasswords(IsolatedHome):
         saved = self.save()
         self.assertEqual(self.store.find_profile(saved['id'])['id'], saved['id'])
         self.assertEqual(self.store.find_profile('prod')['id'], saved['id'])
-        with self.assertRaisesRegex(ValueError, 'myflames profiles list'):
+        with self.assertRaisesRegex(ValueError, 'Connections section of Home'):
             self.store.find_profile('staging')
         self.save()
         with self.assertRaisesRegex(ValueError, 'Several'):

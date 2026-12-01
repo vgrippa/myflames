@@ -2,16 +2,24 @@
 """Check a GitHub release's files: every installer with its checksum, DMG first.
 
     gh api repos/vgrippa/myflames/releases/tags/v3.3.4 > release.json
-    python3 scripts/check_release_assets.py 3.3.4 release.json
+    gh release download v3.3.4 --pattern windows-install-evidence.json --dir local
+    python3 scripts/check_release_assets.py 3.3.4 release.json \
+        --evidence local/windows-install-evidence.json --commit "$(git rev-parse v3.3.4^{})"
 
-A draft has no tag yet: `gh release view v3.3.4 --json assets > release.json`
-gives the same check before the draft is published.
+A draft has no tag yet: `gh api repos/vgrippa/myflames/releases` lists drafts to
+a maintainer; select the draft object (its assets carry the same digests) for
+the same check before the draft is published.
 
 A release of VERSION must carry, each with its ".sha256" beside it:
 
 - myflames-VERSION-macos-arm64.dmg          (the download for new installs)
 - myflames-VERSION-macos-arm64.zip          (the in-app update file)
 - myflames-VERSION-windows-x64-setup.exe    (the Windows preview installer)
+
+plus windows-install-evidence.json, written by the Windows desktop workflow:
+its recorded commit must be the tag commit and its sha256 must be the attached
+installer's digest (the "digest" field the GitHub API puts on each asset), so
+the installer on the release is the one that passed the CI install checks.
 
 When apps/desktop/mysql-client.lock.json pins a bundled client, the release
 also needs its source.archive file and that file's .sha256, as promised in
@@ -37,6 +45,22 @@ import release_notes  # noqa: E402  (a sibling script, not a package)
 ROOT = HERE.parent
 CLIENT_LOCK = "apps/desktop/mysql-client.lock.json"
 SOURCE_PROMISE = "NOTICE promises the unmodified MySQL source archive with each release that bundles the client."
+EVIDENCE_ASSET = "windows-install-evidence.json"
+# Releases before 3.7.0 carry no install evidence; a re-sync of their tags
+# checks the installers without it.
+EVIDENCE_SINCE = (3, 7, 0)
+
+
+def needs_evidence(version):
+    """True for releases that must carry the Windows install evidence."""
+    return tuple(int(part) for part in version.split(".")[:3]) >= EVIDENCE_SINCE
+COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+#: Microsoft Store packages (from the Windows desktop run's separate store
+#: artifact). The Store signs them; a GitHub release never carries one.
+STORE_PACKAGE_SUFFIXES = (".appx", ".msix", ".appxbundle", ".msixbundle", ".appxupload", ".msixupload")
 
 
 def required_assets(version):
@@ -101,7 +125,53 @@ def legacy_macos_choice(assets):
     return None
 
 
-def check(release, version, root=None):
+def asset_digest(asset):
+    """The asset's sha256 hex digest, from the GitHub API "digest" field."""
+    value = asset.get("digest") if isinstance(asset, dict) else None
+    if isinstance(value, str) and value.startswith("sha256:") and SHA256_RE.fullmatch(value[7:]):
+        return value[7:]
+    return None
+
+
+def check_windows_evidence(by_name, installer, evidence, commit):
+    """Bind the attached Windows installer to the CI run of the tag commit.
+
+    windows-install-evidence.json is written by the Windows desktop workflow
+    after the install checks pass. Its commit must be the tag commit and its
+    sha256 the attached installer's digest; anything else means the installer
+    on the release did not pass those checks on this commit.
+    """
+    problems = []
+    if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
+        problems.append("The tag commit must be the full 40-hex SHA (--commit); got %r." % (commit,))
+        commit = None
+    if evidence is None:
+        problems.append("The Windows install evidence was not checked: pass --evidence with the release's "
+                        "windows-install-evidence.json.")
+        return problems
+    if not isinstance(evidence, dict):
+        return ["%s is not a JSON object." % EVIDENCE_ASSET]
+    if commit is not None and evidence.get("commit") != commit:
+        problems.append("%s records commit %r, not the tag commit %s: the installer came from another "
+                        "commit's CI run." % (EVIDENCE_ASSET, evidence.get("commit"), commit))
+    if evidence.get("installer") != installer:
+        problems.append("%s names installer %r, not %s." % (EVIDENCE_ASSET, evidence.get("installer"), installer))
+    recorded = evidence.get("sha256")
+    if not isinstance(recorded, str) or not SHA256_RE.fullmatch(recorded):
+        problems.append("%s has no sha256 digest." % EVIDENCE_ASSET)
+        return problems
+    attached = asset_digest(by_name.get(installer) or {})
+    if attached is None:
+        problems.append("The release JSON carries no sha256 digest for %s; read it with "
+                        "`gh api repos/vgrippa/myflames/releases/tags/vX.Y.Z`, which includes asset digests."
+                        % installer)
+    elif recorded != attached:
+        problems.append("The attached %s digest %s is not the CI evidence sha256 %s: the installer on the "
+                        "release is not the one the Windows desktop run checked." % (installer, attached, recorded))
+    return problems
+
+
+def check(release, version, root=None, evidence=None, commit=None):
     """A list of problems with *release* (the GitHub API release object)."""
     version = release_notes.normalize_version(version)
     assets = release.get("assets") if isinstance(release, dict) else None
@@ -112,6 +182,10 @@ def check(release, version, root=None):
         if isinstance(asset, dict) and isinstance(asset.get("name"), str):
             by_name[asset["name"]] = asset
     problems = []
+    for name in by_name:
+        if name.lower().endswith(STORE_PACKAGE_SUFFIXES):
+            problems.append("%s is a Microsoft Store package: it goes to Partner Center only, never to a GitHub "
+                            "release. Delete it from the release." % name)
     required = required_assets(version)
     source = None
     try:
@@ -128,6 +202,13 @@ def check(release, version, root=None):
                 problems.append("Missing release file %s.%s" % (name, reason))
             elif asset.get("state", "uploaded") != "uploaded":
                 problems.append("%s is not fully uploaded (state %r).%s" % (name, asset.get("state"), reason))
+    if needs_evidence(version):
+        evidence_asset = by_name.get(EVIDENCE_ASSET)
+        if evidence_asset is None:
+            problems.append("Missing release file %s (the Windows desktop run's install evidence)." % EVIDENCE_ASSET)
+        elif evidence_asset.get("state", "uploaded") != "uploaded":
+            problems.append("%s is not fully uploaded (state %r)." % (EVIDENCE_ASSET, evidence_asset.get("state")))
+        problems.extend(check_windows_evidence(by_name, required_assets(version)[2], evidence, commit))
     dmg, update = (by_name.get(name) for name in required_assets(version)[:2])
     if dmg is not None and update is not None:
         try:
@@ -148,11 +229,16 @@ def check(release, version, root=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Check release installers, pinned MySQL source, checksums and the DMG before the zip.")
+    parser = argparse.ArgumentParser(description="Check release installers, pinned MySQL source, checksums, the DMG "
+                                                 "before the zip and the Windows install evidence.")
     parser.add_argument("version", help="release version, for example 3.3.4 or v3.3.4")
-    parser.add_argument("release_json", help="the release from `gh api repos/OWNER/REPO/releases/tags/TAG` or "
-                                             "`gh release view TAG --json assets`, or - for stdin")
+    parser.add_argument("release_json", help="the release from `gh api repos/OWNER/REPO/releases/tags/TAG` (asset "
+                                             "digests required), or - for stdin")
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root for the client lock (default: this checkout)")
+    parser.add_argument("--evidence", type=Path,
+                        help="the release's windows-install-evidence.json, downloaded from the release "
+                             "(required from 3.7.0)")
+    parser.add_argument("--commit", help="the full 40-hex SHA of the tag commit (required from 3.7.0)")
     args = parser.parse_args(argv)
     try:
         version = release_notes.normalize_version(args.version)
@@ -164,13 +250,26 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print("check_release_assets: cannot read the release JSON: %s" % exc, file=sys.stderr)
         return 1
-    problems = check(release, version, args.root.resolve())
+    evidence = None
+    if needs_evidence(version):
+        if args.evidence is None or not args.commit:
+            print("check_release_assets: release %s needs --evidence and --commit (the Windows install evidence)."
+                  % version, file=sys.stderr)
+            return 1
+        try:
+            evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print("check_release_assets: cannot read the evidence JSON: %s" % exc, file=sys.stderr)
+            return 1
+    problems = check(release, version, args.root.resolve(), evidence=evidence, commit=args.commit)
     if problems:
         print("Release %s files are incomplete or out of order:" % version, file=sys.stderr)
         for problem in problems:
             print("- " + problem, file=sys.stderr)
         return 1
-    print("Release %s has every required installer and bundled-client source archive with its .sha256; the DMG came first." % version)
+    print("Release %s has every required installer and bundled-client source archive with its .sha256; the DMG came "
+          "first%s." % (version, ", and the Windows install evidence matches the tag commit and the attached installer"
+                        if needs_evidence(version) else ""))
     return 0
 
 

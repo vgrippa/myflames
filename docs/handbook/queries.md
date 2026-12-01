@@ -22,6 +22,8 @@ Live work runs through the `mysql` or `mariadb` client selected for that server:
 
 ## Edit SQL, suggestions and checks
 
+myflames checks statements as UTF-8, the character set the editor sends. Changing the session's client character set to one outside UTF-8 (for example `SET NAMES gbk`) asks for confirmation like other session changes; `SET NAMES utf8mb4` and the other UTF-8 forms run without asking. While a tab's character set is not UTF-8, a run whose text holds non-ASCII characters is refused until you run `SET NAMES utf8mb4`. A script with a custom delimiter that holds several statements and non-ASCII text is refused too: run its statements with the `;` delimiter (a single procedure, function, trigger or event definition is still accepted).
+
 Try the step-by-step guides in [Query editor](howto.md) for multiple cursors and suggestions.
 
 Hold **Option** and click (**Alt+click** on Windows and Linux) to add a cursor, or drag with **⇧Option** / **Shift+Alt** for a rectangular selection. **⌘D** / **Ctrl+D** selects the word at the caret, then adds its next occurrence; **⇧⌘L** / **Ctrl+Shift+L** selects all occurrences of the word at the caret or the selected text, including after selecting several identical occurrences, and **⌥⌘↑** / **Ctrl+Alt+↑** and **⌥⌘↓** / **Ctrl+Alt+↓** add a cursor above or below. **Esc** closes suggestions first, then keeps only the main cursor, then closes Find, Replace or Go to line, then closes Problems. Closing Find returns focus to the editor and keeps the current selection and cursors. With several cursors, **Run**, **Explain** and **Run analysis** use only the main cursor or selection; **Run all** still runs the whole tab. **Format SQL** (**⇧⌥F** / **Shift+Alt+F**) asks you to keep one cursor or selection before formatting.
@@ -50,7 +52,7 @@ In **Settings** (the gear at the bottom of the sidebar, **⌘,** / **Ctrl+,**, o
 
 A result can be searched without running the query again: the filter field matches the loaded rows, and a cell's menu offers **Show only this value** and **Hide this value** as removable chips. Selection totals, copy and export then work on the filtered rows. **Pin result** keeps a result in the tab (up to 5,000 rows), and **Compare with pinned** lines a later result with the same columns up against it by a key column, marking added, removed and changed rows. The row inspector lays out larger values, including JSON, with **Copy JSON**.
 
-The **Export** menu of a result saves the rows as **CSV**, **JSON** or **Markdown**, copies them as **Copy as TSV**, or writes **SQL INSERT** statements for a table name you choose. **Protect spreadsheet formulas (CSV)** prefixes values starting with `=`, `+`, `-` or `@` with a single quote. NULL is an empty CSV field and JSON null.
+The **Export** menu of a result saves the rows as **CSV**, **JSON** or **Markdown**, copies them as **Copy as TSV**, or writes **SQL INSERT** statements for a table name you choose. **Protect spreadsheet formulas (CSV, TSV)** starts on and prefixes values starting with `=`, `+`, `-` or `@` (or a tab) with a single quote; plain numbers such as `-5` or `-1.5e3` stay unchanged. Turn it off to keep the values exactly as returned. NULL is an empty CSV field and JSON null.
 
 ## Browse and edit table data
 

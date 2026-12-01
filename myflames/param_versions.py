@@ -314,18 +314,6 @@ def catalog_index():
     return {'schema': CATALOG_SCHEMA, 'engines': engines}
 
 
-def resolve_version(engine, text):
-    """The cataloged release inside *text* ("8.4.6-6" -> "8.4.6"), else None."""
-    catalog = load(engine)
-    if not isinstance(text, str):
-        return None
-    match = _VERSION_TEXT.search(text.strip())
-    if match is None:
-        return None
-    version = match.group(0)
-    return version if version in catalog.by_version else None
-
-
 def names(engine, version):
     """param-names-1.0: the system variables of one release with scope, type,
     dynamic and deprecated, for the editor's completion and warnings.
@@ -375,7 +363,7 @@ def _version_index(catalog, text):
     match = _VERSION_TEXT.search(text.strip())
     version = match.group(0) if match else None
     if version not in catalog.by_version:
-        raise ValueError('%s is not a cataloged %s release; list them with: myflames config versions list.'
+        raise ValueError('%s is not a cataloged %s release; the Versions tab of the Parameters view lists them.'
                          % (text, catalog.product))
     return catalog.by_version[version]
 

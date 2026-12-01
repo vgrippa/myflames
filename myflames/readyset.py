@@ -22,6 +22,7 @@ Every mutation goes through :mod:`myflames.reviewed_writes` and
 :mod:`myflames.dbops` with fresh re-planning, collision checks and post-error
 state verification.
 """
+import bisect
 import copy
 import hashlib
 import heapq
@@ -415,7 +416,7 @@ def _detect_port_mode(conn, schema_name, timeout=None):
             # A shallow copy must not own the original connection's cleanup
             # resources: MySQLConnection.__del__ closes leases and its legacy
             # defaults file. The probe acquires its own transport if needed.
-            for name in ("_held_lease", "_legacy_lease", "_defaults_file_path"):
+            for name in ("_held_lease", "_legacy_lease", "_defaults_file_path", "_defaults_file_home"):
                 setattr(probe_conn, name, None)
             probe_conn.database = None
             if getattr(probe_conn, "database", None) is not None:
@@ -1326,6 +1327,23 @@ _EXPORT_URL_UNSAFE_CHARS = frozenset("\\'\"`/*-#\r\n\v\f\x1c\x1d\x1e\x85\u2028\u
 _EXPORT_URL_CODE_UNSAFE = re.compile(
     r"[\\'\"`#\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029;=,]|/\*|\*/|--"
 )
+# In lex_sql's server pass the escapes flag is read only while scanning a
+# string body, where a backslash consumes the next char (identifiers escape
+# only by doubling). The two backslash readings can therefore diverge only
+# at an odd-length backslash run immediately before a quote char; an even
+# run leaves the quote a delimiter under both readings. The lookbehind starts
+# a match only at the first backslash of a run, so a long run that ends in no
+# quote is scanned once (without it, every position inside the run retries
+# the whole run: quadratic on server-provided text).
+_EXPORT_BACKSLASH_RUN_QUOTE = re.compile(r"(?<!\\)\\+['\"]")
+
+
+def _export_backslash_inert(sql):
+    """True when *sql* lexes identically with and without backslash escapes."""
+    for match in _EXPORT_BACKSLASH_RUN_QUOTE.finditer(sql):
+        if (match.end() - match.start()) % 2 == 0:
+            return False
+    return True
 
 
 def _export_url_spans(sql, backslash_escapes=True, prefixes=None, scan=None, skipped=None):
@@ -1487,15 +1505,16 @@ def _export_literal_password_spans(sql, password, backslash_escapes=True, scan=N
         scan = dbops.lex_sql(sql, backslash_escapes=backslash_escapes)
     unclosed = set(scan["unclosed"])
     for kind, start, end in scan["tokens"]:
-        tok = sql[start:end]
         replacement = None
         if kind == "string":
+            tok = sql[start:end]
             closed = (start, end) not in unclosed and len(tok) >= 2 and tok[-1] == tok[0]
             quote = tok[0] if tok[:1] in ("'", '"') else "'"
             body = tok[1:-1] if closed else tok[1:]
             if _export_token_has_password(body, password, quote):
                 replacement = quote + dbops.REDACTED + quote
         elif kind == "comment":
+            tok = sql[start:end]
             closed = (start, end) not in unclosed
             if tok.startswith("/*"):
                 body = tok[2:-2] if closed and tok.endswith("*/") and len(tok) >= 4 else tok[2:]
@@ -1511,12 +1530,20 @@ def _export_literal_password_spans(sql, password, backslash_escapes=True, scan=N
             yield start, end, replacement
 
 
-def _merge_export_literal_spans(sql, password, scan1=None, scan2=None):
-    """Merge password-bearing string/comment spans across both backslash readings."""
+def _merge_export_literal_spans(sql, password, scan1=None, scan2=None, second_reading=None):
+    """Merge password-bearing string/comment spans across both backslash readings.
+
+    *second_reading* defaults to "any backslash present"; callers that can
+    prove the two readings lex identically (see :func:`_export_backslash_inert`)
+    pass False, which is safe because both generators then yield identical
+    spans and merging a stream with its own duplicate collapses to it.
+    """
     if not isinstance(password, str) or not password:
         return []
+    if second_reading is None:
+        second_reading = "\\" in sql
     spans = _export_literal_password_spans(sql, password, True, scan=scan1)
-    if "\\" in sql:
+    if second_reading:
         spans = heapq.merge(spans, _export_literal_password_spans(sql, password, False, scan=scan2))
     merged, pending = [], None
     for start, end, replacement in spans:
@@ -1876,6 +1903,53 @@ def _has_uncovered_url_prefix(skipped, spans):
     return False
 
 
+def _password_spellings(password):
+    """The ways *password* can be written inside a SQL string literal: as is,
+    with a quote doubled or backslash-escaped, and with backslashes doubled."""
+    spellings = {password}
+    for quote in ("'", '"'):
+        if quote in password:
+            spellings.add(password.replace(quote, quote * 2))
+            spellings.add(password.replace(quote, "\\" + quote))
+    if "\\" in password:
+        spellings.add(password.replace("\\", "\\\\"))
+    return spellings
+
+
+def _password_outside_literals(sql, password, *scans, touching_quote=False, every_reading=False):
+    """True when an occurrence of *password* in *sql* is not inside one string
+    token of every reading (a stray quote moved it into code). With
+    *touching_quote* (nothing is unclosed), only an occurrence that touches a
+    quote and that no reading holds inside one string, comment or identifier
+    counts: a literal boundary that two stray quotes shifted, not an
+    identifier or comment that happens to hold the password. Tokens are
+    looked up by bisect. With *every_reading* (an escaped spelling such as
+    it''s), an occurrence counts only when no reading holds it inside one
+    string, comment or identifier."""
+    readings = []
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        readings.append(([token[1] for token in tokens], tokens))
+    start = sql.find(password)
+    while start >= 0:
+        end = start + len(password)
+        touches = (start > 0 and sql[start - 1] in "'\"") or (end < len(sql) and sql[end] in "'\"")
+        held = []
+        for lefts, tokens in readings:
+            index = bisect.bisect_right(lefts, start) - 1
+            token = tokens[index] if index >= 0 else None
+            inside = token is not None and token[1] <= start and end <= token[2]
+            held.append(token[0] if inside else None)
+        in_code = all(kind in (None, "code") for kind in held)
+        if touching_quote:
+            if touches and in_code:
+                return True
+        elif in_code if every_reading else any(kind != "string" for kind in held):
+            return True
+        start = sql.find(password, start + 1)
+    return False
+
+
 def _redact_export_sql(sql, password=None):
     """Redact credential syntax and password-bearing literals or comments.
 
@@ -1892,9 +1966,37 @@ def _redact_export_sql(sql, password=None):
     raw_sql = sql
     has_backslash = "\\" in raw_sql
     scan1 = dbops.lex_sql(raw_sql, backslash_escapes=True)
-    scan2 = dbops.lex_sql(raw_sql, backslash_escapes=False) if has_backslash else scan1
+    # The escapes=False reading is computed only when a backslash can change
+    # a quote boundary; otherwise scan2 would equal scan1 (see
+    # _export_backslash_inert), so every second-reading pass reuses scan1.
+    second_reading = has_backslash and not _export_backslash_inert(raw_sql)
+    scan2 = dbops.lex_sql(raw_sql, backslash_escapes=False) if second_reading else scan1
+    # A stray unbalanced quote or backtick shifts every literal boundary after
+    # it, so a password written as a literal can land in code, where it is not
+    # scrubbed (identifiers may equal the password). With the password (in any
+    # of its escaped spellings) in the text and an unclosed quote or backtick
+    # in either reading, hide the definition (B18). Two stray quotes leave
+    # nothing unclosed, so a password in code that touches a quote or
+    # backtick also hides it.
+    if password:
+        spellings = [spelling for spelling in _password_spellings(password) if spelling in raw_sql]
 
-    lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2)
+        def in_password(position):
+            # A quote or backtick that is part of the password is not stray.
+            for spelling in spellings:
+                found = raw_sql.rfind(spelling, max(0, position - len(spelling) + 1), position + len(spelling))
+                if found >= 0 and position < found + len(spelling):
+                    return True
+            return False
+        stray_quote = any(raw_sql[at[0]:at[0] + 1] in ("'", '"', "`") and not in_password(at[0])
+                          for scan in (scan1, scan2) for at in scan.get("unclosed") or ())
+        for spelling in spellings:
+            if _password_outside_literals(raw_sql, spelling, scan1, scan2, touching_quote=not stray_quote,
+                                          every_reading=spelling != password):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+
+    lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2,
+                                            second_reading=second_reading)
 
     url_spans1, url_spans2 = [], []
     url_skipped1, url_skipped2 = [], []
@@ -1903,21 +2005,21 @@ def _redact_export_sql(sql, password=None):
         if prefixes:
             url_spans1 = list(_export_url_spans(raw_sql, True, prefixes, scan=scan1, skipped=url_skipped1))
             url_spans2 = (list(_export_url_spans(raw_sql, False, prefixes, scan=scan2, skipped=url_skipped2))
-                          if has_backslash else url_spans1)
-            if not has_backslash:
+                          if second_reading else url_spans1)
+            if not second_reading:
                 url_skipped2 = url_skipped1
     if (_has_uncovered_url_prefix(url_skipped1, url_spans1) or
-            (has_backslash and _has_uncovered_url_prefix(url_skipped2, url_spans2))):
+            (second_reading and _has_uncovered_url_prefix(url_skipped2, url_spans2))):
         return _EXPORT_AMBIGUOUS_COMMENT, True
     url_disagree = url_spans1 != url_spans2
-    url_spans = _merge_export_url_spans(url_spans1, url_spans2 if has_backslash else None)
+    url_spans = _merge_export_url_spans(url_spans1, url_spans2 if second_reading else None)
 
     ident_spans1 = _export_identifier_spans(raw_sql, True, scan=scan1)
-    ident_spans2 = _export_identifier_spans(raw_sql, False, scan=scan2) if has_backslash else ident_spans1
+    ident_spans2 = _export_identifier_spans(raw_sql, False, scan=scan2) if second_reading else ident_spans1
 
     if url_spans:
         if (not _export_url_spans_safe(raw_sql, url_spans, scan1, ident_spans1) or
-                (has_backslash and not _export_url_spans_safe(raw_sql, url_spans, scan2, ident_spans2))):
+                (second_reading and not _export_url_spans_safe(raw_sql, url_spans, scan2, ident_spans2))):
             return _EXPORT_AMBIGUOUS_COMMENT, True
 
     if url_disagree:

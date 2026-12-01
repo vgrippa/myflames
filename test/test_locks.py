@@ -11,16 +11,14 @@ MariaDB 11.4.13 / 13.0.2.
 """
 import contextlib
 import inspect
-import io
 import json
 import os
 import re
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from myflames import locks, ui, workspace_cli
+from myflames import dbops, locks, ui
 from myflames.connector import ConnectorError
 from _reviewed_replay import evidence_options
 
@@ -888,12 +886,12 @@ class TestMySQLWithoutProcess(LockCase):
         self.assertEqual(sorted(ids_in(threads, 'THREAD_ID')), [63, 64, 65, 67])
         self.assertEqual(sorted(ids_in(threads, 'PROCESSLIST_ID')), [23, 24, 26, 28, 29])
 
-    def test_cli_exits_0(self):
-        code, out, err, _ = TestLocksCLI.call(self, self.conn())
-        self.assertEqual(code, 0, err)
+    def test_report_and_text_without_process(self):
+        data = self.report(self.conn())
+        out = locks.format_text(data)
         self.assertIn('BLOCKING TREE', out)
         self.assertIn('TRANSACTIONS (0)\nNot available (see notes).', out)
-        self.assertIn('note: Without the PROCESS privilege MySQL hides', err)
+        self.assertTrue(any('Without the PROCESS privilege MySQL hides' in note for note in data['notes']))
 
 
 # ---- 4. MariaDB ----------------------------------------------------------------------------
@@ -1416,25 +1414,13 @@ class TestLimits(LockCase):
 # ---- 10. CLI --------------------------------------------------------------------------------------
 
 class TestLocksCLI(LockCase):
-    def call(self, conn, *args):
-        factory = FakeFactory(conn)
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                workspace_cli.cmd_locks(list(args))
-            except SystemExit as exc:
-                code = exc.code
-        if conn.calls:
-            LockCase.assert_read_only(self, conn)
-        return code, out.getvalue(), err.getvalue(), factory
+    """The report builder and text renderer the removed command line drove:
+    locks.lock_report and locks.format_text (the /api/live/locks endpoint in
+    TestLocksAPI returns the same report)."""
 
-    def test_json_shape_and_connection_flags(self):
-        code, out, err, factory = self.call(mysql_conn(), '-h', 'db', '-P', '3307', '-u', 'app',
-                                            '-p' + PASSWORD, '--json', '--limit', '50')
-        self.assertEqual(code, 0, err)
-        data = json.loads(out)
+    def test_json_shape(self):
+        conn = mysql_conn()
+        data = self.report(conn, limit=50)
         for key in ('schema_version', 'engine', 'server_version', 'captured_at', 'scope', 'limit',
                     'capabilities', 'notes', 'summary', 'blocking_tree', 'transactions', 'row_locks',
                     'waits', 'metadata_locks', 'deadlock'):
@@ -1443,17 +1429,13 @@ class TestLocksCLI(LockCase):
                                                      'total_edges', 'totals_scope', 'materialized_edges', 'edge_limit', 'waits_truncated'})
         self.assertEqual((data['schema_version'], data['scope'], data['limit']), ('locks-1.1', 'all', 50))
         self.assertEqual(data['deadlock']['victim_trx_id'], '1909')
-        self.assertEqual((factory.options['host'], factory.options['port'], factory.options['user'],
-                          factory.options['password']), ('db', 3307, 'app', PASSWORD))
-        self.assertNotIn(PASSWORD, out)
-        # Notes travel inside the JSON; stderr stays empty for machine callers.
+        self.assertNotIn(PASSWORD, json.dumps(data))
+        # Notes travel inside the report, for machine callers too.
         self.assertIn(locks.KILL_NOTE, data['notes'])
-        self.assertEqual(err, '')
-        self.assertIn('LIMIT 51', factory.conn.sql('FROM information_schema.INNODB_TRX')[0])
+        self.assertIn('LIMIT 51', conn.sql('FROM information_schema.INNODB_TRX')[0])
 
     def test_human_output_order_and_notes(self):
-        code, out, err, _ = self.call(mysql_conn())
-        self.assertEqual(code, 0, err)
+        out = locks.format_text(self.report(mysql_conn()))
         positions = [out.index(h) for h in ('DDL WAITING FOR A METADATA LOCK', 'BLOCKING TREE', 'TRANSACTIONS (5)',
                                             'ROW LOCKS (12)', 'METADATA LOCK WAITS (2)', 'LATEST DETECTED DEADLOCK')]
         self.assertEqual(positions, sorted(positions))
@@ -1473,36 +1455,14 @@ class TestLocksCLI(LockCase):
                      'connection 29 waits 10s for SR on TABLE lk.m; blocked by X by connection 28 (queued)',
                      'at 2026-10-12 21:30:37; rolled back transaction (2)'):
             self.assertIn(line, out)
-        # The raw status text appears only in --deadlock mode.
+        # The raw status text appears only in the deadlock report.
         self.assertNotIn('*** WE ROLL BACK TRANSACTION', out)
-        self.assertIn('note: ' + locks.KILL_NOTE, err)
-
-    def test_quiet_silences_notes(self):
-        code, out, err, _ = self.call(mysql_conn(), '-q')
-        self.assertEqual((code, err), (0, ''))
-        self.assertIn('BLOCKING TREE', out)
-
-    def test_output_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'locks.txt')
-            code, out, err, _ = self.call(mysql_conn(), '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            with open(path, encoding='utf-8') as handle:
-                self.assertIn('\nBLOCKING TREE\n', handle.read())
-            self.assertIn('Written to %s' % path, err)
-            json_path = os.path.join(tmp, 'locks.json')
-            code, out, err, _ = self.call(mysql_conn(), '--json', '-o', json_path, '-q')
-            self.assertEqual((code, out, err), (0, '', ''))
-            with open(json_path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'locks-1.1')
 
     def test_waits_only_skips_the_full_lock_list_and_the_deadlock(self):
         extra = ['1920', 'RUNNING', '2026-10-12 21:29:50', 10, None, None, None, 30, None, None,
                  0, 0, 1, 0, 0, 'REPEATABLE READ', 0]
         conn = mysql_conn(trx=MYSQL_TRX + [extra])
-        code, out, err, _ = self.call(conn, '--waits-only', '--json')
-        self.assertEqual(code, 0, err)
-        data = json.loads(out)
+        data = self.report(conn, waits_only=True)
         self.assertEqual(data['scope'], 'waits')
         self.assertEqual(conn.sql(FULL_LOCK_LIST), [])
         self.assertEqual(conn.sql('SHOW ENGINE'), [])
@@ -1517,87 +1477,25 @@ class TestLocksCLI(LockCase):
         self.assertEqual({(m['schema'], m['name']) for m in data['metadata_locks']['locks']}, {('lk', 'm')})
         self.assertEqual(data['summary']['root_blockers'], 2)
         self.assertNotIn(locks.SNAPSHOT_NOTE, data['notes'])
-        code, out, _, _ = self.call(mysql_conn(), '--waits-only', '-q')
+        out = locks.format_text(self.report(mysql_conn(), waits_only=True))
         self.assertIn('BLOCKING TREE', out)
         self.assertNotIn('LATEST DETECTED DEADLOCK', out)
 
     def test_deadlock_only_reads_version_identity_and_status(self):
         conn = mysql_conn('8.0.35')
-        code, out, err, _ = self.call(conn, '--deadlock', '--json')
-        self.assertEqual(code, 0, err)
+        data = self.report(conn, deadlock_only=True)
         self.assertEqual([sql for sql, _ in conn.calls],
                          [DISCOVER_TAG + VERSION_SQL, LOCKS_TAG + 'SHOW ENGINE INNODB STATUS'])
-        data = json.loads(out)
         self.assertEqual(data['scope'], 'deadlock')
         self.assertEqual(data['deadlock']['victim_trx_id'], '1909')
         self.assertEqual((data['blocking_tree'], data['transactions'], data['row_locks']), ([], [], []))
         self.assertFalse(any('global lock-system latch' in n for n in data['notes']))
-        code, out, err, _ = self.call(mysql_conn(), '--deadlock')
-        self.assertEqual(code, 0, err)
+        out = locks.format_text(self.report(mysql_conn(), deadlock_only=True))
         self.assertTrue(out.startswith('LATEST DETECTED DEADLOCK\nat 2026-10-12 21:30:37; '
                                        'rolled back transaction (2)\n'))
         self.assertIn('(2) trx 1909, connection 22 [VICTIM]: UPDATE d SET v=1 WHERE id=2', out)
         self.assertIn('*** WE ROLL BACK TRANSACTION (2)', out)
         self.assertNotIn('BLOCKING TREE', out)
-
-    def test_bad_arguments_exit_2_without_connecting(self):
-        for argv in (['--waits-only', '--deadlock'], ['--limit', '0'], ['--limit', '5001'], ['--limit', 'x']):
-            with self.subTest(argv=argv):
-                conn = mysql_conn()
-                code, out, _, factory = self.call(conn, *argv)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIsNone(factory.options)
-                self.assertEqual(conn.calls, [])
-
-    def test_failures_exit_2_and_redact_the_password(self):
-        leaking = FakeConn('8.4.6', [('@@version', ConnectorError(
-            "mysql client exited 1: ERROR 1045 (28000): Access denied for user 'app' " + PASSWORD))])
-        code, out, err, _ = self.call(leaking, '-u', 'app', '-p' + PASSWORD)
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('[redacted]', err)
-        lost = mysql_conn(trx=ConnectorError('mysql client exited 1: ERROR 2013 (HY000): Lost connection '
-                                             'to MySQL server during query'))
-        code, out, err, _ = self.call(lost, '-p' + PASSWORD)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('Could not read information_schema.INNODB_TRX: ERROR 2013', err)
-
-    def test_root_help_lists_locks_and_dispatch_reaches_cmd_locks(self):
-        from myflames import cli
-
-        def run(argv, factory=None):
-            out, err = io.StringIO(), io.StringIO()
-            code = 0
-            patches = [mock.patch.object(sys, 'argv', argv)]
-            if factory is not None:
-                patches.append(mock.patch('myflames.connector.MySQLConnection', factory))
-            with contextlib.ExitStack() as stack:
-                for patch in patches:
-                    stack.enter_context(patch)
-                stack.enter_context(contextlib.redirect_stdout(out))
-                stack.enter_context(contextlib.redirect_stderr(err))
-                try:
-                    cli.main()
-                except SystemExit as exc:
-                    code = exc.code
-            return code, out.getvalue(), err.getvalue()
-
-        code, out, _ = run(['myflames', '--help'])
-        self.assertEqual(code, 0)
-        self.assertIn('locks     Blocking tree, waiting DDL, transactions, row/metadata locks, deadlock; --kill ID', out)
-        self.assertIn('myflames locks -h localhost -u admin -p --kill 42      # end one blocker after you confirm', out)
-        self.assertIn('myflames locks -h localhost -u admin -p --waits-only', out)
-        code, out, _ = run(['myflames', 'locks', '--help'])
-        self.assertEqual(code, 0)
-        self.assertIn('myflames locks', out)
-        self.assertIn('--waits-only', out)
-        self.assertIn('--deadlock', out)
-        conn = empty_mysql()
-        code, out, err = run(['myflames', 'locks', '--json', '-q'], FakeFactory(conn))
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['schema_version'], 'locks-1.1')
-        self.assertTrue(conn.calls)
-
 
 # ---- 11. UI endpoint ------------------------------------------------------------------------------
 
@@ -1872,7 +1770,7 @@ class TestDDLBlockers(LockCase):
                      '3m20s, transaction open 3m20s, 0 rows changed',
                      '    usual culprit: a transaction left open after using the table',
                      '    last statement: SELECT COUNT(*) FROM m',
-                     '    end it: myflames locks --kill 26',
+                     '    end it: Kill blocker in the Locks tab',
                      '  queued behind it: connection 29 SELECT * FROM m (10s)'):
             self.assertIn(line, text)
 
@@ -2180,8 +2078,8 @@ class TestKillPrivilege(LockCase):
                                     "another user's session needs CONNECTION_ADMIN or SUPER."))
         self.assertEqual([t['kill_allowed'] for t in r['transactions']], [True, False, True, True, True])
         text = locks.format_text(r)
-        self.assertIn('or, after a confirmation: myflames locks --kill 23', text)
-        self.assertNotIn('myflames locks --kill 26', text)
+        self.assertIn('or with Kill blocker, after a confirmation', text)
+        self.assertNotIn('myflames locks --kill', text)
         self.assertIn('ending it needs another account (see notes): KILL 26', text)
 
     def test_mysql_system_user_note(self):
@@ -3022,6 +2920,29 @@ class TestXaPrepare(unittest.TestCase):
         for statement in (None, '', 'SELECT 1', "XA COMMIT 'x'", "/* XA PREPARE 'x' */ SELECT 1"):
             self.assertIsNone(locks.xa_prepared_from(statement), statement)
 
+    def test_xid_with_a_backslash_is_not_offered(self):
+        # ST5: under NO_BACKSLASH_ESCAPES this text is XA PREPARE 'a\' followed
+        # by a second statement; offering the copied xid as XA ROLLBACK would
+        # paste two statements.
+        injected = "XA PREPARE 'a\\' ; DROP TABLE important; -- '"
+        xa = locks.xa_prepared_from(injected)
+        self.assertIsNotNone(xa)
+        self.assertIsNone(xa['xid'])
+        self.assertIsNone(xa['commit'])
+        self.assertIsNone(xa['rollback'])
+        # A plain three-part xid is still offered, and every offered command
+        # reads as exactly one statement with and without backslash escapes.
+        offered = ["XA PREPARE 'gtrid','bqual',1", "XA PREPARE 'mf1'", "XA PREPARE X'00ff'",
+                   "XA PREPARE 'it''s'", "XA PREPARE 0x6162, 0x63, 7", "XA PREPARE 'g','b',2"]
+        for statement in offered:
+            with self.subTest(statement=statement):
+                xa = locks.xa_prepared_from(statement)
+                self.assertIsNotNone(xa['xid'])
+                for command in (xa['commit'], xa['rollback']):
+                    for escapes in (True, False):
+                        units = dbops.split_statements(command, backslash_escapes=escapes)
+                        self.assertEqual(len(units), 1, (command, escapes))
+
 
 class TestKillAPI(LockCase):
     def connection(self):
@@ -3092,133 +3013,6 @@ class TestKillAPI(LockCase):
             ui.api_response('/api/live/kill', {'connection': self.connection()})
 
 
-class FakeStdin(object):
-    def __init__(self, answer, tty=True):
-        self.answer, self.tty, self.read = answer, tty, 0
-
-    def isatty(self):
-        return self.tty
-
-    def readline(self):
-        self.read += 1
-        if isinstance(self.answer, BaseException):
-            raise self.answer
-        return self.answer
-
-
-class TestKillCLI(LockCase):
-    def call(self, scenario, *args, stdin=None):
-        factory = FakeFactory(scenario.conn)
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                mock.patch.object(locks.time, 'sleep'), \
-                mock.patch.object(sys, 'stdin', stdin or FakeStdin('', tty=False)), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                workspace_cli.cmd_locks(list(args))
-            except SystemExit as exc:
-                code = exc.code
-        return code, out.getvalue(), err.getvalue()
-
-    def test_tty_confirm_kills_and_shows_the_outcome(self):
-        scenario = KillScenario()
-        stdin = FakeStdin('y\n')
-        code, out, err = self.call(scenario, '--kill', '41', stdin=stdin)
-        self.assertEqual(code, 0, err)
-        self.assertEqual((stdin.read, scenario.kills()), (1, [KILL_TAG + 'KILL CONNECTION 41']))
-        for line in ('Connection 41: app@172.17.0.1, db lk', '  Sleep for 2m00s (idle in transaction)',
-                     '  transaction open 2m00s, RUNNING, 1 row locked, 1 row changed',
-                     '  last statement: UPDATE t SET v = v + 1 WHERE id = 1',
-                     '  blocking DDL: connection 42, ALTER TABLE t ADD COLUMN c INT',
-                     '  blocking connection 43',
-                     '  KILL CONNECTION 41 closes the connection and rolls back its open transaction.',
-                     'End it with KILL CONNECTION 41? [y/N] '):
-            self.assertIn(line, err)
-        self.assertEqual(out, 'Ended connection 41. Its open transaction was rolled back (1 row changed) and its locks were released.\n'
-                              'The ALTER TABLE on connection 42 no longer waits for a lock; it is running or done.\n'
-                              'Connection 43 no longer waits.\n')
-
-    def test_target_text_cannot_rewrite_the_confirmation(self):
-        """The target's last statement comes from the server: a carriage
-        return and an erase-line sequence in it must not overwrite what the
-        user confirms."""
-        spoof = 'UPDATE t SET v = 1 /*\x1b[2K\rConnection 99: harmless\x07*/'
-        scenario = KillScenario(last=last_answer([[41, spoof, 10]]))
-        code, out, err = self.call(scenario, '--kill', '41', stdin=FakeStdin('n\n'))
-        self.assertEqual((code, scenario.kills()), (2, []))
-        self.assertIsNone(re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', err))
-        # describe_target already folds the carriage return into a space.
-        self.assertIn('last statement: UPDATE t SET v = 1 /*\\u001b[2K Connection 99: harmless\\u0007*/', err)
-        self.assertIn('End it with KILL CONNECTION 41? [y/N] ', err)
-
-    def test_tty_decline_and_interrupt_send_nothing(self):
-        for answer in ('n\n', '\n', 'yes please\n', KeyboardInterrupt(), EOFError()):
-            with self.subTest(answer=answer):
-                scenario = KillScenario()
-                code, out, err = self.call(scenario, '--kill', '41', stdin=FakeStdin(answer))
-                self.assertEqual((code, out, scenario.kills()), (2, '', []))
-
-    def test_non_tty_refuses_without_yes(self):
-        scenario = KillScenario()
-        stdin = FakeStdin('y\n', tty=False)
-        code, out, err = self.call(scenario, '--kill', '41', stdin=stdin)
-        self.assertEqual((code, scenario.kills(), stdin.read), (2, [], 0))
-        self.assertIn('Not sent: stdin is not a terminal', err)
-        self.assertIn('Re-run with --yes to end connection 41.', err)
-        self.assertIn('Connection 41: app@172.17.0.1', err, 'the details are shown even when refusing')
-
-    def test_yes_skips_the_prompt_and_json_and_quiet(self):
-        scenario = KillScenario()
-        code, out, err = self.call(scenario, '--kill', '41', '--yes', '--json', '-q')
-        self.assertEqual((code, err), (0, ''))
-        result = json.loads(out)
-        self.assertEqual((result['schema_version'], result['status'], result['statement']),
-                         ('kill-1.0', 'killed', 'KILL CONNECTION 41'))
-        self.assertEqual(result['outcome'], [
-            {'connection_id': 42, 'waiting': False, 'blocked_by': [], 'ddl': 'ALTER TABLE', 'precision': None},
-            {'connection_id': 43, 'waiting': False, 'blocked_by': [], 'ddl': None, 'precision': None}])
-
-    def test_query_mode_on_an_idle_session_is_refused(self):
-        scenario = KillScenario()
-        code, out, err = self.call(scenario, '--kill', '41', '--query', '--yes')
-        self.assertEqual((code, scenario.kills()), (2, []))
-        self.assertIn('KILL QUERY would do nothing', err)
-
-    def test_privilege_hint_refuses_before_asking(self):
-        scenario = KillScenario(grants=[['GRANT PROCESS ON *.* TO `viewer`@`%`']],
-                                who=[['viewer@localhost', 'viewer@%']])
-        stdin = FakeStdin('y\n')
-        code, out, err = self.call(scenario, '--kill', '41', stdin=stdin)
-        self.assertEqual((code, scenario.kills(), stdin.read), (2, [], 0))
-        self.assertIn("Not sent: connection 41 belongs to user app. This account (viewer@%) can end only sessions "
-                      "of its own user, viewer.", err)
-
-    def test_server_denial_and_gone_exit_1(self):
-        for error, text in (('ERROR 1095 (HY000) at line 1: You are not owner of thread 41', 'The server refused'),
-                            ('ERROR 1094 (HY000) at line 1: Unknown thread id: 41', 'ended before the KILL')):
-            scenario = KillScenario(kill=ConnectorError('mysql client exited 1: ' + error))
-            code, out, _ = self.call(scenario, '--kill', '41', '--yes')
-            self.assertEqual(code, 1)
-            self.assertIn(text, out)
-
-    def test_usage_and_failures_exit_2(self):
-        for argv in (['--query'], ['--yes'], ['--kill', '41', '--waits-only'], ['--kill', '41', '--deadlock'],
-                     ['--kill', '0'], ['--kill', 'x']):
-            with self.subTest(argv=argv):
-                scenario = KillScenario()
-                code, out, _ = self.call(scenario, *argv)
-                self.assertEqual((code, out, scenario.conn.calls), (2, '', []))
-        scenario = KillScenario(kill=ConnectorError('mysql client exited 1: ERROR 2013 (HY000): Lost connection'))
-        code, out, err = self.call(scenario, '--kill', '41', '--yes', '-p' + PASSWORD)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('Could not end connection 41', err)
-        leaking = FakeConn('8.4.6', [('@@version', ConnectorError('Access denied for ' + PASSWORD))])
-        code, out, err = self.call(type('S', (), {'conn': leaking})(), '--kill', '41', '--yes', '-p' + PASSWORD)
-        self.assertEqual(code, 2)
-        self.assertNotIn(PASSWORD, err)
-
-
 class TestKillAudit(LockCase):
     """locks --kill and POST /api/live/kill go through the write policy
     (dbops.decide) and write one audit record per attempt."""
@@ -3230,142 +3024,8 @@ class TestKillAudit(LockCase):
     def records(self):
         return self.store().audit_records()
 
-    def cli(self, scenario, *args, stdin=None):
-        return TestKillCLI.call(self, scenario, *args, stdin=stdin)
-
     def profile(self, **safety):
         return self.store().save('profile', dict({'name': 'prod', 'host': '127.0.0.1', 'user': 'app'}, **safety))
-
-    def test_cli_kill_is_recorded_pending_then_ok(self):
-        scenario = KillScenario()
-        seen = []
-        real = locks.kill_session
-
-        def spy(conn, *args, **kwargs):
-            # The pending record exists before the KILL reaches the server.
-            original_run = conn.run
-
-            @evidence_options
-            def run(sql, extra_flags=None, timeout=None):
-                if KILL_TAG in sql:
-                    seen.append([(r['status'], r['outcome_unknown']) for r in self.records()])
-                return original_run(sql, extra_flags, timeout)
-            conn.run = run
-            try:
-                return real(conn, *args, **kwargs)
-            finally:
-                conn.run = original_run
-        with mock.patch.object(locks, 'kill_session', spy):
-            code, out, err = self.cli(scenario, '--kill', '41', '--yes', '--json', '-p' + PASSWORD)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(seen, [[('pending', True)]])
-        result = json.loads(out)
-        [record] = self.records()
-        self.assertEqual(result['audit_id'], record['id'])
-        self.assertEqual((record['status'], record['outcome'], record['surface'], record['operation']),
-                         ('ok', 'killed', 'cli', 'kill'))
-        self.assertEqual(record['statements'], result['session_guard'] + [KILL_TAG + 'KILL CONNECTION 41'])
-        self.assertEqual(record['target'], dict(bound_kill_expect(scenario.conn), connection_id=41, mode='connection'))
-        self.assertEqual(record['verified'], ['connection', 'server identity', 'user', 'host', 'not this session', 'server thread', 'transaction'])
-        self.assertEqual(record['policy'], {'action': 'confirm', 'kind': 'risky', 'category': 'kill',
-                                            'connection_type': 'production', 'read_only': False})
-        self.assertEqual({k: record['connection'][k] for k in ('type', 'host', 'port', 'user', 'engine')},
-                         {'type': 'production', 'host': '127.0.0.1', 'port': 3306, 'user': None, 'engine': 'mysql'})
-        self.assertNotIn(PASSWORD.encode(), self.store().path.read_bytes())
-
-    def test_cli_declined_refused_and_failed_attempts_are_recorded(self):
-        cases = (
-            (KillScenario(), ['--kill', '41'], FakeStdin('n\n'), ('declined', 'declined')),
-            (KillScenario(), ['--kill', '41'], FakeStdin('y\n', tty=False), ('refused', 'no_terminal')),
-            (KillScenario(), ['--kill', '41', '--query', '--yes'], None, ('refused', 'refused')),
-            (KillScenario(grants=[['GRANT PROCESS ON *.* TO `viewer`@`%`']], who=[['viewer@localhost', 'viewer@%']]),
-             ['--kill', '41'], FakeStdin('y\n'), ('refused', 'privilege')),
-            (KillScenario(kill=ConnectorError('mysql client exited 1: ERROR 1095 (HY000) at line 1: You are not '
-                                              'owner of thread 41')), ['--kill', '41', '--yes'], None,
-             ('error', 'denied')),
-        )
-        for scenario, argv, stdin, expected in cases:
-            with self.subTest(argv=argv, expected=expected):
-                before = len(self.records())
-                code, _, _ = self.cli(scenario, *argv, stdin=stdin)
-                self.assertEqual(code, 1 if expected[0] == 'error' else 2)
-                records = self.records()
-                self.assertEqual(len(records), before + 1)
-                self.assertEqual((records[0]['status'], records[0]['outcome']), expected)
-                self.assertTrue(records[0]['finished_at'])
-        self.assertEqual(self.records()[0]['error_code'], 1095)
-        scenario = KillScenario(kill=ConnectorError('mysql client exited 1: ERROR 2013 (HY000): Lost ' + PASSWORD))
-        code, _, _ = self.cli(scenario, '--kill', '41', '--yes', '-p' + PASSWORD)
-        self.assertEqual(code, 2)
-        record = self.records()[0]
-        # A connection lost during the KILL leaves unknown whether it ran.
-        self.assertEqual((record['status'], record['error_code'], record['outcome_unknown']), ('unknown', 2013, True))
-        self.assertNotIn(PASSWORD, record['message'])
-        self.assertNotIn(PASSWORD.encode(), self.store().path.read_bytes())
-
-    def test_cli_read_only_profile_refuses_before_any_connection_or_prompt(self):
-        self.profile(read_only=True)
-        scenario = KillScenario()
-        factory = FakeFactory(scenario.conn)
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                mock.patch('getpass.getpass', side_effect=AssertionError('no prompt')), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            with self.assertRaises(SystemExit) as caught:
-                workspace_cli.cmd_locks(['--profile', 'prod', '--kill', '41', '--yes', '-p', '--json'])
-        self.assertEqual(caught.exception.code, 2)
-        self.assertIsNone(factory.options)
-        self.assertEqual(scenario.conn.calls, [])
-        self.assertEqual(out.getvalue(), '')
-        self.assertIn('Connection prod is read-only in myflames', err.getvalue())
-        self.assertIn('myflames profiles set prod --read-write', err.getvalue())
-        [record] = self.records()
-        self.assertEqual((record['status'], record['outcome'], record['connection']['profile_name'],
-                          record['connection']['read_only']), ('refused', 'read_only', 'prod', True))
-        self.assertTrue(record['id'])
-
-    def test_cli_development_still_confirms_a_kill(self):
-        self.profile(type='development')
-        code, out, err = self.cli(KillScenario(), '--profile', 'prod', '--kill', '41',
-                                  stdin=FakeStdin('y\n', tty=False))
-        self.assertEqual(code, 2)
-        self.assertIn('Not sent: stdin is not a terminal', err)
-        self.assertIn('Connection prod is a Development connection. myflames asks only before risky writes, and '
-                      'this statement is one.', err)
-        scenario = KillScenario()
-        code, _, err = self.cli(scenario, '--profile', 'prod', '--kill', '41', stdin=FakeStdin('y\n'))
-        self.assertEqual((code, scenario.kills()), (0, [KILL_TAG + 'KILL CONNECTION 41']))
-        self.assertEqual(self.records()[0]['policy']['connection_type'], 'development')
-
-    def test_production_policy_line_is_shown_with_the_description(self):
-        _, _, err = self.cli(KillScenario(), '--kill', '41', stdin=FakeStdin('n\n'))
-        self.assertIn('  This is a Production connection, so myflames asks before every write.\n', err)
-
-    def test_nothing_is_sent_when_the_audit_record_cannot_be_written(self):
-        import sqlite3
-        from myflames.workspace_store import WorkspaceStore
-        scenario = KillScenario()
-        with mock.patch.object(WorkspaceStore, 'audit_insert', side_effect=sqlite3.OperationalError('disk I/O error')):
-            code, out, err = self.cli(scenario, '--kill', '41', '--yes')
-        self.assertEqual((code, out, scenario.kills()), (2, '', []))
-        self.assertIn('Could not write the audit record (disk I/O error), so nothing was sent.', err)
-
-    def test_kill_is_sent_with_binary_mode(self):
-        scenario = KillScenario()
-        self.cli(scenario, '--kill', '41', '--yes')
-        [flags] = [f for sql, f in scenario.conn.calls if KILL_TAG in sql]
-        self.assertEqual(flags, ['--comments', '--binary-mode'])
-
-    def test_a_timeout_or_lost_connection_on_the_kill_is_outcome_unknown(self):
-        for error in ('Query timed out after 12s: /*myflames:kill*/ KILL CONNECTION 41',
-                      'mysql client exited 1: ERROR 2013 (HY000): Lost connection to MySQL server during query'):
-            with self.subTest(error=error):
-                code, _, err = self.cli(KillScenario(kill=ConnectorError(error)), '--kill', '41', '--yes')
-                self.assertEqual(code, 2)
-                self.assertIn('The KILL may have reached the server, so its outcome is unknown', err)
-                record = self.records()[0]
-                self.assertEqual((record['status'], record['outcome'], record['outcome_unknown']),
-                                 ('unknown', 'timeout', True))
 
     def test_an_interrupt_after_the_kill_was_accepted_is_recorded_ok(self):
         scenario = KillScenario()
@@ -3376,25 +3036,6 @@ class TestKillAudit(LockCase):
         record = self.records()[0]
         self.assertEqual((record['status'], record['outcome']), ('ok', 'killed'))
         self.assertIn('interrupted before checking', record['message'])
-
-    def test_an_interrupt_while_the_kill_is_on_its_way_is_outcome_unknown(self):
-        scenario = KillScenario(kill=KeyboardInterrupt())
-        code, _, err = self.cli(scenario, '--kill', '41', '--yes')
-        self.assertEqual(code, 2)
-        self.assertIn('Cancelled. The KILL may already have reached the server', err)
-        record = self.records()[0]
-        self.assertEqual((record['status'], record['outcome']), ('unknown', 'interrupted'))
-
-    def test_a_development_profile_pointed_elsewhere_is_production(self):
-        self.profile(type='development')
-        self.cli(KillScenario(), '--profile', 'prod', '-h', '127.0.0.2', '-ppw', '--kill', '41',
-                 stdin=FakeStdin('n\n'))
-        record = self.records()[0]
-        self.assertEqual((record['status'], record['policy']['connection_type']), ('declined', 'production'))
-        saved = self.store().find_profile('prod')
-        scenario = KillScenario()
-        self.api(scenario, {'profile_id': saved['id'], 'host': '127.0.0.9', 'user': 'app', 'password': 'pw'})
-        self.assertEqual(self.records()[0]['policy']['connection_type'], 'production')
 
     def trail(self):
         from myflames import dbops
@@ -3425,6 +3066,65 @@ class TestKillAudit(LockCase):
         result, _ = self.api(scenario, {'host': '127.0.0.1', 'port': 3306, 'user': 'app'}, mode='query')
         self.assertEqual((result['status'], self.records()[0]['status'], self.records()[0]['operation']),
                          ('refused', 'refused', 'kill_query'))
+
+    def test_api_kill_is_recorded_pending_before_it_is_sent(self):
+        scenario = KillScenario()
+        seen = []
+        real = locks.kill_session
+
+        def spy(conn, *args, **kwargs):
+            original_run = conn.run
+
+            @evidence_options
+            def run(sql, extra_flags=None, timeout=None):
+                if KILL_TAG in sql:
+                    seen.append([(r['status'], r['outcome_unknown']) for r in self.records()])
+                return original_run(sql, extra_flags, timeout)
+            conn.run = run
+            try:
+                return real(conn, *args, **kwargs)
+            finally:
+                conn.run = original_run
+        with mock.patch.object(locks, 'kill_session', spy):
+            result, _ = self.api(scenario, {'host': '127.0.0.1', 'port': 3306, 'user': 'app', 'password': PASSWORD})
+        self.assertEqual(seen, [[('pending', True)]])
+        [record] = self.records()
+        self.assertEqual((record['status'], record['outcome'], record['operation']), ('ok', 'killed', 'kill'))
+        self.assertEqual(record['statements'], result['session_guard'] + [KILL_TAG + 'KILL CONNECTION 41'])
+        self.assertEqual(record['verified'], ['connection', 'server identity', 'user', 'host', 'not this session',
+                                              'server thread', 'transaction'])
+
+    def test_api_sends_nothing_when_the_audit_record_cannot_be_written(self):
+        import sqlite3
+        from myflames.workspace_store import WorkspaceStore
+        scenario = KillScenario()
+        with mock.patch.object(WorkspaceStore, 'audit_insert', side_effect=sqlite3.OperationalError('disk I/O error')), \
+                self.assertRaises(ValueError) as caught:
+            self.api(scenario, {'host': '127.0.0.1', 'port': 3306, 'user': 'app'})
+        self.assertIn('Could not write the audit record (disk I/O error), so nothing was sent.', str(caught.exception))
+        self.assertEqual(scenario.kills(), [])
+
+    def test_api_kill_is_sent_with_binary_mode(self):
+        scenario = KillScenario()
+        self.api(scenario, {'host': '127.0.0.1', 'port': 3306, 'user': 'app'})
+        [flags] = [f for sql, f in scenario.conn.calls if KILL_TAG in sql]
+        self.assertEqual(flags, ['--comments', '--binary-mode'])
+
+    def test_api_timeout_or_lost_connection_on_the_kill_is_outcome_unknown(self):
+        for error in ('Query timed out after 12s: /*myflames:kill*/ KILL CONNECTION 41',
+                      'mysql client exited 1: ERROR 2013 (HY000): Lost connection to MySQL server during query'):
+            with self.subTest(error=error):
+                with self.assertRaises(ValueError) as caught:
+                    self.api(KillScenario(kill=ConnectorError(error)), {'host': '127.0.0.1', 'port': 3306, 'user': 'app'})
+                self.assertIn('The KILL may have reached the server, so its outcome is unknown', str(caught.exception))
+                record = self.records()[0]
+                self.assertEqual((record['status'], record['outcome'], record['outcome_unknown']),
+                                 ('unknown', 'timeout', True))
+
+    def test_api_development_profile_pointed_elsewhere_is_production(self):
+        saved = self.profile(type='development')
+        self.api(KillScenario(), {'profile_id': saved['id'], 'host': '127.0.0.9', 'user': 'app', 'password': 'pw'})
+        self.assertEqual(self.records()[0]['policy']['connection_type'], 'production')
 
     def test_api_read_only_refuses_without_connecting(self):
         saved = self.profile(read_only=True)
@@ -3557,61 +3257,6 @@ class TestKillAudit(LockCase):
                     self.assertEqual(record['statements'], [KILL_TAG + 'KILL CONNECTION 41'])
                     self.assertNotIn(PASSWORD, json.dumps(result) + json.dumps(self.records()))
 
-    def test_cli_missing_server_identity_is_refused_and_audited_before_prompt(self):
-        scenario = KillScenario()
-        scenario.conn.responses = [(p, '' if p == 'SELECT @@server_uuid' else value)
-                                   for p, value in scenario.conn.responses]
-        stdin = mock.Mock()
-        stdin.readline.side_effect = AssertionError('must refuse before prompting')
-        code, out, err = self.cli(scenario, '--kill', '41', stdin=stdin)
-        self.assertEqual(code, 2)
-        self.assertIn('Could not read the server identity', err)
-        self.assertEqual(scenario.kills(), [])
-        self.assertEqual((self.records()[0]['status'], self.records()[0]['outcome']), ('refused', 'identity_unavailable'))
-
-    def test_cli_identity_projection_error_refuses_before_prompt_and_sends_nothing(self):
-        for engine in ('mysql', 'mariadb'):
-            with self.subTest(engine=engine):
-                scenario = KillScenario(ma_waits=[])
-                if engine == 'mariadb':
-                    scenario.conn.responses[0] = (VERSION_SQL, batch([['11.4.13-MariaDB', 1]]))
-                audit = self.trail()
-                audit.password = PASSWORD
-                scenario.conn.password = 'connection-secret'
-                original = scenario.conn.run
-
-                def fail_identity(sql, **kwargs):
-                    if "WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid'" in sql:
-                        raise ConnectorError('ERROR 1142 (42000) at line 1: SELECT denied for ' +
-                                             PASSWORD + ' connection-secret')
-                    return original(sql, **kwargs)
-
-                stdin = mock.Mock()
-                stdin.readline.side_effect = AssertionError('must refuse before prompting')
-                with mock.patch.object(scenario.conn, 'run', side_effect=fail_identity), \
-                        mock.patch.object(scenario.conn, 'run_write') as send:
-                    code, result = locks.kill_cli(scenario.conn, 41, stdin=stdin, audit=audit)
-                send.assert_not_called()
-                self.assertEqual((code, result['status'], result['outcome'], result['sent']),
-                                 (1, 'refused', 'identity_unavailable', []))
-                self.assertIsNone(result['statement'])
-                self.assertIn('Nothing was sent', result['message'])
-                self.assertIn('SELECT denied', result['message'])
-                self.assertEqual(self.records()[0]['outcome'], 'identity_unavailable')
-                visible = json.dumps(result) + json.dumps(self.records())
-                self.assertNotIn(PASSWORD, visible)
-                self.assertNotIn('connection-secret', visible)
-
-    def test_direct_cli_read_only_gate_precedes_all_reads(self):
-        from myflames import dbops
-        scenario = KillScenario()
-        audit = self.trail()
-        audit.safety = dbops.connection_safety(connection={'read_only': True})
-        code, result = locks.kill_cli(scenario.conn, 41, assume_yes=True, audit=audit)
-        self.assertEqual((code, result['status']), (1, 'refused'))
-        self.assertEqual(scenario.conn.calls, [])
-        self.assertEqual(self.records()[0]['outcome'], 'read_only')
-
     def test_direct_interrupt_and_timeout_complete_pending_audit_as_unknown(self):
         for error in (KeyboardInterrupt(), ConnectorError('Query timed out after 12s')):
             with self.subTest(error=type(error).__name__):
@@ -3625,42 +3270,6 @@ class TestKillAudit(LockCase):
                 self.assertEqual(record['status'], 'unknown')
                 self.assertTrue(record['finished_at'])
                 self.assertEqual(record['outcome'], 'interrupted' if isinstance(error, KeyboardInterrupt) else 'timeout')
-
-    def test_cli_pre_prompt_refusals_are_audited(self):
-        targets = [('gone', []), ('own', K_TARGET[:9] + [41]),
-                   ('system', K_TARGET[:2] + ['system user'] + K_TARGET[3:]),
-                   ('idle', K_TARGET), ('missing_host', K_TARGET[:3] + [None] + K_TARGET[4:])]
-        for label, target in targets:
-            with self.subTest(label=label):
-                scenario = KillScenario(target=target)
-                args = ['--kill', '41'] + (['--query'] if label == 'idle' else [])
-                stdin = mock.Mock()
-                stdin.isatty.return_value = True
-                stdin.readline.side_effect = AssertionError('refuse before prompting')
-                before = len(self.records())
-                code, _, _ = self.cli(scenario, *args, stdin=stdin)
-                self.assertEqual(code, 2)
-                self.assertEqual(scenario.kills(), [])
-                stdin.readline.assert_not_called()
-                self.assertEqual(len(self.records()), before + 1)
-                record = self.records()[0]
-                self.assertEqual(record['status'], 'refused')
-                self.assertTrue(record['finished_at'])
-
-    def test_cli_refuses_a_server_switch_during_confirmation(self):
-        scenario = KillScenario()
-        class SwitchOnConfirm(FakeStdin):
-            def readline(self):
-                scenario.conn.responses = [(p, batch([['aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'OFF', None]])
-                                           if p == 'SELECT @@server_uuid' else value)
-                                           for p, value in scenario.conn.responses]
-                return super(SwitchOnConfirm, self).readline()
-
-        code, out, err = self.cli(scenario, '--kill', '41', stdin=SwitchOnConfirm('yes\n'))
-        self.assertEqual(code, 2)
-        self.assertIn('server identity', err)
-        self.assertEqual(scenario.kills(), [])
-        self.assertEqual(self.records()[0]['outcome'], 'identity')
 
 
 
@@ -3836,22 +3445,6 @@ class TestTransactionVerification(unittest.TestCase):
                     self.assertIs(session['info_truncated'], expected)
                     result = locks.transaction_scope(session, {'age_s': 3, 'rows_modified': 1})
                     self.assertEqual(result, (None, None) if expected else ('multi', 'earlier_changes'))
-
-    def test_format_kill_strips_terminal_controls_but_keeps_layout(self):
-        after = {'present': True, 'command': 'Sleep', 'trx_checked': True, 'same_trx': True,
-                 'trx_started': '2026-11-13 10:00:00\x1b]52;c;ZXZpbA==\x07\u009b31m\u009d52;c;x\x07',
-                 'rows_locked': 1}
-        result = {'schema_version': 'kill-1.0', 'status': 'killed', 'after': after,
-                  'message': locks._kill_message('query', 41, {'trx': {}}, after)}
-        formatted = locks.format_kill(result)
-        self.assertIn('2026-11-13 10:00:00', formatted)
-        self.assertNotIn('\x1b', formatted)
-        self.assertNotIn('\x07', formatted)
-        self.assertNotIn('\u009b', formatted)
-        self.assertNotIn('\u009d', formatted)
-        result['message'] = 'start' + ''.join(chr(c) for c in range(32)) + \
-            ''.join(chr(c) for c in range(0x80, 0xa0)) + 'end'
-        self.assertEqual(locks.format_kill(result), 'start\t\nend\n')
 
     def test_scope_earlier_changes_table(self):
         multi = ('multi', 'earlier_changes')

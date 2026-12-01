@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from _perf_replay import (MARIADB_OFF, MARIADB_PS, MYSQL, PASSWORD, SERVERS, FakeFactory, FakeTime, ReplayConn,
-                          assert_read_only, batch, replay, run_cli, run_main)
+                          assert_read_only, batch, replay)
 from myflames import ui, waits
 from myflames.connector import ConnectorError
 from myflames.perf_common import Server
@@ -260,82 +260,35 @@ class TestSampling(WaitsCase):
 
 
 class TestWaitsCLI(WaitsCase):
-    def call(self, name, *argv, conn=None):
-        clock = FakeTime()
-        if conn is None:
-            conn, _ = replay('waits', name, clock=clock)
-        else:
-            conn.clock = clock
-        patches = [mock.patch('myflames.perf_common.time', clock)]
-        return run_cli('waits', argv, conn, patches) + (conn, clock)
+    """The report builder and text renderer the removed ``waits`` command
+    drove: waits.waits_report and waits.format_text (the /api/live/waits
+    endpoint in TestWaitsAPI returns the same report)."""
 
-    def test_json_and_connection_flags(self):
-        code, out, err, factory, conn, clock = self.call('mysql-26.7', '-h', 'db', '-P', '3307', '-u', 'app',
-                                                         '-p' + PASSWORD, '--json', '--interval', '5')
-        self.assertEqual((code, err), (0, ''))
-        data = json.loads(out)
+    def report(self, name, interval=waits.DEFAULT_WINDOW):
+        clock = FakeTime()
+        conn, _ = replay('waits', name, clock=clock)
+        with mock.patch('myflames.perf_common.time', clock):
+            report = waits.waits_report(conn, interval)
+        assert_read_only(self, conn, TAG)
+        return report, clock
+
+    def test_json_shape(self):
+        data, clock = self.report('mysql-26.7', 5)
         self.assertEqual((data['schema_version'], data['server_version'], data['interval']), ('waits-1.0', '26.7.0', 5))
         self.assertAlmostEqual(clock.slept[0], 5.0)
-        self.assertEqual((factory.options['host'], factory.options['port'], factory.options['password']),
-                         ('db', 3307, PASSWORD))
-        self.assertNotIn(PASSWORD, out)
-        assert_read_only(self, conn, TAG)
+        self.assertNotIn(PASSWORD, json.dumps(data))
 
-    def test_text_notes_quiet_and_output_file(self):
-        code, out, err, _, _, _ = self.call('mariadb-11.4')
-        self.assertEqual(code, 0)
+    def test_text_and_notes(self):
+        report, _ = self.report('mariadb-11.4')
+        out = waits.format_text(report)
         self.assertTrue(out.startswith('MariaDB 11.4.13'))
-        self.assertIn('note: Wait time is summed across all threads', err)
-        code, out, err, _, _, _ = self.call('mariadb-11.4', '-q')
-        self.assertEqual((code, err), (0, ''))
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'waits.json')
-            code, out, err, _, _, _ = self.call('mysql-8.4', '--json', '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            self.assertIn('Written to ' + path, err)
-            with open(path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'waits-1.0')
+        self.assertTrue(any('Wait time is summed across all threads' in note for note in report['notes']))
 
-    def test_performance_schema_off_still_exits_0_with_the_how_to(self):
-        code, out, err, _, _, _ = self.call('mariadb-13.0-default', '--json')
-        self.assertEqual(code, 0)
-        data = json.loads(out)
+    def test_performance_schema_off_reports_the_how_to(self):
+        data, _ = self.report('mariadb-13.0-default')
         self.assertFalse(data['available'])
         self.assertIn('performance_schema=ON', data['notes'][0])
 
-    def test_bad_arguments_exit_2_without_connecting(self):
-        for argv in (['--interval', '1'], ['--interval', '61'], ['--limit', '0'], ['--interval', 'x']):
-            with self.subTest(argv=argv):
-                conn = ReplayConn([])
-                code, out, _, factory, _, _ = self.call('', *argv, conn=conn)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIsNone(factory.options)
-                self.assertEqual(conn.calls, [])
-
-    def test_failures_exit_2_and_redact_the_password(self):
-        conn = ReplayConn([], error=ConnectorError("mysql client exited 1: ERROR 1045 (28000): Access denied "
-                                                   "for user 'app' " + PASSWORD))
-        code, out, err, _, _, _ = self.call('', '-u', 'app', '-p' + PASSWORD, conn=conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('Could not read wait events: ERROR 1045', err)
-
-    def test_root_help_and_dispatch(self):
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertEqual(code, 0)
-        self.assertIn('  waits     Top wait events over a window, by class, since start; uninstrumented classes', out)
-        self.assertIn('myflames waits -h localhost -u admin -p', out)
-        code, out, _ = run_main(['myflames', 'waits', '--help'])
-        for flag in ('--interval N', '--limit N', '--json', '--profile', '-q, --quiet'):
-            self.assertIn(flag, out)
-        self.assertIn('Exit codes: 0 success, 2 bad input or connection failure.', ' '.join(out.split()))
-        conn, _ = replay('waits', 'mariadb-13.0')
-        clock = FakeTime()
-        conn.clock = clock
-        code, out, err = run_main(['myflames', 'waits', '--json', '-q', '--interval', '5'], conn,
-                                  [mock.patch('myflames.perf_common.time', clock)])
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['engine'], 'mariadb')
 
 
 class TestWaitsAPI(WaitsCase):

@@ -51,6 +51,17 @@ function dataPath(value, home, platform = process.platform) {
   }
   return candidate;
 }
+// Create a data folder and return its real path. In an MSIX package (the
+// Microsoft Store copy) Windows creates a new folder under %APPDATA% or
+// %LOCALAPPDATA% in the package's private LocalCache, so the folder's real
+// path differs from the path asked for. Paths derived from the folder must
+// start from the real one, or isolatedBackendHome refuses them as outside it.
+// Elsewhere both paths are the same.
+function createDataFolder(value, home, fileSystem = fs) {
+  const requested = dataPath(value, home);
+  fileSystem.mkdirSync(requested, { recursive: true, mode: 0o700 });
+  return dataPath(requested, home);
+}
 function isolatedBackendHome(directory, home) {
   const actualHome = dataPath(path.join(directory, 'backend-home'), home);
   const actualStore = dataPath(path.join(actualHome, '.myflames'), home);
@@ -214,18 +225,71 @@ const TOOL_GROUPS_NAME = /^\.?tool-groups-[A-Za-z0-9_-]*(\.json)?$/;
 // MAX_GROUPS refuses another tool or tunnel beyond it). A longer list is
 // unreadable here, so keep the two equal (test_ssh_tunnel checks it).
 const MAX_TOOL_GROUPS = 16;
-function toolGroupsFile(dataDirectory, id = crypto.randomUUID()) {
+// The runtime folder holds only this user's own launch state: refuse one that
+// is shared, a link or owned by someone else before writing or deleting here.
+function privateRuntimeDirectory(dataDirectory, fileSystem = fs) {
   const directory = path.join(dataDirectory, 'runtime');
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const info = fs.lstatSync(directory);
+  fileSystem.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const info = fileSystem.lstatSync(directory);
   if (!info.isDirectory() || (typeof process.getuid === 'function' && info.uid !== process.getuid())) {
     throw new Error('The desktop runtime directory must be a private folder owned by this user.');
   }
-  fs.chmodSync(directory, 0o700);
+  fileSystem.chmodSync(directory, 0o700);
+  return directory;
+}
+function toolGroupsFile(dataDirectory, id = crypto.randomUUID()) {
+  const directory = privateRuntimeDirectory(dataDirectory);
   for (const name of fs.readdirSync(directory)) {
     if (TOOL_GROUPS_NAME.test(name)) fs.rmSync(path.join(directory, name), { force: true });
   }
   return path.join(directory, `tool-groups-${id}.json`);
+}
+// The backend writes client option files holding the typed password under
+// tempfile.gettempdir() (myflames connector.py, lifecycle.py). Point TEMP,
+// TMP and TMPDIR at a private folder this launch owns: stop() removes it when
+// the backend exits, and launchTempDirectory removes earlier launches'
+// folders at start, because a SIGKILLed backend removes nothing itself.
+// Nothing the backend keeps in temp must survive a restart: its startup
+// sweeps (myflames sftp.py, csv_import_api.py) already delete earlier
+// processes' leftovers there.
+const LAUNCH_TEMP_NAME = /^temp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// myflames 3.6.0 and earlier wrote password option files straight into the
+// system temp folder, and an interrupted quit could leave one behind (release
+// security gate F3). Remove those leftovers once per launch: regular files of
+// this user only, never a link, a folder or another name.
+const LEGACY_OPTION_FILE = /^myflames-[A-Za-z0-9_]+\.cnf$/;
+function sweepLegacyOptionFiles(directory = require('node:os').tmpdir(), fileSystem = fs) {
+  let names;
+  try { names = fileSystem.readdirSync(directory); } catch { return; }
+  for (const name of names) {
+    if (!LEGACY_OPTION_FILE.test(name)) continue;
+    const candidate = path.join(directory, name);
+    try {
+      const info = fileSystem.lstatSync(candidate);
+      if (info.isSymbolicLink() || !info.isFile()) continue;
+      if (typeof process.getuid === 'function' && info.uid !== process.getuid()) continue;
+      fileSystem.unlinkSync(candidate);
+    } catch { /* the next launch tries again */ }
+  }
+}
+
+function launchTempDirectory(dataDirectory, id = crypto.randomUUID(), fileSystem = fs, legacyTemp = undefined) {
+  sweepLegacyOptionFiles(legacyTemp, fileSystem);
+  const runtime = privateRuntimeDirectory(dataDirectory, fileSystem);
+  for (const name of fileSystem.readdirSync(runtime)) {
+    if (!LAUNCH_TEMP_NAME.test(name)) continue;
+    const candidate = path.join(runtime, name);
+    try {
+      const info = fileSystem.lstatSync(candidate);
+      if (info.isSymbolicLink() || !info.isDirectory()) continue;
+      if (typeof process.getuid === 'function' && info.uid !== process.getuid()) continue;
+      fileSystem.rmSync(candidate, { recursive: true, force: true });
+    } catch { /* the next launch tries again */ }
+  }
+  const directory = path.join(runtime, `temp-${id}`);
+  fileSystem.mkdirSync(directory, { mode: 0o700 });
+  fileSystem.chmodSync(directory, 0o700);
+  return directory;
 }
 // Read the backend's list. The backend writes it before its launch line and
 // keeps it until it exits, removing it only when it could not record a change;
@@ -255,23 +319,43 @@ function readToolGroups(file, exclude = [], required = false) {
   finally { fs.closeSync(fd); }
 }
 
-function startBackend({ command, args, cwd, env, timeout = 20000, grace = 5000, killWait = 2000, groupsFile = null }, dependencies = {}) {
+// Windows shutdown runs taskkill on the owned process tree. Never resolve it
+// through PATH, where a writable directory placed early would supply the
+// program: use the System32 copy under the inherited SystemRoot (its name
+// compares without case), with C:\Windows as the fallback when it is unset.
+function windowsTaskkillPath(env) {
+  const source = env || {};
+  const key = Object.keys(source).find(name => name.toLowerCase() === 'systemroot');
+  const root = (key && source[key]) || process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
+  return path.win32.join(root, 'System32', 'taskkill.exe');
+}
+function startBackend({ command, args, cwd, env, timeout = 20000, grace = 5000, killWait = 2000, groupsFile = null, tempDirectory = null }, dependencies = {}) {
   const spawnChild = dependencies.spawn || spawn;
   const platform = dependencies.platform || process.platform;
   const killGroup = dependencies.killGroup || ((pid, signal) => process.kill(-pid, signal));
   const killTree = dependencies.killTree || (pid => new Promise((resolve, reject) => {
-    const helper = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    const helper = spawnChild(windowsTaskkillPath(env), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
     const timer = setTimeout(() => { helper.kill(); reject(new Error('Timed out stopping the owned backend process tree.')); }, grace);
     helper.once('error', () => { clearTimeout(timer); reject(new Error('Could not run taskkill to stop the owned backend.')); });
     helper.once('exit', code => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error('Could not stop the owned backend process tree.')); });
   }));
   // Process groups are POSIX; on Windows taskkill /T covers the whole tree.
   if (platform === 'win32') groupsFile = null;
-  const childEnv = groupsFile ? { ...env, MYFLAMES_TOOL_GROUPS_FILE: groupsFile } : env;
+  let childEnv = groupsFile ? { ...env, MYFLAMES_TOOL_GROUPS_FILE: groupsFile } : { ...env };
+  if (tempDirectory) childEnv = { ...childEnv, TEMP: tempDirectory, TMP: tempDirectory, TMPDIR: tempDirectory };
   const child = spawnChild(command, args, { cwd, env: childEnv, windowsHide: true,
     detached: platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
   let settled = false, launched = false, closed = false, stopping = null, timer, buffer = '', bytes = 0;
-  const exited = new Promise(resolve => child.once('exit', () => { closed = true; resolve(); }));
+  // The per-launch temp folder goes once the backend is gone, however it
+  // exited; a folder that cannot go (a tool still holds it) is swept by the
+  // next launch instead.
+  let tempCleaned = false;
+  const cleanTemp = () => {
+    if (!tempDirectory || tempCleaned) return;
+    tempCleaned = true;
+    try { fs.rmSync(tempDirectory, { recursive: true, force: true }); } catch { /* the next launch sweeps it */ }
+  };
+  const exited = new Promise(resolve => child.once('exit', () => { closed = true; cleanTemp(); resolve(); }));
   const pause = ms => new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
   function signal(value) {
     if (!child.pid) return;
@@ -378,5 +462,5 @@ function startBackend({ command, args, cwd, env, timeout = 20000, grace = 5000, 
   ready.stop = stop;
   return ready;
 }
-module.exports = { parseLaunchLine, sameOrigin, externalLink, backendEnvironment, dataPath, isolatedBackendHome,
-  toolGroupsFile, readToolGroups, startBackend, MAX_TOOL_GROUPS };
+module.exports = { parseLaunchLine, sameOrigin, externalLink, backendEnvironment, dataPath, isolatedBackendHome, createDataFolder,
+  toolGroupsFile, readToolGroups, startBackend, windowsTaskkillPath, launchTempDirectory, sweepLegacyOptionFiles, MAX_TOOL_GROUPS };

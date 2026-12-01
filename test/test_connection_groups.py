@@ -19,13 +19,12 @@ from unittest import mock
 
 import _cluster_fixtures as CF
 import test_replication_source_version as SV
-from _perf_replay import run_cli
 from test_topology_links import FakeProbeConn
 from test_readyset import FakeReadyset
 from test_proxysql import FakeAdmin
 from test_chart_data import validate
 from myflames import cluster, connection_groups as cg, connection_import, proxysql, readyset
-from myflames import connector, dbops, editor_session, mcp_server, replication as rp, topology_links as tl, ui
+from myflames import connector, dbops, editor_session, replication as rp, topology_links as tl, ui
 from myflames.connector import ConnectorError
 from myflames.workspace_store import ENDPOINT_FIELDS, WorkspaceStore
 
@@ -445,32 +444,6 @@ class TestReadConsent(GroupCase):
                     self.assertEqual(report['connection_group'], EMPTY)
                     if path == 'proxysql':
                         conn.db.close()
-
-    def test_cli_replication_uses_only_selected_saved_group(self):
-        current = self.save('current', 'G', host='current-db')
-        inside = self.save('inside', 'G', host='inside.example')
-        self.save('outside', 'production', name='proxy', host='production.example', port=6033)
-        for mode in ('group', 'no_group', 'no_profile', 'edited'):
-            with self.subTest(mode=mode):
-                tl._reset_cache_for_tests()
-                self.store.assign_profile_group(['current'], '' if mode == 'no_group' else 'G')
-                opened = []
-                def factory(**options):
-                    if options['host'] in ('current-db', 'edited-db'):
-                        return LocalDatabase(**options)
-                    self.assertEqual(options['host'], 'inside.example', 'OUTSIDE GROUP CLI LOGIN')
-                    opened.append(options['host'])
-                    return FakeProbeConn('database')
-                args = ['--json', '--profile', current['id']] if mode != 'no_profile' else ['--json', '--host', 'current-db']
-                if mode == 'edited':
-                    args += ['--host', 'edited-db', '--password', 'explicit']
-                code, out, err, unused = run_cli('replication', args, LocalDatabase(), patches=[
-                    mock.patch('myflames.connector.MySQLConnection', factory)])
-                self.assertEqual(code, 0, err)
-                self.assertEqual(opened, ['inside.example'] if mode == 'group' else [])
-                report = json.loads(out)
-                self.assertEqual([r['id'] for r in report['connection_group']['read']], ['inside'] if opened else [])
-                self.assertNotIn('topology_identity', report)
 
     def test_place_requests_scope_openers_and_record_only_direct_identities(self):
         """Exercise request wiring as well as the lower-level scope guards."""
@@ -1284,47 +1257,6 @@ class TestReviewRegressions(GroupCase):
         self.assertEqual(self.store.list('profile'), profiles)
         self.assertEqual(self.store.get('investigation', record['id']), record)
 
-    def test_mcp_topology_tools_open_only_selected_connection(self):
-        current = self.save('current', 'G')
-        self.save('peer', 'G')
-        for name, conn in (('cluster', CF.conn('mysql-8.4-standalone')),
-                           ('replication', LocalDatabase()), ('readyset', FakeReadyset())):
-            with self.subTest(name=name):
-                with mock.patch.object(connector, 'MySQLConnection', return_value=conn) as factory, \
-                        mock.patch.object(rp, 'profile_opener', side_effect=AssertionError('MCP peer login')):
-                    report = getattr(mcp_server, name + '_status_tool')(current['id'], detail='full')
-                self.assertEqual(factory.call_count, 1)
-                self.assertEqual(factory.call_args[1]['host'], current['host'])
-                self.assertEqual(report['connection_group']['read'], [])
-
-    def test_readyset_cli_reads_only_selected_group_members(self):
-        current = self.save('current', 'G', host='current-rs')
-        self.save('inside', 'G', host='inside.example')
-        self.save('outside', 'production', host='outside.example')
-        for mode in ('group', 'no_group', 'no_profile', 'edited'):
-            with self.subTest(mode=mode):
-                tl._reset_cache_for_tests()
-                self.store.assign_profile_group(['current'], '' if mode == 'no_group' else 'G')
-                opened = []
-                def factory(**options):
-                    if options['host'] in ('current-rs', 'edited-rs'):
-                        conn = FakeReadyset()
-                        for key in ENDPOINT_FIELDS:
-                            setattr(conn, key, options.get(key))
-                        return conn
-                    opened.append(options['host'])
-                    self.assertEqual(options['host'], 'inside.example', 'OUTSIDE GROUP CLI LOGIN')
-                    return FakeProbeConn('database')
-                args = ['--json', '--profile', current['id']] if mode != 'no_profile' else ['--json', '--host', 'current-rs']
-                if mode == 'edited':
-                    args += ['--host', 'edited-rs', '--password', 'explicit']
-                code, out, err, unused = run_cli('readyset', args, FakeReadyset(), patches=[
-                    mock.patch.object(connector, 'MySQLConnection', side_effect=factory)])
-                self.assertEqual(code, 0, err)
-                self.assertEqual(opened, ['inside.example'] if mode == 'group' else [])
-                report = json.loads(out)
-                self.assertEqual([r['id'] for r in report['connection_group']['read']], ['inside'] if opened else [])
-
     def test_save_and_delete_connection_group_rename_add_remove_and_cap(self):
         from myflames import secret_store
         p1 = self.save('prof-a')
@@ -1891,6 +1823,24 @@ class TestGroupConnect(GroupCase):
                 first = reply['group_connection']['members'][0]
                 self.assertEqual(reply['group_connection']['active_member_profile_id'], first['profile_id'],
                                  'with no primary evidence the active member is the first member')
+
+
+
+class TestStrictProfileRead(unittest.TestCase):
+    def test_strict_mode_reports_a_store_read_failure(self):
+        # B25: a store read failure is not "no saved connection" for a
+        # per-login consent check; both still send nothing.
+        from myflames import connection_groups
+
+        class BrokenStore(object):
+            def list(self, kind):
+                raise OSError('database is locked')
+
+        connection = {'host': 'db', 'port': 3306, 'user': 'u', 'profile_id': 'p1', 'group_name': 'g'}
+        self.assertEqual(connection_groups.request_profiles(BrokenStore(), connection), ([], None))
+        with self.assertRaises(connection_groups.ProfileStoreUnavailable) as caught:
+            connection_groups.request_profiles(BrokenStore(), connection, strict=True)
+        self.assertIsInstance(caught.exception, connection_groups.ProfileReadError)
 
 
 if __name__ == '__main__':

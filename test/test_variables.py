@@ -27,10 +27,10 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from _perf_replay import FakeFactory, ReplayConn, fixture, run_cli  # noqa: E402
+from _perf_replay import FakeFactory, ReplayConn, fixture  # noqa: E402
 from _reviewed_replay import ReplayConn, recorded_body
 from myflames import dbops, variables as V  # noqa: E402
-from _reviewed_replay import evidence_options
+from _reviewed_replay import acknowledged_error, evidence_options
 
 TAG = V.TAG
 
@@ -807,6 +807,47 @@ class TestApply(unittest.TestCase):
         self.assertIs(_plan['privileges']['allowed'], False, 'the hint saw the missing privilege first')
         self.assertNotIn('hunter2', json.dumps(self.records()))
 
+    def test_server_errors_at_3000_and_up_become_statuses(self):
+        # ST3: only 2000 to 2999 are client errors (reviewed_writes.client_error);
+        # a server error of 3000 or above maps to a status, never raises.
+        from myflames.connector import ConnectorError
+        cases = ((3630, 'denied'), (3615, 'refused_by_server'))
+        for code, status in cases:
+            with self.subTest(code=code):
+                conn, plan, data = plan_from('mysql-8.4', 'global')
+
+                def failing(script, extra_flags=None, timeout=None):
+                    error = ConnectorError('mysql client exited 1: ERROR %d (42000) at line 2: server message' % code)
+                    raise acknowledged_error(error, script)
+                conn.run_write = failing
+                result = V.apply_change(conn, plan, plan['expect'], confirmed=True,
+                                        audit=self.audit(data['args']['mode']))
+                json.dumps(result, allow_nan=False)
+                self.assertEqual(result['status'], status)
+                self.assertEqual(result['sent'], [plan['statement']])
+                self.assertIn('ERROR %d' % code, result['message'])
+                self.assertNotIn('at line', result['message'])
+                record = self.records()[0]
+                self.assertEqual((record['status'], record['outcome']), ('error', status))
+                self.assertEqual(record['error_code'], code)
+
+    def test_client_errors_still_raise_unknown_or_error(self):
+        # The 2000 to 2999 client range keeps the old branch: no server answer
+        # to map, so apply_change raises and the audit row says error/unknown.
+        from myflames.connector import ConnectorError
+        conn, plan, data = plan_from('mysql-8.4', 'global')
+
+        def lost(script, extra_flags=None, timeout=None):
+            error = ConnectorError('mysql client exited 1: ERROR 2013 (HY000) at line 2: '
+                                   'Lost connection to server during query')
+            raise acknowledged_error(error, script)
+        conn.run_write = lost
+        with self.assertRaises(ValueError) as cm:
+            V.apply_change(conn, plan, plan['expect'], confirmed=True, audit=self.audit(data['args']['mode']))
+        self.assertIn('the outcome is unknown', str(cm.exception))
+        record = self.records()[0]
+        self.assertEqual((record['status'], record['outcome']), ('unknown', 'timeout'))
+
     def test_value_changed_since_the_plan_sends_nothing(self):
         conn, _plan, result = self.apply('mysql-8.4', 'changed')
         self.assertEqual(result['status'], 'refused')
@@ -1234,6 +1275,25 @@ class TestApply(unittest.TestCase):
         self.assertNotIn(old_secret, json.dumps(records))
         self.assertNotIn(new_secret, json.dumps(records))
 
+    def test_setting_the_current_value_is_audited_ok_unchanged(self):
+        variable = mysql_variable('max_connections', global_value='300', session_value='300')
+        plan = V.build_plan(variable, '300', 'global')
+        self.assertEqual(plan['status'], 'ready')
+        after = {'global': '300', 'global_read': True, 'session': '300', 'session_read': True,
+                 'persisted': None, 'persisted_state': {'state': 'absent', 'read': True,
+                                                        'present': False, 'value': None},
+                 'engine': variable['engine'], 'server_version': variable['server_version'],
+                 'server_identity': variable['server_identity']}
+        conn = ReplayConn([[TAG + plan['statement'], '']])
+        with mock.patch.object(V, 'read_variable', return_value=variable), \
+                mock.patch.object(V, '_after', return_value=after):
+            result = V.apply_change(conn, plan, plan['expect'], confirmed=True, audit=self.audit('global'))
+        self.assertEqual(result['status'], 'unchanged')
+        self.assertIn('unchanged', result['message'])
+        self.assertEqual(self.sent(conn), [(TAG + plan['statement'], list(dbops.WRITE_CLIENT_FLAGS))])
+        record = next(r for r in self.records() if r['id'] == result['audit_id'])
+        self.assertEqual((record['status'], record['outcome']), ('ok', 'unchanged'))
+
     def test_lost_connection_is_unknown_not_an_error(self):
         from myflames.connector import ConnectorError
         conn, plan, _data = plan_from('mysql-8.4', 'global')
@@ -1260,236 +1320,9 @@ class TestCli(unittest.TestCase):
         self.addCleanup(patcher.stop)
         os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
 
-    def cli(self, server, scenario, argv, tty=False, answer='y\n'):
-        conn, _data = replay(server, scenario)
-        stdin = mock.Mock()
-        stdin.isatty.return_value = tty
-        stdin.readline.return_value = answer
-        code, out, err, factory = run_cli('config', argv + ['-h', '127.0.0.1', '-P', '34811', '-u', 'root',
-                                                            '-phunter2-not-real'], conn,
-                                          patches=[mock.patch('sys.stdin', stdin)])
-        return code, out, err, conn
-
     def audit(self):
         from myflames.workspace_store import WorkspaceStore
         return dbops.audit_report(WorkspaceStore())['records']
-
-    def test_set_with_yes_exits_0(self):
-        code, out, err, conn = self.cli('mysql-8.4', 'global', ['set', 'max_connections', '300', '--yes'])
-        self.assertEqual(code, 0, err)
-        self.assertEqual(out, 'Set max_connections globally: 151 -> 300.\n')
-        self.assertIn('SET GLOBAL max_connections = 300;', err)
-        self.assertIn('Undo: SET GLOBAL max_connections = 151;', err)
-        self.assertIn('Production connection', err)
-        self.assertEqual(self.audit()[0]['surface'], 'cli')
-        self.assertNotIn('hunter2', json.dumps(self.audit()))
-
-    def test_prompt_and_non_tty(self):
-        code, out, err, conn = self.cli('mysql-8.4', 'global', ['set', 'max_connections', '300'])
-        self.assertEqual(code, 2)
-        self.assertIn('stdin is not a terminal', err)
-        self.assertFalse([sql for sql, _ in conn.calls if 'SET GLOBAL' in sql])
-        code, out, err, conn = self.cli('mysql-8.4', 'global', ['set', 'max_connections', '300'], tty=True,
-                                        answer='n\n')
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('Nothing was sent.', err)
-        self.assertIn('Change it? [y/N]', err)
-        code, out, err, conn = self.cli('mysql-8.4', 'global', ['set', 'max_connections', '300'], tty=True)
-        self.assertEqual(code, 0)
-        statuses = [r['status'] for r in self.audit()]
-        self.assertEqual(statuses, ['ok', 'declined', 'refused'])
-
-    def test_session_explains_one_off_connection_on_stderr(self):
-        for server in ('mysql-8.4', 'mariadb-11.4'):
-            for quiet in (False, True):
-                with self.subTest(server=server, quiet=quiet):
-                    value = fixture('variable', server + '-session')['args']['value']
-                    argv = ['set', 'sort_buffer_size', value, '--session', '--yes', '--json']
-                    if quiet:
-                        argv.append('-q')
-                    code, out, err, _conn = self.cli(server, 'session', argv)
-                    self.assertEqual(code, 0, err)
-                    self.assertEqual(json.loads(out)['mode'], 'session')
-                    note = ('SET SESSION applies only to the one-off connection myflames opens; '
-                            'use it to test a value.\n')
-                    if quiet:
-                        self.assertEqual(err, "")
-                    else:
-                        self.assertEqual(err.count(note), 1)
-
-    def test_json_and_quiet(self):
-        code, out, err, _conn = self.cli('mysql-8.4', 'persist', ['set', 'max_connections', '400', '--persist',
-                                                                  '--yes', '--json', '-q'])
-        self.assertEqual(code, 0)
-        self.assertEqual(err, '')
-        result = json.loads(out)
-        self.assertEqual((result['schema_version'], result['status'], result['mode']),
-                         ('variable-change-1.0', 'changed', 'persist'))
-        self.assertEqual(result['after']['persisted'], '400')
-
-    def test_mariadb_persist_is_refused_with_the_option_file_line(self):
-        code, out, err, _conn = self.cli('mariadb-11.4', 'persist', ['set', 'max_connections', '300', '--persist',
-                                                                     '--yes'])
-        self.assertEqual(code, 2)
-        self.assertIn('MariaDB has no SET PERSIST.', err)
-        self.assertIn('Option file line: max_connections = 300', err)
-        self.assertIn('Run: myflames config set max_connections 300', err)
-        self.assertEqual(out, '')
-        self.assertEqual(self.audit()[0]['statements'], [TAG + 'SET PERSIST max_connections = 300'])
-
-    def test_server_refusal_and_denial_exit_1(self):
-        with mock.patch.dict(V.mysql_sysvars.SYSVARS, clear=True):
-            code, out, _err, _conn = self.cli('mysql-8.4', 'server-refused', ['set', 'datadir', '/tmp', '--yes'])
-        self.assertEqual(code, 1)
-        self.assertIn('read only variable', out)
-        code, out, _err, _conn = self.cli('mysql-8.4', 'denied', ['set', 'max_connections', '260', '--yes'])
-        self.assertEqual(code, 1)
-
-    def test_reset_persist(self):
-        code, out, err, _conn = self.cli('mysql-8.4', 'reset-persist', ['reset-persist', 'max_connections', '--yes'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('Removed max_connections from mysqld-auto.cnf', out)
-
-    def test_bad_input_exits_2(self):
-        code, _out, err, conn = self.cli('mysql-8.4', 'global', ['set', 'bad name', '1', '--yes'])
-        self.assertEqual(code, 2)
-        self.assertIn('not a system variable name', err)
-        self.assertEqual(conn.calls, [])
-        code, _out, _err, _conn = self.cli('mysql-8.4', 'global', ['set', 'max_connections', '1', '--persist',
-                                                                   '--session'])
-        self.assertEqual(code, 2)
-
-    def test_connection_failure_exits_2(self):
-        from myflames.connector import ConnectorError
-        conn = ReplayConn([], error=ConnectorError("mysql client exited 1: ERROR 2003 (HY000): Can't connect"))
-        code, _out, err, _factory = run_cli('config', ['set', 'max_connections', '300', '--yes', '-phunter2-not-real'],
-                                            conn)
-        self.assertEqual(code, 2)
-        self.assertIn("Can't connect", err)
-        self.assertEqual(self.audit()[0]['status'], 'error')
-
-    def test_post_write_read_failure_exits_1_and_audits_unknown(self):
-        from myflames.connector import ConnectorError
-        with mock.patch.object(V, '_after', side_effect=ConnectorError('ERROR 2013: Lost connection')):
-            code, out, err, conn = self.cli('mysql-8.4', 'global',
-                                           ['set', 'max_connections', '300', '--yes', '--json'])
-        self.assertEqual(code, 1, err)
-        self.assertEqual(json.loads(out)['status'], 'applied_unverified')
-        self.assertEqual((self.audit()[0]['status'], self.audit()[0]['outcome']),
-                         ('unknown', 'applied_unverified'))
-        self.assertEqual(len([sql for sql, _flags in conn.calls if 'SET GLOBAL' in sql]), 1)
-
-    def test_read_only_profile_refuses_before_connecting(self):
-        from myflames.workspace_store import WorkspaceStore
-        WorkspaceStore().save('profile', {'name': 'locked', 'host': '127.0.0.1', 'port': 34811, 'user': 'root',
-                                          'type': 'development', 'read_only': True})
-        conn = ReplayConn([])
-        code, out, err, factory = run_cli('config', ['set', 'max_connections', '300', '--profile', 'locked',
-                                                      '--yes'], conn)
-        self.assertEqual(code, 2)
-        self.assertIn('read-only in myflames', err)
-        self.assertIsNone(factory.options, 'no connection was opened')
-        self.assertEqual(self.audit()[0]['outcome'], 'read_only')
-
-    def test_sensitive_cli_early_refusals_never_persist_plain_or_hex_values(self):
-        from myflames.connector import ConnectorError
-        from myflames.workspace_store import WorkspaceStore
-        WorkspaceStore().save('profile', {'name': 'locked-secret', 'host': '127.0.0.1', 'port': 34811,
-            'user': 'root', 'type': 'development', 'read_only': True})
-        for suffix in ('', "'quoted"):
-            old, new = 'user:old-cli-secret' + suffix, 'user:new-cli-secret' + suffix
-            variable = mariadb_variable('wsrep_sst_auth', type='VARCHAR', global_value=old,
-                                        session_value=None, min=None, max=None)
-            for case, outcome in (('read_only', 'read_only'), ('no_terminal', 'no_terminal'),
-                                  ('refused_plan', 'invalid'), ('failed_connection', 'error')):
-                with self.subTest(case=case, quoted=bool(suffix)):
-                    conn = ReplayConn([[TAG + 'SHOW GRANTS',
-                        "GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION\n"]])
-                    stdin = mock.Mock()
-                    stdin.isatty.return_value = False
-                    patches = [mock.patch('sys.stdin', stdin),
-                               mock.patch.object(V, 'read_variable', return_value=copy.deepcopy(variable))]
-                    argv = ['set', 'wsrep_sst_auth', new, '-pconnection-password']
-                    if case == 'read_only':
-                        argv += ['--profile', 'locked-secret', '--yes']
-                    elif case == 'refused_plan':
-                        argv += ['--persist', '--yes']
-                    elif case == 'failed_connection':
-                        argv += ['--yes']
-                        patches.append(mock.patch('myflames.connector.MySQLConnection', side_effect=
-                            ConnectorError('ERROR 2003: cannot connect: %s %s %s %s' %
-                                (old, new, old.encode().hex(), new.encode().hex()))))
-                    before = len(self.audit())
-                    code, _out, err, factory = run_cli('config', argv, conn, patches=patches)
-                    self.assertNotEqual(code, 0, err)
-                    records = self.audit()
-                    self.assertEqual(len(records), before + 1)
-                    record = records[0]
-                    self.assertEqual(record['outcome'], outcome)
-                    self.assertIn(dbops.REDACTED, json.dumps(record))
-                    for secret in (old, new, old.encode().hex(), new.encode().hex(),
-                                   old.encode().hex().upper(), new.encode().hex().upper()):
-                        self.assertNotIn(secret, json.dumps(records))
-                    self.assertFalse(any('SET GLOBAL' in sql or 'SET PERSIST' in sql
-                                         for sql, _flags in conn.calls))
-                    if case == 'read_only':
-                        self.assertIsNone(factory.options, 'policy refuses before connecting')
-
-    def test_review_still_reads_only(self):
-        """``myflames config`` without set or reset-persist is the read-only review."""
-        from _perf_replay import replay as perf_replay
-        conn, _data = perf_replay('config', 'mysql-8.4')
-        code, out, _err, _factory = run_cli('config', [], conn)
-        self.assertEqual(code, 0)
-        self.assertIn('Status:', out)
-
-    def test_development_session_change_needs_yes_on_non_tty(self):
-        from myflames.workspace_store import WorkspaceStore
-        WorkspaceStore().save('profile', {'name': 'dev', 'host': '127.0.0.1', 'port': 34811, 'user': 'root',
-                                          'type': 'development'})
-        for server in ('mysql-8.4', 'mariadb-11.4'):
-            with self.subTest(server=server):
-                value = fixture('variable', server + '-session')['args']['value']
-                args = ['set', 'sort_buffer_size', value, '--session', '--profile', 'dev']
-                code, out, err, conn = self.cli(server, 'session', args)
-                self.assertEqual(code, 2, err)
-                self.assertIn('--yes', err)
-                self.assertFalse(any('SET SESSION' in sql for sql, _ in conn.calls))
-                record = self.audit()[0]
-                self.assertEqual(record['policy']['action'], 'allow')
-                self.assertEqual((record['status'], record['outcome']), ('refused', 'no_terminal'))
-                self.assertTrue(record['finished_at'])
-                code, _, err, _ = self.cli(server, 'session', args + ['--yes'])
-                self.assertEqual(code, 0, err)
-                code, _, err, _ = self.cli(server, 'session', args, tty=True)
-                self.assertEqual(code, 0, err)
-                self.assertNotIn('[y/N]', err)
-
-    def test_direct_read_only_refuses_before_prompt_and_is_audited(self):
-        import io
-        from myflames.workspace_store import WorkspaceStore
-        conn, _data = replay('mysql-8.4', 'global')
-        audit = dbops.AuditTrail(WorkspaceStore(), 'set_global', 'cli')
-        stdin = mock.Mock()
-        stdin.isatty.return_value = True
-        decision = dbops.decide('risky', read_only=True)
-        with mock.patch.object(V, 'apply_change', side_effect=AssertionError('must refuse before applying')):
-            code, result = V.change_cli(conn, 'max_connections', '300', 'global', stdin=stdin,
-                                        stderr=io.StringIO(), decision=decision, audit=audit)
-        self.assertEqual((code, result['status']), (1, 'refused'))
-        stdin.readline.assert_not_called()
-        self.assertEqual(self.audit()[0]['outcome'], 'read_only')
-        self.assertTrue(self.audit()[0]['finished_at'])
-
-    def test_invalid_plan_is_audited_before_prompt(self):
-        code, _, err, conn = self.cli('mariadb-11.4', 'persist',
-                                     ['set', 'max_connections', '300', '--persist'], tty=True)
-        self.assertEqual(code, 2, err)
-        self.assertNotIn('[y/N]', err)
-        self.assertFalse(any('SET PERSIST' in sql for sql, _ in conn.calls))
-        self.assertEqual((self.audit()[0]['status'], self.audit()[0]['outcome']), ('refused', 'invalid'))
-        self.assertTrue(self.audit()[0]['finished_at'])
-
 
 
 class TestEndpoints(unittest.TestCase):
@@ -1730,6 +1563,19 @@ class TestEndpoints(unittest.TestCase):
         self.assertEqual(len(conn.calls), calls)
         statuses = [(r['status'], r['outcome']) for r in dbops.audit_report(self.workspace.store)['records']]
         self.assertEqual(sorted(statuses), [('refused', 'needs_confirmation'), ('refused', 'read_only')])
+
+    def test_mariadb_persist_plan_is_refused_with_the_option_file_line(self):
+        conn, _data = replay('mariadb-11.4', 'persist')
+        plan, factory = self.call('/api/live/variable/plan', {
+            'connection': self.connection, 'name': 'max_connections', 'value': '300', 'mode': 'persist'}, conn)
+        self.assertEqual(plan['status'], 'refused')
+        self.assertEqual(plan['problems'][0]['message'], 'MariaDB has no SET PERSIST.')
+        self.assertEqual(plan['alternative']['config_line'], 'max_connections = 300')
+        self.assertIsNone(plan['expect'], 'a refused plan issues no review token')
+        assert_reads_only(self, conn)
+        self.assertFalse(any('SET PERSIST' in sql for sql, _flags in conn.calls))
+        self.assertEqual(dbops.audit_report(self.workspace.store)['records'], [],
+                         'planning is a read: a refused plan writes no audit record')
 
     def test_bad_requests(self):
         conn = ReplayConn([])

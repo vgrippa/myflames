@@ -39,7 +39,7 @@ if importlib.util.find_spec('PyInstaller') is None:
         'PyInstaller is not installed for {}.\n'
         'Create the build venv first:\n'
         '  {} -m venv local/desktop-build-venv\n'
-        '  local/desktop-build-venv/{} -m pip install -r apps/desktop/requirements-build.txt\n'.format(
+        '  local/desktop-build-venv/{} -m pip install --require-hashes -r apps/desktop/requirements-build.txt\n'.format(
             sys.executable, 'python' if os.name == 'nt' else 'python3', relative))
     raise SystemExit(2)
 # A failed/interrupted build must not leave an older manifest claiming success.
@@ -71,7 +71,7 @@ if status == 0:
             ' and '.join(str(path) for path in candidates)))
         raise SystemExit(2)
     shutil.copyfile(str(found[0]), str(desktop / 'build' / 'backend' / 'Python-LICENSE.txt'))
-    # Record the resolved build dependencies: requirements-build.txt pins only
-    # the direct ones, so the manifest keeps this venv's full pip freeze.
+    # Record the resolved build dependencies alongside the fully pinned and
+    # hashed requirements-build.txt: the manifest keeps this venv's pip freeze.
     release_state.build_manifest(root, before, release_state.venv_freeze(sys.executable))
 raise SystemExit(status)

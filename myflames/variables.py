@@ -1,7 +1,6 @@
 """Change server variables: SET GLOBAL, SET PERSIST, SET PERSIST_ONLY, RESET PERSIST and SET SESSION.
 
-The write side of the Parameters view and ``myflames config set`` /
-``myflames config reset-persist``. Every change follows the write contract
+The write side of the Parameters view. Every change follows the write contract
 in the db-operations skill (docs/DEVELOPER_REFERENCE.md, "Write safety and
 audit"), reusing :mod:`myflames.dbops`:
 
@@ -50,7 +49,7 @@ tag, Ma/ = mariadb-server 13.0 and the 10.11 and 11.4 tags):
   ``scripts/gen_mysql_sysvars.py`` extracts both tags, including plugin
   declarations and constructor flags. Conflicting facts stay unknown.
   A MySQL variable outside both maps has ``dynamic: None``: the UI offers
-  no change, the CLI tries and the server decides (1238 when read-only).
+  no change; the server decides when a change is attempted (1238 when read-only).
 * ``performance_schema.global_variables`` lists global and both-scope
   variables; ``session_variables`` (like SHOW SESSION VARIABLES) also lists
   global-only ones (non-strict scope, M/storage/perfschema/pfs_variable.cc:
@@ -108,10 +107,10 @@ import secrets
 from decimal import Decimal, DecimalException, localcontext
 
 from . import dbops, mysql_sysvars
-from .connector import ConnectorError, MySQLConnection, unescape_mysql
+from .connector import ConnectorError, unescape_mysql
 from .perf_common import _bytes_text, _number, _version_tuple, connection_codebase, literal, reason
-from .reviewed_writes import same_reviewed_value
-from .server_info import percona_variable, product_identity, server_label, villagesql_variable
+from .reviewed_writes import client_error, same_reviewed_value
+from .server_info import percona_variable, product_identity, villagesql_variable
 
 _unescape = unescape_mysql
 
@@ -2030,8 +2029,10 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         exc = dbops.redact_target_error(dbops.shift_guard_error(exc, packet_lines),
                                        getattr(conn, "password", None) or getattr(audit, "password", None))
         code = dbops.error_code(str(exc))
-        if code is None or code >= 2000 or dbops.may_have_run(exc):
-            # A client error (connection refused or lost, a time limit): no server answer to map.
+        if code is None or client_error(code) or dbops.may_have_run(exc):
+            # A client error (2000 to 2999: connection refused or lost, a time
+            # limit): no server answer to map. Server errors at 3000 and up
+            # still map to a status through error_status.
             unknown = dbops.may_have_run(exc)
             message = "Could not change %s: %s.%s" % (name, reason(exc), " The statement may have reached the "
                                                       "server, so the outcome is unknown; read the variable again."
@@ -2106,113 +2107,5 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
                        message=result["message"], after=after)
     return result
 
-# ---- text output for the CLI ----------------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
-
-def describe_plan(plan, policy_text=None):
-    """Lines that describe a planned change before confirming it (stderr)."""
-    v = plan["variable"]
-    operation = {"global": "SET GLOBAL", "persist": "SET PERSIST", "persist_only": "SET PERSIST_ONLY",
-                 "session": "SET SESSION", "reset_persist": "RESET PERSIST"}[plan["mode"]]
-    lines = ["%s on %s" % (operation, server_label(plan)),
-             "  %s;" % plan["statement"]]
-    if plan["mode"] != "reset_persist":
-        lines.append("  %s: %s -> %s" % (plan["name"], _before_text(plan), plan["display"]))
-    else:
-        lines.append("  persisted value: %s" % _persisted_text(v, plan["before"]["persisted_state"]))
-    lines.append("  Effect: %s" % plan["effect"]["text"])
-    hint = plan.get("privileges") or {}
-    if hint.get("need"):
-        state = {True: "your grants include %s" % hint.get("via"), False: "your grants do not seem to include it",
-                 None: "not checked"}.get(hint.get("allowed"), "not checked")
-        lines.append("  Needs %s (%s)." % (hint["need"], state))
-    for caveat in plan.get("caveats") or []:
-        lines.append("  Caveat: %s" % caveat)
-    if plan.get("undo"):
-        lines.append("  Undo: %s" % " ".join(plan["undo"]))
-    if plan.get("config_line") and plan["engine"] == "mariadb":
-        lines.append("  To keep it after a restart, add under [mysqld]: %s" % plan["config_line"])
-    if policy_text:
-        lines.append("  " + policy_text)
-    for note in v.get("notes") or []:
-        lines.append("  Note: %s" % note)
-    return lines
-
-
-def _before_text(plan):
-    before = plan["before"]
-    if plan["mode"] == "persist_only":
-        return _persisted_text(plan["variable"], before["persisted_state"])
-    if plan["mode"] == "session":
-        return _shown(plan["variable"], before["session"])
-    return _shown(plan["variable"], before["global"])
-
-
-def _persisted_text(v, state):
-    if not state.get("read"):
-        return "(unreadable)"
-    if not state.get("present"):
-        return "(not persisted)"
-    return "SQL NULL" if state.get("value") is None else _shown(v, state["value"])
-
-
-def format_change(result):
-    """Human text for a variable-change-1.0 result."""
-    lines = [result["message"] or result["status"]]
-    plan = result.get("plan") or {}
-    alternative = plan.get("alternative") if result["status"] == "refused" else None
-    if alternative:
-        lines.append(alternative["text"])
-        flag = {"global": "", "session": " --session", "persist_only": " --persist-only"}.get(alternative.get("mode"))
-        if flag is not None:
-            lines.append("Run: myflames config set %s %s%s" % (result["name"], plan.get("value") or "VALUE", flag))
-        if alternative.get("config_line"):
-            lines.append("Option file line: %s" % alternative["config_line"])
-    after = result.get("after") or {}
-    if after.get("persisted_state", {}).get("present") and result["mode"] in ("persist", "persist_only"):
-        lines.append("mysqld-auto.cnf: %s = %s" % (
-            result["name"], _persisted_text(plan.get("variable") or {}, after["persisted_state"])))
-    return "\n".join(lines) + "\n"
-
-
-def change_cli(conn, name, value, mode, assume_yes=False, quiet=False, stdin=None, stderr=None, audit=None,
-               decision=None):
-    """``myflames config set`` / ``reset-persist``: plan, describe, confirm, apply.
-
-    Returns ``(exit code, variable-change-1.0 result)``: 0 changed or already set, 1
-    declined, refused (by myflames or the server), denied, not applied or
-    ``applied_unverified`` (sent, but the full effect could not be verified).
-    Do not automatically retry an unverified write. Bad
-    input and connection failures raise; the caller maps them to exit 2.
-    Without a terminal it refuses unless *assume_yes*. A Development
-    connection confirms only risky changes (*decision* from dbops.decide).
-    """
-    import sys
-    stdin = stdin if stdin is not None else sys.stdin
-    stderr = stderr if stderr is not None else sys.stderr
-    plan = plan_change(conn, name, value, mode)
-    if audit is not None:
-        audit.server(plan["engine"], plan["server_version"])
-    decision = decision or dbops.decide(dbops.classify(representative_statement(plan["name"], mode)))
-    target = {"name": plan["name"], "mode": mode, "requested": plan["requested"]}
-    blocked = dbops.gate(decision, confirmed=assume_yes)
-    if blocked and blocked[0] == "refused":
-        return 1, _unsent(plan, audit, "refused", "read_only", blocked[1], target)
-    if plan["status"] != "ready":
-        message = "Nothing was sent: %s" % " ".join(p["message"] for p in plan["problems"])
-        return 1, _unsent(plan, audit, "refused", "invalid", message, target)
-    lines = describe_plan(plan, decision["text"])
-    if mode == "session":
-        lines.insert(0, "SET SESSION applies only to the one-off connection myflames opens; "
-                        "use it to test a value.")
-    # CLI automation opts in even when Development policy permits the write.
-    problem = dbops.cli_confirm(
-        "\n".join(lines), "%s? [y/N] " % ("Remove it" if mode == "reset_persist" else "Change it"),
-        assume_yes=assume_yes, quiet=quiet, stdin=stdin, stderr=stderr,
-        ask=decision["action"] == "confirm", passwords=(audit.password,) if audit is not None else ())
-    if problem:
-        return 1, _unsent(plan, audit, problem[0], problem[1], problem[2], plan["expect"])
-    result = apply_change(conn, plan, plan["expect"], decision=decision, confirmed=True, audit=audit)
-    successful = result["status"] == "changed" or (
-        result["status"] == "unchanged" and result.get("value_matched") is True)
-    return (0 if successful else 1), result

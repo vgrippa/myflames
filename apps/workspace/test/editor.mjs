@@ -469,7 +469,8 @@ try {
   assert.equal(body.format, "csv");
   assert.deepEqual(body.result.rows, [[null, "", "NULL", "0xCAFE"]]);
   assert.deepEqual(body.result.columns.map((c) => [c.name, c.hex, c.binary]), [["a", false, false], ["b", false, false], ["c", false, false], ["data", true, false]]);
-  assert.deepEqual(body.options, { header: true, formula_guard: false });
+  // Spreadsheet formula protection is on by default (3.7.0); the user can turn it off.
+  assert.deepEqual(body.options, { header: true, formula_guard: true });
   assert.equal(JSON.stringify(body).includes("password"), false, "no credentials in an export");
   await page.locator(".result-export button ::-p-text(Export)").click();
   await page.waitForSelector(".popover .export-binary");
@@ -490,9 +491,12 @@ try {
   assert.equal(body.schema, "shop");
   assert.equal(body.result.columns[3].binary, true, "marked binary only after the user chose it");
   await page.locator(".result-export button ::-p-text(Export)").click();
+  await page.$eval(".popover .export-guard input", (e) => e.click());
+  assert.equal(await page.$eval(".popover .export-guard input", (e) => e.checked), false);
   await page.locator(".popover button ::-p-text(Copy as TSV)").click();
   body = await until(() => calls("/api/editor/export")[2], "no TSV export");
   assert.equal(body.format, "tsv");
+  assert.deepEqual(body.options, { header: true, formula_guard: false }, "turning protection off reaches the export");
   await page.waitForFunction(() => /copied|did not allow copying/.test(document.querySelector(".statusbar-note")?.textContent || ""));
   await page.setViewport({ width: 390, height: 844 });
   await onePhoneStatusBar();

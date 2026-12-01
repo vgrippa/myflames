@@ -1,15 +1,11 @@
 """
-Findings + CI gate logic.
+Findings built from the sidecar payload.
 
-Two agent/CI-facing projections built from the sidecar payload:
-
-- :func:`build_findings` — a single ranked list merging plan warnings and
+- :func:`build_findings`: a single ranked list merging plan warnings and
   suggestions, each tagged with a ``confidence`` so an agent knows when to trust
-  the rule vs escalate to its own reasoning.
-- :func:`evaluate_check` — decide whether a plan should fail a CI gate given a
-  set of ``--fail-on`` triggers (warning categories, severities, or ``any``).
+  the rule or escalate to its own reasoning.
 
-Both read the dict produced by :func:`myflames.output_sidecar.build_sidecar`.
+It reads the dict produced by :func:`myflames.output_sidecar.build_sidecar`.
 No new data is invented here — confidence is derived from the category/severity
 the advisor already assigned (one source, several projections).
 """
@@ -126,9 +122,8 @@ def build_findings(payload):
     return findings
 
 
-#: The rule catalog: one entry per warning category, in display order.
-#: ``myflames check --list-rules`` / ``advise --list-rules`` print it, and
-#: ``advise --json`` attaches the matching ``docs`` link to each finding.
+#: The rule catalog: one entry per warning category, in display order. A rule
+#: listing prints it, and each finding carries the matching ``docs`` link.
 #: Modeled on MySQL Shell's upgrade checker, where every check has a stable
 #: ID, a title, and a documentation link.
 RULES = (
@@ -252,52 +247,6 @@ def _docs_for(warning, payload):
     return "https://dev.mysql.com/doc/refman/en/" + rest
 
 
-def rule_catalog():
-    """The rule catalog as a list of dicts (stable keys: ``category``,
-    ``default_severity``, ``description``, ``docs``)."""
-    return [{"category": c, "default_severity": s, "description": d, "docs": u}
-            for c, s, d, u in RULES]
-
-
-def format_rule_catalog():
-    """Human-readable rule catalog for ``--list-rules``."""
-    width = max(len(r[0]) for r in RULES)
-    lines = []
-    for category, severity, description, docs in RULES:
-        lines.append("{}  {:<5}  {}".format(category.ljust(width), severity, description))
-        if docs:
-            lines.append("{}         {}".format(" " * width, docs))
-    return "\n".join(lines) + "\n"
-
-
-def known_ignores():
-    """Every token ``--ignore`` accepts: warning and suggestion categories."""
-    from . import output_sidecar
-    return set(output_sidecar._WARNING_CATEGORIES) | set(output_sidecar._SUGGESTION_CATEGORIES)
-
-
-def unknown_ignores(ignore):
-    """Sorted *ignore* tokens that are not categories (empty == all valid)."""
-    known = known_ignores()
-    return sorted(set(t.strip() for t in ignore
-                      if t and t.strip() and t.strip().lower() not in known))
-
-
-def apply_ignore(payload, ignore):
-    """Return a shallow copy of *payload* without warnings or suggestions whose
-    category is in *ignore*. The caller's payload is never mutated, and the
-    ``primary_action`` pick is left to be recomputed from what remains."""
-    drop = set(t.strip().lower() for t in ignore if t and t.strip())
-    if not drop:
-        return payload
-    out = dict(payload)
-    out["warnings"] = [w for w in payload.get("warnings") or []
-                       if w.get("category") not in drop]
-    out["suggestions"] = [s for s in payload.get("suggestions") or []
-                          if s.get("category") not in drop]
-    return out
-
-
 def summarize(findings):
     """Counts by kind and severity, like the upgrade checker's summary."""
     counts = {}
@@ -307,61 +256,3 @@ def summarize(findings):
         counts[key][f["severity"]] = counts[key].get(f["severity"], 0) + 1
     return counts
 
-
-def available_triggers(payload):
-    """The set of categories + severities present in this plan's warnings —
-    what a meaningful ``--fail-on`` could match for this plan."""
-    cats = set()
-    for w in payload.get("warnings") or []:
-        cats.add(w.get("category"))
-        cats.add(w.get("severity"))
-    cats.discard(None)
-    return cats
-
-
-def known_triggers():
-    """Every ``--fail-on`` token that *could* match some plan: the full warning
-    category and severity vocabulary plus the special ``any``.
-
-    Distinct from :func:`available_triggers` (what is present in one plan): this
-    is the universe used to reject a misspelled trigger, so ``--fail-on
-    full_scan`` on a clean plan validates as a real (just-unmatched) trigger
-    while ``--fail-on fullscan`` is rejected as a typo. Sourced from the same
-    enum sets the sidecar schema enforces — one source of truth."""
-    # Imported lazily to avoid a module-load cycle (output_sidecar imports
-    # nothing from findings, but keep findings importable standalone).
-    from . import output_sidecar
-    return (set(output_sidecar._WARNING_CATEGORIES)
-            | set(output_sidecar._WARNING_SEVERITIES)
-            | {"any"})
-
-
-def unknown_triggers(fail_on):
-    """Return the sorted list of *fail_on* tokens that are not valid triggers
-    (see :func:`known_triggers`). Empty == all triggers are recognized."""
-    known = known_triggers()
-    bad = set()
-    for t in fail_on:
-        if not t or not t.strip():
-            continue
-        if t.strip().lower() not in known:
-            bad.add(t.strip())
-    return sorted(bad)
-
-
-def evaluate_check(payload, fail_on):
-    """Decide whether *payload* trips a CI gate.
-
-    *fail_on* is an iterable of triggers — warning categories (``full_scan``,
-    ``filesort``, ``temp_table``, …), severities (``error``, ``warn``), or the
-    special ``any`` (match every warning). Returns the list of matching warning
-    dicts (empty == the gate passes).
-    """
-    triggers = set(t.strip().lower() for t in fail_on if t and t.strip())
-    matched = []
-    for w in payload.get("warnings") or []:
-        if "any" in triggers \
-                or w.get("category") in triggers \
-                or w.get("severity") in triggers:
-            matched.append(w)
-    return matched

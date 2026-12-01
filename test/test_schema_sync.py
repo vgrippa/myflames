@@ -5,12 +5,9 @@ schema_versions): statement text, order, phases, risks and warnings. The
 synthetic cases edit copies of the fixture snapshots and compare again.
 """
 import copy
-import contextlib
-import io
 import json
 import os
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
@@ -19,8 +16,7 @@ import _schema_replay as replay  # noqa: E402
 
 from test_chart_data import validate as validate_json_schema  # noqa: E402
 
-from myflames import alter_algorithm, schema_sync, schema_versions, schema_versions_cli  # noqa: E402
-from myflames.workspace_store import WorkspaceStore  # noqa: E402
+from myflames import alter_algorithm, schema_sync, schema_versions  # noqa: E402
 
 MYSQL_CUSTOMERS_ALTER = (
     "ALTER TABLE `customers`\n"
@@ -1356,108 +1352,6 @@ class TestAlgorithmPrediction(unittest.TestCase):
                     statement['algorithm']['algorithm'] = 'ONLINE'
                     with self.assertRaises(AssertionError):
                         validate_json_schema(bad, schema)
-
-
-class TestCliSelection(unittest.TestCase):
-    """CLI selection prints scripts only, using saved fixture definitions."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        patcher = mock.patch.dict(os.environ, {'HOME': self.temp.name, 'USERPROFILE': self.temp.name,
-                                               'MYFLAMES_SECRET_BACKEND': 'vault'})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
-        self.store = WorkspaceStore()
-        patcher = mock.patch.object(schema_versions_cli, 'MySQLConnection',
-                                    side_effect=AssertionError('Saved compare must not connect'))
-        self.connect = patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def command(self, arguments):
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                schema_versions_cli.cmd_schema(arguments)
-            except SystemExit as exc:
-                code = exc.code
-        return code, out.getvalue(), err.getvalue()
-
-    def sides(self, server):
-        source = self.store.schema_version_save(snap(server, 'after'))
-        target = self.store.schema_version_save(snap(server, 'before'))
-        return ['compare', source['id'], target['id']]
-
-    def test_default_sql_omits_target_only_drop_and_names_the_reason(self):
-        for server in replay.SERVERS:
-            with self.subTest(server=server):
-                code, out, err = self.command(self.sides(server) + ['--sql'])
-                self.assertEqual(code, 0, err)
-                self.assertNotIn('DROP TABLE `legacy`', out)
-                self.assertIn('only in the target are not dropped', out)
-                self.assertIn('-- myflames never runs this script.', out)
-        self.connect.assert_not_called()
-
-    def test_include_drops_explicitly_selects_every_comparison_key(self):
-        for server in replay.SERVERS:
-            with self.subTest(server=server):
-                code, out, err = self.command(self.sides(server) + ['--include-drops', '--json'])
-                self.assertEqual(code, 0, err)
-                report = json.loads(out)
-                self.assertEqual(report['sync']['chosen_keys'], [item['key'] for item in report['objects']])
-                self.assertEqual(report['sync']['omitted'], [])
-                self.assertIn('DROP TABLE `legacy`', report['sync']['script'])
-                self.assertIn('DROP TRIGGER IF EXISTS `trg_bi2`', report['sync']['script'])
-        self.connect.assert_not_called()
-
-    def test_repeated_only_selects_exact_keys_including_target_only(self):
-        for server in replay.SERVERS:
-            with self.subTest(server=server):
-                code, out, err = self.command(self.sides(server) + [
-                    '--only', 'relation:notes', '--only', 'relation:legacy', '--json'])
-                self.assertEqual(code, 0, err)
-                report = json.loads(out)
-                self.assertEqual(set(report['sync']['chosen_keys']), {'relation:notes', 'relation:legacy'})
-                self.assertIn('DROP TABLE `legacy`', report['sync']['script'])
-                self.assertIn(NOTES_ALTER, report['sync']['script'])
-                self.assertTrue(all(statement['object'] is None or
-                                    statement['object']['name'] in ('notes', 'legacy')
-                                    for statement in report['sync']['statements']))
-
-    def test_unknown_duplicate_and_invalid_keys_preserve_existing_output(self):
-        sides = self.sides('mysql-8.4')
-        output = os.path.join(self.temp.name, 'keep.sql')
-        with open(output, 'w') as handle:
-            handle.write('original')
-        for flags in (['--only', 'relation:missing'], ['--only', 'table:notes'],
-                      ['--only', 'relation:notes', '--only', 'relation:notes'], ['--only', '']):
-            with self.subTest(flags=flags):
-                code, out, err = self.command(sides + flags + ['--sql', '-o', output])
-                self.assertEqual(code, 2)
-                self.assertEqual(out, '')
-                self.assertEqual(len(err.splitlines()), 1, err)
-                self.assertIn('key', err.lower())
-                with open(output) as handle:
-                    self.assertEqual(handle.read(), 'original')
-
-    def test_include_drops_and_only_are_mutually_exclusive(self):
-        code, out, err = self.command(['compare', 'live', 'live', '--include-drops',
-                                      '--only', 'relation:notes'])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, '')
-        self.assertIn('not allowed', err)
-        self.connect.assert_not_called()
-
-    def test_help_explains_safe_default_and_repeatable_selection(self):
-        code, out, err = self.command(['compare', '--help'])
-        self.assertEqual(code, 0)
-        self.assertEqual(err, '')
-        self.assertIn('--include-drops', out)
-        self.assertIn('omitted by default', out)
-        self.assertIn('--only KEY', out)
-        self.assertIn('repeat', out)
 
 
 if __name__ == '__main__':

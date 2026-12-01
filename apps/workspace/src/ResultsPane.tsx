@@ -37,6 +37,7 @@ import {
 } from "./resultFilter";
 import { MAC } from "./platform";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
+import { formulaGuard } from "./reportTableExport";
 import { ACTION_ELAPSED_AFTER_MS, ActionButton, ActionStatus, ContextMenu, DataTable, IconButton, Popover, StatusPill, closePopovers, sortRows,
   useElapsed, useFocusScope, useSince, type Column, type SortState, type Tone } from "./kit";
 import "./result-grid.css";
@@ -94,10 +95,15 @@ export function resultLabel(r: EditorRows, n: number) {
   return parts.join(" · ");
 }
 
-/** Tab-separated text with the CSV rules (NULL is an empty field). */
+/** Tab-separated text with the CSV rules (NULL is an empty field). Every
+ * value passes the spreadsheet formula guard: a paste into Excel or Google
+ * Sheets must never evaluate a server string as a formula. */
 export function tsv(rows: (string | null)[][]) {
-  const field = (v: string | null) =>
-    v === null ? "" : /[\t"\r\n]/.test(v) || v === "" ? `"${v.replace(/"/g, '""')}"` : v;
+  const field = (v: string | null) => {
+    if (v === null) return "";
+    const guarded = formulaGuard(v);
+    return /[\t"\r\n]/.test(guarded) || guarded === "" ? `"${guarded.replace(/"/g, '""')}"` : guarded;
+  };
   return rows.map((r) => r.map(field).join("\t")).join("\r\n");
 }
 
@@ -750,7 +756,7 @@ function ExportMenu({
   const [defaults] = useState(() => insertDefaults(editorRun, result, backslash));
   const [table, setTable] = useState(defaults.table);
   const [schema, setSchema] = useState(defaults.schema);
-  const [guard, setGuard] = useState(false);
+  const [guard, setGuard] = useState(true);
   const [busy, setBusy] = useState("");
   const busySince = useSince(!!busy);
   const hexColumns = result.columns.map((c, j) => [c, j] as const).filter(([c]) => c.hex);
@@ -772,7 +778,7 @@ function ExportMenu({
         },
         engine: engine || "mysql",
         ...(format === "sql" ? { table: table.trim(), schema: schema.trim() || undefined } : {}),
-        options: format === "csv" ? { header: true, formula_guard: guard } : {},
+        options: format === "csv" || format === "tsv" ? { header: true, formula_guard: guard } : {},
       });
       if (format === "tsv") {
         const res = await copyToClipboardResult(reply.content);
@@ -831,9 +837,9 @@ function ExportMenu({
       <ActionStatus className="export-status" state={{ phase: busy ? "pending" : "idle", startedAt: busySince,
         message: busy === "tsv" ? `Copying result ${n}…` : `Exporting result ${n} as ${busy === "markdown" ? "Markdown" : busy.toUpperCase()}…` }} />
       <label className="checkbox export-guard" style={{ whiteSpace: "normal", alignItems: "flex-start" }}
-        title="Prefix CSV values starting with = + - @ with a single quote to protect spreadsheet formulas">
+        title="Prefix CSV and TSV values starting with = + - @ with a single quote to protect spreadsheet formulas">
         <input type="checkbox" checked={guard} onChange={(e) => setGuard(e.target.checked)} />
-        <span>Protect spreadsheet formulas (CSV)</span>
+        <span>Protect spreadsheet formulas (CSV, TSV)</span>
       </label>
       <fieldset className="export-sql">
         <legend>SQL INSERT</legend>

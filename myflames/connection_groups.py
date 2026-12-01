@@ -67,6 +67,11 @@ class ProfileReadError(ValueError):
     """An app-built refusal, safe to show without copying database/client text."""
 
 
+class ProfileStoreUnavailable(ProfileReadError):
+    """The saved connections could not be read just now: a transient refusal,
+    not a change of group consent (request_profiles strict mode)."""
+
+
 def validate_group(value):
     if not isinstance(value, str) or any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value):
         raise ValueError('A connection group must be text without control characters.')
@@ -454,11 +459,24 @@ def describe(report, profiles=(), current=None, reads=(), observer_host=None, id
             'join': joins, 'suggested_name': suggested_name(report, current)}
 
 
-def request_profiles(store, connection):
-    """An edited endpoint cannot borrow a saved connection's group consent."""
+def request_profiles(store, connection, strict=False):
+    """An edited endpoint cannot borrow a saved connection's group consent.
+
+    With *strict* (per-login consent checks), a store that cannot be read
+    raises ProfileStoreUnavailable instead of reading as "no saved
+    connection", so a caller can tell a transient read failure from lost
+    consent; both still send nothing.
+    """
     from .workspace_store import _same_endpoint
     try:
         profiles = store.list('profile')
+    except Exception:
+        if strict:
+            raise ProfileStoreUnavailable(
+                'The saved connections could not be read to confirm this group connection just now; '
+                'nothing was sent.') from None
+        return [], None
+    try:
         # Also fail closed for an incomplete store adapter. Never infer consent
         # from a request profile ID or an unconfigured mock's return value.
         if not isinstance(profiles, (list, tuple)):

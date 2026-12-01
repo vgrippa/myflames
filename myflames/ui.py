@@ -14,7 +14,6 @@ import sys
 import threading
 import time
 from http.cookies import CookieError, SimpleCookie
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,6 +35,44 @@ MAX_BODY = 12 * 1024 * 1024
 # A session snapshot may reach SESSION_MAX_BYTES (64 MiB) plus request framing.
 MAX_SESSION_BODY = 65 * 1024 * 1024
 VIEWS = ("flamegraph", "diagram", "tree", "bargraph", "workbench")
+# Minimal policy for the workspace page; script-src and default-src come with
+# the stricter policy planned for the next release.
+CONTENT_SECURITY_POLICY = "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+
+#: Bundled asset names only: drive-qualified names (D:x.js), alternate data
+#: streams (app.js:s.js) and device names (CON.js) never reach the filesystem.
+_ASSET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_ASSET_TYPES = {".js": "text/javascript", ".css": "text/css", ".json": "application/json",
+                ".jpeg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml",
+                ".woff2": "font/woff2"}
+#: Windows opens these device names with any extension, from any folder.
+_WINDOWS_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"}
+                                  | {"COM%d" % number for number in range(1, 10)}
+                                  | {"LPT%d" % number for number in range(1, 10)})
+
+
+def _asset_candidate(name):
+    """The bundled asset *name* resolves to, or None.
+
+    Request text is never joined into a path unchecked: on Windows pathlib
+    drops the base when a segment names a drive, so /assets/D:secret.json
+    would serve D:secret.json without authentication. Only plain names,
+    never device names, that resolve to a real file directly inside the
+    assets folder are served.
+    """
+    if not name or not _ASSET_NAME.fullmatch(name):
+        return None
+    if name.split(".", 1)[0].upper() in _WINDOWS_DEVICE_NAMES:
+        return None
+    asset_dir = ASSET_DIR / "assets"
+    candidate = asset_dir / name
+    try:
+        resolved, folder = candidate.resolve(), asset_dir.resolve()
+    except OSError:
+        return None
+    if resolved.parent != folder or resolved.suffix not in _ASSET_TYPES or not resolved.is_file():
+        return None
+    return resolved
 
 
 def _operators(root):
@@ -1299,8 +1336,10 @@ def _lifecycle_response(path, payload, workspace):
     if path == "/api/lifecycle/tools" and not isinstance(payload.get("connection"), dict):
         return _dump_tool_capabilities(lc.detect_tools(check_updates=payload.get("check_updates") is True))
     if path in ("/api/lifecycle/upgrade-check", "/api/lifecycle/prepare") and payload.get("config_path") is not None:
-        raise ValueError("config_path is not accepted over HTTP; use the CLI --config-path option.")
+        raise ValueError("config_path is not accepted over HTTP.")
     connection = payload.get("connection")
+    if connection is not None and not isinstance(connection, dict):
+        raise ValueError("connection must be an object.")
     passwords = [connection.get("password")] if isinstance(connection, dict) else []
     if isinstance(payload.get("donor"), dict):
         passwords.append(payload["donor"].get("password"))
@@ -2427,8 +2466,8 @@ def _variable_plan(payload, workspace):
     name = variables.check_name(payload.get("name"))
     mode = variables.check_mode(payload.get("mode", "global"))
     if mode == "session" and dbops.sensitive(name):
-        # The workspace saves Query tabs. The CLI and direct apply use their
-        # own connections, so this restriction belongs only at this boundary.
+        # The workspace saves Query tabs. Other apply paths use their own
+        # connections, so this restriction belongs only at this boundary.
         return {"schema_version": variables.PLAN_SCHEMA, "name": name, "mode": mode,
                 "sensitive": True, "status": "refused", "statement": None, "expect": None,
                 "problems": [{"code": "mode_unavailable", "message": _SECRET_SESSION_REASON}]}
@@ -2761,16 +2800,6 @@ def _action_response(path, payload, workspace):
         progress = _action_progress(workspace).start(payload.get("progress_id"), len(statements),
                                                      timeout, idle_timeout=idle_timeout)
 
-    def action_verdict(plan):
-        # This one fixed AdminAPI expression is read-only. Arbitrary Shell code and
-        # all other actions retain the risky policy floor. The complete plan
-        # and its derived guard still need a valid token and fresh match.
-        calls = plan.get("statements") or []
-        if (kind == "cluster" and plan.get("action") == "check_clusterset" and
-                calls == [module._shell_check_clusterset(module.SHELL_MIN_VERSION)]):
-            return {"kind": "read", "category": "read", "reasons": [], "statements": calls}
-        return reviewed_writes.worst_kind(calls)
-
     try:
         def make_audit(route, safety, decision):
             return dbops.AuditTrail(workspace.store, _ACTION_OPERATION[kind], "ui",
@@ -2790,7 +2819,7 @@ def _action_response(path, payload, workspace):
             target = workspace.store.get("profile", target_id) if isinstance(target_id, str) and len(target_id) <= 200 else None
             route = dict(target, group_name=plain.get("group_name")) if isinstance(target, dict) else plain
             safety = dbops.connection_safety(target, route, store=workspace.store)
-            decision = dbops.decide(action_verdict(reviewed), safety["type"], safety["read_only"],
+            decision = dbops.decide(reviewed_writes.plan_verdict(kind, reviewed), safety["type"], safety["read_only"],
                                     safety.get("profile_name"))
             audit = make_audit(route, safety, decision)
             out = reviewed_writes.result(module.ACTION_SCHEMA_VERSION, reviewed)
@@ -2961,14 +2990,14 @@ def _action_response(path, payload, workspace):
                     current_target()
             except (ValueError, ConnectorError) as exc:
                 _reraise_redacted(exc, options.get("password"))
-            decision = dbops.decide(action_verdict(plan), safety["type"], safety["read_only"],
+            decision = dbops.decide(reviewed_writes.plan_verdict(kind, plan), safety["type"], safety["read_only"],
                                     safety.get("profile_name"))
             plan["policy"] = {k: decision.get(k) for k in ("action", "tone", "title", "text", "connection_type",
                                                            "read_only")}
             plan["review_token"] = _review_tokens(workspace).issue(_ACTION_OPERATION[kind], identity,
                                                                    reviewed_writes.review_details(plan))
             return plan
-        decision = dbops.decide(action_verdict(reviewed), safety["type"], safety["read_only"],
+        decision = dbops.decide(reviewed_writes.plan_verdict(kind, reviewed), safety["type"], safety["read_only"],
                                 safety.get("profile_name"))
         audit = make_audit(route, safety, decision)
         out = reviewed_writes.result(module.ACTION_SCHEMA_VERSION, reviewed)
@@ -2995,7 +3024,7 @@ def _action_response(path, payload, workspace):
             now = dbops.connection_safety(_action_target(payload, plain, kind, workspace.store) if routed else
                                           _request_profile(connection, workspace.store), route, store=workspace.store)
             if dbops.connection_identity(plain, now) != identity or dbops.gate(dbops.decide(
-                    action_verdict(reviewed), now["type"], now["read_only"], now.get("profile_name")),
+                    reviewed_writes.plan_verdict(kind, reviewed), now["type"], now["read_only"], now.get("profile_name")),
                     confirmed=True):
                 raise reviewed_writes.Refusal("The connection's write policy changed after the review, so nothing was "
                                               "sent. Review the change again.", "policy_changed")
@@ -3706,6 +3735,12 @@ class WorkspaceServer(ThreadingHTTPServer):
         self.bootstrap_lock = threading.Lock()
         self._worker_slots = threading.BoundedSemaphore(self.MAX_REQUEST_WORKERS)
         self._refusal_drain_slots = threading.BoundedSemaphore(self.MAX_REFUSAL_DRAINS)
+        # Connections still reading their request, or writing an answer before
+        # any authentication succeeded, oldest first. When the pool is full,
+        # the oldest of these is closed so the new connection gets its worker
+        # instead of a 503.
+        self._pending_lock = threading.Lock()
+        self._pending = {}
         super().__init__(("127.0.0.1", port), WorkspaceHandler)
         self.origin = "http://127.0.0.1:%s" % self.server_address[1]
         self.launch_url = self.origin + "/#launch=" + self.bootstrap_secret
@@ -3728,20 +3763,63 @@ class WorkspaceServer(ThreadingHTTPServer):
         # ThreadingHTTPServer otherwise creates an unbounded number of threads
         # before the handler can reject an unauthenticated slow client.
         if not self._worker_slots.acquire(blocking=False):
-            self._refuse_request(request)
-            return
+            # A connection that has not sent its request must not hold a
+            # worker while real requests wait: close the oldest one still
+            # reading its request (or writing an unauthenticated answer) and
+            # take its slot as its thread lets it go.
+            if (not self._reap_oldest_pending() or
+                    not self._worker_slots.acquire(timeout=1)):
+                self._refuse_request(request)
+                return
         try:
             super().process_request(request, client_address)
         except BaseException:
             self._worker_slots.release()
             raise
 
+    def _reap_oldest_pending(self):
+        """Close the oldest connection still reading its request.
+
+        Its handler thread ends the read with EOF (or the write with an
+        error) and releases its worker slot. Tests that build a bare server
+        have no registry, which reads as an empty one.
+        """
+        lock = getattr(self, "_pending_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            if not self._pending:
+                return False
+            request = next(iter(self._pending))
+            self._pending.pop(request, None)
+        try:
+            request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            request.close()
+        except OSError:
+            pass
+        return True
+
+    def _end_request_read(self, connection):
+        """Leave the reap registry: the request is read and authenticated."""
+        with self._pending_lock:
+            self._pending.pop(connection, None)
+
+    def handle_error(self, request, client_address):
+        # socketserver's default handle_error writes the full traceback,
+        # including the handler exception's chained context, which can hold
+        # request credentials, to stderr. Log the error itself, redacted.
+        _log_transport_error(sys.exc_info())
+
     def _refuse_request(self, request):
         try:
             # This runs on the accept loop. Even sending the small response
             # must not wait for a client that is not reading its socket.
             request.settimeout(0)
-            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n"
+                            b"Cross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n")
             request.shutdown(socket.SHUT_WR)
         except OSError:
             self.shutdown_request(request)
@@ -3783,9 +3861,17 @@ class WorkspaceServer(ThreadingHTTPServer):
                 self._refusal_drain_slots.release()
 
     def process_request_thread(self, request, client_address):
+        # Bare servers in unit tests have no reap registry.
+        lock = getattr(self, "_pending_lock", None)
+        if lock is not None:
+            with lock:
+                self._pending[request] = time.monotonic()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            if lock is not None:
+                with lock:
+                    self._pending.pop(request, None)
             self._worker_slots.release()
 
     def server_close(self):
@@ -3947,10 +4033,10 @@ def _unexpected_error_message(path):
     if path in _SQL_OUTCOME_PATHS:
         return "The request could not be completed. Its outcome is unknown. Check the server state before trying again."
     if path in _PLAN_PATHS:
-        return "Could not render this plan. Try another view or the CLI."
+        return "Could not render this plan. Try another view."
     if path.startswith("/api/live/"):
-        return "Could not read this from the server. Try Refresh or the CLI."
-    return "Could not complete the request. Try again or use the CLI."
+        return "Could not read this from the server. Try Refresh."
+    return "Could not complete the request. Try again."
 
 
 #: A message that already says what failed ("Could not read the server
@@ -3988,7 +4074,7 @@ def _secret_values(value, found=None, depth=0):
         return found
     if isinstance(value, dict):
         for key, item in value.items():
-            if isinstance(key, str) and ("password" in key.lower() or key.lower() == "secret") and isinstance(item, str) and item:
+            if isinstance(key, str) and ("password" in key.lower() or key.lower() in ("secret", "passphrase")) and isinstance(item, str) and item:
                 found.add(item)
             else:
                 _secret_values(item, found, depth + 1)
@@ -3996,6 +4082,23 @@ def _secret_values(value, found=None, depth=0):
         for item in value:
             _secret_values(item, found, depth + 1)
     return found
+
+
+def _content_length(headers):
+    """The request's Content-Length as decimal digits only.
+
+    int() also accepts "1_0", "+2" and surrounding spaces; those raise
+    ValueError here, the same answer as any other non-numeric length.
+    """
+    value = headers.get("Content-Length", "0")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,9}", value):
+        raise ValueError("Content-Length must be a decimal number.")
+    return int(value)
+
+
+#: C0 controls other than tab and newline, and DEL: exception text is server
+#: and user text, and must not move a terminal's cursor or ring its bell.
+_LOG_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def _log_unexpected_error(path, exc_info, payload=None):
@@ -4020,15 +4123,37 @@ def _log_unexpected_error(path, exc_info, payload=None):
         text = redact(text)
         if len(text) > 64 * 1024:
             text = text[:64 * 1024] + "\n[traceback truncated]\n"
-        sys.stderr.write("myflames: unexpected error in POST %s\n%s" % (path, text))
+        text = _LOG_CONTROLS.sub("?", text)
+        sys.stderr.write("myflames: unexpected error in POST %s\n%s" % (_LOG_CONTROLS.sub("?", str(path)), text))
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _log_transport_error(exc_info):
+    """One redacted stderr line for a request's transport-level failure.
+
+    Unlike _log_unexpected_error this never formats the traceback: a handler
+    exception's chained context can hold credential text, and by the time
+    socketserver reports the failure the request's redaction scope has closed.
+    """
+    from .dbops import redact
+    try:
+        exc_type, exc, _traceback = exc_info
+        text = redact("%s: %s" % (getattr(exc_type, "__name__", str(exc_type)), exc))
+        if len(text) > 4096:
+            text = text[:4096] + " [truncated]"
+        sys.stderr.write("myflames: request transport error: %s\n" % _LOG_CONTROLS.sub("?", text))
         sys.stderr.flush()
     except Exception:
         pass
 
 
 class WorkspaceHandler(BaseHTTPRequestHandler):
-    # StreamRequestHandler.setup applies this before reading request headers.
-    timeout = 30
+    # Total request-head deadline and, after parsing, the socket timeout for
+    # the response write, so a client that stops reading cannot hold the
+    # worker for longer than this either.
+    timeout = 5
     BODY_TIMEOUT = 15
 
     def setup(self):
@@ -4056,6 +4181,30 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         # Plan text, filenames, and tokens must not end up in access logs.
         pass
 
+    def send_response(self, code, message=None):
+        # Never the stdlib Server banner naming the Python runtime.
+        self.log_request(code)
+        self.send_response_only(code, message)
+        self.send_header("Date", self.date_time_string())
+
+    def end_headers(self):
+        # Security headers on every answer, including the stdlib error pages
+        # (400, 414, 431, 501) that never pass through _send.
+        buffered = getattr(self, "_headers_buffer", [])
+        present = {line.split(b":", 1)[0].strip().lower() for line in buffered}
+        if any(line.lower().startswith(b"content-type: text/html") for line in buffered) and \
+                b"content-security-policy" not in present:
+            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        for key, name, value in (
+                (b"cache-control", "Cache-Control", "no-store"),
+                (b"x-content-type-options", "X-Content-Type-Options", "nosniff"),
+                (b"x-frame-options", "X-Frame-Options", "DENY"),
+                (b"referrer-policy", "Referrer-Policy", "no-referrer"),
+                (b"cross-origin-resource-policy", "Cross-Origin-Resource-Policy", "same-origin")):
+            if key not in present:
+                self.send_header(name, value)
+        super().end_headers()
+
     def _send(self, status, body, content_type="application/json; charset=utf-8", cookie=None):
         if isinstance(body, dict):
             body = json.dumps(body, allow_nan=False).encode("utf-8")
@@ -4068,10 +4217,22 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        if content_type.startswith("text/html"):
+            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_error(self, status, body):
+        # An error answer to a client that already went away ends quietly,
+        # like the 200 path, instead of surfacing the transport error as an
+        # unexpected failure.
+        try:
+            self._send(status, body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                TimeoutError, socket.timeout):
+            self.close_connection = True
 
     def _local_request(self):
         # Host checking also prevents DNS rebinding. No wildcard bind or CORS.
@@ -4086,6 +4247,14 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self._local_request():
+            return
+        # Fetch metadata hardens the unauthenticated static answers: a web
+        # page on another origin (or the same host on another port) must not
+        # learn this server exists by loading one of them. Requests without
+        # Sec-Fetch-Site (the desktop shell may not send it) keep working.
+        headers = getattr(self, "headers", None) or {}
+        if headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
+            self._send(403, {"error": "Cross-site requests are not allowed."})
             return
         path = urlsplit(self.path).path
         if path == "/":
@@ -4112,14 +4281,13 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             index = index.replace('<div id="root"></div>', '<div id="root">' + _LAUNCH_REFUSAL_HTML + '</div>')
             self._send(200, index, "text/html; charset=utf-8")
             return
-        # Only flat bundled assets are exposed, never arbitrary local files.
+        # Only exact members of the bundled assets folder are exposed, never
+        # request text joined into a path (_asset_candidate).
         name = path[len("/assets/"):] if path.startswith("/assets/") else ""
-        if name and "/" not in name and "\\" not in name and name not in (".", ".."):
-            asset = ASSET_DIR / "assets" / name
-            types = {".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".jpeg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml", ".woff2": "font/woff2"}
-            if asset.is_file() and asset.suffix in types:
-                self._send(200, asset.read_bytes(), types[asset.suffix] + "; charset=utf-8")
-                return
+        asset = _asset_candidate(name)
+        if asset is not None:
+            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8")
+            return
         self._send(404, {"error": "Not found."})
 
     def _read_body(self, size):
@@ -4162,7 +4330,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self._send(415, {"error": "Send application/json."})
             return
         try:
-            size = int(self.headers.get("Content-Length", "0"))
+            size = _content_length(self.headers)
             if not 0 < size <= 1024 or self.headers.get("Transfer-Encoding"):
                 self._send(413, {"error": "Invalid authentication request size."})
                 return
@@ -4240,6 +4408,13 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 watcher.join()
             self.connection.settimeout(timeout)
 
+    def _end_request_read(self):
+        # In-memory request adapters have no reap registry.
+        end = getattr(self.server, "_end_request_read", None)
+        connection = getattr(self, "connection", None)
+        if end is not None and connection is not None:
+            end(connection)
+
     @request_secrets.scoped
     def do_POST(self):
         if not self._local_request():
@@ -4251,6 +4426,11 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if not self._authenticated() or not secrets.compare_digest(token.encode("utf-8"), self.server.token.encode("ascii")):
             self._send(403, {"error": "Session expired. Open the launch URL printed by myflames ui."})
             return
+        # The request is authenticated: it keeps its worker through endpoint
+        # work. Overload reaping may close only connections that never reached
+        # this point (a request still being read or an unauthenticated answer
+        # still being written).
+        self._end_request_read()
         if self.path not in ("/api/analyze", "/api/render", "/api/report", "/api/compare",
                              "/api/teach/catalog", "/api/teach/lesson",
                              "/api/investigations/list", "/api/investigations/get", "/api/investigations/save", "/api/investigations/delete",
@@ -4303,7 +4483,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         payload = None
         sending = False
         try:
-            size = int(self.headers.get("Content-Length", "0"))
+            size = _content_length(self.headers)
             if not 0 < size <= (MAX_SESSION_BODY if large else MAX_BODY) or self.headers.get("Transfer-Encoding"):
                 self._send(413, {"error": "The workspace is larger than 64 MiB. Remove some plans so it can be saved."
                                  if session and size > 0 else "Request must be between 1 byte and %s."
@@ -4321,6 +4501,16 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 result = self._cancellable_read(payload)
             else:
                 result = api_response(self.path, payload, self.server)
+            if self.path in _SQL_OUTCOME_PATHS and isinstance(result, dict):
+                # Check the encoding before the send phase: the statement
+                # already ran, so an unencodable result (a NaN) is an unknown
+                # outcome (500), never a 400 refusal. Outcome answers are small.
+                try:
+                    json.dumps(result, allow_nan=False)
+                except (TypeError, ValueError):
+                    _log_unexpected_error(self.path, sys.exc_info(), payload)
+                    self._send_error(500, {"error": _unexpected_error_message(self.path)})
+                    return
             sending = True
             self._send(200, result)
         except read_cancel.CancelledRead:
@@ -4328,19 +4518,19 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         except SessionConflict as exc:
-            self._send(409, {"error": str(exc), "code": "session_conflict", "revision": exc.revision})
+            self._send_error(409, {"error": str(exc), "code": "session_conflict", "revision": exc.revision})
         except SessionTooLarge as exc:
-            self._send(413, {"error": str(exc), "code": "session_too_large"})
+            self._send_error(413, {"error": str(exc), "code": "session_too_large"})
         except EditorError as exc:
             # busy, identity_mismatch, too_many_sessions, no_session, ...
-            self._send(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
-                       {"error": str(exc), "code": exc.code})
+            self._send_error(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
+                             {"error": str(exc), "code": exc.code})
         except Exception as exc:
             if self.path == '/api/live/cluster/recovery/run':
                 from .cluster_recovery import RunOutcomeUnknown
                 if isinstance(exc, RunOutcomeUnknown):
-                    self._send(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',
-                                     'audit_id': exc.audit_id, 'progress_id': exc.progress_id})
+                    self._send_error(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',
+                                           'audit_id': exc.audit_id, 'progress_id': exc.progress_id})
                     return
             if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                 TimeoutError, socket.timeout)) and (sending or payload is None):
@@ -4357,20 +4547,20 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 exc, (ConnectorError, ValueError))
                 else None)
             if missing is not None:
-                self._send(400, {"error": str(missing), "code": missing.code})
+                self._send_error(400, {"error": str(missing), "code": missing.code})
             elif isinstance(reason, str) and reason:
-                self._send(400, {"error": request_error_text(exc, prefix=False), "code": reason})
+                self._send_error(400, {"error": request_error_text(exc, prefix=False), "code": reason})
             elif isinstance(exc, ValueError):
-                self._send(400, {"error": request_error_text(exc)})
+                self._send_error(400, {"error": request_error_text(exc)})
             elif isinstance(exc, ConnectorError):
-                self._send(400, {"error": request_error_text(exc, prefix=False)})
+                self._send_error(400, {"error": request_error_text(exc, prefix=False)})
             elif self.path in _SQL_OUTCOME_PATHS:
                 # An internal error can follow a successful SQL send (for
                 # example during read-back). Only explicit refusals above
                 # establish a 4xx outcome; an unexpected write failure is
                 # uncertain, including malformed-field exception types.
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(500, {"error": _unexpected_error_message(self.path)})
+                self._send_error(500, {"error": _unexpected_error_message(self.path)})
             elif isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                   TimeoutError, socket.timeout)):
                 self.close_connection = True
@@ -4380,16 +4570,16 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 # or using their expected type. Preserve the 400 contract,
                 # while logging redacted diagnostics for possible code bugs.
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(400, {"error": _unexpected_error_message(self.path)})
+                self._send_error(400, {"error": _unexpected_error_message(self.path)})
             else:
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(500, {"error": _unexpected_error_message(self.path)})
+                self._send_error(500, {"error": _unexpected_error_message(self.path)})
 
 
 def cmd_ui(argv):
     parser = argparse.ArgumentParser(
         prog="myflames ui",
-        description="Open the local Performance workspace in your browser (deprecated; use the desktop application).",
+        description="Run the local backend of the myflames desktop workspace.",
         epilog="The workspace (open plans, query tabs, connection settings without passwords, "
                "and the current screen) is autosaved to ~/.myflames/workspace.sqlite3 and "
                "restored on the next launch. Turn this off in the UI under Settings, "
@@ -4397,7 +4587,7 @@ def cmd_ui(argv):
     parser.add_argument("--port", type=int, default=0, metavar="PORT",
                         help="Listen on this local port (default: choose an available port).")
     parser.add_argument("--no-browser", action="store_true",
-                        help="Print the local URL without opening a browser.")
+                        help="Kept for the desktop launch command; the backend never opens a browser.")
     parser.add_argument("--no-restore", action="store_true",
                         help="Start with a clean workspace for this launch. The saved session "
                              "is kept for the next launch, and this launch does not autosave.")
@@ -4425,15 +4615,7 @@ def cmd_ui(argv):
     except OSError as exc:
         parser.exit(2, "Cannot start the UI: %s. Try --port 0.\n" % exc)
     with server:
-        if not os.environ.get("MYFLAMES_DESKTOP_DATA"):
-            sys.stderr.write("warning: 'myflames ui' (browser workspace) is deprecated; use the standalone desktop application (myflames.app).\n")
         sys.stderr.write("myflames UI: %s\nPress Ctrl+C to stop.\n" % server.launch_url)
-        if not args.no_browser:
-            try:
-                if not webbrowser.open(server.launch_url):
-                    sys.stderr.write("Open the URL above in your browser.\n")
-            except webbrowser.Error:
-                sys.stderr.write("Open the URL above in your browser.\n")
         try:
             server.serve_forever()
         except KeyboardInterrupt:

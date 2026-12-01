@@ -16,7 +16,16 @@ import test_variables as variable_tests
 from myflames import connector, dbops, editor_session as editor, lifecycle, replication, table_data, ui
 from myflames.connection_groups import ProfileReadError
 from myflames.live import connection_options
-import test_lifecycle_cli as lifecycle_tests
+
+
+def fake_plan(operation='restore', target='127.0.0.1:3306', ready=True):
+    server = {'engine': 'mysql', 'version': '8.4.11', 'variables': {},
+              'identity': {'hostname': 'db1', 'server_uuid': 'u1'}}
+    return {'schema_version': 'lifecycle-plan-1.0', 'operation': operation, 'request': {}, 'server': server,
+            'connection_key': '[]', 'tool': {'name': 'mysql', 'version': 'mysql Ver 8.4.8'}, 'target': target,
+            'commands': ['mysql --defaults-extra-file=<0600 file> < /backups/dump.sql'],
+            'checks': [{'check': 'privileges', 'status': 'passed', 'reason': 'hint'}],
+            'warnings': ['Restore cannot be undone.'], 'ready': ready, 'binding': 'b'}
 
 
 class GroupConsentTests(groups.GroupCase):
@@ -392,7 +401,7 @@ class RemainingWriteConsentTests(groups.GroupCase):
             with self.subTest(operation=operation):
                 previous_audits = {row['id'] for row in self.store.audit_records()}
                 self.store.assign_profile_group([self.profile['id']], 'G')
-                plan = lifecycle_tests.fake_plan(operation)
+                plan = fake_plan(operation)
                 payload = dict(connection=self.connection, operation=operation, plan=plan,
                                confirmed=True, typed_target=plan['target'])
                 if operation == 'clone':

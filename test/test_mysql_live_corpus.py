@@ -12,12 +12,11 @@ from pathlib import Path
 import unittest
 import xml.etree.ElementTree as ET
 
-from myflames.parser import parse_explain, flatten_nodes
+from myflames.parser import parse_explain, analyze_plan, flatten_nodes
 from myflames.render import render_explain
-from myflames.mcp_server import (
-    analyze_plan_tool, compare_plans_tool, digest_plan_tool,
-)
-from myflames.output_sidecar import validate_sidecar
+from myflames.digest import build_digest
+from myflames.output_compare_sidecar import build_compare_sidecar
+from myflames.output_sidecar import build_sidecar, validate_sidecar
 
 
 @unittest.skipUnless(os.environ.get('MYFLAMES_MYSQL_FIXTURES'),
@@ -47,10 +46,12 @@ class TestMySQLLiveCorpus(unittest.TestCase):
         for path in self.plans:
             with self.subTest(plan=path.name):
                 text = path.read_text(encoding='utf-8')
-                payload = analyze_plan_tool(text)
+                root = parse_explain(text)
+                payload = build_sidecar(root, analyze_plan(root),
+                                        source_type="file", engine="mysql")
                 validate_sidecar(payload)
                 json.dumps(payload, allow_nan=False)
-                self.assertTrue(digest_plan_tool(text).strip())
-                comparison = compare_plans_tool(text, text)
+                self.assertTrue(build_digest(payload).strip())
+                comparison = build_compare_sidecar(text, text)
                 self.assertEqual(comparison['summary']['regressions'], 0)
                 self.assertEqual(comparison['summary']['improvements'], 0)

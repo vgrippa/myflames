@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 import uuid
+import zlib
 from unittest import mock
 
 from myflames import dbops, workspace_store
@@ -18,6 +19,16 @@ MARKER = 'J9-SECRET-mark'
 MARKER_HEX = MARKER.encode('utf-8').hex()
 MARKER_BYTES = MARKER.encode('utf-8')
 MARKER_HEX_BYTES = MARKER_HEX.encode('ascii')
+
+# Secrets in shapes 3.5.x and 3.6.0 stored without redaction (PW3/PW4).
+PW34_LDAP_SIMPLE = 'Pw3LdapSimple-1'
+PW34_ALTER_USER = 'Pw4AlterUser-2'
+PW34_LDAP_SASL = 'Pw4History-3'
+PW34_SAVED_SQL = 'Pw4SavedSql-4'
+PW34_SAVED_NAME = 'Pw4SavedName-5'
+PW34_SAVED_NOTE = 'Pw4SavedNote-6'
+PW34_SECRETS = (PW34_LDAP_SIMPLE, PW34_ALTER_USER, PW34_LDAP_SASL,
+                PW34_SAVED_SQL, PW34_SAVED_NAME, PW34_SAVED_NOTE)
 
 
 @contextlib.contextmanager
@@ -180,6 +191,208 @@ class TestAuditSecretScrub(unittest.TestCase):
                     message=msg, after=after, attempted_at=ts)
             conn.commit()
         return ids
+
+    def _seed_pw34_legacy_db(self, wal=False):
+        """Rows as 3.5.x/3.6.0 stored them, under a version-3 done marker."""
+        WorkspaceStore(self.path)._connect().close()
+        ids = {}
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            if wal:
+                conn.execute('PRAGMA journal_mode = WAL')
+                conn.execute('PRAGMA wal_autocheckpoint = 0')
+            ldap_stmt = ("SET PERSIST authentication_ldap_simple_bind_root_pwd = '%s'"
+                         % PW34_LDAP_SIMPLE)
+            alter_stmt = "ALTER USER app IDENTIFIED BY '%s'" % PW34_ALTER_USER
+            ids['ldap_persist'] = _insert_raw_audit(
+                conn, operation='set_persist', statements=[ldap_stmt],
+                target={'name': 'authentication_ldap_simple_bind_root_pwd', 'mode': 'persist'},
+                message='Set authentication_ldap_simple_bind_root_pwd for restart.')
+            ids['alter_error'] = _insert_raw_audit(
+                conn, operation='editor_run', status='error', statements=[alter_stmt],
+                message=("ERROR 1064 (42000): You have an error in your SQL syntax; "
+                         "check the manual near 'IDENTIFIED BY '%s'' at line 1" % PW34_ALTER_USER))
+            conn.execute(
+                "INSERT INTO records VALUES (?, 'editor_history', '2026-11-20T00:00:00+00:00', ?)",
+                (uuid.uuid4().hex, json.dumps({
+                    'sql': ("SET PERSIST authentication_ldap_sasl_bind_root_pwd = '%s'"
+                            % PW34_LDAP_SASL),
+                    'at': 'x', 'connection': {}})))
+            saved_id = uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO records VALUES (?, 'saved_query', '2026-11-20T00:00:00+00:00', ?)",
+                (saved_id, json.dumps({
+                    'schema_version': 'saved-query-1.0',
+                    'name': "ALTER USER 'n' IDENTIFIED BY '%s'" % PW34_SAVED_NAME,
+                    'folder': '',
+                    'sql': "ALTER USER 'q' IDENTIFIED BY '%s'" % PW34_SAVED_SQL,
+                    'note': "ALTER USER 'o' IDENTIFIED BY '%s'" % PW34_SAVED_NOTE,
+                    'database': None})))
+            ids['saved_query'] = saved_id
+            snapshot = {
+                'schema_version': 'parameter-snapshot-1.0',
+                'server': {'host': 'db.local', 'port': 3306, 'engine': 'mysql'},
+                'captured_at': '2026-11-20T00:00:00+00:00', 'label': '', 'complete': True,
+                'notes': [],
+                'items': [{'name': 'authentication_ldap_simple_bind_root_pwd',
+                           'value': PW34_LDAP_SIMPLE, 'default': PW34_LDAP_SIMPLE}],
+            }
+            snapshot_id = uuid.uuid4().hex
+            conn.execute(
+                'INSERT INTO parameter_snapshots VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (snapshot_id, '2026-11-20T00:00:00+00:00', 'db.local:3306', 1, '',
+                 json.dumps({'server': snapshot['server'],
+                             'captured_at': snapshot['captured_at'],
+                             'complete': True, 'count': 1}),
+                 zlib.compress(json.dumps(snapshot).encode('utf-8'))))
+            ids['snapshot'] = snapshot_id
+            # A done marker as 3.6.0 left it: version 3, no saved_ source keys.
+            state = {
+                'inventory': workspace_store._secret_inventory_hash(),
+                'version': 3, 'phase': 'done', 'done': True,
+                'scrubbed_rowid': conn.execute(
+                    'SELECT COALESCE(MAX(rowid), 0) FROM audit').fetchone()[0],
+                'history_scrubbed_rowid': conn.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM records WHERE kind = 'editor_history'"
+                ).fetchone()[0],
+                'snapshots_scrubbed_rowid': conn.execute(
+                    'SELECT COALESCE(MAX(rowid), 0) FROM parameter_snapshots').fetchone()[0],
+            }
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                         (workspace_store._AUDIT_REDACTION_SETTING,
+                          json.dumps(state, sort_keys=True)))
+            conn.commit()
+        return ids
+
+    def _assert_pw34_secrets_gone(self, store, ids):
+        records = store.audit_records()
+        self.assertTrue(records)
+        encoded = json.dumps(records, ensure_ascii=False)
+        for secret in PW34_SECRETS:
+            self.assertNotIn(secret, encoded)
+        for fmt in ('csv', 'json'):
+            export = dbops.audit_export(store, fmt=fmt)['content']
+            for secret in PW34_SECRETS:
+                self.assertNotIn(secret, export, fmt)
+        by_id = {row['id']: row for row in records}
+        self.assertEqual(by_id[ids['alter_error']]['message'],
+                         'ERROR 1064 (42000): ' + dbops.CREDENTIAL_MESSAGE_OMITTED)
+
+        history = store.history_list()
+        self.assertTrue(history)
+        for secret in PW34_SECRETS:
+            self.assertNotIn(secret, json.dumps(history, ensure_ascii=False))
+
+        saved = store.saved_query_list()
+        self.assertTrue(saved)
+        for secret in PW34_SECRETS:
+            self.assertNotIn(secret, json.dumps(saved, ensure_ascii=False))
+
+        snapshot = store.parameter_snapshot_get(ids['snapshot'])
+        self.assertIsNotNone(snapshot)
+        encoded_snapshot = json.dumps(snapshot, ensure_ascii=False)
+        for secret in PW34_SECRETS:
+            self.assertNotIn(secret, encoded_snapshot)
+        item = snapshot['snapshot']['items'][0]
+        self.assertEqual(item['name'], 'authentication_ldap_simple_bind_root_pwd')
+        self.assertEqual(item['value'], '[redacted]')
+        self.assertEqual(item['default'], '[redacted]')
+        self.assertTrue(item['redacted'])
+
+        # At rest too, not only through the read path's validation.
+        with contextlib.closing(sqlite3.connect(str(store.path))) as conn:
+            stored_message = conn.execute('SELECT message FROM audit WHERE id = ?',
+                                          (ids['alter_error'],)).fetchone()[0]
+            self.assertEqual(stored_message,
+                             'ERROR 1064 (42000): ' + dbops.CREDENTIAL_MESSAGE_OMITTED)
+            raw_payload = conn.execute('SELECT payload FROM parameter_snapshots WHERE id = ?',
+                                       (ids['snapshot'],)).fetchone()[0]
+        stored_snapshot = json.loads(zlib.decompress(raw_payload).decode('utf-8'))
+        self.assertEqual(stored_snapshot['items'][0]['value'], '[redacted]')
+        self.assertEqual(stored_snapshot['items'][0]['default'], '[redacted]')
+
+    def _assert_pw34_secrets_off_disk(self, path, wal):
+        with contextlib.closing(sqlite3.connect(str(path))) as check_conn:
+            if wal:
+                check_conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        db_bytes = path.read_bytes()
+        for secret in PW34_SECRETS:
+            self.assertNotIn(secret.encode('utf-8'), db_bytes)
+        wal_path = Path(str(path) + '-wal')
+        if wal_path.exists():
+            wal_bytes = wal_path.read_bytes()
+            for secret in PW34_SECRETS:
+                self.assertNotIn(secret.encode('utf-8'), wal_bytes)
+
+    def test_ldap_bind_root_passwords_are_sensitive(self):
+        for name in ('authentication_ldap_simple_bind_root_pwd',
+                     'authentication_ldap_sasl_bind_root_pwd'):
+            self.assertIn(name, dbops._SECRET_VARIABLES)
+            self.assertTrue(dbops.sensitive(name), name)
+
+    def test_version3_stored_copies_of_all_kinds_are_scrubbed(self):
+        for wal in (False, True):
+            with self.subTest(wal=wal):
+                sub_path = Path(self.temp.name) / ('pw34_%s' % wal) / 'workspace.sqlite3'
+                self.path = sub_path
+                ids = self._seed_pw34_legacy_db(wal=wal)
+
+                holder = None
+                if wal:
+                    # Keep a second connection open so -wal and -shm stay present.
+                    holder = sqlite3.connect(str(sub_path))
+                    self.addCleanup(holder.close)
+                    holder.execute('PRAGMA journal_mode = WAL')
+                    holder.execute('PRAGMA wal_autocheckpoint = 0')
+                raw = sub_path.read_bytes()
+                wal_path = Path(str(sub_path) + '-wal')
+                if wal_path.exists():
+                    raw += wal_path.read_bytes()
+                for secret in PW34_SECRETS:
+                    self.assertIn(secret.encode('utf-8'), raw, secret)
+
+                store = WorkspaceStore(sub_path)
+                self._assert_pw34_secrets_gone(store, ids)
+                marker = self._scrub_marker()
+                self.assertEqual(marker['version'], workspace_store._AUDIT_SCRUB_VERSION)
+                self.assertEqual(marker['version'], 4)
+                self.assertTrue(marker['done'])
+                self.assertEqual(marker['phase'], 'done')
+                self.assertIn('saved_scrubbed_rowid', marker)
+
+                if holder is not None:
+                    holder.close()
+                self._assert_pw34_secrets_off_disk(sub_path, wal)
+
+    def test_version4_done_store_is_not_rescanned(self):
+        self._seed_pw34_legacy_db()
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        marker = self._scrub_marker()
+        self.assertEqual(marker['version'], 4)
+        self.assertTrue(marker['done'])
+
+        with mock.patch.object(workspace_store, '_scrub_audit_row',
+                               wraps=workspace_store._scrub_audit_row) as scrub_row, \
+                mock.patch.object(workspace_store, '_scrub_saved_query_row',
+                                  wraps=workspace_store._scrub_saved_query_row) as scrub_saved:
+            store._connect().close()
+        self.assertEqual(scrub_row.call_count, 0)
+        self.assertEqual(scrub_saved.call_count, 0)
+        self.assertEqual(self._scrub_marker(), marker)
+
+    def test_saved_query_delete_resets_saved_scrub_source(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        key = store.saved_query_save(
+            {'schema_version': 'saved-query-1.0', 'name': 'q', 'folder': '',
+             'sql': 'SELECT 1', 'note': '', 'database': None}, 100, 4 << 20)
+        store._connect().close()
+        marker = self._scrub_marker()
+        self.assertTrue(marker['done'])
+        self.assertGreater(marker['saved_scrubbed_rowid'], 0)
+        store.saved_query_delete(key)
+        marker = self._scrub_marker()
+        self.assertEqual(marker['saved_scrubbed_rowid'], 0)
 
     def _assert_no_marker_in_reads(self, store):
         records = store.audit_records()

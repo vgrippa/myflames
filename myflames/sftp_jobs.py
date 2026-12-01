@@ -19,7 +19,7 @@ import stat
 import threading
 import time
 
-from . import dbops
+from . import dbops, secret_store
 from .sftp import SftpCancelled, SftpError, remote_path
 
 TERMINAL = ('finished', 'failed', 'cancelled')
@@ -97,9 +97,15 @@ def _resolved(path, leaf=True):
     is kept as given: a selected link is skipped, never followed.
     """
     path = _local_path(path)
+    if not (os.name == 'posix' and hasattr(os, 'O_NOFOLLOW')):
+        # The same refusal _LocalDirectory gives, before any path work.
+        raise ValueError('Safe local file transfer is unavailable on this platform.')
     if not leaf:
-        return _trusted_realpath(path)
-    return os.path.join(_trusted_realpath(os.path.dirname(path)), os.path.basename(path))
+        resolved = _trusted_realpath(path)
+    else:
+        resolved = os.path.join(_trusted_realpath(os.path.dirname(path)), os.path.basename(path))
+    secret_store.check_public_path(resolved)
+    return resolved
 
 
 def _target_name(name):
@@ -407,6 +413,14 @@ class SftpJobManager(object):
             job.public['bytes_total'] += size
             return item
 
+    def _directory(self, job, target):
+        # Folders count toward the same limit as files: a folder-only remote
+        # tree must not scan or create without bound.
+        with self._lock:
+            if len(job.directories) >= MAX_ITEMS:
+                raise _ScanLimit('This transfer has more than 10000 files. Transfer fewer files at a time.')
+            job.directories.append(target)
+
     def _scan_error(self, job, session, source, target, exc, nonfile=False):
         if isinstance(exc, (SftpCancelled, _ScanLimit)) or self._session_failure(session, exc):
             raise exc
@@ -430,7 +444,7 @@ class SftpJobManager(object):
                 self._depth(job, depth)
                 fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
                 try:
-                    job.directories.append(target)
+                    self._directory(job, target)
                     for child in sorted(os.listdir(fd)):
                         self._scan_local(job, session, fd, child, os.path.join(source, child),
                                          posixpath.join(target, child), depth + 1)
@@ -461,7 +475,7 @@ class SftpJobManager(object):
             if mode is not None and stat.S_ISDIR(mode):
                 is_directory = True
                 self._depth(job, depth)
-                job.directories.append(target)
+                self._directory(job, target)
                 for entry in session.listdir(source):
                     self._check_cancel(job)
                     name = entry.get('name')

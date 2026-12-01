@@ -9,6 +9,7 @@
 //   PV_SHOTS=DIR node test/parameter-versions.mjs   also saves screenshots
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -20,9 +21,24 @@ const workspace = fileURLToPath(new URL("../", import.meta.url));
 const root = path.resolve(workspace, "../..");
 const source = name => JSON.stringify(path.join(workspace, "src", name));
 const mock = buildMock(await fs.readFile(path.join(root, "myflames/mysql_sysvars.py"), "utf8"));
-const temporary = await fs.mkdtemp(path.join(workspace, ".parameter-versions-test-"));
+const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "myflames-parameter-versions-"));
 const shots = process.env.PV_SHOTS ? path.resolve(process.env.PV_SHOTS) : null;
 let browser, activePage;
+// Nothing about this folder requires a location inside apps/workspace: the
+// replies file is passed to Python by absolute path, and Chromium's profile
+// and HOME work anywhere. Remove it on every exit path, including signals.
+let cleaned = false;
+async function cleanup() {
+  if (cleaned) return;
+  cleaned = true;
+  await browser?.close().catch(() => {});
+  await fs.rm(temporary, { recursive: true, force: true });
+}
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    void cleanup().finally(() => process.exit(signal === "SIGINT" ? 130 : 143));
+  });
+}
 
 /** The replies the browser gets, also checked against the contracts' schemas once CORE has written them. */
 function validateContracts() {
@@ -479,6 +495,5 @@ try {
   if (shots && activePage) await activePage.screenshot({ path: path.join(shots, "suite-failure.png") }).catch(() => {});
   throw error;
 } finally {
-  await browser?.close();
-  await fs.rm(temporary, { recursive: true, force: true });
+  await cleanup();
 }

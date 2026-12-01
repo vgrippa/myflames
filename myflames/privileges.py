@@ -1318,7 +1318,7 @@ def read_privileges(conn):
                 # An expired account may connect (sandbox mode) but run only SET
                 # PASSWORD (MariaDB) or ALTER USER USER() (MySQL).
                 message = ('ERROR %d: The password of this account has expired, so it can only set a '
-                           'new one: myflames accounts password ACCOUNT.' % code)
+                           'new one: Set password in the Accounts view.' % code)
                 if conn.problem:
                     # The prefix may itself be denied in password sandbox
                     # mode. Keep the refusal sticky and the cause actionable.

@@ -1,8 +1,8 @@
 # Visual Explain reference
 
 Diagram and Workbench now share one renderer: **Visual Explain**, implemented in
-`myflames/output_workbench.py` and `myflames/workbench.js`. `--type diagram` and
-`output_diagram.render_diagram` remain compatibility aliases. See the
+`myflames/output_workbench.py` and `myflames/workbench.js`.
+`output_diagram.render_diagram` remains a compatibility alias. See the
 [Visual Explain guide](WORKBENCH_VIEW.md) for the current layout, large Venn join
 symbols, operator palette, and smooth zoom controls.
 
@@ -10,8 +10,8 @@ The original diagram used the classic Workbench diamond layout documented in
 `mysql-workbench/docs/VISUAL_EXPLAIN_PLAN_CONTEXT.md`. The shared renderer uses
 Workbench 26.7's downward flow and preserves every canonical operator and edge.
 Colors identify operations, arrow width represents estimated rows, and measured
-time remains a separate value. Historical generated demos may show the older
-layout until regenerated.
+time remains a separate value. Diagrams generated before this change may show
+the older layout until regenerated.
 
 ## Output format: SVG for interactive diagrams
 

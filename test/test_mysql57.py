@@ -7,13 +7,8 @@ test/fixtures). MariaDB is not part of these tests: every branch here is
 gated on a MySQL version before 8.0 (or 8.0.16 / 8.0.18), and the MariaDB
 answers are covered by test_privileges, test_accounts and test_live.
 """
-import argparse
-import ast
-import io
 import json
-import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import _accounts_replay as replay  # noqa: E402
 
 from myflames import accounts as a, live, privileges as p  # noqa: E402
-from myflames.connector import ConnectorError, MySQLConnection  # noqa: E402
+from myflames.connector import ConnectorError  # noqa: E402
 from myflames.parser import flatten_nodes, parse_explain  # noqa: E402
 
 SERVER = 'mysql-5.7'
@@ -311,79 +306,6 @@ class Analyze57(unittest.TestCase):
         self.assertEqual(job.state, 'failed')
         self.assertEqual(job.error, live.analyze_unsupported('5.7.44-log'))
 
-    def test_connector_sends_nothing(self):
-        conn = MySQLConnection('127.0.0.1', 3306, 'root', 'pw')
-        with mock.patch.object(conn, 'server_version', return_value='5.7.44-log'), \
-                mock.patch.object(conn, 'is_mariadb', return_value=False), \
-                mock.patch.object(conn, 'run') as run:
-            with self.assertRaisesRegex(ConnectorError, 'nothing was sent'):
-                conn.explain_analyze('SELECT 1')
-        run.assert_not_called()
-
-
-CLI_HAS_GATE = 'analyze_unsupported' in (Path(__file__).parent.parent / 'myflames' / 'cli.py').read_text(
-    encoding='utf-8')
-
-
-@unittest.skipUnless(CLI_HAS_GATE, 'cli._run_live_explain gets the MySQL 5.7 gate when the coordinator applies the '
-                                   'cli.py change described in docs/_lane_notes/MY57B.md; this test runs from then on.')
-class LiveRender57(unittest.TestCase):
-    """The default command with live flags (cli._run_live_explain)."""
-
-    def run_with(self, version):
-        from myflames import cli
-        sent = []
-
-        class FakeConn(object):
-            def __init__(self, **options):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def is_mariadb(self):
-                return False
-
-            def server_version(self):
-                return version
-
-            def run_stdin(self, sql, extra_flags=None, timeout=None):
-                sent.append(sql)
-                return '{}'
-
-        args = argparse.Namespace(execute='SELECT 1', password=None, database=None, no_collect_schema=True,
-                                  no_collect_stats=True, no_collect_variables=True)
-        err = io.StringIO()
-        with mock.patch('myflames.connector.MySQLConnection', FakeConn), \
-                mock.patch('myflames.workspace_cli._resolve_connection', return_value={'password': None}), \
-                mock.patch('myflames.workspace_cli._connection_options', return_value={}), \
-                mock.patch('sys.stderr', err):
-            try:
-                cli._run_live_explain(args)
-                code = 0
-            except SystemExit as exc:
-                code = exc.code
-        return code, err.getvalue(), sent
-
-    def test_57_is_refused_before_sending(self):
-        code, err, sent = self.run_with('5.7.44-log')
-        self.assertEqual((code, sent), (2, []))
-        self.assertIn('nothing was sent', err)
-
-    def test_json_format_version_only_from_83(self):
-        for version in ('8.0.46', '8.2.0'):
-            with self.subTest(version=version):
-                code, _err, sent = self.run_with(version)
-                self.assertEqual((code, len(sent)), (2, 0), 'refused before sending')
-        for version in ('8.3.0', '8.4.11'):
-            with self.subTest(version=version):
-                code, _err, sent = self.run_with(version)
-                self.assertEqual((code, len(sent)), (0, 1))
-                self.assertIn('explain_json_format_version', sent[0])
-
 
 class EditorTransactionProbe57(unittest.TestCase):
     """PS_CURRENT_THREAD_ID() is MySQL 8.0.16+; 5.7 finds its thread by connection id."""
@@ -455,14 +377,6 @@ class Plans57(unittest.TestCase):
                     self.assertEqual(labels, expected)
 
 
-class Syntax(unittest.TestCase):
-    def test_python37_syntax(self):
-        root = Path(__file__).parent.parent / 'myflames'
-        for name in ('privileges.py', 'accounts.py', 'live.py', 'connector.py', 'editor_session.py',
-                     'alter_algorithm.py', 'csv_import_api.py'):
-            # feature_version needs Python 3.8; on 3.7 the parse itself checks it.
-            ast.parse((root / name).read_text(encoding='utf-8'),
-                      **({'feature_version': (3, 7)} if sys.version_info >= (3, 8) else {}))
 
 
 if __name__ == '__main__':

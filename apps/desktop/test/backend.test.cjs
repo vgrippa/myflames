@@ -314,6 +314,34 @@ test('Windows shutdown invokes only the owned process tree once', async () => {
   await Promise.all([backend.stop(), backend.stop()]);
   assert.deepEqual(killed, [12345]); assert.equal(f.calls[0][2].detached, false);
 });
+test('Windows tree kill runs taskkill from System32 by absolute path, never by bare name', async () => {
+  const { windowsTaskkillPath } = require('../backend.cjs');
+  // The launch environment supplies SystemRoot; its name compares without case.
+  assert.equal(windowsTaskkillPath({ SystemRoot: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.equal(windowsTaskkillPath({ SYSTEMROOT: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.equal(windowsTaskkillPath({ systemroot: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  if (!process.env.SystemRoot && !process.env.SYSTEMROOT) {
+    // Unset (or empty) falls back to the standard system folder.
+    assert.equal(windowsTaskkillPath({}), 'C:\\Windows\\System32\\taskkill.exe');
+    assert.equal(windowsTaskkillPath({ SystemRoot: '' }), 'C:\\Windows\\System32\\taskkill.exe');
+  }
+  // The default killTree (no injected one) spawns that absolute path.
+  const f = fixture();
+  const helper = new EventEmitter();
+  helper.kill = () => {};
+  const calls = [];
+  const spawn = (...args) => { calls.push(args); return calls.length === 1 ? f.child : helper; };
+  f.child.kill = () => { setImmediate(() => f.child.emit('exit', 0)); return true; };
+  const ready = startBackend({ ...settings, env: { SystemRoot: 'D:\\WinNT' } }, { platform: 'win32', spawn });
+  f.child.stderr.write('myflames UI: ' + url + '\n');
+  const backend = await ready;
+  const stopping = backend.stop();
+  setImmediate(() => helper.emit('exit', 0));
+  await stopping;
+  assert.equal(calls[1][0], 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.deepEqual(calls[1][1], ['/PID', '12345', '/T', '/F']);
+  assert.equal(calls[1][2].windowsHide, true);
+});
 test('data paths reject symlinks into the protected CLI store', () => {
   const fs = require('node:fs'), os = require('node:os');
   const { dataPath } = require('../backend.cjs');
@@ -353,6 +381,62 @@ test('actual backend HOME and store cannot escape through nested symlinks', () =
     fs.symlinkSync(path.join(directory, '.myflames'), path.join(data, 'backend-home', '.myflames'), 'junction');
     assert.throws(() => isolatedBackendHome(canonical, directory), /separate|isolated/);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('a data folder Windows creates elsewhere (a Microsoft Store copy) is used by its real path', () => {
+  // In an MSIX package a new folder under %APPDATA% is created in the
+  // package's LocalCache. The injected mkdir does the same through a link, so
+  // the path asked for and the folder's real path differ, as on Windows.
+  const fs = require('node:fs'), os = require('node:os');
+  const { dataPath, isolatedBackendHome, createDataFolder } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-msix-'));
+  try {
+    fs.mkdirSync(path.join(directory, 'Roaming'));
+    const asked = path.join(directory, 'Roaming', 'myflames-desktop');
+    const cache = path.join(directory, 'Packages', 'Example_abc', 'LocalCache', 'Roaming', 'myflames-desktop');
+    const redirecting = { mkdirSync: (target, options) => {
+      fs.mkdirSync(cache, options);
+      if (!fs.existsSync(target)) fs.symlinkSync(cache, target, 'junction');
+    } };
+    // Before the fix: the path asked for, resolved before the folder existed.
+    const before = dataPath(asked, directory);
+    redirecting.mkdirSync(before, { recursive: true, mode: 0o700 });
+    assert.throws(() => isolatedBackendHome(before, directory), /isolated application directory/);
+    fs.unlinkSync(asked); fs.rmSync(path.join(directory, 'Packages'), { recursive: true, force: true });
+    // createDataFolder returns the real folder, and the isolation check passes from it.
+    const data = createDataFolder(asked, directory, redirecting);
+    assert.equal(data, fs.realpathSync.native(cache));
+    const home = isolatedBackendHome(data, directory);
+    assert.equal(path.dirname(home), data);
+    // Without redirection it is the folder asked for, created private.
+    const plain = createDataFolder(path.join(directory, 'plain'), directory);
+    assert.equal(plain, fs.realpathSync.native(path.join(directory, 'plain')));
+    if (process.platform !== 'win32') assert.equal(fs.statSync(plain).mode & 0o777, 0o700);
+    // The command-line workspace stays refused.
+    assert.throws(() => createDataFolder(path.join(directory, '.myflames'), directory), /separate from the command-line workspace/);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('createDataFolder refuses a folder that turns out to be the command-line workspace', () => {
+  // The second check runs on the folder's real path: a link swapped in at
+  // creation that points into ~/.myflames is refused, directly or nested.
+  const fs = require('node:fs'), os = require('node:os');
+  const { createDataFolder } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-swap-'));
+  try {
+    fs.mkdirSync(path.join(directory, '.myflames', 'inner'), { recursive: true });
+    fs.mkdirSync(path.join(directory, 'Roaming'));
+    for (const target of [path.join(directory, '.myflames'), path.join(directory, '.myflames', 'inner')]) {
+      const asked = path.join(directory, 'Roaming', 'myflames-desktop');
+      const swapping = { mkdirSync: () => { fs.symlinkSync(target, asked, 'junction'); } };
+      assert.throws(() => createDataFolder(asked, directory, swapping), /separate from the command-line workspace/);
+      fs.unlinkSync(asked);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('main.cjs creates both data folders through createDataFolder', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+  assert.match(source, /const dataDirectory = createDataFolder\(/);
+  assert.match(source, /const machineDirectory = createDataFolder\(/);
+  assert.doesNotMatch(source, /fs\.mkdirSync\((dataDirectory|machineDirectory),/);
 });
 function runtimeFile() {
   const fs = require('node:fs'), os = require('node:os');
@@ -665,4 +749,88 @@ test('optional tools storage errors and foreign ownership never throw at startup
     assert.equal(prepare('/data'), path.join('/data', 'tools'), cause);
     assert.deepEqual(calls, cause === 'mkdir' ? ['mkdir'] : cause === 'chmod' ? ['chmod'] : [], cause);
   }
+});
+// The backend's client option files (myflames connector.py) live under
+// tempfile.gettempdir(): every launch gets a private TEMP/TMP/TMPDIR folder,
+// removed when the backend exits (security audit PW1).
+test('the backend gets a private per-launch temp folder, removed when it exits', async () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const tempDirectory = launchTempDirectory(root);
+    fs.writeFileSync(path.join(tempDirectory, 'myflames-left.cnf'), 'password="secret"');
+    const f = fixture();
+    const ready = startBackend({ ...settings, env: { TEMP: '/shared', TMP: '/shared', TMPDIR: '/shared' }, tempDirectory }, f.dependencies);
+    f.child.stderr.write('myflames UI: ' + url + '\n');
+    const backend = await ready;
+    assert.equal(f.calls[0][2].env.TEMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMPDIR, tempDirectory);
+    assert.ok(fs.existsSync(tempDirectory));
+    await backend.stop();
+    assert.equal(fs.existsSync(tempDirectory), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('Windows shutdown also passes and removes the per-launch temp folder', async () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const tempDirectory = launchTempDirectory(root);
+    const f = fixture();
+    const ready = startBackend({ ...settings, env: {}, tempDirectory },
+      { ...f.dependencies, platform: 'win32', killTree: async () => { f.child.emit('exit', 0); } });
+    f.child.stderr.write('myflames UI: ' + url + '\n');
+    const backend = await ready;
+    assert.equal(f.calls[0][2].env.TEMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMPDIR, tempDirectory);
+    await backend.stop();
+    assert.equal(fs.existsSync(tempDirectory), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('password option files left in the system temp folder by 3.6.0 are removed at start', () => {
+  const os = require('node:os');
+  const { sweepLegacyOptionFiles } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-legacy-'));
+  try {
+    const stale = path.join(directory, 'myflames-k3j_9x2a.cnf');
+    fs.writeFileSync(stale, 'password="secret"');
+    const other = path.join(directory, 'other-app.cnf');
+    fs.writeFileSync(other, 'keep');
+    const folder = path.join(directory, 'myflames-folder.cnf');
+    fs.mkdirSync(folder);
+    const target = path.join(directory, 'target.txt');
+    fs.writeFileSync(target, 'keep');
+    const link = path.join(directory, 'myflames-link.cnf');
+    let linked = true;
+    try { fs.symlinkSync(target, link); } catch { linked = false; }
+    sweepLegacyOptionFiles(directory);
+    assert.equal(fs.existsSync(stale), false);
+    assert.ok(fs.existsSync(other));
+    assert.ok(fs.existsSync(folder));
+    assert.ok(fs.existsSync(target));
+    if (linked) assert.ok(fs.lstatSync(link).isSymbolicLink());
+    sweepLegacyOptionFiles(path.join(directory, 'missing'));
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a stale per-launch temp folder from an earlier launch is removed at start', () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const stale = path.join(directory, 'runtime', 'temp-12345678-1234-1234-1234-123456789abc');
+    fs.mkdirSync(stale, { recursive: true });
+    fs.writeFileSync(path.join(stale, 'myflames-left.cnf'), 'password="secret"');
+    fs.writeFileSync(path.join(directory, 'runtime', 'keep.txt'), 'other');
+    const fresh = launchTempDirectory(directory);
+    assert.equal(fs.existsSync(stale), false);
+    assert.ok(fs.existsSync(path.join(directory, 'runtime', 'keep.txt')));
+    assert.match(path.basename(fresh), /^temp-/);
+    // Windows has no POSIX modes (the folder inherits its parent's ACL).
+    if (process.platform !== 'win32') assert.equal(fs.statSync(fresh).mode & 0o777, 0o700);
+    assert.notEqual(fresh, stale);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

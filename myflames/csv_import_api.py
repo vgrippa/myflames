@@ -66,7 +66,7 @@ import threading
 import time
 
 from . import csv_import as ci
-from . import dbops, editor_session as ed, privileges
+from . import dbops, editor_session as ed, file_picker, privileges
 from .connector import ClientMissingError, ConnectorError
 from .connection_groups import ProfileReadError
 from .live import connection_options
@@ -209,7 +209,7 @@ class CsvImports(object):
         info = os.stat(path)
         entry = {"file_id": secrets.token_urlsafe(18), "path": path, "name": os.path.basename(path),
                  "size": info.st_size, "mtime_ns": info.st_mtime_ns, "modified": _iso(info.st_mtime),
-                 "added": time.monotonic()}
+                 "added": time.monotonic(), "identity": (info.st_dev, info.st_ino)}
         with self.lock:
             self._prune()
             while len(self.files) >= FILE_LIMIT:
@@ -738,12 +738,12 @@ def converted_rows(records, fmt, mapped, columns_count):
         yield line, (None if problems else items), problems
 
 
-def _width(path, fmt):
+def _width(entry, fmt):
     """The number of CSV columns: the header row's, or (no header, or one that
     cannot be read) the first readable data record's; None when the file
     cannot be read that far (the row check reports where)."""
     header = {}
-    with open(path, "rb") as raw:
+    with file_picker.open_registered_file(entry["path"], entry["identity"]) as raw:
         try:
             for _line, fields in ci.split_header(ci.Records(raw, fmt), fmt, header):
                 if header.get("fields"):
@@ -760,10 +760,10 @@ def _width(path, fmt):
 
 def inspect(entry, fmt_value=None):
     path = entry["path"]
-    info = os.stat(path)
     notes, problems = [], []
     problems_total = 0
-    with open(path, "rb") as raw:
+    with file_picker.open_registered_file(path, entry["identity"]) as raw:
+        info = os.fstat(raw.fileno())
         sample = raw.read(ci.DETECT_BYTES)
         detected, detect_notes = ci.detect(sample, len(sample) >= info.st_size)
         notes.extend(detect_notes)
@@ -1030,7 +1030,7 @@ def _plan(payload, workspace, fill_password, imports, options, identity, safety,
             warnings.append("explicit_defaults_for_timestamp is OFF, so the server gives the first TIMESTAMP NOT NULL "
                             "column DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP (and later ones a zero "
                             "default): the created table differs from the CREATE TABLE shown here.")
-    width = _width(entry["path"], fmt)
+    width = _width(entry, fmt)
     mapped, mapping_blockers = _mapping(target, meta, width)
     blockers.extend(mapping_blockers)
     ts_max = timestamp_max_year(engine, version)
@@ -1297,7 +1297,6 @@ def _size_caveats(variables, table_engine, rows, data_bytes):
 def _check_rows(entry, fmt, mapped, width, target, method, transaction, on_error, backslash, packet, budget, progress):
     """Read every row as apply will send it: counts, problems, statements."""
     digest = hashlib.sha256()
-    info = os.stat(entry["path"])
     rows = {"total": 0, "valid": 0, "invalid": 0, "skipped": 0}
     problems, problems_total = [], 0
     every = transaction["every"] if transaction["mode"] == "every" else None
@@ -1308,7 +1307,8 @@ def _check_rows(entry, fmt, mapped, width, target, method, transaction, on_error
     header = {}
     load_rows, load_bytes = 0, 0
     progress.set(phase="checking", rows_checked=0)
-    with open(entry["path"], "rb") as raw:
+    with file_picker.open_registered_file(entry["path"], entry["identity"]) as raw:
+        info = os.fstat(raw.fileno())
         records = ci.Records(raw, fmt, digest)
         try:
             for line, items, row_problems in converted_rows(ci.split_header(records, fmt, header), fmt, mapped,
@@ -1545,7 +1545,10 @@ class _Import(object):
                          % entry["name"], "file_changed")
         digest = hashlib.sha256()
         try:
-            self.raw = open(entry["path"], "rb")
+            self.raw = file_picker.open_registered_file(entry["path"], entry["identity"])
+        except ValueError as exc:
+            self._refuse("%s Nothing was sent." % exc, "file_changed")
+        try:
             while True:
                 if self.progress.stop.is_set():
                     self._refuse("Stopped before anything was sent.", "stopped")

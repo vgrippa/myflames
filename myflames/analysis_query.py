@@ -44,7 +44,7 @@ def _scan(query):
     return masked, words
 
 
-def prepare(query):
+def prepare(query, engine=None, server_version=None):
     """Return SELECT, conversion warning, or a refusal, without connecting."""
     result = {'sql': '', 'converted': False, 'warning': '', 'problem': ''}
     if not isinstance(query, str) or not query.strip() or len(query) > 200000:
@@ -108,7 +108,7 @@ def prepare(query):
             raise ValueError('This statement cannot be safely converted. Write a read-only SELECT explicitly; analysis is blocked.')
         if UNSAFE_SELECT_FUNCTION.search(TOKEN.sub(_function_token, sql)):
             raise ValueError("State-changing or waiting functions cannot be analyzed.")
-        problem = capture_problem(sql)
+        problem = capture_problem(sql, engine=engine, server_version=server_version)
         if problem:
             raise ValueError(problem)
         converted = verb not in ('SELECT', 'WITH')

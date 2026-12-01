@@ -114,6 +114,20 @@ function isWorkspaceSender(event, contents, origin) {
     sameOrigin(event.senderFrame.url, origin);
 }
 
+// Unlink only the names the updater writes: the record, staged release files
+// and partial downloads. Anything else in the folder stays.
+function removeOwnedFiles(folder) {
+  let names;
+  try { names = fs.readdirSync(folder); } catch { return 0; }
+  let removed = 0;
+  for (const name of names) {
+    if (name !== MANIFEST && !FILE_NAME.test(name) && !PART_NAME.test(name)) continue;
+    const file = path.join(folder, name);
+    try { if (!fs.lstatSync(file).isDirectory()) { fs.unlinkSync(file); removed += 1; } } catch { /* already gone */ }
+  }
+  return removed;
+}
+
 // Remove a staged update that is no longer newer (it was installed, or a newer
 // version was installed by hand) or whose record cannot be read. Only the
 // names the updater writes are removed, and never in a folder that fails
@@ -123,28 +137,70 @@ function removeStale(folder, currentVersion, platform = process.platform) {
   let record = null;
   try { record = readManifest(folder, platform); } catch { /* unreadable: remove below */ }
   if (record && isNewer(record.version, currentVersion)) return false;
-  let names;
-  try { names = fs.readdirSync(folder); } catch { return false; }
-  let removed = 0;
-  for (const name of names) {
-    if (name !== MANIFEST && !FILE_NAME.test(name) && !PART_NAME.test(name)) continue;
-    const file = path.join(folder, name);
-    try { if (!fs.lstatSync(file).isDirectory()) { fs.unlinkSync(file); removed += 1; } } catch { /* already gone */ }
-  }
-  return removed > 0;
+  return removeOwnedFiles(folder) > 0;
+}
+
+// Remove everything the updater owns from a folder it no longer uses: the
+// roaming updates folder of Windows installs from before the move to the
+// machine-local folder (security audit SA2-4). The files are only unlinked,
+// never read or run, and a folder that fails checkFolder is left alone.
+function purgeLegacy(folder, platform = process.platform) {
+  try { if (!checkFolder(folder, platform)) return false; } catch { return false; }
+  return removeOwnedFiles(folder) > 0;
+}
+
+// Where the folders the app executes files from live (updates and tools, and
+// the runtime folder on POSIX). On Windows the default data folder is the
+// roaming AppData, which can be a redirected share another principal can
+// write to, and its owner cannot be checked here; with the default root these
+// folders move to the machine-local folder instead (security audit SA2-4).
+// A custom MYFLAMES_DESKTOP_DATA root keeps them under itself, where in-place
+// updates are refused on Windows (unsupportedReason). macOS and Linux keep
+// the one root, covered by the owner and mode checks.
+// The machine-local folder the app may execute files from, or null: only a
+// drive-absolute path (X:\...) without '..' segments. A UNC share, a
+// drive-relative or rooted path and an empty value are refused (release
+// security gate F2), so the roaming root stays and in-place updates are off.
+function trustedLocalAppData(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z]:[\\/]/.test(value)) return null;
+  if (value.split(/[\\/]+/).some((part) => part === '..')) return null;
+  return value;
+}
+
+// Whether the machine-local folder, as resolved after it was created, is
+// local on Windows: a folder of its own (not the roaming fallback) whose real
+// path is drive-absolute. A junction to a UNC share resolves to \\server\...
+// and fails, so in-place updates stay off. macOS and Linux keep one root.
+function machineFolderLocal({ platform, machineDirectory, dataDirectory }) {
+  if (platform !== 'win32') return true;
+  return machineDirectory !== dataDirectory && !!trustedLocalAppData(machineDirectory);
+}
+
+function machineDataRoot({ platform, dataDirectory, localAppData, folder, customDataFolder = false }) {
+  const local = trustedLocalAppData(localAppData);
+  if (platform === 'win32' && !customDataFolder && local) return path.join(local, folder);
+  return dataDirectory;
 }
 
 // Why this copy cannot update itself in place, or null when it can. On
 // Windows a data folder chosen with MYFLAMES_DESKTOP_DATA may be shared with
 // other users, and its owner cannot be checked here: no silent installs then.
-function unsupportedReason({ platform, packaged, inApplications, bundleWritable, customDataFolder = false }) {
+// A copy installed from the Microsoft Store (Electron's process.windowsStore)
+// is updated by the Store; the GitHub installer would add a second copy.
+function unsupportedReason({ platform, packaged, inApplications, bundleWritable, customDataFolder = false,
+  machineLocal = true, windowsStore = false }) {
   if (!packaged) return 'Development builds do not update in place.';
   if (platform === 'darwin') {
     if (!inApplications) return 'Move myflames to the Applications folder to update it in place.';
     if (!bundleWritable) return 'myflames cannot replace itself in this folder.';
     return null;
   }
-  if (platform === 'win32') return customDataFolder ? 'myflames does not update in place when MYFLAMES_DESKTOP_DATA chooses its data folder.' : null;
+  if (platform === 'win32') {
+    if (windowsStore === true) return 'The Microsoft Store installs updates for this copy of myflames.';
+    if (customDataFolder) return 'myflames does not update in place when MYFLAMES_DESKTOP_DATA chooses its data folder.';
+    if (!machineLocal) return 'myflames does not update in place without a local %LOCALAPPDATA% folder.';
+    return null;
+  }
   return 'This system does not update in place.';
 }
 
@@ -242,5 +298,5 @@ function launchWindowsInstaller(file, relaunch, run = spawn) {
   return child;
 }
 
-module.exports = { MANIFEST, FILE_NAME, isNewer, checkFolder, readManifest, verifyStaged, removeStale, unsupportedReason, isWorkspaceSender,
-  serveOnce, prepareMac, windowsInstallerArgs, launchWindowsInstaller };
+module.exports = { MANIFEST, FILE_NAME, isNewer, checkFolder, readManifest, verifyStaged, removeStale, purgeLegacy, machineDataRoot, trustedLocalAppData, machineFolderLocal,
+  unsupportedReason, isWorkspaceSender, serveOnce, prepareMac, windowsInstallerArgs, launchWindowsInstaller };

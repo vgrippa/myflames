@@ -588,19 +588,48 @@ class CheckReleaseSyncTest(unittest.TestCase):
         self.assertEqual(sync.check(self.tmp, "latest"), ["Not a release version: 'latest' (expected X.Y.Z, for example 3.3.4)."])
 
 
+TAG_COMMIT = "b" * 40
+INSTALLER_SHA256 = hashlib.sha256(b"windows-installer").hexdigest()
+EVIDENCE_ASSET = "windows-install-evidence.json"
+
+
 def release(*names, state="uploaded"):
-    return {"tag_name": "v3.4.0", "assets": [{"id": 100 + i, "name": name, "state": state} for i, name in enumerate(names)]}
+    items = []
+    for i, name in enumerate(names):
+        asset = {"id": 100 + i, "name": name, "state": state}
+        if name.endswith("-windows-x64-setup.exe"):
+            # The GitHub API puts the content digest on every asset.
+            asset["digest"] = "sha256:" + INSTALLER_SHA256
+        items.append(asset)
+    return {"tag_name": "v3.4.0", "assets": items}
+
+
+def evidence(**overrides):
+    """The windows-install-evidence.json the Windows desktop workflow uploads."""
+    payload = {"commit": TAG_COMMIT, "installer": "myflames-3.4.0-windows-x64-setup.exe",
+               "sha256": INSTALLER_SHA256,
+               "steps": {"unpacked_smoke": "pass", "install": "pass", "verify_install": "pass",
+                         "installed_smoke": "pass", "uninstall": "pass"}}
+    payload.update(overrides)
+    return payload
 
 
 INSTALLERS = ("myflames-3.4.0-macos-arm64.dmg", "myflames-3.4.0-macos-arm64.dmg.sha256",
               "myflames-3.4.0-windows-x64-setup.exe", "myflames-3.4.0-windows-x64-setup.exe.sha256",
-              "myflames-3.4.0-macos-arm64.zip", "myflames-3.4.0-macos-arm64.zip.sha256")
+              "myflames-3.4.0-macos-arm64.zip", "myflames-3.4.0-macos-arm64.zip.sha256",
+              EVIDENCE_ASSET)
 SOURCE = ("mysql-8.4.13.tar.gz", "mysql-8.4.13.tar.gz.sha256")
 FULL = INSTALLERS + SOURCE
 
 
 class CheckReleaseAssetsTest(unittest.TestCase):
     def setUp(self):
+        # The fixtures are a 3.4.0 release; require the evidence from 3.4.0 so
+        # every evidence rule is exercised on them.
+        self.real_since = assets.EVIDENCE_SINCE
+        since = mock.patch.object(assets, "EVIDENCE_SINCE", (3, 4, 0))
+        since.start()
+        self.addCleanup(since.stop)
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, str(self.tmp))
         self.lock = self.tmp / "apps/desktop/mysql-client.lock.json"
@@ -617,16 +646,25 @@ class CheckReleaseAssetsTest(unittest.TestCase):
         }), encoding="utf-8")
 
     def test_complete_release_with_dmg_first(self):
-        self.assertEqual(assets.check(release(*FULL), "3.4.0"), [])
+        self.assertEqual(assets.check(release(*FULL), "3.4.0", evidence=evidence(), commit=TAG_COMMIT), [])
+
+    def test_a_store_package_is_never_a_release_asset(self):
+        for name in ("myflames-3.4.0-windows-x64.appx", "myflames-3.4.0-windows-x64.MSIX", "myflames.msixbundle"):
+            with self.subTest(name=name):
+                problems = assets.check(release(*(FULL + (name,))), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("Microsoft Store package", problems[0])
 
     def test_missing_files_are_listed(self):
-        problems = assets.check(release(*(INSTALLERS[:4] + SOURCE)), "v3.4.0")
+        problems = assets.check(release(*(INSTALLERS[:4] + SOURCE)), "v3.4.0", evidence=evidence(), commit=TAG_COMMIT)
         self.assertEqual(problems, ["Missing release file myflames-3.4.0-macos-arm64.zip.",
-                                    "Missing release file myflames-3.4.0-macos-arm64.zip.sha256."])
+                                    "Missing release file myflames-3.4.0-macos-arm64.zip.sha256.",
+                                    "Missing release file windows-install-evidence.json "
+                                    "(the Windows desktop run's install evidence)."])
 
     def test_zip_uploaded_before_dmg_fails(self):
         order = INSTALLERS[4:] + INSTALLERS[:4] + SOURCE
-        problems = assets.check(release(*order), "3.4.0")
+        problems = assets.check(release(*order), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
         self.assertEqual(len(problems), 2)
         self.assertIn("myflames-3.4.0-macos-arm64.zip was uploaded before myflames-3.4.0-macos-arm64.dmg", problems[0])
         self.assertIn("upload them again", problems[0])
@@ -636,7 +674,7 @@ class CheckReleaseAssetsTest(unittest.TestCase):
         # Lower DMG id, but listed after the zip: a 3.3.3 client takes the first match.
         listed = release(*FULL)
         listed["assets"].sort(key=lambda a: a["name"].endswith(".dmg"))
-        problems = assets.check(listed, "3.4.0")
+        problems = assets.check(listed, "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
         self.assertEqual(problems, ["GitHub lists myflames-3.4.0-macos-arm64.zip before the DMG, so installed myflames "
                                     "3.3.3 and earlier would download it instead of myflames-3.4.0-macos-arm64.dmg."])
         # The rule matches whole labels only, like the shipped one: "darwin" is not "win".
@@ -646,26 +684,32 @@ class CheckReleaseAssetsTest(unittest.TestCase):
         self.assertEqual(chosen["name"], "myflames-3.4.0-macos-arm64.dmg")
 
     def test_gh_release_view_json_of_a_draft(self):
-        # `gh release view --json assets` gives node ids; the number is in apiUrl.
+        # A draft listed through `gh api repos/.../releases` keeps the same shape;
+        # node ids are read from apiUrl when the numeric id is missing.
         def gh(order):
             return {"assets": [{"id": "RA_kw%d" % i, "name": name, "state": "uploaded",
+                                "digest": "sha256:" + (INSTALLER_SHA256 if name.endswith("-setup.exe") else "0" * 64),
                                 "apiUrl": "https://api.github.com/repos/vgrippa/myflames/releases/assets/%d" % (700 + i),
                                 "url": "https://github.com/vgrippa/myflames/releases/download/v3.4.0/" + name}
                                for i, name in enumerate(order)]}
-        self.assertEqual(assets.check(gh(FULL), "3.4.0"), [])
-        problems = assets.check(gh(INSTALLERS[4:] + INSTALLERS[:4] + SOURCE), "3.4.0")
+        self.assertEqual(assets.check(gh(FULL), "3.4.0", evidence=evidence(), commit=TAG_COMMIT), [])
+        problems = assets.check(gh(INSTALLERS[4:] + INSTALLERS[:4] + SOURCE), "3.4.0",
+                                evidence=evidence(), commit=TAG_COMMIT)
         self.assertEqual(len(problems), 2)
-        self.assertIn("(asset id 700 < 702)", problems[0])
-        unknown = {"assets": [{"id": "RA_x", "name": n, "state": "uploaded"} for n in FULL]}
-        self.assertEqual(assets.check(unknown, "3.4.0"), ["The DMG and zip asset ids cannot be read, so their upload order is unknown."])
+        self.assertIn("(asset id 700 < 703)", problems[0])
+        unknown = {"assets": [dict({"id": "RA_x", "name": n, "state": "uploaded"},
+                                   digest="sha256:" + (INSTALLER_SHA256 if n.endswith("-setup.exe") else "0" * 64))
+                              for n in FULL]}
+        self.assertEqual(assets.check(unknown, "3.4.0", evidence=evidence(), commit=TAG_COMMIT),
+                         ["The DMG and zip asset ids cannot be read, so their upload order is unknown."])
 
     def test_unfinished_upload_fails(self):
-        problems = assets.check(release(*FULL, state="open"), "3.4.0")
-        self.assertEqual(len(problems), 8)
+        problems = assets.check(release(*FULL, state="open"), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 9)
         self.assertIn("not fully uploaded", problems[0])
 
     def test_bundled_client_source_archive_missing(self):
-        problems = assets.check(release(*INSTALLERS), "3.4.0")
+        problems = assets.check(release(*INSTALLERS), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
         self.assertEqual(len(problems), 2, problems)
         for problem, name in zip(problems, SOURCE):
             self.assertIn("Missing release file " + name, problem)
@@ -673,7 +717,7 @@ class CheckReleaseAssetsTest(unittest.TestCase):
             self.assertIn("unmodified", problem)
 
     def test_bundled_client_source_checksum_missing(self):
-        problems = assets.check(release(*(INSTALLERS + SOURCE[:1])), "3.4.0")
+        problems = assets.check(release(*(INSTALLERS + SOURCE[:1])), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("Missing release file mysql-8.4.13.tar.gz.sha256", problems[0])
         self.assertIn("NOTICE", problems[0])
@@ -683,23 +727,23 @@ class CheckReleaseAssetsTest(unittest.TestCase):
             with self.subTest(name=name):
                 payload = release(*FULL)
                 next(a for a in payload["assets"] if a["name"] == name)["state"] = "starter"
-                problems = assets.check(payload, "3.4.0")
+                problems = assets.check(payload, "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn(name + " is not fully uploaded", problems[0])
                 self.assertIn("NOTICE", problems[0])
 
     def test_source_archive_version_comes_from_the_lock(self):
         self.write_lock("8.4.14")
-        problems = assets.check(release(*FULL), "3.4.0")
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
         self.assertEqual(len(problems), 2, problems)
         self.assertIn("Missing release file mysql-8.4.14.tar.gz.", problems[0])
         self.assertIn("Missing release file mysql-8.4.14.tar.gz.sha256.", problems[1])
         names = INSTALLERS + ("mysql-8.4.14.tar.gz", "mysql-8.4.14.tar.gz.sha256")
-        self.assertEqual(assets.check(release(*names), "3.4.0"), [])
+        self.assertEqual(assets.check(release(*names), "3.4.0", evidence=evidence(), commit=TAG_COMMIT), [])
 
     def test_no_bundled_client_lock_needs_only_installers(self):
         self.lock.unlink()
-        self.assertEqual(assets.check(release(*INSTALLERS), "3.4.0"), [])
+        self.assertEqual(assets.check(release(*INSTALLERS), "3.4.0", evidence=evidence(), commit=TAG_COMMIT), [])
 
     def test_invalid_client_lock_cannot_silently_skip_source_assets(self):
         cases = ["not json", "[]", "{}", '{"version": 8.4}',
@@ -709,25 +753,109 @@ class CheckReleaseAssetsTest(unittest.TestCase):
         for text in cases:
             with self.subTest(text=text):
                 self.lock.write_text(text, encoding="utf-8")
-                problems = assets.check(release(*FULL), "3.4.0")
+                problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
                 self.assertTrue(any("apps/desktop/mysql-client.lock.json" in p and "NOTICE" in p for p in problems), problems)
 
+    def test_windows_evidence_sha256_must_be_the_attached_installer(self):
+        # The evidence says the CI run checked different bytes.
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(sha256="d" * 64), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("is not the CI evidence sha256", problems[0])
+        # The attached installer is not the one the CI run checked.
+        payload = release(*FULL)
+        next(a for a in payload["assets"] if a["name"].endswith("-setup.exe"))["digest"] = "sha256:" + "e" * 64
+        problems = assets.check(payload, "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("is not the CI evidence sha256", problems[0])
+
+    def test_windows_evidence_commit_must_be_the_tag_commit(self):
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(commit="c" * 40), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("not the tag commit", problems[0])
+        self.assertIn("c" * 40, problems[0])
+
+    def test_windows_evidence_asset_must_be_present_and_uploaded(self):
+        problems = assets.check(release(*(INSTALLERS[:6] + SOURCE)), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(problems, ["Missing release file windows-install-evidence.json "
+                                    "(the Windows desktop run's install evidence)."])
+        payload = release(*FULL)
+        next(a for a in payload["assets"] if a["name"] == EVIDENCE_ASSET)["state"] = "starter"
+        problems = assets.check(payload, "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("windows-install-evidence.json is not fully uploaded", problems[0])
+
+    def test_releases_before_the_evidence_version_are_checked_without_it(self):
+        # Releases before EVIDENCE_SINCE (3.7.0) carry no install evidence: a
+        # re-sync of an older tag checks the installers and their order
+        # without it. This class lowers the gate to 3.4.0, the fixture version.
+        self.assertEqual(self.real_since, (3, 7, 0))
+        older = [name.replace("3.4.0", "3.3.0") for name in FULL if name != assets.EVIDENCE_ASSET]
+        self.assertEqual(assets.check(release(*older), "3.3.0"), [])
+        self.assertFalse(assets.needs_evidence("3.3.0"))
+        self.assertTrue(assets.needs_evidence("3.4.0"))
+        # From the gate version on, a missing evidence file fails.
+        current = [name for name in FULL if name != assets.EVIDENCE_ASSET]
+        problems = assets.check(release(*current), "3.4.0", commit=TAG_COMMIT)
+        self.assertTrue(any(assets.EVIDENCE_ASSET in problem for problem in problems), problems)
+
+    def test_windows_evidence_cannot_be_skipped_or_malformed(self):
+        problems = assets.check(release(*FULL), "3.4.0", commit=TAG_COMMIT)
+        self.assertEqual(problems, ["The Windows install evidence was not checked: pass --evidence with the "
+                                    "release's windows-install-evidence.json."])
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(), commit="12345")
+        self.assertTrue(any("full 40-hex SHA" in p for p in problems), problems)
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(installer="other.exe"), commit=TAG_COMMIT)
+        self.assertTrue(any("names installer 'other.exe'" in p for p in problems), problems)
+        problems = assets.check(release(*FULL), "3.4.0", evidence=["not", "a", "dict"], commit=TAG_COMMIT)
+        self.assertEqual(problems, ["windows-install-evidence.json is not a JSON object."])
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(sha256="xyz"), commit=TAG_COMMIT)
+        self.assertEqual(problems, ["windows-install-evidence.json has no sha256 digest."])
+        # Without the API digest on the installer asset the binding cannot be checked.
+        payload = release(*FULL)
+        next(a for a in payload["assets"] if a["name"].endswith("-setup.exe")).pop("digest")
+        problems = assets.check(payload, "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("carries no sha256 digest", problems[0])
+
     def test_cli(self):
+        # The command line runs in a subprocess, with the real evidence gate
+        # (3.7.0), so its fixtures are a 3.7.0 release.
+        full = [name.replace("3.4.0", "3.7.0") for name in FULL]
+        installer = "myflames-3.7.0-windows-x64-setup.exe"
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "release.json"
-            path.write_text(json.dumps(release(*FULL)))
-            done = run("check_release_assets.py", "3.4.0", str(path), "--root", str(self.tmp))
+            path.write_text(json.dumps(release(*full)))
+            ev = Path(tmp) / "windows-install-evidence.json"
+            ev.write_text(json.dumps(evidence(installer=installer)), encoding="utf-8")
+            done = run("check_release_assets.py", "3.7.0", str(path), "--root", str(self.tmp),
+                       "--evidence", str(ev), "--commit", TAG_COMMIT)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("the DMG came first", done.stdout)
-            piped = run("check_release_assets.py", "3.4.0", "-", "--root", str(self.tmp), input=json.dumps(release(*FULL[:2])))
+            self.assertIn("evidence matches the tag commit", done.stdout)
+            piped = run("check_release_assets.py", "3.7.0", "-", "--root", str(self.tmp),
+                        "--evidence", str(ev), "--commit", TAG_COMMIT, input=json.dumps(release(*full[:2])))
             self.assertEqual(piped.returncode, 1)
-            self.assertIn("Missing release file myflames-3.4.0-windows-x64-setup.exe.", piped.stderr)
+            self.assertIn("Missing release file myflames-3.7.0-windows-x64-setup.exe.", piped.stderr)
             self.assertIn("Missing release file mysql-8.4.13.tar.gz.", piped.stderr)
             self.assertIn("NOTICE", piped.stderr)
-            broken = run("check_release_assets.py", "3.4.0", "-", input="not json")
+            broken = run("check_release_assets.py", "3.7.0", "-",
+                         "--evidence", str(ev), "--commit", TAG_COMMIT, input="not json")
             self.assertEqual(broken.returncode, 1)
             self.assertIn("cannot read the release JSON", broken.stderr)
-
+            ev.write_text(json.dumps(evidence(installer=installer, commit="c" * 40)), encoding="utf-8")
+            wrong = run("check_release_assets.py", "3.7.0", str(path), "--root", str(self.tmp),
+                        "--evidence", str(ev), "--commit", TAG_COMMIT)
+            self.assertEqual(wrong.returncode, 1)
+            self.assertIn("not the tag commit", wrong.stderr)
+            missing = run("check_release_assets.py", "3.7.0", str(path), "--root", str(self.tmp))
+            self.assertEqual(missing.returncode, 1, "3.7.0 and later need the evidence and the commit")
+            self.assertIn("needs --evidence and --commit", missing.stderr)
+            # A release before 3.7.0 carries no evidence and is checked without it.
+            older = [name for name in FULL if name != EVIDENCE_ASSET]
+            path.write_text(json.dumps(release(*older)))
+            old = run("check_release_assets.py", "3.4.0", str(path), "--root", str(self.tmp))
+            self.assertEqual(old.returncode, 0, old.stderr)
+            self.assertNotIn("evidence", old.stdout)
 
 def workflow_step(path, name):
     """The run: block of the step called *name* in a workflow file (no YAML parser in the stdlib)."""
@@ -747,8 +875,7 @@ class WorkspaceBuildWorkflowTest(unittest.TestCase):
     CLEAN_TREE_STEP = 'Check workspace build left a clean tree'
 
     def test_package_flows_build_workspace_before_consuming_it(self):
-        for name, consumer in (('publish.yml', 'Build sdist and wheel'),
-                               ('macos-desktop.yml', 'Build the backend'),
+        for name, consumer in (('macos-desktop.yml', 'Build the backend'),
                                ('windows-desktop.yml', 'Build the backend')):
             path = REPO / '.github' / 'workflows' / name
             workflow = path.read_text(encoding='utf-8')
@@ -763,15 +890,8 @@ class WorkspaceBuildWorkflowTest(unittest.TestCase):
                 self.assertIn('node-version: "22"', setup)
                 self.assertIn('apps/workspace/package-lock.json', setup)
 
-    def test_publish_checks_both_archives_before_upload(self):
-        workflow = (REPO / '.github/workflows/publish.yml').read_text(encoding='utf-8')
-        guard = 'python scripts/check_ui_assets.py dist/*.whl dist/*.tar.gz'
-        self.assertLess(workflow.index('python -m build'), workflow.index(guard))
-        self.assertLess(workflow.index(guard), workflow.index('uses: actions/upload-artifact'))
-
     def test_workspace_clean_tree_guard_runs_before_packaging(self):
-        for name, consumer in (('publish.yml', 'Build sdist and wheel'),
-                               ('windows-desktop.yml', 'Build the backend')):
+        for name, consumer in (('windows-desktop.yml', 'Build the backend'),):
             with self.subTest(workflow=name):
                 workflow = (REPO / '.github/workflows' / name).read_text(encoding='utf-8')
                 steps = workflow.split('\n      - ')
@@ -787,7 +907,7 @@ class WorkspaceBuildWorkflowTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('bash') and shutil.which('git'), 'needs bash and git')
     def test_workspace_clean_tree_guard_rejects_source_drift(self):
-        for name in ('publish.yml', 'windows-desktop.yml'):
+        for name in ('windows-desktop.yml',):
             with self.subTest(workflow=name), tempfile.TemporaryDirectory(dir=str(REPO)) as tmp:
                 script = workflow_step(REPO / '.github/workflows' / name, self.CLEAN_TREE_STEP)
                 # Isolate Git identity, configuration and shell startup from the host.
@@ -837,24 +957,17 @@ class WorkspaceBuildWorkflowTest(unittest.TestCase):
                 (ignored / 'index.html').write_text('built\n', encoding='utf-8')
                 check_tree(0)
 
-    def test_only_publish_job_can_request_an_oidc_token(self):
-        workflow = (REPO / '.github/workflows/publish.yml').read_text(encoding='utf-8')
-        header, jobs = workflow.split('\njobs:\n', 1)
-        self.assertNotIn('id-token:', header)
-        job = None
-        writers = []
-        for line in jobs.splitlines():
-            # Job keys have exactly two spaces; permissions are nested below them.
-            if line.startswith('  ') and not line.startswith('   ') and line.endswith(':'):
-                job = line.strip()[:-1]
-            if line.split('#', 1)[0].strip() == 'id-token: write':
-                writers.append(job)
-        self.assertEqual(writers, ['publish'])
-
-
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
 class DocsSyncWorkflowTest(unittest.TestCase):
     """Abuse cases for .github/workflows/docs-sync.yml's shell steps."""
+
+    def test_release_job_binds_the_windows_installer_to_its_ci_evidence(self):
+        step = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Release files and upload order")
+        self.assertIn('gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG"', step)
+        self.assertIn('gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha', step)
+        self.assertIn('--pattern windows-install-evidence.json', step)
+        self.assertIn('--evidence "$RUNNER_TEMP/evidence/windows-install-evidence.json"', step)
+        self.assertIn('--commit "$commit"', step)
 
     def test_release_checks_out_the_workflow_commit_without_credentials(self):
         workflow = (REPO / ".github/workflows/docs-sync.yml").read_text(encoding="utf-8")

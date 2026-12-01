@@ -36,7 +36,9 @@ file_picker.choose_save_file = lambda name: {'path': next(saves), 'cancelled': F
 def no_database(*args, **kwargs):
     raise AssertionError('File operations must not open a database connection')
 connector.MySQLConnection.__init__ = no_database
-server = WorkspaceServer(store_path=os.path.join(root, 'workspace.sqlite3'))
+# The store's folder is private to myflames (as ~/.myflames is), so keep it
+# apart from the files the chooser returns.
+server = WorkspaceServer(store_path=os.path.join(root, '.myflames', 'workspace.sqlite3'))
 print(server.launch_url, file=sys.stderr, flush=True)
 server.serve_forever()
 `, directory], { cwd: root, env });

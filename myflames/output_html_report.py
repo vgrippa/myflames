@@ -177,8 +177,8 @@ def _chipify(text):
     "Learn →" link with ``data-teach-key`` is emitted after the chip
     (U4). The attribute lets the existing teach bridge route the click;
     as a graceful fallback the ``href`` points at ``./teach/{lesson}.html``
-    for users who unpack myflames outputs next to a ``docs/teach/``
-    mirror.
+    for users who unpack myflames outputs next to a rendered lesson
+    tree.
 
     Tooltip text (``<abbr title>``) is preserved via an inner ``<abbr>``
     nested inside the anchor so zero-JS hover tooltips still work.
@@ -242,10 +242,16 @@ def _sanitize_for_jsonld(payload):
 
     JSON itself is already valid inside ``<script>`` tags except when the
     literal string ``</`` appears (which would terminate the script early).
-    We also escape ``<!--`` and ``-->`` defensively.
+    We also escape ``>``, ``&`` and the U+2028/U+2029 line separators so the
+    serialized payload never carries markup or script-breaking characters,
+    and ``<!--`` / ``-->`` defensively.
     """
     s = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=False)
-    s = s.replace("<", "\\u003c").replace(">", "\\u003e")
+    s = (s.replace("&", "\\u0026")
+          .replace("<", "\\u003c")
+          .replace(">", "\\u003e")
+          .replace("\u2028", "\\u2028")
+          .replace("\u2029", "\\u2029"))
     return s
 
 
@@ -556,7 +562,7 @@ def _render_teach_templates(sidecar):
         '<button id="teach-dialog-close" type="button" aria-label="Close teach panel">Close</button>'
         '</header>'
         '<div class="teach-dialog-body">'
-        '<iframe id="teach-dialog-frame" title="Teach lesson" sandbox="allow-scripts allow-same-origin"></iframe>'
+        '<iframe id="teach-dialog-frame" title="Teach lesson" sandbox="allow-scripts"></iframe>'
         '</div>'
         '</div>'
         '</dialog>'
@@ -1103,8 +1109,7 @@ def _render_token_savings(sidecar, raw_plan_text):
                 sonnet["saved_usd_per_1k_queries"]))
     parts.append('  </dl>')
     parts.append(
-        '  <p class="tok-note">Estimate ({}). Prices as of {} ({} input). '
-        'Generate the digest with <code>myflames digest</code>.</p>'.format(
+        '  <p class="tok-note">Estimate ({}). Prices as of {} ({} input).</p>'.format(
             xml_escape(c["method"]), c["pricing_as_of"], sonnet.get("label", "Sonnet 4.6")))
     parts.append('</section>')
     return "\n".join(parts)
@@ -1115,6 +1120,19 @@ def _render_token_savings(sidecar, raw_plan_text):
 # ---------------------------------------------------------------------------
 
 _DIR = _os.path.dirname(_os.path.abspath(__file__))
+
+#: Content-Security-Policy for the exported report. The file is fully
+#: self-contained (inline scripts, inline styles, inline SVG), so every
+#: fetch, connection, form and base URL is denied and the report works
+#: offline. This is the policy the workspace applies to its preview pages
+#: (apps/workspace/src/api.ts safePreview) with connect-src spelled out.
+#: The srcdoc lesson frame inherits this policy; srcdoc documents are not
+#: fetched, so frame-src needs no exception.
+REPORT_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data:; font-src data:; connect-src 'none'; form-action 'none'; "
+    "base-uri 'none'"
+)
 
 with open(_os.path.join(_DIR, "output_html_report.css"), encoding="utf-8") as _f:
     _CSS = _f.read()
@@ -1174,8 +1192,8 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
     ----------
     live_artifacts : dict, optional
         When myflames ran in live-connection mode, the caller passes the
-        ``{"schema", "stats", "variables"}`` dict produced by
-        :func:`myflames.cli._run_live_explain`. We run the advisor on it
+        ``{"schema", "stats", "variables"}`` dict produced by the live
+        capture. We run the advisor on it
         so the HTML includes the Collected Environment section and the
         advisor-generated environment warnings / suggestions. When the
         caller doesn't supply it, the report is file-mode only.
@@ -1377,6 +1395,7 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
         '<head>\n'
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '  <meta http-equiv="Content-Security-Policy" content="{csp}">\n'
         '  <title>{report_title_esc}</title>\n'
         '  <meta name="description" content="{desc_esc}">\n'
         '{alternate_link}'
@@ -1414,6 +1433,7 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
         title_esc=xml_escape(title),
         report_title_esc=xml_escape((title + ': ' if title else '') + 'myflames report'),
         desc_esc=xml_escape(description),
+        csp=REPORT_CSP,
         alternate_link=alternate_link,
         header_meta=header_meta,
         jsonld=jsonld,

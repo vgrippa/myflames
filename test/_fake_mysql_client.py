@@ -68,6 +68,8 @@ class Client(object):
         self.safe_updates = False
         self.read_only = False
         self.sql_mode = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+        # The client starts with --default-character-set=utf8mb4.
+        self.client_charset = "utf8mb4"
         self.database = None
         self.lost = False
         with open(os.path.join(STATE, "session-%d.log" % self.conn_id), "w"):
@@ -221,7 +223,8 @@ class Client(object):
                       "version": "11.4.13-MariaDB-fake" if ENGINE == "mariadb" else "8.4.11-fake",
                       "autocommit": "1" if self.autocommit else "0", "sql_mode": self.sql_mode,
                       "sql_safe_updates": "1" if self.safe_updates else "0",
-                      "in_transaction": "1" if self.in_trx else "0", "database_name": self.database}
+                      "in_transaction": "1" if self.in_trx else "0", "database_name": self.database,
+                      "character_set_client": self.client_charset}
             self.result(statement, names, [[values.get(n) for n in names]])
             return
         if "PERFORMANCE_SCHEMA.SETUP_CONSUMERS" in upper:
@@ -231,6 +234,12 @@ class Client(object):
             on = "NO" if os.environ.get("FAKE_PS") == "off" else "YES"
             state = "ACTIVE" if self.in_trx else ("COMMITTED" if self.trx_seen else None)
             self.result(statement, ["consumer", "instrument", "instrumented", "state"], [[on, "YES", "YES", state]])
+            return
+        m = re.match(r"SET\s+(?:NAMES|CHARACTER\s+SET|CHARSET)\s+'?(\w+)'?|SET\s+(?:SESSION\s+)?character_set_client\s*=\s*'?(\w+)'?",
+                     text, re.I)
+        if m:
+            self.client_charset = (m.group(1) or m.group(2)).lower()
+            self.ok()
             return
         m = re.match(r"SET SESSION sql_safe_updates = (\d)$", text)
         if m:

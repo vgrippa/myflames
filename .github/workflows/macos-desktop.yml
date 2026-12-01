@@ -55,7 +55,7 @@ jobs:
       - name: Build the backend
         run: |
           python3 -m venv local/desktop-build-venv
-          local/desktop-build-venv/bin/python -m pip install -r apps/desktop/requirements-build.txt
+          local/desktop-build-venv/bin/python -m pip install --require-hashes -r apps/desktop/requirements-build.txt
           local/desktop-build-venv/bin/python apps/desktop/scripts/build-backend.py
           apps/desktop/build/backend/myflames-backend/myflames-backend --version
       - name: Install launcher dependencies

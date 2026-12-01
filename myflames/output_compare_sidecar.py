@@ -60,8 +60,6 @@ External tools can gate CI on ``summary.regressions == 0`` or on any
 specific delta's ``change_pct`` without parsing prose.
 """
 import datetime
-import json
-import os
 
 from . import __version__
 from .parser import parse_explain, flatten_nodes
@@ -226,11 +224,3 @@ def build_compare_sidecar(json_before, json_after, hide_literals=False):
         payload = hide_analysis_literals(payload, labels)
     return payload
 
-
-def write_compare_sidecar(path, json_before, json_after):
-    """Convenience: build + write with stable formatting."""
-    payload = build_compare_sidecar(json_before, json_after)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    return payload

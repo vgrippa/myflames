@@ -5,7 +5,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import subprocess
@@ -24,8 +23,7 @@ spec.loader.exec_module(runner)
 
 
 def string_literal(node):
-    # ast.Str was removed in Python 3.14; Python 3.7's parser still emits it.
-    value = getattr(node, "value", getattr(node, "s", None))
+    value = getattr(node, "value", None)
     return value if isinstance(value, str) else None
 
 

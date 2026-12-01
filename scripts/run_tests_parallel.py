@@ -473,7 +473,7 @@ def parse_text_result(result):
         if match:
             method, current_id = match.groups()
             if method.startswith("test") and not current_id.endswith("." + method):
-                current_id += "." + method  # Python 3.7 prints only module.Class.
+                current_id += "." + method  # Older unittest versions print only module.Class.
         match = SKIPPED.search(line)
         if match:
             try:

@@ -780,32 +780,6 @@ class TestClientSelection(unittest.TestCase):
         self.assertIs(connector.client_missing_error(caught.exception), missing)
         registry.remove.assert_called_once()
 
-    def test_cli_hint_for_shared_failure_and_health_prefix_only(self):
-        import io
-        from myflames import cli
-        for error in (connector.ClientMissingError(), ValueError('another problem')):
-            stream = io.StringIO()
-            with mock.patch.object(sys, 'stderr', stream), self.assertRaises(SystemExit) as caught:
-                cli._fail(error)
-            self.assertEqual(caught.exception.code, 2)
-            hint = ' Install it or pass --mysql-binary /path/to/mysql.'
-            self.assertEqual(stream.getvalue(), 'myflames: ' + str(error) +
-                             (hint if isinstance(error, connector.ClientMissingError) else '') + '\n')
-        from myflames.health import health_report
-        try:
-            health_report(MySQLConnection(host="localhost"), interval=1)
-        except ValueError as exc:
-            self.assertIn('--mysql-binary /path/to/mysql', cli._client_error_text(exc))
-        else:
-            self.fail('health should fail without a client')
-
-    def test_real_cli_missing_client_keeps_hint_and_exit_code(self):
-        result = subprocess.run([sys.executable, '-c', 'from myflames import lifecycle; lifecycle.COMMON_BIN_DIRS=(); from myflames.cli import main; main()', '-e', 'SELECT 1'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertEqual(result.stdout, b'')
-        self.assertIn(b' Install it or pass --mysql-binary /path/to/mysql.', result.stderr)
-
 
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows names tested separately')
 class TestVersionAwareClients(unittest.TestCase):
@@ -2735,75 +2709,6 @@ class TestRunAndQueries(unittest.TestCase):
         with self._patch_run(stdout=b"8.4.8\n"):
             self.assertFalse(self.conn.is_mariadb())
 
-    def test_explain_analyze_uses_mysql_syntax(self):
-        """Prefixes SET explain_json_format_version=2 for MySQL."""
-        calls = []
-        def fake_run(argv, **kw):
-            calls.append(argv)
-            if "SELECT @@version" in argv[-1]:
-                return _fake_completed(b"8.4.8\n")
-            return _fake_completed(b'{"operation":"Table scan"}\n')
-        with mock.patch("myflames.connector._run_bounded", side_effect=fake_run):
-            out = self.conn.explain_analyze("SELECT * FROM t WHERE id=1")
-            self.assertIn("Table scan", out)
-        # Last call should have EXPLAIN ANALYZE FORMAT=JSON in its SQL.
-        last_sql = calls[-1][-1]
-        self.assertIn("EXPLAIN ANALYZE FORMAT=JSON", last_sql)
-        self.assertIn("explain_json_format_version=2", last_sql)
-
-    def test_explain_analyze_uses_mariadb_syntax(self):
-        """MariaDB uses ANALYZE FORMAT=JSON instead of EXPLAIN ANALYZE."""
-        calls = []
-        def fake_run(argv, **kw):
-            calls.append(argv)
-            if "SELECT @@version" in argv[-1]:
-                return _fake_completed(b"11.4.10-MariaDB\n")
-            return _fake_completed(b'{"query_block":{}}\n')
-        with mock.patch("myflames.connector._run_bounded", side_effect=fake_run):
-            self.conn.explain_analyze("SELECT 1")
-        last_sql = calls[-1][-1]
-        self.assertIn("ANALYZE FORMAT=JSON", last_sql)
-        self.assertNotIn("EXPLAIN ANALYZE FORMAT=JSON", last_sql)
-
-    def test_explain_analyze_gates_json_format_variable_by_server_version(self):
-        for version, maria, has_setting in (
-                ('8.3.0', False, True),
-                ('8.4.11', False, True), ('9.7.2', False, True),
-                ('26.7.0', False, True), ('11.4.13-MariaDB', True, False)):
-            with self.subTest(version=version), \
-                    mock.patch.object(self.conn, 'server_version', return_value=version), \
-                    mock.patch.object(self.conn, 'is_mariadb', return_value=maria), \
-                    mock.patch.object(self.conn, 'run', return_value='{}') as run:
-                self.assertEqual(self.conn.explain_analyze('SELECT 1 -- trailing'), '{}')
-                sql = run.call_args[0][0]
-                self.assertEqual('explain_json_format_version=2' in sql, has_setting)
-                self.assertIn('SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY;', sql)
-                self.assertIn('SELECT 1 -- trailing\n;\nROLLBACK', sql)
-                self.assertNotIn('--force', run.call_args[1]['extra_flags'])
-
-    def test_explain_analyze_refuses_before_sending_on_mysql_without_explain_analyze(self):
-        # MySQL 5.7 (and 8.0 before 8.0.18) has no EXPLAIN ANALYZE: one plain
-        # sentence, and the client never runs the statement or its wrapper.
-        for version in ('5.7.44-log', '8.0.17', '8.0.46', '8.2.0'):
-            with self.subTest(version=version), \
-                    mock.patch.object(self.conn, 'server_version', return_value=version), \
-                    mock.patch.object(self.conn, 'is_mariadb', return_value=False), \
-                    mock.patch.object(self.conn, 'run') as run:
-                with self.assertRaisesRegex(ConnectorError, 'needs EXPLAIN ANALYZE FORMAT=JSON, which MySQL has from 8.3.*'
-                                            'nothing was sent'):
-                    self.conn.explain_analyze('SELECT 1')
-                run.assert_not_called()
-
-    def test_explain_analyze_uses_capture_error_mapping_for_old_mysql(self):
-        raw = "ERROR 1235 (42000) at line 3: This version does not yet support EXPLAIN ANALYZE with JSON format"
-        with mock.patch.object(self.conn, 'server_version', return_value='8.3.0'), \
-                mock.patch.object(self.conn, 'is_mariadb', return_value=False), \
-                mock.patch.object(self.conn, 'run', side_effect=ConnectorError(raw)):
-            with self.assertRaisesRegex(ConnectorError, 'needs MySQL 8.4 or later') as caught:
-                self.conn.explain_analyze('SELECT 1')
-        self.assertIn('this server is 8.3.0', str(caught.exception))
-        self.assertNotIn('at line 3', str(caught.exception))
-
 
 class TestTerminalText(unittest.TestCase):
     """Server text printed on a terminal cannot carry control sequences."""
@@ -3575,3 +3480,165 @@ class TestClientSecurityFixes(unittest.TestCase):
                     else:
                         self.assertIn('ssl-mode="' + mode + '"', content)
                         self.assertEqual('get-server-public-key=ON' in content, mode != 'DISABLED')
+
+
+class TestPasswordOptionFileSafety(unittest.TestCase):
+    """PW1/PW6: private option-file folders and the client's line buffer."""
+    setUp = TestClientSelection.setUp
+    binary = TestClientSelection.binary
+
+    def _versioned_binary(self, banner, answer="print('1')"):
+        body = ("import sys\n"
+                "if '--version' in sys.argv: print(%r)\n"
+                "else:\n"
+                "    path = sys.argv[1].split('=', 1)[1]\n"
+                "    content = open(path, encoding='utf-8').read()\n"
+                "    %s" % (banner, answer))
+        return self.binary(body=body)
+
+    def test_invocation_option_file_lives_in_a_private_folder(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            conn = MySQLConnection('h', password='secret', binary=self.binary())
+            with conn._invocation_defaults() as path:
+                parent = os.path.dirname(path)
+                self.assertEqual(os.path.realpath(os.path.dirname(parent)),
+                                 os.path.realpath(directory))
+                self.assertTrue(os.path.basename(parent).startswith('myflames-cnf-'))
+                if os.name == 'posix':
+                    self.assertEqual(stat.S_IMODE(os.stat(parent).st_mode), 0o700)
+                self.assertTrue(os.path.isfile(path))
+            self.assertFalse(os.path.exists(parent))
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_legacy_option_file_and_its_folder_go_on_close(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            with MySQLConnection('h', password='secret') as conn:
+                path = conn._ensure_defaults_file()
+                parent = os.path.dirname(path)
+                self.assertTrue(os.path.basename(parent).startswith('myflames-cnf-'))
+                self.assertTrue(os.path.isfile(path))
+            self.assertFalse(os.path.exists(path))
+            self.assertFalse(os.path.exists(parent))
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_mariadb_client_refuses_a_password_line_beyond_its_buffer(self):
+        binary = self._versioned_binary('mariadb Ver 11.4.13-MariaDB',
+                                        answer="raise AssertionError('the client must never run')")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            conn = MySQLConnection('h', password='x' * 4090, binary=binary)
+            with mock.patch.object(connector.tempfile, 'mkstemp',
+                                   side_effect=AssertionError('no option file')) as create:
+                with self.assertRaisesRegex(ConnectorError,
+                                            '4000 bytes per option-file line') as caught:
+                    conn.run('SELECT 1')
+            self.assertIn('nothing was written', str(caught.exception))
+            create.assert_not_called()
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_mysql_client_before_8_0_28_refuses_a_long_password_line(self):
+        binary = self._versioned_binary('mysql Ver 8.0.27',
+                                        answer="raise AssertionError('the client must never run')")
+        conn = MySQLConnection('h', password='x' * 4090, binary=binary)
+        with self.assertRaisesRegex(ConnectorError, '4000 bytes per option-file line'):
+            conn.run('SELECT 1')
+
+    def test_option_line_budget_follows_the_client_version(self):
+        from myflames.connector import check_option_lines, OPTION_LINE_BYTES
+        long_line = 'password="' + 'y' * 4096 + '"'
+        short_line = 'password="' + 'y' * 100 + '"'
+        check_option_lines(long_line, 'mysql', (8, 4, 13))
+        check_option_lines(long_line, 'mysql', (8, 0, 28))
+        for engine, version in (('mysql', (8, 0, 27)), ('mysql', None), ('mariadb', (11, 4, 13))):
+            with self.subTest(engine=engine, version=version), self.assertRaises(ConnectorError) as caught:
+                check_option_lines(long_line, engine, version)
+            self.assertIn('nothing was written', str(caught.exception))
+            self.assertIn(str(OPTION_LINE_BYTES), str(caught.exception))
+        lookups = []
+        check_option_lines(short_line, 'mysql', lambda: lookups.append(1) or (8, 0, 27))
+        self.assertEqual(lookups, [], 'a line within the budget never probes the client')
+        check_option_lines(long_line, 'mysql', lambda: lookups.append(1) or (8, 4, 13))
+        self.assertEqual(lookups, [1])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows names tested separately')
+    def test_mysql_8_4_client_accepts_a_4096_character_password(self):
+        binary = self._versioned_binary(
+            'mysql Ver 8.4.13',
+            answer=("assert 'password=\"' + 'y' * 4096 + '\"' in content, 'password line missing'\n"
+                    "    print('1')"))
+        conn = MySQLConnection('h', password='y' * 4096, binary=binary)
+        self.assertEqual(conn.run('SELECT 1'), '1\n')
+
+    @unittest.skipUnless(os.name == 'posix', 'SIGINT process-group semantics')
+    def test_interrupted_request_thread_leaves_no_option_file(self):
+        """A quit that strands a daemon thread inside conn.run() (the client
+        ignores SIGINT) still removes the password file at interpreter exit."""
+        base = tempfile.mkdtemp(prefix='connector-quit-')
+        self.addCleanup(lambda: __import__('shutil').rmtree(base, ignore_errors=True))
+        tmp = os.path.join(base, 'tmp')
+        os.makedirs(tmp, mode=0o700)
+        stub = os.path.join(base, 'mysql')
+        with open(stub, 'w') as handle:
+            handle.write('#!/bin/sh\n'
+                         'case " $* " in *" --version "*) echo "mysql  Ver 8.0.45 (stub)"; exit 0;; esac\n'
+                         "trap '' INT\n"
+                         'for a in "$@"; do case "$a" in --defaults-file=*) '
+                         'echo "${a#--defaults-file=}" > "$TMPDIR/stub-record.txt";; esac; done\n'
+                         'i=0; while [ $i -lt 50 ]; do /bin/sleep 0.1; i=$((i+1)); done\n'
+                         'exit 1\n')
+        os.chmod(stub, 0o700)
+        password = 'Interrupted-Thread-Pw-7'
+        child = ("import sys, threading, time, faulthandler, signal\n"
+                 "faulthandler.register(signal.SIGUSR1, all_threads=True)\n"
+                 # A suite started in the background inherits SIGINT ignored,
+                 # and Python then installs no Ctrl-C handler; the desktop
+                 # starts the backend with the default disposition.
+                 "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                 "sys.path.insert(0, %r)\n"
+                 "from myflames.connector import MySQLConnection\n"
+                 "conn = MySQLConnection('127.0.0.1', port=9, user='u', password=%r, binary=%r)\n"
+                 "threading.Thread(target=lambda: conn.run('SELECT 1'), daemon=True).start()\n"
+                 "time.sleep(60)\n" % (os.path.dirname(TEST_DIR), password, stub))
+        env = {'HOME': base, 'USERPROFILE': base, 'MYFLAMES_SECRET_BACKEND': 'vault',
+               'TMPDIR': tmp, 'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8'}
+        proc = subprocess.Popen([sys.executable, '-c', child], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        record = os.path.join(tmp, 'stub-record.txt')
+        deadline = time.time() + 30
+        while not os.path.exists(record) and time.time() < deadline:
+            if proc.poll() is not None:
+                self.fail('child exited before the client ran: %s' % proc.stderr.read().decode()[-400:])
+            time.sleep(0.05)
+        if not os.path.exists(record):
+            self.fail('the stub client never started: %s' % proc.stderr.read().decode()[-400:])
+        time.sleep(0.3)
+        with open(record) as handle:
+            cnf = handle.read().strip()
+        self.assertTrue(os.path.isfile(cnf))
+        with open(cnf) as handle:
+            self.assertIn(password, handle.read())
+        os.killpg(proc.pid, signal.SIGINT)  # the desktop's quit (backend.cjs stop())
+        # Interpreter shutdown can take several seconds under a loaded
+        # parallel suite; the assertion is that it exits and cleans up.
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.kill(proc.pid, signal.SIGUSR1)  # dump every thread's stack to stderr
+            time.sleep(1)
+            proc.kill()
+            proc.wait()
+            self.fail('the backend did not exit on SIGINT; its threads:\n%s' % proc.stderr.read().decode()[-6000:])
+        self.assertIsNotNone(proc.returncode, 'the backend did not exit on SIGINT')
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.stdout.close()
+        proc.stderr.close()
+        time.sleep(0.3)
+        self.assertEqual(__import__('glob').glob(os.path.join(tmp, 'myflames-*')), [])
+        self.assertFalse(os.path.exists(cnf))

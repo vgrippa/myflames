@@ -90,7 +90,10 @@ async function launch(executable, backendExecutable, data, puppeteer) {
   assertNotInterrupted();
   const env = { ...process.env, HOME: data, USERPROFILE: data,
     MYFLAMES_DESKTOP_DATA: data, MYFLAMES_SECRET_BACKEND: 'vault',
-    MYFLAMES_DESKTOP_PYTHON: '/missing/python-must-not-be-used' };
+    MYFLAMES_DESKTOP_PYTHON: '/missing/python-must-not-be-used',
+    // This smoke attaches through the debugging endpoint; the packaged app's
+    // remote debugging guard refuses the switch without this explicit opt-in.
+    MYFLAMES_DESKTOP_AUTOMATION: '1' };
   for (const key of Object.keys(env)) if (key.toUpperCase() === 'PATH') delete env[key];
   env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'MYFLAMES_DESKTOP_SMOKE', 'MYFLAMES_VAULT_PASSPHRASE']) delete env[key];

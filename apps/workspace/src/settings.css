@@ -157,13 +157,16 @@
   color: var(--ink-muted);
 }
 /* A labeled select row: its label reads like the checkbox rows' text, and its
- * hint starts under the label (no checkbox indent). */
+ * hint starts under the label (no checkbox indent). The select is flush with
+ * the row's bottom edge, so the hint keeps the field gap (ops-field) instead
+ * of the checkbox rows' snug pull-up. */
 .settings-panel .settings-select-row label {
   font-size: var(--text-md);
   line-height: var(--leading-md);
   color: var(--ink);
 }
 .settings-panel .settings-select-row + .hint {
+  margin-top: var(--space-1);
   padding-left: var(--space-2);
 }
 .settings-panel .settings-lead {

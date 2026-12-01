@@ -25,7 +25,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
 from . import connection_groups, dbops, galera_host, galera_peers
 from . import galera_recovery as recovery
@@ -53,6 +53,10 @@ MAX_TRUST_FILES = 32
 PRE_SPAWN_TIMEOUT = 3 * (4 * 10 + 5 + (2 + MAX_TRUST_FILES * 2) * (TRUST_COMMAND_TIMEOUT + 2)) + 10 + 5
 MAX_SESSIONS = 64
 MAX_SFTP = 15
+# The whole SSH file phase shares one wait: each file read has its own
+# deadline (sftp.READ_SMALL_DEADLINE), so a node that never answers is
+# reported instead of stalling the collection.
+SSH_COLLECT_TIMEOUT = 300
 MAX_COMPONENT_MEMBERS = 16
 OPERATION = 'galera_host_command'
 ACCESS_OPERATION = 'galera_node_access'
@@ -1176,13 +1180,25 @@ def _collect_nodes(session, workspace, connection=None, preserve=False):
                         'problems': [str(exc) if isinstance(exc, ValueError) else 'The SSH files could not be read.']}
 
     if candidates:
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        pool = ThreadPoolExecutor(max_workers=4)
+        try:
             futures = [(node, pool.submit(read_one, node)) for node in candidates[:MAX_SFTP]]
+            deadline = time.monotonic() + SSH_COLLECT_TIMEOUT
             for node, future in futures:
-                files = future.result()
+                try:
+                    files = future.result(timeout=max(deadline - time.monotonic(), 0))
+                except FutureTimeout:
+                    # A slow node is evidence too; the abandoned worker still
+                    # finishes on its own read deadlines and is discarded.
+                    files = {'grastate': None, 'gvwstate': None, 'missing_view': False,
+                             'problems': ['The node did not answer its SSH file read within %d seconds.'
+                                          % SSH_COLLECT_TIMEOUT]}
                 _apply_files(node, files, preserve_recovered=True)
                 if files['problems']:
                     node.update(ssh='failed', ssh_reason=' '.join(files['problems']))
+        finally:
+            # Never wait on a stuck worker here: its own deadlines bound it.
+            pool.shutdown(wait=False)
         for node in candidates[MAX_SFTP:]:
             node['limits'].append('The SSH read limit of 15 nodes was reached. Read this node in another collection.')
             if node.get('source') in ('recovered', 'pasted'):

@@ -1177,7 +1177,7 @@ def change_lines(change, kind=None):
 def _diff_lines(entry, limit=DIFF_LINES):
     lines = ['%s %s' % (op if op != '@' else '', text) if op != '@' else text for op, text in entry.get('diff') or []]
     if len(lines) > limit:
-        lines = lines[:limit] + ['... %d more lines (use --json or --markdown for all of them)' % (len(lines) - limit)]
+        lines = lines[:limit] + ['... %d more lines' % (len(lines) - limit)]
     return lines
 
 
@@ -1250,34 +1250,3 @@ def format_markdown(report):
         out.extend(['', '## Notes', ''] + ['- %s' % _md(note) for note in report['notes']])
     return '\n'.join(out).rstrip('\n') + '\n'
 
-
-def counts_text(counts):
-    """'7 tables, 2 views, 1 procedure': the objects besides the database."""
-    return ', '.join('%d %s' % (counts[t], TYPE_LABELS[t] if counts[t] == 1 else TYPE_PLURALS[t])
-                     for t in TYPES if counts.get(t) and t != 'database') or 'no objects'
-
-
-def format_snapshot_text(snapshot, item=None):
-    """A saved version or a fresh read, as a terminal listing."""
-    server = snapshot['server']
-    title = 'Schema of %s' % snapshot['database']
-    if item:
-        title = 'Version %s of %s%s' % (item['number'], snapshot['database'],
-                                        ' "%s"' % item['name'] if item.get('name') else '')
-    out = [title, 'Server: %s %s at %s:%s%s, read %s' % (server.get('server_product'), server.get('server_version'),
-                                                           server.get('host'), server.get('port'), ssh_text(server),
-                                                           when_text(snapshot['taken_at'])),
-           'Checksum: %s' % snapshot['checksum'], '']
-    out.append(counts_text(snapshot['counts']))
-    for obj in snapshot['objects']:
-        if obj['type'] == 'database':
-            continue
-        line = '  %-12s %s' % (TYPE_LABELS[obj['type']], obj['name'])
-        if obj.get('ddl') is None:
-            line += '  (not readable: %s)' % obj.get('reason')
-        out.append(line)
-    for kind, cover in sorted((snapshot.get('coverage') or {}).items()):
-        if cover.get('state') != 'complete':
-            out.append('note: %s may be incomplete: %s' % (kind, cover.get('reason')))
-    out.extend('note: %s' % note for note in snapshot.get('notes') or [])
-    return '\n'.join(out) + '\n'

@@ -40,7 +40,7 @@ jobs:
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.14"
 
       # The runner image already ships the MySQL client with its MySQL server.
       # Installing it from apt when the mirror has a newer version also

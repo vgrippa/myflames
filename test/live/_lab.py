@@ -14,7 +14,7 @@ logged.
 
 Suites run only with ``MYFLAMES_LIVE_LABS=1``; ``require_live`` enforces it so
 an accidental discovery or direct run skips instead of touching the labs.
-Python 3.7+, standard library only.
+Python 3.14, standard library only.
 """
 import json
 import os

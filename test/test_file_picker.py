@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -115,6 +116,123 @@ class FilePickerTest(unittest.TestCase):
         with mock.patch('myflames.file_picker.os.access', return_value=False):
             with self.assertRaisesRegex(ValueError, 'cannot read'):
                 file_picker.check_file(self.path)
+
+    def _private_folder(self):
+        from myflames import secret_store
+        folder = os.path.join(self.home.name, '.myflames')
+        os.makedirs(os.path.join(folder, 'sub'))
+        names = ('vault.key', 'credentials.vault', 'workspace.sqlite3', 'workspace.sqlite3-wal',
+                 'workspace.sqlite3-shm', 'workspace.sqlite3-journal')
+        for name in names:
+            with open(os.path.join(folder, name), 'w') as handle:
+                handle.write('x')
+        return secret_store, folder, names
+
+    def _private_spellings(self, folder, name):
+        direct = os.path.join(folder, name)
+        spellings = [direct, os.path.join(folder, 'sub', '..', name)]
+        if hasattr(os, 'symlink'):
+            link = os.path.join(self.home.name, 'outside-%s' % name)
+            os.symlink(direct, link)
+            spellings.append(link)
+        return spellings
+
+    def test_check_file_refuses_myflames_private_files(self):
+        secret_store, folder, names = self._private_folder()
+        for name in names:
+            for spelling in self._private_spellings(folder, name):
+                with self.subTest(path=spelling), self.assertRaisesRegex(ValueError, 'private to myflames'):
+                    file_picker.check_file(spelling)
+        with self.assertRaisesRegex(ValueError, 'private to myflames'):
+            file_picker.check_file(folder)
+        try:
+            file_picker.check_file(os.path.join(folder, 'vault.key'))
+        except ValueError as exc:
+            self.assertNotIn('vault', str(exc), 'the refusal names no secret')
+
+    def test_check_file_refuses_a_registered_workspace_store_folder(self):
+        from myflames import secret_store
+        folder = os.path.join(self.home.name, 'elsewhere')
+        os.makedirs(folder)
+        secret_store.register_private_folder(folder)
+        chosen = os.path.join(folder, 'data.csv')
+        with open(chosen, 'w') as handle:
+            handle.write('a\n1\n')
+        for spelling in self._private_spellings(folder, 'data.csv'):
+            with self.subTest(path=spelling), self.assertRaisesRegex(ValueError, 'private to myflames'):
+                file_picker.check_file(spelling)
+
+    def test_private_folder_refusal_ignores_letter_case(self):
+        """Release gate F1: on a case-insensitive volume (the macOS default)
+        ~/.MYFLAMES/vault.key is the private key; comparing spellings let it
+        through."""
+        secret_store, folder, _names = self._private_folder()
+        upper = os.path.join(os.path.dirname(folder), '.MYFLAMES')
+        if not os.path.exists(os.path.join(upper, 'vault.key')):
+            self.skipTest('case-sensitive volume')
+        for spelling in (os.path.join(upper, 'vault.key'), os.path.join(os.path.dirname(folder), '.MyFlames', 'credentials.vault'),
+                         os.path.join(upper, 'sub')):
+            with self.subTest(path=spelling):
+                with self.assertRaisesRegex(ValueError, 'private to myflames'):
+                    secret_store.check_public_path(spelling)
+        with self.assertRaisesRegex(ValueError, 'private to myflames'):
+            file_picker.check_file(os.path.join(upper, 'vault.key'))
+        with self.assertRaisesRegex(ValueError, 'private to myflames|symbolic link'):
+            file_picker.check_save_destination(os.path.join(upper, 'dump.sql'))
+        # A public neighbour of the private folder stays usable.
+        public = os.path.join(self.home.name, 'public.csv')
+        with open(public, 'w') as handle:
+            handle.write('a\n1\n')
+        secret_store.check_public_path(public)
+
+    def test_check_save_destination_refuses_myflames_private_files(self):
+        _, folder, _ = self._private_folder()
+        for spelling in self._private_spellings(folder, 'dump.sql'):
+            # A save target that is itself a link is refused earlier, by the
+            # rule that never writes through a link; either refusal is safe.
+            expected = 'symbolic link|private to myflames' if os.path.islink(spelling) else 'private to myflames'
+            with self.subTest(path=spelling), self.assertRaisesRegex(ValueError, expected):
+                file_picker.check_save_destination(spelling)
+
+    def test_open_registered_file(self):
+        identity = file_picker.file_identity(self.path)
+        with file_picker.open_registered_file(self.path, identity) as handle:
+            self.assertEqual(handle.read(), b'a,b\n1,2\n')
+        # A different regular file at the same path: the identity changed.
+        # The old file is moved aside, not removed, so the new one cannot
+        # reuse its inode number (Linux reuses a freed inode at once).
+        moved = self.path + '.old'
+        os.replace(self.path, moved)
+        with open(self.path, 'w') as handle:
+            handle.write('a,b\n1,2\n')
+        with self.assertRaisesRegex(ValueError, 'file changed'):
+            file_picker.open_registered_file(self.path, identity)
+        os.remove(moved)
+        # A removed file cannot be read now; it never opens another file.
+        os.remove(self.path)
+        with self.assertRaisesRegex(ValueError, 'cannot be read now'):
+            file_picker.open_registered_file(self.path, identity)
+
+    @unittest.skipUnless(hasattr(os, 'symlink'), 'symlinks required')
+    def test_open_registered_file_refuses_a_link_swap(self):
+        identity = file_picker.file_identity(self.path)
+        other = os.path.join(self.home.name, 'other.csv')
+        with open(other, 'w') as handle:
+            handle.write('secret\n')
+        os.remove(self.path)
+        os.symlink(other, self.path)
+        with self.assertRaisesRegex(ValueError, 'file changed'):
+            file_picker.open_registered_file(self.path, identity)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'FIFOs require POSIX')
+    def test_open_registered_file_fifo_swap_never_blocks(self):
+        identity = file_picker.file_identity(self.path)
+        os.remove(self.path)
+        os.mkfifo(self.path)
+        start = time.monotonic()
+        with self.assertRaisesRegex(ValueError, 'file changed'):
+            file_picker.open_registered_file(self.path, identity)
+        self.assertLess(time.monotonic() - start, 5, 'opening the FIFO waited for a writer')
 
 
 if __name__ == '__main__':

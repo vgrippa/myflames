@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from _perf_replay import (MARIADB_PS, MYSQL, PASSWORD, FakeFactory, FakeTime, ReplayConn, assert_read_only, replay, batch,
-                          run_cli, run_main)
+                          )
 from myflames import io_stats, ui
 from myflames.connector import ConnectorError
 from myflames.perf_common import Server
@@ -274,30 +274,24 @@ class TestDeltaMath(unittest.TestCase):
 
 
 class TestIoCLIAndAPI(IoCase):
-    def test_cli_json_text_and_failures(self):
+    def test_report_text_and_failures(self):
         clock = FakeTime()
         conn, _ = replay('io', 'mysql-26.7', clock=clock)
-        code, out, err, factory = run_cli('io', ['--json', '--schema', 'mfshop', '--interval', '5'], conn,
-                                          [mock.patch('myflames.perf_common.time', clock)])
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['scope'], {'schema': 'mfshop'})
-        self.assertEqual(factory.options['query_timeout'], 30)
+        with mock.patch('myflames.perf_common.time', clock):
+            report = io_stats.io_report(conn, 5, 'mfshop')
+        self.assertEqual(report['schema_version'], 'io-1.0')
+        self.assertEqual(report['scope'], {'schema': 'mfshop'})
         conn, _ = replay('io', 'mariadb-13.0-default', clock=FakeTime())
-        code, out, err, _ = run_cli('io', ['--interval', '5'], conn,
-                                    [mock.patch('myflames.perf_common.time', FakeTime())])
-        self.assertEqual(code, 0)
-        self.assertIn('SERVER-WIDE INNODB I/O', out)
-        self.assertIn('note: Performance Schema is off', err)
-        for argv in (['--interval', '0'], ['--limit', '201']):
-            conn = ReplayConn([])
-            code, out, _, factory = run_cli('io', argv, conn)
-            self.assertEqual((code, out, factory.options), (2, '', None))
+        with mock.patch('myflames.perf_common.time', FakeTime()):
+            report = io_stats.io_report(conn, 5)
+        self.assertIn('SERVER-WIDE INNODB I/O', io_stats.format_text(report))
+        self.assertTrue(any('Performance Schema is off' in note for note in report['notes']))
         conn = ReplayConn([], error=ConnectorError('mysql client exited 1: ERROR 1045: denied ' + PASSWORD))
-        code, _, err, _ = run_cli('io', ['-p' + PASSWORD], conn)
-        self.assertEqual(code, 2)
-        self.assertNotIn(PASSWORD, err)
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertIn('  io        Tables and files with the most I/O over a window, and since server start', out)
+        with mock.patch('myflames.connector.MySQLConnection', FakeFactory(conn)):
+            with self.assertRaises(ValueError) as caught:
+                ui.api_response('/api/live/io', {'connection': {'host': 'db', 'password': PASSWORD}},
+                                workspace=object())
+        self.assertNotIn(PASSWORD, str(caught.exception))
 
     def test_api(self):
         clock = FakeTime()
@@ -321,19 +315,20 @@ class TestIoCLIAndAPI(IoCase):
 
 
 class TestCollectionLimits(unittest.TestCase):
-    def test_cli_all_instances_reaches_the_report(self):
-        """The gate's note tells CLI users how to lift it: io had no flag for all_instances
-        (found live: 3,032 tables and 4,289 file instances on MySQL 8.4.11 omitted both families)."""
+    def test_api_all_instances_reaches_the_report(self):
+        """all_instances lifts the collection gate's limit (found live: 3,032
+        tables and 4,289 file instances on MySQL 8.4.11 omitted both families)."""
         seen = []
 
         def fake(conn, interval, schema, limit, all_instances=False):
             seen.append(all_instances)
             return {'schema_version': 'io-1.0', 'notes': []}
-        with mock.patch.object(io_stats, 'io_report', side_effect=fake), \
-                mock.patch.object(io_stats, 'format_text', return_value='ok\n'):
-            for argv, expected in ((['--all-instances'], True), ([], False)):
-                code, out, err, _ = run_cli('io', argv + ['--interval', '2'], ReplayConn([]))
-                self.assertEqual(code, 0, err)
+        with mock.patch.object(io_stats, 'io_report', side_effect=fake):
+            for payload in ({'all_instances': True}, {}):
+                with mock.patch('myflames.connector.MySQLConnection', FakeFactory(ReplayConn([]))), \
+                        mock.patch('myflames.perf_common.time', FakeTime()):
+                    ui.api_response('/api/live/io', dict({'connection': {'host': 'db'}, 'interval': 2}, **payload),
+                                    workspace=object())
         self.assertEqual(seen, [True, False])
 
     def scripted(self, engine='mysql', count=1, grow=False):

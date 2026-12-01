@@ -12,8 +12,18 @@ from myflames import dbops, lifecycle as lc, locks, privileges, ui
 from myflames.review_tokens import ReviewTokens
 from myflames.workspace_store import WorkspaceStore
 from test_locks import KillScenario, FakeFactory, bound_kill_expect
-from test_lifecycle_cli import fake_plan, ReplayConnection
+from test_lifecycle import ReplayConnection
 from test_replication import replay, status, sent_scripts
+
+
+def fake_plan(operation='restore', target='127.0.0.1:3306', ready=True):
+    server = {'engine': 'mysql', 'version': '8.4.11', 'variables': {},
+              'identity': {'hostname': 'db1', 'server_uuid': 'u1'}}
+    return {'schema_version': 'lifecycle-plan-1.0', 'operation': operation, 'request': {}, 'server': server,
+            'connection_key': '[]', 'tool': {'name': 'mysql', 'version': 'mysql Ver 8.4.8'}, 'target': target,
+            'commands': ['mysql --defaults-extra-file=<0600 file> < /backups/dump.sql'],
+            'checks': [{'check': 'privileges', 'status': 'passed', 'reason': 'hint'}],
+            'warnings': ['Restore cannot be undone.'], 'ready': ready, 'binding': 'b'}
 
 
 class TestReviewTokens(unittest.TestCase):

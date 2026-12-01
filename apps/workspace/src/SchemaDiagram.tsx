@@ -448,7 +448,7 @@ export function SchemaDiagramView({ connection, disabled = false, onBack, docume
     if (!file) return;
     const n=++fileRead.current;
     try {
-      if(file.size>MAX_IMPORT_BYTES) throw new Error("Import files must be 2 MiB or smaller.");
+      if(file.size>MAX_IMPORT_BYTES) throw new Error("Import files must be 4 MiB or smaller.");
       const extension=file.name.split(".").pop()?.toLowerCase();
       if(!["sql","mmd","mermaid","json"].includes(extension || "")) throw new Error("Choose a SQL, Mermaid or diagram JSON file.");
       const value=await file.text(); if(n!==fileRead.current||!mounted.current)return;
@@ -460,7 +460,7 @@ export function SchemaDiagramView({ connection, disabled = false, onBack, docume
     cancelRequest(); nextGeneration("diagram"); focusDiagram.current = false; const n=revision.current;
     const controller=new AbortController();request.current=controller; setBusy("Importing…");setError("");
     try {
-      if(new TextEncoder().encode(text).byteLength>MAX_IMPORT_BYTES) throw new Error("Imports must be 2 MiB or smaller.");
+      if(new TextEncoder().encode(text).byteLength>MAX_IMPORT_BYTES) throw new Error("Imports must be 4 MiB or smaller.");
       const result=await api<SchemaDiagram>("schema-diagram/import",{format,text},controller.signal);
       if(controller.signal.aborted||n!==revision.current||!mounted.current)return;
       accept(result,{kind:"import",label:filename||`Imported ${format === "mermaid" ? "Mermaid" : format.toUpperCase()}`});
@@ -682,7 +682,7 @@ export function SchemaDiagramView({ connection, disabled = false, onBack, docume
       <div className="diagram-import-controls"><Select label="Import format" value={format} onChange={v=>setFormat(v as Format)} options={[["sql","SQL schema"],["mermaid","Mermaid"],["json","Editable JSON"]]}/>
         <button className="button" onClick={()=>fileInput.current?.click()}>Choose file</button><input ref={fileInput} type="file" accept=".sql,.mmd,.mermaid,.json" hidden onChange={e=>void chooseFile(e.target.files?.[0])}/></div>
       {filename&&<p className="hint">{filename}</p>}<label className="diagram-paste">Schema text<textarea spellCheck={false} value={text} onChange={e=>{fileRead.current++;setText(e.target.value);setFilename("");}} placeholder={format==="sql"?"CREATE TABLE …":format==="mermaid"?"erDiagram":"{\"schema_version\": \"schema-diagram-1.0\", …}"}/></label>
-      <p className="hint">SQL, Mermaid or JSON · Up to 2 MiB</p><ViewStatus error={error}/>
+      <p className="hint">SQL, Mermaid or JSON · Up to 4 MiB</p><ViewStatus error={error}/>
     </ConfirmSheet>}
     {exportFile&&<ConfirmSheet title="Review export notes" confirmTone="primary" confirmLabel="Download file" onCancel={()=>setExportFile(null)} onConfirm={()=>{download(exportFile);setExportFile(null);}}>
       <p>Some schema details cannot be represented in this format.</p><ul>{exportFile.warnings.map((w,i)=><li key={i}>{w}</li>)}</ul>

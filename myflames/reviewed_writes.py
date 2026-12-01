@@ -257,6 +257,23 @@ def worst_kind(statements, floor="risky"):
     return {"kind": worst, "category": worst, "reasons": [], "statements": list(statements)}
 
 
+def plan_verdict(kind, plan):
+    """The verdict dbops.decide judges one reviewed *plan* of action *kind* by.
+
+    The one read-only MySQL Shell AdminAPI action, the Cluster place's
+    check_clusterset, is its exact fixed status expression alone. Arbitrary
+    Shell code and every other action keep worst_kind's risky policy floor.
+    The complete plan and its derived guard still need a valid token and a
+    fresh match; this verdict only chooses the confirmation policy.
+    """
+    calls = plan.get("statements") or []
+    if kind == "cluster" and plan.get("action") == "check_clusterset":
+        from . import cluster
+        if calls == [cluster._shell_check_clusterset(cluster.SHELL_MIN_VERSION)]:
+            return {"kind": "read", "category": "read", "reasons": [], "statements": calls}
+    return worst_kind(calls)
+
+
 def failed_line(text):
     """The 1-based input line the client named in its error, or None."""
     match = _AT_LINE.search(text or "")

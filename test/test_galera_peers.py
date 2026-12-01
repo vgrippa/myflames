@@ -4,7 +4,6 @@ The fake store never reads the user's profiles or secrets. Only the connector
 boundary is replaced; group consent, Reader decoding and SQL classification
 remain real. Mutated recordings identify the synthetic failure or drift.
 """
-import ast
 import copy
 import contextlib
 import io
@@ -12,7 +11,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import threading
 import types
@@ -22,7 +20,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from myflames import client_tools, cluster, connection_groups, connector, dbops, galera_peers, group_members, read_cancel, request_secrets, topology_group, ui
+from myflames import client_tools, cluster, connection_groups, connector, dbops, galera_peers, group_members, read_cancel, request_secrets, server_info, topology_group, ui
 from myflames.perf_common import Server
 from myflames.accounts_api import _group_login_guard
 from _perf_replay import batch
@@ -255,14 +253,23 @@ class GaleraPeerTests(unittest.TestCase):
         from myflames import lifecycle
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             root = Path(directory).resolve()
+            banners = {'mysql': 'mysql Ver 8.4.13', 'mariadb': 'mariadb Ver 11.8.9-MariaDB'}
             binaries = {}
-            for name, banner in (('mysql', 'mysql Ver 8.4.13'),
-                                 ('mariadb', 'mariadb Ver 11.8.9-MariaDB')):
+            for name, banner in banners.items():
                 folder = private_client_dir(root / name / 'bin')
                 binary = folder / name
                 binary.write_text('#!/bin/sh\nprintf "%s\\n" "' + banner + '"\n')
                 binary.chmod(0o700)
                 binaries[name] = str(binary)
+            # Seed the probe's own result cache for these trusted scripts, so
+            # the version probe cannot lose to fork/exec timing under load.
+            # Snapshot, trust, selection and consent still run for real.
+            probe_results = {}
+            for name, banner in banners.items():
+                version = server_info.tool_version_tuple(banner)
+                probe_results[client_tools._probe_key(name, binaries[name])] = dict(
+                    version=banner, version_tuple=list(version),
+                    engine=server_info.detect_flavor(banner), available=True)
             calls = []
             lock = threading.Lock()
 
@@ -297,6 +304,7 @@ class GaleraPeerTests(unittest.TestCase):
                                                {'mysql': None, 'mariadb': None}, clear=True))
             stack.enter_context(mock.patch.dict(connector._CLIENT_RESOLUTIONS, clear=True))
             stack.enter_context(mock.patch.dict(client_tools._FACTS, clear=True))
+            stack.enter_context(mock.patch.dict(client_tools._PROBE_CACHE, probe_results))
             stack.enter_context(mock.patch.object(connector, '_run_bounded', side_effect=spawn))
             yield calls, binaries
 
@@ -1698,12 +1706,6 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertIn('reset', finding['text'])
         self.assertIn('since start', finding['text'])
         self.assertNotIn('Writes waited', finding['text'])
-
-    def test_python_37_syntax(self):
-        for module in (galera_peers, connection_groups, topology_group, connector, group_members):
-            with Path(module.__file__).open(encoding='utf-8') as handle:
-                options = {'feature_version': 7} if sys.version_info >= (3, 8) else {}
-                ast.parse(handle.read(), filename=module.__file__, **options)
 
     def test_error_logging_after_revocation_never_looks_up_another_secret(self):
         secret = self.store.secrets[self.names[1]]

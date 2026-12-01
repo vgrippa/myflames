@@ -3,12 +3,11 @@
 No live server coverage is claimed. Every account read below must be a
 single evidence packet; a router can switch its answering node at any read.
 """
-import io
 import types
 import unittest
 from unittest import mock
 
-from myflames import accounts, accounts_api, dbops, replication, ui, workspace_cli
+from myflames import accounts, accounts_api, dbops, replication, ui
 from myflames.connection_groups import ProfileReadError
 from myflames.connector import ConnectorError
 import test_accounts as account_fixtures
@@ -95,7 +94,7 @@ class AccountScopeTests(unittest.TestCase):
         for engine in ('mysql', 'mariadb'):
             with self.subTest(engine=engine):
                 router = AccountRouter(engine, exists=False)
-                plan = accounts.plan_create(router, 'app', password='fixture-secret')
+                plan = accounts.plan_change(router, 'create', 'app', password='fixture-secret')
                 self.assertFalse(plan['before']['exists'])
                 self.assertTrue(plan['statements'])
                 self.assertEqual(router.writes, [])
@@ -106,7 +105,7 @@ class AccountScopeTests(unittest.TestCase):
         router.fail_at, router.read_error = 'SHOW CREATE USER', error
         scope = dbops.TargetEvidenceConnection(router)
         with self.assertRaises(ProfileReadError) as caught:
-            accounts.plan_lock(scope, 'app')
+            accounts.plan_change(scope, 'lock', 'app')
         self.assertIs(caught.exception, error)
         calls = len(router.packets)
         for operation in (scope.check, lambda: scope.run('SELECT 1'), lambda: scope.run_stdin('ALTER USER app')):
@@ -118,7 +117,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_apply_optional_identity_failure_is_refused_before_stale(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         router.route = lambda body, n: router.second if 'SHOW CREATE USER' in body else router.first
         out = accounts.apply(router, plan, plan['expect'], confirmed=True, store=self.store)
         self.assertEqual((out['status'], out['outcome']), ('refused', 'identity_unavailable'))
@@ -127,7 +126,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_apply_checks_guard_failure_before_requesting_a_typed_name(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         def optional_guard(*args, **kwargs):
             scope = kwargs['conn']
             router.route = lambda body, n: router.second
@@ -143,7 +142,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_post_write_identity_failure_is_unknown_in_result_and_audit(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         router.route = lambda body, n: router.second if router.writes and 'SHOW CREATE USER' in body else router.first
         out = accounts.apply(router, plan, plan['expect'], confirmed=True, store=self.store)
         self.assertEqual((out['status'], out['outcome']), ('unknown', 'unverified'))
@@ -155,7 +154,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_final_audit_remains_pending_until_readback_then_keeps_after_state(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         pending = []
         def route(body, n):
             if router.writes:
@@ -177,7 +176,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_post_write_consent_failure_keeps_unknown_result_and_audit(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         answer = router.answer
         def lose_consent(body, flags):
             if router.writes and 'SHOW CREATE USER' in body:
@@ -193,7 +192,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_verified_post_write_read_error_completes_as_sent(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         answer = router.answer
         def read_error(body, flags):
             if router.writes and 'SHOW GRANTS FOR `app`' in body:
@@ -208,7 +207,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_identity_error_without_server_error_code_is_audited(self):
         router = AccountRouter()
-        plan = accounts.plan_lock(router, 'app')
+        plan = accounts.plan_change(router, 'lock', 'app')
         error = ConnectorError('The identity check could not run.')
         error.identity_outcome = 'identity_unavailable'
         with mock.patch.object(accounts, '_run_stdin', side_effect=error):
@@ -381,25 +380,3 @@ class ReplicationScopeTests(unittest.TestCase):
         self.assertTrue(loop._receiver_required)
         self.assertIsNone(loop._thread)
 
-    def test_cli_preserves_advertised_receiver_coverage_and_scope(self):
-        reader, _ = replica_fixtures.replay('replication', 'mysql-8.4-gtid-error')
-        scope_seen = []
-        def coverage(conn, report):
-            scope_seen.append(conn)
-            return {'receiver_guard': 'on'}
-        loop = mock.Mock()
-        loop.run.return_value = {'message': 'Stopped.', 'stop_reason': 'max_skips', 'needs_attention': False}
-        def connect(args, state, work):
-            return work(reader)
-        with mock.patch.object(workspace_cli, '_replication_connect', side_effect=connect), \
-                mock.patch.object(replication, 'receiver_guard_plan', side_effect=coverage), \
-                mock.patch.object(replication, 'SkipLoop', return_value=loop) as factory, \
-                mock.patch('sys.stdout', io.StringIO()), mock.patch('sys.stderr', io.StringIO()):
-            with self.assertRaises(SystemExit) as exit_code:
-                workspace_cli._replication_skip_loop(['--host', 'db', '--user', 'u', '--channel', '',
-                                                       '--errors', '1062', '--max', '1', '--yes'])
-        self.assertEqual(exit_code.exception.code, 0)
-        self.assertTrue(factory.call_args[1]['receiver_required'])
-        self.assertIs(factory.call_args[0][0], scope_seen[0])
-        self.assertIsInstance(scope_seen[0], dbops.TargetEvidenceConnection)
-        self.assertIsNotNone(scope_seen[0].variables)

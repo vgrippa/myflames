@@ -463,6 +463,23 @@ class TestWriteHTTP(unittest.TestCase):
                     for guard in guards:
                         guard.assert_not_called()
 
+    def test_unencodable_result_on_a_sql_outcome_path_is_unknown_not_refused(self):
+        # SA1 H-b: the statement already ran; a NaN in the answer is a 500.
+        with mock.patch.object(ui, 'api_response', return_value={'status': 'ok', 'value': float('nan')}), \
+                mock.patch.object(ui, '_log_unexpected_error'):
+            status, result = self.post('/api/live/kill', self.payload('/api/live/kill'))
+        self.assertEqual(status, 500)
+        self.assertNotIn('NaN', json.dumps(result))
+
+    def test_content_length_takes_decimal_digits_only(self):
+        # SA1 H-e: int() accepts "1_0" and "+2"; the server does not.
+        body = json.dumps(self.payload('/api/editor/run')).encode('utf-8')
+        for value in ('1_0', '+2', '0x10'):
+            with self.subTest(value=value), mock.patch.object(ui, 'api_response') as dispatch:
+                status, _ = self.post('/api/editor/run', raw=body, headers={'Content-Length': value})
+                self.assertEqual(status, 400)
+                dispatch.assert_not_called()
+
     def test_error_status_mapping(self):
         cases = ((editor_session.EditorError('tab busy', 'busy'), 409, 'busy'),
                  (editor_session.EditorError('no tab', 'no_session'), 400, 'no_session'),

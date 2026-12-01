@@ -56,6 +56,35 @@ def _banner_version(banner, name):
     return tuple(int(n) for n in match.group(1).split('.')) if match else (0, 0, 0)
 
 
+#: Version probe time limits: a busy computer can delay a healthy client
+#: past the first, so one longer attempt follows before it counts as
+#: unavailable (B30). Timeouts are never cached.
+_PROBE_TIMEOUTS = (8, 30)
+
+
+def _run_version(argv, env, cancel, stop, limit):
+    """Run ``<client> --version`` within *limit* seconds (TimeoutExpired)."""
+    from . import read_cancel
+    if cancel is None:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=limit, env=env)
+    # The bounded runner polls cancellation and kills/reaps the process
+    # group before the probe's temporary HOME closes, including an ordinary
+    # discovery owned by a live read. A warm-up stop and the caller's read
+    # cancellation both end it.
+    outer_cancel = read_cancel.current()
+    if stop is not None and outer_cancel is not None:
+        class ProbeCancellation:
+            def is_set(self):
+                return stop.is_set() or outer_cancel.is_set()
+
+        cancel = ProbeCancellation()
+    with read_cancel.scope(cancel, guard=read_cancel.current_guard()):
+        child = connector._run_bounded(argv, timeout=limit, input=b'', env=env, kill_tree=True)
+    child.stdout += child.stderr
+    return child
+
+
 def probe(name, binary, refresh=False, job=None, stop=None):
     """Return independent lifecycle-compatible banner fields; successes use LRU.
 
@@ -114,24 +143,17 @@ def probe(name, binary, refresh=False, job=None, stop=None):
                 argv = [os.path.abspath(binary), '--version']
                 env = lifecycle._clean_env(home, shell=name == 'mysqlsh')
                 cancel = stop if stop is not None else read_cancel.current()
-                if cancel is None:
-                    child = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                           stderr=subprocess.STDOUT, timeout=8, env=env)
-                else:
-                    # The bounded runner polls cancellation and kills/reaps the
-                    # process group before the probe's temporary HOME closes,
-                    # including an ordinary discovery owned by a live read. A
-                    # warm-up stop and the caller's read cancellation both end it.
-                    outer_cancel = read_cancel.current()
-                    if stop is not None and outer_cancel is not None:
-                        class ProbeCancellation:
-                            def is_set(self):
-                                return stop.is_set() or outer_cancel.is_set()
-
-                        cancel = ProbeCancellation()
-                    with read_cancel.scope(cancel, guard=read_cancel.current_guard()):
-                        child = connector._run_bounded(argv, timeout=8, input=b'', env=env, kill_tree=True)
-                    child.stdout += child.stderr
+                child = None
+                for limit in _PROBE_TIMEOUTS:
+                    try:
+                        child = _run_version(argv, env, cancel, stop, limit)
+                        break
+                    except subprocess.TimeoutExpired:
+                        # A busy computer can delay a healthy client's
+                        # --version past the first limit (B30): try once more
+                        # with a longer one before calling it unavailable.
+                        if limit == _PROBE_TIMEOUTS[-1]:
+                            raise
             banner = child.stdout.decode('utf-8', 'replace').strip()[:4096]
             # Preserve lifecycle's historical tuple semantics here. Discovery
             # derives its distribution version from this cached banner instead.
@@ -153,7 +175,10 @@ def probe(name, binary, refresh=False, job=None, stop=None):
                     result.update(available=False, error='The resolved program is not MySQL Shell.')
             if not result['available']:
                 result.setdefault('error', 'Version probe failed or returned an unrecognized version.')
-        except (OSError, subprocess.TimeoutExpired, connector.ConnectorError) as exc:
+        except subprocess.TimeoutExpired:
+            result['error'] = ('The program did not answer --version within %d seconds; the computer may be busy. '
+                               'Try again.' % _PROBE_TIMEOUTS[-1])
+        except (OSError, connector.ConnectorError) as exc:
             result['error'] = str(exc) if isinstance(exc, connector.ClientMissingError) else type(exc).__name__
         with _PROBE_LOCK:
             if (result['available'] and _banner_version(result['version'], name) != (0, 0, 0)

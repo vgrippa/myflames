@@ -4,22 +4,48 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { backendEnvironment, startBackend, sameOrigin, externalLink, dataPath, isolatedBackendHome, toolGroupsFile } = require('./backend.cjs');
+const { backendEnvironment, startBackend, sameOrigin, externalLink, isolatedBackendHome, createDataFolder, toolGroupsFile, launchTempDirectory } = require('./backend.cjs');
 const { SmokePhases } = require('./smoke-timing.cjs');
 const updater = require('./updater.cjs');
+const { guardWebContents } = require('./web-contents-guard.cjs');
 
 app.setName('myflames');
 process.on('SIGTERM', () => app.quit());
 process.on('SIGINT', () => app.quit());
 app.enableSandbox();
-const dataDirectory = dataPath(process.env.MYFLAMES_DESKTOP_DATA ||
-  path.join(app.getPath('appData'), app.isPackaged ? 'myflames-desktop' : 'myflames-desktop-development'), os.homedir());
-fs.mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
+// WebTransport (HTTP/3) bypasses session.webRequest just like WebRTC, and the
+// workspace uses neither API. Disable the Blink runtime feature so no
+// renderer can open a WebTransport session (the feature name comes from
+// Chromium's runtime_enabled_features.json5; security audit SA2).
+app.commandLine.appendSwitch('disable-blink-features', 'WebTransport');
+// Electron sets process.windowsStore only in a copy installed from an
+// AppX/MSIX package (the Microsoft Store). The Store updates that copy, and it
+// keeps its own data folder name, so it never opens an NSIS install's data:
+// Windows would change existing files there in place but put new ones (a
+// SQLite journal, the vault's temporary file) in the package's LocalCache.
+const windowsStore = process.platform === 'win32' && process.windowsStore === true;
+const dataFolderName = !app.isPackaged ? 'myflames-desktop-development' : windowsStore ? 'myflames-desktop-store' : 'myflames-desktop';
+const customDataFolder = !!process.env.MYFLAMES_DESKTOP_DATA;
+// createDataFolder returns the folder's real path: a Microsoft Store copy's
+// AppData folders really live in its package's LocalCache.
+const dataDirectory = createDataFolder(process.env.MYFLAMES_DESKTOP_DATA ||
+  path.join(app.getPath('appData'), dataFolderName), os.homedir());
 app.setPath('userData', dataDirectory);
 app.setPath('sessionData', path.join(dataDirectory, 'chromium'));
+// On Windows the default data folder is the roaming AppData, which can be a
+// redirected share: the folders the app executes files from (updates, tools,
+// runtime) live under the machine-local folder instead (security audit
+// SA2-4). macOS and Linux keep one root, covered by the owner and mode
+// checks. Electron's app.getPath has no machine-local name (asking for one
+// throws at startup), so Windows reads %LOCALAPPDATA%; machineDataRoot keeps
+// the roaming root unless it is a drive-absolute local path.
+const localAppData = process.platform === 'win32' ? process.env.LOCALAPPDATA || '' : null;
+const machineDirectory = createDataFolder(updater.machineDataRoot({ platform: process.platform, dataDirectory,
+  localAppData,
+  folder: dataFolderName, customDataFolder }), os.homedir());
 // The backend downloads and checks an update here (MYFLAMES_UPDATES_DIR);
 // updater.cjs reads it back from this fixed folder only.
-const updatesDirectory = path.join(dataDirectory, 'updates');
+const updatesDirectory = path.join(machineDirectory, 'updates');
 fs.mkdirSync(updatesDirectory, { recursive: true, mode: 0o700 });
 // mkdir leaves an existing folder's mode alone; updater.checkFolder refuses
 // one that is shared, owned by someone else or a link.
@@ -41,16 +67,32 @@ function prepareToolsDirectory(dataDirectory) {
   }
   return directory;
 }
-const toolsDirectory = prepareToolsDirectory(dataDirectory);
+const toolsDirectory = prepareToolsDirectory(machineDirectory);
 let backend, launching, window, quitting = false, exiting = false, fatal = false, blockedSmokeRequests = 0;
 // The update the person chose to install ({ version, relaunch }), and the
 // macOS restart that lets Squirrel.Mac quit the app itself.
 let preparedUpdate = null, preparing = null, restartingForUpdate = false;
 const smoke = process.argv.includes('--smoke') && (!app.isPackaged || process.env.MYFLAMES_DESKTOP_SMOKE === '1');
-if (!app.requestSingleInstanceLock()) app.quit();
+// A packaged app must never open the unauthenticated loopback DevTools
+// endpoint these Chromium switches create. The packaged smokes attach through
+// it, so they set MYFLAMES_DESKTOP_AUTOMATION=1 as the explicit opt-in; any
+// other packaged launch with the switch refuses to start instead of serving
+// the endpoint (security audit SA2-3).
+function refuseRemoteDebugging(application, env) {
+  if (!application.isPackaged || env.MYFLAMES_DESKTOP_AUTOMATION) return false;
+  return application.commandLine.hasSwitch('remote-debugging-port') ||
+    application.commandLine.hasSwitch('remote-debugging-pipe');
+}
+if (refuseRemoteDebugging(app, process.env)) {
+  process.stderr.write('Refusing to start: the packaged myflames app does not accept remote debugging switches.\n');
+  app.quit();
+} else if (!app.requestSingleInstanceLock()) app.quit();
 else {
   // After the lock: a second launch must not remove an update being staged.
   updater.removeStale(updatesDirectory, app.getVersion());
+  // A staged installer left in the roaming updates folder Windows used
+  // before the machine-local move must never run: it is deleted unread.
+  if (machineDirectory !== dataDirectory) updater.purgeLegacy(path.join(dataDirectory, 'updates'), process.platform);
   // An autoUpdater error with no listener would throw in the main process;
   // prepareMac listens while it works, and this keeps any later one harmless.
   autoUpdater.on('error', () => {});
@@ -96,8 +138,9 @@ function bundleWritable() {
 function updateSupport() {
   const reason = updater.unsupportedReason({ platform: process.platform, packaged: app.isPackaged,
     inApplications: process.platform === 'darwin' && app.isInApplicationsFolder(), bundleWritable: bundleWritable(),
-    customDataFolder: !!process.env.MYFLAMES_DESKTOP_DATA });
-  return { ok: true, supported: !reason, reason, ready: preparedUpdate ? preparedUpdate.version : null };
+    customDataFolder: !!process.env.MYFLAMES_DESKTOP_DATA,
+    machineLocal: updater.machineFolderLocal({ platform: process.platform, machineDirectory, dataDirectory }), windowsStore });
+  return { ok: true, supported: !reason, reason, ready: preparedUpdate ? preparedUpdate.version : null, store: windowsStore };
 }
 // Check the staged update again and give it to the platform installer. The
 // page passes nothing: the file and its checksum come from the updates folder.
@@ -176,7 +219,11 @@ async function start() {
     cwd: app.isPackaged ? process.resourcesPath : root, env,
     // Where the backend lists the dump, restore and clone tool process groups
     // it owns, so quitting stops them even if the backend must be killed.
-    groupsFile: process.platform === 'win32' ? null : toolGroupsFile(dataDirectory),
+    groupsFile: process.platform === 'win32' ? null : toolGroupsFile(machineDirectory),
+    // A private per-launch temp folder (TEMP, TMP, TMPDIR) for the backend's
+    // client option files: removed when the backend exits; earlier launches'
+    // folders are swept inside launchTempDirectory.
+    tempDirectory: launchTempDirectory(machineDirectory),
   });
   backend = await launching;
   if (quitting) { await backend.stop(); return; }
@@ -185,6 +232,13 @@ async function start() {
   const launchUrl = backend.url;
   const origin = new URL(launchUrl).origin;
   backend.url = null; // Only the initial load needs this one-use secret.
+  // App-wide rules for every webContents, not only the workspace window's:
+  // deny window.open, refuse webview attach, refuse navigation and redirects
+  // off the workspace origin, and close the WebRTC path (security audit SA2).
+  // Registered before the window exists so its webContents is covered too;
+  // the window's own setWindowOpenHandler below then replaces the guard's,
+  // keeping its allowed-external-link behavior.
+  guardWebContents(app, { sameOrigin, origin });
   const browserSession = session.fromPartition(`desktop-${crypto.randomUUID()}`);
   await browserSession.setProxy({ mode: 'direct' });
   // One permission is granted, and only to the workspace's own page: the

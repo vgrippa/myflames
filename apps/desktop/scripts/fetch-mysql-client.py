@@ -19,7 +19,9 @@ reference, a symlink, a fat or foreign-architecture binary. On Windows the
 programs also load the Visual C++ runtime, which the archive does not include;
 its DLLs are copied from the Visual Studio redistributable folder
 (VC/Redist/MSVC/<version>/x64/Microsoft.VC*.CRT, found with vswhere, or
---vc-runtime) so the client runs on a PC without the runtime installed.
+--vc-runtime), each checked first for a Valid Authenticode signature whose
+signer is Microsoft Corporation, so the client runs on a PC without the
+runtime installed.
 
 Standard library only. Usage (from anywhere):
 
@@ -403,6 +405,74 @@ def find_vc_runtime():
     return best[1] if best else None
 
 
+# The signer certificate's subject must carry exactly this organization; a
+# lookalike ("Microsoft Corporationally", "Microsoft Corporation Ltd") fails,
+# and so does the text inside a quoted value (CN="x, O=Microsoft Corporation").
+MICROSOFT_ORG_COMPONENT = 'O=Microsoft Corporation'
+
+
+def _dn_components(subject):
+    """The comma-separated components of a distinguished name as Windows
+    prints it: a comma inside a double-quoted value does not split."""
+    parts, current, quoted = [], [], False
+    for char in subject:
+        if char == '"':
+            quoted = not quoted
+        if char == ',' and not quoted:
+            parts.append(''.join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    parts.append(''.join(current).strip())
+    return parts
+
+
+def _powershell():
+    """Windows PowerShell by its full path, never a program found on PATH."""
+    root = os.environ.get('SystemRoot') or r'C:\Windows'
+    return os.path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+
+
+def _authenticode_verdict(path):
+    """Get-AuthenticodeSignature for *path* as {'Status': ..., 'Subject': ...}.
+
+    The path travels in an environment variable, never joined into the command
+    text, so a path holding quotes or command separators stays inert.
+    """
+    command = ('Get-AuthenticodeSignature -LiteralPath $env:MYFLAMES_VC_DLL_PATH | '
+               'ForEach-Object { [PSCustomObject]@{ Status = $_.Status.ToString(); '
+               'Subject = $_.SignerCertificate.Subject } } | ConvertTo-Json -Compress')
+    env = dict(os.environ)
+    env['MYFLAMES_VC_DLL_PATH'] = path
+    try:
+        result = subprocess.run([_powershell(), '-NoProfile', '-NonInteractive', '-Command', command],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refused('%s: could not run Get-AuthenticodeSignature: %s' % (path, error))
+    if result.returncode != 0:
+        raise Refused('%s: Get-AuthenticodeSignature failed: %s'
+                      % (path, result.stderr.decode('utf-8', 'replace').strip()))
+    try:
+        verdict = json.loads(result.stdout.decode('utf-8'))
+    except ValueError:
+        raise Refused('%s: Get-AuthenticodeSignature printed no JSON: %s'
+                      % (path, result.stdout.decode('utf-8', 'replace').strip()))
+    if not isinstance(verdict, dict):
+        raise Refused('%s: unexpected Get-AuthenticodeSignature output: %r' % (path, verdict))
+    return verdict
+
+
+def verify_vc_dll(path, get_verdict=None):
+    """Refuse a Visual C++ runtime DLL that is not Authenticode-signed by Microsoft."""
+    verdict = (get_verdict or _authenticode_verdict)(path)
+    status, subject = verdict.get('Status'), verdict.get('Subject') or ''
+    if status != 'Valid':
+        raise Refused('%s: Authenticode status is %s; only Valid Microsoft-signed '
+                      'DLLs are bundled' % (path, status))
+    if MICROSOFT_ORG_COMPONENT not in _dn_components(subject):
+        raise Refused('%s: the signer %r is not Microsoft Corporation' % (path, subject))
+
+
 def plan_macos(archive, root):
     """Map output paths to (archive member, data) for the programs and the dylibs they load."""
     files, queue = {}, ['bin/mysql', 'bin/mysqldump']
@@ -426,8 +496,11 @@ def plan_macos(archive, root):
     return files
 
 
-def plan_windows(archive, root, vc_runtime):
-    """Map output paths to (origin, data) for the programs, their DLLs and the VC++ runtime."""
+def plan_windows(archive, root, vc_runtime, signature_check=None):
+    """Map output paths to (origin, data) for the programs, their DLLs and the VC++ runtime.
+
+    *signature_check*, when set, runs on each runtime DLL before it is read.
+    """
     in_bin = {}
     for name in archive.names():
         if name.startswith(root + '/bin/') and name.count('/') == 2 and PLAIN_DLL.match(posixpath.basename(name)):
@@ -460,6 +533,17 @@ def plan_windows(archive, root, vc_runtime):
                 raise Refused('%s is not a regular file' % source)
             with open(source, 'rb') as handle:
                 data = handle.read()
+            if signature_check is not None:
+                # Check a private copy of exactly the bytes that are bundled,
+                # so the file cannot change between the verdict and the copy.
+                checked = tempfile.mkdtemp(prefix='myflames-vc-check-')
+                try:
+                    copy = os.path.join(checked, os.path.basename(source))
+                    with open(copy, 'wb') as handle:
+                        handle.write(data)
+                    signature_check(copy)
+                finally:
+                    shutil.rmtree(checked, ignore_errors=True)
             origin = 'vc-runtime:' + source
             name = os.path.basename(source)
             relative = 'bin/' + name
@@ -540,7 +624,8 @@ def check(out, platform):
     return output
 
 
-def fetch(platform, lock_path=LOCK, cache=CACHE, out=OUT, vc_runtime=None, run_check=True):
+def fetch(platform, lock_path=LOCK, cache=CACHE, out=OUT, vc_runtime=None, run_check=True,
+          signature_check=None):
     lock = load_lock(lock_path)
     entry = lock.get('archives', {}).get(platform)
     if entry is None:
@@ -550,10 +635,15 @@ def fetch(platform, lock_path=LOCK, cache=CACHE, out=OUT, vc_runtime=None, run_c
         if not vc_runtime or not os.path.isdir(vc_runtime):
             raise Refused('the Visual C++ runtime folder was not found; install Visual Studio with the C++ '
                           'build tools, or pass --vc-runtime VC\\Redist\\MSVC\\<version>\\x64\\Microsoft.VC*.CRT')
+        if signature_check is None and os.name == 'nt':
+            signature_check = verify_vc_dll
+        # On non-Windows hosts Get-AuthenticodeSignature cannot run, so the
+        # DLLs are bundled unchecked there, exactly as before this check.
     archive = Archive(cached_archive(entry, cache), entry['url'].endswith('.zip'))
     try:
         root = entry['root']
-        files = plan_macos(archive, root) if platform == 'darwin-arm64' else plan_windows(archive, root, vc_runtime)
+        files = plan_macos(archive, root) if platform == 'darwin-arm64' else \
+            plan_windows(archive, root, vc_runtime, signature_check)
         extra = {name: (root + '/' + name, archive.read(root + '/' + name)) for name in ('LICENSE', 'README')}
     finally:
         archive.close()

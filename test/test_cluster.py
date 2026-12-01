@@ -10,7 +10,6 @@ matrix does not run (standalone servers, Performance Schema off, a denied
 account, multi-primary, a read replica, metadata 2.4.0). See
 test/_cluster_fixtures.py for where each comes from.
 """
-import ast
 import contextlib
 import copy
 import importlib.util
@@ -18,14 +17,13 @@ import inspect
 import io
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import _cluster_fixtures as F
-from _perf_replay import FakeFactory, assert_read_only as _assert_read_only, no_nan, run_cli, run_main
+from _perf_replay import FakeFactory, assert_read_only as _assert_read_only, no_nan
 from myflames import cluster as m, server_info, ui
 from myflames.connector import ConnectorError
 
@@ -3140,7 +3138,7 @@ class TestGalera(unittest.TestCase):
                  ({'wsrep_cluster_address': 'gcomm://a,A', 'hostname': 'b'}, (), None))
         for variables, members, expected in cases:
             with self.subTest(variables=variables, members=members):
-                self.assertEqual(m.configured_nodes(variables, {}, members), expected)
+                self.assertEqual(m.galera_membership(variables, {}, members)['expected'], expected)
         self.assertEqual(m.cluster_address_entries('gcomm://[fe80::1]:4567,B:4568?x=1'),
                          [('fe80::1', 4567), ('b', 4568)])
 
@@ -3222,8 +3220,6 @@ class TestGalera(unittest.TestCase):
         me = local(report)
         self.assertEqual((me['name'], me['status'], me['state']), ('galera-1', 'problem', 'Not replicating'))
         self.assertIn('not replicated', report['findings'][0]['text'])
-        code, out, err, _ = run_cli('cluster', ['--fail-on', 'problem'], F.conn('galera-11.8-wsrep-off'))
-        self.assertEqual(code, 1, err)
         # The provider not connected: not part of a cluster, said precisely.
         edit = F.editor((F.VARIABLES, F.pairs(wsrep_on='OFF')),
                         (F.WSREP, F.rows(lambda rs: [r for r in rs if r[0] in F.SERVER_WSREP_NAMES and r[0] not in (
@@ -3758,89 +3754,6 @@ class TestGroupReplication(unittest.TestCase):
         self.assertEqual(m.read_status(conn)['cluster']['topology'], 'multi_primary')
 
 
-class TestCLI(unittest.TestCase):
-    def setUp(self):
-        self.home = tempfile.TemporaryDirectory()
-        self.addCleanup(self.home.cleanup)
-        env = dict(os.environ, HOME=self.home.name, USERPROFILE=self.home.name, MYFLAMES_SECRET_BACKEND='vault')
-        env.pop('MYFLAMES_VAULT_PASSPHRASE', None)
-        patch = mock.patch.dict(os.environ, env, clear=True)
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def test_text_json_output_and_quiet(self):
-        code, out, err, factory = run_cli('cluster', ['-h', 'db', '-u', 'app'], F.conn('ic-8.4-healthy'))
-        self.assertEqual(code, 0)
-        self.assertIn('MySQL InnoDB Cluster mfcluster  [ok]', out)
-        # A name that equals the address is printed once; this connection in words.
-        self.assertNotIn('mf-ic-1:3306  mf-ic-1:3306', out)
-        self.assertIn('(this connection)', out)
-        # Router check-in: its age and UTC, never a bare server-time stamp.
-        self.assertRegex(out, r'last check-in \d+ s ago \(2026-10-20 \d\d:\d\d:\d\d UTC\)')
-        self.assertEqual(m.age_text(-3), '0 s ago')
-        self.assertEqual(m.age_text(150), '2 min ago')
-        self.assertIn('note:', err)
-        self.assertEqual(factory.options['query_timeout'], 30)
-        code, out, err, _ = run_cli('cluster', ['--json', '-q'], F.conn('galera-11.8-healthy'))
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)['schema_version'], 'cluster-1.1')
-        self.assertEqual(err, '')
-        path = os.path.join(self.home.name, 'cluster.json')
-        code, out, err, _ = run_cli('cluster', ['--json', '-o', path], F.conn('pxc-8.4-healthy'))
-        self.assertEqual((code, out), (0, ''))
-        with open(path, encoding='utf-8') as handle:
-            self.assertEqual(json.load(handle)['kind'], 'pxc')
-
-    def test_fail_on_levels(self):
-        cases = (('ic-8.4-healthy', 'problem', 0), ('ic-8.4-healthy', 'watch', 0),
-                 ('galera-11.8-donor', 'problem', 0), ('galera-11.8-donor', 'watch', 1),
-                 ('ic-8.4-no-quorum', 'problem', 1), ('mysql-8.4-standalone', 'watch', 0))
-        for name, level, expected in cases:
-            with self.subTest(scenario=name, level=level):
-                code, out, err, _ = run_cli('cluster', ['--fail-on', level], F.conn(name))
-                self.assertEqual(code, expected, err)
-                self.assertTrue(out)
-                self.assertIn('FAIL:' if expected else 'OK:', err)
-        code, out, err, _ = run_cli('cluster', ['--fail-on', 'watch', '-q'], F.conn('galera-11.8-donor'))
-        self.assertEqual((code, err), (1, ''))
-
-    def test_unavailable_and_connection_failure_exit_two(self):
-        code, out, err, _ = run_cli('cluster', [], F.conn('gr-8.4-denied'))
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('cannot read performance_schema.replication_group_members', err)
-        code, out, err, _ = run_cli('cluster', ['--json'], F.conn('gr-8.4-denied'))
-        self.assertEqual(code, 2)
-        self.assertFalse(json.loads(out)['available'])
-        conn = F.conn('ic-8.4-healthy')
-        conn.error = ConnectorError("mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL server")
-        code, out, err, _ = run_cli('cluster', ['--password=hunter2-not-real'], conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn("Can't connect", err)
-        self.assertNotIn('hunter2-not-real', err)
-        code, out, err, _ = run_cli('cluster', ['--fail-on', 'bad'], F.conn('ic-8.4-healthy'))
-        self.assertEqual(code, 2)
-
-    def test_not_a_cluster_is_success(self):
-        code, out, err, _ = run_cli('cluster', [], F.conn('mariadb-11.8-standalone'))
-        self.assertEqual(code, 0)
-        self.assertIn('Not part of a cluster', out)
-
-    def test_main_dispatch_help_and_root_listing(self):
-        code, out, err = run_main(['myflames', 'cluster', '--json', '-q'], F.conn('ic-8.4-healthy'))
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)['kind'], 'innodb_cluster')
-        code, out, err = run_main(['myflames', 'cluster', '--help'])
-        self.assertEqual(code, 0)
-        out = ' '.join(out.split())
-        for text in ('--profile', '--json', '--output', '--quiet', '--fail-on', 'Exit codes', 'Read-only',
-                     'Galera', 'Percona XtraDB Cluster', 'InnoDB Cluster', 'exits 0'):
-            self.assertIn(text, out)
-        code, out, err = run_main(['myflames', '--help'])
-        self.assertIn('cluster', out)
-
-    def test_python37_syntax(self):
-        for path in (Path(m.__file__), Path(__file__), Path(F.__file__)):
-            ast.parse(path.read_text(encoding="utf-8"), **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
 
 
 class TestAPI(unittest.TestCase):
@@ -3868,54 +3781,6 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(self.call(F.conn('mysql-8.4-standalone'))['kind'], 'none')
         self.assertFalse(self.call(F.conn('gr-8.4-denied'))['available'])
 
-
-class TestMCP(unittest.TestCase):
-    def setUp(self):
-        self.home = tempfile.TemporaryDirectory()
-        self.addCleanup(self.home.cleanup)
-        env = dict(os.environ, HOME=self.home.name, USERPROFILE=self.home.name, MYFLAMES_SECRET_BACKEND='vault')
-        env.pop('MYFLAMES_VAULT_PASSPHRASE', None)
-        patch = mock.patch.dict(os.environ, env, clear=True)
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def run_tool(self, name, detail='core'):
-        from myflames import mcp_server as mcp
-        conn = F.conn(name)
-        factory = FakeFactory(conn)
-        with mock.patch('myflames.connector.MySQLConnection', factory), \
-                mock.patch('myflames.workspace_cli._resolve_connection', return_value={
-                    'host': 'localhost', 'port': 3306, 'user': 'app', 'password': 'SAVED-SECRET'}) as resolve:
-            result = mcp.cluster_status_tool('fixture', detail=detail)
-        self.assertEqual(resolve.call_args[0][0].profile, 'fixture')
-        self.assertIsNone(resolve.call_args[0][0].password)
-        assert_read_only(self, conn, m.CLUSTER_TAG)
-        return result
-
-    def test_core_text_and_full_json_for_each_kind(self):
-        for name, kind in (('galera-11.8-healthy', 'galera'), ('pxc-8.4-healthy', 'pxc'),
-                           ('ic-8.4-degraded', 'innodb_cluster'), ('mysql-8.4-standalone', 'none')):
-            with self.subTest(scenario=name):
-                core = self.run_tool(name)
-                full = self.run_tool(name, 'full')
-                self.assertIsInstance(core, str)
-                self.assertEqual((full['schema_version'], full['kind']), ('cluster-1.1', kind))
-                self.assertLess(len(core), len(json.dumps(full)))
-                self.assertNotIn('SAVED-SECRET', core + json.dumps(full))
-                for f in full['findings']:
-                    self.assertIn(f['text'], core)
-
-    def test_tool_is_read_only_and_takes_no_password(self):
-        from myflames import mcp_server as mcp
-        fn = mcp.cluster_status_tool
-        self.assertIn('Read-only', fn.__doc__)
-        self.assertNotIn('password', inspect.signature(fn).parameters)
-        for kwargs in ({'detail': 'digest'}, {'profile': ''}, {'profile': None}):
-            with self.subTest(kwargs=kwargs), mock.patch('myflames.workspace_cli._resolve_connection') as resolve:
-                values = dict({'profile': 'fixture'}, **kwargs)
-                with self.assertRaises(ValueError):
-                    fn(**values)
-                resolve.assert_not_called()
 
 
 

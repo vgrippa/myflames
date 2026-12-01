@@ -800,7 +800,7 @@ def find_redundant_indexes(indexes):
     ``"duplicates"`` or ``"is a leftmost prefix of"``. The rules (BTREE key
     parts only; prefix lengths and direction compared; PRIMARY KEY never
     flagged; UNIQUE only as an exact duplicate of another unique index) are
-    the ones :func:`_rule_redundant_indexes` and ``myflames indexes`` share.
+    the ones :func:`_rule_redundant_indexes` and the Indexes view share.
     """
     out = []
     indexes = [(i, _index_signature(i)) for i in indexes]

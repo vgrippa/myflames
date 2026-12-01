@@ -23,6 +23,7 @@ or something that is not a readable regular file of at most 4 GiB
 Nothing is created or written here, and the file is not read beyond a
 permission check.
 """
+import errno
 import os
 import secrets
 import shutil
@@ -31,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import folder_picker
+from . import folder_picker, secret_store
 
 TIMEOUT = folder_picker.TIMEOUT
 PROMPT = 'Choose a CSV file to import into myflames'
@@ -255,6 +256,7 @@ def check_save_destination(path):
         raise ValueError('The file name is only an extension.')
     parent = os.path.realpath(parent)
     path = os.path.join(parent, base)
+    secret_store.check_public_path(path)
     if not os.path.isdir(parent):
         raise ValueError('The folder of %s does not exist.' % path)
     parent_identity = file_parent_identity(path)
@@ -269,6 +271,9 @@ _EXTENSION_CONFLICT = ('Adding .sql selects a file that already exists. '
                        'Use Save as and choose the full file name again to approve replacing it.')
 _PARENT_CHANGED = 'The file\'s folder has changed. Use Save as to choose the file again.'
 _OPEN_PARENT_CHANGED = 'The file\'s folder changed while it was being opened. Choose the file again.'
+#: A registered CSV or slow log was replaced (a link, a FIFO, another file)
+#: before it was reopened.
+FILE_CHANGED = 'The file changed since it was chosen. Choose it again.'
 # os.replace has the same dir_fd support as os.rename, but is not itself
 # listed in os.supports_dir_fd. A pinned directory keeps even a last-moment
 # ancestor swap from redirecting creation, replacement or cleanup.
@@ -341,6 +346,43 @@ def open_for_read(path, parent_identity):
     except OSError as exc:
         # A link swapped in for the file (ELOOP), or it is gone or unreadable.
         raise ValueError('Could not open the file (%s). Choose it again.' % (exc.strerror or exc))
+
+
+def file_identity(path):
+    """(device, inode) of a file being registered, to compare at reopen."""
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
+def open_registered_file(path, identity):
+    """Reopen a registered file for binary reading; returns the file object.
+
+    O_NOFOLLOW refuses a link swapped in after registration and O_NONBLOCK
+    keeps a FIFO swap from blocking the caller; the opened descriptor must
+    then be the same regular file (device and inode), else FILE_CHANGED.
+    Platforms without those flags (Windows has neither in this sense, and no
+    FIFOs a path swap can plant) still compare the identity, so a swap to a
+    different file is caught there too.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == getattr(errno, 'ELOOP', None):
+            # A link swapped in after the file was chosen.
+            raise ValueError(FILE_CHANGED) from None
+        # Gone or unreadable now: the same answer as before this check.
+        raise ValueError("The file cannot be read now (%s). Choose it again." % (exc.strerror or exc)) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != identity:
+            raise ValueError(FILE_CHANGED)
+        handle = os.fdopen(fd, 'rb')
+        fd = None
+        return handle
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def file_parent_identity(path):
@@ -526,6 +568,7 @@ def check_file(path):
     if not os.path.isabs(path):
         raise ValueError('Enter the full path of the file, starting at the root of the disk.')
     resolved = os.path.realpath(path)
+    secret_store.check_public_path(resolved)
     try:
         info = os.stat(resolved)
     except FileNotFoundError:

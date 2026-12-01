@@ -698,7 +698,7 @@ class TestCommits(RepoTest):
 
 class TestWorkflows(unittest.TestCase):
 
-    WORKFLOWS = ("test.yml", "integration.yml", "fixtures-drift.yml", "publish.yml")
+    WORKFLOWS = ("test.yml", "integration.yml", "fixtures-drift.yml")
 
     def _read_workflow(self, name):
         return (REPO / ".github" / "workflows" / name).read_text(encoding="utf-8")
@@ -711,32 +711,6 @@ class TestWorkflows(unittest.TestCase):
                 header = text.split("\njobs:\n", 1)[0]
                 self.assertRegex(header, r"(?m)^permissions:\n  contents: read$")
 
-    def test_publish_workflow_checkout_credentials_and_pinned_action(self):
-        text = self._read_workflow("publish.yml")
-        checkouts = []
-        current = []
-        for line in text.splitlines():
-            if line.startswith("      - "):
-                if current:
-                    checkouts.append("\n".join(current))
-                current = [line]
-            elif current and (line.startswith("        ") or not line.strip()):
-                current.append(line)
-            elif current:
-                checkouts.append("\n".join(current))
-                current = []
-        if current:
-            checkouts.append("\n".join(current))
-        checkout_steps = [step for step in checkouts if "uses: actions/checkout@" in step]
-        self.assertTrue(checkout_steps, "expected at least one actions/checkout step in publish.yml")
-        for step in checkout_steps:
-            self.assertRegex(step, r"(?m)^\s+persist-credentials:\s*false$")
-        self.assertIn(
-            "uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3",
-            text,
-        )
-        self.assertNotIn("pypa/gh-action-pypi-publish@release/", text)
-        self.assertRegex(text, r"(?m)^    permissions:\n      id-token: write\b")
 
 
 if __name__ == "__main__":

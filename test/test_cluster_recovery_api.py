@@ -20,6 +20,7 @@ import re
 import shlex
 import struct
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -233,6 +234,14 @@ class ClusterRecoveryAPITests(GroupCase):
                 mock.patch.object(sftp, 'SftpSession', side_effect=lambda **kw:
                                   FileTransport(self, {'host': kw['spec']['ssh_host']})):
             yield
+        # A failed collection raises at once while other nodes' readers finish
+        # on their worker threads and close their sessions just after; wait
+        # for them (bounded), so a leaked session still fails here.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (
+                self.clients.active == 0 and all(conn.closed for conn in self.clients.instances)
+                and all(conn.closed for conn in self.file_sessions)):
+            time.sleep(0.02)
         self.assertEqual(self.clients.active, 0)
         self.assertTrue(all(conn.closed for conn in self.clients.instances))
         self.assertTrue(all(conn.closed for conn in self.file_sessions))
@@ -475,13 +484,14 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.evidence(report, self.names[0], kind, facts={'seqno': '42'})
 
     def test_no_cli_or_mcp_path_reaches_recovery_or_host_runner(self):
-        paths = [ROOT / 'myflames/cli.py', ROOT / 'myflames/workspace_cli.py'] + sorted(
-            (ROOT / 'myflames').glob('mcp*.py'))
-        self.assertGreater(len(paths), 1)
-        for path in paths:
-            with self.subTest(path=path.name):
-                self.assertNotRegex(path.read_text(encoding='utf-8'),
-                                    r'cluster_recovery|galera_host|cluster/recovery')
+        # The command line and MCP server are gone; the desktop backend and
+        # ui.py are the only entry points left, and ui.py routes recovery
+        # through the API. backend.py must not reach recovery directly.
+        for name in ('cli.py', 'workspace_cli.py', 'mcp_server.py'):
+            with self.subTest(path=name):
+                self.assertFalse((ROOT / 'myflames' / name).exists())
+        self.assertNotRegex((ROOT / 'myflames/backend.py').read_text(encoding='utf-8'),
+                            r'cluster_recovery|galera_host|cluster/recovery')
 
     def test_review_run_mode_typed_name_and_untrusted_key_are_server_gates(self):
         report = self.prepare_stopped()
@@ -2841,6 +2851,36 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport(), self.host_run() as runner, self.assertRaises(ValueError):
             self.run_review(report, self.names[0], review)
         runner.assert_not_called()
+
+    def test_slow_node_ssh_read_is_reported_within_a_bounded_wait(self):
+        # A peer that never answers must not stall the whole collection: the
+        # shared wait reports the slow node and the other nodes still read.
+        report = self.prepare_stopped()
+        original = cluster_recovery._read_files
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+
+        def files(current, node, workspace, **kwargs):
+            if node['node'] == self.names[1]:
+                if not stuck.wait(20):
+                    raise RuntimeError('The slow node was abandoned, not awaited.')
+                raise AssertionError('The bounded wait returned before the slow node.')
+            return original(current, node, workspace, **kwargs)
+
+        with self.transport(), mock.patch.object(cluster_recovery, '_read_files', side_effect=files), \
+                mock.patch.object(cluster_recovery, 'SSH_COLLECT_TIMEOUT', 1):
+            started = time.monotonic()
+            report = self.collect(report['session'])
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 20)
+        session = cluster_recovery._registry(self.workspace).sessions[report['session']]
+        slow = session['nodes'][self.names[1]]
+        self.assertEqual(slow['ssh'], 'failed')
+        self.assertIn('did not answer its SSH file read', slow['ssh_reason'])
+        self.assertIsNone(slow['grastate'])
+        for name in (self.names[0], self.names[2]):
+            self.assertEqual(session['nodes'][name]['ssh'], 'linked')
+            self.assertIsNotNone(session['nodes'][name]['grastate'])
 
     def test_run_looks_up_node_only_after_session_lock_is_held(self):
         report = self.prepare_stopped()

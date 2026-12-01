@@ -142,8 +142,8 @@ from .connection_groups import ProfileReadError, grouped_read, probe_note, recor
 from .connector import ConnectorError, terminal_text
 from .perf_common import Reader, _duration_text, _version_tuple, denied, now, preflight, reason
 from .reviewed_writes import same_reviewed_value
-from .server_info import identity_from_version, product_identity, product_name, server_label
-from .topology_links import _host_key, _norm_host, is_loopback as _is_loopback
+from .server_info import identity_from_version, product_identity, server_label
+from .topology_links import _host_key, is_loopback as _is_loopback
 
 SCHEMA_VERSION = "replication-1.0"
 SKIP_SCHEMA_VERSION = "replication-skip-1.0"
@@ -162,13 +162,13 @@ LAG_WATCH_S = 60
 GROUP_REPLICATION_CHANNELS = ("group_replication_applier", "group_replication_recovery")
 GR_NOTE = "Group Replication member, not judged here."
 #: Why a Group Replication member with no other channel is not a replica.
-GR_NOT_REPLICA = "Its %s %s to Group Replication: Cluster (myflames cluster) shows the group."
+GR_NOT_REPLICA = "Its %s %s to Group Replication: the Cluster place shows the group."
 #: Why a Galera node, or a configured Group Replication member, is not a replica.
-GALERA_NOT_REPLICA = "It is a Galera node: Cluster (myflames cluster) shows replication between the nodes."
-GR_CONFIGURED_NOT_REPLICA = "Group Replication is configured on it: Cluster (myflames cluster) shows the group."
+GALERA_NOT_REPLICA = "It is a Galera node: the Cluster place shows replication between the nodes."
+GR_CONFIGURED_NOT_REPLICA = "Group Replication is configured on it: the Cluster place shows the group."
 #: The note on a report that set Group Replication channels apart.
 GR_CHANNELS_NOTE = ("Group Replication's own channels (%s) are not asynchronous replication and are not "
-                    "listed here: Cluster (myflames cluster) shows the group.")
+                    "listed here: the Cluster place shows the group.")
 
 #: Error codes the skip loop offers, with their meaning. None is preselected.
 COMMON_ERRORS = {1062: "duplicate key", 1032: "row not found", 1452: "foreign key: no parent row"}
@@ -501,7 +501,7 @@ def read_status(conn, source_versions=False, profiles=(), open_profile=None, rep
                     "schema_version": SCHEMA_VERSION, "engine": "mysql", "flavor": "readyset",
                     "server_product": "Readyset", "server_version": rs_ver, "captured_at": now(),
                     "uptime_s": None, "available": True,
-                    "message": "This connection is a Readyset instance (%s): Readyset (myflames readyset) shows its "
+                    "message": "This connection is a Readyset instance (%s): the Readyset place shows its "
                                "upstream replication and caches." % (rs_ver or "Readyset"),
                     "replica": False, "readyset_hint": True, "statement": "SHOW READYSET VERSION",
                     "gtid": {}, "settings": {}, "global_skip_counter": None, "channels": [],
@@ -1781,16 +1781,6 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
     return open_profile
 
 
-def saved_profiles(store, current_profile_id=None):
-    """The saved connections (no secrets), or none when the store cannot be read."""
-    try:
-        from .connection_groups import current_profile, members
-        profiles = [p for p in store.list("profile") if isinstance(p, dict)]
-        return members(profiles, current_profile(profiles, current_profile_id))
-    except Exception:  # an unreadable workspace store must not fail a status read
-        return []
-
-
 def _worse(status, new):
     order = {"ok": 0, "unknown": 1, "watch": 2, "problem": 3}
     return new if order[new] > order[status] else status
@@ -2912,7 +2902,7 @@ class SkipLoop(object):
     It stops at once on the conditions in :data:`STOP_REASONS`; :meth:`stop`
     takes effect before the next skip and wakes a waiting loop.
 
-    :meth:`run` runs the loop in the calling thread (the CLI);
+    :meth:`run` runs the loop in the calling thread;
     :meth:`start` runs it in a daemon thread (the workspace). *clock* and
     *sleep* are injectable for tests; *on_event* receives each event dict
     (``skip``, ``stopped``, and ``receiver_guard`` when starting without
@@ -3584,8 +3574,8 @@ def format_text(report):
         plan = channel.get("skip_plan")
         if plan:
             if plan["available"]:
-                out.append("  To skip this one transaction (%s): myflames replication skip --channel %s" % (
-                    plan["method"], _shell_word(channel["name"])))
+                out.append("  To skip this one transaction (%s): Skip this transaction… in the Replication "
+                           "view (channel %s)" % (plan["method"], channel["name"]))
             else:
                 out.append("  No safe automatic skip: " + plan["message"])
     return terminal_text("\n".join(out)) + "\n"
@@ -3608,46 +3598,3 @@ def source_version_text(value):
         return "Source version: %s%s (%s)" % (product + " " if product else "", value["version"], how)
     return " ".join(part for part in ("Source version: unknown.", value.get("reason"), value.get("hint")) if part)
 
-
-def _shell_word(text):
-    return text if re.match(r"^[\w.@:-]+$", text or "") else "'%s'" % (text or "").replace("'", "'\\''")
-
-
-def describe_plan(plan, label="channel"):
-    """The confirmation text for one skip: target, error, statements, drift."""
-    lines = ["Skip one failed transaction on %s %r (%s %s)." % (label, plan["channel"], plan["engine"],
-                                                               plan.get("server_version") or "?"),
-             "  Error %s: %s" % (plan["error"]["errno"], plan["error"]["message"] or "?")]
-    skip = plan["skip"]
-    if skip.get("gtid"):
-        lines.append("  Transaction: %s" % skip["gtid"])
-    if skip.get("exec_file"):
-        lines.append("  Applied up to: %s:%s%s" % (skip["exec_file"], skip.get("exec_pos"),
-                                                    ", failed transaction ends at %s" % skip["end_log_pos"]
-                                                    if skip.get("end_log_pos") else ""))
-    if skip.get("table"):
-        lines.append("  Table: %s" % skip["table"])
-    lines.append("  Statements (one client session):")
-    lines.extend("    %s;" % s for s in plan["statements"])
-    lines.append("  Privileges: %s" % plan["privileges"])
-    for note in plan["notes"]:
-        lines.append("  Note: %s" % note)
-    lines.append("  Warning: %s" % DRIFT_WARNING)
-    return terminal_text("\n".join(lines))
-
-
-def format_skip(result):
-    """Human text for a replication-skip-1.0 result."""
-    out = [result.get("message") or result.get("status") or "?"]
-    if result.get("status") == "skipped":
-        out.append("Next: " + " ".join(AFTER_SKIP_STEPS))
-    return terminal_text("\n".join(out)) + "\n"
-
-
-def format_loop_event(event):
-    if event.get("event") == "skip":
-        what = event.get("gtid") or ("%s:%s" % (event.get("exec_file"), event.get("exec_pos")))
-        return terminal_text("%s  skip %d: error %s on %s%s" % (
-            event.get("at", "")[11:19], event.get("count", 0), event.get("errno"), what,
-            " (table %s)" % event["table"] if event.get("table") else "")) + "\n"
-    return terminal_text(event.get("message") or "") + "\n"

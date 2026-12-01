@@ -7,6 +7,17 @@ import puppeteer from "puppeteer";
 
 const workspace = fileURLToPath(new URL("../", import.meta.url));
 const mermaidDist = path.join(workspace, "node_modules", "mermaid", "dist");
+// The shipped build (npm run build): its Mermaid chunk carries the app's own
+// aliases (the layout stub in vite.config.ts), so the cases run against what
+// the Database diagram loads, not the upstream package (B27).
+const builtAssets = path.join(workspace, "..", "..", "myflames", "ui_assets", "assets");
+assert.ok(fs.existsSync(builtAssets), "Run npm run build first: the suite tests the built Mermaid chunk.");
+const diagramChunk = fs.readdirSync(builtAssets).find(name => /^SchemaDiagram-[\w-]+\.js$/.test(name));
+assert.ok(diagramChunk, "The built SchemaDiagram chunk is missing.");
+const builtImport = fs.readFileSync(path.join(builtAssets, diagramChunk), "utf8")
+  .match(/import\("\.\/(mermaid\.core-[\w-]+\.js)"\)\.then\(\w+=>\w+\.(\w+)\)/);
+assert.ok(builtImport, "Could not find how the built Database diagram imports Mermaid.");
+const [, builtChunk, builtExport] = builtImport;
 const mermaidVersion = JSON.parse(fs.readFileSync(path.join(workspace, "node_modules", "mermaid", "package.json"), "utf8")).version;
 // The app's Mermaid configuration (src/SchemaDiagram.tsx imports the same file).
 const mermaidConfig = JSON.parse(fs.readFileSync(path.join(workspace, "src", "mermaid-config.json"), "utf8"));
@@ -49,8 +60,8 @@ const pinCases = [
   ["front matter, grid", `---\nconfig:\n  layout: grid\n  look: handDrawn\n---\n${base}`],
 ];
 
-// Serve Mermaid's ESM build from a fake origin so each chunk it loads is a
-// request this test sees; every other request (an external URL) is refused.
+// Serve the built app's assets from a fake origin so each chunk Mermaid loads
+// is a request this test sees; a request to any other host is refused.
 const origin = "http://mermaid.test";
 const requested = [];
 const refused = [];
@@ -67,7 +78,15 @@ try {
     const url = request.url();
     if (url === `${origin}/`) {
       return void request.respond({ status: 200, contentType: "text/html",
-        body: '<!doctype html><html><body><div id="preview"></div></body></html>' });
+        // #root: the built Mermaid chunk shares the app entry chunk, which mounts there.
+        body: '<!doctype html><html><body><div id="root" hidden></div><div id="preview"></div></body></html>' });
+    }
+    if (url.startsWith(`${origin}/assets/`)) {
+      const file = path.join(builtAssets, decodeURIComponent(new URL(url).pathname).slice("/assets/".length));
+      if (file.startsWith(builtAssets + path.sep) && fs.existsSync(file)) {
+        requested.push(path.basename(file));
+        return void request.respond({ status: 200, contentType: "text/javascript", body: fs.readFileSync(file) });
+      }
     }
     if (url.startsWith(`${origin}/`)) {
       const file = path.join(mermaidDist, decodeURIComponent(new URL(url).pathname));
@@ -76,15 +95,22 @@ try {
         return void request.respond({ status: 200, contentType: "text/javascript", body: fs.readFileSync(file) });
       }
     }
+    // The app entry's own requests to this test origin (its API, fonts) are
+    // answered empty; only a request to any other host is a refusal.
+    if (url.startsWith(`${origin}/`))
+      return void request.respond({ status: 404, contentType: "application/json", body: "{}" });
     refused.push(url);
     request.abort();
   });
   await page.goto(`${origin}/`);
-  await page.evaluate(async (config) => {
-    window.mermaid = (await import("/mermaid.esm.min.mjs")).default;
+  await page.evaluate(async (config, chunk, exportName) => {
+    // Exactly as the built SchemaDiagram chunk loads it.
+    // The chunk's export is the module namespace; the app reads .default.
+    const namespace = (await import(`/assets/${chunk}`))[exportName];
+    window.mermaid = namespace.default || namespace;
     window.mermaidConfig = config;
     window.mermaid.initialize({ ...config, theme: "default" });
-  }, mermaidConfig);
+  }, mermaidConfig, builtChunk, builtExport);
   for (const [index, item] of cases.entries()) {
     const result = await page.evaluate(async ({ text, index, expectedText, hostile }) => {
       const outcome = { parse: true, render: true, parseError: "", renderError: "" };
@@ -138,12 +164,20 @@ try {
   // Control: without the shared `secure` list the same directive does reach
   // the ELK layout, so the checks above can see a pin that stops working.
   const before = requested.length;
-  controlDiffers = await page.evaluate(async ({ base, text }) => {
+  controlDiffers = await page.evaluate(async ({ base, texts }) => {
     const { secure, ...unpinned } = window.mermaidConfig;
     mermaid.initialize({ ...unpinned, secure: secure.filter(key => !["layout", "look", "er"].includes(key)), theme: "default" });
     const draw = async source => (await mermaid.render("mermaid_control", source)).svg.replace(/ d="[^"]*"/g, "");
-    try { return (await draw(base)) !== (await draw(text)); } catch { return false; }
-  }, { base, text: pinCases[0][1] });
+    // The built app stubs ELK (layout falls back to dagre), so any pinned
+    // case that changes without the pin (a look, for example) proves the
+    // checks above can see a pin that stops working.
+    let plain;
+    try { plain = await draw(base); } catch { return false; }
+    for (const text of texts) {
+      try { if ((await draw(text)) !== plain) return true; } catch { /* try the next case */ }
+    }
+    return false;
+  }, { base, texts: pinCases.map(([, text]) => text) });
   controlChunks = requested.slice(before);
 } finally {
   await browser.close();
@@ -171,6 +205,10 @@ assert.ok(chunk("erDiagram") && chunk("dagre"), "erDiagram and dagre chunks shou
 for (const name of ["elk", "grid", "render", "c4Diagram", "katex", "flowDiagram", "cose-bilkent", "swimlanes"])
   assert.ok(!pinnedChunks.some(file => file.startsWith(`${name}-`)), `Mermaid loaded the ${name} chunk`);
 assert.deepEqual(refused, [], "Mermaid requested an external URL");
-assert.ok(controlChunks.some(file => file.startsWith("elk-")), "Control: an unpinned directive should request the ELK chunk");
+// The built app replaces ELK with its layout stub (vite.config.ts), so the
+// unpinned control reaches the stub there rather than the ELK chunk.
+console.log(`control chunks: ${controlChunks.join(", ")}`);
+assert.ok(controlChunks.some(file => file.startsWith("elk-") || file.startsWith("mermaidLayoutStub-")),
+          "Control: an unpinned directive should request the ELK layout (the stub in the built app)");
 assert.ok(controlDiffers, "Control: an unpinned directive should change the rendered diagram");
 console.log(`mermaid export: ${results.length} cases parse and render with Mermaid ${mermaidVersion}; ${pinResults.length} pinned-config cases keep dagre and classic`);

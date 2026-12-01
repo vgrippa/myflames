@@ -58,6 +58,67 @@ _WINDOWS_ACL_CACHE_SECONDS = 60
 _WINDOWS_ACL_CACHE = OrderedDict()
 _WINDOWS_ACL_LOCK = threading.Lock()
 
+_PRIVATE_FOLDERS_LOCK = threading.Lock()
+_PRIVATE_FOLDERS = []
+
+
+def register_private_folder(folder):
+    """Remember a folder the workspace's typed-path file readers must never
+    serve: a workspace store folder other than the vault's (the vault folder
+    is always covered)."""
+    resolved = os.path.realpath(str(folder))
+    with _PRIVATE_FOLDERS_LOCK:
+        if resolved not in _PRIVATE_FOLDERS:
+            _PRIVATE_FOLDERS.append(resolved)
+
+
+def private_folders():
+    """Resolved paths of the vault folder and every registered workspace
+    store folder."""
+    with _PRIVATE_FOLDERS_LOCK:
+        folders = list(_PRIVATE_FOLDERS)
+    vault = os.path.realpath(str(Vault().directory))
+    if vault not in folders:
+        folders.append(vault)
+    return folders
+
+
+def check_public_path(resolved):
+    """Refuse a resolved path that is, or lies inside, the vault folder or a
+    workspace store folder (ValueError). The message names no file.
+
+    Spellings alone cannot decide this: macOS volumes are usually case
+    insensitive, so ~/.MYFLAMES/vault.key names the private file although
+    no string comparison matches. The path and each of its ancestors are
+    therefore also compared by file identity (device and inode; both sides
+    are already resolved, so lstat gives the same identity)."""
+    refusal = 'This path is private to myflames and cannot be opened here.'
+    real = os.path.realpath(str(resolved))
+    candidate = os.path.normcase(real)
+    identities = []
+    for folder in private_folders():
+        spelled = os.path.normcase(folder)
+        if candidate == spelled or candidate.startswith(spelled + os.sep):
+            raise ValueError(refusal)
+        try:
+            identities.append(os.lstat(folder))
+        except OSError:
+            continue
+    if not identities:
+        return
+    path = real
+    while True:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            info = None
+        if info is not None and any(os.path.samestat(info, folder) for folder in identities):
+            raise ValueError(refusal)
+        parent = os.path.dirname(path)
+        if parent == path:
+            return
+        path = parent
+
 
 class _VaultLock(object):
     """Thread lock plus an advisory file lock on ``vault.lock``, so a UI save

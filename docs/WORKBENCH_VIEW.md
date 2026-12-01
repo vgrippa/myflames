@@ -1,14 +1,8 @@
 # Visual Explain
 
-Open `myflames ui`, load a plan, and choose **Visual Explain** above the chart.
-Diagram and Workbench now share this single view. Existing `--type diagram`
-commands and Python `render_diagram` calls remain compatible aliases.
-The command line produces the same view:
-
-```bash
-myflames --type workbench explain.json -o workbench.html
-myflames --type workbench explain.json -o workbench.svg
-```
+Open the workspace, load a plan, and choose **Visual Explain** above the chart.
+Diagram and Workbench now share this single view. Python `render_diagram` calls
+remain compatible aliases.
 
 The HTML report includes the existing findings, teaching links, and JSON-LD.
 It draws the chart in the browser with the inlined myflames chart runtime, so
@@ -59,7 +53,7 @@ retain their input numbers.
 Each card shows self and total measured time **across loops**, plus estimated
 optimizer cost as a separate value. Missing measurements read `n/a`; zero is
 still zero. Cost is not milliseconds. Times adapt between microseconds,
-milliseconds, and seconds; this view does not force the CLI's display-unit flag.
+milliseconds, and seconds; this view does not force a display unit.
 
 ## Row misestimates
 
@@ -111,8 +105,7 @@ join nodes remain unknown because its flat input list does not reliably identify
 logical join semantics. The inspector gives a text explanation for each symbol.
 
 The README's [execution plan examples](../README.md#1-analyze-execution-plans)
-show both shadings on the same `users` and `orders` tables. Interactive copies
-live in [`docs/demos/mysql-joins/`](demos/mysql-joins/).
+show both shadings on the same `users` and `orders` tables.
 
 ## Interactions
 
@@ -143,9 +136,9 @@ forwards to this renderer so interactions and join semantics stay consistent.
 
 This is an independent implementation with two renderers that draw the same
 picture. `apps/workspace/src/charts/workbench.ts`, built into the committed
-`myflames/assets/myflames-charts.js`, draws HTML reports, `myflames explore`
-pages, and the workspace from the chart data that `myflames/chart_data.py`
-builds (`chart-data-1.0` in reports and explore pages, `chart-data-2.0` in the
+`myflames/assets/myflames-charts.js`, draws HTML reports and the workspace
+from the chart data that `myflames/chart_data.py`
+builds (`chart-data-1.0` in reports, `chart-data-2.0` in the
 workspace; they differ only in how analysis messages are stored). `myflames/output_workbench.py` and
 `myflames/workbench.js` still write standalone `.svg` files. The parity suite
 (`apps/workspace/test/parity.mjs`) checks that both produce the same nodes,

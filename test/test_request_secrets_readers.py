@@ -64,8 +64,7 @@ def _registry_readers(source):
             # Literal getattr is a common way to retain a bound reader.
             if (isinstance(node.func, ast.Name) and node.func.id == 'getattr'
                     and len(node.args) >= 2):
-                # Str exists on 3.7; Constant replaces it on newer Python.
-                member = getattr(node.args[1], 'value', getattr(node.args[1], 's', None))
+                member = getattr(node.args[1], 'value', None)
                 if isinstance(member, str):
                     return kind(ast.Attribute(value=node.args[0], attr=member, ctx=ast.Load()))
         return None

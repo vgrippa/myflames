@@ -19,7 +19,7 @@ from __future__ import annotations
 # be grepped, node-parsed, and diffed as one unit.
 ANIM_JS = r"""
 // ---------------------------------------------------------------------------
-// myflames teach animation runtime — vanilla JS, no deps, offline-first.
+// myflames lesson animation runtime — vanilla JS, no deps, offline-first.
 // See .claude/skills/animation-expert/SKILL.md for craft rules.
 // ---------------------------------------------------------------------------
 var anim = (function() {

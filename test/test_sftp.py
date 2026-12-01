@@ -17,10 +17,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
-from myflames import sftp, sftp_api as api, sftp_jobs as jobs, ssh_connections as ssh
+from myflames import read_cancel, sftp, sftp_api as api, sftp_jobs as jobs, ssh_connections as ssh
 from myflames.workspace_store import WorkspaceStore
 
 SPEC = {'ssh_host': 'example.test', 'ssh_user': 'reader', 'ssh_port': 2222}
@@ -702,6 +703,32 @@ class TestSmallReads(Isolated):
                 session.read_small(self.PATH, limit=limit)
             self.assertEqual(server.calls, [])
 
+    def test_trickling_peer_fails_with_io_within_the_total_deadline(self):
+        # One byte per READ: each chunk is inside the packet timeout, so only
+        # the shared deadline can stop this peer.
+        session, server = self.session(files={self.PATH: b'x' * 65536}, short_read=1)
+        with mock.patch.object(sftp, 'READ_SMALL_DEADLINE', 0.5):
+            started = time.monotonic()
+            error = self.assert_reason(session, 'io')
+            elapsed = time.monotonic() - started
+        self.assertIn('did not finish the file read', str(error))
+        self.assertLess(elapsed, 10)
+        self.assertEqual(server.handles, {})
+
+    def test_cancel_between_chunks_stops_the_read_and_closes_the_handle(self):
+        cancel = threading.Event()
+
+        def stop(server, kind, rid, packet):
+            if kind == 5:
+                cancel.set()
+            return False
+
+        session, server = self.session(files={self.PATH: b'x' * 65536}, short_read=100, request_hook=stop)
+        with read_cancel.scope(cancel):
+            with self.assertRaises(read_cancel.CancelledRead):
+                session.read_small(self.PATH)
+        self.assertEqual(server.handles, {})
+
 
 class TestSessionOptions(Isolated):
     CONFIG = (b'hostname example.test\nuser reader\nport 2222\n'
@@ -984,6 +1011,39 @@ class TestAuthentication(Isolated):
         self.assertNotIn(b'one-use-123', again.stdout + again.stderr)
         helper.close()
         self.assertFalse(os.path.exists(helper.directory))
+
+    def test_stale_askpass_folders_are_swept_fresh_foreign_and_linked_ones_kept(self):
+        def folder(name, age, entries=('askpass', 'parent', 'a' * 32)):
+            path = os.path.join(self.root, name)
+            os.mkdir(path)
+            for entry in entries:
+                with open(os.path.join(path, entry), 'wb') as stream:
+                    stream.write(b'x')
+            moment = time.time() - age
+            os.utime(path, (moment, moment))
+            return path
+
+        stale = folder('myflames-ssh-stale000', sftp.ASKPASS_MAX_AGE + 60)
+        fresh = folder('myflames-ssh-fresh000', 10)
+        foreign = folder('myflames-ssh-foreign0', sftp.ASKPASS_MAX_AGE + 60,
+                         entries=('askpass', 'parent', 'b' * 32, 'notes.txt'))
+        linked_entry = folder('myflames-ssh-linked00', sftp.ASKPASS_MAX_AGE + 60, entries=('askpass',))
+        os.symlink('/etc/hostname', os.path.join(linked_entry, 'c' * 32))
+        linked_folder = os.path.join(self.root, 'myflames-ssh-itself00')
+        os.symlink(stale, linked_folder)  # lstat, never the target: a link is not swept.
+        unrelated = folder('myflames-other-0000', sftp.ASKPASS_MAX_AGE + 60)
+        removed = sftp.sweep_askpass_folders()
+        self.assertEqual(removed, [stale])
+        self.assertFalse(os.path.exists(stale))
+        for kept in (fresh, foreign, linked_entry, linked_folder, unrelated):
+            self.assertTrue(os.path.lexists(kept), kept)
+
+    def test_new_secret_session_sweeps_askpass_leftovers_first(self):
+        with mock.patch.object(sftp, 'sweep_askpass_folders') as sweep:
+            env, helper = sftp._ssh_environment('one-use-123')
+        self.addCleanup(helper.close)
+        sweep.assert_called_once_with()
+        self.assertTrue(os.path.isdir(helper.directory))
 
     def test_argv_and_environment_never_contain_password(self):
         seen = {}
@@ -1298,6 +1358,103 @@ class TestApi(Isolated):
         self.assertEqual(factory.call_count, 2)
         self.assertEqual(factory.call_args[0][0]['host'], 'other.test')
 
+    def test_listing_names_matching_the_secret_are_answered_unchanged(self):
+        # SA4-4: a remote name or path containing the saved secret is the
+        # server's own data and the key of later requests; redacting it made
+        # the entry impossible to open and let a server test secret guesses.
+        session = self.fake_session()
+        session._password = 'mysql'
+        session.realpath.side_effect = lambda path: '/var/lib/mysql' if path == '.' else posixpath.normpath(path)
+        session.listdir.return_value = [
+            dict(name='mysql', mode=0o40750, size=0, mtime=1),
+            dict(name='backup-mysql-full', mode=0o40750, size=0, mtime=1),
+            dict(name='ordinary.log', mode=0o100640, size=3, mtime=1)]
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            result = api.api_listdir(self.store, self.key, '')
+        self.assertEqual((result['path'], result['home']), ('/var/lib/mysql', '/var/lib/mysql'))
+        self.assertEqual([entry['name'] for entry in result['entries']],
+                         ['mysql', 'backup-mysql-full', 'ordinary.log'])
+        # The follow-up request for such an entry reaches the peer with the
+        # exact path, not a rewritten one.
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            api.api_listdir(self.store, self.key, '/var/lib/mysql/mysql')
+        session.realpath.assert_any_call('/var/lib/mysql/mysql')
+        session.listdir.assert_called_with('/var/lib/mysql/mysql')
+        # mkdir and rename echo the validated path unchanged too.
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            self.assertEqual(api.api_mkdir(self.store, self.key, '/var/lib/mysql/mysql'), {'path': '/var/lib/mysql/mysql'})
+            self.assertEqual(api.api_rename(self.store, self.key, '/a/mysql', '/b/mysql'), {'path': '/b/mysql'})
+
+    def test_error_text_keeps_secret_redaction(self):
+        # SA4-4 companion: only the listing answers are unredacted now. Session
+        # errors still pass through safe(), which removes the secret.
+        from myflames import dbops
+        session = self.fake_session()
+        session._password = 'Summer2026'
+        session.safe.side_effect = lambda text: dbops.redact(text, session._password)
+
+        def fail(path):
+            raise sftp.SftpError(session.safe('Permission denied reading /srv/share/Summer2026'))
+        session.listdir.side_effect = fail
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            with self.assertRaises(sftp.SftpError) as caught:
+                api.api_listdir(self.store, self.key, '')
+        self.assertIn('[redacted]', str(caught.exception))
+        self.assertNotIn('Summer2026', str(caught.exception))
+        # The failed session is dropped: the next listing opens a fresh one.
+        replacement = self.fake_session()
+        with mock.patch.object(ssh, 'open_session', return_value=replacement) as factory:
+            api.api_listdir(self.store, self.key, '')
+        factory.assert_called_once()
+        session.close.assert_called()
+
+    def test_slow_listing_blocks_neither_other_connections_nor_drop(self):
+        # SA4-5: the cache lock no longer covers the remote operation, so one
+        # slow server cannot stall every Files listing, and drop() (SSH
+        # connection save/delete) closes the busy session instead of waiting.
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        slow = self.fake_session()
+
+        def slow_listdir(path):
+            entered.set()
+            release.wait(30)
+            raise sftp.SftpError('transport ended')
+        slow.listdir.side_effect = slow_listdir
+        slow.close.side_effect = lambda: release.set()
+        other = ssh.save(self.store, {'connection': dict(self.draft, name='Other', host='other.test')})['connection']
+        sessions = {self.key: slow, other['id']: self.fake_session()}
+        outcomes = {}
+
+        def browse(key):
+            try:
+                outcomes[key] = ('ok', api.api_listdir(self.store, key, ''))
+            except Exception as exc:
+                outcomes[key] = ('error', exc)
+
+        with mock.patch.object(ssh, 'open_session', side_effect=lambda record: sessions[record['id']]):
+            blocked = threading.Thread(target=browse, args=(self.key,), daemon=True)
+            blocked.start()
+            self.assertTrue(entered.wait(5))
+            fast = threading.Thread(target=browse, args=(other['id'],), daemon=True)
+            fast.start()
+            fast.join(1.0)
+            fast_waited = fast.is_alive()
+            dropped = threading.Thread(target=api.drop, args=(self.key,), daemon=True)
+            dropped.start()
+            dropped.join(1.0)
+            drop_waited = dropped.is_alive()
+            release.set()
+            for thread in (blocked, fast, dropped):
+                thread.join(5.0)
+                self.assertFalse(thread.is_alive())
+        self.assertFalse(fast_waited, 'a listing on another connection waited on the slow one')
+        self.assertFalse(drop_waited, 'drop() waited on the slow listing')
+        self.assertEqual(outcomes[other['id']][0], 'ok')
+        # The drop closed the busy session's process under the in-flight listing.
+        self.assertEqual(outcomes[self.key][0], 'error')
+        self.assertIsInstance(outcomes[self.key][1], sftp.SftpError)
+
     def test_local_home_and_link_shapes(self):
         os.mkdir(os.path.join(self.root, 'folder'))
         source = self.local('file')
@@ -1549,7 +1706,7 @@ class TestApi(Isolated):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'running workspace'):
                 ui.api_response(path, {})
 
-    def test_new_modules_parse_as_python37_and_only_stdlib_dependencies(self):
+    def test_new_modules_only_use_stdlib_dependencies(self):
         allowed = {'atexit', 'collections', 'contextlib', 'copy', 'ctypes', 'datetime', 'errno', 'hashlib', 'hmac',
                    'os', 'posixpath',
                    'queue', 're', 'secrets', 'shlex', 'shutil', 'signal', 'stat', 'struct', 'subprocess', 'sys',
@@ -1558,7 +1715,7 @@ class TestApi(Isolated):
         for module in ('sftp.py', 'sftp_jobs.py', 'sftp_api.py', 'ssh_connections.py'):
             with open(os.path.join(root, 'myflames', module), encoding='utf-8') as stream:
                 source = stream.read()
-            tree = ast.parse(source, feature_version=(3, 7)) if sys.version_info >= (3, 8) else ast.parse(source)
+            tree = ast.parse(source)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     self.assertTrue(all(n.name.split('.')[0] in allowed for n in node.names), module)

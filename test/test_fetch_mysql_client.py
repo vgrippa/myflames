@@ -11,6 +11,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -421,6 +422,109 @@ class TestWindows(unittest.TestCase):
         with self.assertRaisesRegex(fetcher.Refused, 'refusing to empty'):
             lab.fetch(vc_runtime=vc_runtime(self))
         self.assertTrue(os.path.exists(os.path.join(lab.out, 'keep.txt')))
+
+
+MICROSOFT_SUBJECT = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US'
+
+
+class TestVcRuntimeSignature(unittest.TestCase):
+    """The VC runtime DLLs are Authenticode-checked before they are bundled."""
+
+    def test_every_copied_vc_runtime_dll_is_checked(self):
+        lab = Lab(self, 'win32-x64', win_files())
+        checked = []
+        lab.fetch(vc_runtime=vc_runtime(self), signature_check=checked.append)
+        # Only the imported DLLs are copied and checked; msvcp140_2.dll is not.
+        self.assertEqual(sorted(os.path.basename(path).lower() for path in checked),
+                         ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'])
+
+    def test_the_check_sees_a_private_copy_of_the_bundled_bytes(self):
+        # Release gate F4: a DLL swapped after the verdict must not be bundled.
+        lab = Lab(self, 'win32-x64', win_files())
+        runtime = vc_runtime(self)
+        seen = {}
+
+        def check(path):
+            name = os.path.basename(path).lower()
+            source = os.path.join(runtime, os.path.basename(path))
+            self.assertNotEqual(os.path.realpath(path), os.path.realpath(source))
+            with open(path, 'rb') as handle:
+                seen[name] = handle.read()
+            with open(source, 'wb') as handle:
+                handle.write(b'swapped after the check')
+        lab.fetch(vc_runtime=runtime, signature_check=check)
+        self.assertTrue(seen)
+        for name, data in seen.items():
+            self.assertNotEqual(data, b'swapped after the check')
+        bundled = [os.path.join(root, f) for root, _d, files in os.walk(lab.out) for f in files
+                   if f.lower() in seen]
+        self.assertTrue(bundled)
+        for path in bundled:
+            with open(path, 'rb') as handle:
+                self.assertEqual(handle.read(), seen[os.path.basename(path).lower()])
+
+    def test_powershell_runs_from_system32(self):
+        with mock.patch.dict(os.environ, {'SystemRoot': r'C:\Windows'}):
+            self.assertTrue(fetcher._powershell().lower().endswith(
+                os.path.join('system32', 'windowspowershell', 'v1.0', 'powershell.exe').lower()))
+
+    def test_a_dll_that_fails_the_check_stops_the_build(self):
+        lab = Lab(self, 'win32-x64', win_files())
+
+        def refuse(path):
+            raise fetcher.Refused('%s: Authenticode status is NotSigned' % path)
+
+        with self.assertRaisesRegex(fetcher.Refused, 'NotSigned'):
+            lab.fetch(vc_runtime=vc_runtime(self), signature_check=refuse)
+        self.assertFalse(os.path.exists(lab.out))
+
+    def test_a_valid_microsoft_signature_passes(self):
+        fetcher.verify_vc_dll(r'C:\CRT\msvcp140.dll',
+                              lambda path: {'Status': 'Valid', 'Subject': MICROSOFT_SUBJECT})
+
+    def test_an_unsigned_dll_is_refused_naming_the_file_and_status(self):
+        with self.assertRaisesRegex(fetcher.Refused, r'msvcp140\.dll.*NotSigned'):
+            fetcher.verify_vc_dll(r'C:\CRT\msvcp140.dll',
+                                  lambda path: {'Status': 'NotSigned', 'Subject': None})
+
+    def test_a_valid_signature_from_another_signer_is_refused(self):
+        for subject in ('CN=Contoso, O=Contoso Ltd, C=US',
+                        'CN=Bad, O=Microsoft Corporationally, C=US',
+                        'CN=Microsoft Corporation, O=Microsoft Corporation Ltd, C=US',
+                        # Release gate F4: the organization text inside a quoted value.
+                        'CN="Evil, O=Microsoft Corporation, x", O=Evil Ltd, C=US'):
+            with self.assertRaisesRegex(fetcher.Refused, 'Microsoft Corporation', msg=subject):
+                fetcher.verify_vc_dll(r'C:\CRT\msvcp140.dll',
+                                      lambda path, subject=subject: {'Status': 'Valid', 'Subject': subject})
+
+    def test_the_path_reaches_powershell_unchanged_never_joined_into_the_command(self):
+        # Abuse case: a path holding quotes and command separators must reach
+        # Get-AuthenticodeSignature verbatim and stay out of the command text.
+        seen = {}
+
+        def run(argv, **kwargs):
+            seen['argv'], seen['env'] = argv, kwargs.get('env')
+            return subprocess.CompletedProcess(argv, 0, stdout=b'{"Status": "Valid", "Subject": null}', stderr=b'')
+
+        tricky = r'C:\weird\evil"; calc; ".dll'
+        with mock.patch.object(fetcher.subprocess, 'run', run):
+            verdict = fetcher._authenticode_verdict(tricky)
+        self.assertEqual(verdict, {'Status': 'Valid', 'Subject': None})
+        self.assertEqual(seen['env']['MYFLAMES_VC_DLL_PATH'], tricky)
+        self.assertFalse(any(tricky in word for word in seen['argv']))
+
+    def test_powershell_failures_are_refused(self):
+        with mock.patch.object(fetcher.subprocess, 'run', side_effect=OSError('no powershell.exe')):
+            with self.assertRaisesRegex(fetcher.Refused, 'Get-AuthenticodeSignature'):
+                fetcher._authenticode_verdict('x.dll')
+        boom = subprocess.CompletedProcess([], 2, stdout=b'', stderr=b'boom')
+        with mock.patch.object(fetcher.subprocess, 'run', return_value=boom):
+            with self.assertRaisesRegex(fetcher.Refused, 'boom'):
+                fetcher._authenticode_verdict('x.dll')
+        empty = subprocess.CompletedProcess([], 0, stdout=b'', stderr=b'')
+        with mock.patch.object(fetcher.subprocess, 'run', return_value=empty):
+            with self.assertRaisesRegex(fetcher.Refused, 'no JSON'):
+                fetcher._authenticode_verdict('x.dll')
 
 
 if __name__ == '__main__':

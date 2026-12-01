@@ -1300,7 +1300,7 @@ const GUIDES = [
     await rec.hold(3000);
     await rec.caption("Open in Query editor");
     await page.click(".schema-migration-actions button.primary");
-    await page.waitForFunction(() => /-- myflames schema sync/.test(document.querySelector(".sql-editor")?.value || ""));
+    await page.waitForFunction(() => /-- Schema sync by myflames/.test(document.querySelector(".sql-editor")?.value || ""));
     await rec.caption("");
     await rec.hold(2000);
   }],

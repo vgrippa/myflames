@@ -3,7 +3,7 @@
 Python 3.7+, standard library only. Nothing here connects to a server: the
 file reader (:func:`read_file`) and the mysql.slow_log table reader
 (slow_queries.py) feed the same :class:`Aggregator`, which builds the
-``slow-log-1.0`` report Query digest and ``myflames slow-log`` show.
+``slow-log-1.0`` report the Query digest view shows.
 
 The format, as the servers write it (paths relative to the mysql-server and
 mariadb-server checkouts):
@@ -1247,7 +1247,8 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
             item["analysis_sql"] = None
             item["analysis_warning"] = ""
         else:
-            projection = prepare(text if not item["sample_truncated"] else item["digest_text"])
+            projection = prepare(text if not item["sample_truncated"] else item["digest_text"],
+                                 engine=engine, server_version=server_version)
             item["capture_problem"] = projection["problem"] or None
             item["analysis_sql"] = projection["sql"] if projection["converted"] else None
             item["analysis_warning"] = projection["warning"]
@@ -1455,6 +1456,8 @@ def check_path(path, label=None):
     if not os.path.isabs(path):
         raise ValueError("Enter the full path of the file, starting at the root of the disk.")
     resolved = os.path.realpath(path)
+    from . import secret_store
+    secret_store.check_public_path(resolved)
     shown = label or path
     try:
         info = os.stat(resolved)
@@ -1482,15 +1485,22 @@ def file_source(path, name=None):
 
 
 def read_file(path, range_from=None, range_to=None, user=None, database=None, order="total",
-              limit=DEFAULT_LIMIT, progress=None, stop=None, label=None):
+              limit=DEFAULT_LIMIT, progress=None, stop=None, label=None, identity=None):
     """Read the slow log at *path* (checked with :func:`check_path`; *label*
-    names it in messages instead of its path)."""
+    names it in messages instead of its path). With *identity* (the device
+    and inode recorded when the file was chosen), the reopen never follows a
+    swapped-in link or blocks on a FIFO: a different file is FILE_CHANGED."""
     check_options(order, limit, user, database)
     check_range(range_from, range_to)
     resolved = check_path(path, label)
     source = file_source(resolved, os.path.basename(path))
     try:
-        with open(resolved, "rb") as stream:
+        if identity is not None:
+            from . import file_picker
+            stream = file_picker.open_registered_file(resolved, identity)
+        else:
+            stream = open(resolved, "rb")
+        with stream:
             return read_stream(stream, source, range_from, range_to, user, database, order, limit, progress, stop)
     except OSError as exc:
         raise ValueError("The file cannot be read (%s)." % (exc.strerror or exc))

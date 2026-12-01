@@ -16,11 +16,13 @@ The Query editor's **Schemas** panel browses databases, tables, views, columns, 
 
 The **Diagram** and **Mermaid** views show the same diagram. Drag tables to arrange them (arrow keys move a focused table), **Find a table or column** searches, **Fit** fits the diagram to the window, and **Auto layout** arranges the tables. Use the mouse wheel or trackpad to zoom around the pointer, and adjust **Diagram wheel zoom speed** in **Settings > Workspace** to make each step slower or faster.
 
-**Export** saves the diagram as **Editable JSON**, an **SVG image**, the **SQL schema** or **Mermaid** code.
+**Export** saves the diagram as **Editable JSON**, an **SVG image**, the **SQL schema** or **Mermaid** code. A diagram and an imported diagram file can be up to 4 MiB.
 
 ## Schema versions, lint checks and migration scripts
 
 In **Schema versions**, **Save version…** keeps a database's schema on this computer under **Saved versions**, and **Import…** reads a schema version file (JSON) back in. A saved version's actions are **Compare with the database now**, **Compare with…** (another saved version, a file or a database read now, on the same server or on different ones), **Export** (the version as a JSON file), **Export as SQL…**, **Rename…** and **Delete…**.
+
+A saved version keeps each table definition exactly as the server prints it, so a FEDERATED, Spider or CONNECT link password inside a definition is stored with the version on this computer.
 
 The **source** is the schema to match. The **target** is the schema that would change. The **Compare** tab lists differing objects and objects found only on one side, with definitions side by side, under **Differences**; **Show identical** adds the objects that already match, and **Ignore definers** leaves out differences that are only the DEFINER of a view, routine, trigger or event.
 

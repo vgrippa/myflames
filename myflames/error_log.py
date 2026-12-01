@@ -1,4 +1,4 @@
-"""Read-only Error log view, shared by the CLI and workspace (error-log-1.0).
+"""Read-only Error log view, behind the workspace (error-log-1.0).
 
 Verified against server source (mysql-server 9.7 "M/", mariadb-server 13.0
 "Ma/"):

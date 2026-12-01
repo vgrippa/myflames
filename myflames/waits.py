@@ -365,7 +365,7 @@ def _notes(server, report, consumers, notes):
         notes.append("Since server start covers %s of uptime; the longest single wait (max) is since start too, "
                      "never per window." % _duration_text(server.uptime))
 
-# ---- text output for the CLI -------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 
 def format_text(report):

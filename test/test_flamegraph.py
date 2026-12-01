@@ -8,7 +8,6 @@ apps/workspace/src/charts/flamegraph.ts.
 """
 import os
 import re
-import subprocess
 import sys
 import unittest
 import xml.etree.ElementTree as ET
@@ -313,15 +312,15 @@ class TestStandaloneDocument(unittest.TestCase):
                        "prompt(", '"F3"', "dblclick", "Matched: "):
             self.assertIn(needle, self.svg)
         script = self.svg.split("<![CDATA[", 1)[1].split("]]>", 1)[0]
-        # The CLI rewrites <title>…</title> and splices its panel before the
-        # first </svg>; neither may occur inside the script.
+        # The render pipeline splices its panel before the first </svg>;
+        # neither marker may occur inside the script.
         self.assertNotIn("<title>", script)
         self.assertNotIn("</svg>", script)
         self.assertNotIn("innerHTML", script)
         self.assertEqual(self.svg.count("</svg>"), 1)
 
     def test_root_svg_has_no_style_attribute(self):
-        # cli._make_svg_responsive only adds max-width when no style= exists.
+        # No post-processor injects a style; the workspace CSS scales the chart.
         tag = re.search(r"<svg\b[^>]*>", self.svg).group(0)
         self.assertNotIn("style=", tag)
         self.assertEqual(re.search(r'height="(\d+)"', self.svg).group(1),
@@ -428,16 +427,10 @@ class TestPlanUnits(unittest.TestCase):
         self.assertEqual([_value(f) for f in frames], ["12.5 ms, 100.00%)", "10.0 ms, 80.00%)"],
                          "no whole-ms rounding: 2.5 ms of sort time stays 2.5 ms")
 
-    def test_cli_keeps_sub_millisecond_operators(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "plan.json")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(SUB_MS_PLAN)
-            result = subprocess.run([sys.executable, "-m", "myflames", "--type", "flamegraph", "--no-enhance", path],
-                                    cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        _, frames = _frames(result.stdout)
+    def test_render_explain_keeps_sub_millisecond_operators(self):
+        from myflames.render import render_explain
+        svg = render_explain(SUB_MS_PLAN, output_type="flamegraph", no_enhance=True)
+        _, frames = _frames(svg)
         self.assertEqual(len(frames), 7)
         self.assertEqual(_value(frames[0]), "4.10 ms, 100.00%)")
         self.assertEqual(_value(frames[-1]), "300 \u00b5s, 7.32%)")
@@ -518,11 +511,11 @@ class TestUnmeasuredPlans(unittest.TestCase):
         self.assertEqual(flame_header("a", 5, 10, "samples"), "a (5 samples, 50.00%)")
 
     def test_except_fixture_reads_no_measured_time(self):
+        from myflames.render import render_explain
         path = os.path.join(TEST_DIR, "fixtures", "mysql-8.4-v1-except.json")
-        result = subprocess.run([sys.executable, "-m", "myflames", "--type", "flamegraph", path],
-                                cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        root, frames = _frames(result.stdout)
+        with open(path, encoding="utf-8") as f:
+            svg = render_explain(f.read(), output_type="flamegraph")
+        root, frames = _frames(svg)
         self.assertTrue(frames, "placeholder frames still render")
         self.assertEqual(frames[0]["title"].split("\n")[0], "Except starts=1 (no measured time)")
         for frame in frames:
@@ -567,16 +560,13 @@ class TestPipelines(unittest.TestCase):
         order = [n["node_id"] for n in flatten_nodes(plan)]
         self.assertEqual(ids, [i for i in order if i in ids], "frames follow the plan's pre-order")
 
-    def test_cli_inverted_svg_with_panel(self):
-        result = subprocess.run(
-            [sys.executable, "-m", "myflames", "--type", "flamegraph", "--inverted", HASH_JOIN],
-            cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8",
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        root = ET.fromstring(result.stdout.encode("utf-8"))
+    def test_render_explain_inverted_svg_with_panel(self):
+        from myflames.render import render_explain
+        with open(HASH_JOIN, encoding="utf-8") as f:
+            svg = render_explain(f.read(), output_type="flamegraph", inverted=True)
+        root = ET.fromstring(svg.encode("utf-8"))
         self.assertEqual(root.get("height"), root.get("viewBox").split()[3])
         self.assertEqual(root.find(NS + "g").get("data-icicle"), "1")
-        self.assertIn("max-width: 100%", root.get("style"))
 
 
 if __name__ == "__main__":
