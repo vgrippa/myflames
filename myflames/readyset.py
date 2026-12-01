@@ -22,6 +22,7 @@ Every mutation goes through :mod:`myflames.reviewed_writes` and
 :mod:`myflames.dbops` with fresh re-planning, collision checks and post-error
 state verification.
 """
+import bisect
 import copy
 import hashlib
 import heapq
@@ -1902,16 +1903,49 @@ def _has_uncovered_url_prefix(skipped, spans):
     return False
 
 
-def _password_outside_literals(sql, password, *scans):
+def _password_spellings(password):
+    """The ways *password* can be written inside a SQL string literal: as is,
+    with a quote doubled or backslash-escaped, and with backslashes doubled."""
+    spellings = {password}
+    for quote in ("'", '"'):
+        if quote in password:
+            spellings.add(password.replace(quote, quote * 2))
+            spellings.add(password.replace(quote, "\\" + quote))
+    if "\\" in password:
+        spellings.add(password.replace("\\", "\\\\"))
+    return spellings
+
+
+def _password_outside_literals(sql, password, *scans, touching_quote=False, every_reading=False):
     """True when an occurrence of *password* in *sql* is not inside one string
-    token of every reading (a stray quote moved it into code)."""
+    token of every reading (a stray quote moved it into code). With
+    *touching_quote* (nothing is unclosed), only an occurrence that touches a
+    quote and that no reading holds inside one string, comment or identifier
+    counts: a literal boundary that two stray quotes shifted, not an
+    identifier or comment that happens to hold the password. Tokens are
+    looked up by bisect. With *every_reading* (an escaped spelling such as
+    it''s), an occurrence counts only when no reading holds it inside one
+    string, comment or identifier."""
+    readings = []
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        readings.append(([token[1] for token in tokens], tokens))
     start = sql.find(password)
     while start >= 0:
         end = start + len(password)
-        for scan in scans:
-            if not any(kind == "string" and left <= start and end <= right
-                       for kind, left, right in scan.get("tokens") or ()):
+        touches = (start > 0 and sql[start - 1] in "'\"") or (end < len(sql) and sql[end] in "'\"")
+        held = []
+        for lefts, tokens in readings:
+            index = bisect.bisect_right(lefts, start) - 1
+            token = tokens[index] if index >= 0 else None
+            inside = token is not None and token[1] <= start and end <= token[2]
+            held.append(token[0] if inside else None)
+        in_code = all(kind in (None, "code") for kind in held)
+        if touching_quote:
+            if touches and in_code:
                 return True
+        elif in_code if every_reading else any(kind != "string" for kind in held):
+            return True
         start = sql.find(password, start + 1)
     return False
 
@@ -1937,15 +1971,29 @@ def _redact_export_sql(sql, password=None):
     # _export_backslash_inert), so every second-reading pass reuses scan1.
     second_reading = has_backslash and not _export_backslash_inert(raw_sql)
     scan2 = dbops.lex_sql(raw_sql, backslash_escapes=False) if second_reading else scan1
-    # A stray unbalanced quote shifts every literal boundary after it, so a
-    # password written as a literal can land in code, where it is not
-    # scrubbed (identifiers may equal the password). With the password in the
-    # text and an unclosed quote in either reading, hide the definition (B18).
-    stray_quote = any(raw_sql[at[0]:at[0] + 1] in ("'", '"')
-                      for scan in (scan1, scan2) for at in scan.get("unclosed") or ())
-    if (password and password in raw_sql and stray_quote
-            and _password_outside_literals(raw_sql, password, scan1, scan2)):
-        return _EXPORT_AMBIGUOUS_COMMENT, True
+    # A stray unbalanced quote or backtick shifts every literal boundary after
+    # it, so a password written as a literal can land in code, where it is not
+    # scrubbed (identifiers may equal the password). With the password (in any
+    # of its escaped spellings) in the text and an unclosed quote or backtick
+    # in either reading, hide the definition (B18). Two stray quotes leave
+    # nothing unclosed, so a password in code that touches a quote or
+    # backtick also hides it.
+    if password:
+        spellings = [spelling for spelling in _password_spellings(password) if spelling in raw_sql]
+
+        def in_password(position):
+            # A quote or backtick that is part of the password is not stray.
+            for spelling in spellings:
+                found = raw_sql.rfind(spelling, max(0, position - len(spelling) + 1), position + len(spelling))
+                if found >= 0 and position < found + len(spelling):
+                    return True
+            return False
+        stray_quote = any(raw_sql[at[0]:at[0] + 1] in ("'", '"', "`") and not in_password(at[0])
+                          for scan in (scan1, scan2) for at in scan.get("unclosed") or ())
+        for spelling in spellings:
+            if _password_outside_literals(raw_sql, spelling, scan1, scan2, touching_quote=not stray_quote,
+                                          every_reading=spelling != password):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
 
     lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2,
                                             second_reading=second_reading)

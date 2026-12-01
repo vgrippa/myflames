@@ -4684,13 +4684,23 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   server text for `error` and `unknown` records (an unknown outcome can be
   built from raw client text, which can quote the statement the same way), in any
   `lc_messages` language, because the echo can start at `BY`, `AS`,
-  `REPLACE`, `=` or inside the value (known limits: a value glued to its
-  keyword with no separator, such as `IDENTIFIED BY'x'`, stays visible,
-  because a quote right after `BY` cannot be told apart from the end of a
-  string literal such as `'IDENTIFIED BY'`; some MariaDB `IDENTIFIED VIA|WITH ... OR ...`
-  chain forms, a comment-separated credential that itself sits inside a
-  comment, and a line comment holding a bare CR before its LF can also stay
-  visible; in
+  `REPLACE`, `=` or inside the value. Since 3.7.0 a last, lexer-independent
+  pass (`dbops._redact_clause_fallback`) hides the next quoted value after
+  `IDENTIFIED [WITH plugin] BY|AS`, `USING`, `REPLACE`, any `...PASSWORD`
+  assignment or call and any secret variable, whatever the lexer state:
+  glued to its keyword (`IDENTIFIED BY'x'`), after `VIA ... OR plugin USING`,
+  inside a commented-out clause, after an unmatched quote, behind an
+  introducer (`N'x'`, `_utf8mb4'x'`) or between doubled quotes in dynamic SQL.
+  It merges the ranges every keyword finds and also hides a run glued after
+  a `[redacted]` marker up to its quote, because an earlier cut can remove
+  the keyword. A quote counts as a literal's end, not a value, only when the
+  keyword starts right after the literal's opening quote and white space, a
+  comma, a parenthesis, a semicolon or the end follows the quote
+  (`LIKE '%password'`, `CONCAT('... IDENTIFIED BY ', QUOTE(@pw))`); the main
+  pass uses the same rule for a literal ending in a credential word (PW5), so
+  `'dev-password'$$` still cuts the tail. Gaps and quote positions are
+  indexed once, so the pass stays linear (known limits: a line comment
+  holding a bare CR before its LF can leave a value visible; in
   rare malformed text that 3.5.1
   also mishandled differently, a server `ERROR 1231` echo whose value is cut
   before its closing quote, a custom-`DELIMITER` script where a secret

@@ -59,8 +59,6 @@ class TestClauseFallback(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 2.0, unit[:20])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestLiteralsEndingInACredentialWord(unittest.TestCase):
@@ -96,3 +94,7 @@ class TestLiteralsEndingInACredentialWord(unittest.TestCase):
                 mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home, "MYFLAMES_SECRET_BACKEND": "vault"}):
             state = validate_session_state({"lab": {"tabs": [{"sql": draft}]}})
         self.assertEqual(state["lab"]["tabs"][0]["sql"], draft)
+
+
+if __name__ == "__main__":
+    unittest.main()
