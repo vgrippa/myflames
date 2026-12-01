@@ -234,6 +234,14 @@ class ClusterRecoveryAPITests(GroupCase):
                 mock.patch.object(sftp, 'SftpSession', side_effect=lambda **kw:
                                   FileTransport(self, {'host': kw['spec']['ssh_host']})):
             yield
+        # A failed collection raises at once while other nodes' readers finish
+        # on their worker threads and close their sessions just after; wait
+        # for them (bounded), so a leaked session still fails here.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (
+                self.clients.active == 0 and all(conn.closed for conn in self.clients.instances)
+                and all(conn.closed for conn in self.file_sessions)):
+            time.sleep(0.02)
         self.assertEqual(self.clients.active, 0)
         self.assertTrue(all(conn.closed for conn in self.clients.instances))
         self.assertTrue(all(conn.closed for conn in self.file_sessions))
