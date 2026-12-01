@@ -22,7 +22,8 @@
     "package:mac": "python3 scripts/fetch-mysql-client.py --platform darwin-arm64 && electron-builder --mac dir --arm64 --config electron-builder.json",
     "package:mac:release": "sh scripts/package-mac-release.sh",
     "release:mac": "sh scripts/release-mac.sh",
-    "package:win": "electron-builder --win --x64 --publish never --config electron-builder.json"
+    "package:win": "electron-builder --win --x64 --publish never --config electron-builder.json",
+    "package:win:store": "electron-builder --win appx --x64 --publish never --config electron-builder.json"
   },
   "devDependencies": {
     "electron": "45.5.0",

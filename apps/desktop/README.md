@@ -404,4 +404,60 @@ Releases attach this installer and its `.sha256` from the workflow run of the re
   Object supervision, and the parent watch in `scripts/backend-entry.py` is POSIX
   only. Ending `myflames.exe` in Task Manager during a 120 s query left the
   backend gone but its `mysql.exe` running the query to the end.
-- The installer and the app are not code signed.
+- The installer and the app are not code signed (the Microsoft Store package
+  below is signed by the Store).
+
+## Build the Microsoft Store package
+
+Windows signing goes through the Microsoft Store: the Store signs every
+package it certifies, so the package is built unsigned and no certificate is
+needed. The product is reserved in Partner Center as an "MSIX or PWA app"
+(Store ID `9NS0NZGL63LF`); `electron-builder.json` holds its identity in the
+`appx` block (`ViniciusGrippa.myflames`, publisher
+`CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E`), and the Store rejects an upload
+with any other identity.
+
+After the installer steps, the `Windows desktop` workflow runs
+`npm run package:win:store` (electron-builder's `appx` target), checks the
+package (identity, publisher, version `<version>.0`, the `runFullTrust`
+capability, no signature, and tile images identical to `build/appx`) and
+uploads `myflames-<version>-windows-x64-store.appx` with its `.sha256` as the
+`myflames-windows-x64-store` artifact. The package needs `makeappx.exe`, so it
+builds only on Windows, after the same steps as the installer. It is for Store
+submission and lab sideloading only: releases never attach it
+(`check_release_assets.py` refuses `.appx` and `.msix`).
+
+The tile images in `build/appx` (the one tracked folder under `build/`) are
+rendered from `docs/brand/myflames-app-icon.svg` on a transparent background.
+A missing tile would fall back to electron-builder's sample placeholder, which
+the Store rejects; `test/packaging.test.cjs` checks every name and size.
+
+A copy installed from the Store differs from the NSIS install:
+
+- Updates come from the Store. Electron sets `process.windowsStore`, in-place
+  updates are off, and Software update shows "The Microsoft Store installs
+  updates for this copy of myflames." without **Download update** (the GitHub
+  installer would add a second, separate copy).
+- Windows redirects the app's writes under `%APPDATA%` and `%LOCALAPPDATA%`
+  (the data folder, and the machine-local updates and tools folders) into the
+  package's private folder. A Store copy does not share saved connections with
+  an NSIS install, and uninstalling it removes that data.
+
+To test the package before a submission, on a Windows machine with Developer
+Mode on (Settings > System > For developers), in PowerShell:
+
+```powershell
+Rename-Item myflames-<version>-windows-x64-store.appx store.zip
+Expand-Archive store.zip store
+Add-AppxPackage -Register .\store\AppxManifest.xml
+# Open myflames from Start; when done:
+Get-AppxPackage ViniciusGrippa.myflames | Remove-AppxPackage
+```
+
+Check that the backend starts, saved connections and bundled clients work, an
+SSH tunnel connects, a dump, restore and clone run and stop on quit, a
+downloaded tool runs, and Software update offers no download. Then upload the
+same `.appx` in Partner Center (Product > Packages), together with the store
+listing, a privacy policy URL, the age rating and a justification for the
+`runFullTrust` restricted capability, which every Electron app needs. Each
+submission needs a higher version than the last.

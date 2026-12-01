@@ -176,8 +176,10 @@ function machineDataRoot({ platform, dataDirectory, localAppData, folder, custom
 // Why this copy cannot update itself in place, or null when it can. On
 // Windows a data folder chosen with MYFLAMES_DESKTOP_DATA may be shared with
 // other users, and its owner cannot be checked here: no silent installs then.
+// A copy installed from the Microsoft Store (Electron's process.windowsStore)
+// is updated by the Store; the GitHub installer would add a second copy.
 function unsupportedReason({ platform, packaged, inApplications, bundleWritable, customDataFolder = false,
-  machineLocal = true }) {
+  machineLocal = true, windowsStore = false }) {
   if (!packaged) return 'Development builds do not update in place.';
   if (platform === 'darwin') {
     if (!inApplications) return 'Move myflames to the Applications folder to update it in place.';
@@ -185,6 +187,7 @@ function unsupportedReason({ platform, packaged, inApplications, bundleWritable,
     return null;
   }
   if (platform === 'win32') {
+    if (windowsStore === true) return 'The Microsoft Store installs updates for this copy of myflames.';
     if (customDataFolder) return 'myflames does not update in place when MYFLAMES_DESKTOP_DATA chooses its data folder.';
     if (!machineLocal) return 'myflames does not update in place without a local %LOCALAPPDATA% folder.';
     return null;

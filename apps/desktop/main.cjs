@@ -129,12 +129,15 @@ function bundleWritable() {
   try { fs.accessSync(bundle, fs.constants.W_OK); fs.accessSync(path.dirname(bundle), fs.constants.W_OK); return true; }
   catch { return false; }
 }
+// Electron sets process.windowsStore only in a copy installed from an
+// AppX/MSIX package (the Microsoft Store): the Store updates that copy.
+const windowsStore = process.platform === 'win32' && process.windowsStore === true;
 function updateSupport() {
   const reason = updater.unsupportedReason({ platform: process.platform, packaged: app.isPackaged,
     inApplications: process.platform === 'darwin' && app.isInApplicationsFolder(), bundleWritable: bundleWritable(),
     customDataFolder: !!process.env.MYFLAMES_DESKTOP_DATA,
-    machineLocal: process.platform !== 'win32' || !!updater.trustedLocalAppData(localAppData) });
-  return { ok: true, supported: !reason, reason, ready: preparedUpdate ? preparedUpdate.version : null };
+    machineLocal: process.platform !== 'win32' || !!updater.trustedLocalAppData(localAppData), windowsStore });
+  return { ok: true, supported: !reason, reason, ready: preparedUpdate ? preparedUpdate.version : null, store: windowsStore };
 }
 // Check the staged update again and give it to the platform installer. The
 // page passes nothing: the file and its checksum come from the updates folder.

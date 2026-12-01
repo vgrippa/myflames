@@ -224,3 +224,67 @@ jobs:
           name: windows-smoke-screenshot
           path: apps/desktop/smoke-results/desktop.png
           if-no-files-found: ignore
+      # The Microsoft Store package. It is unsigned on purpose: the Store signs
+      # it at certification. It exists for Store submission and for lab
+      # sideloading only and is never a GitHub release asset (the release
+      # takes only the myflames-windows-x64 artifact; check_release_assets.py
+      # refuses .appx and .msix). These steps run after the installer and its
+      # evidence are uploaded, so they never change that artifact.
+      - name: Build the Microsoft Store package
+        working-directory: apps/desktop
+        run: npm run package:win:store
+      - name: Check the Store package
+        working-directory: apps/desktop/dist
+        run: |
+          python - <<'EOF'
+          import glob, hashlib, json, os, zipfile
+          import xml.etree.ElementTree as ET
+          version = json.load(open("../package.json", encoding="utf-8"))["version"]
+          packages = sorted(glob.glob("*.appx"))
+          expected = f"myflames-{version}-windows-x64-store.appx"
+          if packages != [expected]:
+              raise SystemExit(f"Expected only {expected} in apps/desktop/dist, found {packages!r}")
+          ns = {
+              "m": "http://schemas.microsoft.com/appx/manifest/foundation/windows10",
+              "rescap": "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities",
+          }
+          with zipfile.ZipFile(expected) as package:
+              entries = {name.replace("\\", "/"): name for name in package.namelist()}
+              root = ET.fromstring(package.read(entries["AppxManifest.xml"]))
+              identity = root.find("m:Identity", ns)
+              wanted = {
+                  "Name": "ViniciusGrippa.myflames",
+                  "Publisher": "CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E",
+                  "ProcessorArchitecture": "x64",
+                  "Version": version + ".0",
+              }
+              for key, value in wanted.items():
+                  if identity.get(key) != value:
+                      raise SystemExit(f"Identity {key} is {identity.get(key)!r}, expected {value!r}")
+              publisher_name = root.findtext("m:Properties/m:PublisherDisplayName", namespaces=ns)
+              if publisher_name != "Vinicius Grippa":
+                  raise SystemExit(f"PublisherDisplayName is {publisher_name!r}")
+              capabilities = [c.get("Name") for c in root.findall("m:Capabilities/rescap:Capability", ns)]
+              if "runFullTrust" not in capabilities:
+                  raise SystemExit(f"runFullTrust missing from {capabilities!r}")
+              if "AppxSignature.p7x" in entries:
+                  raise SystemExit("The Store package is signed; the Store signs it at certification instead")
+              # The tiles must be ours: a missing one falls back to
+              # electron-builder's SampleAppx placeholder, which the Store rejects.
+              for tile in ("StoreLogo.png", "Square44x44Logo.png", "Square150x150Logo.png", "Wide310x150Logo.png"):
+                  ours = open(os.path.join("..", "build", "appx", tile), "rb").read()
+                  packaged = package.read(entries["assets/" + tile])
+                  if packaged != ours:
+                      raise SystemExit(f"assets/{tile} in the package is not apps/desktop/build/appx/{tile}")
+          digest = hashlib.sha256(open(expected, "rb").read()).hexdigest()
+          with open(expected + ".sha256", "w", encoding="utf-8") as fh:
+              fh.write(f"{digest}  {expected}\n")
+          print(f"{expected}: identity, publisher, version {version}.0, runFullTrust, unsigned, tiles ok; sha256 {digest}")
+          EOF
+      - uses: actions/upload-artifact@v7
+        with:
+          name: myflames-windows-x64-store
+          path: |
+            apps/desktop/dist/*-store.appx
+            apps/desktop/dist/*-store.appx.sha256
+          if-no-files-found: error

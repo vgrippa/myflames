@@ -30,5 +30,12 @@
   "dmg": { "artifactName": "${productName}-${version}-macos-${arch}.${ext}", "writeUpdateInfo": false },
   "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "../../docs/brand/myflames-app-icon.png" },
   "nsis": { "artifactName": "${productName}-${version}-windows-${arch}-setup.${ext}", "oneClick": true, "perMachine": false },
+  "appx": {
+    "identityName": "ViniciusGrippa.myflames", "publisher": "CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E",
+    "publisherDisplayName": "Vinicius Grippa", "applicationId": "myflames", "displayName": "myflames",
+    "backgroundColor": "transparent", "languages": ["en-US"], "addAutoLaunchExtension": false,
+    "minVersion": "10.0.17763.0", "maxVersionTested": "10.0.26100.0",
+    "artifactName": "${productName}-${version}-windows-${arch}-store.${ext}"
+  },
   "linux": { "target": ["dir"], "category": "Development" }
 }

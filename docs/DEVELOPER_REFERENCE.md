@@ -898,7 +898,15 @@ in that folder, detached, without a shell: `<setup>.exe --updated /S`
 so the new version opens. The Windows installer is unsigned: the update is
 trusted through HTTPS from GitHub's release hosts and the SHA-256 published in
 the same release, and an Authenticode publisher check is to be added when
-Windows signing lands. When a dump, restore or clone is running, **Restart to
+Windows signing lands. A copy installed from the Microsoft Store (Electron sets
+`process.windowsStore` only for an MSIX/AppX package) never updates in place:
+`myflames:update-support` answers `supported: false`, `store: true` and the
+reason "The Microsoft Store installs updates for this copy of myflames.",
+`myflames:update-prepare` refuses, and the Software update dialog shows that
+reason without **Update** or **Download update** (the GitHub installer would
+add a second, separate copy); the Store delivers its updates. macOS never
+reads the flag. Packaging and the Store identity: `apps/desktop/README.md`,
+"Build the Microsoft Store package". When a dump, restore or clone is running, **Restart to
 update** first says "A dump is running. Restarting stops it before it
 finishes." and offers **Restart anyway**; other work in progress (an open
 editor transaction, an import, a file transfer, a skip loop) stops as it does

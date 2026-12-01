@@ -194,6 +194,21 @@ test('only packaged apps update in place, and on macOS only from Applications', 
   assert.match(updater.unsupportedReason({ platform: 'linux', packaged: true }), /does not update in place/);
 });
 
+test('a Microsoft Store copy is updated by the Store, never in place', () => {
+  const store = { platform: 'win32', packaged: true, windowsStore: true };
+  assert.match(updater.unsupportedReason(store), /Microsoft Store installs updates/);
+  // The Store reason wins over a chosen data folder.
+  assert.match(updater.unsupportedReason({ ...store, customDataFolder: true }), /Microsoft Store/);
+  assert.match(updater.unsupportedReason({ ...store, machineLocal: false }), /Microsoft Store/);
+  assert.equal(updater.unsupportedReason({ ...store, windowsStore: false }), null, 'the NSIS install still updates in place');
+  // Only a real true counts; anything else is the NSIS install.
+  assert.equal(updater.unsupportedReason({ ...store, windowsStore: 'yes' }), null);
+  assert.match(updater.unsupportedReason({ ...store, packaged: false }), /Development builds/);
+  // macOS never reads the Store flag.
+  const mac = { platform: 'darwin', packaged: true, inApplications: true, bundleWritable: true, windowsStore: true };
+  assert.equal(updater.unsupportedReason(mac), null);
+});
+
 test('the bridge answers only the workspace page in its top frame', () => {
   const origin = 'http://127.0.0.1:54321';
   const mainFrame = { url: origin + '/' };
