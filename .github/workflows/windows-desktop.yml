@@ -268,8 +268,11 @@ jobs:
                   raise SystemExit(f"PublisherDisplayName is {publisher_name!r}")
               # Exactly runFullTrust, one application and no extensions: a new
               # capability, protocol or file association must be a reviewed change.
-              capabilities = [c.get("Name") for c in root.iter() if c.tag.endswith("}Capability")]
-              if capabilities != ["runFullTrust"]:
+              # Every element under Capabilities counts (Capability, DeviceCapability,
+              # CustomCapability in any namespace), by local tag name and Name.
+              capabilities = [(c.tag.rsplit("}", 1)[-1], c.get("Name"))
+                              for holder in root.findall("m:Capabilities", ns) for c in holder]
+              if capabilities != [("Capability", "runFullTrust")]:
                   raise SystemExit(f"Capabilities are {capabilities!r}, expected only runFullTrust")
               applications = root.findall("m:Applications/m:Application", ns)
               if len(applications) != 1 or [e for e in root.iter() if e.tag.endswith("}Extensions")]:

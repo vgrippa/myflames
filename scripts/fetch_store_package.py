@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -104,6 +105,7 @@ def main(argv=None):
     if os.path.exists(folder) and os.listdir(folder):
         print("refused: %s is not empty; give a new folder" % folder, file=sys.stderr)
         return 2
+    downloaded = False
     try:
         package_json = subprocess.run(["git", "show", commit + ":apps/desktop/package.json"],
                                       check=True, capture_output=True, text=True).stdout
@@ -112,13 +114,22 @@ def main(argv=None):
                          % (REPOSITORY, WORKFLOW_FILE, commit)])["workflow_runs"]
         run = select_run(runs, commit)
         os.makedirs(folder, exist_ok=True)
+        downloaded = True
         subprocess.run(["gh", "run", "download", str(run["id"]), "-R", REPOSITORY, "-n", ARTIFACT, "-D", folder], check=True)
         package, digest = check_package(folder, version)
-    except Refused as error:
-        print("refused: %s" % error, file=sys.stderr)
-        return 1
-    except subprocess.CalledProcessError as error:
-        print("refused: %s failed: %s" % (" ".join(error.cmd[:3]), (error.stderr or "").strip()[:300]), file=sys.stderr)
+    except (Refused, subprocess.CalledProcessError, OSError) as error:
+        if isinstance(error, subprocess.CalledProcessError):
+            reason = "%s failed: %s" % (" ".join(error.cmd[:3]), (error.stderr or "").strip()[:300])
+        elif isinstance(error, OSError) and not isinstance(error, Refused):
+            reason = "cannot run %s: %s" % (getattr(error, "filename", None) or "a tool", error.strerror or error)
+        else:
+            reason = str(error)
+        # A refused package must not stay where someone could upload it by hand:
+        # the folder was new or empty, so all of it goes.
+        if downloaded:
+            shutil.rmtree(folder, ignore_errors=True)
+            reason += "; the download was deleted"
+        print("refused: %s" % reason, file=sys.stderr)
         return 1
     print("run %s (push to master, %s): %s" % (run["id"], commit[:12], run.get("html_url", "")))
     print("%s  sha256 %s" % (package, digest))

@@ -1,14 +1,19 @@
 """scripts/fetch_store_package.py: only the release commit's push run on master
 gives the Microsoft Store package, and the package must match its checksum,
 the Partner Center identity and the commit's version."""
+import contextlib
 import hashlib
 import importlib.util
+import io
+import json
 import os
+import subprocess
 import shutil
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("fetch_store_package", str(ROOT / "scripts" / "fetch_store_package.py"))
@@ -101,6 +106,66 @@ class CheckPackageTest(unittest.TestCase):
 
 
 class MainTest(unittest.TestCase):
+    """main() with git and gh replaced: which run it downloads, and what a refusal leaves."""
+
+    def drive(self, runs, artifacts, missing_tool=None):
+        downloads = []
+
+        def fake(command, **options):
+            if missing_tool and command[0] == missing_tool:
+                raise FileNotFoundError(2, "No such file or directory", missing_tool)
+            if command[:2] == ["git", "show"]:
+                self.assertEqual(command[2], COMMIT + ":apps/desktop/package.json")
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"version": "3.7.0"}), stderr="")
+            if command[:2] == ["gh", "api"]:
+                self.assertIn("head_sha=%s&event=push&branch=master" % COMMIT, command[2])
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"workflow_runs": runs}), stderr="")
+            if command[:3] == ["gh", "run", "download"]:
+                downloads.append(command[3])
+                folder = command[command.index("-D") + 1]
+                options_for = artifacts.get(command[3], {})
+                package = os.path.join(folder, "myflames-3.7.0-windows-x64-store.appx")
+                with zipfile.ZipFile(package, "w") as archive:
+                    archive.writestr("AppxManifest.xml", MANIFEST.format(name=options_for.get("name", "ViniciusGrippa.myflames"), version="3.7.0.0"))
+                digest = hashlib.sha256(open(package, "rb").read()).hexdigest()
+                with open(package + ".sha256", "w", newline="") as handle:
+                    handle.write("%s  %s\n" % ("0" * 64 if options_for.get("bad_checksum") else digest, os.path.basename(package)))
+                return subprocess.CompletedProcess(command, 0)
+            raise AssertionError("unexpected command %r" % (command,))
+
+        parent = tempfile.mkdtemp(prefix="store-main-")
+        self.addCleanup(shutil.rmtree, parent, True)
+        folder = os.path.join(parent, "new")
+        err = io.StringIO()
+        with mock.patch.object(store.subprocess, "run", fake), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = store.main([COMMIT, folder])
+        return code, downloads, folder, err.getvalue()
+
+    def test_a_pull_request_run_listed_first_is_never_downloaded(self):
+        pr = run(id=7, event="pull_request", head_repository={"full_name": "someone/myflames"}, run_number=99)
+        code, downloads, folder, _ = self.drive([pr, run(id=8)], {"7": {"name": "Evil.myflames"}})
+        self.assertEqual((code, downloads), (0, ["8"]))
+        self.assertTrue(os.path.isfile(os.path.join(folder, "myflames-3.7.0-windows-x64-store.appx")))
+
+    def test_no_qualifying_run_downloads_nothing(self):
+        for runs in ([run(id=7, event="pull_request")], [run(id=9, event="workflow_dispatch")], []):
+            code, downloads, folder, err = self.drive(runs, {})
+            self.assertEqual((code, downloads), (1, []))
+            self.assertIn("no successful push run", err)
+
+    def test_a_refused_package_is_deleted(self):
+        for artifact in ({"bad_checksum": True}, {"name": "Evil.myflames"}):
+            code, downloads, folder, err = self.drive([run(id=8)], {"8": artifact})
+            self.assertEqual((code, downloads), (1, ["8"]))
+            self.assertFalse(os.path.exists(folder), "a refused download must not stay where it could be uploaded")
+            self.assertIn("the download was deleted", err)
+
+    def test_a_missing_tool_is_a_refusal_not_a_traceback(self):
+        for tool in ("gh", "git"):
+            code, downloads, folder, err = self.drive([run(id=8)], {}, missing_tool=tool)
+            self.assertEqual(code, 1)
+            self.assertIn("cannot run %s" % tool, err)
+
     def test_usage_errors(self):
         self.assertEqual(store.main(["abc123", "/tmp/x"]), 2)
         self.assertEqual(store.main([COMMIT]), 2)

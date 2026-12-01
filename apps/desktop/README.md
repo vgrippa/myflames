@@ -478,7 +478,7 @@ python3 scripts/fetch_store_package.py <release commit, full SHA> local/store-<v
 It picks the successful push run of `Windows desktop` on master for that
 commit, downloads its `myflames-windows-x64-store` artifact into the new
 folder and checks the package against its `.sha256`, the identity above and
-the commit's version. Upload that `.appx` in Partner Center (Product >
+the commit's version; when any check fails it deletes the download. Upload that `.appx` in Partner Center (Product >
 Packages), together with the store listing, a privacy policy URL that covers
 the app, the age rating and a justification for the `runFullTrust` restricted
 capability, which every Electron app needs. Each submission needs a higher
