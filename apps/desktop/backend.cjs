@@ -242,7 +242,28 @@ function toolGroupsFile(dataDirectory, id = crypto.randomUUID()) {
 // sweeps (myflames sftp.py, csv_import_api.py) already delete earlier
 // processes' leftovers there.
 const LAUNCH_TEMP_NAME = /^temp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-function launchTempDirectory(dataDirectory, id = crypto.randomUUID(), fileSystem = fs) {
+// myflames 3.6.0 and earlier wrote password option files straight into the
+// system temp folder, and an interrupted quit could leave one behind (release
+// security gate F3). Remove those leftovers once per launch: regular files of
+// this user only, never a link, a folder or another name.
+const LEGACY_OPTION_FILE = /^myflames-[A-Za-z0-9_]+\.cnf$/;
+function sweepLegacyOptionFiles(directory = require('node:os').tmpdir(), fileSystem = fs) {
+  let names;
+  try { names = fileSystem.readdirSync(directory); } catch { return; }
+  for (const name of names) {
+    if (!LEGACY_OPTION_FILE.test(name)) continue;
+    const candidate = path.join(directory, name);
+    try {
+      const info = fileSystem.lstatSync(candidate);
+      if (info.isSymbolicLink() || !info.isFile()) continue;
+      if (typeof process.getuid === 'function' && info.uid !== process.getuid()) continue;
+      fileSystem.unlinkSync(candidate);
+    } catch { /* the next launch tries again */ }
+  }
+}
+
+function launchTempDirectory(dataDirectory, id = crypto.randomUUID(), fileSystem = fs, legacyTemp = undefined) {
+  sweepLegacyOptionFiles(legacyTemp, fileSystem);
   const runtime = privateRuntimeDirectory(dataDirectory, fileSystem);
   for (const name of fileSystem.readdirSync(runtime)) {
     if (!LAUNCH_TEMP_NAME.test(name)) continue;
@@ -431,4 +452,4 @@ function startBackend({ command, args, cwd, env, timeout = 20000, grace = 5000, 
   return ready;
 }
 module.exports = { parseLaunchLine, sameOrigin, externalLink, backendEnvironment, dataPath, isolatedBackendHome,
-  toolGroupsFile, readToolGroups, startBackend, windowsTaskkillPath, launchTempDirectory, MAX_TOOL_GROUPS };
+  toolGroupsFile, readToolGroups, startBackend, windowsTaskkillPath, launchTempDirectory, sweepLegacyOptionFiles, MAX_TOOL_GROUPS };

@@ -406,8 +406,31 @@ def find_vc_runtime():
 
 
 # The signer certificate's subject must carry exactly this organization; a
-# lookalike ("Microsoft Corporationally", "Microsoft Corporation Ltd") fails.
-MICROSOFT_ORG = re.compile(r'(?:^|,)\s*O=Microsoft Corporation\s*(?:,|$)')
+# lookalike ("Microsoft Corporationally", "Microsoft Corporation Ltd") fails,
+# and so does the text inside a quoted value (CN="x, O=Microsoft Corporation").
+MICROSOFT_ORG_COMPONENT = 'O=Microsoft Corporation'
+
+
+def _dn_components(subject):
+    """The comma-separated components of a distinguished name as Windows
+    prints it: a comma inside a double-quoted value does not split."""
+    parts, current, quoted = [], [], False
+    for char in subject:
+        if char == '"':
+            quoted = not quoted
+        if char == ',' and not quoted:
+            parts.append(''.join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    parts.append(''.join(current).strip())
+    return parts
+
+
+def _powershell():
+    """Windows PowerShell by its full path, never a program found on PATH."""
+    root = os.environ.get('SystemRoot') or r'C:\Windows'
+    return os.path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 
 
 def _authenticode_verdict(path):
@@ -422,7 +445,7 @@ def _authenticode_verdict(path):
     env = dict(os.environ)
     env['MYFLAMES_VC_DLL_PATH'] = path
     try:
-        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
+        result = subprocess.run([_powershell(), '-NoProfile', '-NonInteractive', '-Command', command],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Refused('%s: could not run Get-AuthenticodeSignature: %s' % (path, error))
@@ -446,7 +469,7 @@ def verify_vc_dll(path, get_verdict=None):
     if status != 'Valid':
         raise Refused('%s: Authenticode status is %s; only Valid Microsoft-signed '
                       'DLLs are bundled' % (path, status))
-    if not MICROSOFT_ORG.search(subject):
+    if MICROSOFT_ORG_COMPONENT not in _dn_components(subject):
         raise Refused('%s: the signer %r is not Microsoft Corporation' % (path, subject))
 
 
@@ -506,12 +529,21 @@ def plan_windows(archive, root, vc_runtime, signature_check=None):
             if source is None:
                 raise Refused('%s is part of the Visual C++ runtime; pass --vc-runtime with the folder '
                               'that holds it (VC\\Redist\\MSVC\\<version>\\x64\\Microsoft.VC*.CRT)' % name)
-            if signature_check is not None:
-                signature_check(source)
             if os.path.islink(source) or not os.path.isfile(source):
                 raise Refused('%s is not a regular file' % source)
             with open(source, 'rb') as handle:
                 data = handle.read()
+            if signature_check is not None:
+                # Check a private copy of exactly the bytes that are bundled,
+                # so the file cannot change between the verdict and the copy.
+                checked = tempfile.mkdtemp(prefix='myflames-vc-check-')
+                try:
+                    copy = os.path.join(checked, os.path.basename(source))
+                    with open(copy, 'wb') as handle:
+                        handle.write(data)
+                    signature_check(copy)
+                finally:
+                    shutil.rmtree(checked, ignore_errors=True)
             origin = 'vc-runtime:' + source
             name = os.path.basename(source)
             relative = 'bin/' + name

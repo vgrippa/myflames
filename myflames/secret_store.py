@@ -85,12 +85,39 @@ def private_folders():
 
 def check_public_path(resolved):
     """Refuse a resolved path that is, or lies inside, the vault folder or a
-    workspace store folder (ValueError). The message names no file."""
-    candidate = os.path.normcase(os.path.realpath(str(resolved)))
+    workspace store folder (ValueError). The message names no file.
+
+    Spellings alone cannot decide this: macOS volumes are usually case
+    insensitive, so ~/.MYFLAMES/vault.key names the private file although
+    no string comparison matches. The path and each of its ancestors are
+    therefore also compared by file identity (device and inode; both sides
+    are already resolved, so lstat gives the same identity)."""
+    refusal = 'This path is private to myflames and cannot be opened here.'
+    real = os.path.realpath(str(resolved))
+    candidate = os.path.normcase(real)
+    identities = []
     for folder in private_folders():
-        folder = os.path.normcase(folder)
-        if candidate == folder or candidate.startswith(folder + os.sep):
-            raise ValueError('This path is private to myflames and cannot be opened here.')
+        spelled = os.path.normcase(folder)
+        if candidate == spelled or candidate.startswith(spelled + os.sep):
+            raise ValueError(refusal)
+        try:
+            identities.append(os.lstat(folder))
+        except OSError:
+            continue
+    if not identities:
+        return
+    path = real
+    while True:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            info = None
+        if info is not None and any(os.path.samestat(info, folder) for folder in identities):
+            raise ValueError(refusal)
+        parent = os.path.dirname(path)
+        if parent == path:
+            return
+        path = parent
 
 
 class _VaultLock(object):

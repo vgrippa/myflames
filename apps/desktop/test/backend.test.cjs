@@ -734,6 +734,32 @@ test('Windows shutdown also passes and removes the per-launch temp folder', asyn
     assert.equal(fs.existsSync(tempDirectory), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+test('password option files left in the system temp folder by 3.6.0 are removed at start', () => {
+  const os = require('node:os');
+  const { sweepLegacyOptionFiles } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-legacy-'));
+  try {
+    const stale = path.join(directory, 'myflames-k3j_9x2a.cnf');
+    fs.writeFileSync(stale, 'password="secret"');
+    const other = path.join(directory, 'other-app.cnf');
+    fs.writeFileSync(other, 'keep');
+    const folder = path.join(directory, 'myflames-folder.cnf');
+    fs.mkdirSync(folder);
+    const target = path.join(directory, 'target.txt');
+    fs.writeFileSync(target, 'keep');
+    const link = path.join(directory, 'myflames-link.cnf');
+    let linked = true;
+    try { fs.symlinkSync(target, link); } catch { linked = false; }
+    sweepLegacyOptionFiles(directory);
+    assert.equal(fs.existsSync(stale), false);
+    assert.ok(fs.existsSync(other));
+    assert.ok(fs.existsSync(folder));
+    assert.ok(fs.existsSync(target));
+    if (linked) assert.ok(fs.lstatSync(link).isSymbolicLink());
+    sweepLegacyOptionFiles(path.join(directory, 'missing'));
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('a stale per-launch temp folder from an earlier launch is removed at start', () => {
   const os = require('node:os');
   const { launchTempDirectory } = require('../backend.cjs');

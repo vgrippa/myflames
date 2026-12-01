@@ -438,6 +438,36 @@ class TestVcRuntimeSignature(unittest.TestCase):
         self.assertEqual(sorted(os.path.basename(path).lower() for path in checked),
                          ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'])
 
+    def test_the_check_sees_a_private_copy_of_the_bundled_bytes(self):
+        # Release gate F4: a DLL swapped after the verdict must not be bundled.
+        lab = Lab(self, 'win32-x64', win_files())
+        runtime = vc_runtime(self)
+        seen = {}
+
+        def check(path):
+            name = os.path.basename(path).lower()
+            source = os.path.join(runtime, os.path.basename(path))
+            self.assertNotEqual(os.path.realpath(path), os.path.realpath(source))
+            with open(path, 'rb') as handle:
+                seen[name] = handle.read()
+            with open(source, 'wb') as handle:
+                handle.write(b'swapped after the check')
+        lab.fetch(vc_runtime=runtime, signature_check=check)
+        self.assertTrue(seen)
+        for name, data in seen.items():
+            self.assertNotEqual(data, b'swapped after the check')
+        bundled = [os.path.join(root, f) for root, _d, files in os.walk(lab.out) for f in files
+                   if f.lower() in seen]
+        self.assertTrue(bundled)
+        for path in bundled:
+            with open(path, 'rb') as handle:
+                self.assertEqual(handle.read(), seen[os.path.basename(path).lower()])
+
+    def test_powershell_runs_from_system32(self):
+        with mock.patch.dict(os.environ, {'SystemRoot': r'C:\Windows'}):
+            self.assertTrue(fetcher._powershell().lower().endswith(
+                os.path.join('system32', 'windowspowershell', 'v1.0', 'powershell.exe').lower()))
+
     def test_a_dll_that_fails_the_check_stops_the_build(self):
         lab = Lab(self, 'win32-x64', win_files())
 
@@ -460,7 +490,9 @@ class TestVcRuntimeSignature(unittest.TestCase):
     def test_a_valid_signature_from_another_signer_is_refused(self):
         for subject in ('CN=Contoso, O=Contoso Ltd, C=US',
                         'CN=Bad, O=Microsoft Corporationally, C=US',
-                        'CN=Microsoft Corporation, O=Microsoft Corporation Ltd, C=US'):
+                        'CN=Microsoft Corporation, O=Microsoft Corporation Ltd, C=US',
+                        # Release gate F4: the organization text inside a quoted value.
+                        'CN="Evil, O=Microsoft Corporation, x", O=Evil Ltd, C=US'):
             with self.assertRaisesRegex(fetcher.Refused, 'Microsoft Corporation', msg=subject):
                 fetcher.verify_vc_dll(r'C:\CRT\msvcp140.dll',
                                       lambda path, subject=subject: {'Status': 'Valid', 'Subject': subject})

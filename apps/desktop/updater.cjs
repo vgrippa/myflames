@@ -157,24 +157,38 @@ function purgeLegacy(folder, platform = process.platform) {
 // A custom MYFLAMES_DESKTOP_DATA root keeps them under itself, where in-place
 // updates are refused on Windows (unsupportedReason). macOS and Linux keep
 // the one root, covered by the owner and mode checks.
+// The machine-local folder the app may execute files from, or null: only a
+// drive-absolute path (X:\...) without '..' segments. A UNC share, a
+// drive-relative or rooted path and an empty value are refused (release
+// security gate F2), so the roaming root stays and in-place updates are off.
+function trustedLocalAppData(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z]:[\\/]/.test(value)) return null;
+  if (value.split(/[\\/]+/).some((part) => part === '..')) return null;
+  return value;
+}
+
 function machineDataRoot({ platform, dataDirectory, localAppData, folder, customDataFolder = false }) {
-  if (platform === 'win32' && !customDataFolder && typeof localAppData === 'string' && localAppData) {
-    return path.join(localAppData, folder);
-  }
+  const local = trustedLocalAppData(localAppData);
+  if (platform === 'win32' && !customDataFolder && local) return path.join(local, folder);
   return dataDirectory;
 }
 
 // Why this copy cannot update itself in place, or null when it can. On
 // Windows a data folder chosen with MYFLAMES_DESKTOP_DATA may be shared with
 // other users, and its owner cannot be checked here: no silent installs then.
-function unsupportedReason({ platform, packaged, inApplications, bundleWritable, customDataFolder = false }) {
+function unsupportedReason({ platform, packaged, inApplications, bundleWritable, customDataFolder = false,
+  machineLocal = true }) {
   if (!packaged) return 'Development builds do not update in place.';
   if (platform === 'darwin') {
     if (!inApplications) return 'Move myflames to the Applications folder to update it in place.';
     if (!bundleWritable) return 'myflames cannot replace itself in this folder.';
     return null;
   }
-  if (platform === 'win32') return customDataFolder ? 'myflames does not update in place when MYFLAMES_DESKTOP_DATA chooses its data folder.' : null;
+  if (platform === 'win32') {
+    if (customDataFolder) return 'myflames does not update in place when MYFLAMES_DESKTOP_DATA chooses its data folder.';
+    if (!machineLocal) return 'myflames does not update in place without a local %LOCALAPPDATA% folder.';
+    return null;
+  }
   return 'This system does not update in place.';
 }
 
@@ -272,5 +286,5 @@ function launchWindowsInstaller(file, relaunch, run = spawn) {
   return child;
 }
 
-module.exports = { MANIFEST, FILE_NAME, isNewer, checkFolder, readManifest, verifyStaged, removeStale, purgeLegacy, machineDataRoot,
+module.exports = { MANIFEST, FILE_NAME, isNewer, checkFolder, readManifest, verifyStaged, removeStale, purgeLegacy, machineDataRoot, trustedLocalAppData,
   unsupportedReason, isWorkspaceSender, serveOnce, prepareMac, windowsInstallerArgs, launchWindowsInstaller };

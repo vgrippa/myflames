@@ -123,6 +123,21 @@ test('an installed or unreadable staged update is removed at start; a newer one 
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
+test('only a drive-absolute %LOCALAPPDATA% without .. is machine-local; anything else keeps roaming and stops updates', () => {
+  const roaming = 'C:\\Users\\a\\AppData\\Roaming\\myflames-desktop';
+  assert.equal(updater.trustedLocalAppData('C:\\Users\\a\\AppData\\Local'), 'C:\\Users\\a\\AppData\\Local');
+  for (const value of ['\\\\evil\\share', '//evil/share', '\\Temp', '\\\\?\\C:\\x', 'C:\\Users\\a\\..\\..\\Users\\Public',
+    'C:x', '..\\x', '', null, undefined, 7]) {
+    assert.equal(updater.trustedLocalAppData(value), null, String(value));
+    assert.equal(updater.machineDataRoot({ platform: 'win32', dataDirectory: roaming, localAppData: value, folder: 'myflames-desktop' }), roaming);
+  }
+  assert.match(updater.unsupportedReason({ platform: 'win32', packaged: true, machineLocal: false }), /LOCALAPPDATA/);
+  assert.equal(updater.unsupportedReason({ platform: 'win32', packaged: true, machineLocal: true }), null);
+  // macOS ignores the flag.
+  assert.equal(updater.unsupportedReason({ platform: 'darwin', packaged: true, inApplications: true, bundleWritable: true,
+    machineLocal: false }), null);
+});
+
 test('on Windows the updates and tools folders are machine-local, never the roaming share', () => {
   // Security audit SA2-4: the roaming AppData can be a redirected share, and
   // a staged installer there is run without an owner or ACL check.

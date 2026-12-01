@@ -838,7 +838,10 @@ the desktop app's private updates folder (`MYFLAMES_UPDATES_DIR`, which
 mode 0700; on Windows the updates, tools and runtime folders live in the
 machine-local folder under `%LOCALAPPDATA%` instead, because the roaming data
 folder can be a redirected share whose owner cannot be checked (security audit
-SA2-4)), removes the updater's own older files there (`staged-update.json`,
+SA2-4); `updater.trustedLocalAppData` accepts only a drive-absolute
+`%LOCALAPPDATA%` without `..` segments, and any other value (UNC, rooted,
+drive-relative, empty) keeps the roaming root with in-place updates reported
+unsupported), removes the updater's own older files there (`staged-update.json`,
 release file names and `.myflames-stage-*.part`; anything else stays) and writes `staged-update.json`
 (`staged-update-1.0`: `version`, `platform`, `file`, `size`, `sha256`,
 `staged_at`) atomically. Staging answers at once and runs in a background
@@ -2259,7 +2262,9 @@ quit strands the request thread inside the client call, and the desktop starts
 the backend with TEMP, TMP and TMPDIR pointing at a private per-launch folder
 under the machine-local runtime folder, removed when the backend exits, with
 earlier launches' folders swept at start, so a forced stop leaves no password
-file in the shared temp folder. Concurrent calls on one connection
+file in the shared temp folder. The same launch step removes `myflames-*.cnf`
+option files that 3.6.0 and earlier wrote into the system temp folder (regular
+files of this user only; `backend.cjs` `sweepLegacyOptionFiles`). Concurrent calls on one connection
 never share option files; close() remains idempotent and cannot remove another
 invocation's credentials. Clients that read an option-file line into a fixed
 buffer (every MariaDB client, and MySQL clients before 8.0.28: 4,096 bytes,

@@ -30,11 +30,11 @@ app.setPath('sessionData', path.join(dataDirectory, 'chromium'));
 // runtime) live under the machine-local folder instead (security audit
 // SA2-4). macOS and Linux keep one root, covered by the owner and mode
 // checks. Electron's app.getPath has no machine-local name (asking for one
-// throws at startup), so Windows reads %LOCALAPPDATA%; an empty or relative
-// value keeps the roaming root.
+// throws at startup), so Windows reads %LOCALAPPDATA%; machineDataRoot keeps
+// the roaming root unless it is a drive-absolute local path.
 const localAppData = process.platform === 'win32' ? process.env.LOCALAPPDATA || '' : null;
 const machineDirectory = dataPath(updater.machineDataRoot({ platform: process.platform, dataDirectory,
-  localAppData: localAppData && path.win32.isAbsolute(localAppData) ? localAppData : null,
+  localAppData,
   folder: dataFolderName, customDataFolder }), os.homedir());
 fs.mkdirSync(machineDirectory, { recursive: true, mode: 0o700 });
 // The backend downloads and checks an update here (MYFLAMES_UPDATES_DIR);
@@ -132,7 +132,8 @@ function bundleWritable() {
 function updateSupport() {
   const reason = updater.unsupportedReason({ platform: process.platform, packaged: app.isPackaged,
     inApplications: process.platform === 'darwin' && app.isInApplicationsFolder(), bundleWritable: bundleWritable(),
-    customDataFolder: !!process.env.MYFLAMES_DESKTOP_DATA });
+    customDataFolder: !!process.env.MYFLAMES_DESKTOP_DATA,
+    machineLocal: process.platform !== 'win32' || !!updater.trustedLocalAppData(localAppData) });
   return { ok: true, supported: !reason, reason, ready: preparedUpdate ? preparedUpdate.version : null };
 }
 // Check the staged update again and give it to the platform installer. The

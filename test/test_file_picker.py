@@ -162,6 +162,29 @@ class FilePickerTest(unittest.TestCase):
             with self.subTest(path=spelling), self.assertRaisesRegex(ValueError, 'private to myflames'):
                 file_picker.check_file(spelling)
 
+    def test_private_folder_refusal_ignores_letter_case(self):
+        """Release gate F1: on a case-insensitive volume (the macOS default)
+        ~/.MYFLAMES/vault.key is the private key; comparing spellings let it
+        through."""
+        secret_store, folder, _names = self._private_folder()
+        upper = os.path.join(os.path.dirname(folder), '.MYFLAMES')
+        if not os.path.exists(os.path.join(upper, 'vault.key')):
+            self.skipTest('case-sensitive volume')
+        for spelling in (os.path.join(upper, 'vault.key'), os.path.join(os.path.dirname(folder), '.MyFlames', 'credentials.vault'),
+                         os.path.join(upper, 'sub')):
+            with self.subTest(path=spelling):
+                with self.assertRaisesRegex(ValueError, 'private to myflames'):
+                    secret_store.check_public_path(spelling)
+        with self.assertRaisesRegex(ValueError, 'private to myflames'):
+            file_picker.check_file(os.path.join(upper, 'vault.key'))
+        with self.assertRaisesRegex(ValueError, 'private to myflames|symbolic link'):
+            file_picker.check_save_destination(os.path.join(upper, 'dump.sql'))
+        # A public neighbour of the private folder stays usable.
+        public = os.path.join(self.home.name, 'public.csv')
+        with open(public, 'w') as handle:
+            handle.write('a\n1\n')
+        secret_store.check_public_path(public)
+
     def test_check_save_destination_refuses_myflames_private_files(self):
         _, folder, _ = self._private_folder()
         for spelling in self._private_spellings(folder, 'dump.sql'):
