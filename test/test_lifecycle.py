@@ -14,7 +14,6 @@ import re
 from pathlib import Path
 import shlex
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -1075,10 +1074,6 @@ class LifecycleTests(unittest.TestCase):
             lc.prepare_clone(ReplayConnection(), self.target(), CONNECTION, CONNECTION, job=runner)
             self.assertEqual(detect.call_args[1]['server']['identity']['server_uuid'],
                              str(uuid.uuid5(uuid.NAMESPACE_DNS, 'recipient')))
-            self.assertIs(detect.call_args[1]['job'], runner)
-            lc.prepare_physical_backup(ReplayConnection(server_variables('mariadb')), CONNECTION,
-                                       self.output, job=runner)
-            self.assertEqual(detect.call_args[1]['server']['engine'], 'mariadb')
             self.assertIs(detect.call_args[1]['job'], runner)
 
     def test_option_file_escaping_and_permissions(self):
@@ -3772,40 +3767,6 @@ class LifecycleTests(unittest.TestCase):
         no_id = mock.Mock()
         lc.LifecycleJob('clone', lambda j: None, CONNECTION, factory=no_id).cancel()
         no_id.assert_not_called()
-
-    def test_physical_backup_remote_guidance_and_local_backup_prepare(self):
-        variables = server_variables('mariadb')
-        remote = ReplayConnection(variables)
-        plan = lc.prepare_physical_backup(remote, CONNECTION, self.output, tools=self.tools)
-        self.assertFalse(plan['ready'])
-        self.assertFalse(lc.physical_backup_guidance(remote, CONNECTION, self.output)['local_files_detected'])
-        datadir = self.root / 'data'
-        datadir.mkdir()
-        sockpath = str(self.root / 'mysql.sock')
-        # Sandbox forbids binding AF_UNIX. Replay only the socket inode
-        # metadata, while all tools/files still run for real.
-        Path(sockpath).touch()
-        real_stat = os.stat
-        def socket_stat(path, *args, **kwargs):
-            result = real_stat(path, *args, **kwargs)
-            if os.fspath(path) == sockpath:
-                return os.stat_result((stat.S_IFSOCK | 0o600,) + tuple(result)[1:])
-            return result
-        with mock.patch.object(lc.os, 'stat', side_effect=socket_stat):
-            variables.update(socket=sockpath, datadir=str(datadir))
-            connection = dict(CONNECTION, host='localhost', socket=sockpath)
-            local = ReplayConnection(variables)
-            plan = lc.prepare_physical_backup(local, connection, self.output, tools=self.tools, same_host_confirmed=True)
-            self.assertTrue(plan['ready'], plan)
-            result = lc.physical_backup_job(connection, plan, True, plan['target'], self.audit('physical_backup', connection),
-                                             factory=lambda **kw: local, start=False).run()
-        self.assertEqual(result['state'], 'done', result)
-        self.assertTrue(lc.read_manifest(self.output)['complete'])
-        self.assertEqual(len(self.calls()), 2)
-        self.assertIn('--backup', self.calls()[0]['argv'])
-        self.assertIn('--prepare', self.calls()[1]['argv'])
-        with self.assertRaises(lc.Refused):
-            lc.prepare_restore(local, connection, self.output, tools=self.tools)
 
     def test_short_password_does_not_corrupt_manifest_hashes_or_schema_ids(self):
         connection = dict(CONNECTION, password='a')

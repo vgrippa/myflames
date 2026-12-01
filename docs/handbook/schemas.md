@@ -16,7 +16,7 @@ The Query editor's **Schemas** panel browses databases, tables, views, columns, 
 
 The **Diagram** and **Mermaid** views show the same diagram. Drag tables to arrange them (arrow keys move a focused table), **Find a table or column** searches, **Fit** fits the diagram to the window, and **Auto layout** arranges the tables. Use the mouse wheel or trackpad to zoom around the pointer, and adjust **Diagram wheel zoom speed** in **Settings > Workspace** to make each step slower or faster.
 
-**Export** saves the diagram as **Editable JSON**, an **SVG image**, the **SQL schema** or **Mermaid** code.
+**Export** saves the diagram as **Editable JSON**, an **SVG image**, the **SQL schema** or **Mermaid** code. A diagram and an imported diagram file can be up to 4 MiB.
 
 ## Schema versions, lint checks and migration scripts
 

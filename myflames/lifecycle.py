@@ -56,11 +56,10 @@ import time
 import uuid
 
 from . import dbops, privileges, dump_options
-from .connector import (ConnectorError, MySQLConnection, bundled_client_dir, bundled_program,
-                        installed_search_path, terminal_text)
+from .connector import ConnectorError, MySQLConnection, bundled_client_dir, terminal_text
 from .perf_common import Reader, ident, literal, now, system_schemas
 # Public compatibility export, including MariaDB tool banner precedence.
-from .server_info import detect_flavor, product_identity, tool_version_tuple as version_tuple, unsupported_version_note
+from .server_info import product_identity, tool_version_tuple as version_tuple, unsupported_version_note
 
 TAG = '/*myflames:lifecycle*/ '
 TOOLS = ('mysqlsh', 'mysqldump', 'mysqlpump', 'mariadb-dump', 'mariadb-backup',
@@ -3054,7 +3053,7 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
     if inside_backup:
         raise ValueError('Restore staging directory must be outside the backup.')
     if manifest['tool']['name'] == 'mariadb-backup':
-        raise Refused('Physical copy-back requires a stopped server and an empty datadir on the server host; use physical_backup_guidance.')
+        raise Refused('Physical copy-back requires a stopped server and an empty datadir on the server host; run mariadb-backup --copy-back there.')
     if schema is None and manifest['scope']['tables'] and len(manifest['scope']['schemas']) == 1:
         schema = manifest['scope']['schemas'][0]
     if schema is not None:
@@ -3284,36 +3283,6 @@ def restore_job(connection, plan, confirmed=False, typed_target=None, audit=None
                 'verification': verification}
     return _write_job('restore', connection, plan, rebuild, action, confirmed, typed_target, audit, safety, factory, start,
                       typed_acknowledgement=typed_acknowledgement)
-
-
-def physical_backup_guidance(conn, connection, directory):
-    """Physical operations are host-file operations; never infer locality from IP alone.
-
-    Detect a Unix socket + accessible datadir. This is a necessary condition,
-    not proof across containers/mount namespaces; explicit same-host approval
-    is still required by a host runner. This backend never copy-backs into a
-    live server's datadir or silently starts/stops a server.
-    """
-    server = read_server(conn, connection)
-    variables = server['variables']
-    sock = connection.get('socket')
-    datadir = variables.get('datadir', '')
-    local = False
-    if sock and variables.get('socket') and os.path.realpath(sock) == os.path.realpath(variables['socket']):
-        try:
-            local = stat.S_ISSOCK(os.stat(sock).st_mode) and os.path.isdir(datadir)
-        except OSError:
-            pass
-    directory = _absolute(directory)
-    return {'schema_version': 'lifecycle-physical-1.0', 'server': server, 'local_files_detected': local,
-            'executable': False,
-            'reason': 'Host filesystem identity and stopped-server restore require a host operator; no physical command was executed.',
-            'commands': ['mariadb-backup --defaults-file=<0600 file> --backup --target-dir=' + directory,
-                         'mariadb-backup --prepare --target-dir=' + directory,
-                         'mariadb-backup --copy-back --target-dir=' + directory],
-            'warnings': ['MariaDB only. Backup and mariadb-upgrade run on the server host.',
-                         'Prepare before copy-back; stop the server and use an empty datadir, fix ownership, then start.',
-                         'Use mariadb_backup_binlog_info to configure replication.']}
 
 
 def _clone_facts(conn, connection):
@@ -3781,85 +3750,6 @@ def _gtid_text(value):
     """GTID sets compare as text after removing the line breaks and spaces
     the server inserts between UUID groups."""
     return re.sub(r'\s+', '', str(value or '')).lower()
-
-
-def prepare_physical_backup(conn, connection, directory, tools=None, same_host_confirmed=False, job=None):
-    """Prepare MariaDB backup+prepare as one explicitly confirmed host operation.
-
-    Locality requires an explicitly selected, matching live Unix socket and
-    accessible datadir, plus operator confirmation that both are in the server's
-    mount namespace. Physical copy-back is intentionally a host-operator task.
-    """
-    guidance = physical_backup_guidance(conn, connection, directory)
-    server, directory = guidance['server'], _output_path(directory)
-    _empty_directory(directory)
-    tools = detect_tools(server=server, job=job) if tools is None else tools
-    tool = _pick(tools, ('mariadb-backup',), 'mariadb')
-    checks = [_verification('engine', 'passed' if server['engine'] == 'mariadb' else 'failed', 'mariadb-backup requires MariaDB.'),
-              _verification('local_files', 'passed' if guidance['local_files_detected'] and not connection.get('ssh_host') and
-                            connection.get('host') in ('localhost', '127.0.0.1', '::1') and same_host_confirmed is True else 'failed',
-                            'Requires the matching local Unix socket, accessible datadir, and explicit same_host_confirmed '
-                            '(never through SSH: the server is then on another computer).'),
-              _verification('tool_version', 'passed' if version_tuple(tool['version'])[:2] == version_tuple(server['version'])[:2] else 'failed',
-                            'Use mariadb-backup from the same server major.minor series.'),
-              _privileges_check(conn, [('RELOAD', 'ALL', 'ALL PRIVILEGES'), ('PROCESS', 'ALL', 'ALL PRIVILEGES')])]
-    catalog = _catalog(conn)
-    estimate = sum(int(row[4] or 0) + int(row[5] or 0) for row in catalog)
-    available = shutil.disk_usage(os.path.dirname(directory)).free
-    checks.append(_verification('free_space', 'passed' if available >= estimate else 'failed',
-                                'Table/index size estimate excludes redo and backup overhead.', estimated_bytes=estimate, available_bytes=available))
-    request = {'directory': directory, 'same_host_confirmed': same_host_confirmed is True}
-    commands = [tool['name'] + ' --defaults-file=<0600 file> --backup --target-dir=' + directory,
-                tool['name'] + ' --defaults-file=<0600 file> --prepare --target-dir=' + directory]
-    return _plan('physical_backup', server, connection, request, tool, directory, commands, checks,
-                 ['The backup takes server locks; prepare is mandatory before copy-back.',
-                  'Restore requires stopping the server and an empty datadir; no copy-back is run here.'])
-
-
-def physical_backup_job(connection, plan, confirmed=False, typed_target=None, audit=None, safety=None,
-                        factory=LifecycleConnection, start=True):
-    connection = copy.deepcopy(connection)
-    request = copy.deepcopy(plan.get('request', {}))
-    def rebuild(conn, job):
-        return prepare_physical_backup(conn, connection, tools=None, job=job, **request)
-    def action(job, conn, fresh):
-        directory, tool = request['directory'], fresh['tool']
-        _empty_directory(directory)
-        if not os.path.exists(directory):
-            os.mkdir(directory, 0o700)
-        os.chmod(directory, 0o700)
-        started, verification, complete = now(), [], False
-        try:
-            _invoke(job, tool, connection, ['--backup', '--target-dir=' + directory])
-            _invoke(job, tool, connection, ['--prepare', '--target-dir=' + directory])
-            checkpoints = os.path.join(directory, 'xtrabackup_checkpoints')
-            prepared = False
-            if os.path.isfile(checkpoints):
-                with open(checkpoints, 'r', encoding='utf-8') as handle:
-                    prepared = bool(re.search(r'backup_type\s*=\s*full-prepared', handle.read(8192)))
-            verification.append(_verification('prepared', 'passed' if prepared else 'failed',
-                                               'xtrabackup_checkpoints must mark full-prepared after --prepare.'))
-            verification.append(_verification('restored_rows', 'not_checked', 'Physical backup must be restored on a stopped test host to compare rows.'))
-            complete = prepared
-        finally:
-            records = []
-            try:
-                if complete and not job.cancelled.is_set():
-                    records = _file_records(directory, job)
-            finally:
-                complete = complete and bool(records) and not job.cancelled.is_set()
-                manifest = {'schema_version': 'lifecycle-manifest-1.0', 'source': fresh['server'],
-                            'scope': {'schemas': [], 'tables': []}, 'tool': tool,
-                            'options': {'physical': True, 'prepare': True}, 'started_at': started,
-                            'finished_at': now(), 'files': records, 'samples': [],
-                            'verification': verification, 'complete': complete}
-                _save_manifest(directory, _report_safe(manifest, job.passwords))
-                if not complete:
-                    job.emit('Partial physical backup retained at ' + directory)
-        return {'status': 'completed' if complete else 'verification_failed', 'verification': verification,
-                'directory': directory, 'manifest': manifest}
-    return _write_job('physical_backup', connection, plan, rebuild, action, confirmed, typed_target,
-                      audit, safety, factory, start)
 
 
 class LifecycleJobs(object):
