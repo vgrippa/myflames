@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { backendEnvironment, startBackend, sameOrigin, externalLink, dataPath, isolatedBackendHome, toolGroupsFile, launchTempDirectory } = require('./backend.cjs');
+const { backendEnvironment, startBackend, sameOrigin, externalLink, isolatedBackendHome, createDataFolder, toolGroupsFile, launchTempDirectory } = require('./backend.cjs');
 const { SmokePhases } = require('./smoke-timing.cjs');
 const updater = require('./updater.cjs');
 const { guardWebContents } = require('./web-contents-guard.cjs');
@@ -20,9 +20,10 @@ app.enableSandbox();
 app.commandLine.appendSwitch('disable-blink-features', 'WebTransport');
 const dataFolderName = app.isPackaged ? 'myflames-desktop' : 'myflames-desktop-development';
 const customDataFolder = !!process.env.MYFLAMES_DESKTOP_DATA;
-const dataDirectory = dataPath(process.env.MYFLAMES_DESKTOP_DATA ||
+// createDataFolder returns the folder's real path: a Microsoft Store copy's
+// AppData folders really live in its package's LocalCache.
+const dataDirectory = createDataFolder(process.env.MYFLAMES_DESKTOP_DATA ||
   path.join(app.getPath('appData'), dataFolderName), os.homedir());
-fs.mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
 app.setPath('userData', dataDirectory);
 app.setPath('sessionData', path.join(dataDirectory, 'chromium'));
 // On Windows the default data folder is the roaming AppData, which can be a
@@ -33,10 +34,9 @@ app.setPath('sessionData', path.join(dataDirectory, 'chromium'));
 // throws at startup), so Windows reads %LOCALAPPDATA%; machineDataRoot keeps
 // the roaming root unless it is a drive-absolute local path.
 const localAppData = process.platform === 'win32' ? process.env.LOCALAPPDATA || '' : null;
-const machineDirectory = dataPath(updater.machineDataRoot({ platform: process.platform, dataDirectory,
+const machineDirectory = createDataFolder(updater.machineDataRoot({ platform: process.platform, dataDirectory,
   localAppData,
   folder: dataFolderName, customDataFolder }), os.homedir());
-fs.mkdirSync(machineDirectory, { recursive: true, mode: 0o700 });
 // The backend downloads and checks an update here (MYFLAMES_UPDATES_DIR);
 // updater.cjs reads it back from this fixed folder only.
 const updatesDirectory = path.join(machineDirectory, 'updates');

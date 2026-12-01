@@ -277,7 +277,9 @@ jobs:
                   if packaged != ours:
                       raise SystemExit(f"assets/{tile} in the package is not apps/desktop/build/appx/{tile}")
           digest = hashlib.sha256(open(expected, "rb").read()).hexdigest()
-          with open(expected + ".sha256", "w", encoding="utf-8") as fh:
+          # newline="\n": Windows text mode would write CRLF, and the file
+          # name would then end in a carriage return for shasum -c.
+          with open(expected + ".sha256", "w", encoding="utf-8", newline="\n") as fh:
               fh.write(f"{digest}  {expected}\n")
           print(f"{expected}: identity, publisher, version {version}.0, runFullTrust, unsigned, tiles ok; sha256 {digest}")
           EOF

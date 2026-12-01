@@ -441,7 +441,12 @@ A copy installed from the Store differs from the NSIS install:
 - Windows redirects the app's writes under `%APPDATA%` and `%LOCALAPPDATA%`
   (the data folder, and the machine-local updates and tools folders) into the
   package's private folder. A Store copy does not share saved connections with
-  an NSIS install, and uninstalling it removes that data.
+  an NSIS install, and uninstalling it removes that data. The app therefore
+  resolves each data folder's real path after creating it
+  (`createDataFolder` in `backend.cjs`): resolved before, the path pointed
+  outside the package folder and the backend's isolation check refused to
+  start ("Desktop backend data must remain inside its isolated application
+  directory", seen in the lab on 2026-12-01).
 
 To test the package before a submission, on a Windows machine with Developer
 Mode on (Settings > System > For developers), in PowerShell:

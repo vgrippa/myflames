@@ -905,7 +905,11 @@ reason "The Microsoft Store installs updates for this copy of myflames.",
 `myflames:update-prepare` refuses, and the Software update dialog shows that
 reason without **Update** or **Download update** (the GitHub installer would
 add a second, separate copy); the Store delivers its updates. macOS never
-reads the flag. Packaging and the Store identity: `apps/desktop/README.md`,
+reads the flag. Windows creates a Store copy's new folders under `%APPDATA%`
+and `%LOCALAPPDATA%` in the package's LocalCache, so `main.cjs` creates the
+data and machine-local folders with `createDataFolder`, which returns the real
+path after creating the folder; the backend HOME and store are checked against
+that path. Packaging and the Store identity: `apps/desktop/README.md`,
 "Build the Microsoft Store package". When a dump, restore or clone is running, **Restart to
 update** first says "A dump is running. Restarting stops it before it
 finishes." and offers **Restart anyway**; other work in progress (an open
