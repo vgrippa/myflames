@@ -29,9 +29,12 @@ app.setPath('sessionData', path.join(dataDirectory, 'chromium'));
 // redirected share: the folders the app executes files from (updates, tools,
 // runtime) live under the machine-local folder instead (security audit
 // SA2-4). macOS and Linux keep one root, covered by the owner and mode
-// checks; app.getPath('localAppData') exists only on Windows.
+// checks. Electron's app.getPath has no machine-local name (asking for one
+// throws at startup), so Windows reads %LOCALAPPDATA%; an empty or relative
+// value keeps the roaming root.
+const localAppData = process.platform === 'win32' ? process.env.LOCALAPPDATA || '' : null;
 const machineDirectory = dataPath(updater.machineDataRoot({ platform: process.platform, dataDirectory,
-  localAppData: process.platform === 'win32' ? app.getPath('localAppData') : null,
+  localAppData: localAppData && path.win32.isAbsolute(localAppData) ? localAppData : null,
   folder: dataFolderName, customDataFolder }), os.homedir());
 fs.mkdirSync(machineDirectory, { recursive: true, mode: 0o700 });
 // The backend downloads and checks an update here (MYFLAMES_UPDATES_DIR);

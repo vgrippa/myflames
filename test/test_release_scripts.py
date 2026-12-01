@@ -648,6 +648,13 @@ class CheckReleaseAssetsTest(unittest.TestCase):
     def test_complete_release_with_dmg_first(self):
         self.assertEqual(assets.check(release(*FULL), "3.4.0", evidence=evidence(), commit=TAG_COMMIT), [])
 
+    def test_a_store_package_is_never_a_release_asset(self):
+        for name in ("myflames-3.4.0-windows-x64.appx", "myflames-3.4.0-windows-x64.MSIX", "myflames.msixbundle"):
+            with self.subTest(name=name):
+                problems = assets.check(release(*(FULL + (name,))), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("Microsoft Store package", problems[0])
+
     def test_missing_files_are_listed(self):
         problems = assets.check(release(*(INSTALLERS[:4] + SOURCE)), "v3.4.0", evidence=evidence(), commit=TAG_COMMIT)
         self.assertEqual(problems, ["Missing release file myflames-3.4.0-macos-arm64.zip.",

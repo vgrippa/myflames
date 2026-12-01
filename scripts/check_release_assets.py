@@ -58,6 +58,11 @@ COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
+#: Microsoft Store packages (from the Windows desktop run's separate store
+#: artifact). The Store signs them; a GitHub release never carries one.
+STORE_PACKAGE_SUFFIXES = (".appx", ".msix", ".appxbundle", ".msixbundle", ".appxupload", ".msixupload")
+
+
 def required_assets(version):
     """The installer names a release of *version* carries, DMG before zip."""
     return ["myflames-%s-macos-arm64.dmg" % version,
@@ -177,6 +182,10 @@ def check(release, version, root=None, evidence=None, commit=None):
         if isinstance(asset, dict) and isinstance(asset.get("name"), str):
             by_name[asset["name"]] = asset
     problems = []
+    for name in by_name:
+        if name.lower().endswith(STORE_PACKAGE_SUFFIXES):
+            problems.append("%s is a Microsoft Store package: it goes to Partner Center only, never to a GitHub "
+                            "release. Delete it from the release." % name)
     required = required_assets(version)
     source = None
     try:

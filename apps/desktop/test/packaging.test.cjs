@@ -32,6 +32,23 @@ test('every shell module the app requires is packaged', () => {
   assert.deepEqual(missing, []);
 });
 
+test('every app.getPath name the shell asks for exists in the installed Electron', () => {
+  // 3.7.0 asked for app.getPath('localAppData'), which Electron does not have:
+  // the Windows app threw at startup and its smoke timed out with no output.
+  const types = fs.readFileSync(require.resolve('electron/electron.d.ts'), 'utf8');
+  const signature = types.match(/getPath\(name: ([^)]*)\): string;/);
+  assert.ok(signature, 'electron.d.ts lists the getPath names');
+  const known = new Set([...signature[1].matchAll(/'([A-Za-z]+)'/g)].map((match) => match[1]));
+  const unknown = [];
+  for (const file of config.files.filter((name) => name.endsWith('.cjs'))) {
+    const source = fs.readFileSync(path.join(desktop, file), 'utf8');
+    for (const match of source.matchAll(/\.getPath\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      if (!known.has(match[1])) unknown.push(file + ': ' + match[1]);
+    }
+  }
+  assert.deepEqual(unknown, []);
+});
+
 test('local builds explicitly disable Developer ID signing and notarization', () => {
   assert.equal(config.mac.identity, null);
   assert.equal(config.mac.notarize, false);

@@ -26,6 +26,13 @@ def bundle():
             'plans': [{'id': 'base', 'name': 'Original', 'raw': PLAN}]}
 
 
+
+def _abs(path):
+    """A POSIX-style test path made absolute for this platform: unchanged on
+    macOS and Linux, drive-absolute on Windows, where Python 3.13+ no longer
+    treats a path that starts with one slash as absolute."""
+    return os.path.abspath(path)
+
 class TestWorkspaceStore(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -311,25 +318,25 @@ class TestWorkspaceStore(unittest.TestCase):
         self.assertIsNone(WorkspaceStore(self.path).client_choice('mysql'))
 
     def test_client_choice_refuses_invalid_types_without_changing_setting(self):
-        self.store.set_client_choice('mysql', '/chosen/mysql')
+        self.store.set_client_choice('mysql', _abs('/chosen/mysql'))
         for value in ('', 3, True, {}, []):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.store.set_client_choice('mysql', value)
-        self.assertEqual(self.store.client_choice('mysql'), '/chosen/mysql')
+        self.assertEqual(self.store.client_choice('mysql'), _abs('/chosen/mysql'))
 
     def test_client_choice_does_not_allow_per_connection_binary_fields(self):
-        self.store.set_client_choice('mysql', '/chosen/mysql')
+        self.store.set_client_choice('mysql', _abs('/chosen/mysql'))
         with self.assertRaises(ValueError):
             self.store.connection_with_saved_password({'host': 'localhost', 'binary': '/other/mysql'})
 
     def test_client_choices_are_independent_and_bundle_is_preserved(self):
         self.store.set_client_choice('mysql', 'bundled')
-        self.store.set_client_choice('mariadb', '/opt/mariadb/mysql')
+        self.store.set_client_choice('mariadb', _abs('/opt/mariadb/mysql'))
         self.assertEqual(self.store.client_choice('mysql'), 'bundled')
-        self.assertEqual(self.store.client_choice('mariadb'), '/opt/mariadb/mysql')
+        self.assertEqual(self.store.client_choice('mariadb'), _abs('/opt/mariadb/mysql'))
         self.store.set_client_choice('mysql', None)
         self.assertIsNone(self.store.client_choice('mysql'))
-        self.assertEqual(self.store.client_choice('mariadb'), '/opt/mariadb/mysql')
+        self.assertEqual(self.store.client_choice('mariadb'), _abs('/opt/mariadb/mysql'))
         for engine in ('other', None, ''):
             with self.assertRaises(ValueError):
                 self.store.client_choice(engine)
@@ -338,18 +345,18 @@ class TestWorkspaceStore(unittest.TestCase):
 
     def test_migrate_legacy_client_choice_once_including_broken_and_bundled(self):
         from myflames import connector
-        cases = [('/opt/mysql', 'mysql Ver 8.4.13', 'mysql', '/opt/mysql'),
-                 ('/opt/mysql', 'mysql Distrib 11.4.2-MariaDB', 'mariadb', '/opt/mysql'),
-                 ('/bundled/bin/mysql', 'mysql Ver 8.4.13', 'mysql', 'bundled'),
-                 ('/gone/mariadb-old', None, 'mariadb', '/gone/mariadb-old'),
-                 ('/gone/mysql', None, 'mysql', '/gone/mysql')]
+        cases = [(_abs('/opt/mysql'), 'mysql Ver 8.4.13', 'mysql', _abs('/opt/mysql')),
+                 (_abs('/opt/mysql'), 'mysql Distrib 11.4.2-MariaDB', 'mariadb', _abs('/opt/mysql')),
+                 (_abs('/bundled/bin/mysql'), 'mysql Ver 8.4.13', 'mysql', 'bundled'),
+                 (_abs('/gone/mariadb-old'), None, 'mariadb', _abs('/gone/mariadb-old')),
+                 (_abs('/gone/mysql'), None, 'mysql', _abs('/gone/mysql'))]
         for i, (value, banner, engine, expected) in enumerate(cases):
             store = WorkspaceStore(Path(self.temp.name) / ('case%d.sqlite3' % i))
             with contextlib.closing(store._connect()) as conn, conn:
                 conn.execute("INSERT INTO settings VALUES ('client_binary', ?)", (value,))
             probe = (patch.object(connector, 'probe_client', return_value={'version': banner}) if banner
                      else patch.object(connector, 'probe_client', side_effect=ValueError('unusable')))
-            with probe, patch.dict(os.environ, {'MYFLAMES_BUNDLED_CLIENT_DIR': '/bundled/bin'}):
+            with probe, patch.dict(os.environ, {'MYFLAMES_BUNDLED_CLIENT_DIR': _abs('/bundled/bin')}):
                 store.migrate_client_choices()
             self.assertEqual(store.client_choice(engine), expected)
             with contextlib.closing(store._connect()) as conn:
