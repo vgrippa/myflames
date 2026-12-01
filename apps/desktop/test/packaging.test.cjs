@@ -229,7 +229,8 @@ test('every Store tile image is present at its size, on a transparent background
 });
 
 test('CI builds and checks the Store package only after the installer is uploaded, as its own artifact', () => {
-  const workflow = fs.readFileSync(path.join(desktop, '..', '..', '.github', 'workflows', 'windows-desktop.yml'), 'utf8');
+  // A Windows checkout may have CRLF line endings.
+  const workflow = fs.readFileSync(path.join(desktop, '..', '..', '.github', 'workflows', 'windows-desktop.yml'), 'utf8').replace(/\r\n/g, '\n');
   const installerUpload = workflow.indexOf('name: myflames-windows-x64\n');
   const storeBuild = workflow.indexOf('npm run package:win:store');
   assert.ok(installerUpload > 0 && storeBuild > installerUpload, 'the Store build runs after the installer artifact is uploaded');
