@@ -413,6 +413,33 @@ try {
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
 
+  // C6. A Microsoft Store copy: the Store updates it, so the dialog gives the
+  // reason only and offers neither Update nor Download update (the GitHub
+  // installer would add a second copy).
+  await page.evaluate(() => {
+    localStorage.setItem("__bridgeSupport", JSON.stringify({ ok: true, supported: false, store: true,
+      reason: "The Microsoft Store installs updates for this copy of myflames.", ready: null }));
+  });
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".sidebar .brand-group button.update-badge[data-phase=available]");
+  await page.click(".sidebar .brand-group .update-badge");
+  await page.waitForSelector("dialog.update-dialog[open]");
+  await page.waitForSelector("dialog.update-dialog p.update-in-place-hint");
+  assert.equal(await page.$eval("dialog.update-dialog p.update-in-place-hint", (e) => e.textContent),
+    "The Microsoft Store installs updates for this copy of myflames.");
+  const storeButtons = await dialogButtons();
+  assert.ok(!storeButtons.includes("Download update") && !storeButtons.includes("Download instead"),
+    `no download for a Store copy: ${storeButtons}`);
+  assert.ok(!storeButtons.includes("Update"), `no Update button: ${storeButtons}`);
+  await page.screenshot({ path: path.join(shots, "update-install-dialog-store-light-1440.png") });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
+  // Settings names the next step Details…, never Download…, for a Store copy.
+  await openSettings();
+  await page.waitForSelector(".settings-page .settings-update-status .update-check-download");
+  assert.equal(await page.$eval(".settings-page .settings-update-status .update-check-download", (e) => e.textContent.trim()), "Details…");
+  await closeSettings();
+
   // R1 (review C1). A refresh that fails when the dialog opens: the dialog
   // says why and offers Check again, never "up to date".
   await page.evaluate(() => { localStorage.removeItem("__bridgeSupport"); localStorage.removeItem("__bridgePrepare"); });

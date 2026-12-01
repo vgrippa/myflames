@@ -24,7 +24,9 @@ last place the app looks for one, so a computer with no client installed can
 connect; installed clients keep precedence.
 The browser launch and the Python command line are gone (removed in 3.7.0):
 myflames is the desktop app, and new features land there only. The
-`myflames-mcp` agent tools were removed the same way. Windows code signing and the rest of Windows crash
+`myflames-mcp` agent tools were removed the same way. Windows code signing goes
+through the Microsoft Store package, which the Store signs; the installer on
+GitHub stays an unsigned preview until a certificate exists. The rest of Windows crash
 supervision (SSH tunnels now end with the backend however it ends, but dump,
 restore and clone tools still outlive a backend that crashed), automatic
 updates and Linux remain release work.

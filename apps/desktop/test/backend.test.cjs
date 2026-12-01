@@ -382,6 +382,62 @@ test('actual backend HOME and store cannot escape through nested symlinks', () =
     assert.throws(() => isolatedBackendHome(canonical, directory), /separate|isolated/);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+test('a data folder Windows creates elsewhere (a Microsoft Store copy) is used by its real path', () => {
+  // In an MSIX package a new folder under %APPDATA% is created in the
+  // package's LocalCache. The injected mkdir does the same through a link, so
+  // the path asked for and the folder's real path differ, as on Windows.
+  const fs = require('node:fs'), os = require('node:os');
+  const { dataPath, isolatedBackendHome, createDataFolder } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-msix-'));
+  try {
+    fs.mkdirSync(path.join(directory, 'Roaming'));
+    const asked = path.join(directory, 'Roaming', 'myflames-desktop');
+    const cache = path.join(directory, 'Packages', 'Example_abc', 'LocalCache', 'Roaming', 'myflames-desktop');
+    const redirecting = { mkdirSync: (target, options) => {
+      fs.mkdirSync(cache, options);
+      if (!fs.existsSync(target)) fs.symlinkSync(cache, target, 'junction');
+    } };
+    // Before the fix: the path asked for, resolved before the folder existed.
+    const before = dataPath(asked, directory);
+    redirecting.mkdirSync(before, { recursive: true, mode: 0o700 });
+    assert.throws(() => isolatedBackendHome(before, directory), /isolated application directory/);
+    fs.unlinkSync(asked); fs.rmSync(path.join(directory, 'Packages'), { recursive: true, force: true });
+    // createDataFolder returns the real folder, and the isolation check passes from it.
+    const data = createDataFolder(asked, directory, redirecting);
+    assert.equal(data, fs.realpathSync.native(cache));
+    const home = isolatedBackendHome(data, directory);
+    assert.equal(path.dirname(home), data);
+    // Without redirection it is the folder asked for, created private.
+    const plain = createDataFolder(path.join(directory, 'plain'), directory);
+    assert.equal(plain, fs.realpathSync.native(path.join(directory, 'plain')));
+    if (process.platform !== 'win32') assert.equal(fs.statSync(plain).mode & 0o777, 0o700);
+    // The command-line workspace stays refused.
+    assert.throws(() => createDataFolder(path.join(directory, '.myflames'), directory), /separate from the command-line workspace/);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('createDataFolder refuses a folder that turns out to be the command-line workspace', () => {
+  // The second check runs on the folder's real path: a link swapped in at
+  // creation that points into ~/.myflames is refused, directly or nested.
+  const fs = require('node:fs'), os = require('node:os');
+  const { createDataFolder } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-swap-'));
+  try {
+    fs.mkdirSync(path.join(directory, '.myflames', 'inner'), { recursive: true });
+    fs.mkdirSync(path.join(directory, 'Roaming'));
+    for (const target of [path.join(directory, '.myflames'), path.join(directory, '.myflames', 'inner')]) {
+      const asked = path.join(directory, 'Roaming', 'myflames-desktop');
+      const swapping = { mkdirSync: () => { fs.symlinkSync(target, asked, 'junction'); } };
+      assert.throws(() => createDataFolder(asked, directory, swapping), /separate from the command-line workspace/);
+      fs.unlinkSync(asked);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('main.cjs creates both data folders through createDataFolder', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+  assert.match(source, /const dataDirectory = createDataFolder\(/);
+  assert.match(source, /const machineDirectory = createDataFolder\(/);
+  assert.doesNotMatch(source, /fs\.mkdirSync\((dataDirectory|machineDirectory),/);
+});
 function runtimeFile() {
   const fs = require('node:fs'), os = require('node:os');
   const { toolGroupsFile } = require('../backend.cjs');

@@ -51,6 +51,17 @@ function dataPath(value, home, platform = process.platform) {
   }
   return candidate;
 }
+// Create a data folder and return its real path. In an MSIX package (the
+// Microsoft Store copy) Windows creates a new folder under %APPDATA% or
+// %LOCALAPPDATA% in the package's private LocalCache, so the folder's real
+// path differs from the path asked for. Paths derived from the folder must
+// start from the real one, or isolatedBackendHome refuses them as outside it.
+// Elsewhere both paths are the same.
+function createDataFolder(value, home, fileSystem = fs) {
+  const requested = dataPath(value, home);
+  fileSystem.mkdirSync(requested, { recursive: true, mode: 0o700 });
+  return dataPath(requested, home);
+}
 function isolatedBackendHome(directory, home) {
   const actualHome = dataPath(path.join(directory, 'backend-home'), home);
   const actualStore = dataPath(path.join(actualHome, '.myflames'), home);
@@ -451,5 +462,5 @@ function startBackend({ command, args, cwd, env, timeout = 20000, grace = 5000, 
   ready.stop = stop;
   return ready;
 }
-module.exports = { parseLaunchLine, sameOrigin, externalLink, backendEnvironment, dataPath, isolatedBackendHome,
+module.exports = { parseLaunchLine, sameOrigin, externalLink, backendEnvironment, dataPath, isolatedBackendHome, createDataFolder,
   toolGroupsFile, readToolGroups, startBackend, windowsTaskkillPath, launchTempDirectory, sweepLegacyOptionFiles, MAX_TOOL_GROUPS };

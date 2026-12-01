@@ -404,4 +404,82 @@ Releases attach this installer and its `.sha256` from the workflow run of the re
   Object supervision, and the parent watch in `scripts/backend-entry.py` is POSIX
   only. Ending `myflames.exe` in Task Manager during a 120 s query left the
   backend gone but its `mysql.exe` running the query to the end.
-- The installer and the app are not code signed.
+- The installer and the app are not code signed (the Microsoft Store package
+  below is signed by the Store).
+
+## Build the Microsoft Store package
+
+Windows signing goes through the Microsoft Store: the Store signs every
+package it certifies, so the package is built unsigned and no certificate is
+needed. The product is reserved in Partner Center as an "MSIX or PWA app"
+(Store ID `9NS0NZGL63LF`); `electron-builder.json` holds its identity in the
+`appx` block (`ViniciusGrippa.myflames`, publisher
+`CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E`), and the Store rejects an upload
+with any other identity.
+
+After the installer steps, the `Windows desktop` workflow runs
+`npm run package:win:store` (electron-builder's `appx` target), checks the
+package (identity, publisher, version `<version>.0`, the `runFullTrust`
+capability, no signature, and tile images identical to `build/appx`) and
+uploads `myflames-<version>-windows-x64-store.appx` with its `.sha256` as the
+`myflames-windows-x64-store` artifact. The package needs `makeappx.exe`, so it
+builds only on Windows, after the same steps as the installer. It is for Store
+submission and lab sideloading only: releases never attach it
+(`check_release_assets.py` refuses `.appx` and `.msix`).
+
+The tile images in `build/appx` (the one tracked folder under `build/`) are
+rendered from `docs/brand/myflames-app-icon.svg` on a transparent background.
+A missing tile would fall back to electron-builder's sample placeholder, which
+the Store rejects; `test/packaging.test.cjs` checks every name and size.
+
+A copy installed from the Store differs from the NSIS install:
+
+- Updates come from the Store. Electron sets `process.windowsStore`, in-place
+  updates are off, and Software update shows "The Microsoft Store installs
+  updates for this copy of myflames." without **Download update** (the GitHub
+  installer would add a second, separate copy).
+- A Store copy keeps its data in its own folder, `myflames-desktop-store`
+  (under `%APPDATA%` and, for updates, tools and runtime files,
+  `%LOCALAPPDATA%`), and Windows creates both in the package's private
+  `LocalCache`. It never opens an NSIS install's `myflames-desktop` folder:
+  Windows would change existing files there in place but put new ones (a
+  SQLite journal, the vault's temporary file) in the package folder. So a
+  Store copy does not share saved connections with an NSIS install, and
+  uninstalling it removes its data.
+- The app resolves each data folder's real path after creating it
+  (`createDataFolder` in `backend.cjs`). Resolved before, the path pointed
+  outside the package folder and the backend's isolation check refused to
+  start ("Desktop backend data must remain inside its isolated application
+  directory", seen in the lab on 2026-12-01).
+
+To test the package before a submission, on a Windows machine with Developer
+Mode on (Settings > System > For developers), in PowerShell:
+
+```powershell
+Rename-Item myflames-<version>-windows-x64-store.appx store.zip
+Expand-Archive store.zip store
+Add-AppxPackage -Register .\store\AppxManifest.xml
+# Open myflames from Start; when done:
+Get-AppxPackage ViniciusGrippa.myflames | Remove-AppxPackage
+```
+
+Check that the backend starts, saved connections and bundled clients work, an
+SSH tunnel connects, a dump, restore and clone run and stop on quit, a
+downloaded tool runs, and Software update offers no download.
+
+The Store signs whatever is uploaded, so a release submits the package built
+for the release commit itself, never one from a pull request run or another
+commit:
+
+```sh
+python3 scripts/fetch_store_package.py <release commit, full SHA> local/store-<version>
+```
+
+It picks the successful push run of `Windows desktop` on master for that
+commit, downloads its `myflames-windows-x64-store` artifact into the new
+folder and checks the package against its `.sha256`, the identity above and
+the commit's version; when any check fails it deletes the download. Upload that `.appx` in Partner Center (Product >
+Packages), together with the store listing, a privacy policy URL that covers
+the app, the age rating and a justification for the `runFullTrust` restricted
+capability, which every Electron app needs. Each submission needs a higher
+version than the last.

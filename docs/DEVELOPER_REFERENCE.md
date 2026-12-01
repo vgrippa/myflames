@@ -841,7 +841,9 @@ folder can be a redirected share whose owner cannot be checked (security audit
 SA2-4); `updater.trustedLocalAppData` accepts only a drive-absolute
 `%LOCALAPPDATA%` without `..` segments, and any other value (UNC, rooted,
 drive-relative, empty) keeps the roaming root with in-place updates reported
-unsupported), removes the updater's own older files there (`staged-update.json`,
+unsupported; `updater.machineFolderLocal` applies the same test to the folder
+as resolved after it was created, so a junction to a UNC share or the roaming
+fallback also reports them unsupported), removes the updater's own older files there (`staged-update.json`,
 release file names and `.myflames-stage-*.part`; anything else stays) and writes `staged-update.json`
 (`staged-update-1.0`: `version`, `platform`, `file`, `size`, `sha256`,
 `staged_at`) atomically. Staging answers at once and runs in a background
@@ -898,7 +900,22 @@ in that folder, detached, without a shell: `<setup>.exe --updated /S`
 so the new version opens. The Windows installer is unsigned: the update is
 trusted through HTTPS from GitHub's release hosts and the SHA-256 published in
 the same release, and an Authenticode publisher check is to be added when
-Windows signing lands. When a dump, restore or clone is running, **Restart to
+Windows signing lands. A copy installed from the Microsoft Store (Electron sets
+`process.windowsStore` only for an MSIX/AppX package) never updates in place:
+`myflames:update-support` answers `supported: false`, `store: true` and the
+reason "The Microsoft Store installs updates for this copy of myflames.",
+`myflames:update-prepare` refuses, and the Software update dialog shows that
+reason without **Update** or **Download update** (the GitHub installer would
+add a second, separate copy); the Store delivers its updates. macOS never
+reads the flag. A Store copy's data folder is `myflames-desktop-store`, never
+an NSIS install's `myflames-desktop`. Windows creates a Store copy's new
+folders under `%APPDATA%` and `%LOCALAPPDATA%` in the package's LocalCache, so
+`main.cjs` creates the data and machine-local folders with `createDataFolder`,
+which returns the real path after creating the folder and checks it again;
+the backend HOME and store are checked against that path. A release submits
+the Store package from the release commit's push run on master
+(`scripts/fetch_store_package.py`). Packaging and the Store identity: `apps/desktop/README.md`,
+"Build the Microsoft Store package". When a dump, restore or clone is running, **Restart to
 update** first says "A dump is running. Restarting stops it before it
 finishes." and offers **Restart anyway**; other work in progress (an open
 editor transaction, an import, a file transfer, a skip loop) stops as it does
