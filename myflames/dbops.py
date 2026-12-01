@@ -6393,7 +6393,7 @@ def _redact_clause_fallback(text):
     hidden ranges are merged, so a value inside a comment that another
     keyword's gap skips is hidden too. Linear: comment ends and quotes are
     looked up, gaps are scanned once. A value already [redacted] stays."""
-    spans, size = [], len(text)
+    spans, size, value_ends = [], len(text), {}
     keywords = sorted(list(_CLAUSE_KEYWORD.finditer(text)) + list(_clause_secret_variable().finditer(text)),
                       key=lambda match: match.start())
     gaps = _ClauseGaps(text) if keywords else None
@@ -6402,7 +6402,11 @@ def _redact_clause_fallback(text):
         if opened is None:
             continue
         quote, start = opened
-        end = _clause_value_end(text, start, quote)
+        # Keywords whose gaps lead to the same quote share one value: find
+        # its end once (a long run of quotes is walked once in total).
+        end = value_ends.get((start, quote))
+        if end is None:
+            end = value_ends[(start, quote)] = _clause_value_end(text, start, quote)
         if end - start == len(REDACTED) and text.startswith(REDACTED, start):
             continue
         spans.append((start, end))
@@ -6417,11 +6421,11 @@ def _redact_clause_fallback(text):
         close = at + len(REDACTED)
         after = close + 1
         if after < size and text[close] in "'\"" and (text[after].isalnum() or text[after] == "_"):
-            tail = text.find(text[close], after)
-            if tail >= 0:
+            # The run ends where a value opened by that quote would end
+            # (doubled quotes and both backslash readings, as for a value).
+            tail = _clause_value_end(text, after, text[close])
+            if tail < size or text[after].isascii():
                 spans.append((after, tail))
-            elif text[after].isascii():
-                spans.append((after, size))
         at = text.find(REDACTED, close)
     if not spans:
         return text

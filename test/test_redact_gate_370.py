@@ -50,6 +50,8 @@ LEAKS = {
     "national string introducer": ("ALTER USER u IDENTIFIED VIA ed25519 OR ed25519 USING N'S3cr3t'", "S3cr3t"),
     "cut that removed the keyword": ("SELECT 'reset the password /* later */'; ALTER USER u IDENTIFIED BY'S3cr3t'",
                                      "S3cr3t"),
+    "doubled quote inside a run after a cut": ("SELECT 'reset the password /* later */'; "
+                                               "ALTER USER u IDENTIFIED BY'S3''cr3t'", "cr3t"),
 }
 KEPT = (
     "SHOW GLOBAL VARIABLES LIKE '%password'; SELECT 1",
@@ -107,6 +109,11 @@ class TestGateTiming(unittest.TestCase):
             "PASSWORD=--" * 18000 + "\n" + " " * 200000,
             "wsrep_sst_auth=/*" * 23000 + "*/'x'",
             "USING/*" * 30000 + "*/" + "/**/" * 30000 + "'x'",
+            # Keywords sharing one value start over a long run of quotes: the
+            # value's end is found once (re-review finding A).
+            "USING/*" * 4600 + "*/" + "'" * 32000,
+            "USING /* " * 3600 + "*/" + "''" * 16000,
+            "PASSWORD FOR u=/*" * 1900 + "*/" + "\\'" * 16000,
         )
         for text in cases:
             started = time.monotonic()

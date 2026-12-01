@@ -61,6 +61,12 @@ This file lists the changes merged since the last release. Add an entry under [U
 - The online plan demos and lessons on GitHub Pages are removed. The lessons are in the desktop app's **Learn** place.
 - The MySQL Shell plugin (`contrib/mysqlsh-plugin`) is removed. It needed myflames installed from PyPI into MySQL Shell's Python; use the desktop app to explain plans.
 
+### Known issues
+
+- Query editor history, saved queries and the Audit log can still show a password in rare malformed text: a value that starts with punctuation and sits glued to a value that was already hidden, a value that starts with a non-English letter and has no closing quote, or a value written with a backslash-escaped quote outside any string (`IDENTIFIED BY\'x\'`).
+- Readyset export can still show the connection's password when two stray backticks surround it, when it sits inside a longer string after two stray quotes, or when its spelling combines an escaped quote and an escaped backslash after a stray quote.
+- A stored copy can lose the text after a string that ends in `identified by`, `using`, `replace` or `password=` when a character other than a space, comma, parenthesis or semicolon follows the string (for example `'identified by'||x`), and after a string that ends in `PASSWORD(`.
+
 ### Packaging notes
 
 - The workspace is built with Vite 6.4.6 (was 5.4.21). This clears nine advisories in the Vite and esbuild development servers, which never ship in the app.
