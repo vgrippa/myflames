@@ -98,7 +98,9 @@ class TestLiveExplainEscaping(unittest.TestCase):
             proc.poll.return_value = proc.returncode = proc.wait.return_value = 0
             return proc
         job = live.LiveJob({'connection': {'host': 'localhost'}, 'query': 'SELECT * FROM t', 'mode': 'analyze'})
-        with MySQLConnection(host='localhost', binary='/bin/mysql') as conn, \
+        # A client path that does not exist: the connector then probes no real
+        # client (CI images have /bin/mysql, and Popen is patched for the run).
+        with MySQLConnection(host='localhost', binary='/nonexistent-myflames-test/mysql') as conn, \
                 mock.patch('myflames.live.subprocess.Popen', side_effect=popen), \
                 mock.patch('myflames.live.threading.Timer'):
             output, _ = job._run_script(conn, 'SELECT 1;', marker)

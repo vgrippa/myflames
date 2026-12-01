@@ -1484,8 +1484,9 @@ class TestUpdateStaging(unittest.TestCase):
         # Other platforms are left alone.
         app_update._mark_downloaded_from_internet(str(target), self.URL, platform='linux')
         self.assertEqual([p.name for p in self.downloads.iterdir()], [target.name])
-        if sys.platform == 'darwin':
-            # The real attribute on a real file: macOS accepts the value.
+        if hasattr(os, 'uname') and os.uname().sysname == 'Darwin':
+            # The real attribute on a real file: macOS accepts the value. (This
+            # class patches sys.platform, so ask the kernel.)
             app_update._mark_downloaded_from_internet(str(target), self.URL, platform='darwin')
             value = subprocess.check_output(
                 ['/usr/bin/xattr', '-p', 'com.apple.quarantine', str(target)]).decode('ascii')

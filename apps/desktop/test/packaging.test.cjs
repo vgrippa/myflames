@@ -17,6 +17,21 @@ const artifact = (template, arch, ext) => template
   .replace('${productName}', pkg.productName).replace('${version}', pkg.version)
   .replace('${arch}', arch).replace('${ext}', ext).toLowerCase();
 
+test('every shell module the app requires is packaged', () => {
+  // 3.7.0 shipped main.cjs requiring web-contents-guard.cjs without packaging
+  // it, so the built app could not start. Every local require of a packaged
+  // file must name a packaged file too.
+  const packaged = new Set(config.files);
+  const missing = [];
+  for (const file of config.files.filter((name) => name.endsWith('.cjs'))) {
+    const source = fs.readFileSync(path.join(desktop, file), 'utf8');
+    for (const match of source.matchAll(/require\(\s*['"]\.\/([^'"]+)['"]\s*\)/g)) {
+      if (!packaged.has(match[1])) missing.push(file + ' -> ' + match[1]);
+    }
+  }
+  assert.deepEqual(missing, []);
+});
+
 test('local builds explicitly disable Developer ID signing and notarization', () => {
   assert.equal(config.mac.identity, null);
   assert.equal(config.mac.notarize, false);

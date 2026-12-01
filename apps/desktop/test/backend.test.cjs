@@ -747,7 +747,8 @@ test('a stale per-launch temp folder from an earlier launch is removed at start'
     assert.equal(fs.existsSync(stale), false);
     assert.ok(fs.existsSync(path.join(directory, 'runtime', 'keep.txt')));
     assert.match(path.basename(fresh), /^temp-/);
-    assert.equal(fs.statSync(fresh).mode & 0o777, 0o700);
+    // Windows has no POSIX modes (the folder inherits its parent's ACL).
+    if (process.platform !== 'win32') assert.equal(fs.statSync(fresh).mode & 0o777, 0o700);
     assert.notEqual(fresh, stale);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

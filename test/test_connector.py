@@ -3545,6 +3545,24 @@ class TestPasswordOptionFileSafety(unittest.TestCase):
         with self.assertRaisesRegex(ConnectorError, '4000 bytes per option-file line'):
             conn.run('SELECT 1')
 
+    def test_option_line_budget_follows_the_client_version(self):
+        from myflames.connector import check_option_lines, OPTION_LINE_BYTES
+        long_line = 'password="' + 'y' * 4096 + '"'
+        short_line = 'password="' + 'y' * 100 + '"'
+        check_option_lines(long_line, 'mysql', (8, 4, 13))
+        check_option_lines(long_line, 'mysql', (8, 0, 28))
+        for engine, version in (('mysql', (8, 0, 27)), ('mysql', None), ('mariadb', (11, 4, 13))):
+            with self.subTest(engine=engine, version=version), self.assertRaises(ConnectorError) as caught:
+                check_option_lines(long_line, engine, version)
+            self.assertIn('nothing was written', str(caught.exception))
+            self.assertIn(str(OPTION_LINE_BYTES), str(caught.exception))
+        lookups = []
+        check_option_lines(short_line, 'mysql', lambda: lookups.append(1) or (8, 0, 27))
+        self.assertEqual(lookups, [], 'a line within the budget never probes the client')
+        check_option_lines(long_line, 'mysql', lambda: lookups.append(1) or (8, 4, 13))
+        self.assertEqual(lookups, [1])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows names tested separately')
     def test_mysql_8_4_client_accepts_a_4096_character_password(self):
         binary = self._versioned_binary(
             'mysql Ver 8.4.13',

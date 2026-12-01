@@ -176,11 +176,15 @@ class FilePickerTest(unittest.TestCase):
         with file_picker.open_registered_file(self.path, identity) as handle:
             self.assertEqual(handle.read(), b'a,b\n1,2\n')
         # A different regular file at the same path: the identity changed.
-        os.remove(self.path)
+        # The old file is moved aside, not removed, so the new one cannot
+        # reuse its inode number (Linux reuses a freed inode at once).
+        moved = self.path + '.old'
+        os.replace(self.path, moved)
         with open(self.path, 'w') as handle:
             handle.write('a,b\n1,2\n')
         with self.assertRaisesRegex(ValueError, 'file changed'):
             file_picker.open_registered_file(self.path, identity)
+        os.remove(moved)
         # A removed file cannot be read now; it never opens another file.
         os.remove(self.path)
         with self.assertRaisesRegex(ValueError, 'cannot be read now'):
