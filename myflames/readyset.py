@@ -1950,6 +1950,88 @@ def _password_outside_literals(sql, password, *scans, touching_quote=False, ever
     return False
 
 
+def _password_in_quoted_identifier(sql, password, *scans):
+    """True when an occurrence of *password* sits inside an identifier token,
+    in any reading, whose text also holds a quote: stray backticks moved a
+    literal into an identifier (3.7.1, K5). An identifier that only equals or
+    contains the password, with no quote, stays as written."""
+    for scan in scans:
+        for kind, start, end in scan.get("tokens") or ():
+            if kind != "identifier":
+                continue
+            body = sql[start + 1:end - 1] if end - start >= 2 else ""
+            if password not in body:
+                continue
+            # Quotes that belong to the password itself (o'reilly) are not stray.
+            rest = body.replace(password, "")
+            if "'" in rest or '"' in rest:
+                return True
+    return False
+
+
+def _password_between_strings(sql, password, *scans):
+    """True when, in every reading, an occurrence of *password* lies in a code
+    token made only of words and white space, between two string tokens: a
+    literal that stray quotes shifted into code ('x' ' AND b = 'longer pw
+    text' AND c = ' 'y'; 3.7.1, K5). Each token is checked once."""
+    readings = []
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        readings.append(([token[1] for token in tokens], tokens, {}))
+    start = sql.find(password)
+    while start >= 0:
+        end = start + len(password)
+        hit = True
+        for lefts, tokens, checked in readings:
+            index = bisect.bisect_right(lefts, start) - 1
+            if index <= 0 or index + 1 >= len(tokens):
+                hit = False
+                break
+            known = checked.get(index)
+            if known is None:
+                kind, left, right = tokens[index]
+                known = checked[index] = (
+                    kind == "code" and tokens[index - 1][0] == "string" and tokens[index + 1][0] == "string"
+                    and re.fullmatch(r"[\w\s]*", sql[left:right].replace(password, " ")) is not None)
+            if not known or end > tokens[index][2]:
+                hit = False
+                break
+        if hit:
+            return True
+        start = sql.find(password, start + 1)
+    return False
+
+
+#: Words that open a literal glued to its quote (x'41', b'01', N'a', _utf8mb4'a').
+_EXPORT_INTRODUCERS = frozenset(("x", "b", "n"))
+
+
+def _has_stray_apostrophe(sql, scan, password):
+    """True when a single or double quote sits between two word characters
+    and is not a literal introducer's opener (it's, o'k): an apostrophe that
+    shifts every later literal boundary without leaving anything unclosed
+    (3.7.1, K5). Quotes inside an identifier or comment token of *scan*, and
+    quotes that belong to an occurrence of *password*, do not count."""
+    tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+    lefts = [token[1] for token in tokens]
+    for found in re.finditer(r"(?<=\w)['\"](?=\w)", sql):
+        at = found.start()
+        index = bisect.bisect_right(lefts, at) - 1
+        if index >= 0 and tokens[index][0] in ("identifier", "comment") and at < tokens[index][2]:
+            continue
+        nearby = sql.rfind(password, max(0, at - len(password) + 1), at + len(password))
+        if password and nearby >= 0 and nearby <= at < nearby + len(password):
+            continue
+        word_start = at
+        while word_start > 0 and (sql[word_start - 1].isalnum() or sql[word_start - 1] == "_"):
+            word_start -= 1
+        word = sql[word_start:at]
+        if word.lower() in _EXPORT_INTRODUCERS or word.startswith("_"):
+            continue
+        return True
+    return False
+
+
 def _redact_export_sql(sql, password=None):
     """Redact credential syntax and password-bearing literals or comments.
 
@@ -1990,9 +2072,20 @@ def _redact_export_sql(sql, password=None):
             return False
         stray_quote = any(raw_sql[at[0]:at[0] + 1] in ("'", '"', "`") and not in_password(at[0])
                           for scan in (scan1, scan2) for at in scan.get("unclosed") or ())
+        stray_apostrophe = bool(spellings) and _has_stray_apostrophe(raw_sql, scan1, password)
         for spelling in spellings:
             if _password_outside_literals(raw_sql, spelling, scan1, scan2, touching_quote=not stray_quote,
                                           every_reading=spelling != password):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            # 3.7.1 (K5): stray backticks around a literal, or two stray
+            # apostrophes that shift a longer literal into code without a
+            # quote next to the password.
+            if _password_in_quoted_identifier(raw_sql, spelling, scan1, scan2):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            if stray_apostrophe and _password_outside_literals(raw_sql, spelling, scan1, scan2,
+                                                               every_reading=True):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            if _password_between_strings(raw_sql, spelling, scan1, scan2):
                 return _EXPORT_AMBIGUOUS_COMMENT, True
 
     lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2,

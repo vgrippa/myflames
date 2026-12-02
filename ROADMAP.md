@@ -167,6 +167,7 @@ for limits and [the verification checklist](docs/UI_TESTING.md) for release gate
 
 ## Shipped
 
+- **3.5.0**: every Cluster action stays visible, disabled with its reason, the missing privilege and the GRANT to copy; MySQL Shell is downloaded on demand from **Settings > Client tools…**. A connection to a ProxySQL or Readyset endpoint records no server identity, so group suggestions never describe a proxy as its backend.
 - Backend review fixes: explicit TCP targeting, audited and faster bulk Kill with Group Replication protection (including truncated process-list command names), accurate slow-query notes and unknown counters, bounded session and lifecycle reads, version-aware error logs and analysis, editor flavor detection, and bounded update downloads with release-page fallback.
 - Final review fixes: accepted Kill requests with an unavailable verification read report "Sent; could not verify" in results and audit; connection tests preserve MariaDB identity from the version comment.
 
@@ -240,7 +241,6 @@ for limits and [the verification checklist](docs/UI_TESTING.md) for release gate
 
 ## Next
 
-- **Next release**: every Cluster action visible, disabled with the reason, the missing privilege and its GRANT, and MySQL Shell downloaded on demand. Connection groups: a Replication or Cluster read opened directly on a ProxySQL or Readyset MySQL port records the backend's identity for that saved connection (both proxies forward the identity query), so its group suggestions describe the backend; record no identity for proxy endpoints.
 - **Workspace follow-ups**: richer optimizer-trace summaries, and a verified update channel for the signed desktop builds. Query capture, saved investigations, structural comparison, and contextual Teach are implemented.
   Broader SQL editing conveniences shipped: the Query editor is CodeMirror 6,
   with several cursors, immediate local and cached suggestions for the server's own keywords per release, background catalog refreshes,

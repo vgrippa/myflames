@@ -5580,7 +5580,68 @@ def _make_inventory_literal_search(pattern, text, folded):
     return search
 
 
-def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, folded=None):
+#: ASCII operators that can follow a string literal inside an expression.
+_LITERAL_OPERATOR_CHARS = frozenset("|+-*/%=<>!&^.")
+
+
+def _literal_then_operator(text, quote_at):
+    """True when the quote at *quote_at* reads as the end of a literal that an
+    expression continues ('identified by'||x, 'keep'): an ASCII operator
+    follows the quote, and the next quote of the same kind opens a new literal
+    (white space, a comma, '(' or '=' before it) with a comma, semicolon or
+    ')' in between. A value glued to its keyword in a server echo
+    (near 'IDENTIFIED BY'|x'') ends at a quote glued to its own last
+    character, so it stays a value (3.7.1, K3)."""
+    after = quote_at + 1
+    if after >= len(text) or text[after] not in _LITERAL_OPERATOR_CHARS:
+        return False
+    # The keyword (or its '=' or '(') touches the quote: 'identified by'||x.
+    # A space before the quote is the spaced server echo (near 'BY '|x'').
+    before = text[quote_at - 1] if quote_at else ""
+    if not (before.isalnum() or before in "_=("):
+        return False
+    following = text.find(text[quote_at], after)
+    if following < 0 or text[following - 1] not in " \t\r\n(,=":
+        return False
+    # A doubled quote there is a server echo closing the value and itself, in
+    # any lc_messages language (bei 'IDENTIFIED BY'-x,y='' in Zeile 1).
+    if text.startswith(text[quote_at], following + 1):
+        return False
+    between = text[after:following]
+    # A call still open at the next quote holds that literal as an argument:
+    # 'IDENTIFIED BY '||QUOTE(IFNULL(@pw, 'x')) keeps its value hidden.
+    if between.count("(") > between.count(")"):
+        return False
+    return any(separator in between for separator in ",;)")
+
+
+#: Statement words that mark a literal as dynamic SQL for the comment rule.
+_COMMENT_RULE_VERBS = re.compile(
+    r"(?i)\b(?:ALTER|CREATE|SET|GRANT|CHANGE|OPTIONS|IDENTIFIED|USING|REPLACE|PREPARE|EXECUTE|CONCAT|QUOTE)\b")
+
+
+def _comment_closes_literal(raw, view, start, literal_start):
+    """True when, in the original *raw* text, a block comment ends right
+    before the quote at *start* (white space allowed), and in the
+    comment-blanked *view* the last character before the blanks is a word
+    character inside the same literal: 'my password /* temp */' ends at that
+    quote (3.7.1, K2)."""
+    at = start - 1
+    while at > literal_start and raw[at].isspace():
+        at -= 1
+    if at - 1 <= literal_start or raw[at - 1:at + 1] != "*/":
+        return False
+    # Dynamic SQL ('CREATE SERVER ... OPTIONS (PASSWORD /* c */ ', QUOTE(...)))
+    # keeps the fail-closed reading; only prose ends the literal here.
+    if _COMMENT_RULE_VERBS.search(raw, max(0, start - 512), start):
+        return False
+    at = start - 1
+    while at > literal_start and view[at].isspace():
+        at -= 1
+    return at > literal_start and (view[at].isalnum() or view[at] == "_")
+
+
+def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, folded=None, raw=None):
     """Extend ambiguous dynamic values through their original enclosing string.
 
     Ordered scans preserve the diagnostic fallback's entire hidden span.
@@ -5589,6 +5650,9 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
     arbitrary diagnostic must still take the conservative fallback.
     """
     follow_pattern = _REPLACE_FOLLOW if backslash_escapes else _REPLACE_FOLLOW_NO_BACKSLASH
+    # 3.7.1 (K2): the comment rule applies only to the bare PASSWORD word.
+    comment_rule = raw is not None and (
+        pattern is _SECRET_PATTERNS[4] or pattern is _SECRET_PATTERNS_NO_BACKSLASH.get(_SECRET_PATTERNS[4]))
     inventory_pattern = (pattern is _SECRET_VARIABLE_LITERAL or pattern is
                          _SECRET_PATTERNS_NO_BACKSLASH.get(_SECRET_VARIABLE_LITERAL))
     if inventory_pattern and folded is not None:
@@ -5659,12 +5723,23 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
             # (near 'PASSWORD 'x'', near 'PASSWORD('x')') and text glued after
             # it still open a value. The lexer-independent clause pass still
             # hides any real credential value later in the text.
-            if (start == limit and closed and (text[start - 1].isalnum() or text[start - 1] == "_")
-                    and (start + 1 >= text_len or text[start + 1].isspace()
-                         or text[start + 1] in _CLAUSE_VALUE_SEPARATORS)):
-                if not was_forced:
-                    cursor = start + 1
-                continue
+            # 3.7.1: the same holds when an expression operator follows the
+            # quote and the next quote opens a new literal (K3), and when a
+            # block comment inside the literal sits between the keyword and
+            # its closing quote, seen in the comment-blanked view (K2).
+            if start == limit and closed:
+                before = text[start - 1]
+                glued = before.isalnum() or before == "_"
+                separated = (start + 1 >= text_len or text[start + 1].isspace()
+                             or text[start + 1] in _CLAUSE_VALUE_SEPARATORS)
+                echo = text[max(0, e_start - 5):e_start].lower() == "near "
+                if ((glued and separated)
+                        or (not echo and _literal_then_operator(text, start))
+                        or (not echo and raw is not None and separated and comment_rule
+                            and _comment_closes_literal(raw, text, start, e_start))):
+                    if not was_forced:
+                        cursor = start + 1
+                    continue
             # Different inner/outer quotes have an unambiguous value end.
             # Keep diagnostic punctuation after it, while preserving the
             # inventory fallback's older conservative enclosing-string rule.
@@ -5697,16 +5772,17 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
     return iter(found)
 
 
-def _secret_literal_readings(text, pattern, stage=None, folded=None):
+def _secret_literal_readings(text, pattern, stage=None, folded=None, raw=None):
     """Credential spans under both modes, before either reading changes text.
 
     This also applies to account/replication patterns, preserving the enclosing
     literal boundary for doubled and backslash-escaped dynamic SQL values.
+    *raw* is the original text when *text* is its comment-blanked view.
     """
-    spans = _secret_literal_spans(text, pattern, True, stage, folded=folded)
+    spans = _secret_literal_spans(text, pattern, True, stage, folded=folded, raw=raw)
     if '\\' in text:
         spans = heapq.merge(spans, _secret_literal_spans(
-            text, _SECRET_PATTERNS_NO_BACKSLASH[pattern], False, stage, folded=folded))
+            text, _SECRET_PATTERNS_NO_BACKSLASH[pattern], False, stage, folded=folded, raw=raw))
     return spans
 
 
@@ -5731,6 +5807,15 @@ def _redact_variable_errors(text, folded=None):
             end = text.rfind("'", message.end(), limit)
             if end < 0:
                 end = limit
+            else:
+                # 3.7.1 (K4): the message ends with the value's closing quote,
+                # so text after the last quote on that line is more value.
+                line_end = text.find("\n", end, limit)
+                line_end = limit if line_end < 0 else line_end
+                if any(char.isalnum() for char in text[end + 1:line_end]):
+                    parts.extend((text[kept:message.end()], REDACTED + "'"))
+                    kept = line_end
+                    continue
             parts.extend((text[kept:message.end()], REDACTED))
             kept = end
         if parts:
@@ -6041,7 +6126,8 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
             if (pattern is _SECRET_PATTERNS[-1] and sql_folded is not None
                     and 'random' not in sql_folded and '[redacted]' not in sql_folded):
                 continue
-            scans.append(_secret_literal_readings(sql, pattern, stage, folded=sql_folded))
+            scans.append(_secret_literal_readings(sql, pattern, stage, folded=sql_folded,
+                                                  raw=None if sql is text else text))
         if top_level:
             comment_starts = [span[0] for span in top_level]
             quote_index = []
@@ -6195,6 +6281,9 @@ class _ClauseGaps(object):
         self.newlines = array.array("q", (m.start() for m in re.finditer(r"\n", text)))
         self.quotes = {}
         self.ends = {}
+        self.operators = {}
+        self.bare = {}
+        self.bare_run = (0, 0)
 
     def skip(self, at):
         text, ends, passed = self.text, self.ends, []
@@ -6237,6 +6326,14 @@ class _ClauseGaps(object):
         index = bisect.bisect_left(positions, start)
         return index < len(positions) and positions[index] < end
 
+    def literal_then_operator(self, at):
+        """_literal_then_operator, once per quote position (keywords whose
+        gaps lead to the same quote share one answer)."""
+        known = self.operators.get(at)
+        if known is None:
+            known = self.operators[at] = _literal_then_operator(self.text, at)
+        return known
+
     def separator_after(self, at):
         """True when the character after *at* ends a literal: none, white
         space, a comma, a closing parenthesis or a semicolon."""
@@ -6252,12 +6349,16 @@ def _phantom_value(gaps, keyword_start, value_at):
     opener. Text glued after the quote (PASSWORD followed by 'x) is a value."""
     text = gaps.text
     quote = text[value_at]
-    if not gaps.separator_after(value_at) or gaps.has_quote(quote, keyword_start, value_at):
+    separated = gaps.separator_after(value_at)
+    operator = not separated and gaps.literal_then_operator(value_at)
+    if not (separated or operator) or gaps.has_quote(quote, keyword_start, value_at):
         return False
     before = keyword_start - 1
     while before >= 0 and keyword_start - before < 256 and (text[before].isalnum() or text[before] in "_ $@.="):
         before -= 1
     if before < 0 or text[before] != quote:
+        return False
+    if operator and text[max(0, before - 5):before].lower() == "near ":
         return False
     # An opening quote follows a separator or the start; a quote right after
     # a value's last character closes that value instead ('[redacted]'SET).
@@ -6275,6 +6376,15 @@ def _clause_quote(gaps, at):
     introducer = _CLAUSE_INTRODUCER.match(text, at)
     if introducer:
         at = introducer.end()
+    if 0 < at < gaps.size and text[at] == "\\" and (text[at - 1].isalnum() or text[at - 1] == "_"):
+        # 3.7.1 (K1c): a backslash-escaped quote glued to its keyword outside
+        # any string (IDENTIFIED BY\'x\') opens a value; its end is the later
+        # of the two backslash readings, as for any value.
+        escaped = at
+        while escaped < gaps.size and text[escaped] == "\\":
+            escaped += 1
+        if escaped < gaps.size and text[escaped] in "'\"":
+            at = escaped
     if at >= gaps.size or text[at] not in "'\"":
         return None
     quote = text[at]
@@ -6283,8 +6393,78 @@ def _clause_quote(gaps, at):
     return quote, at, at + 1
 
 
+#: An unquoted token where a credential literal belongs (3.7.1): the server
+#: rejects it, but a stored copy keeps what was typed.
+_CLAUSE_BARE_TOKEN = re.compile(r"[^\s,;()'\"`]+")
+#: Replication options whose value is always a string literal.
+_CLAUSE_BARE_PASSWORD_OPTIONS = frozenset(("SOURCE_PASSWORD", "MASTER_PASSWORD"))
+
+
+def _clause_bare(gaps, at):
+    """("", start) when an unquoted token that is not a keyword or a function
+    call starts at *at*; the loop hides it through its end. None otherwise."""
+    known = gaps.bare.get(at)
+    if known is not None:
+        return ("", at) if known >= 0 else None
+    text = gaps.text
+    # A position inside the last matched run ends where that run ends (the
+    # token class is one character class), so keywords packed into one run
+    # without white space are matched once in total.
+    run_start, run_end = gaps.bare_run
+    if run_start <= at < run_end:
+        end = run_end
+    else:
+        token = _CLAUSE_BARE_TOKEN.match(text, at)
+        if token is None:
+            gaps.bare[at] = -1
+            return None
+        end = token.end()
+        gaps.bare_run = (at, end)
+    if ((end - at in (6, 7) and text[at:end].upper() in ("RANDOM", "DEFAULT"))
+            or text.startswith(REDACTED, at) or text[at] == "\\"
+            or text.startswith("(", gaps.skip(end))):
+        gaps.bare[at] = -1
+        return None
+    gaps.bare[at] = end
+    return "", at
+
+
+def _clause_account_end(gaps, at):
+    """Where an account (name, optional @ host) that starts at *at* is
+    followed by '=', or -1: user, 'user', `user`, each optionally @host."""
+    text = gaps.text
+    name = _CLAUSE_NAME_AT.match(text, gaps.skip(at))
+    if name is None:
+        return -1
+    at = gaps.skip(name.end())
+    if text.startswith("@", at):
+        host = _CLAUSE_HOST_AT.match(text, gaps.skip(at + 1))
+        if host is None:
+            return -1
+        at = gaps.skip(host.end())
+    return at if text.startswith("=", at) else -1
+
+
+_CLAUSE_HEAD_COMMENT = re.compile(r"/\*.*?\*/|--[^\n]*|#[^\n]*", re.S)
+#: A host after '@' in an account: quoted, or a name with dots, %, : and -.
+_CLAUSE_HOST_AT = re.compile(r"`[^`\n]{0,256}`|'[^'\n]{0,256}'|\"[^\"\n]{0,256}\"|[A-Za-z0-9_$.%:-]{1,256}")
+
+
+def _clause_after_set(text, keyword_start):
+    """True when the statement before *keyword_start* is only SET (the SET
+    PASSWORD statement), not UPDATE ... SET password = column. Looks back at
+    most 512 characters for the statement's start."""
+    window = max(0, keyword_start - 512)
+    semicolon = text.rfind(";", window, keyword_start)
+    if semicolon < 0 and window > 0:
+        return False
+    head = _CLAUSE_HEAD_COMMENT.sub(" ", text[semicolon + 1:keyword_start])
+    return head.strip().upper() == "SET"
+
+
 def _clause_value_start(gaps, keyword):
-    """The quote and the index after it that open *keyword*'s value, or None."""
+    """The quote and the index after it that open *keyword*'s value, or None.
+    The quote is "" for an unquoted token (see _clause_bare)."""
     text = gaps.text
     at = gaps.skip(keyword.end())
     word = keyword.group(0).upper()
@@ -6296,19 +6476,28 @@ def _clause_value_start(gaps, keyword):
         else:
             return None
         call = re.match(r"[A-Za-z_][A-Za-z0-9_]{0,63}", text[at:at + 64])
+        called = False
         if call and text.startswith("(", gaps.skip(at + call.end())):
             at = gaps.skip(gaps.skip(at + call.end()) + 1)
+            called = True
         opened = _clause_quote(gaps, at)
-        if opened is None or _phantom_value(gaps, keyword.start(), opened[1]):
+        if opened is None:
+            # 3.7.1: an unquoted value (valid on MariaDB) after a secret variable.
+            return None if called else _clause_bare(gaps, at)
+        if _phantom_value(gaps, keyword.start(), opened[1]):
             return None
         return opened[0], opened[2]
     if word.endswith("PASSWORD"):
         after_for = gaps.word(at, ("FOR",))
+        bare_allowed = True
         if after_for is not None:
             # SET PASSWORD FOR account = ...: the account ends at its '='.
             equals = text.find("=", after_for, after_for + 512)
             if equals < 0:
                 return None
+            # An unquoted value counts only when the account parses up to
+            # that '=' (the search above can stop inside a quoted name).
+            bare_allowed = _clause_account_end(gaps, after_for) == equals
             at = equals
         if text.startswith(":=", at):
             operator_end = at + 2
@@ -6319,6 +6508,10 @@ def _clause_value_start(gaps, keyword):
         at = gaps.skip(operator_end)
         opened = _clause_quote(gaps, at)
         if opened is None:
+            if bare_allowed and text[operator_end - 1] == "=" and (
+                    word in _CLAUSE_BARE_PASSWORD_OPTIONS
+                    or (word == "PASSWORD" and _clause_after_set(text, keyword.start()))):
+                return _clause_bare(gaps, at)
             return None
         if opened[1] == operator_end and _phantom_value(gaps, keyword.start(), opened[1]):
             return None
@@ -6341,7 +6534,7 @@ def _clause_value_start(gaps, keyword):
             at = gaps.skip(at + 1)
     opened = _clause_quote(gaps, at)
     if opened is None:
-        return None
+        return _clause_bare(gaps, at) if word == "IDENTIFIED" else None
     quote_at = opened[1]
     if _phantom_value(gaps, keyword.start(), quote_at):
         # After white space or a comment the quote is usually a value (a
@@ -6402,6 +6595,11 @@ def _redact_clause_fallback(text):
         if opened is None:
             continue
         quote, start = opened
+        if not quote:
+            if (start, "") not in value_ends:
+                value_ends[(start, "")] = gaps.bare[start]
+                spans.append((start, gaps.bare[start]))
+            continue
         # Keywords whose gaps lead to the same quote share one value: find
         # its end once (a long run of quotes is walked once in total).
         end = value_ends.get((start, quote))
@@ -6410,25 +6608,90 @@ def _redact_clause_fallback(text):
         if end - start == len(REDACTED) and text.startswith(REDACTED, start):
             continue
         spans.append((start, end))
-    # A hidden value whose closing quote is glued to more text (a letter,
-    # digit or underscore, not a separator) means an earlier pass merged a
-    # cut literal with what follows: hide that run to its quote too. This is
-    # checked at every marker, because the cut may have removed the keyword.
-    # Other letters (a localized server message: '[redacted]' followed by
-    # Chinese text) count only when a closing quote follows them.
+    spans.extend(_glued_tail_spans(text))
+    if not spans:
+        return text
+    result = _apply_clause_spans(text, spans)
+    # 3.7.1: a value this pass hid can itself end at a quote glued to the
+    # next literal ('... IDENTIFIED BY'||'x'): check the result once more.
+    tails = _glued_tail_spans(result)
+    return _apply_clause_spans(result, tails) if tails else result
+
+
+def _glued_tail_spans(text):
+    """Runs glued after a hidden value's closing quote.
+
+    A hidden value whose closing quote is glued to more text (a letter,
+    digit or underscore, not a separator) means an earlier pass merged a
+    cut literal with what follows: hide that run to its quote too. This is
+    checked at every marker, because the cut may have removed the keyword.
+    Other letters (a localized server message: '[redacted]' followed by
+    Chinese text) count only when a closing quote follows them.
+    3.7.1 (K1): a run starting with punctuation counts too (only white
+    space, a separator or another quote ends a value cleanly), and other
+    letters with no closing quote after them are hidden to the end of their
+    line, so a localized message keeps its next lines. A run that is itself
+    only a marker up to a quote is already hidden.
+    """
+    spans, size = [], len(text)
+    # The mysql client strips quotes around a DELIMITER argument.
+    delimiters = {}
+    for found in _GLUED_DELIMITER.finditer(text):
+        token = found.group(1).strip("'\"`") or found.group(1)
+        delimiters.setdefault(len(token), set()).add(token)
     at = text.find(REDACTED)
     while at >= 0:
         close = at + len(REDACTED)
         after = close + 1
-        if after < size and text[close] in "'\"" and (text[after].isalnum() or text[after] == "_"):
+        if (after < size and text[close] in "'\"" and not text[after].isspace()
+                and text[after] not in _CLAUSE_VALUE_SEPARATORS and text[after] not in "'\"`"
+                and not text.startswith(REDACTED, after)
+                and not _clean_value_follower(text, after, delimiters)):
             # The run ends where a value opened by that quote would end
             # (doubled quotes and both backslash readings, as for a value).
             tail = _clause_value_end(text, after, text[close])
-            if tail < size or text[after].isascii():
+            if tail - after == len(REDACTED) and text.startswith(REDACTED, after):
+                pass
+            elif tail < size or text[after].isascii():
                 spans.append((after, tail))
+            else:
+                # A localized ER_WRONG_VALUE_FOR_VAR (ERROR 1231 on the same
+                # line, value capped at 200 characters by the server) ends in
+                # message text after the value's quote: keep it.
+                line_start = text.rfind("\n", max(0, at - 512), at) + 1
+                if "1231" not in text[max(line_start, at - 512):at]:
+                    line_end = text.find("\n", after)
+                    spans.append((after, size if line_end < 0 else line_end))
         at = text.find(REDACTED, close)
-    if not spans:
-        return text
+    return spans
+
+
+#: A DELIMITER command's new statement terminator (mysql client syntax).
+_GLUED_DELIMITER = re.compile(r"(?im)^[ \t]*DELIMITER[ \t]+(\S{1,16})")
+#: An account's host after a quoted user name: '...'@'host', '...'@host.
+_GLUED_ACCOUNT_HOST = re.compile(r"@(?:['\"`]|[A-Za-z0-9_.%:\[\]-]{1,255}(?![^\s,;)=]))")
+
+
+def _clean_value_follower(text, after, delimiters):
+    """True when the text glued after a value's closing quote is SQL syntax
+    that ends the value cleanly, not more of the value: a declared custom
+    statement delimiter ('[redacted]'//, *delimiters* maps each length to its
+    tokens), a client \\G or \\g terminator, a comment, or an account's host
+    ('[redacted]'@'%')."""
+    if any(text[after:after + size] in tokens for size, tokens in delimiters.items()):
+        return True
+    # A comment after the value: /* note */ (closed soon after) or "-- ".
+    if text.startswith("/*", after) and text.find("*/", after + 2, after + 258) >= 0:
+        return True
+    if text.startswith(("-- ", "--\t", "# ", "#\t"), after):
+        return True
+    if text.startswith(("\\G", "\\g"), after):
+        return True
+    return text[after] == "@" and _GLUED_ACCOUNT_HOST.match(text, after) is not None
+
+
+def _apply_clause_spans(text, spans):
+    """*text* with the union of *spans* replaced by one marker each."""
     merged = []
     for start, end in sorted(spans):
         if merged and start <= merged[-1][1]:
