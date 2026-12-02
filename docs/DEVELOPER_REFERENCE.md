@@ -4723,19 +4723,45 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   pass uses the same rule for a literal ending in a credential word (PW5), so
   `'dev-password'$$` still cuts the tail. Gaps and quote positions are
   indexed once and each value's end is found once, so the pass stays linear
-  (known limits from the 3.7.0 security gate: a value starting with
-  punctuation glued after a `[redacted]` marker, a value starting with a
-  non-ASCII letter with no closing quote, and a backslash-escaped opener
-  outside any string (`IDENTIFIED BY\'x\'`) can stay visible; a literal
-  ending in `identified by`, `using`, `replace`, `password=` or `PASSWORD(`
-  followed by a non-separator cuts the tail; a line comment
-  holding a bare CR before its LF can leave a value visible; in
-  rare malformed text that 3.5.1
-  also mishandled differently, a server `ERROR 1231` echo whose value is cut
-  before its closing quote, a custom-`DELIMITER` script where a secret
-  variable follows a comma-prefixed assignment after a `DELIMITER` change, or
-  prose with an unmatched apostrophe before credential statements in different
-  quote styles can also leave a secret visible). Inside dynamic SQL strings
+  (3.7.1 closes the 3.7.0 gate's limits in the clause pass: text glued after
+  a `[redacted]` marker's closing quote is hidden to the value's end unless it
+  is white space, a separator, a quote, a backtick, a declared custom
+  `DELIMITER` token, `\G`/`\g`, a closed `/* */` or `-- ` comment, or an
+  account host (`@'%'`, `@host`); a non-ASCII run with no closing quote is
+  hidden to its line end, except on a line holding `1231` (a localized
+  `ER_WRONG_VALUE_FOR_VAR` tail); a backslash-escaped quote glued to its
+  keyword opens a value; the pass runs once more on its own output, so a value
+  it hid that ends at a quote glued to the next literal (`'... BY'||'x'`) hides
+  that literal too; and an unquoted token where a credential literal belongs
+  (`IDENTIFIED BY|AS`, `SOURCE_PASSWORD =`, `MASTER_PASSWORD =`, the `SET
+  PASSWORD [FOR account] =` statement, a secret variable `=` not followed by a
+  call) is hidden, except `RANDOM`, `DEFAULT` and tokens starting with a
+  backslash. Text kept after a literal: PW5 also ends a literal at its closing
+  quote when an ASCII operator follows it, the keyword, `=` or `(` touches the
+  quote, the next same quote opens a new literal with `,`, `;` or `)` in
+  between and no parenthesis still open (`_literal_then_operator`), and when a
+  block comment sits between the bare `*PASSWORD` word and the closing quote
+  of a literal holding no statement word (`_comment_closes_literal`, raw text
+  passed with the comment-blanked view); neither rule applies inside a server
+  echo (`near '`). An `ERROR 1231` English echo with a letter or digit after
+  the value's last quote on its line is hidden to the line end. Remaining
+  known limits: a password typed without quotes as a function argument or
+  after `USING` or `REPLACE`, doubled-quote pieces joined by `CONCAT`, a
+  second literal glued with the other quote character, the third link of a
+  chain of glued values, a backtick-, `@host`-, `/* */`-, `-- `- or `# `-led
+  glued run, an unquoted value holding a space, comma or parenthesis, a
+  literal joined to an expression before the password literal
+  (`'MASTER_PASSWORD='||@p, 'x'`), a cut `ERROR 1231` echo in another
+  language or continuing on the next line, a non-English echo of an
+  operator-led value glued to `BY` or `PASSWORD(` whose quote is not doubled,
+  and a line comment holding a bare CR before its LF can leave a value
+  visible; a literal ending in a
+  credential word with a space before its closing quote and then an operator,
+  `identified by` prose before a word, a routine's `SET password = var` and a
+  comparison `secret_variable = column` lose text in stored copies; the
+  comment rule is off when a statement word or `CONCAT`/`QUOTE` appears in
+  the 512 characters before the value, and the operator rule is off when the
+  next quote is doubled, as a server echo closes in any language). Inside dynamic SQL strings
   (`_secret_literal_contexts`), credential clauses and dynamic secret-variable
   assignments extend through the closing delimiter of the enclosing string; quotes
   inside ordinary block/line comments or backtick identifiers stay bounded so
