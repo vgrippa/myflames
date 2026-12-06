@@ -4,7 +4,7 @@
  "flavor": "mysql",
  "server_product": "MySQL",
  "server_version": "8.4.11",
- "captured_at": "2026-12-06T17:32:58.677616+00:00",
+ "captured_at": "2026-12-06T21:50:01.309749+00:00",
  "uptime_s": 537,
  "available": true,
  "message": null,
@@ -146,7 +146,7 @@
    "failure": {
     "errno": 1062,
     "message": "Worker 1 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:15' at source log binlog.000003, end_log_pos 2793; Could not execute Write_rows event on table shop.t; Duplicate entry '30' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2793",
-    "timestamp": "2026-10-15 18:12:30.263426",
+    "timestamp": "2026-10-15 18:12:30",
     "reason": "Duplicate entry '30' for key 't.PRIMARY'",
     "database": null,
     "statement": null,
@@ -214,7 +214,7 @@
     "error": {
      "errno": 1062,
      "message": "Worker 1 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:15' at source log binlog.000003, end_log_pos 2793; Could not execute Write_rows event on table shop.t; Duplicate entry '30' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2793",
-     "timestamp": "2026-10-15 18:12:30.263426",
+     "timestamp": "2026-10-15 18:12:30",
      "reason": "Duplicate entry '30' for key 't.PRIMARY'",
      "database": null,
      "statement": null,

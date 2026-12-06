@@ -3349,12 +3349,32 @@ class TestBoundedTransportCleanup(unittest.TestCase):
 
 
 class TestClientText(unittest.TestCase):
-    """Windows clients write CRLF line ends; other systems keep data as is."""
+    """Windows text-mode clients write CRLF line ends; binary-mode and POSIX clients keep data as is."""
 
     def test_windows_line_ends_become_lf(self):
         from myflames import connector
         with mock.patch.object(connector.os, "name", "nt"):
             self.assertEqual(connector._client_text(b"1\r\n2\r\n"), "1\n2\n")
+
+    def test_windows_binary_and_text_mode_xml_both_keep_data_crlf(self):
+        from myflames import connector, perf_common
+        xml = (
+            '<?xml version="1.0"?>\n'
+            '<resultset statement="SELECT 1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
+            '  <row>\n'
+            '\t<field name="v">a\r\nb</field>\n'
+            '  </row>\n'
+            '</resultset>\n'
+        )
+        binary_mode = xml.encode("utf-8")
+        text_mode = binary_mode.replace(b"\n", b"\r\n")
+        with mock.patch.object(connector.os, "name", "nt"):
+            for shape, raw in (("binary", binary_mode), ("text", text_mode)):
+                with self.subTest(shape=shape):
+                    decoded = connector._client_text(raw)
+                    self.assertEqual(decoded, xml)
+                    self.assertEqual(perf_common.named_rows(decoded), [{"v": "a\r\nb"}])
+            self.assertEqual(connector._client_text(b"\na\r\nb"), "\na\r\nb")
 
     def test_other_systems_keep_crlf_from_data(self):
         from myflames import connector

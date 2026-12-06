@@ -83,7 +83,7 @@ function FailureText({ statement, message, cut, labelMessage = false }: {
       <div className="replication-failure-block">
         <p className="replication-failure-label">Failed statement</p>
         <pre className="ops-pre" tabIndex={0} aria-label="Failed statement">{statement}</pre>
-        {cut && <p className="hint">The server cut this text at 1,024 bytes.</p>}
+        {cut && <p className="hint">The server may have cut the end of this text.</p>}
       </div>
     );
   }
@@ -92,7 +92,7 @@ function FailureText({ statement, message, cut, labelMessage = false }: {
     <div className="replication-failure-block">
       {labelMessage && <p className="replication-failure-label">Error message</p>}
       <pre className="ops-pre" tabIndex={0} aria-label="Error message">{message}</pre>
-      {cut && <p className="hint">The server cut this text at 1,024 bytes.</p>}
+      {cut && <p className="hint">The server may have cut the end of this text.</p>}
     </div>
   );
 }

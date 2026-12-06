@@ -4,7 +4,7 @@
  "flavor": "mysql",
  "server_product": "MySQL",
  "server_version": "8.4.11",
- "captured_at": "2026-12-06T17:32:58.697831+00:00",
+ "captured_at": "2026-12-06T21:50:01.329965+00:00",
  "uptime_s": 321,
  "available": true,
  "message": null,
@@ -133,7 +133,7 @@
    "failure": {
     "errno": 1507,
     "message": "Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
-    "timestamp": "2026-12-06 15:18:29.553679",
+    "timestamp": "2026-12-06 15:18:29",
     "reason": "Error in list of partitions to DROP",
     "database": null,
     "statement": "ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127",
@@ -199,7 +199,7 @@
     "error": {
      "errno": 1507,
      "message": "Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
-     "timestamp": "2026-12-06 15:18:29.553679",
+     "timestamp": "2026-12-06 15:18:29",
      "reason": "Error in list of partitions to DROP",
      "database": null,
      "statement": "ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127",
