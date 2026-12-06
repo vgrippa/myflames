@@ -860,7 +860,7 @@
    "cluster_name": "drcluster",
    "enabled": false,
    "why_not": "The primary cluster was not read with quorum and an ONLINE primary.",
-   "fix": "Read an available primary-cluster member through this Group connection, then Refresh.",
+   "fix": "Read an available primary-cluster member through this topology, then Refresh.",
    "target": {
     "self": true,
     "member_name": "Local member",
@@ -886,7 +886,7 @@
    "cluster_name": "drcluster",
    "enabled": false,
    "why_not": "Every member of the primary cluster must be confirmed unreachable before failover.",
-   "fix": "Check every primary-cluster member through this group; use switchover if one is reachable.",
+   "fix": "Check every primary-cluster member through this topology; use switchover if one is reachable.",
    "target": {
     "self": false,
     "member_name": "DR member",
@@ -912,7 +912,7 @@
    "cluster_name": null,
    "enabled": false,
    "why_not": "The primary cluster was not read with quorum and an ONLINE primary.",
-   "fix": "Read an available primary-cluster member through this Group connection, then Refresh.",
+   "fix": "Read an available primary-cluster member through this topology, then Refresh.",
    "target": {
     "self": true,
     "member_name": "Local member",
@@ -938,7 +938,7 @@
    "cluster_name": "drcluster",
    "enabled": false,
    "why_not": "The primary cluster was not read with quorum and an ONLINE primary.",
-   "fix": "Read an available primary-cluster member through this Group connection, then Refresh.",
+   "fix": "Read an available primary-cluster member through this topology, then Refresh.",
    "target": {
     "self": true,
     "member_name": "Local member",
@@ -964,7 +964,7 @@
    "cluster_name": "drcluster",
    "enabled": false,
    "why_not": "The primary cluster was not read with quorum and an ONLINE primary.",
-   "fix": "Read an available primary-cluster member through this Group connection, then Refresh.",
+   "fix": "Read an available primary-cluster member through this topology, then Refresh.",
    "target": {
     "self": true,
     "member_name": "Local member",
@@ -1016,7 +1016,7 @@
    "cluster_name": null,
    "enabled": false,
    "why_not": "The primary cluster was not read with quorum and an ONLINE primary.",
-   "fix": "Read an available primary-cluster member through this Group connection, then Refresh.",
+   "fix": "Read an available primary-cluster member through this topology, then Refresh.",
    "target": {
     "self": true,
     "member_name": "Local member",
@@ -1107,14 +1107,14 @@
    "kind": "risky",
    "via": "mysqlsh",
    "danger": true,
-   "description": "Creates a replica on a standalone server read in this Group connection.",
+   "description": "Creates a replica on a standalone server read in this topology.",
    "member_key": null,
    "member_name": null,
    "member_uuid": null,
    "cluster_name": null,
    "enabled": false,
    "why_not": "The primary cluster was not read with quorum and an ONLINE primary.",
-   "fix": "Read an available primary-cluster member through this Group connection, then Refresh.",
+   "fix": "Read an available primary-cluster member through this topology, then Refresh.",
    "target": {
     "self": true,
     "member_name": "Local member",

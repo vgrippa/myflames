@@ -293,8 +293,8 @@ try {
   await page.waitForSelector(`${clusterView} .cluster-actions`, { visible: true });
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+  await page.click('button[aria-label="Open topology production"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
   // Loaded views retain the previous connection's report until Refresh.
   await h.refresh();
   await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, clusterView);

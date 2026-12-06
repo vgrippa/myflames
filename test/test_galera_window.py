@@ -1322,7 +1322,7 @@ class SamplingErrorClassificationTests(unittest.TestCase):
     def test_profile_read_error_propagates_unchanged(self):
         clock = FakeTime(query_s=0)
         conn = self._make_failing_conn(
-            lambda _sql: connection_groups.ProfileReadError("Outside the current connection group."),
+            lambda _sql: connection_groups.ProfileReadError("Outside the current topology."),
             fail_on=1,
         )
         with self.assertRaises(connection_groups.ProfileReadError):

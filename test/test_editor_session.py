@@ -2689,7 +2689,7 @@ class ProcessTests(unittest.TestCase):
         self.store.assign_profile_group([profile["id"]], "")
         before = self.session_log()
         with mock.patch.object(session, "start_run", wraps=session.start_run) as send, \
-                self.assertRaisesRegex(ValueError, "^This saved connection is outside the current connection group\\.$"):
+                self.assertRaisesRegex(ValueError, "^This saved connection is outside the current topology\\.$"):
             self.run_sql("SELECT 5")
         send.assert_not_called()
         self.assertEqual(self.session_log(), before)
@@ -2714,7 +2714,7 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.call("/api/editor/rollback")["status"], "complete")
         self.assertTrue(self.logged("tab1", "ROLLBACK"))
         # A new statement on the removed member is still refused before sending.
-        with self.assertRaisesRegex(ValueError, "outside the current connection group"):
+        with self.assertRaisesRegex(ValueError, "outside the current topology"):
             self.run_sql("SELECT 5")
         self.assertFalse(self.logged("tab1", "SELECT 5"))
         self.assertTrue(self.call("/api/editor/close")["closed"])

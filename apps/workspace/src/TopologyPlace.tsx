@@ -31,11 +31,11 @@ import {
 import "./topology-place.css";
 
 const TABS: { value: TopologySection; label: string; title: string }[] = [
-  { value: "map", label: "Map", title: "The group's servers and links as verified reads report them" },
-  { value: "members", label: "Members", title: "Every member of the group with its role, state and lag" },
-  { value: "parameters", label: "Parameters", title: "Server parameters compared across the group" },
-  { value: "accounts", label: "Accounts", title: "Accounts compared across the group" },
-  { value: "plugins", label: "Plugins", title: "Plugins and components compared across the group" },
+  { value: "map", label: "Map", title: "The topology's servers and links as verified reads report them" },
+  { value: "members", label: "Members", title: "Every member of the topology with its role, state and lag" },
+  { value: "parameters", label: "Parameters", title: "Server parameters compared across the topology" },
+  { value: "accounts", label: "Accounts", title: "Accounts compared across the topology" },
+  { value: "plugins", label: "Plugins", title: "Plugins and components compared across the topology" },
 ];
 
 const ROLE_LABEL: Record<string, string> = {
@@ -73,7 +73,7 @@ const PARAMETER_STATUS: Record<string, [BadgeTone | "info", string]> = {
 
 /** Why a Parameters row cannot be changed on every member, or "" when it can. */
 function rollingChangeBlock(row: ParameterRow, report: TopologyGroupReport, connection: Connection): string {
-  if (report.effective_safety.read_only || connection.read_only) return "This Group connection is Read-only.";
+  if (report.effective_safety.read_only || connection.read_only) return "This topology is Read-only.";
   if (row.status === "per_server") return row.reason || "Each member keeps its own value for this parameter.";
   const compared = report.parameters?.compared || [];
   if (row.reason) return row.reason;
@@ -418,7 +418,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
     return {
       key: peer.id,
       title: peerLabel,
-      meta: <Pill tone="neutral">Not in this group</Pill>,
+      meta: <Pill tone="neutral">Not in this topology</Pill>,
       body: <>
         <InspectorSection title="Reported peer">
           <Fields rows={[
@@ -426,8 +426,8 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
             ["Reported by", peer.seen_by.map(memberName).join(", ") || "Not reported"],
           ]} />
           <p>{peer.host
-            ? `Not in this group: add a saved connection for ${mapAddress(peer)} to this group to read it.`
-            : "Not in this group: add a saved connection for this server to this group to read it."}</p>
+            ? `Not in this topology: add a saved connection for ${mapAddress(peer)} to this topology to read it.`
+            : "Not in this topology: add a saved connection for this server to this topology to read it."}</p>
         </InspectorSection>
         <MapNodeLinks report={report} nodeId={peer.id} />
       </>,
@@ -542,8 +542,8 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
           inspector={content}
           inspectorEmpty={<p>Select a row to see its details.</p>}
           info={<>
-            <p>The whole connection group of the connection in use: its members, their roles and state, and how parameters, accounts and plugins differ across them.</p>
-            <p>A tab reads once when it first comes on screen, and again on Refresh. Reading changes nothing: the read logs in to each saved member of the group, one bounded read each, and draws links only from verified identity matches.</p>
+            <p>The whole topology of the connection in use: its members, their roles and state, and how parameters, accounts and plugins differ across them.</p>
+            <p>A tab reads once when it first comes on screen, and again on Refresh. Reading changes nothing: the read logs in to each saved member of the topology, one bounded read each, and draws links only from verified identity matches.</p>
           </>}
           status={<ViewStatus
             loading={busyText || undefined}
@@ -563,7 +563,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
             </p>
           ) : !runTerminal(rollingRun) ? (
             <p className="rolling-run-banner" role="status">
-              {`Rolling change running in group ${rollingRun.plan.group_name || rollingRun.connection.group_name}.`}
+              {`Rolling change running in topology ${rollingRun.plan.group_name || rollingRun.connection.group_name}.`}
             </p>
           ) : null)}
           {!isGroup ? (
@@ -582,7 +582,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
             ) : drift ? (
               <>
                 {tab === "parameters" && (changeDone || !!(ownPlaceRun && runTerminal(ownPlaceRun))) && (
-                  <p className="hint topology-change-done">A rolling change finished. Refresh reads the group again; nothing was re-read on its own.</p>
+                  <p className="hint topology-change-done">A rolling change finished. Refresh reads the topology again; nothing was re-read on its own.</p>
                 )}
                 <DriftTab tab={tab} drift={drift} report={report} memberName={memberName} selection={selection} />
               </>
@@ -590,10 +590,10 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
           ) : busyHere ? null : (
             <EmptyState
               icon="globe"
-              title={error ? "Could not read the group" : "Read the group"}
+              title={error ? "Could not read the topology" : "Read the topology"}
               action={<ToolbarButton primary disabled={disabled} onClick={() => { void readTab(tab); }}>{error ? "Retry" : "Load"}</ToolbarButton>}
             >
-              {error || "The whole connection group of the connection in use. Reading changes nothing."}
+              {error || "The whole topology of the connection in use. Reading changes nothing."}
             </EmptyState>
           )}
         </ViewLayout>
@@ -639,14 +639,14 @@ function NonGroupState({ connection, profiles, savedGroup, onOpenGroup, onNewGro
   if (!connection.host && !connection.profile_id) {
     return (
       <EmptyState icon="globe" title="No connection">
-        Connect to a server to read the topology of its connection group.
+        Connect to a server to read its topology.
       </EmptyState>
     );
   }
   if (!connection.profile_id) {
     return (
       <EmptyState icon="globe" title="Not a saved connection">
-        Save this connection to add it to a group.
+        Save this connection to add it to a topology.
       </EmptyState>
     );
   }
@@ -654,20 +654,20 @@ function NonGroupState({ connection, profiles, savedGroup, onOpenGroup, onNewGro
     return (
       <EmptyState
         icon="globe"
-        title={`This connection is in group ${savedGroup}.`}
-        action={<ToolbarButton primary onClick={() => onOpenGroup(savedGroup)}>Open group connection {savedGroup}</ToolbarButton>}
+        title={`This connection is in topology ${savedGroup}.`}
+        action={<ToolbarButton primary onClick={() => onOpenGroup(savedGroup)}>Open topology {savedGroup}</ToolbarButton>}
       >
-        Topology reads the whole group on a Group connection.
+        The Topology place reads the whole topology when you open a topology.
       </EmptyState>
     );
   }
   return (
     <>
       <p className="topology-member-note">
-        Topology reads a whole group of servers. This connection is not in a group.
+        The Topology place reads a whole topology of servers. This connection is not in a topology.
       </p>
       <div className="topology-group-actions">
-        <ToolbarButton primary onClick={() => onNewGroup(connection.profile_id ? [connection.profile_id] : [])}>New group…</ToolbarButton>
+        <ToolbarButton primary onClick={() => onNewGroup(connection.profile_id ? [connection.profile_id] : [])}>New topology…</ToolbarButton>
       </div>
       <ConnectionGroupBar group={null} connection={connection} profiles={profiles} />
     </>
@@ -723,7 +723,7 @@ function MembersTab({ report, summary, selection }: { report: TopologyGroupRepor
   return (
     <>
       <SummaryLine notesTitle="What the summary counts">{summary}</SummaryLine>
-      <DataTable id="topology.members" label="Group members" columns={columns} rows={report.members} rowKey={(m) => m.profile_id} selection={selection} />
+      <DataTable id="topology.members" label="Topology members" columns={columns} rows={report.members} rowKey={(m) => m.profile_id} selection={selection} />
     </>
   );
 }
@@ -851,7 +851,7 @@ function MapTab({ report, memberName, selection, onOpenMember }: { report: Topol
         {members.length > visible.members && <button type="button" className="button" onClick={() => showMore("members")}>Show 200 more</button>}
         {peers.length > 0 && (
           <div className="topology-map-peers">
-            <h4>Not in this group</h4>
+            <h4>Not in this topology</h4>
             <ul className="topology-map-list">
               {peers.slice(0, visible.peers).map((node) => (
                 <li key={node.id} data-node={node.id}>

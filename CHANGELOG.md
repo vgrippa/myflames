@@ -6,6 +6,10 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ## [Unreleased]
 
+### Changes
+
+- Renamed **Group connection** to **Topology** everywhere in the workspace and documentation; saved groups, their members and settings are unchanged.
+
 ### Bug fixes
 
 - Fixed an issue where **Replication** showed only the coordinator's summary (`Coordinator stopped because there were error(s) in the worker(s)`) when a parallel applier worker failed on a multi-threaded replica. The inspector, the **Recovery** tab and the skip review sheets now show the error the failing worker reported (reason, default database and the failed statement), so you can see what a skip leaves out.

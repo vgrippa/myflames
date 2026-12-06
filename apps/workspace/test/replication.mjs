@@ -561,8 +561,8 @@ try {
   await page.waitForFunction(() => /archive\.test/.test(document.querySelector(".window-toolbar .picker-target")?.textContent || ""));
   await page.waitForSelector(`${view} .ops-note`, { visible: true });
   const unsavedNote = (await text(`${view} .ops-note`)).trim();
-  assert.match(unsavedNote, /which is not in a connection group\. Switch back to .* to check or stop it\./,
-    "unsaved out-of-scope loop shows 'not in a connection group' note");
+  assert.match(unsavedNote, /which is not in a topology\. Switch back to .* to check or stop it\./,
+    "unsaved out-of-scope loop shows 'not in a topology' note");
   assert.doesNotMatch(unsavedNote, /no longer/, "unsaved connection never says 'no longer'");
   assert.equal(await page.$$eval(`${view} .ops-note button, ${view} .ops-note a`, (els) => els.length), 0,
     "unsaved out-of-scope note has no buttons or links");

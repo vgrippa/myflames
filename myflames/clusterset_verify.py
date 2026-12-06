@@ -540,7 +540,7 @@ def _verify_cleanup(conn, evidence, plan, before, options):
         item, member = wanted[uuid]
         label = member.get("label") or member.get("address") or uuid
         evidence.unavailable(label, "%s cleanup" % item.get("name"), failures.get(uuid) or
-                             "No saved connection in this group was verified as a route to this member")
+                             "No saved connection in this topology was verified as a route to this member")
 
 
 def verify(conn, plan, before_report, read_options=None):

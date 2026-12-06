@@ -126,8 +126,8 @@ try {
   await page.waitForSelector(`${view} .cluster-actions`, { visible: true });
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+  await page.click('button[aria-label="Open topology production"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
   await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
 
   // 1. A stored target_cluster holding the cluster's group UUID (even uppercase)

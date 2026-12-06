@@ -1119,7 +1119,7 @@ class TestSkipOne(ReplicationCase):
                     self.assertEqual(pending['status'], 'pending')
                     self.assertEqual(pending['statements'], plan['session_guard'] + safe_statements)
                     if failure.startswith('exception'):
-                        raise ValueError('The connection group consent changed before sending.')
+                        raise ValueError('The topology consent changed before sending.')
                     return 'user_stop'
 
                 options = {'audit': audit, 'confirmed': True, 'statements': plan['statements'],

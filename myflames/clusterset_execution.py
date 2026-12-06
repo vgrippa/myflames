@@ -204,7 +204,7 @@ def read_candidate(conn, report, action, checks):
     profile = next((p for p in profiles if p.get("id") == pid), None)
     opener = options.get("open_profile")
     if profile is None or opener is None:
-        raise ValueError("The standalone saved connection is not available in this group.")
+        raise ValueError("The standalone saved connection is not available in this topology.")
     binding = candidate_binding(profile)
     if binding["read_only"]:
         raise ValueError("The standalone saved connection is Read-only in myflames. Turn off Read-only for this "
@@ -214,7 +214,7 @@ def read_candidate(conn, report, action, checks):
     expected_uuid = (profile.get("topology_identity") or {}).get("server_uuid")
     known = c._clusterset_known_instances(report)
     if not expected_uuid or expected_uuid in known:
-        raise ValueError("Choose a known group member outside the ClusterSet's instance metadata.")
+        raise ValueError("Choose a known topology member outside the ClusterSet's instance metadata.")
     primary = c._clusterset_primary(report)
     route = c._clusterset_route(report, primary)
     if not route or not primary.get("primary") or route["server_uuid"] != primary["primary"]["server_uuid"]:
@@ -232,7 +232,7 @@ def read_candidate(conn, report, action, checks):
     else:
         primary_profile = next((p for p in profiles if p.get("id") == route.get("profile_id")), None)
         if primary_profile is None:
-            raise ValueError("The primary's saved route is no longer in this group.")
+            raise ValueError("The primary's saved route is no longer in this topology.")
         with opener(primary_profile) as source, _supervise_peer(source, groups):
             gtids = primary_gtids(source)
     with opener(profile) as target, _supervise_peer(target, groups):

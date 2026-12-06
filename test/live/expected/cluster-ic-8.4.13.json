@@ -305,7 +305,7 @@
     {
       "cluster_name": null,
       "danger": true,
-      "description": "Creates a replica on a standalone server read in this Group connection.",
+      "description": "Creates a replica on a standalone server read in this topology.",
       "enabled": false,
       "fix": "Create or join a ClusterSet in MySQL Shell, then Refresh.",
       "grant_sql": null,

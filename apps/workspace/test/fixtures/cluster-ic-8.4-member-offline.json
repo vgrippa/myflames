@@ -821,7 +821,7 @@
    "kind": "risky",
    "via": "mysqlsh",
    "danger": true,
-   "description": "Creates a replica on a standalone server read in this Group connection.",
+   "description": "Creates a replica on a standalone server read in this topology.",
    "member_key": null,
    "member_name": null,
    "member_uuid": null,

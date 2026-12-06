@@ -20,7 +20,7 @@ from test_cluster_privileges import GrantsClient, statement
 
 
 UNCHECKED_MYSQL = 'Not checked against Galera Cluster for MySQL 8 sources yet.'
-OUTSIDE_GROUP = ('Other nodes were not compared: this is not a Group connection. '
+OUTSIDE_GROUP = ('Other nodes were not compared: this is not a topology. '
                  'Bootstrap only the most advanced node.')
 GALERA_ACTIONS = {'desync_node', 'resync_node', 'bootstrap_pc'}
 MAINT_ACTIONS = {'maint_on', 'maint_off'}
@@ -407,7 +407,7 @@ class TestBootstrapPeerConsumption(Home):
         self.assertNotIn('do-not-route-here', [member['profile_id'] for member in members])
 
     def test_unread_peer_warning_and_exact_positions_are_bound_in_plan(self):
-        warning = 'pxc-3 was not compared: no saved connection in this group.'
+        warning = 'pxc-3 was not compared: no saved connection in this topology.'
         positions = [{'profile_id': 'peer', 'gcomm_uuid': 'b1234567-1111-2222-3333-444444444444',
                       'last_committed': '9007199254740993', 'cluster_status': 'non-Primary'}]
         self.guard(comparison(positions, warn=[warning]))

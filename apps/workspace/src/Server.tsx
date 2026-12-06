@@ -1884,7 +1884,7 @@ export function Server({
     return {
       connection: null,
       reason: known
-        ? `Could not send ${action}: ${known.name || pid} is no longer in the active connection group.`
+        ? `Could not send ${action}: ${known.name || pid} is no longer in the active topology.`
         : `Could not send ${action}: this saved connection was deleted.`,
     };
   }
@@ -2003,26 +2003,26 @@ export function Server({
     if (items.length === 1) {
       const j = items[0];
       if (j.listFailed) {
-        return `A ${j.op} was running on ${j.name}, and the saved connections list could not be read to check its group. Open ${j.name} or retry loading saved connections to check or cancel it.`;
+        return `A ${j.op} was running on ${j.name}, and the saved connections list could not be read to check its topology. Open ${j.name} or retry loading saved connections to check or cancel it.`;
       }
       if (!j.group) {
         return j.hadGroup
-          ? `A ${j.op} was running on ${j.name}, which is no longer in a connection group. Open ${j.name} to check or cancel it.`
-          : `A ${j.op} was running on ${j.name}, which is not in a connection group. ${j.id ? `Open ${j.name}` : `Switch back to ${j.name}`} to check or cancel it.`;
+          ? `A ${j.op} was running on ${j.name}, which is no longer in a topology. Open ${j.name} to check or cancel it.`
+          : `A ${j.op} was running on ${j.name}, which is not in a topology. ${j.id ? `Open ${j.name}` : `Switch back to ${j.name}`} to check or cancel it.`;
       }
-      return `A ${j.op} was running on ${j.name} (group ${j.group}), which is outside the active connection's group. Switch to that connection or open its group to check or cancel it.`;
+      return `A ${j.op} was running on ${j.name} (topology ${j.group}), which is outside the active connection's topology. Switch to that connection or open its topology to check or cancel it.`;
     }
-    const labels = items.map((j) => `${j.op} on ${j.name}${j.group ? ` (group ${j.group})` : ""}`);
+    const labels = items.map((j) => `${j.op} on ${j.name}${j.group ? ` (topology ${j.group})` : ""}`);
     if (items.every((j) => j.listFailed)) {
-      return `Maintenance jobs were running (${labels.join(", ")}), and the saved connections list could not be read to check their group. Open those connections or retry loading saved connections to check or cancel them.`;
+      return `Maintenance jobs were running (${labels.join(", ")}), and the saved connections list could not be read to check their topology. Open those connections or retry loading saved connections to check or cancel them.`;
     }
     if (items.every((j) => !j.group && !j.listFailed && j.hadGroup)) {
-      return `Maintenance jobs were running (${labels.join(", ")}), which are no longer in a connection group. Open those connections to check or cancel them.`;
+      return `Maintenance jobs were running (${labels.join(", ")}), which are no longer in a topology. Open those connections to check or cancel them.`;
     }
     if (items.every((j) => !j.group && !j.listFailed && !j.hadGroup)) {
-      return `Maintenance jobs were running (${labels.join(", ")}), which are not in a connection group. Open those connections to check or cancel them.`;
+      return `Maintenance jobs were running (${labels.join(", ")}), which are not in a topology. Open those connections to check or cancel them.`;
     }
-    return `Maintenance jobs were running (${labels.join(", ")}), which are outside the active connection's group. Switch to those connections or open their group to check or cancel them.`;
+    return `Maintenance jobs were running (${labels.join(", ")}), which are outside the active connection's topology. Switch to those connections or open their topology to check or cancel them.`;
   }, [maintenance.jobs, jobsHere, activeKey, profiles, profilesLoaded, profilesFailed]);
   // Restored job members (S14) that could not be listed after reload: outside
   // the active connection's group gets the same wording as a member whose
@@ -2040,16 +2040,16 @@ export function Server({
       const openText = one ? `Open ${items[0].name}` : "Open those connections";
       const tail = `to check or cancel ${obj}.`;
       if (items.every((o) => o.listFailed)) {
-        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, and the saved connections list could not be read to check ${poss} group. ${openText} or retry loading saved connections ${tail}`);
+        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, and the saved connections list could not be read to check ${poss} topology. ${openText} or retry loading saved connections ${tail}`);
       } else if (items.every((o) => !o.group && !o.listFailed && o.hadGroup)) {
-        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, which ${verb} no longer in a connection group. ${openText} ${tail}`);
+        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, which ${verb} no longer in a topology. ${openText} ${tail}`);
       } else if (items.every((o) => !o.group && !o.listFailed && !o.hadGroup)) {
-        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, which ${verb} not in a connection group. ${openText} ${tail}`);
+        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, which ${verb} not in a topology. ${openText} ${tail}`);
       } else {
         const names = one
-          ? items[0].name + (items[0].group ? ` (group ${items[0].group})` : "")
-          : items.map((o) => `${o.name} (${o.listFailed ? "group unknown" : o.group ? `group ${o.group}` : "not in a group"})`).join(", ");
-        parts.push(`${lead}${names}, which ${verb} outside the active connection's group. Switch to ${one ? "that connection" : "those connections"} or open ${poss} group ${tail}`);
+          ? items[0].name + (items[0].group ? ` (topology ${items[0].group})` : "")
+          : items.map((o) => `${o.name} (${o.listFailed ? "topology unknown" : o.group ? `topology ${o.group}` : "not in a topology"})`).join(", ");
+        parts.push(`${lead}${names}, which ${verb} outside the active connection's topology. Switch to ${one ? "that connection" : "those connections"} or open ${poss} topology ${tail}`);
       }
     }
     if (failedItems.length) {

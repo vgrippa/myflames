@@ -306,7 +306,7 @@ def _many_snapshots(snapshots):
     """
     if not isinstance(snapshots, dict) or any(
             not isinstance(pid, str) or not pid for pid in snapshots):
-        raise ValueError('Group snapshots must be keyed by saved connection ID.')
+        raise ValueError('Topology snapshots must be keyed by saved connection ID.')
     for side in snapshots.values():
         if (not isinstance(side, dict) or side.get('complete') is not True or
                 side.get('error') or not isinstance(side.get('items'), list)):
