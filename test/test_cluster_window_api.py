@@ -27,7 +27,7 @@ import test_cluster_peers_api as peer_api
 
 ROOT = Path(__file__).resolve().parent.parent
 PATH = '/api/live/cluster/window'
-REFUSAL = 'This saved connection is outside the current connection group.'
+REFUSAL = 'This saved connection is outside the current topology.'
 SUPERSEDES = ['flow_control', 'cert_failures']
 REPORT_KEYS = {'schema', 'interval_s', 'rates', 'now', 'since_reset', 'ist',
                'latency', 'delayed', 'findings', 'notes', 'available', 'supersedes'}

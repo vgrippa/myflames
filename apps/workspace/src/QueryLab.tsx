@@ -1530,7 +1530,7 @@ export const QueryLab = forwardRef<
     if (!t.member) return "";
     if (!group) return `This tab ran on ${t.member_name || t.member}, which is not open now.`;
     if (group.members.some((m) => m.profile_id === t.member)) return "";
-    return `${t.member_name || "This tab's server"} is not in this group any more. Pick a server for this tab to run it.`;
+    return `${t.member_name || "This tab's server"} is not in this topology any more. Pick a server for this tab to run it.`;
   }
   /** Move a tab whose member left the group onto another member (an explicit
    * choice, like Use this connection for a Top statements tab). */

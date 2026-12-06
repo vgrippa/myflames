@@ -892,7 +892,7 @@ class TopologyEndpointTests(GroupCase):
                     status, result = self.post({'connection': value, 'section': 'members'})
                     self.assertEqual(status, 400, result)
                     if value.get('profile_id') in ('other', 'missing'):
-                        self.assertIn('This saved connection is outside the current connection group.', result['error'])
+                        self.assertIn('This saved connection is outside the current topology.', result['error'])
         connection.assert_not_called()
 
     def test_section_is_a_strict_allowlist(self):
@@ -1451,7 +1451,7 @@ class TopologyReadTests(GroupCase):
             report = self.read()
         self.assertEqual(observed.logins, ['active.example'])
         self.assertEqual(report['summary']['failed'], 1, report)
-        self.assertIn('group membership changed', report['members'][0]['message'])
+        self.assertIn('topology membership changed', report['members'][0]['message'])
 
     def test_active_endpoint_or_generation_change_revokes_later_member_logins(self):
         self.save('peer', 'G')
@@ -1499,7 +1499,7 @@ class TopologyReadTests(GroupCase):
         self.assertEqual(set(observed.logins), {first['host']})
         revoked = next(m for m in report['members'] if m['profile_id'] == removed['id'])
         self.assertEqual(revoked['outcome'], 'failed')
-        self.assertIn('group membership changed', revoked['message'])
+        self.assertIn('topology membership changed', revoked['message'])
 
     def test_client_failure_text_never_exposes_password_or_sql(self):
         bad = member_fixture(error='ERROR 1045 (28000): Access denied password=test-password; SELECT secret_payload')
@@ -2295,7 +2295,7 @@ class TopologyReadTests(GroupCase):
         with self.clients(fixtures):
             report = self.read()
         self.assertIsNone(report['primary_profile_id'])
-        self.assertTrue(all(m['behind_reason'] == 'This group has more than one primary or source.' for m in report['members']))
+        self.assertTrue(all(m['behind_reason'] == 'This topology has more than one primary or source.' for m in report['members']))
 
     def test_multiple_online_primaries_refuse_stored_fallback(self):
         self.save('other', 'G')
@@ -2306,7 +2306,7 @@ class TopologyReadTests(GroupCase):
             report = self.read()
         self.assertIsNone(report['primary_profile_id'])
         self.assertTrue(all(m['role'] == 'primary' for m in report['members']))
-        self.assertTrue(all(m['behind_reason'] == 'This group has more than one primary or source.' for m in report['members']))
+        self.assertTrue(all(m['behind_reason'] == 'This topology has more than one primary or source.' for m in report['members']))
 
     def test_multi_primary_mode_refuses_a_single_visible_online_primary(self):
         fixture = member_fixture(UUID_A, role='PRIMARY')
@@ -2317,7 +2317,7 @@ class TopologyReadTests(GroupCase):
         self.assertEqual(report['members'][0]['role'], 'primary')
         self.assertEqual(report['members'][0]['state'], 'ONLINE')
         self.assertIsNone(report['primary_profile_id'])
-        self.assertEqual(report['members'][0]['behind_reason'], 'This group has more than one primary or source.')
+        self.assertEqual(report['members'][0]['behind_reason'], 'This topology has more than one primary or source.')
 
     def test_only_online_primary_wins_over_async_root(self):
         for name in ('offline', 'source', 'replica'):
@@ -2832,7 +2832,7 @@ class TopologyReadTests(GroupCase):
         self.assertEqual(len(observed.connections), 2)
         self.assertEqual(set(nodes), {'active', 'second', 'peer:' + UUID_C})
         self.assertEqual(nodes['peer:' + UUID_C]['seen_by'], ['active', 'second'])
-        self.assertEqual(nodes['peer:' + UUID_C]['reason'], 'Not in this group')
+        self.assertEqual(nodes['peer:' + UUID_C]['reason'], 'Not in this topology')
         self.assertIsNone(nodes['peer:' + UUID_C]['profile_id'])
         self.assertEqual(nodes['peer:' + UUID_C]['label'], 'outsider.example:3306')
         self.assertEqual(nodes['active']['label'], 'active')
@@ -3298,7 +3298,7 @@ class TopologyReadTests(GroupCase):
                 if evidence is None:
                     self.assertEqual([node['id'] for node in peers], [destination])
                     self.assertIsNone(nodes[destination]['profile_id'])
-                    self.assertEqual(nodes[destination]['reason'], 'Not in this group')
+                    self.assertEqual(nodes[destination]['reason'], 'Not in this topology')
                 else:
                     self.assertEqual(peers, [])
 
@@ -4627,7 +4627,7 @@ class TopologyReadTests(GroupCase):
         peer = nodes['peer:' + UUID_C]
         self.assertEqual(peer['seen_by'], ['active', 'second'])
         self.assertEqual(peer['server_uuid'], UUID_C)
-        self.assertEqual(peer['reason'], 'Not in this group')
+        self.assertEqual(peer['reason'], 'Not in this topology')
         self.assertEqual({(edge['from'], edge['to']) for edge in report['map']['edges']},
                          {('peer:' + UUID_C, 'active'), ('peer:' + UUID_C, 'second')})
 

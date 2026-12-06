@@ -42,7 +42,7 @@ def open_group_member(store, group_name, profile, active_guard, options_override
                 or not _same_endpoint(current, profile)
                 or current.get("group_generation") != profile.get("group_generation")):
             raise connection_groups.ProfileReadError(
-                "This saved connection is outside the current connection group.")
+                "This saved connection is outside the current topology.")
 
     try:
         client_options = dict(options)

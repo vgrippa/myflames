@@ -1791,7 +1791,7 @@
         },
         "id": {
           "type": "string",
-          "description": "Stable action family, optionally followed by the exact cluster name, Router address::name or active-group profile ID.",
+          "description": "Stable action family, optionally followed by the exact cluster name, Router address::name or active-topology profile ID.",
           "pattern": "^(switchover|stop_member|start_member|switch_to_multi_primary|switch_to_single_primary|desync_node|resync_node|bootstrap_pc|maint_on|maint_off|rejoin_instance|dissolve_clusterset|check_clusterset|(set_primary_cluster|force_primary_cluster|rejoin_cluster|repair_cluster|remove_cluster|remove_cluster_keep|set_routing_option|create_replica_cluster)(:[\\s\\S]+)?)$"
         },
         "label": {
@@ -1895,7 +1895,7 @@
             "self",
             "member_name"
           ],
-          "description": "Execution target. In a Group connection, profile_id names a saved connection confirmed by node identity, or a unique address suggestion with confirm true. Review must prove the session's node identity before issuing a token.",
+          "description": "Execution target. In a topology, profile_id names a saved connection confirmed by node identity, or a unique address suggestion with confirm true. Review must prove the session's node identity before issuing a token.",
           "properties": {
             "profile_id": {
               "type": [

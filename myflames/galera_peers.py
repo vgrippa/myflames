@@ -648,7 +648,7 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
     if report is None and recovery:
         report = {}
     if not callable(active_guard):
-        raise ValueError('A current connection group guard is required.')
+        raise ValueError('A current topology guard is required.')
     group_name, _profiles, members, _active = connection_groups.read_group_members(
         store, group_name, active_member_profile_id, expected_current, expected_generation, read_name='Cluster')
     for profile in members:
@@ -663,7 +663,7 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
         active_guard()
         _current_profiles, current = connection_groups.request_profiles(store, route)
         if current is None or current.get('group_generation') != expected_generation:
-            raise connection_groups.ProfileReadError('This saved connection is outside the current connection group.')
+            raise connection_groups.ProfileReadError('This saved connection is outside the current topology.')
         return _current_profiles
 
     passwords, password_lock = [], threading.Lock()
@@ -738,7 +738,7 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
                         if not conn._group_login_started and remaining < QUERY_SECONDS:
                             raise _NotReached()
                         if remaining <= 0:
-                            raise ConnectorError('The group read time budget expired.')
+                            raise ConnectorError('The topology read time budget expired.')
 
                     conn._login_guard = login_guard
                     login_guard()

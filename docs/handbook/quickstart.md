@@ -35,7 +35,7 @@ On **Home** in **Connections**, choose **Add connection** (or open the **Connect
 1. Enter **Host**, **Port**, **User**, **Password** and an optional **Default database** (pasting a `host:port` value or `mysql://` URL into **Host** fills the matching fields).
 2. Choose a connection **Type**: **Production** (the default, which asks before every change) or **Development** (which asks before risky changes). Turn on **Read-only** to refuse every change on this connection.
 3. Expand **TLS settings** to set **TLS mode** (`PREFERRED`, `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY` or `DISABLED`) and an optional **CA file path**. Only `VERIFY_CA` and `VERIFY_IDENTITY` check the server, so only they protect the password from an active network attacker; `PREFERRED` and `REQUIRED` encrypt the connection without checking who answers. Expand **Connect through SSH** when the database is reached through an SSH host; myflames uses your system `ssh`, `~/.ssh/config` aliases, keys and agent.
-4. Set an optional **Group** name (up to 80 characters) when this server belongs to a replication pair, cluster, ProxySQL tier or Readyset tier that you want topology views to read together. myflames never logs in to a saved connection outside the **Group** of the connection in use (see [Connection policies & write safety](safety.md)).
+4. Set an optional **Topology** name (up to 80 characters) when this server belongs to a replication pair, cluster, ProxySQL tier or Readyset tier that you want topology views to read together. myflames never logs in to a saved connection outside the **Topology** of the connection in use (see [Connection policies & write safety](safety.md)).
 5. Choose **Test connection** to verify connectivity and load the database list, then choose **Save connection** (which asks **Also save the password?**: **Save with password** stores it encrypted on this computer, and **Settings only** saves the connection without a password) or **Use without saving**.
 
 **Home**'s **Connections** table shows each saved connection's **Type**, `user@host:port` target, **Database** (tooltip "Default database") and **Server** readiness facts (product, version, replication or cluster role, read-only state and Performance Schema state), kept across restarts and marked stale while offline. Choose **Check now** from a connection row's menu, run **Test connection**, or pick the connection in **Connection in use** to refresh those facts.
@@ -44,7 +44,7 @@ On **Home** in **Connections**, choose **Add connection** (or open the **Connect
 
 To bring existing connections over from MySQL Workbench or DBeaver, go to **Home** > **Connections**, open the **Connections menu** (`⋯` beside **Add connection**), and choose **Import from MySQL Workbench or DBeaver…**.
 
-In **Import connections**, pick **MySQL Workbench** (`connections.xml`) or **DBeaver** (`data-sources.json`) in **From**. If your connection file is not in its default folder, choose **Choose file…** to select it. Review the preview rows, where duplicate names and endpoints are unchecked with the reason shown, then choose **Import** (for example **Import 3 connections**). Password stores and SSH keys are never read: imported connections are saved as **Production** with TLS mode `PREFERRED`, an empty **Group**, and no saved password, so review their TLS and SSH settings and run **Test connection** before using them.
+In **Import connections**, pick **MySQL Workbench** (`connections.xml`) or **DBeaver** (`data-sources.json`) in **From**. If your connection file is not in its default folder, choose **Choose file…** to select it. Review the preview rows, where duplicate names and endpoints are unchecked with the reason shown, then choose **Import** (for example **Import 3 connections**). Password stores and SSH keys are never read: imported connections are saved as **Production** with TLS mode `PREFERRED`, an empty **Topology**, and no saved password, so review their TLS and SSH settings and run **Test connection** before using them.
 
 ## Inspect your first plan
 
@@ -95,7 +95,7 @@ Step-by-step how-to guides:
 - [Query editor](howto.md): multiple cursors, suggestions, find and replace, themes, layout, and running and explaining SQL
 - [Plans and schemas](howto-plans.md): exploring and comparing execution plans, and comparing or exporting schemas
 - [Server and workload](howto-server.md): inspecting live health, sessions, locks, parameters and query digests
-- [Connections and files](howto-connections.md): managing saved connections, connection groups, and SSH/SFTP file transfer
+- [Connections and files](howto-connections.md): managing saved connections, topologies, and SSH/SFTP file transfer
 - [Replication, clusters and proxies](howto-topology.md): inspecting Replication, Cluster, ProxySQL and Readyset topologies
 
 Workflows and reference:

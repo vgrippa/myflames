@@ -1179,7 +1179,7 @@ class AccountsTest(unittest.TestCase):
                 if case == 'evidence':
                     self.conn.evidence_values = {'server_uuid': ''}
                 if case == 'before_send':
-                    kwargs['before_send'] = lambda: 'The connection group changed; nothing was sent.'
+                    kwargs['before_send'] = lambda: 'The topology changed; nothing was sent.'
                 with mock.patch.object(p, 'read_privileges', return_value=fresh_actor):
                     result = a.apply(self.conn, plan, expect, store=self.store, **kwargs)
                 expected_status = {'confirmation': 'needs_confirmation', 'read_only': 'refused',
@@ -1232,10 +1232,10 @@ class AccountsTest(unittest.TestCase):
 
     def test_before_send_refusal_is_audited_and_sends_nothing(self):
         plan = self.plan('lock')
-        result = self.apply(plan, before_send=lambda: 'The connection group changed; nothing was sent.')
+        result = self.apply(plan, before_send=lambda: 'The topology changed; nothing was sent.')
         self.assertEqual(result['status'], 'refused')
         self.assertEqual(result['outcome'], 'changed')
-        self.assertIn('connection group', result['message'])
+        self.assertIn('topology', result['message'])
         self.assertEqual(self.conn.stdin, [])
         self.assertEqual([s['status'] for s in result['statements']], ['not_sent'])
         (record,) = self.store.audit_records()
@@ -1285,7 +1285,7 @@ class AccountsTest(unittest.TestCase):
             self.assertEqual(pending['status'], 'pending')
             self.assertEqual(pending['statements'], plan['session_guard'] + plan['statements'])
             self.conn.broken = True
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         self.conn.run_stdin = refuse
         real_run = self.conn.run
 
@@ -1298,7 +1298,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(result['status'], 'refused')
         self.assertEqual(result['outcome'], 'changed')
         self.assertEqual(result['sent'], [])
-        self.assertIn('outside the current connection group', result['message'])
+        self.assertIn('outside the current topology', result['message'])
         self.assertNotIn('The statements were sent', result['message'])
         (record,) = self.store.audit_records()
         self.assertEqual((record['status'], record['outcome']), ('refused', 'changed'))
@@ -1319,14 +1319,14 @@ class AccountsTest(unittest.TestCase):
                 self.conn.exists = True
                 return ''
             revoked[0] = True
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         self.conn.run_stdin = execute
         real_run = self.conn.run
 
         def run(sql, **kwargs):
             if revoked[0]:
                 reads_after_revoke.append(sql)
-                raise ProfileReadError('This saved connection is outside the current connection group.')
+                raise ProfileReadError('This saved connection is outside the current topology.')
             return real_run(sql, **kwargs)
         self.conn.run = run
         result = self.apply(plan)

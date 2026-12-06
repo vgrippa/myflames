@@ -74,13 +74,13 @@ export function GroupEditorSheet({
           return result;
         },
         {
-          pending: creating ? `Creating group ${trimmed}…` : `Saving group ${trimmed}…`,
+          pending: creating ? `Creating topology ${trimmed}…` : `Saving topology ${trimmed}…`,
           done: (result) =>
             creating
-              ? `Group ${result.name} created.`
+              ? `Topology ${result.name} created.`
               : result.name === group
-                ? `Group ${result.name} saved.`
-                : `Group renamed to ${result.name}.`,
+                ? `Topology ${result.name} saved.`
+                : `Topology renamed to ${result.name}.`,
         },
       )
       .then((res) => {
@@ -99,8 +99,8 @@ export function GroupEditorSheet({
           return result;
         },
         {
-          pending: `Deleting group ${group}…`,
-          done: () => `Group ${group} deleted. Its saved connections stay.`,
+          pending: `Deleting topology ${group}…`,
+          done: () => `Topology ${group} deleted. Its saved connections stay.`,
         },
       )
       .then((res) => {
@@ -113,10 +113,10 @@ export function GroupEditorSheet({
       <ConfirmSheet
         key="delete"
         className="group-editor-sheet"
-        title={`Delete group ${group}?`}
-        description={`Only the group is removed. Its saved connections stay, with their saved passwords; myflames just stops reading them together.`}
+        title={`Delete topology ${group}?`}
+        description={`Only the topology is removed. Its saved connections stay, with their saved passwords; myflames just stops reading them together.`}
         confirmTone="danger"
-        confirmLabel="Delete group"
+        confirmLabel="Delete topology"
         busy={remove.pending}
         busyLabel="Deleting…"
         onCancel={() => setConfirmDelete(false)}
@@ -131,10 +131,10 @@ export function GroupEditorSheet({
     <ConfirmSheet
       key="edit"
       className="group-editor-sheet"
-      title={creating ? "New group" : `Edit group ${group}`}
-      description="A group opens as one Group connection from the connection picker. Connections in the same group may be read together to draw a cluster or replication topology."
+      title={creating ? "New topology" : `Edit topology ${group}`}
+      description="A topology opens as one connection from the connection picker. Connections in the same topology may be read together to draw a cluster or replication environment."
       confirmTone="primary"
-      confirmLabel={creating ? "Create group" : "Save group"}
+      confirmLabel={creating ? "Create topology" : "Save topology"}
       busy={action.pending}
       busyLabel={creating ? "Creating…" : "Saving…"}
       confirmDisabled={saveDisabled}
@@ -142,18 +142,18 @@ export function GroupEditorSheet({
       onConfirm={save}
     >
       <label className="field group-editor-name">
-        Group name
+        Topology name
         <input
           type="text"
           maxLength={80}
           value={name}
           disabled={action.pending}
-          aria-label="Group name"
+          aria-label="Topology name"
           aria-invalid={duplicate ? true : undefined}
           onChange={(e) => setName(e.target.value)}
         />
       </label>
-      <ul className="group-editor-list" aria-label="Saved connections in this group">
+      <ul className="group-editor-list" aria-label="Saved connections in this topology">
         {profiles.map((p) => {
           const other = (p.group || "").trim();
           return (
@@ -168,20 +168,20 @@ export function GroupEditorSheet({
               <SafetyTags type={p.type === "development" ? "development" : "production"} readOnly={p.read_only === true} />
               <code className="group-editor-addr">{connectionTarget(p)}</code>
               {other && other !== group && (
-                <span className="group-editor-move">Moves it from group {other}</span>
+                <span className="group-editor-move">Moves it from topology {other}</span>
               )}
             </li>
           );
         })}
       </ul>
       {duplicate && (
-        <p className="hint" role="alert">A group named {duplicate} already exists. Choose another name, or edit {duplicate}.</p>
+        <p className="hint" role="alert">A topology named {duplicate} already exists. Choose another name, or edit {duplicate}.</p>
       )}
       {ticked.length === 0 && (
-        <p className="hint" role="note">A group needs at least one saved connection.</p>
+        <p className="hint" role="note">A topology needs at least one saved connection.</p>
       )}
       {ticked.length > 16 && (
-        <p className="hint" role="alert">A group can contain at most 16 saved connections. Uncheck {ticked.length - 16} to save.</p>
+        <p className="hint" role="alert">A topology can contain at most 16 saved connections. Uncheck {ticked.length - 16} to save.</p>
       )}
       {!creating && (
         <div className="group-editor-footer">
@@ -191,7 +191,7 @@ export function GroupEditorSheet({
             disabled={action.pending}
             onClick={() => setConfirmDelete(true)}
           >
-            Delete group…
+            Delete topology…
           </button>
         </div>
       )}

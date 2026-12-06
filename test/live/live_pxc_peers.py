@@ -199,7 +199,7 @@ class PxcPeersReadTest(unittest.TestCase):
         with self.assertRaises(LabError) as caught:
             self.lab.api("/api/live/cluster/peers",
                          {"connection": conn_for(self.nodes[0])})
-        self.assertIn("outside the current connection group", str(caught.exception))
+        self.assertIn("outside the current topology", str(caught.exception))
 
     def test_03_stopped_node_fails_without_member_mapping(self):
         node, name = self.nodes[2], NODES[2]

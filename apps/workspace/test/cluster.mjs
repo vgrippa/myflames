@@ -246,7 +246,7 @@ const h = await open("/api/live/cluster", "cluster", {
           member(recoveryIds["rec-2"], "rec-2", "192.168.90.13", null)],
       },
     } };
-    if (name !== "production") return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+    if (name !== "production") return { status: 400, body: { error: "No saved connection belongs to this topology." } };
     return { status: 200, body: {
       version: "8.4.3", engine: "mysql", flavor: "mysql", product: "MySQL",
       databases: [], schemas: [],
@@ -1190,7 +1190,7 @@ try {
     const peerReadFamilies = new Set(["set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "repair_cluster",
       "remove_cluster", "remove_cluster_keep", "create_replica_cluster"]);
     const gated = (a) => a.enabled && (peerReadFamilies.has(a.id.split(":")[0]) || (!a.target?.self && a.target?.profile_id))
-      ? { ...a, enabled: false, why_not: "only an open Group connection may use" } : a;
+      ? { ...a, enabled: false, why_not: "only an open topology may use" } : a;
     const gatedEntries = entries.map(gated);
     const expected = gatedEntries.filter((a) => !a.id.startsWith("remove_cluster_keep:")).map((a) => {
       if (!a.id.startsWith("remove_cluster:")) return a;
@@ -1398,12 +1398,12 @@ try {
   // which connection it uses. No myflames:cluster-zoom event fires.
   await page.evaluate(() => { window.__zooms = []; window.addEventListener("myflames:cluster-zoom", (e) => window.__zooms.push(e.detail.profileId)); });
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+  await page.click('button[aria-label="Open topology production"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
   // The group opens on its active member ("local"); Refresh makes its report
   // the current one, and the set map renders again.
   await refreshTo(R["ic-8.4-clusterset-primary"]);
-  assert.equal(state.seen.at(-1).connection.profile_id, "local", "the Group connection reads its active member");
+  assert.equal(state.seen.at(-1).connection.profile_id, "local", "the topology reads its active member");
   assert.equal(state.seen.at(-1).connection.group_name, "production");
   // Synthetic routed response: unlike the overview, its local topology and
   // catalog belong to drcluster. A report from the old connection is never
@@ -1433,7 +1433,7 @@ try {
   assert.equal(routedRead.profile_id, "remote", "the zoomed cluster is read through its route's saved connection");
   assert.equal(routedRead.group_name, "production");
   assert.equal(routedRead.host, "mf-dr-1");
-  await page.waitForFunction(() => (document.querySelector(".nav-member-note")?.textContent || "").includes("Using DR member from group production."));
+  await page.waitForFunction(() => (document.querySelector(".nav-member-note")?.textContent || "").includes("Using DR member from topology production."));
   // The mock answers that member's report: the pending status clears and the
   // zoomed view renders it.
   finishFirstZoom();
@@ -1540,7 +1540,7 @@ try {
   metaDr.route = null;
   metaDr.read = "metadata_only";
   metaDr.status = "NOT_READ";
-  metaDr.status_reason = "No saved connection in this group was verified as a route into this cluster.";
+  metaDr.status_reason = "No saved connection in this topology was verified as a route into this cluster.";
   metaOnly.clusterset.status = "AVAILABLE";
   metaOnly.clusterset.status_reason = "The primary cluster is OK; at least one other cluster is not OK or was not read.";
   await refreshTo(metaOnly);
@@ -1578,7 +1578,7 @@ try {
   const readsBeforeSoloZoom = state.seen.length;
   await openCluster("drcluster", "button");
   assert.equal(await page.$(`${view} .clusterset-pending`), null, "an individual connection never waits on a routed read");
-  assert.equal(state.seen.length, readsBeforeSoloZoom, "no routed read starts without a Group connection");
+  assert.equal(state.seen.length, readsBeforeSoloZoom, "no routed read starts without a topology");
   assert.equal(await page.evaluate(() => window.__zooms.length), 0, "no zoom request the shell cannot honour");
   const soloMeta = await h.text(`${view} .clusterset-metadata-only`);
   assert.match(soloMeta, /Metadata only/);
@@ -1597,14 +1597,14 @@ try {
     reason: (document.getElementById(e.getAttribute("aria-describedby") || "")?.textContent || "").replace(/\s+/g, " ").trim() })))
     .then((all) => all.find((b) => b.label === gateLabel));
   assert.ok(gatedButton, `${gateLabel} is listed`);
-  assert.equal(gatedButton.disabled, true, "a route-requiring action is disabled without a Group connection");
-  assert.match(gatedButton.reason, /through their saved connections, which only an open Group connection may use\./);
-  assert.match(gatedButton.reason, /Open the server's connection group, then try again\./);
+  assert.equal(gatedButton.disabled, true, "a route-requiring action is disabled without a topology");
+  assert.match(gatedButton.reason, /through their saved connections, which only an open topology may use\./);
+  assert.match(gatedButton.reason, /Open the server's topology, then try again\./);
   const plansBeforeGate = plans.length;
   await page.evaluate((sel, text) => [...document.querySelectorAll(`${sel} .cluster-actions .review-actions > button`)]
     .find((b) => b.textContent.trim() === text).click(), view, gateLabel);
   await page.waitForSelector(`${view} .cluster-action-why:popover-open`, { visible: true });
-  assert.match(await h.text(`${view} .cluster-action-why:popover-open`), /only an open Group connection may use/);
+  assert.match(await h.text(`${view} .cluster-action-why:popover-open`), /only an open topology may use/);
   await page.keyboard.press("Escape");
   await page.waitForFunction((sel) => !document.querySelector(sel), {}, `${view} .cluster-action-why:popover-open`);
   assert.equal(plans.length, plansBeforeGate, "a route-gated action plans nothing");
@@ -1651,17 +1651,17 @@ try {
   await refreshTo(localFailover);
   const failoverButton = await page.$$eval(`${view} .cluster-actions .review-actions > button`, (els, text) =>
     els.find((e) => e.textContent.trim() === text)?.getAttribute("aria-disabled"), failover.label);
-  assert.equal(failoverButton, "true", "local failover still requires the Group connection's reachability checks");
-  // The same action is enabled again once the Group connection is active.
+  assert.equal(failoverButton, "true", "local failover still requires the topology's reachability checks");
+  // The same action is enabled again once the topology is active.
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+  await page.click('button[aria-label="Open topology production"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
   await refreshTo(R["ic-8.4-clusterset-replica"]);
   assert.equal(state.seen.at(-1).connection.group_name, "production");
   const ungated = await page.$$eval(`${view} .cluster-actions .review-actions > button`, (els) => els.map((e) => ({
     label: e.textContent.trim(), disabled: e.getAttribute("aria-disabled") === "true" })))
     .then((all) => all.find((b) => b.label === gateLabel));
-  assert.equal(ungated.disabled, false, "the Group connection carries the route the action needs");
+  assert.equal(ungated.disabled, false, "the topology carries the route the action needs");
   // Back to the plain connection for the rest of the suite.
   await chooseConnection(page, await connectionOption(page, "Solo"));
   await pause(200);
@@ -1845,10 +1845,10 @@ try {
   // small form before the review, and the plan request carries `parameters`
   // only when the form set them.
   const openFormGroup = async () => {
-    if (await page.$eval(".window-toolbar .connection-pill", (e) => e.textContent.includes("Group connection production"))) return;
+    if (await page.$eval(".window-toolbar .connection-pill", (e) => e.textContent.includes("Topology production"))) return;
     await openConnectionPicker(page);
-    await page.click('button[aria-label="Open group connection production"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+    await page.click('button[aria-label="Open topology production"]');
+    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
   };
   await openFormGroup();
   const csActionEntry = (id, label, extra = {}) => ({
@@ -2751,7 +2751,7 @@ try {
   // The Group connection opens from the picker's group row, never from a member.
   const openGaleraGroup = async () => {
     await openConnectionPicker(page);
-    await page.click('.window-toolbar button[aria-label="Open group connection galera"]');
+    await page.click('.window-toolbar button[aria-label="Open topology galera"]');
     await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
     await page.waitForFunction(() => /galera/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
   };
@@ -2814,7 +2814,7 @@ try {
   await page.waitForSelector(`${view} .cluster-topology`);
   assert.equal(state.seen.length, seenBeforeOpen + 1, "the open read asks for the report first");
   await waitPeerCalls(1, "opening Cluster on the group reads the peers once");
-  assert.equal(peerCalls[0].connection.group_name, "galera", "the peers read carries the Group connection");
+  assert.equal(peerCalls[0].connection.group_name, "galera", "the peers read carries the topology");
   await page.waitForSelector(`${view} .cluster-peers`);
   await pause(300);
   assert.equal(peerCalls.length, 1, "the open read starts exactly one peers read");
@@ -2850,7 +2850,7 @@ try {
   // The response findings sit beside the Cluster findings, marked as read
   // across the group.
   const groupFindings = await h.text(`${view} .cluster-peer-findings`);
-  assert.match(groupFindings, /Read across the group/);
+  assert.match(groupFindings, /Read across the topology/);
   assert.match(groupFindings, /galera-2 is desynced/);
   // L3-U1: the summary tone folds the group findings in: the report is OK,
   // the group read found a Watch (galera-2 desynced, plus the busy window).
@@ -2881,7 +2881,7 @@ try {
   assert.match(windowFindingText, /Certification failures in this window/);
   assert.match(windowFindingText, /Brute-force aborts in this window/);
   const lastLabels = await page.$$eval(`${view} .cluster-row-label`, (els) =>
-    els.filter((e) => /^(Read across the group|Last )/.test(e.textContent)).map((e) => e.textContent));
+    els.filter((e) => /^(Read across the topology|Last )/.test(e.textContent)).map((e) => e.textContent));
   assert.deepEqual(lastLabels.filter((t) => t.startsWith("Last ")), ["Last 5 s"], `one "Last N s" section: ${lastLabels}`);
   assert.equal(await page.$(`${view} .cluster-window-findings > .cluster-row-label`), null, "the window findings have no second heading");
   // U-1: the Flow control paused tile leads with the window value, since start
@@ -2926,7 +2926,7 @@ try {
   await page.click(`${view} .data-table tr[data-row-key="${m2.key}"]`);
   await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector .inspector-title")].some((e) => e.getClientRects().length > 0));
   const peerInspector = await h.inspector();
-  assert.match(peerInspector, /Read on galera-2 through the group/);
+  assert.match(peerInspector, /Read on galera-2 through the topology/);
   assert.match(peerInspector, /Cluster status\s*Primary/);
   assert.match(peerInspector, /wsrep_desync\s*ON/);
   assert.match(peerInspector, /Last committed seqno\s*128,799/);
@@ -3054,7 +3054,7 @@ try {
   await h.refresh();
   await waitPeerCalls(5, "the slow peers read started");
   await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
-  assert.match(await h.text(`${view} .cluster-peers-status`), /Reading 3 group members…/);
+  assert.match(await h.text(`${view} .cluster-peers-status`), /Reading 3 topology members…/);
   await chooseConnection(page, await connectionOption(page, "Solo"));
   await pause(1600);
   assert.equal(await page.$(`${view} .cluster-peers`), null, "the late answer is dropped after the switch");
@@ -3182,7 +3182,7 @@ try {
     await page.waitForSelector(`${view} .spinner`, { visible: true });
     assert.equal(sends.length, sendsBeforeActionSwitch + 1, "the action completed before switching connections");
     assert.equal(state.seen.length, readsBeforeActionSwitch + 1, "the post-action follow-up read is pending");
-    assert.equal(state.seen.at(-1).connection.group_name, "galera", "the pending read belongs to the old Group connection");
+    assert.equal(state.seen.at(-1).connection.group_name, "galera", "the pending read belongs to the old topology");
     assert.equal(peerCalls.length, peersBeforeActionSwitch, "peers wait for the follow-up report read");
     await page.keyboard.press("Escape");
     await chooseConnection(page, await connectionOption(page, "Solo"));
@@ -3658,7 +3658,7 @@ try {
   assert.ok(cardAccess.find((r) => r.node === "galera-4").access.startsWith("No database connection"),
     "UI-R2: a member without a saved connection in the group says so");
   const accessDb = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-access tbody tr", (els) => els.map((tr) => [tr.dataset.node, tr.cells[1].textContent]));
-  assert.deepEqual(accessDb, [["galera-1", "galera-1"], ["galera-2", "galera-2"], ["galera-3", "galera-3"], ["galera-4", "None in this group"]],
+  assert.deepEqual(accessDb, [["galera-1", "galera-1"], ["galera-2", "galera-2"], ["galera-3", "galera-3"], ["galera-4", "None in this topology"]],
     "UI-R2: the table reads the server node rows, never the profiles list");
 
   // Ready: most advanced, the acknowledgement with its exact text, then
@@ -4218,7 +4218,7 @@ try {
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
   await openConnectionPicker(page);
-  await page.click('.window-toolbar button[aria-label="Open group connection recovery"]');
+  await page.click('.window-toolbar button[aria-label="Open topology recovery"]');
   await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
   await page.waitForFunction(() => /recovery/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
   await page.click(nav);
@@ -4226,7 +4226,7 @@ try {
   await page.waitForSelector(`${view} .view-empty`);
   const failureButtons = await page.$$eval(`${view} .view-empty button`, (els) => els.map((b) => b.textContent.trim()));
   assert.ok(failureButtons.includes("Retry"));
-  assert.ok(failureButtons.includes("Recover a stopped cluster…"), "the failure state on a Group connection offers the recovery entry");
+  assert.ok(failureButtons.includes("Recover a stopped cluster…"), "the failure state on a topology offers the recovery entry");
   recoveryMock.collect = readyReport;
   await openRecoveryByText("Recover a stopped cluster…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
@@ -4239,7 +4239,7 @@ try {
   await page.waitForSelector(`${view} .view-empty`);
   const soloButtons = await page.$$eval(`${view} .view-empty button`, (els) => els.map((b) => b.textContent.trim()));
   assert.ok(soloButtons.includes("Retry"));
-  assert.ok(!soloButtons.includes("Recover a stopped cluster…"), "no recovery entry outside a Group connection");
+  assert.ok(!soloButtons.includes("Recover a stopped cluster…"), "no recovery entry outside a topology");
   await refreshTo(nonPrimaryGroupReport);
   await pause(300);
   assert.equal(await page.$(`${view} .cluster-recovery-open`), null, "an individual connection never lists the advisor");

@@ -1866,14 +1866,14 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
         prof, by_id = _as_profile(profile)
         target_id = prof.get('id')
         if not isinstance(target_id, str) or not (0 < len(target_id) <= 200):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         if not isinstance(current_profile_id, str) or not (0 < len(current_profile_id) <= 200):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         try:
             current = store.get('profile', current_profile_id)
             target = store.get('profile', target_id)
         except Exception:
-            raise ProfileReadError('Saved connection group consent could not be read; no saved connection was opened.') from None
+            raise ProfileReadError('Saved topology consent could not be read; no saved connection was opened.') from None
         if not target:
             raise ProfileReadError('The saved connection %s no longer exists, so it was not read.' % _profile_name(prof))
         want_group = None
@@ -1883,7 +1883,7 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
             except ValueError:
                 want_group = ''
             if not want_group:
-                raise ProfileReadError('This saved connection is outside the current connection group.')
+                raise ProfileReadError('This saved connection is outside the current topology.')
         profiles, req_current = request_profiles(store, req_conn) if req_conn is not None else ([], None)
         req_target = current_profile(profiles, target_id)
         active_group = want_group if want_group is not None else (selected.get('group') if isinstance(selected, dict) else None)
@@ -1893,7 +1893,7 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
                 target.get('id') == current_profile_id or
                 target.get('group') != active_group or req_target.get('group') != active_group or
                 (not by_id and 'group' in prof and prof.get('group') != active_group)):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         if (want_group is not None or by_id) and (not target.get('remember_password') or not req_target.get('remember_password')):
             raise ProfileReadError('The saved connection %s has no saved password, so it was not read.' % _profile_name(prof))
 
@@ -2870,7 +2870,7 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
         result["after"] = _read_after(conn, channel, plan, settle_s, sleep)
     except ProfileReadError:
         result["after"] = {"present": None, "passed": None,
-                           "diagnostic": "Connection group consent changed after the script succeeded."}
+                           "diagnostic": "Topology consent changed after the script succeeded."}
     except BaseException as exc:
         if audit is not None:
             audit.complete("unknown", outcome="unverified", message="Script succeeded; verification failed: " + str(exc))
