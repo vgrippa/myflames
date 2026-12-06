@@ -24,7 +24,7 @@ import test_galera_peers as peer_fixtures
 
 ROOT = Path(__file__).resolve().parent.parent
 PATH = '/api/live/cluster/peers'
-REFUSAL = 'This saved connection is outside the current connection group.'
+REFUSAL = 'This saved connection is outside the current topology.'
 
 
 class ClusterPeerClients(peer_fixtures.FakeClients):

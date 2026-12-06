@@ -744,7 +744,7 @@ function App() {
       return true;
     } catch (e) {
       if (choice !== connectionChoice.current) return false;
-      setConnectionNote(`Could not open group ${name}: ${(e as Error).message}`);
+      setConnectionNote(`Could not open topology ${name}: ${(e as Error).message}`);
       return false;
     }
   }
@@ -789,14 +789,14 @@ function App() {
       applyConnection(gc.active_member_profile_id, fields, password, gc);
       setGroupRevision((revision) => revision + 1);
       if (!stillMember) {
-        setConnectionNote(`The active member left the group. The Group connection moved to ${member?.profile_name || gc.active_member_profile_id}.`);
+        setConnectionNote(`The active member left the topology. The topology moved to ${member?.profile_name || gc.active_member_profile_id}.`);
       }
     } catch (e) {
       if (choice !== connectionChoice.current) return;
       // The group is gone or has no member left: the connection in use stays
       // as the plain member connection.
       setGroupConnection(null);
-      setConnectionNote(`Group ${name} could not be opened again: ${(e as Error).message}`);
+      setConnectionNote(`Topology ${name} could not be opened again: ${(e as Error).message}`);
     }
   }
   /** After a group delete: its saved connections stay; an active Group
@@ -808,7 +808,7 @@ function App() {
     setGroupConnection(null);
     setMemberByPlace({});
     setMemberNote("");
-    setConnectionNote(`Group ${name} was deleted. Its saved connections stay; the active member stays in use as a plain connection.`);
+    setConnectionNote(`Topology ${name} was deleted. Its saved connections stay; the active member stays in use as a plain connection.`);
   }
   // The member each single-server place works on, by place ("server",
   // "query", "readyset", "proxysql", "cluster", "replication"): chosen in the
@@ -1756,7 +1756,7 @@ function App() {
       for (const [place] of gone) delete next[place];
       const target = groupActive.members.find((m) => m.profile_id === groupActive.active_member_profile_id);
       const names = gone.map(([, id]) => profiles.find((p) => p.id === id)?.name || id).join(", ");
-      setMemberNote(`${names} ${gone.length === 1 ? "is" : "are"} not in this group any more; its views moved to ${target?.profile_name || groupActive.active_member_profile_id}.`);
+      setMemberNote(`${names} ${gone.length === 1 ? "is" : "are"} not in this topology any more; its views moved to ${target?.profile_name || groupActive.active_member_profile_id}.`);
       return next;
     });
   }, [groupActive, profiles]);
@@ -1784,12 +1784,12 @@ function App() {
     const checked = requestConnection(asked, freshSafety);
     const group = groupActiveRef.current;
     if (target?.group_name && target.group_name !== group?.group_name) {
-      throw new Error("The Group connection changed. Open it again and review the change.");
+      throw new Error("The topology changed. Open it again and review the change.");
     }
     if (group) {
       const members = items.filter((p) => (p.group || "").trim() === group.group_name);
       if (!freshSafety.endpointMatches || !members.some((p) => p.id === asked.id)) {
-        throw new Error("The saved connection changed or left this group. Open the Group connection again.");
+        throw new Error("The saved connection changed or left this topology. Open the topology again.");
       }
       // Confirmation must preserve the Group connection's identity and use
       // its freshly read strictest type. Read-only remains this member's flag.
@@ -1907,7 +1907,7 @@ function App() {
     || id;
   const usingNote = (req: Connection) =>
     groupActive && req.profile_id && req.profile_id !== labState.profile_id
-      ? `Using ${memberNameOf(req.profile_id)} from group ${groupActive.group_name}.`
+      ? `Using ${memberNameOf(req.profile_id)} from topology ${groupActive.group_name}.`
       : "";
   const serverMemberNote = usingNote(serverRequest);
   const placeMemberNote = mode === "readyset" || mode === "proxysql" || mode === "cluster" || mode === "replication"
@@ -2328,16 +2328,16 @@ function App() {
       const verb = one ? "is" : "are", obj = one ? "it" : "them", poss = one ? "its" : "their";
       const tail = `to check or stop ${obj}.`;
       if (unreachedLoopMembers.every((x) => x.listFailed)) {
-        parts.push(`${lead}${names}, and ${listErr} to check ${poss} group. ${openText} or retry loading saved connections ${tail}`);
+        parts.push(`${lead}${names}, and ${listErr} to check ${poss} topology. ${openText} or retry loading saved connections ${tail}`);
       } else if (unreachedLoopMembers.every((x) => !x.group && !x.listFailed && x.hadGroup)) {
-        parts.push(`${lead}${names}, which ${verb} no longer in a connection group. ${openText} ${tail}`);
+        parts.push(`${lead}${names}, which ${verb} no longer in a topology. ${openText} ${tail}`);
       } else if (unreachedLoopMembers.every((x) => !x.group && !x.listFailed && !x.hadGroup)) {
-        parts.push(`${lead}${names}, which ${verb} not in a connection group. ${openText} ${tail}`);
+        parts.push(`${lead}${names}, which ${verb} not in a topology. ${openText} ${tail}`);
       } else {
         const list = one
-          ? `${m.name} (group ${m.group})`
-          : unreachedLoopMembers.map((x) => `${x.name} (${x.listFailed ? "group unknown" : x.group ? `group ${x.group}` : "not in a group"})`).join(", ");
-        parts.push(`${lead}${list}, which ${verb} outside the active connection's group. Switch to ${one ? "that connection" : "those connections"} or open ${poss} group ${tail}`);
+          ? `${m.name} (topology ${m.group})`
+          : unreachedLoopMembers.map((x) => `${x.name} (${x.listFailed ? "topology unknown" : x.group ? `topology ${x.group}` : "not in a topology"})`).join(", ");
+        parts.push(`${lead}${list}, which ${verb} outside the active connection's topology. Switch to ${one ? "that connection" : "those connections"} or open ${poss} topology ${tail}`);
       }
     }
     if (failedRestoreMembers.length) {
@@ -2461,7 +2461,7 @@ function App() {
     if (profilesStatusRef.current.failed) return fail("the saved connections list could not be read.");
     if (!profilesStatusRef.current.loaded) return fail("the saved connections list has not loaded yet.");
     const known = profilesRef.current.find((p) => p.id === pid);
-    return fail(known ? `${known.name || pid} is no longer in the active connection group.` : "this saved connection was deleted.");
+    return fail(known ? `${known.name || pid} is no longer in the active topology.` : "this saved connection was deleted.");
   }, [loopMemberRequest]);
   // Refresh active skip loops running on other members (ReplicationView polls
   // only its own key) through the same endpoint-key Stop resolver. Registry
@@ -2680,7 +2680,7 @@ function App() {
           data-action="edit-group"
           onClick={() => setGroupEditor(groupActive.group_name)}
         >
-          Edit group…
+          Edit topology…
         </button>
       )}
     </>

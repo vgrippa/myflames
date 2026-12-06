@@ -1261,7 +1261,7 @@ def plan_change(conn, operation, name, host='%', role=False, actor=None, connect
     privileges are always re-read with node evidence before planning.
     ``safety`` is the caller's
     connection safety when it already computed one (the workspace passes the
-    group connection's effective safety); otherwise it is judged here.
+    topology's effective safety); otherwise it is judged here.
     """
     if operation not in OPERATIONS:
         raise ValueError('Unknown account operation: choose one of %s.' % ', '.join(OPERATIONS))
@@ -1769,9 +1769,9 @@ def apply(conn, plan, expect, confirmed=False, typed_name='', store=None, surfac
     declined and refused ones included, gets a record. The caller must also
     gate before opening *conn* (the endpoint and CLI do); this is a second
     enforcement point. ``safety`` is the caller's connection safety when it
-    already computed one (the workspace passes the group connection's
+    already computed one (the workspace passes the topology's
     effective safety); otherwise it is judged here. ``before_send`` (the
-    workspace passes it on a Group connection) returns a refusal message when
+    workspace passes it on a topology) returns a refusal message when
     group consent or the strictest write policy no longer holds, and is asked
     again right before the first statement; the connection's login guard
     re-checks it before every client. Returns ``account-change-1.0``.

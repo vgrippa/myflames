@@ -373,7 +373,7 @@ def _report_response(payload, options, schemas, workspace=None):
 def _single_flight_read(path, payload, workspace, work, options=None, exclusive=False):
     """Share only identical reads within one workspace and consent snapshot.
 
-    Resolve ordinary view credentials before this call. Topology instead
+    Resolve ordinary view credentials before this call. The Topology place instead
     binds the stored credential references (rotated on every password save),
     leaving secret lookup behind its per-member consent checks.
     Every request field participates,
@@ -394,7 +394,7 @@ def _single_flight_read(path, payload, workspace, work, options=None, exclusive=
     guard = None
     if live_guard is not None:
         if current is None:
-            raise ProfileReadError("This saved connection is outside the current connection group.")
+            raise ProfileReadError("This saved connection is outside the current topology.")
         consent = (current.get("group"), current.get("group_generation"))
 
         def guard():
@@ -404,7 +404,7 @@ def _single_flight_read(path, payload, workspace, work, options=None, exclusive=
             live_guard()
             _profiles, fresh = request_profiles(store, connection)
             if fresh is None or (fresh.get("group"), fresh.get("group_generation")) != consent:
-                raise ProfileReadError("The connection group changed. Refresh before reading it again.")
+                raise ProfileReadError("The topology changed. Refresh before reading it again.")
 
         guard()
     peers = members(profiles, current)
@@ -420,7 +420,7 @@ def _single_flight_read(path, payload, workspace, work, options=None, exclusive=
             if (not isinstance(stored, dict) or not _same_endpoint(profile, stored)
                     or stored.get("group") != profile.get("group")
                     or stored.get("group_generation") != profile.get("group_generation")):
-                raise ProfileReadError("The connection group changed. Refresh before reading it again.")
+                raise ProfileReadError("The topology changed. Refresh before reading it again.")
             credentials.append((profile["id"], stored.get("remember_password"),
                                 stored.get("secret_backend"), _stored_ref(profile["id"], stored)))
     scope = report_module.request_fingerprint([current, peers, credentials])
@@ -2082,7 +2082,7 @@ def _member_live_facts(conn):
 
 
 def _connect_response(payload, workspace):
-    """Open a connection group as one Group connection (POST /api/connect).
+    """Open a topology as one connection (POST /api/connect).
 
     The group's current members are read from the store (consent is the
     store, re-read on every request). The active member is the request's
@@ -2106,7 +2106,7 @@ def _connect_response(payload, workspace):
     store = workspace.store
     group_name = connection_groups.validate_group(payload.get("group_name"))
     if not group_name:
-        raise ValueError("Name the connection group to open.")
+        raise ValueError("Name the topology to open.")
     probe = payload.get("probe_members") is True
     requested = payload.get("active_member_profile_id")
     if requested is not None and (not isinstance(requested, str) or not 0 < len(requested) <= 200):
@@ -2115,12 +2115,12 @@ def _connect_response(payload, workspace):
                 if isinstance(p, dict) and isinstance(p.get("id"), str)]
     members = [p for p in profiles if (p.get("group") or "") == group_name]
     if not members:
-        raise ValueError("No saved connection belongs to this connection group.")
+        raise ValueError("No saved connection belongs to this topology.")
     active = None
     if requested is not None:
         active = next((p for p in members if p["id"] == requested), None)
         if active is None:
-            raise ValueError("That saved connection is not a member of this connection group.")
+            raise ValueError("That saved connection is not a member of this topology.")
     primary = connection_groups.group_primary(members)
     if active is None:
         active = primary or members[0]
@@ -2637,7 +2637,7 @@ def _topology_variable_response(path, payload, workspace):
     if (not isinstance(connection, dict) or set(connection) - fields or
             not isinstance(connection.get('group_name'), str) or not connection['group_name'] or
             not isinstance(connection.get('profile_id'), str) or not 0 < len(connection['profile_id']) <= 200):
-        raise ValueError('A rolling change requires a current Group connection with saved credentials.')
+        raise ValueError('A rolling change requires a current topology with saved credentials.')
     for key, value in connection.items():
         if key in ('port', 'ssh_port'):
             if value is not None and (type(value) is not int or not 0 <= value <= 65535):
@@ -2661,11 +2661,11 @@ def _topology_variable_response(path, payload, workspace):
     _connection_facts(payload, workspace.store)
     _profiles, current = connection_groups.request_profiles(workspace.store, connection)
     if current is None:
-        raise ValueError('This saved connection is outside the current connection group.')
+        raise ValueError('This saved connection is outside the current topology.')
     topology_change.share_progress(workspace.store, _action_progress(workspace))
     if operation == 'plan':
         if connection.get('read_only') is True:
-            raise ValueError('This Group connection is Read-only. No connections were opened.')
+            raise ValueError('This topology is Read-only. No connections were opened.')
         return topology_change.plan(workspace.store, connection['group_name'], current['id'],
             payload['name'], payload['value'], payload['mode'], payload['member_ids'],
             active_endpoint=topology_change._endpoint(current), group_generation=current.get('group_generation'))
@@ -2710,7 +2710,7 @@ def _action_target(payload, connection, kind, store):
     connection: the request must name ``group_name``, and the active member
     and the target must both be current members of that group (consent is the
     store, read at every call). ProxySQL and Readyset actions take no target.
-    An omitted target on a Group connection means its active saved member.
+    An omitted target on a topology means its active saved member.
     Returns the target's stored profile, or None outside Group routing.
     """
     explicit = "target_profile_id" in payload
@@ -2730,13 +2730,13 @@ def _action_target(payload, connection, kind, store):
         except ValueError:
             group = None
     if not group:
-        raise ValueError("Acting on another member requires the connection group it belongs to.")
+        raise ValueError("Acting on another member requires the topology it belongs to.")
     from .connection_groups import request_profiles
     _, active = request_profiles(store, connection)
     target = store.get("profile", target_profile_id)
     if (not isinstance(active, dict) or (active.get("group") or "") != group or
             not isinstance(target, dict) or (target.get("group") or "") != group):
-        raise ValueError("The target server is not in the active connection group.")
+        raise ValueError("The target server is not in the active topology.")
     if target_profile_id != active.get("id") and not target.get("remember_password"):
         raise ValueError("The target server has no saved password. Save its password before reviewing a cluster action.")
     return target
@@ -2906,7 +2906,7 @@ def _action_response(path, payload, workspace):
             current = workspace.store.get("profile", target_profile["id"]) if routed else None
             if (not routed or not candidate or not current or not route.get("group_name") or
                     candidate.get("group") != route["group_name"] or current.get("group") != route["group_name"]):
-                raise reviewed_writes.Refusal("The standalone saved connection is no longer in the active group. "
+                raise reviewed_writes.Refusal("The standalone saved connection is no longer in the active topology. "
                                               "Nothing was sent. Refresh and review again.", "changed")
             bound = candidate_binding(candidate)
             if bound["read_only"]:
@@ -3089,19 +3089,19 @@ def _with_saved_password(payload, workspace):
 
 
 def _profile_group_response(path, payload, store):
-    """Save or delete a connection group as one object; responses never contain a password."""
+    """Save or delete a topology as one object; responses never contain a password."""
     if path == "/api/profiles/groups/save":
         if set(payload) - {"name", "profile_ids", "previous_name"}:
-            raise ValueError("Unexpected connection group field.")
+            raise ValueError("Unexpected topology field.")
         if "name" not in payload or "profile_ids" not in payload:
-            raise ValueError("Send name and profile_ids to save a connection group.")
+            raise ValueError("Send name and profile_ids to save a topology.")
         return store.save_connection_group(
             payload.get("name"), payload.get("profile_ids"), payload.get("previous_name"))
     if path == "/api/profiles/groups/delete":
         if set(payload) - {"name"}:
-            raise ValueError("Unexpected connection group field.")
+            raise ValueError("Unexpected topology field.")
         if "name" not in payload:
-            raise ValueError("Send the connection group name to delete.")
+            raise ValueError("Send the topology name to delete.")
         return store.delete_connection_group(payload.get("name"))
     raise ValueError("Unknown workspace operation.")
 
@@ -3338,7 +3338,7 @@ def api_response(path, payload, workspace=None):
         from .editor_session import _connection_facts
         connection = payload.get("connection")
         if not isinstance(connection, dict) or not connection.get("group_name"):
-            raise ValueError("This saved connection is outside the current connection group.")
+            raise ValueError("This saved connection is outside the current topology.")
         section = payload.get("section")
         if not isinstance(section, str) or section not in topology_group.SECTIONS:
             raise ValueError("Choose a topology section: map, members, parameters, accounts or plugins.")
@@ -3346,7 +3346,7 @@ def api_response(path, payload, workspace=None):
         _connection_facts(payload, workspace.store)
         _profiles, current = connection_groups.request_profiles(workspace.store, connection)
         if current is None:
-            raise ValueError("This saved connection is outside the current connection group.")
+            raise ValueError("This saved connection is outside the current topology.")
         return _single_flight_read(path, payload, workspace, lambda: topology_group.read_group(
             workspace.store, connection["group_name"], section, current["id"],
             expected_current=current, expected_generation=current.get("group_generation")))
@@ -3363,12 +3363,12 @@ def api_response(path, payload, workspace=None):
         from .live import connection_options
         connection = payload.get("connection")
         if not isinstance(connection, dict) or not connection.get("group_name"):
-            raise ValueError("This saved connection is outside the current connection group.")
+            raise ValueError("This saved connection is outside the current topology.")
         # Group consent precedes credentials, including the active password.
         _connection_facts(payload, workspace.store)
         _profiles, current = connection_groups.request_profiles(workspace.store, connection)
         if current is None:
-            raise ValueError("This saved connection is outside the current connection group.")
+            raise ValueError("This saved connection is outside the current topology.")
         request = {"connection": connection}
 
         def read_cluster_peers():
@@ -3418,7 +3418,7 @@ def api_response(path, payload, workspace=None):
         _profiles, current = connection_groups.request_profiles(workspace.store, connection)
         grouped = connection.get("group_name") is not None
         if grouped and current is None:
-            raise ValueError("This saved connection is outside the current connection group.")
+            raise ValueError("This saved connection is outside the current topology.")
         interval = payload.get("interval_s", galera_window.DEFAULT_INTERVAL)
         if isinstance(interval, bool) or not isinstance(interval, int):
             interval = galera_window.DEFAULT_INTERVAL

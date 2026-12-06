@@ -336,14 +336,14 @@ def _galera_provenance(value):
 def _galera_bound(value):
     from .connection_groups import validate_group
     if not isinstance(value, dict) or set(value) != {'endpoint_fingerprint', 'group', 'group_generation'}:
-        raise ValueError('Node access must be bound to a saved endpoint and connection group.')
+        raise ValueError('Node access must be bound to a saved endpoint and topology.')
     fingerprint, generation = value['endpoint_fingerprint'], value['group_generation']
     if (not isinstance(fingerprint, str) or re.fullmatch(r'[0-9a-f]{24}', fingerprint) is None
             or not isinstance(generation, str) or re.fullmatch(r'[0-9a-f]{32}', generation) is None):
-        raise ValueError('Node access has an invalid endpoint fingerprint or group generation.')
+        raise ValueError('Node access has an invalid endpoint fingerprint or topology generation.')
     group = validate_group(value['group'])
     if not group or group != value['group']:
-        raise ValueError('Node access requires a named connection group.')
+        raise ValueError('Node access requires a named topology.')
     return dict(value)
 
 
@@ -1464,11 +1464,11 @@ class WorkspaceStore:
         return {'updated': ids, 'group': group}
 
     def save_connection_group(self, name, profile_ids, previous_name=None):
-        """Create or edit a connection group (rename, add and remove members) in one write transaction."""
+        """Create or edit a topology (rename, add and remove members) in one write transaction."""
         from .connection_groups import GROUP_MAX_MEMBERS, list_groups, validate_group
         name = validate_group(name)
         if not name:
-            raise ValueError('Enter a connection group name.')
+            raise ValueError('Enter a topology name.')
         if previous_name is not None:
             previous_name = validate_group(previous_name) or None
         if not isinstance(profile_ids, list) or not profile_ids or any(
@@ -1476,7 +1476,7 @@ class WorkspaceStore:
             raise ValueError('Choose 1 to %d saved connection IDs.' % GROUP_MAX_MEMBERS)
         ids = list(dict.fromkeys(profile_ids))
         if len(profile_ids) > GROUP_MAX_MEMBERS or len(ids) > GROUP_MAX_MEMBERS:
-            raise ValueError('A connection group can have at most %d saved connections (1 to %d).'
+            raise ValueError('A topology can have at most %d saved connections (1 to %d).'
                              % (GROUP_MAX_MEMBERS, GROUP_MAX_MEMBERS))
         id_set = set(ids)
         conn = self._transaction()
@@ -1498,11 +1498,11 @@ class WorkspaceStore:
             existing_in_name = {key for key, value in all_profiles if value.get('group') == name}
             if previous_name is not None:
                 if previous_name != name and existing_in_name:
-                    raise ValueError('A connection group named %r already exists.' % name)
+                    raise ValueError('A topology named %r already exists.' % name)
                 clear_groups = {previous_name, name}
             else:
                 if existing_in_name and not (existing_in_name & id_set):
-                    raise ValueError('A connection group named %r already exists.' % name)
+                    raise ValueError('A topology named %r already exists.' % name)
                 clear_groups = {name}
             # The group keeps the generation its staying members carry (a
             # rename keeps it too); a group created fresh, or one whose name
@@ -1542,11 +1542,11 @@ class WorkspaceStore:
                 'groups': list_groups(profiles, {name: ids}), 'profiles': profiles}
 
     def delete_connection_group(self, name):
-        """Clear a connection group on its members while keeping every saved connection and password."""
+        """Clear a topology on its members while keeping every saved connection and password."""
         from .connection_groups import list_groups, validate_group
         name = validate_group(name)
         if not name:
-            raise ValueError('Enter a connection group name.')
+            raise ValueError('Enter a topology name.')
         cleared_ids = []
         if self.path.exists():
             conn = self._transaction()
@@ -1962,7 +1962,7 @@ class WorkspaceStore:
     @staticmethod
     def _galera_profile_bound(profile):
         if not isinstance(profile, dict):
-            raise ValueError('Node access requires a saved database connection in a group.')
+            raise ValueError('Node access requires a saved database connection in a topology.')
         return _galera_bound({'endpoint_fingerprint': _endpoint_fingerprint(profile),
                               'group': profile.get('group'), 'group_generation': profile.get('group_generation')})
 
@@ -2032,7 +2032,7 @@ class WorkspaceStore:
                 raise ValueError('No saved database connection has that profile ID.')
             bound = self._galera_profile_bound(profile)
             if 'bound' in value and value['bound'] != bound:
-                raise ValueError('This node access belongs to an earlier endpoint or group; link it again.')
+                raise ValueError('This node access belongs to an earlier endpoint or topology; link it again.')
             old_kind, previous = self._record(conn, key)
             if old_kind not in (None, GALERA_NODE_KIND):
                 raise ValueError('Record type does not match.')
@@ -3056,7 +3056,7 @@ class WorkspaceStore:
             if profile is None:
                 raise ValueError('The saved connection profile no longer exists. Choose it again or enter the password.')
         if group_name is not None and (not group_name or profile.get('group') != group_name):
-            raise ValueError('This saved connection is outside the current connection group.')
+            raise ValueError('This saved connection is outside the current topology.')
         if value.get('password'):
             request_secrets.capture(value['password'])
             return value

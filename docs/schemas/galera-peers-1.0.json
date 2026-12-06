@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Galera peer observations",
-  "description": "POST /api/live/cluster/peers accepts only the active Group connection. All reports and member identities come from server-side reads. An unavailable active Galera/PXC report opens no saved peers. No peer observation is persisted as topology identity.",
+  "description": "POST /api/live/cluster/peers accepts only the active topology. All reports and member identities come from server-side reads. An unavailable active Galera/PXC report opens no saved peers. No peer observation is persisted as topology identity.",
   "oneOf": [
     {
       "$ref": "#/$defs/available"
@@ -52,7 +52,7 @@
           "items": {
             "$ref": "#/$defs/peer"
           },
-          "description": "One row for each saved connection in the current group, in group order. Only the active connection is reused; at most 15 other saved members may log in."
+          "description": "One row for each saved connection in the current topology, in topology order. Only the active connection is reused; at most 15 other saved members may log in."
         },
         "findings": {
           "type": "array",

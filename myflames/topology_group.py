@@ -1,4 +1,4 @@
-"""Explicit, bounded reads of saved connection groups for the Topology place.
+"""Explicit, bounded reads of saved topologies for the Topology place.
 
 Each member owns one standard connector for the request. Every query uses
 the connector's guarded client path. Reported peers are drawn without logging
@@ -487,7 +487,7 @@ def _primary(entries, profiles, multi_primary=False):
     read = [entry for entry in entries if entry['outcome'] == 'read' and not entry.get('duplicate_of')]
     primaries = [entry['profile_id'] for entry in read
                  if entry['role'] == 'primary' and entry['state'] == 'ONLINE']
-    ambiguous = 'This group has more than one primary or source.'
+    ambiguous = 'This topology has more than one primary or source.'
     if multi_primary or len(primaries) > 1:
         return None, ambiguous
     if primaries:
@@ -1049,7 +1049,7 @@ def _build_map(entries, probes, profiles):
                 return None
             peer_counts[observer] = peer_counts.get(observer, 0) + 1
             peers[key] = dict(id=key, kind='peer', profile_id=None, label=label,
-                              host=host, port=port, server_uuid=uuid, seen_by=[], reason='Not in this group')
+                              host=host, port=port, server_uuid=uuid, seen_by=[], reason='Not in this topology')
         elif not peers[key]['host'] and host:
             peers[key]['host'] = host
             peers[key]['port'] = port
@@ -1789,7 +1789,7 @@ def _comparison_inputs(results, section):
                           for key in sorted(excluded)]
                 not_compared.append({'profile_id': pid, 'reason':
                     'Accounts not compared because their reads were incomplete: %s. '
-                    'These accounts are omitted from all group rows; other readable accounts are compared.' %
+                    'These accounts are omitted from all topology rows; other readable accounts are compared.' %
                     ', '.join(labels)})
         snapshots[pid] = snapshot
     if section == 'accounts' and unreadable:
@@ -1820,7 +1820,7 @@ def read_group(store, group_name, section, active_member_profile_id,
         _profiles, current = connection_groups.request_profiles(store, route)
         if current is None or current.get('group_generation') != expected_generation:
             raise connection_groups.ProfileReadError(
-                'This saved connection is outside the current connection group.')
+                'This saved connection is outside the current topology.')
 
     active_guard()
     started, taken_at = time.monotonic(), now()

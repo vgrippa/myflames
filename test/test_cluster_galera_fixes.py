@@ -23,7 +23,7 @@ PLUGIN_SQL = (m.CLUSTER_TAG + "SELECT PLUGIN_STATUS FROM information_schema.PLUG
               "WHERE PLUGIN_NAME = 'wsrep_provider'")
 PLUGIN_STATEMENT = "SET GLOBAL wsrep_provider_pc_bootstrap = ON;"
 CLASSIC_STATEMENT = "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"
-GROUP_LIMIT = ("Only this component and the saved connections in this group were compared. "
+GROUP_LIMIT = ("Only this component and the saved connections in this topology were compared. "
                "A node outside this component with no saved connection here was not checked.")
 MIXED_MAJOR_WARNING = ("If PXC set MAINTENANCE itself because nodes run different major versions, "
                        "the server refuses this change; it returns to DISABLED by itself once "
@@ -359,4 +359,4 @@ class TestGaleraReviewWording(Home):
     def test_group_warning_is_present_even_without_comparison(self):
         _, _, plan = prepare(PxcConnection(non_primary=True), 'bootstrap_pc', group_checks)
         self.assertIn(GROUP_LIMIT, plan['warnings'])
-        self.assertFalse(any('not a Group connection' in text for text in plan['warnings']))
+        self.assertFalse(any('not a topology' in text for text in plan['warnings']))

@@ -154,7 +154,7 @@ function clusterReport(connection) {
       ...(grouped ? { profile_id: routed ? profile.id : null } : {}),
       ...(routed && i === 2 ? { confirm: true,
         note: `Review checks that ${profile.name} (${profile.host}:${profile.port}) is this member.` } : {}) };
-    const missing = `Add a saved connection for ${m.name} to this group.`;
+    const missing = `Add a saved connection for ${m.name} to this topology.`;
     const reason = grouped ? (routed ? null : missing)
       : m.local ? null : "Stop Group Replication runs on the server it stops.";
     m.actions = [
@@ -168,14 +168,14 @@ function clusterReport(connection) {
       action.enabled = false;
       action.target = { ...target, profile_id: null };
       action.why_not = "db-2 and another saved connection both reach this member.";
-      action.fix = "Connect to db-2 to act on this member, or keep only one of them in the group.";
+      action.fix = "Connect to db-2 to act on this member, or keep only one of them in the topology.";
     }
     // A reason that names a saved connection outside the group: no Use link.
     if (ambiguousRoutes && i === 2) for (const action of m.actions) {
       action.enabled = false;
       action.target = { ...target, profile_id: null };
       action.why_not = "db-3 and another saved connection both reach this member.";
-      action.fix = "Connect to solo-db to act on this member, or keep only one of them in the group.";
+      action.fix = "Connect to solo-db to act on this member, or keep only one of them in the topology.";
     }
   });
   const local = report.members.find((m) => m.local);
@@ -233,11 +233,11 @@ const h = await open("/api/unused-group-connections", "group-connections", {
     connectCalls.push(body);
     const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
     const members = profiles.filter((p) => (p.group || "") === name);
-    if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+    if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this topology." } };
     let active = null;
     if (body.active_member_profile_id) {
       active = members.find((m) => m.id === body.active_member_profile_id) || null;
-      if (!active) return { status: 400, body: { error: "That saved connection is not a member of this connection group." } };
+      if (!active) return { status: 400, body: { error: "That saved connection is not a member of this topology." } };
     }
     const primary = members.find((m) => m.id === primaryId) || null;
     if (!active) active = primary || members[0];
@@ -287,7 +287,7 @@ const h = await open("/api/unused-group-connections", "group-connections", {
     const name = (body.name || "").trim();
     const previous = (body.previous_name || "").trim() || name;
     const ids = new Set(body.profile_ids || []);
-    if (!name || !ids.size) return { status: 400, body: { error: "Enter a connection group name." } };
+    if (!name || !ids.size) return { status: 400, body: { error: "Enter a topology name." } };
     for (const p of profiles) {
       if (ids.has(p.id)) p.group = name;
       else if ((p.group || "") === previous) p.group = "";
@@ -471,7 +471,7 @@ const refreshProfileList = async () => {
 const assertNoTabConnection = async () => {
   await page.waitForFunction(() => document.querySelector(".window-statusbar")?.textContent.includes("No connection"));
   const text = await statusText();
-  assert.doesNotMatch(text, /Group connection|10\.0\.0\./, "an orphaned tab's status never borrows the window's server");
+  assert.doesNotMatch(text, /Topology |10\.0\.0\./, "an orphaned tab's status never borrows the window's server");
   const before = h.state.privilegeReads.length;
   await openConnectionPicker(page);
   assert.equal(await page.$(".picker-panel .picker-account"), null, "no account from the window's connection is shown for an orphaned tab");
@@ -485,7 +485,7 @@ const assertNoTabConnection = async () => {
 };
 const sheet = "dialog.group-editor-sheet[open]";
 const setName = (value) => page.evaluate((sel, v) => {
-  const input = document.querySelector(`${sel} input[aria-label="Group name"]`);
+  const input = document.querySelector(`${sel} input[aria-label="Topology name"]`);
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
   setter.call(input, v);
   input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -511,13 +511,13 @@ try {
 
   // --- Open the group: one /api/connect with probe_members (an explicit open).
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection mf-ic"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-ic"));
+  await page.click('button[aria-label="Open topology mf-ic"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic"));
   assert.equal(connectCalls.length, 1, "one connect call for the open");
   assert.deepEqual(connectCalls[0], { group_name: "mf-ic", probe_members: true });
-  assert.match(await pillText(), /Group connection mf-ic · 3 servers/);
+  assert.match(await pillText(), /Topology mf-ic · 3 servers/);
   const status1 = await statusText();
-  assert.match(status1, /Group connection mf-ic · 3 servers/, "the status bar names the Group connection");
+  assert.match(status1, /Topology mf-ic · 3 servers/, "the status bar names the topology");
   assert.match(status1, /Production/, "the status bar shows the effective (strictest) safety");
   await page.waitForSelector(".window-statusbar .statusbar-group-edit", { visible: true });
 
@@ -626,9 +626,9 @@ try {
 
   // --- Edit group… from the picker: rename and add a member.
   await openConnectionPicker(page);
-  await page.click('.picker-panel button[aria-label="Edit group mf-ic"]');
+  await page.click('.picker-panel button[aria-label="Edit topology mf-ic"]');
   await page.waitForSelector(sheet, { visible: true });
-  assert.equal(await page.$eval(`${sheet} input[aria-label="Group name"]`, (e) => e.value), "mf-ic");
+  assert.equal(await page.$eval(`${sheet} input[aria-label="Topology name"]`, (e) => e.value), "mf-ic");
   assert.deepEqual(await ticked(), [
     { id: "p-ic-1", checked: true },
     { id: "p-ic-2", checked: true },
@@ -651,22 +651,22 @@ try {
   // The Group connection followed the rename at once (a re-open, no probe).
   assert.equal(connectCalls.length, 2);
   assert.deepEqual(connectCalls[1], { group_name: "mf-icx", active_member_profile_id: "p-ic-2" });
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-icx · 4 servers"));
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-icx · 4 servers"));
 
   // --- Edit group… from the status bar: remove the active member, it moves to the primary.
   await page.click(".window-statusbar .statusbar-group-edit");
   await page.waitForSelector(sheet, { visible: true });
-  assert.match(await page.$eval(`${sheet} h2`, (e) => e.textContent), /Edit group mf-icx/);
+  assert.match(await page.$eval(`${sheet} h2`, (e) => e.textContent), /Edit topology mf-icx/);
   await tick("p-ic-2");
   await page.click(`${sheet} .sheet-buttons button.primary`);
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
   assert.equal(saveCalls.length, 2);
   assert.deepEqual([...saveCalls[1].profile_ids].sort(), ["p-ic-1", "p-ic-3", "p-solo"]);
-  // The active member left the group: the Group connection re-opened on the
+  // The active member left the topology: the topology re-opened on the
   // member the backend picked (the mock's new primary) and says so.
   assert.equal(connectCalls.length, 3);
   assert.deepEqual(connectCalls[2], { group_name: "mf-icx" });
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-icx · 3 servers"));
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-icx · 3 servers"));
   await openConnectionPicker(page);
   assert.match(await page.$eval(".picker-panel .picker-note", (e) => e.textContent.trim()), /moved to cluster-ic-1/);
   assert.equal(await page.$eval('.picker-panel select[aria-label="Connection"]', (e) => e.value), "group-connection");
@@ -683,14 +683,14 @@ try {
   assert.equal(await headerName(), "cluster-ic-1 · 10.0.0.11:3306 · SECONDARY", "views on the removed member moved to the primary");
   assert.match(
     await page.$eval('.server-view[data-view="health"] .group-server-note', (e) => e.textContent),
-    /cluster-ic-2 is not in this group any more; its views moved to cluster-ic-1\./,
+    /cluster-ic-2 is not in this topology any more; its views moved to cluster-ic-1\./,
   );
   // The tab bound to the removed member says so and refuses to run.
   await page.click('.main-nav button[data-place="query"]');
   await page.click("#query-tab-1");
   await page.waitForSelector(".group-member-note", { visible: true });
   assert.match(await page.$eval(".group-member-note", (e) => e.textContent.replace(/\s+/g, " ")),
-    /cluster-ic-2 is not in this group any more\. Pick a server for this tab to run it\./);
+    /cluster-ic-2 is not in this topology any more\. Pick a server for this tab to run it\./);
   assert.ok(await page.$(".query-tab-member.is-gone"), "the tab's member is marked gone");
   assert.match(await page.$eval(".query-tab-member.is-gone", (e) => e.textContent), /cluster-ic-2/);
   await assertNoTabConnection();
@@ -713,7 +713,7 @@ try {
   await page.waitForSelector('.group-connections-section[data-testid="home-group-connections"]', { visible: true });
   const homeRow = await page.$eval('.group-connections-section[data-testid="home-group-connections"] .group-connection-row[data-group="mf-icx"]', (e) => e.textContent.replace(/\s+/g, " ").trim());
   assert.match(homeRow, /mf-icx\s*· 3 servers/);
-  await page.click('.group-connections-section[data-testid="home-group-connections"] button[aria-label="Edit group mf-icx"]');
+  await page.click('.group-connections-section[data-testid="home-group-connections"] button[aria-label="Edit topology mf-icx"]');
   await page.waitForSelector(sheet, { visible: true });
   await layoutMatrix(page, h.shots, "group-connections-editor", { frame: sheet });
   await page.setViewport({ width: 1440, height: 900 });
@@ -751,17 +751,17 @@ try {
     "the full member list is the tooltip");
   assert.ok(await page.$(`${mfIcxRow} .group-connection-active-note`), "the group in use says In use");
   const openButton = (row) => page.$eval(`${row} button[data-action="open-group"]`, (e) => ({ text: e.textContent.trim(), label: e.getAttribute("aria-label") }));
-  assert.deepEqual(await openButton(mfIcxRow), { text: "Refresh", label: "Refresh group connection mf-icx" });
+  assert.deepEqual(await openButton(mfIcxRow), { text: "Refresh", label: "Refresh topology mf-icx" });
   // Refresh from Home is an explicit open of the group in use, with a probe,
   // and lands on the Topology place.
   let beforeConnect = connectCalls.length;
   const privilegeReadsBefore = h.state.privilegeReads.length;
   await page.click(`${mfIcxRow} button[data-action="open-group"]`);
-  await waitFor(() => connectCalls.length > beforeConnect, "Refresh from Home did not open the Group connection");
+  await waitFor(() => connectCalls.length > beforeConnect, "Refresh from Home did not open the topology");
   assert.deepEqual(connectCalls.at(-1), { group_name: "mf-icx", probe_members: true });
   // The reply is applied once the re-opened connection's privileges are read:
   // the selection steps below run after that settle, not during it.
-  await waitFor(() => h.state.privilegeReads.length > privilegeReadsBefore, "the re-opened Group connection did not settle");
+  await waitFor(() => h.state.privilegeReads.length > privilegeReadsBefore, "the re-opened topology did not settle");
   // Refresh from Home lands on the Topology place too; return to Home for the cards.
   await page.waitForFunction(() => document.querySelector('.main-nav button[data-place="topology"]')?.classList.contains("active"));
   await page.click('.main-nav button[data-place="home"]');
@@ -785,44 +785,44 @@ try {
   // that leftover selection so the counts below start from zero.
   await tickRow("p-ic-2", false);
   await page.waitForFunction(() => ![...document.querySelectorAll(".connections-table-toolbar button")]
-    .some((b) => /^Group \(/.test(b.textContent.trim())));
+    .some((b) => /^Topology \(/.test(b.textContent.trim())));
   await tickRow("p-ic-1", true);
   await page.waitForFunction(() => [...document.querySelectorAll(".connections-table-toolbar button")]
-    .some((b) => b.textContent.trim() === "Group (1)…"));
+    .some((b) => b.textContent.trim() === "Topology (1)…"));
   await tickRow("p-ic-2", true);
   await page.waitForFunction(() => [...document.querySelectorAll(".connections-table-toolbar button")]
-    .some((b) => b.textContent.trim() === "Group (2)…"));
+    .some((b) => b.textContent.trim() === "Topology (2)…"));
   await page.evaluate(() => [...document.querySelectorAll(".connections-table-toolbar button")]
-    .find((b) => b.textContent.trim() === "Group (2)…").click());
+    .find((b) => b.textContent.trim() === "Topology (2)…").click());
   await page.waitForSelector(sheet, { visible: true });
-  assert.equal(await page.$eval(`${sheet} h2`, (e) => e.textContent), "New group");
+  assert.equal(await page.$eval(`${sheet} h2`, (e) => e.textContent), "New topology");
   assert.deepEqual((await ticked()).filter((t) => t.checked).map((t) => t.id), ["p-ic-1", "p-ic-2"],
-    "Group (2)… pre-ticks the two selected saved connections");
+    "Topology (2)… pre-ticks the two selected saved connections");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
   await tickRow("p-ic-1", false);
   await page.waitForFunction(() => [...document.querySelectorAll(".connections-table-toolbar button")]
-    .some((b) => b.textContent.trim() === "Group (1)…"));
+    .some((b) => b.textContent.trim() === "Topology (1)…"));
   await tickRow("p-ic-2", false);
   await page.waitForFunction(() => ![...document.querySelectorAll(".connections-table-toolbar button")]
-    .some((b) => /^Group \(/.test(b.textContent.trim())));
+    .some((b) => /^Topology \(/.test(b.textContent.trim())));
 
-  // --- New group… from the header: create mode ticks the saved connection in
+  // --- New topology… from the header: create mode ticks the saved connection in
   // use, refuses a duplicate name before sending, and sends no previous_name.
   await page.evaluate(() => [...document.querySelectorAll(".connections-header-actions button")]
-    .find((b) => b.textContent.includes("New group…")).click());
+    .find((b) => b.textContent.includes("New topology…")).click());
   await page.waitForSelector(sheet, { visible: true });
-  assert.equal(await page.$eval(`${sheet} h2`, (e) => e.textContent), "New group");
-  assert.equal(await page.$eval(`${sheet} input[aria-label="Group name"]`, (e) => e.value), "", "the name starts empty");
+  assert.equal(await page.$eval(`${sheet} h2`, (e) => e.textContent), "New topology");
+  assert.equal(await page.$eval(`${sheet} input[aria-label="Topology name"]`, (e) => e.value), "", "the name starts empty");
   assert.deepEqual((await ticked()).filter((t) => t.checked).map((t) => t.id), ["p-ic-1"],
     "the saved connection in use starts ticked");
   assert.equal(await page.$(`${sheet} .group-editor-delete`), null, "create mode has no Delete group… footer");
   const createState = () => page.$eval(`${sheet} .sheet-buttons button.primary`, (e) => ({ text: e.textContent.trim(), disabled: e.disabled }));
-  assert.deepEqual(await createState(), { text: "Create group", disabled: true }, "create mode starts with an empty required name");
+  assert.deepEqual(await createState(), { text: "Create topology", disabled: true }, "create mode starts with an empty required name");
   const savesBeforeCreate = saveCalls.length;
   await setName("mf-icx");
   assert.match(await page.$eval(`${sheet} [role="alert"]`, (e) => e.textContent),
-    /A group named mf-icx already exists\. Choose another name, or edit mf-icx\./);
+    /A topology named mf-icx already exists\. Choose another name, or edit mf-icx\./);
   assert.equal((await createState()).disabled, true, "a duplicate name keeps Create group disabled");
   assert.equal(saveCalls.length, savesBeforeCreate, "a duplicate name sends nothing");
 
@@ -831,7 +831,7 @@ try {
   await setName("stage");
   await tick("p-ic-1");
   await tick("p-ic-3");
-  assert.deepEqual(await createState(), { text: "Create group", disabled: false });
+  assert.deepEqual(await createState(), { text: "Create topology", disabled: false });
   const connectsBeforeCreate = connectCalls.length;
   await page.click(`${sheet} .sheet-buttons button.primary`);
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
@@ -840,7 +840,7 @@ try {
   assert.deepEqual(saveCalls.at(-1).profile_ids, ["p-ic-3"]);
   assert.equal(Object.hasOwn(saveCalls.at(-1), "previous_name"), false, "a create sends no previous_name");
   await waitFor(() => connectCalls.length > connectsBeforeCreate,
-    "the active Group connection was not refreshed after losing a member to the new group");
+    "the active topology was not refreshed after losing a member to the new topology");
   assert.deepEqual(connectCalls.at(-1), { group_name: "mf-icx", active_member_profile_id: "p-ic-1" },
     "the refresh re-opens the active group without probing");
   await page.waitForFunction(() => {
@@ -848,20 +848,20 @@ try {
     return !!row?.querySelector(".group-connection-active-note") && row.textContent.replace(/\s+/g, " ").includes("· 2 servers");
   });
 
-  // --- Open from Home: the new group's card opens it as the Group connection.
+  // --- Open from Home: the new group's card opens it as the topology.
   const stageRow = '[data-testid="home-group-connections"] .group-connection-row[data-group="stage"]';
   await page.waitForSelector(stageRow, { visible: true });
-  assert.deepEqual(await openButton(stageRow), { text: "Open", label: "Open group connection stage" });
+  assert.deepEqual(await openButton(stageRow), { text: "Open", label: "Open topology stage" });
   const beforeStageOpen = connectCalls.length;
   await page.click(`${stageRow} button[data-action="open-group"]`);
   await waitFor(() => connectCalls.length > beforeStageOpen, "Open from Home did not open the group");
   assert.deepEqual(connectCalls.at(-1), { group_name: "stage", probe_members: true });
-  // Open from Home lands on the Topology place, the Group connection's home.
+  // Open from Home lands on the Topology place, the topology's home.
   await page.waitForFunction(() => document.querySelector('.main-nav button[data-place="topology"]')?.classList.contains("active"));
   await page.click('.main-nav button[data-place="home"]');
   await page.waitForSelector('[data-testid="home-group-connections"]', { visible: true });
   await page.waitForFunction(() => document.querySelector('[data-testid="home-group-connections"] .group-connection-row[data-group="stage"] .group-connection-active-note'));
-  assert.deepEqual(await openButton(stageRow), { text: "Refresh", label: "Refresh group connection stage" });
+  assert.deepEqual(await openButton(stageRow), { text: "Refresh", label: "Refresh topology stage" });
   // Home with two groups (layoutMatrix also refuses horizontal page scroll at
   // 1440 and 720 px, light and dark); the review shots ship under local/topo-p1.
   await layoutMatrix(page, h.shots, "group-connections-home");
@@ -896,18 +896,18 @@ try {
     assert.ok(line.countRight, `${where}: the count stays right-aligned`);
   };
   lineCheck(await toolbarLine(), "720 px");
-  // 720 px with two rows selected: Group (2)… and Delete (2) join the same line.
+  // 720 px with two rows selected: Topology (2)… and Delete (2) join the same line.
   await tickRow("p-ic-1", true);
   await tickRow("p-ic-2", true);
   await page.waitForFunction(() => [...document.querySelectorAll(".connections-table-toolbar button")]
-    .some((b) => b.textContent.trim() === "Group (2)…"));
+    .some((b) => b.textContent.trim() === "Topology (2)…"));
   lineCheck(await toolbarLine(), "720 px with two rows selected");
   await pause(250);
   await page.screenshot({ path: new URL("home-groups-720-light-selected.png", topoShots).pathname });
   await tickRow("p-ic-1", false);
   await tickRow("p-ic-2", false);
   await page.waitForFunction(() => ![...document.querySelectorAll(".connections-table-toolbar button")]
-    .some((b) => /^Group \(/.test(b.textContent.trim())));
+    .some((b) => /^Topology \(/.test(b.textContent.trim())));
   await page.setViewport({ width: 1440, height: 900 });
   lineCheck(await toolbarLine(), "1440 px");
 
@@ -932,11 +932,11 @@ try {
     assert.equal(nameCells[key].truncated, false, `${key}: the connection name is not truncated`);
   }
   assert.equal(nameCells["p-ic-2"].tag, null, "cluster-ic-2 carries no group tag");
-  assert.equal(nameCells["p-ic-1"].tag.title, "Group mf-icx", "the full group stays in the tag's title");
-  assert.equal(nameCells["p-ic-3"].tag.title, "Group stage");
-  assert.equal(nameCells["p-solo"].tag.title, "Group mf-icx");
-  assert.match(nameCells["p-ic-1"].aria, /cluster-ic-1, group mf-icx/, "the row's aria-label names the group");
-  assert.match(nameCells["p-ic-3"].aria, /cluster-ic-3, group stage/);
+  assert.equal(nameCells["p-ic-1"].tag.title, "Topology mf-icx", "the full group stays in the tag's title");
+  assert.equal(nameCells["p-ic-3"].tag.title, "Topology stage");
+  assert.equal(nameCells["p-solo"].tag.title, "Topology mf-icx");
+  assert.match(nameCells["p-ic-1"].aria, /cluster-ic-1, topology mf-icx/, "the row's aria-label names the group");
+  assert.match(nameCells["p-ic-3"].aria, /cluster-ic-3, topology stage/);
   if (nameCells["p-ic-1"].tag.shown) {
     assert.ok(nameCells["p-ic-1"].tag.width <= 97, "the tag is capped and ellipsized before the name truncates");
   }
@@ -957,7 +957,7 @@ try {
     !document.querySelector('[data-testid="home-group-connections"] .group-connection-row[data-group="stage"] .group-connection-active-note'));
 
   // Back to the group editor for the delete below.
-  await page.click('.group-connections-section[data-testid="home-group-connections"] button[aria-label="Edit group mf-icx"]');
+  await page.click('.group-connections-section[data-testid="home-group-connections"] button[aria-label="Edit topology mf-icx"]');
   await page.waitForSelector(sheet, { visible: true });
 
   // --- Delete the group: its saved connections stay.
@@ -972,7 +972,7 @@ try {
   assert.deepEqual(deleteCalls, [{ name: "mf-icx" }]);
   // The section stays while a group is left; delete it too for the empty state.
   await page.waitForSelector('[data-testid="home-group-connections"] .group-connection-row[data-group="stage"]', { visible: true });
-  await page.click('[data-testid="home-group-connections"] button[aria-label="Edit group stage"]');
+  await page.click('[data-testid="home-group-connections"] button[aria-label="Edit topology stage"]');
   await page.waitForSelector(sheet, { visible: true });
   await page.click(`${sheet} .group-editor-delete`);
   await page.waitForSelector("dialog.group-editor-sheet[open] .sheet-buttons button.danger-solid", { visible: true });
@@ -983,17 +983,17 @@ try {
   // every saved connection is still listed.
   await page.waitForSelector('[data-testid="home-group-connections"] .group-connections-empty', { visible: true });
   assert.match(await page.$eval('[data-testid="home-group-connections"]', (e) => e.textContent.replace(/\s+/g, " ")),
-    /No groups yet\. A group opens a cluster or replication topology as one connection\./);
+    /No topologies yet\. A topology opens a cluster or replication environment as one connection\./);
   assert.equal(await page.$eval('[data-testid="home-group-connections"] .group-connections-empty', (e) =>
-    [...e.querySelectorAll("button")].some((b) => b.textContent.trim() === "New group…")), true, "the empty state offers New group…");
+    [...e.querySelectorAll("button")].some((b) => b.textContent.trim() === "New topology…")), true, "the empty state offers New topology…");
   for (const id of ["p-ic-1", "p-ic-2", "p-ic-3", "p-solo"]) {
     await page.waitForSelector(`.connection-row[data-row-key="${id}"]`, { visible: true });
   }
-  // The Group connection is over: the active member stays as a plain connection.
+  // The topology is over: the active member stays as a plain connection.
   await page.click('.main-nav button[data-place="query"]');
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
   await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("cluster-ic-1"));
-  assert.ok(!(await page.$(".window-statusbar .statusbar-group-edit")), "no Edit group… without a Group connection");
+  assert.ok(!(await page.$(".window-statusbar .statusbar-group-edit")), "no Edit group… without an open topology");
   await h.server();
   await h.view("health");
   assert.equal(await page.$('.server-view[data-view="health"] .group-server-picker'), null, "deleting a group clears its member picker");
@@ -1015,8 +1015,8 @@ try {
   await page.reload({ waitUntil: "networkidle0" });
   await page.click('.main-nav button[data-place="query"]');
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection mf-ic"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-ic · 2 servers"));
+  await page.click('button[aria-label="Open topology mf-ic"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic · 2 servers"));
   await page.click('.main-nav button[data-place="cluster"]');
   const clusterView = '.server-view[data-view="cluster"]';
   const review = "dialog.action-review[open]";
@@ -1024,7 +1024,7 @@ try {
   const db2Key = clusterFixture.members[1].key;
   const db3Key = clusterFixture.members[2].key;
   const groupRequest = {
-    name: "Group connection mf-ic · 2 servers · db-1", host: "10.0.0.11", port: 3306, user: "dba", database: "",
+    name: "Topology mf-ic · 2 servers · db-1", host: "10.0.0.11", port: 3306, user: "dba", database: "",
     ssl_mode: "PREFERRED", ssl_ca: "", read_only: false, password: "", type: "production",
     profile_id: "p-ic-1", group_name: "mf-ic",
   };
@@ -1086,7 +1086,7 @@ try {
     return { disabled: button.getAttribute("aria-disabled"), tab: button.tabIndex,
       reason: document.getElementById(button.getAttribute("aria-describedby"))?.querySelector("p")?.textContent };
   });
-  assert.deepEqual(missingStop, { disabled: "true", tab: 0, reason: "Add a saved connection for db-3 to this group." });
+  assert.deepEqual(missingStop, { disabled: "true", tab: 0, reason: "Add a saved connection for db-3 to this topology." });
   const beforeDisabled = clusterPlans.length;
   await clickStop();
   assert.equal(clusterPlans.length, beforeDisabled, "a disabled missing-route action does not plan");
@@ -1096,7 +1096,7 @@ try {
   await page.click(".view-inspector .cluster-edit-group");
   await page.waitForSelector(sheet, { visible: true });
   assert.equal((await page.$$(sheet)).length, 1, "there is one shared editor sheet");
-  assert.equal(await page.$eval(`${sheet} input[aria-label="Group name"]`, (e) => e.value), "mf-ic");
+  assert.equal(await page.$eval(`${sheet} input[aria-label="Topology name"]`, (e) => e.value), "mf-ic");
   await layoutMatrix(page, h.shots, "group-cluster-edit-group", { frame: sheet });
   await page.setViewport({ width: 1440, height: 900 });
   await tick("p-ic-3");
@@ -1107,7 +1107,7 @@ try {
     .some((b) => b.textContent.trim() === "Stop Group Replication…" && b.getAttribute("aria-disabled") === "false"));
   assert.ok(clusterCalls.length > readsBeforeSave, "saving the group reads the Cluster place again");
   assert.equal(clusterCalls.at(-1).connection.group_name, "mf-ic");
-  assert.equal(clusterCalls.at(-1).connection.name, "Group connection mf-ic · 3 servers · db-1");
+  assert.equal(clusterCalls.at(-1).connection.name, "Topology mf-ic · 3 servers · db-1");
   assert.deepEqual(connectCalls.at(-1), { group_name: "mf-ic", active_member_profile_id: "p-ic-1" });
   assert.equal(await page.$(".view-inspector .cluster-edit-group"), null, "the fresh catalog has a saved route for db-3");
   assert.equal(await cardUse(db3Key), "Use db-3", "in the group, db-3's card suggests its own saved connection");
@@ -1161,8 +1161,8 @@ try {
   exerciseEditor = true;
   const openGroup = async (name) => {
     await openConnectionPicker(page);
-    await page.click(`button[aria-label="Open group connection ${name}"], button[aria-label="Refresh group connection ${name}"]`);
-    await page.waitForFunction((n) => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes(`Group connection ${n} ·`), {}, name);
+    await page.click(`button[aria-label="Open topology ${name}"], button[aria-label="Refresh topology ${name}"]`);
+    await page.waitForFunction((n) => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes(`Topology ${n} ·`), {}, name);
   };
   const chooseServer = async (id, scope = ".server-place") => {
     const select = `${scope} .group-server-select`;
@@ -1466,7 +1466,7 @@ try {
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
   connectActiveMember = "";
   await page.waitForFunction(() => document.querySelector(".window-toolbar .picker-target")?.textContent.includes("10.0.0.13"),
-    "the Group connection did not move to the active member the save reported");
+    "the topology did not move to the active member the save reported");
   const beforeMovedRead = healthRequests.length;
   await h.refresh();
   await waitFor(() => healthRequests.length > beforeMovedRead, "the reported active member did not read");
@@ -1495,7 +1495,7 @@ try {
 
   // Selecting the active member in the plain-connection select fires change.
   await chooseConnection(page, "p-ic-1");
-  assert.doesNotMatch(await pillText(), /Group connection/);
+  assert.doesNotMatch(await pillText(), /Topology /);
   assert.equal(await page.$(".window-statusbar .statusbar-group-edit"), null);
   // The picker's readiness probe went out with the connection fields only
   // (noGroupMeta above refuses group metadata on every mocked endpoint).
@@ -1508,10 +1508,10 @@ try {
   // A slow group probe cannot replace the single connection chosen after it.
   connectDelay = 700;
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection mf-ic"]');
+  await page.click('button[aria-label="Open topology mf-ic"]');
   await chooseConnection(page, "p-ic-2");
   await pause(900);
-  assert.doesNotMatch(await pillText(), /Group connection/);
+  assert.doesNotMatch(await pillText(), /Topology /);
   assert.match(await pillText(), /db-2/);
   connectDelay = 0;
 
@@ -1520,7 +1520,7 @@ try {
   // closure or the older endpoint in the held connect reply.
   holdGroupOpen = true;
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection mf-ic"]');
+  await page.click('button[aria-label="Open topology mf-ic"]');
   await waitFor(() => !!releaseGroupOpen, "the group open was not held");
   const editedDuringOpen = profiles.find((p) => p.id === "p-ic-1");
   const beforeOpenEdit = { ...editedDuringOpen };
@@ -1560,7 +1560,7 @@ try {
   await page.click(`${sheet} .group-editor-delete`);
   await page.waitForFunction(() => document.activeElement?.closest("dialog.group-editor-sheet") && document.activeElement.textContent === "Cancel");
   await page.keyboard.press("Escape");
-  await page.waitForSelector(`${sheet} input[aria-label="Group name"]`, { visible: true });
+  await page.waitForSelector(`${sheet} input[aria-label="Topology name"]`, { visible: true });
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
 

@@ -235,7 +235,7 @@ export function SafetyTags({ type, readOnly }: { type: ConnectionType; readOnly:
     </span>
   );
 }
-const groupTag = (g?: string) => g ? <span className="connection-group-tag" title={`Group ${g}`}>{g}</span> : null;
+const groupTag = (g?: string) => g ? <span className="connection-group-tag" title={`Topology ${g}`}>{g}</span> : null;
 /**
  * The write policy of the connection in use, for write actions (Kill). While
  * it is not known (saved connections not loaded, or the list failed),
@@ -1186,7 +1186,7 @@ export function Connections({
               )}
             </label>
             <label className="field">
-              Group
+              Topology
               <input
                 list="connection-group-list"
                 maxLength={80}
@@ -1200,7 +1200,7 @@ export function Connections({
                 ))}
               </datalist>
               <span className="hint" id="connection-group-hint">
-                Connections in the same group may be read together to draw a cluster or replication topology. myflames never reads a saved connection outside the group of the connection in use.
+                Connections in the same topology may be read together to draw a cluster or replication environment. myflames never reads a saved connection outside the topology of the connection in use.
               </span>
             </label>
           </div>
@@ -1437,7 +1437,7 @@ export function Connections({
         controls={<span className="connections-header-actions"><button ref={addButtonRef} className="button primary pane-action" disabled={deleting || saving} onClick={() => openForm()}>
           <Icon name="plus" size={14} /> Add connection
         </button><button className="button pane-action" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}>
-          <Icon name="plus" size={14} /> New group…
+          <Icon name="plus" size={14} /> New topology…
         </button><Popover menu label="Connections menu" buttonClassName="icon-button" trigger={<Icon name="more" />}>
           <div className="connection-menu"><button role="menuitem" onClick={() => { closePopovers(); setImportingConnections(true); }}>
             Import from MySQL Workbench or DBeaver…
@@ -1447,12 +1447,12 @@ export function Connections({
         {loading && <p role="status">Loading connections…</p>}
         {loadError && <p role="alert" className="error">{loadError} <button className="text-button" onClick={() => void refresh().catch(e => { setError((e as Error).message); setErrorMissing(""); })}>Retry connections</button></p>}
         {!loading && !loadError && (
-          <section className="group-connections-section" aria-label="Group connections" data-testid="home-group-connections">
-            <h3 className="group-connections-title">Group connections</h3>
+          <section className="group-connections-section" aria-label="Topologies" data-testid="home-group-connections">
+            <h3 className="group-connections-title">Topologies</h3>
             {connectionGroups.length === 0 ? (
               <p className="hint group-connections-empty">
-                No groups yet. A group opens a cluster or replication topology as one connection.{" "}
-                <button type="button" className="text-button" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}>New group…</button>
+                No topologies yet. A topology opens a cluster or replication environment as one connection.{" "}
+                <button type="button" className="text-button" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}>New topology…</button>
               </p>
             ) : (
               <ul className="group-connections-list">
@@ -1475,11 +1475,11 @@ export function Connections({
                       <span className="group-connection-actions">
                         {isActive && <span className="group-connection-active-note">In use</span>}
                         <button type="button" className="button small" data-action="open-group"
-                          aria-label={isActive ? `Refresh group connection ${g.name}` : `Open group connection ${g.name}`}
+                          aria-label={isActive ? `Refresh topology ${g.name}` : `Open topology ${g.name}`}
                           onClick={() => onOpenGroup?.(g.name)}>{isActive ? "Refresh" : "Open"}</button>
                         <button type="button" className="button small" data-action="edit-group"
-                          aria-label={`Edit group ${g.name}`}
-                          onClick={() => setEditingGroup(g.name)}>Edit group…</button>
+                          aria-label={`Edit topology ${g.name}`}
+                          onClick={() => setEditingGroup(g.name)}>Edit topology…</button>
                       </span>
                     </li>
                   );
@@ -1491,7 +1491,7 @@ export function Connections({
         <div className="connections-table-toolbar">
           {!loading && !loadError && <h3 className="group-connections-title saved-connections-title">Saved connections</h3>}
           {(rows.length >= 6 || !!search) && <SearchField label="Search connections" value={search} onChange={setSearch} />}
-          {editingId === null && selectedSaved.length > 0 && <button className="button" disabled={deleting || saving} onClick={() => openNewGroup(selectedSaved.map(row => row.key))}>Group ({selectedSaved.length})…</button>}
+          {editingId === null && selectedSaved.length > 0 && <button className="button" disabled={deleting || saving} onClick={() => openNewGroup(selectedSaved.map(row => row.key))}>Topology ({selectedSaved.length})…</button>}
           {editingId === null && !!selectedRows.length && <button className="button" disabled={deleting || saving} onClick={() => askDelete(selectedRows)}>Delete ({selectedRows.length})</button>}
           <span className="connections-count">{rows.length} {rows.length === 1 ? "connection" : "connections"}</span>
         </div>
@@ -1509,7 +1509,7 @@ export function Connections({
           <DataTable label="Connections" defaultSort={{ key: "name", dir: "asc" }} columns={columns} rows={visibleRows} rowKey={row => row.key}
             selection={{ key: cursor, select: key => setCursor(key) }} multiSelection={{ keys: selected, select: setSelected }} onActivate={activate}
             rowClass={row => `connection-row${(row.profile?.id === active.id || row.key === "active") ? " is-active" : ""}`}
-            rowAttrs={row => ({ "aria-label": `${row.fields.name || connectionTarget(row.fields)}${row.profile?.group ? `, group ${row.profile.group}` : ""}${row.profile?.id === active.id || row.key === "active" ? ", in use" : ""}` })}
+            rowAttrs={row => ({ "aria-label": `${row.fields.name || connectionTarget(row.fields)}${row.profile?.group ? `, topology ${row.profile.group}` : ""}${row.profile?.id === active.id || row.key === "active" ? ", in use" : ""}` })}
             rowAction={rowMenu} compact={sheet || editingId !== null} detailColumns={phone || editingId !== null ? ["type", "endpoint", "schema", "server", "password", "last-used"] : ["schema", "server", "password", "last-used"]}
             empty={loading ? undefined : <p className="empty-small">{search ? "No connections match your search." : "Add a connection to start working with a server."}</p>} />
         </div>
@@ -1526,7 +1526,7 @@ export function Connections({
       </ViewLayout>
       {importingConnections && <Suspense fallback={<p role="status">Loading import…</p>}><ImportConnections profiles={profiles} refresh={refresh} onClose={() => setImportingConnections(false)} /></Suspense>}
       {editingGroup && (
-        <Suspense fallback={<p role="status">Loading the group editor…</p>}>
+        <Suspense fallback={<p role="status">Loading the topology editor…</p>}>
           <GroupEditorSheet
             group={editingGroup}
             profiles={profiles.filter(p => !deletedIds.includes(p.id))}
@@ -1537,7 +1537,7 @@ export function Connections({
         </Suspense>
       )}
       {creatingGroup && (
-        <Suspense fallback={<p role="status">Loading the group editor…</p>}>
+        <Suspense fallback={<p role="status">Loading the topology editor…</p>}>
           <GroupEditorSheet
             group={null}
             initialMembers={creatingGroup}
@@ -1680,15 +1680,15 @@ export function ConnectionPicker({
             ]} />
           </label>
           {groups.length > 0 && (
-            <section className="group-connections-section" aria-label="Group connections">
-              <h4 className="group-connections-title">Group connections</h4>
+            <section className="group-connections-section" aria-label="Topologies">
+              <h4 className="group-connections-title">Topologies</h4>
               <ul className="group-connections-list">
                 {groups.map((g) => {
                   const isActive = activeGroup?.name === g.name;
                   return (
                     <li key={g.name} className={`group-connection-row${isActive ? " is-active" : ""}`} data-group={g.name}>
                       <button type="button" className="group-connection-open"
-                        aria-label={isActive ? `Refresh group connection ${g.name}` : `Open group connection ${g.name}`}
+                        aria-label={isActive ? `Refresh topology ${g.name}` : `Open topology ${g.name}`}
                         onClick={() => { closePopovers(); onOpenGroup?.(g.name); }}>
                         <span className="group-connection-name">{g.name}</span>
                         <span className="group-connection-count">· {g.count} {g.count === 1 ? "server" : "servers"}</span>
@@ -1697,8 +1697,8 @@ export function ConnectionPicker({
                       <span className="group-connection-actions">
                         {isActive && <span className="group-connection-active-note">In use</span>}
                         <button type="button" className="button small" data-action="edit-group"
-                          aria-label={`Edit group ${g.name}`}
-                          onClick={() => { closePopovers(); onEditGroup?.(g.name); }}>Edit group…</button>
+                          aria-label={`Edit topology ${g.name}`}
+                          onClick={() => { closePopovers(); onEditGroup?.(g.name); }}>Edit topology…</button>
                       </span>
                     </li>
                   );

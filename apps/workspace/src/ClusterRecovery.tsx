@@ -25,7 +25,7 @@ import { sshConnections as listSshConnections, type SshConnection } from "./file
 const STALE_AFTER_MS = 5 * 60 * 1000;
 
 const GROUP_SENTENCE =
-  "Recovery advice compares every node, so it needs a Group connection with a saved connection for each node.";
+  "Recovery advice compares every node, so it needs a topology with a saved connection for each node.";
 const HEADER_SENTENCE =
   "Full Galera use needs a database connection and an SSH connection for every node.";
 
@@ -777,7 +777,7 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
             return (
               <tr key={node.node} data-node={node.name}>
                 <th scope="row">{node.name}</th>
-                <td>{dbName || "None in this group"}</td>
+                <td>{dbName || "None in this topology"}</td>
                 <td>{node.profile_id ? (
                   <Select id={sshId} label={`SSH connection for ${node.name}`}
                     value={access.ssh_connection_id || ""}
@@ -785,7 +785,7 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
                     onChange={(value) => { saveAccess(node, {
                       ssh_connection_id: value || null, sftp_state_dir: access.sftp_state_dir, sudo: access.sudo,
                     }); }} />
-                ) : "None in this group"}</td>
+                ) : "None in this topology"}</td>
                 <td className="cluster-recovery-sftp">{access.sftp_state_dir && access.sftp_state_dir !== stateDir ? access.sftp_state_dir : ""}</td>
                 <td>{node.profile_id ? (
                   <Checkbox id={sudoId} checked={access.sudo}

@@ -1427,7 +1427,7 @@ class BatchedCaptureParityTest(unittest.TestCase):
         entries = _healthy_mysql_entries(3)
         state = _BatchServerState('mysql', '8.4.11', 'MySQL Community Server - GPL', 'OFF', entries)
         # Packet 2 is chunk 0 batch.
-        consent = ProfileReadError('This saved connection is outside the current connection group.')
+        consent = ProfileReadError('This saved connection is outside the current topology.')
         transport = _EvidenceFakeConn(state, error_by_packet={2: consent})
         evidence = dbops.TargetEvidenceConnection(P.BoundedConnection(transport))
         with self.assertRaises(ProfileReadError) as ctx:

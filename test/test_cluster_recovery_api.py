@@ -1096,7 +1096,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport(), mock.patch.object(ssh_connections, 'session_spec',
                 side_effect=prepare_then_revoke) as prepared, mock.patch.object(sftp, 'SftpSession') as login:
             with self.assertRaisesRegex(ValueError,
-                    '^This saved connection is outside the current connection group[.]$'):
+                    '^This saved connection is outside the current topology[.]$'):
                 self.collect()
         prepared.assert_called_once()
         login.assert_not_called()
@@ -1132,7 +1132,7 @@ class ClusterRecoveryAPITests(GroupCase):
             with mock.patch.object(cluster_recovery, '_transport_trust', side_effect=prepare_then_revoke), \
                     self.host_run() as login:
                 with self.assertRaisesRegex(ValueError,
-                        '^This saved connection is outside the current connection group[.]$'):
+                        '^This saved connection is outside the current topology[.]$'):
                     self.run_review(report, self.names[0], review)
                 login.assert_not_called()
         self.assertEqual(revoked, [True])

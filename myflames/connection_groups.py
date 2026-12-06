@@ -74,17 +74,17 @@ class ProfileStoreUnavailable(ProfileReadError):
 
 def validate_group(value):
     if not isinstance(value, str) or any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value):
-        raise ValueError('A connection group must be text without control characters.')
+        raise ValueError('A topology name must be text without control characters.')
     if len(value) > 200:
-        raise ValueError('A connection group must have at most 80 characters.')
+        raise ValueError('A topology name must have at most 80 characters.')
     value = value.strip()
     if len(value) > GROUP_MAX_LEN:
-        raise ValueError('A connection group must have at most 80 characters.')
+        raise ValueError('A topology name must have at most 80 characters.')
     return value
 
 
 def list_groups(profiles, preferred_order=None):
-    """Distinct non-empty connection groups across *profiles*, ordered by name."""
+    """Distinct non-empty topologies across *profiles*, ordered by name."""
     by_name = {}
     for profile in profiles or ():
         if not isinstance(profile, dict) or not isinstance(profile.get('id'), str):
@@ -144,9 +144,9 @@ def read_group_members(store, group_name, active_member_profile_id,
             not isinstance(expected_generation, str) or not expected_generation or
             not _same_endpoint(active, expected_current) or
             any(p.get('group_generation') != expected_generation for p in members)):
-        raise ValueError('This saved connection is outside the current connection group.')
+        raise ValueError('This saved connection is outside the current topology.')
     if len(members) > GROUP_MAX_MEMBERS:
-        raise ValueError('A %s read supports at most 16 saved group members.' % read_name)
+        raise ValueError('A %s read supports at most 16 saved topology members.' % read_name)
     return group_name, profiles, members, active
 
 
@@ -162,13 +162,14 @@ def safe_problem(exc):
         return 'the read budget was reached.'
     if 'password' in text:
         return 'the saved password was unavailable.'
-    if 'group' in text or 'consent' in text:
-        return 'group membership changed; refresh and try again.'
+    if ('group' in text or 'consent' in text or 'outside the current topology' in text
+            or 'the topology changed' in text or 'confirm this topology' in text):
+        return 'topology membership changed; refresh and try again.'
     return 'the connection could not be read.'
 
 
 def probe_note(profile, exc):
-    return 'Saved connection %s in group %s could not be read: %s' % (
+    return 'Saved connection %s in topology %s could not be read: %s' % (
         profile.get('name') or profile.get('id') or 'unnamed', profile.get('group') or '', safe_problem(exc))
 
 
@@ -222,7 +223,7 @@ class GroupScope(object):
             prof = {'id': profile} if isinstance(profile, str) else profile
             if not isinstance(prof, dict) or prof.get('id') not in allowed or (
                     'group' in prof and prof.get('group') != self.current.get('group')):
-                raise ProfileReadError('This saved connection is outside the current connection group.')
+                raise ProfileReadError('This saved connection is outside the current topology.')
             if callable(consent):
                 consent(profile)
 
@@ -473,7 +474,7 @@ def request_profiles(store, connection, strict=False):
     except Exception:
         if strict:
             raise ProfileStoreUnavailable(
-                'The saved connections could not be read to confirm this group connection just now; '
+                'The saved connections could not be read to confirm this topology just now; '
                 'nothing was sent.') from None
         return [], None
     try:

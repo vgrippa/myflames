@@ -128,7 +128,7 @@ class FakeStore(object):
             self.fills.append(copy.deepcopy(value))
         current = self.get('profile', value['profile_id'])
         if current is None or current['group'] != value['group_name']:
-            raise ValueError('This saved connection is outside the current connection group.')
+            raise ValueError('This saved connection is outside the current topology.')
         out = dict(value)
         if current.get('remember_password'):
             out['password'] = self.secrets[current['id']]
@@ -1693,9 +1693,9 @@ class GaleraPeerTests(unittest.TestCase):
     def test_cluster_member_limit_names_cluster_and_topology_message_is_unchanged(self):
         for number in range(3, 17):
             self.store.profiles.append(dict(self.active, id='extra-%d' % number, host='extra-%d.example' % number))
-        with self.assertRaisesRegex(ValueError, r'^A Cluster read supports at most 16 saved group members\.$'):
+        with self.assertRaisesRegex(ValueError, r'^A Cluster read supports at most 16 saved topology members\.$'):
             self.read()
-        with self.assertRaisesRegex(ValueError, r'^A topology read supports at most 16 saved group members\.$'):
+        with self.assertRaisesRegex(ValueError, r'^A topology read supports at most 16 saved topology members\.$'):
             connection_groups.read_group_members(self.store, 'G', self.active['id'], self.active, 'generation-one')
         self.assertEqual(self.store.fills, [])
 

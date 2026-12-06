@@ -1412,12 +1412,12 @@ function groupMocks() {
     "/api/connect": (body) => {
       const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
       const members = profiles.filter((p) => (p.group || "") === name);
-      if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+      if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this topology." } };
       const primary = members.find((m) => m.id === GROUP_PRIMARY) || null;
       let active = null;
       if (body.active_member_profile_id) {
         active = members.find((m) => m.id === body.active_member_profile_id) || null;
-        if (!active) return { status: 400, body: { error: "That saved connection is not a member of this connection group." } };
+        if (!active) return { status: 400, body: { error: "That saved connection is not a member of this topology." } };
       }
       if (!active) active = primary || members[0];
       const type = members.some((m) => m.type !== "development") ? "production" : "development";
@@ -1441,7 +1441,7 @@ function groupMocks() {
       const name = (body.name || "").trim();
       const previous = (body.previous_name || "").trim() || name;
       const ids = new Set(body.profile_ids || []);
-      if (!name || !ids.size) return { status: 400, body: { error: "Enter a connection group name." } };
+      if (!name || !ids.size) return { status: 400, body: { error: "Enter a topology name." } };
       for (const p of profiles) {
         if (ids.has(p.id)) p.group = name;
         else if ((p.group || "") === previous) p.group = "";
@@ -2037,15 +2037,15 @@ GUIDES.push(
     await rec.caption("");
     await page.waitForSelector('.server-view[data-view="cluster"] .cluster-topology', { visible: true });
     await page.waitForSelector('.server-view[data-view="cluster"] .cluster-topology', { visible: true });
-    await page.waitForFunction(() => /No connection group/.test(
+    await page.waitForFunction(() => /No topology/.test(
       [...document.querySelectorAll(".connection-group-line")].map((e) => e.textContent).join(" ")));
     await rec.caption("");
     await rec.hold(1300);
-    await rec.caption("Create a group…");
-    await clickText(page, ".connection-group-actions button", "Create a group…");
+    await rec.caption("Create a topology…");
+    await clickText(page, ".connection-group-actions button", "Create a topology…");
     await page.waitForSelector("dialog.connection-group-sheet[open]", { visible: true });
     await rec.hold(1300);
-    await rec.caption("name the group");
+    await rec.caption("name the topology");
     // The sheet pre-fills the topology's suggested name (mfcluster here);
     // select it outright, then type the guide's name over it.
     await page.click(".connection-group-field input", { count: 3 });
@@ -2074,9 +2074,9 @@ GUIDES.push(
     await page.waitForSelector('.picker-panel .group-connection-row[data-group="mf-ic"]', { visible: true });
     await rec.caption("");
     await rec.hold(3000);
-    await rec.caption("Open group connection mf-ic");
-    await page.click('button[aria-label="Open group connection mf-ic"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-ic · 3 servers"));
+    await rec.caption("Open topology mf-ic");
+    await page.click('button[aria-label="Open topology mf-ic"]');
+    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic · 3 servers"));
     await rec.caption("");
     await rec.hold(3000);
     await rec.caption("Server: starts on the primary");
@@ -2091,28 +2091,28 @@ GUIDES.push(
     await page.click('.main-nav button[data-place="query"]');
     await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
     await openConnectionPicker(page);
-    await page.click('button[aria-label="Open group connection mf-ic"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-ic · 3 servers"));
+    await page.click('button[aria-label="Open topology mf-ic"]');
+    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic · 3 servers"));
     await rec.restart();
     await rec.hold(700);
-    await rec.caption("Edit group…");
+    await rec.caption("Edit topology…");
     await openConnectionPicker(page);
-    await page.click('.picker-panel button[aria-label="Edit group mf-ic"]');
+    await page.click('.picker-panel button[aria-label="Edit topology mf-ic"]');
     await page.waitForSelector("dialog.group-editor-sheet[open]", { visible: true });
-    await page.waitForFunction(() => document.querySelector('dialog.group-editor-sheet input[aria-label="Group name"]')?.value === "mf-ic");
+    await page.waitForFunction(() => document.querySelector('dialog.group-editor-sheet input[aria-label="Topology name"]')?.value === "mf-ic");
     await rec.caption("");
     await rec.hold(2500);
     await rec.caption("untick db-3");
     await page.click('dialog.group-editor-sheet .group-editor-item[data-profile-id="p-ic-3"] input[type="checkbox"]');
     await rec.hold(1300);
-    await rec.caption("rename the group");
-    await page.click('dialog.group-editor-sheet input[aria-label="Group name"]', { count: 3 });
+    await rec.caption("rename the topology");
+    await page.click('dialog.group-editor-sheet input[aria-label="Topology name"]', { count: 3 });
     await page.keyboard.type("mf-ic-eu", { delay: 70 });
     await rec.hold(1000);
-    await rec.caption("Save group");
+    await rec.caption("Save topology");
     await page.click("dialog.group-editor-sheet .sheet-buttons button.primary");
     await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-ic-eu · 2 servers"));
+    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic-eu · 2 servers"));
     await rec.caption("");
     await rec.hold(3600);
   }],
@@ -2389,7 +2389,7 @@ function g1TopologyMocks() {
       nodes: [
         mapNode(members[0], G1_CLUSTER), mapNode(members[1], G1_CLUSTER), mapNode(members[2], G1_CLUSTER),
         { id: "peer:10.0.0.77:3306", kind: "peer", profile_id: null, label: "10.0.0.77:3306",
-          host: "10.0.0.77", port: 3306, server_uuid: null, seen_by: ["p-ic-1"], reason: "Not in this group" },
+          host: "10.0.0.77", port: 3306, server_uuid: null, seen_by: ["p-ic-1"], reason: "Not in this topology" },
       ],
       edges: [
         { from: "p-ic-2", to: "p-ic-1", kind: "replication", evidence: "server_uuid", verified: true, state: "running", label: "Replication" },
@@ -2474,7 +2474,7 @@ function g1NewGroupMocks() {
       const name = (body.name || "").trim();
       const previous = (body.previous_name || "").trim() || name;
       const ids = new Set(body.profile_ids || []);
-      if (!name || !ids.size) return { status: 400, body: { error: "Enter a connection group name." } };
+      if (!name || !ids.size) return { status: 400, body: { error: "Enter a topology name." } };
       for (const p of profiles) {
         if (ids.has(p.id)) p.group = name;
         else if ((p.group || "") === previous) p.group = "";
@@ -2496,8 +2496,8 @@ async function g1Home(h) {
 async function g1OpenGroup(h) {
   const { page } = h;
   await g1Home(h);
-  await page.waitForSelector('button[aria-label="Open group connection mf-ic"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-ic"]');
+  await page.waitForSelector('button[aria-label="Open topology mf-ic"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-ic"]');
   await page.waitForSelector('.topology-place .topology-map-node[data-node="p-ic-1"]', { visible: true });
 }
 
@@ -2507,12 +2507,12 @@ GUIDES.push(
     await g1Home(h);
     await rec.restart();
     await rec.hold(3000);
-    await rec.caption("New group…");
-    await clickText(page, ".connections-header-actions button", "New group…");
+    await rec.caption("New topology…");
+    await clickText(page, ".connections-header-actions button", "New topology…");
     await page.waitForSelector("dialog.group-editor-sheet[open]", { visible: true });
     await rec.hold(1600);
-    await rec.caption("Group name: mf-ic");
-    await page.click('dialog.group-editor-sheet input[aria-label="Group name"]');
+    await rec.caption("Topology name: mf-ic");
+    await page.click('dialog.group-editor-sheet input[aria-label="Topology name"]');
     await page.keyboard.type("mf-ic", { delay: 90 });
     await rec.hold(1200);
     await rec.caption("tick db-1, db-2 and db-3");
@@ -2521,7 +2521,7 @@ GUIDES.push(
       await pause(600);
     }
     await rec.hold(1800);
-    await rec.caption("Create group");
+    await rec.caption("Create topology");
     await page.click("dialog.group-editor-sheet .sheet-buttons button.primary");
     await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
     await page.waitForSelector('.group-connection-row[data-group="mf-ic"]', { visible: true });
@@ -2532,7 +2532,7 @@ GUIDES.push(
     const { page } = h;
     await g1OpenGroup(h);
     await rec.restart();
-    await rec.caption("Map: the whole group");
+    await rec.caption("Map: the whole topology");
     await rec.hold(3200);
     await rec.caption("Parameters");
     await clickText(page, ".topology-place .segmented button", "Parameters");
@@ -2576,10 +2576,10 @@ GUIDES.push(
     await rec.caption("click the db-1 card");
     await page.click('.topology-map-node[data-node="p-ic-1"]');
     await page.waitForSelector('.main-nav button[data-place="cluster"].active');
-    await page.waitForFunction(() => document.querySelector(".nav-member-note")?.textContent.trim() === "Using db-1 from group mf-ic.");
+    await page.waitForFunction(() => document.querySelector(".nav-member-note")?.textContent.trim() === "Using db-1 from topology mf-ic.");
     await page.waitForFunction(() => [...document.querySelectorAll('.server-view[data-view="cluster"]')]
       .some((v) => v.offsetParent && v.querySelector(".cluster-topology")), { timeout: 15000 });
-    await rec.caption("Using db-1 from group mf-ic.");
+    await rec.caption("Using db-1 from topology mf-ic.");
     await rec.hold(6200);
     await rec.caption("Back to Topology");
     await page.click('button.nav-back-chip[aria-label="Back to Topology"]');
@@ -2780,8 +2780,8 @@ async function g2OpenGroup(h) {
   await page.click('.main-nav button[data-place="query"]');
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection mf-ic"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-ic · 3 servers"));
+  await page.click('button[aria-label="Open topology mf-ic"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic · 3 servers"));
 }
 GUIDES.push(
   ["topology-change-every-member", ["apps/workspace/src/TopologyPlace.tsx", "apps/workspace/src/RollingChangeSheet.tsx", "apps/workspace/src/topology-place.css", "apps/workspace/src/topologyApi.ts"], async (h, rec) => {
@@ -2933,7 +2933,7 @@ const csPlan = {
   checks: ["Refresh the Cluster place on a member of the primary cluster, or run dba.get_cluster_set().status() in MySQL Shell's Python mode (\\py).",
     "The Audit log keeps this attempt as Outcome unknown; nothing is sent again."],
   policy: { action: "confirm", tone: "danger", title: "Production connection",
-    text: "Connection group production is a Production connection, so myflames asks before every write.",
+    text: "Topology production is a Production connection, so myflames asks before every write.",
     connection_type: "production", read_only: false },
   review_token: "tok-clusterset-switchover",
 };
@@ -2986,7 +2986,7 @@ GUIDE_MOCKS.set("clusterset-manage", () => {
     "/api/connect": (body) => {
       const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
       const members = CS_PROFILES.filter((p) => p.group === name);
-      if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+      if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this topology." } };
       return ok({
         version: "8.4.11", engine: "mysql", flavor: "mysql", product: "MySQL",
         databases: ["shop"], schemas: ["shop"],
@@ -3027,8 +3027,8 @@ GUIDES.push(
     await rec.caption("Cluster");
     await openPlace(h, "cluster");
     await openConnectionPicker(page);
-    await page.click('button[aria-label="Open group connection production"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+    await page.click('button[aria-label="Open topology production"]');
+    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
     // The place read the previous connection while it opened; Refresh reads
     // the group connection in use.
     await refreshForConnection(h, "cluster");
@@ -3123,7 +3123,7 @@ const [g4m1, g4m2, g4m3] = ["galera-1", "galera-2", "galera-3"].map((n) => g4Hea
 // The connect and report answers every G4 guide shares.
 const g4Connect = (body) => {
   const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
-  if (name !== "galera") return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+  if (name !== "galera") return { status: 400, body: { error: "No saved connection belongs to this topology." } };
   const members = G4_PROFILES.filter((p) => p.group === "galera");
   const active = members.find((m) => m.id === body.active_member_profile_id) || members[0];
   return ok({
@@ -3239,9 +3239,9 @@ async function g4OpenGaleraCluster(h, rec) {
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
   await openConnectionPicker(page);
   await page.waitForSelector('.picker-panel .group-connection-row[data-group="galera"]', { visible: true });
-  await rec.caption("Open group connection galera");
-  await page.click('button[aria-label="Open group connection galera"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection galera · 3 servers"));
+  await rec.caption("Open topology galera");
+  await page.click('button[aria-label="Open topology galera"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology galera · 3 servers"));
   await rec.caption("");
   await rec.restart();
   await rec.hold(1200);
@@ -3500,7 +3500,7 @@ GUIDE_MOCKS.set("galera-recovery", () => ({
     secret_store: { backend: "vault", label: "myflames encrypted vault", available: true } }),
   "/api/connect": (body) => {
     const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
-    if (name !== "galera") return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+    if (name !== "galera") return { status: 400, body: { error: "No saved connection belongs to this topology." } };
     const members = GALERA_PROFILES.filter((p) => p.group === "galera");
     const active = members.find((m) => m.id === body.active_member_profile_id) || members[0];
     return ok({
@@ -3565,9 +3565,9 @@ GUIDES.push(
     await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
     await openConnectionPicker(page);
     await page.waitForSelector('.picker-panel .group-connection-row[data-group="galera"]', { visible: true });
-    await rec.caption("Open group connection galera");
-    await page.click('button[aria-label="Open group connection galera"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection galera · 3 servers"));
+    await rec.caption("Open topology galera");
+    await page.click('button[aria-label="Open topology galera"]');
+    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology galera · 3 servers"));
     await rec.caption("");
     await rec.restart();
     await rec.hold(1200);

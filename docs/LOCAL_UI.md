@@ -67,7 +67,7 @@ The sidebar separates where you go from what you have open:
 | **Schema versions** | After Database diagram: versions of a database's schema saved on this computer, and comparisons of any two schemas (saved versions, or databases read now through any connection): what differs between a source and a target, and the sync script that would change the target to match the source. See [Schema versions](#schema-versions) |
 | **Server** | Views of the connection in use that only read (the exceptions are **Kill** in Locks or Sessions, which ends one session after you confirm and needs the privilege, parameter changes in **Parameters**, runtime instrument or consumer updates in **Instruments**, a dump, restore or clone in **Maintenance**, and account changes in **Users and roles**, each after its own confirmation), in a grouped sub-navigation: **Overview** (Health, which opens first, InnoDB, Error log), **Contention** (Locks), **Schema** (Indexes, Tables), **Setup** (Parameters, Instruments, Maintenance), and **Security** (Users and roles). See [The Server place](#the-server-place) |
 | **Workload** | The same kind of views for the statements and resources: **Queries** (Top statements, Processlist) and **Resources** (Waits, I/O, Memory) |
-| **Topology** | The whole **Group connection** in use without background polling: **Map** (verified links and outside peers), **Members**, and **Parameters**, **Accounts** and **Plugins** drift comparisons with **Change on every member…** for rolling parameter changes (or offers **Open group connection** / **New group…** for a single saved connection) |
+| **Topology** | The whole topology in use without background polling: **Map** (verified links and outside peers), **Members**, and **Parameters**, **Accounts** and **Plugins** drift comparisons with **Change on every member…** for rolling parameter changes (or offers **Open topology** / **New topology…** for a single saved connection) |
 | **Replication** | Replication channels or connections of the connection in use, with a skip after its own confirmation. A server with no asynchronous channel reads **Not a replica** (never Unknown), and the item is greyed in the sidebar once a read says so |
 | **Cluster** | The MariaDB Galera Cluster, Galera Cluster for MySQL, Percona XtraDB Cluster or MySQL InnoDB Cluster (or Group Replication) the connection in use belongs to: members, roles, state, quorum, failures tolerated and routers, with a member's changes (Make primary, Stop or Start Group Replication, Desync, Resync, Bootstrap a Primary component) in its inspector, each after its own confirmation. Greyed in the sidebar once the connection is known not to be part of a cluster |
 | **ProxySQL** | The ProxySQL Admin interface the connection in use reaches: backends as ProxySQL runs them with their connection pool, hostgroups, query rules and query digests, with a server's or rule's changes in its inspector and Load and Save to disk on the Configuration line, each after its own confirmation. Greyed in the sidebar once the connection is known not to be a ProxySQL Admin interface |
@@ -607,15 +607,15 @@ catalog (variables Percona Server adds are not cataloged), when the connected
 server is newer than the catalog, and when the From release was skipped or is
 missing (naming the fallback used).
 
-**Topology** (a place of its own in the sidebar, right after Workload) reads a whole **Group connection** without
+**Topology** (a place of its own in the sidebar, right after Workload) reads a whole topology without
 background polling: **Map** (topology diagram and server, peer, link and cluster lists), **Members** (roles, states,
 read-only status, lag and GTID distance behind the primary or source), and **Parameters**, **Accounts** and
 **Plugins** drift tables. Each tab sends one bounded read when it first comes on screen and on **Refresh** (at most
 4 logins at once, 30 s per query, 2 s for the replication, cluster, ProxySQL and Readyset queries that **Map** shares with those places' topology bars, 120 s per tab and 300 s on **Accounts**).
 On **Parameters**, **Change on every member…** plans a sequential rolling parameter change under one review; on a
-single saved connection, the place offers to open its **Group connection** or start **New group…**. See
-[Read a whole group in Topology](handbook/howto-topology.md#read-a-whole-group-in-topology) and
-[Topology: Group connection reads and rolling changes](DEVELOPER_REFERENCE.md#topology-group-connection-reads-and-rolling-changes).
+single saved connection, the place offers to open its topology or start **New topology…**. See
+[Read a whole topology](handbook/howto-topology.md#read-a-whole-topology) and
+[Topology: Reads and rolling changes](DEVELOPER_REFERENCE.md#topology-reads-and-rolling-changes).
 
 **Replication** (a place of its own in the sidebar) lists each replication channel
 (MySQL) or connection (MariaDB) of the connection in use: status, source,
@@ -739,7 +739,7 @@ what they say on that server (see [Cluster changes](#cluster-changes)).
 For an InnoDB ClusterSet (metadata 2.1.0 or later), **Cluster** opens on the
 zoomable **ClusterSet map** (including when connected to an InnoDB Cluster read
 replica through its replicated metadata copy) and leads with the ClusterSet
-rather than one cluster's summary. Above the map sit the connection group bar
+rather than one cluster's summary. Above the map sit the topology bar
 and **Changes · the ClusterSet**. The map shows the set status line (**Healthy**
 when every cluster is **OK**, **Available** when the primary cluster is **OK**
 or **Misconfigured**, **Unavailable** when the primary cluster is **Writes
@@ -764,13 +764,13 @@ error). SQL reads do not check GTID consistency; run **Check with MySQL Shell
 cluster card's **Open** button, double-clicking, or pressing Enter or Space
 zooms into that cluster's **Topology**, **Members**, **Routers** and
 **Changes · the whole cluster** (for another cluster with a verified saved
-member in the active **Group connection**, routing **Cluster** to that member
-and showing `Using <server> from group <group>.` in the top bar; without a saved
+member in the active topology, routing **Cluster** to that member
+and showing `Using <server> from topology <topology>.` in the top bar; without a saved
 route, showing **Metadata only** with actions disabled and **Use
-`<connection>`** or **Edit group…**). **Zoom out** (`⌘↑` on macOS, `Ctrl+↑`
+`<connection>`** or **Edit topology…**). **Zoom out** (`⌘↑` on macOS, `Ctrl+↑`
 elsewhere) returns to the map on **Topology** with your scroll position and card
 selection preserved, and a fresh read after dissolution or removal leaves the
-zoom automatically. In a Group connection, ClusterSet reads follow a secondary
+zoom automatically. In a topology, ClusterSet reads follow a secondary
 to its primary through saved member connections (retaining the secondary's group
 state with missing facts explained if the primary cannot be read). Findings flag
 invalidated clusters, a missing primary cluster, or a stopped, reconnecting or
@@ -917,7 +917,7 @@ A member's inspector shows the changes it offers as buttons, and only these:
     or `secondaries`, Shell 8.1.0+). `tags` and `guideline` stay in MySQL Shell.
   - **Create replica cluster on `<connection>`…** (typed new cluster name,
     primary available and confirmed unfenced): picks a direct, non-**Read-only**
-    saved connection in the active group outside cluster metadata whose reported
+    saved connection in the active topology outside cluster metadata whose reported
     address (`report_host`/`report_port`) matches its saved endpoint, a new
     cluster name, and **Clone** or **Incremental** recovery. Review checks the
     direct spare (MySQL 8.0.27+, stopped GR, no metadata, GTID subset,
@@ -1001,7 +1001,7 @@ server, an active rule ProxySQL runs that sends to a hostgroup with no server;
 when what runs cannot be read the status is unknown, with the reason), then
 tiles and five tabs:
 
-- **Topology**: the connection group bar above a multi-tier routing diagram
+- **Topology**: the topology bar above a multi-tier routing diagram
   linking the connected ProxySQL Admin card (**This connection**) to any
   **Readyset cache & mirror tier** (with QueryPilot routing mode, cache count,
   upstream addresses and **Open Readyset**) and the **MySQL & MariaDB backend
@@ -1014,7 +1014,7 @@ tiles and five tabs:
   `ONLINE` in runtime, and configuration-only or unreported rows read **Not
   read**); selecting a backend card opens its inspector with its runtime, pool,
   configuration and changes, and cards matched by the backend to a saved
-  connection in the group offer **Use `<connection>`**.
+  connection in the topology offer **Use `<connection>`**.
 - **Servers**: each backend as ProxySQL runs it (runtime), with its hostgroup,
   its role in a Galera, Group Replication, replication or Aurora monitor's
   hostgroups, status (with the shared status dot), weight, connections in use and free, connection errors
@@ -1157,7 +1157,7 @@ which shows any replication error from the replicator's last error or a literal
 **Topology** (linking ProxySQL frontends, Readyset, and upstream MySQL or
 MariaDB servers, cluster peers and async replicas with **Open ProxySQL**,
 **Open Cluster** and **Open Replication** jumps, **Use `<connection>`** only for
-saved connections matched by the backend in the group, links that run only on
+saved connections matched by the backend in the topology, links that run only on
 reported `Running` or runtime `ONLINE` states, `Replication error` whenever a
 replicator error is reported, `Replication disabled · query fallback` when
 disabled, **Not read** for configuration-only ProxySQL rows, unknown active CDC

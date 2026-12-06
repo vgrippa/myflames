@@ -4,7 +4,7 @@
 
 The inventory, positions, commands and review bindings are built here, never
 accepted from a report supplied by the renderer. Sessions retain no password,
-expire after ten minutes and belong to one saved Group connection and consent
+expire after ten minutes and belong to one saved topology and consent
 snapshot. A failed SQL read is not evidence that mysqld stopped. Peer evidence
 is never saved as topology identity or used to select a database write route.
 
@@ -60,7 +60,7 @@ SSH_COLLECT_TIMEOUT = 300
 MAX_COMPONENT_MEMBERS = 16
 OPERATION = 'galera_host_command'
 ACCESS_OPERATION = 'galera_node_access'
-NO_GROUP = 'This saved connection is outside the current connection group.'
+NO_GROUP = 'This saved connection is outside the current topology.'
 NO_DB = ('No database connection: myflames cannot read this node\'s state, position or flow control, '
          'and cannot desync, resync or bootstrap it.')
 NO_SSH = ('No SSH connection: while this server is stopped, myflames cannot read its grastate.dat or '
@@ -197,7 +197,7 @@ def _guard(session, workspace):
     if (not _same_endpoint(active, session['active'])
             or active.get('group_generation') != session['generation']
             or _scope(members) != session['scope']):
-        raise ValueError('The recovery connection or group changed. Collect again; nothing was run.')
+        raise ValueError('The recovery connection or topology changed. Collect again; nothing was run.')
     return members
 
 
@@ -580,7 +580,7 @@ def _access(profile_id, name, workspace, record=None):
     if record is None and profile_id:
         record = _record(workspace, profile_id)
         if record is None and workspace.store.galera_node_get(profile_id) is not None:
-            limits.append('Link it again: this node access belongs to an earlier connection group or endpoint.')
+            limits.append('Link it again: this node access belongs to an earlier topology or endpoint.')
     if record:
         for key in ('ssh_connection_id', 'sftp_state_dir', 'sudo', 'revision'):
             result[key] = record[key]
@@ -1219,7 +1219,7 @@ def _collect(payload, workspace):
     if existing and (active['id'] != existing['active']['id'] or _scope(members) != existing['scope']
                      or dbops.identity_endpoint(dbops.connection_identity(connection)) !=
                      dbops.identity_endpoint(dbops.connection_identity(existing['connection']))):
-        raise ValueError('This recovery session belongs to another connection or group.')
+        raise ValueError('This recovery session belongs to another connection or topology.')
 
     def work():
         # The snapshot precedes single-flight: a change while queued refuses.
@@ -1253,7 +1253,7 @@ def _collect(payload, workspace):
 
 def _install_evidence(session, node, facts, workspace):
     if not node['profile_id']:
-        raise ValueError('Save a database connection in this group before recording its installation.')
+        raise ValueError('Save a database connection in this topology before recording its installation.')
     if not isinstance(facts, dict):
         raise ValueError('Enter the installation facts for this node.')
     record = _node_record(session, node, workspace)
