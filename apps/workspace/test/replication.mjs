@@ -43,6 +43,19 @@ function withReceiverGuard(report, enabled) {
   return next;
 }
 
+function reText(value) {
+  return new RegExp(String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+}
+
+function assertFailureInspector(textValue, failure) {
+  assert.match(textValue, reText(`Error${failure.errno} at ${failure.timestamp}`));
+  if (failure.worker_id !== null && failure.worker_id !== undefined) {
+    assert.match(textValue, reText(`Worker${failure.worker_id}`));
+  }
+  if (failure.reason) assert.match(textValue, reText(`Reason${failure.reason}`));
+  if (failure.table) assert.match(textValue, reText(`Table${failure.table}`));
+}
+
 // Retain the shared semantic/focus checks, then check the touch-visible feedback.
 async function assertPrivilege(page, selector, state, need) {
   await assertPrivilegeState(page, selector, state, need);
@@ -348,7 +361,7 @@ try {
   const inspector = await h.inspector();
   assert.match(inspector, /\(default\)Problem/);
   assert.match(inspector, /SQL threadNo/);
-  assert.match(inspector, /Error 1062 at 261015 16:11:00/);
+  assertFailureInspector(inspector, error.channels[0].failure);
   assert.match(inspector, /Tableshop\.t/);
   assert.match(inspector, /Failing GTID7256d98a-c8b1-11f1-be59-aa9276ea306a:13/);
   assert.match(inspector, /Heartbeat interval30 s/);
@@ -767,13 +780,17 @@ try {
   await waitRow("");
   await h.select(row(""));
   const behindInspector = await h.inspector();
-  assert.match(behindInspector, /SQL threadError 3030/);
-  assert.match(behindInspector, /Failed firstError 1062 \(worker 1\)/);
+  const behindFirstFailure = behind.channels[0].failure;
+  assertFailureInspector(behindInspector, behindFirstFailure);
+  assert.match(behindInspector, reText(`Status reports error 3030: worker ${behindFirstFailure.worker_id} failed first, and the 3030 worker only stopped behind it.`));
   assert.match(behindInspector, /Failing GTIDe5572236-c8c2-11f1-b861-9a23772a56c6:15/);
   await openSheet("Skip this transaction");
   assert.match(await text(`${sheet} .ops-commands code`), /SET GTID_NEXT = 'e5572236-c8c2-11f1-b861-9a23772a56c6:15'/);
   assert.doesNotMatch(await text(`${sheet} .ops-commands code`), /:16'/);
-  assert.match(await text(`${sheet} .inspector-fields`), /Error1062 on shop\.t/);
+  const behindPlanError = behind.channels[0].skip_plan.error;
+  const behindSheetFields = await text(`${sheet} .inspector-fields`);
+  assert.match(behindSheetFields, reText(`Error${behindPlanError.errno}: ${behindPlanError.reason} on ${behindPlanError.table}`));
+  assert.match(behindSheetFields, reText(`Worker${behindPlanError.worker_id}`));
   assert.match(await text(`${sheet} .ops-plan-note`), /3030/);
   await page.keyboard.press("Escape");
   await closedSheet();
@@ -991,6 +1008,199 @@ try {
   const addrText = await text(`${view} .upstream-tiers`);
   assert.match(addrText, /Matched by address/, "an address-only ProxySQL link is labelled as such");
   assert.doesNotMatch(addrText, /Verified/, "an address-only match never reads Verified");
+
+  // Multi-threaded worker failure (channel.failure and skip_plan.error): the
+  // inspector, Recovery table and skip review sheets show the worker's own
+  // reason, default database and failed statement instead of the coordinator summary.
+  const coordinatorSummary = "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '2eb40aff-d363-11ee-abc9-001e1e8f6574:148098871299' at master log mysql-bin.090021, end_log_pos 163086271. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.";
+  const workerStatement = "ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127";
+  const workerMessage = `Worker 1 failed executing transaction '2eb40aff-d363-11ee-abc9-001e1e8f6574:148098871299' at master log mysql-bin.090021, end_log_pos 163086271; Error 'Error in list of partitions to DROP' on query. Default database: 'nextbilling'. Query: '${workerStatement}'`;
+  const workerFailure = {
+    errno: 1507,
+    message: workerMessage,
+    timestamp: "2026-12-06 11:53:25",
+    worker_id: 1,
+    reason: "Error in list of partitions to DROP",
+    database: "nextbilling",
+    statement: workerStatement,
+    statement_cut: false,
+    table: null,
+    end_log_pos: 163086271,
+    status_message: coordinatorSummary,
+  };
+  const workerReport = structuredClone(error);
+  const workerChannel = workerReport.channels[0];
+  workerChannel.sql.error = { errno: 1507, message: coordinatorSummary, timestamp: "261206 11:53:25", table: null, end_log_pos: 163086271 };
+  workerChannel.failure = structuredClone(workerFailure);
+  workerChannel.skip_plan.error = {
+    errno: 1507,
+    message: workerMessage,
+    timestamp: "2026-12-06 11:53:25",
+    table: null,
+    end_log_pos: 163086271,
+    worker_id: 1,
+    reason: "Error in list of partitions to DROP",
+    database: "nextbilling",
+    statement: workerStatement,
+    statement_cut: false,
+  };
+  state.fallback = { status: 200, body: workerReport };
+  await h.refresh();
+  await tab("Recovery");
+  await page.waitForFunction((v) => [...document.querySelectorAll(v)].some((e) => e.offsetParent && e.querySelector('[data-row-key="channel:"] td[data-col=error] .error-text')), {}, view);
+  const [[recText, recTitle]] = await visible('[data-row-key="channel:"] td[data-col=error] .error-text');
+  assert.ok(recText.startsWith("Error 1507: Error in list of partitions to DROP"), recText);
+  assert.equal(recTitle, workerStatement, "Recovery error tooltip holds the failed statement");
+
+  await h.select(row(""));
+  const liveFact = (name) => page.evaluate((label) => {
+    const shown = [...document.querySelectorAll(".view-inspector")].find((e) => e.getClientRects().length > 0);
+    const value = [...(shown?.querySelectorAll(".inspector-fields > div") || [])]
+      .find((e) => e.querySelector("dt")?.textContent === label)?.querySelector("dd");
+    return value?.textContent ?? null;
+  }, name);
+  const liveInspectorState = () => page.evaluate(() => {
+    const shown = [...document.querySelectorAll(".view-inspector")].find((e) => e.getClientRects().length > 0);
+    const block = shown?.querySelector(".replication-failure-block");
+    const details = shown?.querySelector("details.replication-status-message");
+    return {
+      text: shown?.textContent || "",
+      label: block?.querySelector(".replication-failure-label")?.textContent || null,
+      pre: block?.querySelector("pre.ops-pre")?.textContent || null,
+      hint: block?.querySelector(".hint")?.textContent || null,
+      disclosureOpen: details ? details.open : null,
+      disclosureSummary: details?.querySelector("summary")?.textContent?.trim() || null,
+      disclosurePre: details?.querySelector("pre.ops-pre")?.textContent || null,
+    };
+  });
+  assert.equal(await liveFact("Error"), "1507 at 2026-12-06 11:53:25");
+  assert.equal(await liveFact("Worker"), "1");
+  assert.equal(await liveFact("Reason"), "Error in list of partitions to DROP");
+  assert.equal(await liveFact("Default database"), "nextbilling");
+  const inspectorState = await liveInspectorState();
+  assert.equal(inspectorState.label, "Failed statement");
+  assert.equal(inspectorState.pre, workerStatement);
+  assert.equal(inspectorState.hint, null, "uncut statement shows no cut hint");
+  assert.equal(inspectorState.disclosureOpen, false, "Status message disclosure starts closed");
+  assert.equal(inspectorState.disclosureSummary, "Status message");
+  assert.equal(inspectorState.disclosurePre, coordinatorSummary);
+
+  // Skip this transaction sheet shows the reason, worker and failed statement before the drift warning.
+  const sheetFacts = () => page.$$eval(`${sheet} .inspector-fields > div`, (rows) =>
+    Object.fromEntries(rows.map((e) => [e.querySelector("dt")?.textContent, e.querySelector("dd")?.textContent])),
+  );
+  await openSheet("Skip this transaction");
+  const oneFacts = await sheetFacts();
+  assert.equal(oneFacts.Error, "1507: Error in list of partitions to DROP");
+  assert.equal(oneFacts.Worker, "1");
+  assert.equal(oneFacts["Default database"], "nextbilling");
+  const oneBlock = await page.$eval(sheet, (d) => {
+    const block = d.querySelector(".replication-failure-block");
+    const drift = d.querySelector(".ops-drift");
+    return {
+      label: block?.querySelector(".replication-failure-label")?.textContent,
+      pre: block?.querySelector("pre.ops-pre")?.textContent,
+      inCommands: !!block?.closest(".ops-commands"),
+      beforeDrift: !!(block && drift && (block.compareDocumentPosition(drift) & Node.DOCUMENT_POSITION_FOLLOWING)),
+    };
+  });
+  assert.deepEqual(oneBlock, { label: "Failed statement", pre: workerStatement, inCommands: false, beforeDrift: true });
+  let declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
+  // Skip until stopped sheet uses the reason in the Error row and the current error checkbox.
+  await openSheet("Skip until stopped");
+  const loopFacts = await sheetFacts();
+  assert.equal(loopFacts.Error, "1507: Error in list of partitions to DROP");
+  assert.equal(loopFacts.Worker, "1");
+  assert.equal(await text(`${sheet} .replication-failure-block pre.ops-pre`), workerStatement);
+  assert.equal(await page.$eval(`${sheet} .ops-drift + .ops-receiver-guard`, (e) => !!e), true);
+  const loopBoxes = await page.$$eval(`${sheet} .ops-loop-options input[type=checkbox]`, (els) => els.map((e) => [e.closest("label").textContent, e.checked]));
+  assert.deepEqual(loopBoxes, [
+    ["1062 Duplicate key", false],
+    ["1032 Row not found", false],
+    ["1452 Foreign key child row", false],
+    ["1507 Error in list of partitions to DROP", false],
+  ]);
+  declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
+  // A statement cut at 1,024 bytes shows the hint and wraps without horizontal overflow at 720 px.
+  const cutStatement = `ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION ${"p20261127_".repeat(95)}`;
+  const cutReport = structuredClone(workerReport);
+  cutReport.channels[0].failure.statement = cutStatement;
+  cutReport.channels[0].failure.statement_cut = true;
+  cutReport.channels[0].skip_plan.error.statement = cutStatement;
+  cutReport.channels[0].skip_plan.error.statement_cut = true;
+  state.fallback = { status: 200, body: cutReport };
+  await h.refresh();
+  await waitRow("");
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
+    .some((e) => e.getClientRects().length > 0 && /The server cut this text at 1,024 bytes\./.test(e.querySelector(".replication-failure-block .hint")?.textContent || "")));
+  assert.equal((await liveInspectorState()).hint, "The server cut this text at 1,024 bytes.");
+  await openSheet("Skip this transaction");
+  assert.equal(await text(`${sheet} .replication-failure-block .hint`), "The server cut this text at 1,024 bytes.");
+  declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+  await page.setViewport({ width: 720, height: 800 });
+  await pause(150);
+  const narrowOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  assert.ok(narrowOverflow <= 0, `horizontal scroll of ${narrowOverflow}px at 720 px with long cut statement`);
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(150);
+
+  // Error 3030 with channel.failure: shows worker 1's failure, 3030 hint, full message (no statement) and closed status message.
+  const behindFailure = structuredClone(behind);
+  const behindCh = behindFailure.channels[0];
+  behindCh.failure = {
+    errno: 1062,
+    message: behindCh.worker.error.message,
+    timestamp: behindCh.worker.error.timestamp,
+    worker_id: 1,
+    reason: "Duplicate entry '30' for key 't.PRIMARY'",
+    database: null,
+    statement: null,
+    statement_cut: false,
+    table: "shop.t",
+    end_log_pos: 2793,
+    status_message: behindCh.sql.error.message,
+  };
+  behindCh.skip_plan.error = {
+    ...behindCh.skip_plan.error,
+    worker_id: 1,
+    reason: "Duplicate entry '30' for key 't.PRIMARY'",
+    database: null,
+    statement: null,
+    statement_cut: false,
+  };
+  state.fallback = { status: 200, body: behindFailure };
+  await h.refresh();
+  await waitRow("");
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
+    .some((e) => e.getClientRects().length > 0 && /worker 1 failed first/.test(e.textContent || "")));
+  assert.equal(await liveFact("Error"), `1062 at ${behindCh.worker.error.timestamp}`);
+  assert.equal(await liveFact("Worker"), "1");
+  assert.equal(await liveFact("Reason"), "Duplicate entry '30' for key 't.PRIMARY'");
+  assert.equal(await liveFact("Table"), "shop.t");
+  const behindState = await liveInspectorState();
+  assert.equal(behindState.label, null, "non-statement error has no Failed statement label in inspector");
+  assert.equal(behindState.pre, behindCh.worker.error.message);
+  assert.equal(behindState.disclosureOpen, false);
+  await openSheet("Skip this transaction");
+  const behindSheetFacts = await sheetFacts();
+  assert.equal(behindSheetFacts.Error, "1062: Duplicate entry '30' for key 't.PRIMARY' on shop.t");
+  assert.equal(behindSheetFacts.Worker, "1");
+  assert.equal(await text(`${sheet} .replication-failure-block pre.ops-pre`), behindCh.worker.error.message);
+  declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
 
   assert.deepEqual(h.errors, []);
   console.log("replication: ok");

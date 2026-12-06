@@ -16,6 +16,26 @@ export type MissingPrivileges = Partial<Record<OpsOperation, string>>;
  * text in message/error; they do not currently include this object. */
 export type OpsPolicy = { text?: string; title?: string; action?: string };
 export type ReplicationError = { errno: number; message: string | null; timestamp: string | null; table?: string | null; end_log_pos?: number | null };
+export type ReplicationFailure = {
+  errno: number;
+  message: string | null;
+  timestamp: string | null;
+  worker_id: number | null;
+  reason: string | null;
+  database: string | null;
+  statement: string | null;
+  statement_cut: boolean;
+  table: string | null;
+  end_log_pos: number | null;
+  status_message: string | null;
+};
+export type SkipPlanError = ReplicationError & {
+  worker_id?: number | null;
+  reason?: string | null;
+  database?: string | null;
+  statement?: string | null;
+  statement_cut?: boolean;
+};
 export type ReceiverGuard = {
   receiver_guard: "on" | "off";
   receiver_guard_reason: string | null;
@@ -39,7 +59,7 @@ export type SkipPlan = Partial<ReceiverGuard> & {
   channel: string; engine: string; server_version: string | null;
   available: boolean; message: string | null; method: string | null;
   statements: string[]; identity: SkipIdentity; skip: Facts;
-  error: ReplicationError; drift_warning: string; after: string[];
+  error: SkipPlanError; drift_warning: string; after: string[];
   privileges: string; notes: string[];
 };
 /** The source server's version and how myflames knows it (replication.attach_source_versions). */
@@ -59,7 +79,7 @@ export type ReplicationChannel = {
   lag_s: number | null; lag_notes: string[]; lag_signals: Facts;
   position: Facts; worker: Facts; agat: string | null; failing_gtid: string | null;
   relay?: Facts | null; source_version?: SourceVersion | null; status: "ok" | "watch" | "problem" | "unknown";
-  status_why: string[]; skip_plan?: SkipPlan;
+  status_why: string[]; failure?: ReplicationFailure | null; skip_plan?: SkipPlan;
 };
 export type ReplicationReport = Partial<ReceiverGuard> & {
   schema_version: "replication-1.0"; engine: string; server_version: string | null;

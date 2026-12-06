@@ -70,6 +70,33 @@ function time(iso: Json | undefined) {
   return Number.isFinite(at) ? new Date(at).toLocaleTimeString() : iso;
 }
 
+/** Read-only failed SQL statement or full server error message (never Commands,
+ * which is reserved for statements myflames runs). */
+function FailureText({ statement, message, cut, labelMessage = false }: {
+  statement?: string | null;
+  message?: string | null;
+  cut?: boolean;
+  labelMessage?: boolean;
+}) {
+  if (statement) {
+    return (
+      <div className="replication-failure-block">
+        <p className="replication-failure-label">Failed statement</p>
+        <pre className="ops-pre" tabIndex={0} aria-label="Failed statement">{statement}</pre>
+        {cut && <p className="hint">The server cut this text at 1,024 bytes.</p>}
+      </div>
+    );
+  }
+  if (!message) return null;
+  return (
+    <div className="replication-failure-block">
+      {labelMessage && <p className="replication-failure-label">Error message</p>}
+      <pre className="ops-pre" tabIndex={0} aria-label="Error message">{message}</pre>
+      {cut && <p className="hint">The server cut this text at 1,024 bytes.</p>}
+    </div>
+  );
+}
+
 /** One line per skip loop of the connection in use: what it skips, how many,
  * the last one, and Stop while it runs. Used in this view and in Server's
  * persistent status area. Stop cancels a loop the person already authorized,
@@ -443,11 +470,12 @@ export function ReplicationView({ connection, disabled, selection, report: bound
     replication_skip_loop: actionBlock("loop", chosen?.skip_plan),
   };
 
-  const hasError = !!chosen && (!!chosen.sql.error.errno || !!chosen.io.error.errno);
-  // Error 3030: a worker stopped because an earlier transaction failed; the
-  // failure to act on is the worker's that failed first.
-  const workerError = (chosen?.worker as { error?: { errno?: number; message?: string } } | undefined)?.error;
-  const firstFailure = chosen && chosen.sql.error.errno === 3030 && workerError?.errno && workerError.errno !== 3030 ? { errno: workerError.errno, message: workerError.message || "" } : null;
+  const channelFailure = chosen?.failure ?? null;
+  const hasError = !!chosen && (!!channelFailure || !!chosen.sql.error.errno || !!chosen.io.error.errno);
+  // Error 3030 (older reports without failure): a worker stopped because an
+  // earlier transaction failed; the failure to act on is the worker's that failed first.
+  const workerError = !channelFailure ? (chosen?.worker as { error?: { errno?: number; message?: string } } | undefined)?.error : undefined;
+  const firstFailure = chosen && !channelFailure && chosen.sql.error.errno === 3030 && workerError?.errno && workerError.errno !== 3030 ? { errno: workerError.errno, message: workerError.message || "" } : null;
   // Recovery belongs to a channel whose applier stopped (or has a failure to
   // skip, or a skip loop of its own): a healthy channel shows no skip actions.
   const recoverable = !!chosen && chosen.kind !== "group_replication" &&
@@ -490,15 +518,40 @@ export function ReplicationView({ connection, disabled, selection, report: bound
         {!chosen.judged && <p>Group Replication channels are listed without a verdict.</p>}
       </InspectorSection>
       {hasError && <InspectorSection title="Last error">
-        <Fields rows={[
-          !!chosen.sql.error.errno && ["SQL thread", `Error ${chosen.sql.error.errno}${chosen.sql.error.timestamp ? ` at ${chosen.sql.error.timestamp}` : ""}`],
-          !!chosen.io.error.errno && ["I/O thread", `Error ${chosen.io.error.errno}${chosen.io.error.timestamp ? ` at ${chosen.io.error.timestamp}` : ""}`],
-          !!chosen.sql.error.table && ["Table", chosen.sql.error.table],
-          firstFailure && ["Failed first", `Error ${firstFailure.errno} (worker ${String(chosen.worker.failing_worker_id ?? "?")})`],
-          !!chosen.failing_gtid && ["Failing GTID", formatGtidSet(chosen.failing_gtid)],
-        ]} />
-        <pre className="ops-pre">{chosen.sql.error.message || chosen.io.error.message}</pre>
-        {firstFailure && <pre className="ops-pre">{firstFailure.message}</pre>}
+        {channelFailure ? <>
+          <Fields rows={[
+            ["Error", `${channelFailure.errno}${channelFailure.timestamp ? ` at ${channelFailure.timestamp}` : ""}`],
+            channelFailure.worker_id !== null && channelFailure.worker_id !== undefined && ["Worker", String(channelFailure.worker_id)],
+            !!channelFailure.reason && ["Reason", channelFailure.reason],
+            !!channelFailure.database && ["Default database", channelFailure.database],
+            !!channelFailure.table && ["Table", channelFailure.table],
+            !!chosen.failing_gtid && ["Failing GTID", formatGtidSet(chosen.failing_gtid)],
+            !!chosen.io.error.errno && ["I/O thread", `Error ${chosen.io.error.errno}${chosen.io.error.timestamp ? ` at ${chosen.io.error.timestamp}` : ""}`],
+          ]} />
+          {chosen.sql.error.errno === 3030 && channelFailure.errno !== 3030 && (
+            <p className="hint">
+              {channelFailure.worker_id !== null && channelFailure.worker_id !== undefined
+                ? `Status reports error 3030: worker ${channelFailure.worker_id} failed first, and the 3030 worker only stopped behind it.`
+                : "Status reports error 3030: an earlier worker failed first, and the 3030 worker only stopped behind it."}
+            </p>
+          )}
+          <FailureText statement={channelFailure.statement} message={channelFailure.message || chosen.io.error.message} cut={channelFailure.statement_cut} />
+          {channelFailure.status_message && (
+            <Disclosure className="ops-raw replication-status-message" title="Status message">
+              <pre className="ops-pre" tabIndex={0}>{channelFailure.status_message}</pre>
+            </Disclosure>
+          )}
+        </> : <>
+          <Fields rows={[
+            !!chosen.sql.error.errno && ["SQL thread", `Error ${chosen.sql.error.errno}${chosen.sql.error.timestamp ? ` at ${chosen.sql.error.timestamp}` : ""}`],
+            !!chosen.io.error.errno && ["I/O thread", `Error ${chosen.io.error.errno}${chosen.io.error.timestamp ? ` at ${chosen.io.error.timestamp}` : ""}`],
+            !!chosen.sql.error.table && ["Table", chosen.sql.error.table],
+            firstFailure && ["Failed first", `Error ${firstFailure.errno} (worker ${String(chosen.worker.failing_worker_id ?? "?")})`],
+            !!chosen.failing_gtid && ["Failing GTID", formatGtidSet(chosen.failing_gtid)],
+          ]} />
+          <pre className="ops-pre">{chosen.sql.error.message || chosen.io.error.message}</pre>
+          {firstFailure && <pre className="ops-pre">{firstFailure.message}</pre>}
+        </>}
       </InspectorSection>}
       <InspectorSection title="Lag signals"><FactsList facts={chosen.lag_signals} />{chosen.lag_notes.map((s, i) => <p className="hint" key={i}>{s}</p>)}</InspectorSection>
       <InspectorSection title="GTID and positions">
@@ -550,7 +603,16 @@ export function ReplicationView({ connection, disabled, selection, report: bound
   const recoveryColumns: Column<ReplicationChannel>[] = [
     { key: "name", label: engine === "mariadb" ? "Connection" : "Channel", primary: true, flex: true, sort: (r) => r.name, render: (r) => channelCell(r.name) },
     { key: "status", label: "Status", sort: (r) => r.status, render: (r) => <StatusPill tone={r.judged ? r.status : "unknown"} label={r.judged ? undefined : "Not judged"} /> },
-    { key: "error", label: "Last error", flex: true, sort: (r) => r.sql.error.errno || r.io.error.errno, render: (r) => {
+    { key: "error", label: "Last error", flex: true, sort: (r) => r.failure?.errno || r.sql.error.errno || r.io.error.errno, render: (r) => {
+        if (r.failure) {
+          const detail = r.failure.reason || r.failure.message || "";
+          const short = detail.length > 55 ? `${detail.slice(0, 55)}…` : detail;
+          return (
+            <span className="error-text" title={r.failure.statement || r.failure.message || undefined}>
+              Error {r.failure.errno}{short ? `: ${short}` : ""}
+            </span>
+          );
+        }
         const err = r.sql.error.errno ? r.sql.error : r.io.error;
         return err.errno ? <span className="error-text" title={err.message || undefined}>Error {err.errno}{err.table ? ` on ${err.table}` : ""}: {err.message ? (err.message.length > 55 ? err.message.slice(0, 55) + "…" : err.message) : ""}</span> : "No errors reported";
       }
@@ -760,9 +822,12 @@ export function ReplicationView({ connection, disabled, selection, report: bound
         ["Connection", c.label],
         ["Server", engineName(c.plan.engine, c.plan.server_version)],
         ["Failing transaction", <code className="ops-wrap">{c.plan.identity.gtid || factText(c.plan.identity.position)}</code>],
-        ["Error", `${c.plan.error.errno}${c.plan.error.table ? ` on ${c.plan.error.table}` : ""}`],
+        ["Error", `${c.plan.error.errno}${c.plan.error.reason ? `: ${c.plan.error.reason}` : ""}${c.plan.error.table ? ` on ${c.plan.error.table}` : ""}`],
+        c.plan.error.worker_id !== null && c.plan.error.worker_id !== undefined && ["Worker", String(c.plan.error.worker_id)],
+        !!c.plan.error.database && ["Default database", c.plan.error.database],
         ["Privileges", c.plan.privileges],
       ]} />
+      <FailureText statement={c.plan.error.statement} message={c.plan.error.message} cut={c.plan.error.statement_cut} labelMessage />
       <p className="ops-drift">{c.plan.drift_warning}</p>
       {c.kind === "loop" && c.plan.receiver_guard && <p className="hint ops-receiver-guard" title={c.plan.receiver_guard_reason || undefined}>
         {c.plan.receiver_guard === "on" ? "Stops if a receiver reconnects." : <>
@@ -775,7 +840,7 @@ export function ReplicationView({ connection, disabled, selection, report: bound
       {c.plan.notes.map((note, i) => <p className="hint ops-plan-note" key={i}>{note}</p>)}
       <Commands label="Exact skip statements" text={c.plan.statements.map((s) => SKIP_TAG + s).join(";\n") + ";"} />
       {c.kind === "loop" && <fieldset className="ops-loop-options" disabled={busy}><legend>Skip only these errors</legend>
-        {errorCodes.map((code) => <Checkbox key={code} checked={c.options.codes.includes(code)} onChange={(checked) => setConfirmation({ ...c, options: { ...c.options, codes: checked ? [...c.options.codes, code] : c.options.codes.filter((v) => v !== code) } })}>{code} {COMMON_ERRORS.find(([n]) => n === code)?.[1] || "The error now"}</Checkbox>)}
+        {errorCodes.map((code) => <Checkbox key={code} checked={c.options.codes.includes(code)} onChange={(checked) => setConfirmation({ ...c, options: { ...c.options, codes: checked ? [...c.options.codes, code] : c.options.codes.filter((v) => v !== code) } })}>{code} {COMMON_ERRORS.find(([n]) => n === code)?.[1] || (code === c.plan.error.errno && c.plan.error.reason) || "The error now"}</Checkbox>)}
         <label>Stop after this many skips<NumberField value={c.options.max_skips} min={1} max={1000} onChange={(v) => setConfirmation({ ...c, options: { ...c.options, max_skips: +v } })} /></label>
         <label>Stop after this many minutes<NumberField value={c.options.max_minutes} min={1} max={1440} onChange={(v) => setConfirmation({ ...c, options: { ...c.options, max_minutes: +v } })} /></label>
         <p className="hint">The statements above skip the failure there now. Each later failure is planned again, checked, skipped and recorded on its own. It stops at the first other error, at either limit, or when you press Stop, and never resumes after myflames restarts.</p>

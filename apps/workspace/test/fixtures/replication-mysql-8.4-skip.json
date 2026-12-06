@@ -12,12 +12,17 @@
   "START REPLICA SQL_THREAD FOR CHANNEL ''"
  ],
  "status": "skipped",
- "message": "Skipped transaction 7256d98a-c8b1-11f1-be59-aa9276ea306a:13 on channel '' (error 1062: Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.). The applier is running, 0 s behind. The skipped transaction is missing on this replica now; verify the affected tables.",
+ "message": "Skipped transaction 7256d98a-c8b1-11f1-be59-aa9276ea306a:13 on channel '' (error 1062: Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256). The applier is running, 0 s behind. The skipped transaction is missing on this replica now; verify the affected tables.",
  "verified": [
+  "the server identity",
   "the skip method",
   "the error number",
   "the error message",
   "the error time",
+  "the worker error number",
+  "the worker error message",
+  "the worker error time",
+  "the worker error table",
   "the failing GTID",
   "the relay log file",
   "the relay log position",
@@ -25,7 +30,8 @@
   "the applied source position",
   "the source host",
   "the source port",
-  "the source UUID"
+  "the source UUID",
+  "the source server ID"
  ],
  "target": {
   "channel": "",
@@ -43,7 +49,17 @@
   "source": {
    "host": "mf-repl-g-src",
    "port": 3306,
-   "uuid": "7256d98a-c8b1-11f1-be59-aa9276ea306a"
+   "uuid": "7256d98a-c8b1-11f1-be59-aa9276ea306a",
+   "server_id": 1
+  },
+  "server_identity": {
+   "server_uuid": "11111111-2222-3333-4444-555555555555"
+  },
+  "worker_error": {
+   "errno": 1062,
+   "message": "Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256",
+   "timestamp": "2026-10-15 16:11:00.531859",
+   "table": "shop.t"
   }
  },
  "plan": {
@@ -63,6 +79,9 @@
   "identity": {
    "channel": "",
    "method": "empty_gtid_transaction",
+   "server_identity": {
+    "server_uuid": "11111111-2222-3333-4444-555555555555"
+   },
    "last_sql_errno": 1062,
    "last_sql_error": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
    "last_sql_error_timestamp": "261015 16:11:00",
@@ -76,7 +95,14 @@
    "source": {
     "host": "mf-repl-g-src",
     "port": 3306,
-    "uuid": "7256d98a-c8b1-11f1-be59-aa9276ea306a"
+    "uuid": "7256d98a-c8b1-11f1-be59-aa9276ea306a",
+    "server_id": 1
+   },
+   "worker_error": {
+    "errno": 1062,
+    "message": "Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256",
+    "timestamp": "2026-10-15 16:11:00.531859",
+    "table": "shop.t"
    }
   },
   "skip": {
@@ -93,8 +119,15 @@
   },
   "error": {
    "errno": 1062,
-   "message": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
-   "timestamp": "261015 16:11:00"
+   "message": "Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256",
+   "timestamp": "2026-10-15 16:11:00.531859",
+   "reason": "Duplicate entry '20' for key 't.PRIMARY'",
+   "database": null,
+   "statement": null,
+   "statement_cut": false,
+   "table": "shop.t",
+   "end_log_pos": 2256,
+   "worker_id": 1
   },
   "drift_warning": "A skipped transaction is missing on the replica. Rows it touched now differ from the source, and later transactions on those rows may fail or change different data silently.",
   "after": [
@@ -104,7 +137,11 @@
   ],
   "privileges": "SET GTID_NEXT needs SUPER, SYSTEM_VARIABLES_ADMIN, SESSION_VARIABLES_ADMIN or REPLICATION_APPLIER; START REPLICA needs REPLICATION_SLAVE_ADMIN or SUPER.",
   "notes": [
+   "The status shows the coordinator's summary; the error above is worker 1's own, from performance_schema.replication_applier_status_by_worker.",
    "The empty transaction takes the failing transaction's GTID, so the applier treats it as already applied and continues with the next one."
+  ],
+  "session_guard": [
+   "SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE @@global.server_uuid <> '11111111-2222-3333-4444-555555555555');"
   ]
  },
  "after": {
@@ -118,8 +155,34 @@
   "exec_file": "binlog.000003",
   "exec_pos": 2287,
   "skip_counter": 0,
+  "global_skip_counter": 0,
   "failing_gtid": null,
   "passed": true,
   "gtid_executed_has_skipped": true
- }
+ },
+ "session_guard": [
+  "SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE @@global.server_uuid <> '11111111-2222-3333-4444-555555555555');"
+ ],
+ "privilege_check": {
+  "state": "unknown",
+  "allowed": null,
+  "available": true,
+  "missing": [
+   "REPLICATION_APPLIER and REPLICATION_SLAVE_ADMIN",
+   "SESSION_VARIABLES_ADMIN and REPLICATION_SLAVE_ADMIN",
+   "SYSTEM_VARIABLES_ADMIN and REPLICATION_SLAVE_ADMIN",
+   "SUPER and REPLICATION_SLAVE_ADMIN",
+   "REPLICATION_APPLIER and SUPER",
+   "SESSION_VARIABLES_ADMIN and SUPER",
+   "SYSTEM_VARIABLES_ADMIN and SUPER",
+   "SUPER"
+  ],
+  "need": "REPLICATION_APPLIER and REPLICATION_SLAVE_ADMIN or SESSION_VARIABLES_ADMIN and REPLICATION_SLAVE_ADMIN or SYSTEM_VARIABLES_ADMIN and REPLICATION_SLAVE_ADMIN or SUPER and REPLICATION_SLAVE_ADMIN or REPLICATION_APPLIER and SUPER or SESSION_VARIABLES_ADMIN and SUPER or SYSTEM_VARIABLES_ADMIN and SUPER or SUPER",
+  "reason": "Not verified: SHOW GRANTS cannot tell; the server decides.",
+  "via": "",
+  "note": "",
+  "grant_sql": null,
+  "grey_out": false
+ },
+ "sent": true
 }

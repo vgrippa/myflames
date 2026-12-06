@@ -1,8 +1,10 @@
 {
  "schema_version": "replication-1.0",
  "engine": "mysql",
+ "flavor": "mysql",
+ "server_product": "MySQL",
  "server_version": "8.4.11",
- "captured_at": "2026-10-15T18:16:14.819697+00:00",
+ "captured_at": "2026-12-06T17:32:58.677616+00:00",
  "uptime_s": 537,
  "available": true,
  "message": null,
@@ -16,8 +18,12 @@
   "read_only": "OFF",
   "super_read_only": "OFF",
   "parallel_workers": 4,
-  "preserve_commit_order": "ON"
+  "preserve_commit_order": "ON",
+  "server_identity": {
+   "server_uuid": "11111111-2222-3333-4444-555555555555"
+  }
  },
+ "global_skip_counter": 0,
  "channels": [
   {
    "name": "",
@@ -84,6 +90,22 @@
      "message": "Worker 1 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:15' at source log binlog.000003, end_log_pos 2793; Could not execute Write_rows event on table shop.t; Duplicate entry '30' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2793",
      "timestamp": "2026-10-15 18:12:30.263426"
     },
+    "failed": [
+     {
+      "worker_id": 1,
+      "errno": 1062,
+      "message": "Worker 1 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:15' at source log binlog.000003, end_log_pos 2793; Could not execute Write_rows event on table shop.t; Duplicate entry '30' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2793",
+      "timestamp": "2026-10-15 18:12:30.263426",
+      "applying_transaction": "e5572236-c8c2-11f1-b861-9a23772a56c6:15"
+     },
+     {
+      "worker_id": 2,
+      "errno": 3030,
+      "message": "Worker 2 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:16' at source log binlog.000003, end_log_pos 3075; Could not execute Write_rows event on table shop.t; Replica worker has stopped after at least one previous worker encountered an error when replica-preserve-commit-order was enabled. To preserve commit order, the last transaction executed by this thread has not been committed. When restarting the replica after fixing any failed threads, you should fix this worker as well., Error_code: 3030; the event's source log binlog.000003, end_log_pos 3075",
+      "timestamp": "2026-10-15 18:12:30.264484",
+      "applying_transaction": "e5572236-c8c2-11f1-b861-9a23772a56c6:16"
+     }
+    ],
     "failing_worker_id": 1,
     "failing_applying_transaction": "e5572236-c8c2-11f1-b861-9a23772a56c6:15",
     "applying_transactions": [
@@ -112,13 +134,27 @@
      "shop.t"
     ]
    },
+   "source_version": null,
    "status": "problem",
    "status_why": [
-    "The applier (SQL thread) stopped with error 3030: Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 2 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:16' at source log binlog.000003, end_log_pos 3075. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any."
+    "The applier (SQL thread) stopped with error 1062 (worker 1): Duplicate entry '30' for key 't.PRIMARY'"
    ],
    "receiver": {
     "service_state": "ON",
     "last_queued_transaction": "e5572236-c8c2-11f1-b861-9a23772a56c6:16"
+   },
+   "failure": {
+    "errno": 1062,
+    "message": "Worker 1 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:15' at source log binlog.000003, end_log_pos 2793; Could not execute Write_rows event on table shop.t; Duplicate entry '30' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2793",
+    "timestamp": "2026-10-15 18:12:30.263426",
+    "reason": "Duplicate entry '30' for key 't.PRIMARY'",
+    "database": null,
+    "statement": null,
+    "statement_cut": false,
+    "table": "shop.t",
+    "end_log_pos": 2793,
+    "worker_id": 1,
+    "status_message": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 2 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:16' at source log binlog.000003, end_log_pos 3075. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any."
    },
    "skip_plan": {
     "channel": "",
@@ -137,6 +173,9 @@
     "identity": {
      "channel": "",
      "method": "empty_gtid_transaction",
+     "server_identity": {
+      "server_uuid": "11111111-2222-3333-4444-555555555555"
+     },
      "last_sql_errno": 3030,
      "last_sql_error": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 2 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:16' at source log binlog.000003, end_log_pos 3075. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
      "last_sql_error_timestamp": "261015 18:12:30",
@@ -150,7 +189,14 @@
      "source": {
       "host": "mf-ops-src",
       "port": 3306,
-      "uuid": "e5572236-c8c2-11f1-b861-9a23772a56c6"
+      "uuid": "e5572236-c8c2-11f1-b861-9a23772a56c6",
+      "server_id": 1
+     },
+     "worker_error": {
+      "errno": 1062,
+      "message": "Worker 1 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:15' at source log binlog.000003, end_log_pos 2793; Could not execute Write_rows event on table shop.t; Duplicate entry '30' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2793",
+      "timestamp": "2026-10-15 18:12:30.263426",
+      "table": "shop.t"
      }
     },
     "skip": {
@@ -169,8 +215,13 @@
      "errno": 1062,
      "message": "Worker 1 failed executing transaction 'e5572236-c8c2-11f1-b861-9a23772a56c6:15' at source log binlog.000003, end_log_pos 2793; Could not execute Write_rows event on table shop.t; Duplicate entry '30' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2793",
      "timestamp": "2026-10-15 18:12:30.263426",
+     "reason": "Duplicate entry '30' for key 't.PRIMARY'",
+     "database": null,
+     "statement": null,
+     "statement_cut": false,
      "table": "shop.t",
-     "end_log_pos": 2793
+     "end_log_pos": 2793,
+     "worker_id": 1
     },
     "drift_warning": "A skipped transaction is missing on the replica. Rows it touched now differ from the source, and later transactions on those rows may fail or change different data silently.",
     "after": [
@@ -182,15 +233,21 @@
     "notes": [
      "The status reports error 3030: a worker stopped because an earlier transaction failed, and rolled its own transaction back. myflames skips the earlier one (error 1062), never the one that stopped.",
      "The empty transaction takes the failing transaction's GTID, so the applier treats it as already applied and continues with the next one."
+    ],
+    "session_guard": [
+     "SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE @@global.server_uuid <> '11111111-2222-3333-4444-555555555555');"
     ]
    }
   }
  ],
+ "group_replication_channels": [],
+ "cluster_hint": null,
  "capabilities": {
   "status": true,
   "performance_schema": true,
   "worker_timestamps": true,
-  "agat": true
+  "agat": true,
+  "source_version": false
  },
  "notes": [
   "Seconds_Behind_Source compares the original timestamp of the event being applied with the replica's clock, adjusted by the clock difference measured when the receiver connected. A clock change on either server after that skews it, and one long transaction shows as a jump, so it is never the only lag signal."
@@ -204,5 +261,12 @@
   "unknown": 0,
   "failed": 1,
   "lag_max_s": null
+ },
+ "connection_group": {
+  "name": "",
+  "read": [],
+  "suggestions": [],
+  "join": [],
+  "suggested_name": "mf-ops-src replication"
  }
 }

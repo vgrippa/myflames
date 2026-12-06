@@ -1,8 +1,10 @@
 {
  "schema_version": "replication-1.0",
  "engine": "mysql",
+ "flavor": "mysql",
+ "server_product": "MySQL",
  "server_version": "9.7.2",
- "captured_at": "2026-10-20T18:49:30.512721+00:00",
+ "captured_at": "2026-12-06T17:32:58.965501+00:00",
  "uptime_s": 103,
  "available": true,
  "message": null,
@@ -16,7 +18,10 @@
   "read_only": "OFF",
   "super_read_only": "OFF",
   "parallel_workers": 4,
-  "preserve_commit_order": "ON"
+  "preserve_commit_order": "ON",
+  "server_identity": {
+   "server_uuid": "11111111-2222-3333-4444-555555555555"
+  }
  },
  "global_skip_counter": 0,
  "channels": [
@@ -85,6 +90,7 @@
      "message": null,
      "timestamp": null
     },
+    "failed": [],
     "failing_worker_id": null,
     "failing_applying_transaction": null,
     "applying_transactions": [],
@@ -98,6 +104,8 @@
     "version": "9.7.2",
     "version_comment": "MySQL Community Server - GPL",
     "engine": "mysql",
+    "flavor": "mysql",
+    "product": "MySQL",
     "provenance": "saved_connection",
     "label": "from the saved connection Source 9.7",
     "profile_id": "p-mysql",
@@ -116,9 +124,12 @@
    "receiver": {
     "service_state": "ON",
     "last_queued_transaction": "716fd176-cc91-11f1-bb1e-ba63c647dbde:11"
-   }
+   },
+   "failure": null
   }
  ],
+ "group_replication_channels": [],
+ "cluster_hint": null,
  "capabilities": {
   "status": true,
   "performance_schema": true,
@@ -138,5 +149,20 @@
   "unknown": 0,
   "failed": 0,
   "lag_max_s": 0
+ },
+ "connection_group": {
+  "name": "source-tests",
+  "read": [
+   {
+    "id": "p-mysql",
+    "name": "Source 9.7",
+    "type": "production",
+    "outcome": "read",
+    "message": ""
+   }
+  ],
+  "suggestions": [],
+  "join": [],
+  "suggested_name": "127.0.0.1 replication"
  }
 }
