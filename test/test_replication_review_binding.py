@@ -493,10 +493,12 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
             # retaining the coordinator's original error number/text/time.
             row['sql']['error']['table'] = 'shop.other_table'
         else:
-            row['worker']['error'][field] = {
+            value = {
                 'errno': 1032, 'message': 'Different underlying worker failure',
                 'timestamp': '2026-11-27 12:00:00.000001',
             }[field]
+            row['worker']['error'][field] = value
+            row['worker']['failed'][0][field] = value
         return changed
 
     def test_3030_review_requires_and_binds_every_displayed_worker_field(self):
@@ -606,6 +608,99 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
                     conn.run_write.assert_not_called()
                     ui._review_tokens(self.workspace).check(body['review_token'], rp.OPERATION_SKIP,
                         ui._review_identity(self.connection, self.workspace), ui._replication_review_details(body))
+
+    @staticmethod
+    def summary_reports():
+        original, _ = fixtures.status('mysql-8.4-on-permissive-error')
+        def edit(sql, text, n):
+            return text.replace("Duplicate entry '31'", "Duplicate entry '32'") \
+                if 'replication_applier_status_by_worker' in sql else text
+        changed, _ = fixtures.status('mysql-8.4-on-permissive-error', edit=edit)
+        return original, changed
+
+    def test_summary_worker_identity_validation_keeps_and_checks_all_fields(self):
+        original, _changed = self.summary_reports()
+        identity = rp.plan_skip(original, '')['identity']
+        self.assertEqual(rp.check_expect(identity), identity)
+        for field in ('errno', 'message', 'timestamp', 'table'):
+            with self.subTest(missing=field):
+                incomplete = copy.deepcopy(identity)
+                del incomplete['worker_error'][field]
+                with self.assertRaisesRegex(ValueError, 'complete identity'):
+                    rp.check_expect(incomplete)
+        for field, value in (('errno', True), ('errno', 0), ('errno', -1), ('errno', 3030),
+                             ('message', {}), ('timestamp', 1), ('table', [])):
+            with self.subTest(malformed=field, value=value):
+                malformed = copy.deepcopy(identity)
+                malformed['worker_error'][field] = value
+                with self.assertRaisesRegex(ValueError, 'complete identity'):
+                    rp.check_expect(malformed)
+
+    def test_summary_worker_changes_refuse_at_every_loop_read(self):
+        original, changed = self.summary_reports()
+        self.assertEqual(original['channels'][0]['sql']['error'], changed['channels'][0]['sql']['error'])
+        grants = privileges.parse_grants(['GRANT ALL PRIVILEGES ON *.* TO `operator`@`%`'],
+                                         engine='mysql', version=original['server_version'])
+        phases = ('preflight', 'prepare', 'first_iteration', 'skip_recheck', 'final_recheck')
+        for before, phase in enumerate(phases):
+            with self.subTest(phase=phase):
+                self.reset_workspace()
+                _report, body = self.reviewed(original)
+                conn = fixtures.TestReviewGateSurfaces.connection()
+                with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
+                        mock.patch.object(rp, 'read_status', side_effect=[original] * before + [changed]), \
+                        mock.patch.object(privileges, 'read_privileges', return_value=grants), \
+                        mock.patch.object(rp.threading, 'Thread') as thread:
+                    self.synchronous_worker(thread)
+                    if phase == 'preflight':
+                        with self.assertRaisesRegex(ValueError, 'worker error message'):
+                            ui.api_response(START, body, self.workspace)
+                    else:
+                        answer = ui.api_response(START, body, self.workspace)
+                        self.assertEqual(answer['skips_done'], 0)
+                        self.assertIn('worker error message', answer['message'])
+                conn.run_write.assert_not_called()
+                conn.run.assert_not_called()
+                if before < 2:
+                    self.check_token(body)
+                else:
+                    self.assert_spent(body)
+
+    def test_summary_worker_single_skip_token_and_presend_reads_bind_cause(self):
+        original, changed = self.summary_reports()
+        grants = privileges.parse_grants(['GRANT ALL PRIVILEGES ON *.* TO `operator`@`%`'],
+                                         engine='mysql', version=original['server_version'])
+        for before in (0, 1):
+            with self.subTest(before=before):
+                self.reset_workspace()
+                plan = rp.plan_skip(original, '')
+                body = {'connection': self.connection, 'channel': '', 'expect': plan['identity'],
+                        'statements': plan['statements'], 'confirmed': True}
+                conn = fixtures.TestReviewGateSurfaces.connection()
+                with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
+                        mock.patch.object(rp, 'read_status', return_value=original):
+                    body.update(ui.api_response('/api/live/replication/skip/review', body, self.workspace))
+                for remove in (False, True):
+                    substituted = copy.deepcopy(body)
+                    if remove:
+                        del substituted['expect']['worker_error']
+                    else:
+                        substituted['expect'] = rp.plan_skip(changed, '')['identity']
+                    with mock.patch('myflames.connector.MySQLConnection') as connect, \
+                            mock.patch.object(ui, '_with_saved_password') as password:
+                        with self.assertRaisesRegex(ValueError, 'expired, changed or was already used'):
+                            ui.api_response('/api/live/replication/skip', substituted, self.workspace)
+                    connect.assert_not_called()
+                    password.assert_not_called()
+                with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
+                        mock.patch.object(rp, 'read_status', side_effect=[original] * before + [changed]), \
+                        mock.patch.object(privileges, 'read_privileges', return_value=grants):
+                    answer = ui.api_response('/api/live/replication/skip', body, self.workspace)
+                self.assertEqual(answer['status'], 'refused')
+                self.assertIn('worker error message', answer['message'])
+                conn.run_write.assert_not_called()
+                ui._review_tokens(self.workspace).check(body['review_token'], rp.OPERATION_SKIP,
+                    ui._review_identity(self.connection, self.workspace), ui._replication_review_details(body))
 
     def test_worker_launch_failure_keeps_same_review_and_expiry_then_retry_consumes_once(self):
         for failure in ('constructor', 'start'):
@@ -724,4 +819,77 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
         for client in clients:
             client.run_write.assert_not_called()
             client.run.assert_not_called()
+
+    def test_single_threaded_review_and_skip_send_applying_gtid_not_statement_text(self):
+        src = fixtures.TestServerWrittenTransactionFields.SRC84
+        true_gtid, evil_gtid = src + ':13', src + ':999'
+        text = ("Error 'Table 'ignored_db.t1' doesn't exist' on query. Default database: 'shop'. "
+                "Query: 'CREATE TABLE shop.t2 LIKE ignored_db.t1 /* failed executing transaction '%s' */'" % evil_gtid)
+        report, _ = fixtures.status('mysql-8.4-gtid-error',
+                                    edit=fixtures.TestServerWrittenTransactionFields.sts84_edit(text, errno='1146'))
+        plan = rp.plan_skip(report, '')
+        self.assertTrue(plan['available'], plan['message'])
+        self.assertEqual(plan['identity']['gtid'], true_gtid)
+        self.assertEqual(plan['statements'][0], "SET GTID_NEXT = '%s'" % true_gtid)
+        body = {'connection': dict(self.connection, password='hunter2-not-real'), 'channel': '',
+                'expect': copy.deepcopy(plan['identity']), 'statements': list(plan['statements']), 'confirmed': True}
+        grants = privileges.parse_grants(['GRANT ALL PRIVILEGES ON *.* TO `operator`@`%`'],
+                                         engine='mysql', version='8.4.11')
+        conn = fixtures.TestReviewGateSurfaces.connection()
+        with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
+                mock.patch.object(rp, 'read_status', side_effect=[copy.deepcopy(report)]), \
+                mock.patch.object(privileges, 'read_privileges', return_value=grants), \
+                mock.patch.object(rp, 'read_receiver_identity', return_value=((1, 'version-check', 1),)):
+            review = ui.api_response('/api/live/replication/skip/review', body, self.workspace)
+        self.assertIn('review_token', review)
+        body['review_token'] = review['review_token']
+        conn = fixtures.TestReviewGateSurfaces.connection()
+        with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
+                mock.patch.object(rp, 'read_status', side_effect=[copy.deepcopy(report) for _ in range(3)]), \
+                mock.patch.object(privileges, 'read_privileges', return_value=grants), \
+                mock.patch.object(rp, 'read_receiver_identity', return_value=((1, 'version-check', 1),)):
+            answer = ui.api_response('/api/live/replication/skip', body, self.workspace)
+        self.assertEqual(answer['status'], 'skipped')
+        self.assertIn('the failing GTID', answer['verified'])
+        script = conn.run_write.call_args_list[0].args[0]
+        self.assertIn("SET GTID_NEXT = '%s'" % true_gtid, script)
+        self.assertNotIn(evil_gtid, script)
+
+    def test_conflicting_transaction_evidence_refuses_skip_and_loop_review(self):
+        original, _ = fixtures.status('mysql-8.4-gtid-error')
+        plan = rp.plan_skip(original, '')
+        src = fixtures.TestServerWrittenTransactionFields.SRC84
+        worker_conflict, _ = fixtures.status(
+            'mysql-8.4-gtid-error',
+            edit=lambda sql, out, n: out.replace('\t%s:13\t2026-10-15 16:11:00.529635' % src,
+                                                 '\t%s:14\t2026-10-15 16:11:00.529635' % src)
+            if isinstance(out, str) and 'replication_applier_status_by_worker' in sql else out)
+        text = ("Error 'Table 'ignored_db.t1' doesn't exist' on query. Default database: 'shop'. "
+                "Query: 'CREATE TABLE shop.t2 LIKE ignored_db.t1'")
+        sts_conflict, _ = fixtures.status(
+            'mysql-8.4-gtid-error',
+            edit=fixtures.TestServerWrittenTransactionFields.sts84_edit(text, errno='1146', relay_gtid=src + ':14'))
+        for label, bad_report in (('worker_conflict', worker_conflict), ('applier_relay_conflict', sts_conflict)):
+            for loop in (False, True):
+                with self.subTest(case=label, loop=loop):
+                    self.reset_workspace()
+                    body = {'connection': dict(self.connection), 'channel': '',
+                            'statements': list(plan['statements']), 'confirmed': True}
+                    if loop:
+                        body.update(expect={'engine': original['engine'],
+                                            'server_identity': plan['identity']['server_identity']},
+                                    first_failure=copy.deepcopy(plan['identity']),
+                                    codes=[1062, 1146], max_skips=2, max_minutes=10, poll_s=2,
+                                    receiver_guard='off')
+                        path = REVIEW
+                    else:
+                        body['expect'] = copy.deepcopy(plan['identity'])
+                        path = '/api/live/replication/skip/review'
+                    conn = fixtures.TestReviewGateSurfaces.connection()
+                    with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
+                            mock.patch.object(rp, 'read_status', return_value=copy.deepcopy(bad_report)):
+                        with self.assertRaisesRegex(ValueError, 'APPLYING_TRANSACTION'):
+                            ui.api_response(path, body, self.workspace)
+                    self.assertEqual(dict(ui._review_tokens(self.workspace).entries), {})
+                    conn.run_write.assert_not_called()
 

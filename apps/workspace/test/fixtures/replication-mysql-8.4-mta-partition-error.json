@@ -1,0 +1,257 @@
+{
+ "schema_version": "replication-1.0",
+ "engine": "mysql",
+ "flavor": "mysql",
+ "server_product": "MySQL",
+ "server_version": "8.4.11",
+ "captured_at": "2026-12-06T17:32:58.697831+00:00",
+ "uptime_s": 321,
+ "available": true,
+ "message": null,
+ "replica": true,
+ "statement": "SHOW REPLICA STATUS",
+ "gtid": {
+  "mode": "ON",
+  "enforce_consistency": "ON"
+ },
+ "settings": {
+  "read_only": "OFF",
+  "super_read_only": "OFF",
+  "parallel_workers": 4,
+  "preserve_commit_order": "ON",
+  "server_identity": {
+   "server_uuid": "345ea3ce-f188-11f1-a64d-2e9575626aa7"
+  }
+ },
+ "global_skip_counter": 0,
+ "channels": [
+  {
+   "name": "",
+   "kind": "replication",
+   "judged": true,
+   "source": {
+    "host": "mf-rw84-src",
+    "port": 3306,
+    "uuid": "345676df-f188-11f1-b6a2-5a21751c3f24",
+    "server_id": 1
+   },
+   "io": {
+    "running": "Yes",
+    "state": "Waiting for source to send event",
+    "error": {
+     "errno": 0,
+     "message": null,
+     "timestamp": null
+    }
+   },
+   "sql": {
+    "running": "No",
+    "state": null,
+    "error": {
+     "errno": 1507,
+     "message": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
+     "timestamp": "261206 15:18:29",
+     "table": null,
+     "end_log_pos": 2071
+    },
+    "delay_s": 0,
+    "remaining_delay_s": null
+   },
+   "lag_s": null,
+   "lag_notes": [
+    "Seconds_Behind_Source is NULL because the SQL thread is not running.",
+    "Worker lag compares the source's commit timestamp with the replica's clock: the two servers' clocks must be in sync for it to be exact."
+   ],
+   "lag_signals": {
+    "applying_lag_s": null,
+    "last_apply_lag_s": 0.017,
+    "heartbeat_interval_s": 30.0,
+    "heartbeats_received": 9,
+    "heartbeat_age_s": 19.16,
+    "last_queued_age_s": 289.182,
+    "receiver_idle_s": 19.16
+   },
+   "position": {
+    "auto_position": true,
+    "retrieved_gtid_set": "345676df-f188-11f1-b6a2-5a21751c3f24:1-11",
+    "executed_gtid_set": "345676df-f188-11f1-b6a2-5a21751c3f24:1-10,\n345ea3ce-f188-11f1-a64d-2e9575626aa7:1-5",
+    "source_log_file": "binlog.000002",
+    "read_source_log_pos": 2071,
+    "exec_file": "binlog.000002",
+    "exec_pos": 1835,
+    "relay_log_file": "a4b5e1211485-relay-bin.000003",
+    "relay_log_pos": 2046,
+    "skip_counter": 0
+   },
+   "worker": {
+    "workers": 4,
+    "error": {
+     "errno": 1507,
+     "message": "Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+     "timestamp": "2026-12-06 15:18:29.553679"
+    },
+    "failed": [
+     {
+      "worker_id": 1,
+      "errno": 1507,
+      "message": "Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+      "timestamp": "2026-12-06 15:18:29.553679",
+      "applying_transaction": "345676df-f188-11f1-b6a2-5a21751c3f24:11"
+     }
+    ],
+    "failing_worker_id": 1,
+    "failing_applying_transaction": "345676df-f188-11f1-b6a2-5a21751c3f24:11",
+    "applying_transactions": [
+     "345676df-f188-11f1-b6a2-5a21751c3f24:11"
+    ],
+    "last_applied_transaction": "345676df-f188-11f1-b6a2-5a21751c3f24:10",
+    "last_applied_end_apply": "2026-12-06 15:18:24.243352"
+   },
+   "agat": "OFF",
+   "failing_gtid": "345676df-f188-11f1-b6a2-5a21751c3f24:11",
+   "relay": {
+    "gtid": "345676df-f188-11f1-b6a2-5a21751c3f24:11",
+    "anonymous": false,
+    "events": 2,
+    "end_log_pos": 2071,
+    "complete": true,
+    "event_end_positions": [
+     1912,
+     2071
+    ],
+    "tables": []
+   },
+   "source_version": null,
+   "status": "problem",
+   "status_why": [
+    "The applier (SQL thread) stopped with error 1507 (worker 1): Error in list of partitions to DROP"
+   ],
+   "receiver": {
+    "service_state": "ON",
+    "last_queued_transaction": "345676df-f188-11f1-b6a2-5a21751c3f24:11"
+   },
+   "failure": {
+    "errno": 1507,
+    "message": "Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+    "timestamp": "2026-12-06 15:18:29.553679",
+    "reason": "Error in list of partitions to DROP",
+    "database": null,
+    "statement": "ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127",
+    "statement_cut": false,
+    "table": null,
+    "end_log_pos": 2071,
+    "worker_id": 1,
+    "status_message": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any."
+   },
+   "skip_plan": {
+    "channel": "",
+    "engine": "mysql",
+    "server_version": "8.4.11",
+    "available": true,
+    "message": null,
+    "method": "empty_gtid_transaction",
+    "statements": [
+     "SET GTID_NEXT = '345676df-f188-11f1-b6a2-5a21751c3f24:11'",
+     "BEGIN",
+     "COMMIT",
+     "SET GTID_NEXT = 'AUTOMATIC'",
+     "START REPLICA SQL_THREAD FOR CHANNEL ''"
+    ],
+    "identity": {
+     "channel": "",
+     "method": "empty_gtid_transaction",
+     "server_identity": {
+      "server_uuid": "345ea3ce-f188-11f1-a64d-2e9575626aa7"
+     },
+     "last_sql_errno": 1507,
+     "last_sql_error": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
+     "last_sql_error_timestamp": "261206 15:18:29",
+     "gtid": "345676df-f188-11f1-b6a2-5a21751c3f24:11",
+     "position": {
+      "relay_log_file": "a4b5e1211485-relay-bin.000003",
+      "relay_log_pos": 2046,
+      "exec_file": "binlog.000002",
+      "exec_pos": 1835
+     },
+     "source": {
+      "host": "mf-rw84-src",
+      "port": 3306,
+      "uuid": "345676df-f188-11f1-b6a2-5a21751c3f24",
+      "server_id": 1
+     },
+     "worker_error": {
+      "errno": 1507,
+      "message": "Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+      "timestamp": "2026-12-06 15:18:29.553679",
+      "table": null
+     }
+    },
+    "skip": {
+     "gtid": "345676df-f188-11f1-b6a2-5a21751c3f24:11",
+     "exec_file": "binlog.000002",
+     "exec_pos": 1835,
+     "end_log_pos": 2071,
+     "error_end_log_pos": 2071,
+     "table": null,
+     "tables": [],
+     "relay_checked": true
+    },
+    "error": {
+     "errno": 1507,
+     "message": "Worker 1 failed executing transaction '345676df-f188-11f1-b6a2-5a21751c3f24:11' at source log binlog.000002, end_log_pos 2071; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+     "timestamp": "2026-12-06 15:18:29.553679",
+     "reason": "Error in list of partitions to DROP",
+     "database": null,
+     "statement": "ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127",
+     "statement_cut": false,
+     "table": null,
+     "end_log_pos": 2071,
+     "worker_id": 1
+    },
+    "drift_warning": "A skipped transaction is missing on the replica. Rows it touched now differ from the source, and later transactions on those rows may fail or change different data silently.",
+    "after": [
+     "Find the cause: writes run directly on the replica (check read_only and super_read_only), non-deterministic statements, or a replica restored from an inconsistent backup.",
+     "Verify the affected tables with checksums computed on both sides over the same data (CHECKSUM TABLE on a quiet table, or a chunked checksum tool in the style of pt-table-checksum). myflames recommends this and never runs it for you.",
+     "Resync those tables or rebuild the replica (clone or backup restore)."
+    ],
+    "privileges": "SET GTID_NEXT needs SUPER, SYSTEM_VARIABLES_ADMIN, SESSION_VARIABLES_ADMIN or REPLICATION_APPLIER; START REPLICA needs REPLICATION_SLAVE_ADMIN or SUPER.",
+    "notes": [
+     "The status shows the coordinator's summary; the error above is worker 1's own, from performance_schema.replication_applier_status_by_worker.",
+     "The empty transaction takes the failing transaction's GTID, so the applier treats it as already applied and continues with the next one."
+    ],
+    "session_guard": [
+     "SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE @@global.server_uuid <> '345ea3ce-f188-11f1-a64d-2e9575626aa7');"
+    ]
+   }
+  }
+ ],
+ "group_replication_channels": [],
+ "cluster_hint": null,
+ "capabilities": {
+  "status": true,
+  "performance_schema": true,
+  "worker_timestamps": true,
+  "agat": true,
+  "source_version": false
+ },
+ "notes": [
+  "Seconds_Behind_Source compares the original timestamp of the event being applied with the replica's clock, adjusted by the clock difference measured when the receiver connected. A clock change on either server after that skews it, and one long transaction shows as a jump, so it is never the only lag signal."
+ ],
+ "summary": {
+  "channels": 1,
+  "judged": 1,
+  "ok": 0,
+  "watch": 0,
+  "problem": 1,
+  "unknown": 0,
+  "failed": 1,
+  "lag_max_s": null
+ },
+ "connection_group": {
+  "name": "",
+  "read": [],
+  "suggestions": [],
+  "join": [],
+  "suggested_name": "mf-rw84-src replication"
+ }
+}

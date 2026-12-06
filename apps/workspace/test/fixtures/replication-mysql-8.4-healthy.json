@@ -1,8 +1,10 @@
 {
  "schema_version": "replication-1.0",
  "engine": "mysql",
+ "flavor": "mysql",
+ "server_product": "MySQL",
  "server_version": "8.4.11",
- "captured_at": "2026-10-15T18:16:14.816437+00:00",
+ "captured_at": "2026-12-06T17:32:58.575847+00:00",
  "uptime_s": 826,
  "available": true,
  "message": null,
@@ -16,8 +18,12 @@
   "read_only": "OFF",
   "super_read_only": "OFF",
   "parallel_workers": 4,
-  "preserve_commit_order": "ON"
+  "preserve_commit_order": "ON",
+  "server_identity": {
+   "server_uuid": "11111111-2222-3333-4444-555555555555"
+  }
  },
+ "global_skip_counter": 0,
  "channels": [
   {
    "name": "",
@@ -83,6 +89,7 @@
      "message": null,
      "timestamp": null
     },
+    "failed": [],
     "failing_worker_id": null,
     "failing_applying_transaction": null,
     "applying_transactions": [],
@@ -92,12 +99,14 @@
    "agat": "OFF",
    "failing_gtid": null,
    "relay": null,
+   "source_version": null,
    "status": "ok",
    "status_why": [],
    "receiver": {
     "service_state": "ON",
     "last_queued_transaction": "7256d98a-c8b1-11f1-be59-aa9276ea306a:18"
-   }
+   },
+   "failure": null
   },
   {
    "name": "ch80",
@@ -163,6 +172,7 @@
      "message": null,
      "timestamp": null
     },
+    "failed": [],
     "failing_worker_id": null,
     "failing_applying_transaction": null,
     "applying_transactions": [],
@@ -172,19 +182,24 @@
    "agat": "OFF",
    "failing_gtid": null,
    "relay": null,
+   "source_version": null,
    "status": "ok",
    "status_why": [],
    "receiver": {
     "service_state": "ON",
     "last_queued_transaction": null
-   }
+   },
+   "failure": null
   }
  ],
+ "group_replication_channels": [],
+ "cluster_hint": null,
  "capabilities": {
   "status": true,
   "performance_schema": true,
   "worker_timestamps": true,
-  "agat": true
+  "agat": true,
+  "source_version": false
  },
  "notes": [
   "Seconds_Behind_Source compares the original timestamp of the event being applied with the replica's clock, adjusted by the clock difference measured when the receiver connected. A clock change on either server after that skews it, and one long transaction shows as a jump, so it is never the only lag signal."
@@ -198,5 +213,12 @@
   "unknown": 0,
   "failed": 0,
   "lag_max_s": 0
+ },
+ "connection_group": {
+  "name": "",
+  "read": [],
+  "suggestions": [],
+  "join": [],
+  "suggested_name": "mf-repl-g-src replication"
  }
 }

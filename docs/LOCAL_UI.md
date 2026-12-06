@@ -667,8 +667,17 @@ unknown** with the reason and "Add a saved connection for host:port to show its
 version." Where the version came from is in the tooltip, the connector's
 details and the inspector's **Source version** row. Selecting a channel opens
 the side inspector while keeping the list on screen in a wide window. Long
-GTID sets wrap after commas and remain selectable. The inspector shows the threads, the last error once (code, time,
-table, failing GTID, the server's text), the lag signals with their caveats
+GTID sets wrap after commas and remain selectable. On a multi-threaded MySQL
+replica where `Last_SQL_Error` is the coordinator's summary, myflames matches
+the failing worker in `performance_schema.replication_applier_status_by_worker`
+(and keeps the first-failed-worker rule for error 3030), falling back to the
+status error when no exact match with the same error number is found. The
+**Recovery** tab's **Last error** column shows `Error <errno>: <reason>`, and
+the inspector shows the threads, the last error once (**Error** with number
+and time, **Worker**, **Reason**, **Default database**, **Table**, **Failing
+GTID**, **Failed statement** or the full error text for row events with a hint
+when the server cut it at 1,024 bytes, and the coordinator summary in a closed
+**Status message** disclosure), the lag signals with their caveats
 (Seconds_Behind_Source alone never says a replica is caught up), the
 positions and GTID state in one list (GTID mode and Enforce GTID consistency
 named in full), what recovery needs, and the raw channel status behind a
@@ -677,9 +686,13 @@ are not listed (a note names them when the server also has an asynchronous
 channel) and cannot be skipped here. A healthy channel shows no
 recovery actions. When the applier stopped
 on an error, the inspector offers two changes, each with its own confirmation
-sheet that reads the failure again before it opens and shows the exact
-statements, the privileges they need, and the drift warning (a skipped
-transaction is missing on the replica):
+sheet that reads the failure again before it opens and shows the **Error**
+(number, reason and table), a **Worker** row and **Default database** when
+present, the **Failed statement** (or **Error message**, with the 1,024-byte
+cut hint), the exact statements, the privileges they need, and the drift
+warning (a skipped transaction is missing on the replica); its review token
+binds the worker's error whenever the error comes from a worker, so a plan
+reviewed before that error changed is refused and planned again:
 
 - **Skip this transaction…** skips the one failed transaction (an empty GTID
   transaction, or the skip counter where that is the safe method) and starts

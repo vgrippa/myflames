@@ -1,8 +1,10 @@
 {
  "schema_version": "replication-1.0",
  "engine": "mysql",
+ "flavor": "mysql",
+ "server_product": "MySQL",
  "server_version": "8.4.11",
- "captured_at": "2026-10-15T18:16:14.812422+00:00",
+ "captured_at": "2026-12-06T17:32:58.547518+00:00",
  "uptime_s": 665,
  "available": true,
  "message": null,
@@ -16,8 +18,12 @@
   "read_only": "OFF",
   "super_read_only": "OFF",
   "parallel_workers": 4,
-  "preserve_commit_order": "ON"
+  "preserve_commit_order": "ON",
+  "server_identity": {
+   "server_uuid": "11111111-2222-3333-4444-555555555555"
+  }
  },
+ "global_skip_counter": 0,
  "channels": [
   {
    "name": "",
@@ -84,6 +90,15 @@
      "message": "Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256",
      "timestamp": "2026-10-15 16:11:00.531859"
     },
+    "failed": [
+     {
+      "worker_id": 1,
+      "errno": 1062,
+      "message": "Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256",
+      "timestamp": "2026-10-15 16:11:00.531859",
+      "applying_transaction": "7256d98a-c8b1-11f1-be59-aa9276ea306a:13"
+     }
+    ],
     "failing_worker_id": 1,
     "failing_applying_transaction": "7256d98a-c8b1-11f1-be59-aa9276ea306a:13",
     "applying_transactions": [
@@ -111,13 +126,27 @@
      "shop.t"
     ]
    },
+   "source_version": null,
    "status": "problem",
    "status_why": [
-    "The applier (SQL thread) stopped with error 1062: Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any."
+    "The applier (SQL thread) stopped with error 1062 (worker 1): Duplicate entry '20' for key 't.PRIMARY'"
    ],
    "receiver": {
     "service_state": "ON",
     "last_queued_transaction": "7256d98a-c8b1-11f1-be59-aa9276ea306a:13"
+   },
+   "failure": {
+    "errno": 1062,
+    "message": "Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256",
+    "timestamp": "2026-10-15 16:11:00.531859",
+    "reason": "Duplicate entry '20' for key 't.PRIMARY'",
+    "database": null,
+    "statement": null,
+    "statement_cut": false,
+    "table": "shop.t",
+    "end_log_pos": 2256,
+    "worker_id": 1,
+    "status_message": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any."
    },
    "skip_plan": {
     "channel": "",
@@ -136,6 +165,9 @@
     "identity": {
      "channel": "",
      "method": "empty_gtid_transaction",
+     "server_identity": {
+      "server_uuid": "11111111-2222-3333-4444-555555555555"
+     },
      "last_sql_errno": 1062,
      "last_sql_error": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
      "last_sql_error_timestamp": "261015 16:11:00",
@@ -149,7 +181,14 @@
      "source": {
       "host": "mf-repl-g-src",
       "port": 3306,
-      "uuid": "7256d98a-c8b1-11f1-be59-aa9276ea306a"
+      "uuid": "7256d98a-c8b1-11f1-be59-aa9276ea306a",
+      "server_id": 1
+     },
+     "worker_error": {
+      "errno": 1062,
+      "message": "Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256",
+      "timestamp": "2026-10-15 16:11:00.531859",
+      "table": "shop.t"
      }
     },
     "skip": {
@@ -166,8 +205,15 @@
     },
     "error": {
      "errno": 1062,
-     "message": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
-     "timestamp": "261015 16:11:00"
+     "message": "Worker 1 failed executing transaction '7256d98a-c8b1-11f1-be59-aa9276ea306a:13' at source log binlog.000003, end_log_pos 2256; Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256",
+     "timestamp": "2026-10-15 16:11:00.531859",
+     "reason": "Duplicate entry '20' for key 't.PRIMARY'",
+     "database": null,
+     "statement": null,
+     "statement_cut": false,
+     "table": "shop.t",
+     "end_log_pos": 2256,
+     "worker_id": 1
     },
     "drift_warning": "A skipped transaction is missing on the replica. Rows it touched now differ from the source, and later transactions on those rows may fail or change different data silently.",
     "after": [
@@ -177,16 +223,23 @@
     ],
     "privileges": "SET GTID_NEXT needs SUPER, SYSTEM_VARIABLES_ADMIN, SESSION_VARIABLES_ADMIN or REPLICATION_APPLIER; START REPLICA needs REPLICATION_SLAVE_ADMIN or SUPER.",
     "notes": [
+     "The status shows the coordinator's summary; the error above is worker 1's own, from performance_schema.replication_applier_status_by_worker.",
      "The empty transaction takes the failing transaction's GTID, so the applier treats it as already applied and continues with the next one."
+    ],
+    "session_guard": [
+     "SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE @@global.server_uuid <> '11111111-2222-3333-4444-555555555555');"
     ]
    }
   }
  ],
+ "group_replication_channels": [],
+ "cluster_hint": null,
  "capabilities": {
   "status": true,
   "performance_schema": true,
   "worker_timestamps": true,
-  "agat": true
+  "agat": true,
+  "source_version": false
  },
  "notes": [
   "Seconds_Behind_Source compares the original timestamp of the event being applied with the replica's clock, adjusted by the clock difference measured when the receiver connected. A clock change on either server after that skews it, and one long transaction shows as a jump, so it is never the only lag signal."
@@ -200,5 +253,12 @@
   "unknown": 0,
   "failed": 1,
   "lag_max_s": null
+ },
+ "connection_group": {
+  "name": "",
+  "read": [],
+  "suggestions": [],
+  "join": [],
+  "suggested_name": "mf-repl-g-src replication"
  }
 }

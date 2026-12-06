@@ -1,0 +1,289 @@
+{
+ "server": "mysql-5.7-mta-partition-error",
+ "source": "live",
+ "args": {},
+ "calls": [
+  [
+   "DELIMITER $$\n/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_1163eb4e0e324145a1a90b1cd126c9d2';\n/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('enforce_gtid_consistency', 'gtid_current_pos', 'gtid_domain_id', 'gtid_mode', 'gtid_slave_pos', 'gtid_strict_mode', 'hostname', 'performance_schema', 'port', 'read_only', 'replica_parallel_workers', 'replica_preserve_commit_order', 'server_id', 'server_uid', 'server_uuid', 'slave_parallel_threads', 'slave_parallel_workers', 'slave_preserve_commit_order', 'sql_replica_skip_counter', 'sql_slave_skip_counter', 'super_read_only', 'userstat', 'version', 'version_comment', 'villagesql_server_version', 'wsrep_node_name', 'wsrep_on')\n$$\n",
+   "hostname\t6a146fd68161\nport\t3306\nserver_id\t2\nserver_uuid\t35bf75c2-f188-11f1-a8b7-5e64ff482370\nversion\t5.7.44-log\nversion_comment\tMySQL Community Server (GPL)\nmyflames_evidence_1163eb4e0e324145a1a90b1cd126c9d2\nenforce_gtid_consistency\tON\ngtid_mode\tON\nhostname\t6a146fd68161\nperformance_schema\tON\nport\t3306\nread_only\tOFF\nserver_id\t2\nserver_uuid\t35bf75c2-f188-11f1-a8b7-5e64ff482370\nslave_parallel_workers\t4\nslave_preserve_commit_order\tON\nsql_slave_skip_counter\t0\nsuper_read_only\tOFF\nversion\t5.7.44-log\nversion_comment\tMySQL Community Server (GPL)\n"
+  ],
+  [
+   "DELIMITER $$\n/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_dd5c1c3d5a0c4b47b870206d7fe2d838';\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name = 'Uptime' OR Variable_name LIKE 'Performance\\_schema\\_%\\_lost'\n$$\n",
+   "hostname\t6a146fd68161\nport\t3306\nserver_id\t2\nserver_uuid\t35bf75c2-f188-11f1-a8b7-5e64ff482370\nversion\t5.7.44-log\nversion_comment\tMySQL Community Server (GPL)\nmyflames_evidence_dd5c1c3d5a0c4b47b870206d7fe2d838\nPerformance_schema_accounts_lost\t0\nPerformance_schema_cond_classes_lost\t0\nPerformance_schema_cond_instances_lost\t0\nPerformance_schema_digest_lost\t0\nPerformance_schema_file_classes_lost\t0\nPerformance_schema_file_handles_lost\t0\nPerformance_schema_file_instances_lost\t0\nPerformance_schema_hosts_lost\t0\nPerformance_schema_index_stat_lost\t0\nPerformance_schema_locker_lost\t0\nPerformance_schema_memory_classes_lost\t0\nPerformance_schema_metadata_lock_lost\t0\nPerformance_schema_mutex_classes_lost\t0\nPerformance_schema_mutex_instances_lost\t0\nPerformance_schema_nested_statement_lost\t0\nPerformance_schema_prepared_statements_lost\t0\nPerformance_schema_program_lost\t0\nPerformance_schema_rwlock_classes_lost\t0\nPerformance_schema_rwlock_instances_lost\t0\nPerformance_schema_session_connect_attrs_lost\t0\nPerformance_schema_socket_classes_lost\t0\nPerformance_schema_socket_instances_lost\t0\nPerformance_schema_stage_classes_lost\t0\nPerformance_schema_statement_classes_lost\t0\nPerformance_schema_table_handles_lost\t0\nPerformance_schema_table_instances_lost\t0\nPerformance_schema_table_lock_stat_lost\t0\nPerformance_schema_thread_classes_lost\t0\nPerformance_schema_thread_instances_lost\t0\nPerformance_schema_users_lost\t0\nUptime\t317\n"
+  ],
+  [
+   "DELIMITER $$\n/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e5b10daf4bdd4169a73f2cc231bfff32';\n/*myflames:replication*/ SHOW SLAVE STATUS\n$$\n",
+   "<?xml version=\"1.0\"?>\n\n<resultset statement=\"/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e5b10daf4bdd4169a73f2cc231bfff32';\n/*myflames:replication*/ SHOW SLAVE STATUS\n\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"Variable_name\">hostname</field>\n\t<field name=\"Value\">6a146fd68161</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">port</field>\n\t<field name=\"Value\">3306</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">server_id</field>\n\t<field name=\"Value\">2</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">server_uuid</field>\n\t<field name=\"Value\">35bf75c2-f188-11f1-a8b7-5e64ff482370</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">version</field>\n\t<field name=\"Value\">5.7.44-log</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">version_comment</field>\n\t<field name=\"Value\">MySQL Community Server (GPL)</field>\n  </row>\n</resultset>\n<?xml version=\"1.0\"?>\n\n<resultset statement=\"/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e5b10daf4bdd4169a73f2cc231bfff32';\n/*myflames:replication*/ SHOW SLAVE STATUS\n\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"></resultset>\n<?xml version=\"1.0\"?>\n\n<resultset statement=\"/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e5b10daf4bdd4169a73f2cc231bfff32';\n/*myflames:replication*/ SHOW SLAVE STATUS\n\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"myflames_evidence_e5b10daf4bdd4169a73f2cc231bfff32\">myflames_evidence_e5b10daf4bdd4169a73f2cc231bfff32</field>\n  </row>\n</resultset>\n<?xml version=\"1.0\"?>\n\n<resultset statement=\"/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e5b10daf4bdd4169a73f2cc231bfff32';\n/*myflames:replication*/ SHOW SLAVE STATUS\n\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"Slave_IO_State\">Waiting for master to send event</field>\n\t<field name=\"Master_Host\">mf-rw57-src</field>\n\t<field name=\"Master_User\">repl</field>\n\t<field name=\"Master_Port\">3306</field>\n\t<field name=\"Connect_Retry\">60</field>\n\t<field name=\"Master_Log_File\">mysql-bin.000003</field>\n\t<field name=\"Read_Master_Log_Pos\">1792</field>\n\t<field name=\"Relay_Log_File\">6a146fd68161-relay-bin.000003</field>\n\t<field name=\"Relay_Log_Pos\">1795</field>\n\t<field name=\"Relay_Master_Log_File\">mysql-bin.000003</field>\n\t<field name=\"Slave_IO_Running\">Yes</field>\n\t<field name=\"Slave_SQL_Running\">No</field>\n\t<field name=\"Replicate_Do_DB\"></field>\n\t<field name=\"Replicate_Ignore_DB\"></field>\n\t<field name=\"Replicate_Do_Table\"></field>\n\t<field name=\"Replicate_Ignore_Table\"></field>\n\t<field name=\"Replicate_Wild_Do_Table\"></field>\n\t<field name=\"Replicate_Wild_Ignore_Table\"></field>\n\t<field name=\"Last_Errno\">1507</field>\n\t<field name=\"Last_Error\">Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.</field>\n\t<field name=\"Skip_Counter\">0</field>\n\t<field name=\"Exec_Master_Log_Pos\">1582</field>\n\t<field name=\"Relay_Log_Space\">2950049</field>\n\t<field name=\"Until_Condition\">None</field>\n\t<field name=\"Until_Log_File\"></field>\n\t<field name=\"Until_Log_Pos\">0</field>\n\t<field name=\"Master_SSL_Allowed\">No</field>\n\t<field name=\"Master_SSL_CA_File\"></field>\n\t<field name=\"Master_SSL_CA_Path\"></field>\n\t<field name=\"Master_SSL_Cert\"></field>\n\t<field name=\"Master_SSL_Cipher\"></field>\n\t<field name=\"Master_SSL_Key\"></field>\n\t<field name=\"Seconds_Behind_Master\" xsi:nil=\"true\" />\n\t<field name=\"Master_SSL_Verify_Server_Cert\">No</field>\n\t<field name=\"Last_IO_Errno\">0</field>\n\t<field name=\"Last_IO_Error\"></field>\n\t<field name=\"Last_SQL_Errno\">1507</field>\n\t<field name=\"Last_SQL_Error\">Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.</field>\n\t<field name=\"Replicate_Ignore_Server_Ids\"></field>\n\t<field name=\"Master_Server_Id\">1</field>\n\t<field name=\"Master_UUID\">35bf638d-f188-11f1-a8ab-f6e968b21954</field>\n\t<field name=\"Master_Info_File\">/var/lib/mysql/master.info</field>\n\t<field name=\"SQL_Delay\">0</field>\n\t<field name=\"SQL_Remaining_Delay\" xsi:nil=\"true\" />\n\t<field name=\"Slave_SQL_Running_State\"></field>\n\t<field name=\"Master_Retry_Count\">86400</field>\n\t<field name=\"Master_Bind\"></field>\n\t<field name=\"Last_IO_Error_Timestamp\"></field>\n\t<field name=\"Last_SQL_Error_Timestamp\">261206 15:18:29</field>\n\t<field name=\"Master_SSL_Crl\"></field>\n\t<field name=\"Master_SSL_Crlpath\"></field>\n\t<field name=\"Retrieved_Gtid_Set\">35bf638d-f188-11f1-a8ab-f6e968b21954:1-11</field>\n\t<field name=\"Executed_Gtid_Set\">35bf638d-f188-11f1-a8ab-f6e968b21954:1-10,\n35bf75c2-f188-11f1-a8b7-5e64ff482370:1-5</field>\n\t<field name=\"Auto_Position\">1</field>\n\t<field name=\"Replicate_Rewrite_DB\"></field>\n\t<field name=\"Channel_Name\"></field>\n\t<field name=\"Master_TLS_Version\"></field>\n  </row>\n</resultset>\n"
+  ],
+  [
+   "DELIMITER $$\n/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_c5318e923ed04d91811066df031a85aa';\n/*myflames:replication*/ SELECT CHANNEL_NAME, HEARTBEAT_INTERVAL FROM performance_schema.replication_connection_configuration\n$$\n",
+   "hostname\t6a146fd68161\nport\t3306\nserver_id\t2\nserver_uuid\t35bf75c2-f188-11f1-a8b7-5e64ff482370\nversion\t5.7.44-log\nversion_comment\tMySQL Community Server (GPL)\nmyflames_evidence_c5318e923ed04d91811066df031a85aa\n\t30.000\n"
+  ],
+  [
+   "DELIMITER $$\n/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_ce01559141ac41be9b2473775c284275';\n/*myflames:replication*/ SELECT CHANNEL_NAME, SERVICE_STATE, COUNT_RECEIVED_HEARTBEATS, LAST_HEARTBEAT_TIMESTAMP, NULL, NULL, TIMESTAMPDIFF(MICROSECOND, LAST_HEARTBEAT_TIMESTAMP, NOW(6)), NULL FROM performance_schema.replication_connection_status\n$$\n",
+   "hostname\t6a146fd68161\nport\t3306\nserver_id\t2\nserver_uuid\t35bf75c2-f188-11f1-a8b7-5e64ff482370\nversion\t5.7.44-log\nversion_comment\tMySQL Community Server (GPL)\nmyflames_evidence_ce01559141ac41be9b2473775c284275\n\tON\t9\t2026-12-06 15:22:59\tNULL\tNULL\t20247213\tNULL\n"
+  ],
+  [
+   "DELIMITER $$\n/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_b6537b1dbec447868add9e67998fe075';\n/*myflames:replication*/ SELECT CHANNEL_NAME, WORKER_ID, LAST_ERROR_NUMBER, LAST_ERROR_MESSAGE, LAST_ERROR_TIMESTAMP, NULL, NULL, NULL, NULL, NULL, NULL FROM performance_schema.replication_applier_status_by_worker\n$$\n",
+   "hostname\t6a146fd68161\nport\t3306\nserver_id\t2\nserver_uuid\t35bf75c2-f188-11f1-a8b7-5e64ff482370\nversion\t5.7.44-log\nversion_comment\tMySQL Community Server (GPL)\nmyflames_evidence_b6537b1dbec447868add9e67998fe075\n\t1\t1507\tWorker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'\t2026-12-06 15:18:29\tNULL\tNULL\tNULL\tNULL\tNULL\tNULL\n\t2\t0\t\t0000-00-00 00:00:00\tNULL\tNULL\tNULL\tNULL\tNULL\tNULL\n\t3\t0\t\t0000-00-00 00:00:00\tNULL\tNULL\tNULL\tNULL\tNULL\tNULL\n\t4\t0\t\t0000-00-00 00:00:00\tNULL\tNULL\tNULL\tNULL\tNULL\tNULL\n"
+  ],
+  [
+   "DELIMITER $$\n/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e28c5c52de654eedba7c98429a00fbc3';\n/*myflames:replication*/ SHOW RELAYLOG EVENTS IN '6a146fd68161-relay-bin.000003' FROM 1795 LIMIT 100 FOR CHANNEL ''\n$$\n",
+   "<?xml version=\"1.0\"?>\n\n<resultset statement=\"/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e28c5c52de654eedba7c98429a00fbc3';\n/*myflames:replication*/ SHOW RELAYLOG EVENTS IN '6a146fd68161-relay-bin.000003' FROM 1795 LIMIT 100 FOR CHANNEL ''\n\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"Variable_name\">hostname</field>\n\t<field name=\"Value\">6a146fd68161</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">port</field>\n\t<field name=\"Value\">3306</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">server_id</field>\n\t<field name=\"Value\">2</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">server_uuid</field>\n\t<field name=\"Value\">35bf75c2-f188-11f1-a8b7-5e64ff482370</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">version</field>\n\t<field name=\"Value\">5.7.44-log</field>\n  </row>\n\n  <row>\n\t<field name=\"Variable_name\">version_comment</field>\n\t<field name=\"Value\">MySQL Community Server (GPL)</field>\n  </row>\n</resultset>\n<?xml version=\"1.0\"?>\n\n<resultset statement=\"/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e28c5c52de654eedba7c98429a00fbc3';\n/*myflames:replication*/ SHOW RELAYLOG EVENTS IN '6a146fd68161-relay-bin.000003' FROM 1795 LIMIT 100 FOR CHANNEL ''\n\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"></resultset>\n<?xml version=\"1.0\"?>\n\n<resultset statement=\"/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e28c5c52de654eedba7c98429a00fbc3';\n/*myflames:replication*/ SHOW RELAYLOG EVENTS IN '6a146fd68161-relay-bin.000003' FROM 1795 LIMIT 100 FOR CHANNEL ''\n\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"myflames_evidence_e28c5c52de654eedba7c98429a00fbc3\">myflames_evidence_e28c5c52de654eedba7c98429a00fbc3</field>\n  </row>\n</resultset>\n<?xml version=\"1.0\"?>\n\n<resultset statement=\"/*myflames:replication*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'version', 'version_comment', 'wsrep_on', 'wsrep_provider', 'wsrep_node_name');\n/*myflames:replication*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size');\n/*myflames:replication*/ SELECT 'myflames_evidence_e28c5c52de654eedba7c98429a00fbc3';\n/*myflames:replication*/ SHOW RELAYLOG EVENTS IN '6a146fd68161-relay-bin.000003' FROM 1795 LIMIT 100 FOR CHANNEL ''\n\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"Log_name\">6a146fd68161-relay-bin.000003</field>\n\t<field name=\"Pos\">1795</field>\n\t<field name=\"Event_type\">Gtid</field>\n\t<field name=\"Server_id\">1</field>\n\t<field name=\"End_log_pos\">1647</field>\n\t<field name=\"Info\">SET @@SESSION.GTID_NEXT= '35bf638d-f188-11f1-a8ab-f6e968b21954:11'</field>\n  </row>\n\n  <row>\n\t<field name=\"Log_name\">6a146fd68161-relay-bin.000003</field>\n\t<field name=\"Pos\">1860</field>\n\t<field name=\"Event_type\">Query</field>\n\t<field name=\"Server_id\">1</field>\n\t<field name=\"End_log_pos\">1792</field>\n\t<field name=\"Info\">ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127</field>\n  </row>\n</resultset>\n"
+  ]
+ ],
+ "report": {
+  "schema_version": "replication-1.0",
+  "engine": "mysql",
+  "flavor": "mysql",
+  "server_product": "MySQL",
+  "server_version": "5.7.44-log",
+  "captured_at": "2026-12-06T15:23:19.132748+00:00",
+  "uptime_s": 317,
+  "available": true,
+  "message": null,
+  "replica": true,
+  "statement": "SHOW SLAVE STATUS",
+  "gtid": {
+   "mode": "ON",
+   "enforce_consistency": "ON"
+  },
+  "settings": {
+   "read_only": "OFF",
+   "super_read_only": "OFF",
+   "parallel_workers": 4,
+   "preserve_commit_order": "ON",
+   "server_identity": {
+    "server_uuid": "35bf75c2-f188-11f1-a8b7-5e64ff482370"
+   }
+  },
+  "global_skip_counter": 0,
+  "channels": [
+   {
+    "name": "",
+    "kind": "replication",
+    "judged": true,
+    "source": {
+     "host": "mf-rw57-src",
+     "port": 3306,
+     "uuid": "35bf638d-f188-11f1-a8ab-f6e968b21954",
+     "server_id": 1
+    },
+    "io": {
+     "running": "Yes",
+     "state": "Waiting for master to send event",
+     "error": {
+      "errno": 0,
+      "message": null,
+      "timestamp": null
+     }
+    },
+    "sql": {
+     "running": "No",
+     "state": null,
+     "error": {
+      "errno": 1507,
+      "message": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
+      "timestamp": "261206 15:18:29",
+      "table": null,
+      "end_log_pos": 1792
+     },
+     "delay_s": 0,
+     "remaining_delay_s": null
+    },
+    "lag_s": null,
+    "lag_notes": [
+     "Seconds_Behind_Master is NULL because the SQL thread is not running."
+    ],
+    "lag_signals": {
+     "applying_lag_s": null,
+     "last_apply_lag_s": null,
+     "heartbeat_interval_s": 30.0,
+     "heartbeats_received": 9,
+     "heartbeat_age_s": 20.247,
+     "last_queued_age_s": null,
+     "receiver_idle_s": 20.247
+    },
+    "position": {
+     "auto_position": true,
+     "retrieved_gtid_set": "35bf638d-f188-11f1-a8ab-f6e968b21954:1-11",
+     "executed_gtid_set": "35bf638d-f188-11f1-a8ab-f6e968b21954:1-10,\n35bf75c2-f188-11f1-a8b7-5e64ff482370:1-5",
+     "source_log_file": "mysql-bin.000003",
+     "read_source_log_pos": 1792,
+     "exec_file": "mysql-bin.000003",
+     "exec_pos": 1582,
+     "relay_log_file": "6a146fd68161-relay-bin.000003",
+     "relay_log_pos": 1795,
+     "skip_counter": 0
+    },
+    "worker": {
+     "workers": 4,
+     "error": {
+      "errno": 1507,
+      "message": "Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+      "timestamp": "2026-12-06 15:18:29"
+     },
+     "failed": [
+      {
+       "worker_id": 1,
+       "errno": 1507,
+       "message": "Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+       "timestamp": "2026-12-06 15:18:29"
+      }
+     ],
+     "failing_worker_id": 1,
+     "failing_applying_transaction": null,
+     "applying_transactions": [],
+     "last_applied_transaction": null,
+     "last_applied_end_apply": null
+    },
+    "agat": "OFF",
+    "failing_gtid": "35bf638d-f188-11f1-a8ab-f6e968b21954:11",
+    "relay": {
+     "gtid": "35bf638d-f188-11f1-a8ab-f6e968b21954:11",
+     "anonymous": false,
+     "events": 2,
+     "end_log_pos": 1792,
+     "complete": true,
+     "event_end_positions": [
+      1647,
+      1792
+     ],
+     "tables": []
+    },
+    "source_version": null,
+    "status": "problem",
+    "status_why": [
+     "The applier (SQL thread) stopped with error 1507 (worker 1): Error in list of partitions to DROP"
+    ],
+    "receiver": {
+     "service_state": "ON",
+     "last_queued_transaction": null
+    },
+    "failure": {
+     "errno": 1507,
+     "message": "Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+     "timestamp": "2026-12-06 15:18:29",
+     "reason": "Error in list of partitions to DROP",
+     "database": null,
+     "statement": "ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127",
+     "statement_cut": false,
+     "table": null,
+     "end_log_pos": 1792,
+     "worker_id": 1,
+     "status_message": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any."
+    },
+    "skip_plan": {
+     "channel": "",
+     "engine": "mysql",
+     "server_version": "5.7.44-log",
+     "available": true,
+     "message": null,
+     "method": "empty_gtid_transaction",
+     "statements": [
+      "SET GTID_NEXT = '35bf638d-f188-11f1-a8ab-f6e968b21954:11'",
+      "BEGIN",
+      "COMMIT",
+      "SET GTID_NEXT = 'AUTOMATIC'",
+      "START SLAVE SQL_THREAD FOR CHANNEL ''"
+     ],
+     "identity": {
+      "channel": "",
+      "method": "empty_gtid_transaction",
+      "server_identity": {
+       "server_uuid": "35bf75c2-f188-11f1-a8b7-5e64ff482370"
+      },
+      "last_sql_errno": 1507,
+      "last_sql_error": "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.",
+      "last_sql_error_timestamp": "261206 15:18:29",
+      "gtid": "35bf638d-f188-11f1-a8ab-f6e968b21954:11",
+      "position": {
+       "relay_log_file": "6a146fd68161-relay-bin.000003",
+       "relay_log_pos": 1795,
+       "exec_file": "mysql-bin.000003",
+       "exec_pos": 1582
+      },
+      "source": {
+       "host": "mf-rw57-src",
+       "port": 3306,
+       "uuid": "35bf638d-f188-11f1-a8ab-f6e968b21954",
+       "server_id": 1
+      },
+      "worker_error": {
+       "errno": 1507,
+       "message": "Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+       "timestamp": "2026-12-06 15:18:29",
+       "table": null
+      }
+     },
+     "skip": {
+      "gtid": "35bf638d-f188-11f1-a8ab-f6e968b21954:11",
+      "exec_file": "mysql-bin.000003",
+      "exec_pos": 1582,
+      "end_log_pos": 1792,
+      "error_end_log_pos": 1792,
+      "table": null,
+      "tables": [],
+      "relay_checked": true
+     },
+     "error": {
+      "errno": 1507,
+      "message": "Worker 1 failed executing transaction '35bf638d-f188-11f1-a8ab-f6e968b21954:11' at master log mysql-bin.000003, end_log_pos 1792; Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'",
+      "timestamp": "2026-12-06 15:18:29",
+      "reason": "Error in list of partitions to DROP",
+      "database": null,
+      "statement": "ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127",
+      "statement_cut": false,
+      "table": null,
+      "end_log_pos": 1792,
+      "worker_id": 1
+     },
+     "drift_warning": "A skipped transaction is missing on the replica. Rows it touched now differ from the source, and later transactions on those rows may fail or change different data silently.",
+     "after": [
+      "Find the cause: writes run directly on the replica (check read_only and super_read_only), non-deterministic statements, or a replica restored from an inconsistent backup.",
+      "Verify the affected tables with checksums computed on both sides over the same data (CHECKSUM TABLE on a quiet table, or a chunked checksum tool in the style of pt-table-checksum). myflames recommends this and never runs it for you.",
+      "Resync those tables or rebuild the replica (clone or backup restore)."
+     ],
+     "privileges": "SET GTID_NEXT needs SUPER; START SLAVE needs SUPER.",
+     "notes": [
+      "The status shows the coordinator's summary; the error above is worker 1's own, from performance_schema.replication_applier_status_by_worker.",
+      "The empty transaction takes the failing transaction's GTID, so the applier treats it as already applied and continues with the next one."
+     ],
+     "session_guard": [
+      "SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE @@global.server_uuid <> '35bf75c2-f188-11f1-a8b7-5e64ff482370');"
+     ]
+    }
+   }
+  ],
+  "group_replication_channels": [],
+  "cluster_hint": null,
+  "capabilities": {
+   "status": true,
+   "performance_schema": true,
+   "worker_timestamps": false,
+   "agat": true,
+   "source_version": false
+  },
+  "notes": [
+   "MySQL 5.7 records no queue or apply timestamps per transaction (they arrived in MySQL 8.0), so worker lag is not shown.",
+   "Seconds_Behind_Master compares the original timestamp of the event being applied with the replica's clock, adjusted by the clock difference measured when the receiver connected. A clock change on either server after that skews it, and one long transaction shows as a jump, so it is never the only lag signal."
+  ],
+  "summary": {
+   "channels": 1,
+   "judged": 1,
+   "ok": 0,
+   "watch": 0,
+   "problem": 1,
+   "unknown": 0,
+   "failed": 1,
+   "lag_max_s": null
+  },
+  "connection_group": {
+   "name": "",
+   "read": [],
+   "suggestions": [],
+   "join": [],
+   "suggested_name": "mf-rw57-src replication"
+  }
+ }
+}

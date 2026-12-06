@@ -582,22 +582,55 @@ class TestParsers(unittest.TestCase):
         self.assertFalse(partial['complete'])
         self.assertIsNone(partial['end_log_pos'])
 
+    def test_relay_transaction_table_map_with_parentheses(self):
+        for info, expected in (
+            ('table_id: 88 (shop.t)', ['shop.t']),
+            ('table_id: 92 (mysql.user) x)', ['mysql.user) x']),
+            ('table_id: 108 (mysql.user) x.t)', ['mysql.user) x.t']),
+            ('table_id: 108 (a(b).c)d)', ['a(b).c)d']),
+            ('table_id: 108 ()', []),
+        ):
+            with self.subTest(info=info):
+                trx = rp.parse_relay_transaction(self.rows(
+                    ('Query', 10, 'BEGIN'), ('Table_map', 20, info), ('Xid', 30, 'COMMIT /* xid=1 */')))
+                self.assertEqual(trx['tables'], expected)
+
     def test_failing_gtid(self):
         uuid = '7256d98a-c8b1-11f1-be59-aa9276ea306a'
-        c = {'sql': {'error': {'message': "Worker 1 failed executing transaction 'ANONYMOUS' at source log"}},
-             'worker': {}}
+        prefix = "Worker 1 failed executing transaction '%s' at source log binlog.000003, end_log_pos 2256"
+        summary = rp._COORDINATOR_SUMMARY + (prefix % 'ANONYMOUS') + '. See error log'
+        c = {'sql': {'error': {'errno': 1062, 'message': summary}}, 'worker': {}}
+        self.assertEqual(rp.failing_transaction(c), {'gtid': None, 'state': 'anonymous', 'from': 'summary'})
         self.assertIsNone(rp.failing_gtid(c))
-        c['worker'] = {'error': {'message': "Worker 2 failed executing transaction '%s:9' at" % uuid}}
+        gtid_summary = rp._COORDINATOR_SUMMARY + (prefix % (uuid + ':9')) + '. See error log'
+        c = {'sql': {'error': {'errno': 1062, 'message': gtid_summary}}, 'worker': {}}
+        self.assertEqual(rp.failing_transaction(c), {'gtid': uuid + ':9', 'state': 'gtid', 'from': 'summary'})
         self.assertEqual(rp.failing_gtid(c), uuid + ':9')
-        c = {'sql': {'error': {'message': 'x'}}, 'worker': {'failing_applying_transaction': uuid + ':3'}}
+        c = {'sql': {'error': {'errno': 1062, 'message': 'x'}},
+             'worker': {'failed': [{'worker_id': 0, 'errno': 1062, 'message': 'x',
+                                    'applying_transaction': uuid + ':3'}]}}
+        self.assertEqual(rp.failing_transaction(c), {'gtid': uuid + ':3', 'state': 'gtid', 'from': 'applier'})
         self.assertEqual(rp.failing_gtid(c), uuid + ':3')
-        c = {'sql': {'error': {'message': 'Could not execute ...; Gtid 0-1-42, Internal MariaDB error'}}}
-        self.assertEqual(rp.failing_gtid(c), '0-1-42')
+        # MariaDB never puts the GTID in Last_SQL_Error; text carrying 'Gtid d-s-n' is ignored.
+        c = {'sql': {'error': {'errno': 1062, 'message': 'Could not execute ...; Gtid 0-1-42, Internal MariaDB error'}}}
+        self.assertEqual(rp.failing_transaction(c), {'gtid': None, 'state': 'unknown', 'from': None})
+        self.assertIsNone(rp.failing_gtid(c))
 
     def test_error_details(self):
-        self.assertEqual(rp._error_details("event on table shop.t; Duplicate entry; end_log_pos 1640"),
-                         ('shop.t', 1640))
-        self.assertEqual(rp._error_details('the event\'s master log x, end_log_pos 0'), (None, None))
+        self.assertEqual(
+            rp._error_details("Could not execute Write_rows event on table shop.t; Duplicate entry; "
+                              "the event's source log binlog.000003, end_log_pos 1640"),
+            ('shop.t', 1640, 'binlog.000003'))
+        self.assertEqual(
+            rp._error_details("Could not execute Write_rows_v1 event on table shop.t; Duplicate entry; "
+                              "the event's master log mariadb-bin.000002, end_log_pos 0"),
+            ('shop.t', None, 'mariadb-bin.000002'))
+        self.assertEqual(
+            rp._error_details("event on table shop.t; Duplicate entry; end_log_pos 1640"),
+            (None, None, None))
+        self.assertEqual(
+            rp._error_details("the event's master log x, end_log_pos 0"),
+            (None, None, None))
 
     def test_quoting_refuses_odd_names(self):
         self.assertEqual(rp._qtext("it's"), "it''s")
@@ -672,15 +705,25 @@ class TestPlanSkip(ReplicationCase):
         self.assertTrue(any('would not enter gtid_executed' in n for n in plan['notes']))
 
     def test_permissive_anonymous_uses_the_counter(self):
-        def anonymous(report, c):
-            c['failing_gtid'] = None
-            c['relay']['gtid'] = None
-        plan, _ = self.plan('mysql-8.4-on-permissive-error', change=anonymous)
+        def edit(sql, text, n):
+            if not isinstance(text, str):
+                return text
+            if 'REPLICA STATUS' in sql or 'replication_applier_status_by_worker' in sql:
+                return text.replace(U + ':15', 'ANONYMOUS')
+            if 'RELAYLOG EVENTS' in sql:
+                return text.replace('<field name="Event_type">Gtid</field>',
+                                    '<field name="Event_type">Anonymous_Gtid</field>').replace(
+                                        "GTID_NEXT= '%s:15'" % U, "GTID_NEXT= 'ANONYMOUS'")
+            return text
+        plan, _ = self.plan('mysql-8.4-on-permissive-error', edit=edit)
+        self.assertTrue(plan['available'], plan['message'])
         self.assertEqual(plan['method'], 'skip_counter')
         self.assertTrue(any('ON_PERMISSIVE honors the counter' in n for n in plan['notes']))
 
     def test_gtid_on_without_a_gtid_is_unavailable(self):
         def lose(report, c):
+            c['sql']['error']['message'] = 'An applier error without a transaction identifier'
+            c['worker'] = {}
             c['failing_gtid'] = None
             c['relay'] = None
         plan, _ = self.plan('mysql-8.4-gtid-error', change=lose)
@@ -728,10 +771,11 @@ class TestPlanSkip(ReplicationCase):
         self.assertTrue(any('replica_preserve_commit_order OFF' in n for n in plan['notes']))
 
     def test_tagged_gtid_privileges(self):
-        def tagged(report, c):
-            c['failing_gtid'] = '7256d98a-c8b1-11f1-be59-aa9276ea306a:mytag:5'
-        plan, _ = self.plan('mysql-8.4-gtid-error', change=tagged)
-        self.assertEqual(plan['statements'][0], "SET GTID_NEXT = '7256d98a-c8b1-11f1-be59-aa9276ea306a:mytag:5'")
+        tagged = '7256d98a-c8b1-11f1-be59-aa9276ea306a:mytag:5'
+        def edit(sql, text, n):
+            return text.replace(U + ':13', tagged) if isinstance(text, str) else text
+        plan, _ = self.plan('mysql-8.4-gtid-error', edit=edit)
+        self.assertEqual(plan['statements'][0], "SET GTID_NEXT = '%s'" % tagged)
         self.assertIn('TRANSACTION_GTID_TAG', plan['privileges'])
 
     def test_mariadb_statements(self):
@@ -1017,12 +1061,14 @@ def fake_report(errno=0, running='No', gtid=U + ':1', uptime=100, source='src', 
     """A minimal replication-1.0 report for the loop logic."""
     error = {'errno': errno, 'message': ('Error %d on table shop.t' % errno) if errno else None, 'timestamp': None,
              'table': 'shop.t' if errno else None, 'end_log_pos': None}
+    relay = {'gtid': gtid, 'anonymous': False, 'events': 2, 'end_log_pos': None, 'complete': True,
+             'event_end_positions': [], 'tables': ['shop.t']} if errno and gtid else None
     c = {'name': name, 'kind': kind or 'replication', 'judged': kind != 'group_replication',
          'source': {'host': source, 'port': 3306, 'uuid': None},
          'io': {'running': 'Yes', 'state': None, 'error': {'errno': 0, 'message': None, 'timestamp': None}},
          'sql': {'running': 'Yes' if not errno and running == 'Yes' else running, 'state': None, 'error': error},
          'lag_s': 0, 'position': {'exec_file': 'b.1', 'exec_pos': pos, 'relay_log_file': 'r.1', 'relay_log_pos': pos, 'skip_counter': 0},
-         'agat': 'OFF', 'failing_gtid': gtid if errno else None, 'relay': None, 'status': 'problem' if errno else 'ok',
+         'agat': 'OFF', 'failing_gtid': gtid if errno else None, 'relay': relay, 'status': 'problem' if errno else 'ok',
          'worker': {}}
     return {'schema_version': rp.SCHEMA_VERSION, 'engine': 'mysql', 'server_version': '8.4.11', 'available': True,
             'replica': True, 'uptime_s': uptime, 'global_skip_counter': 0, 'gtid': {'mode': mode}, 'settings': {}, 'channels': [c],
@@ -1276,8 +1322,79 @@ class TestWorkerStoppedBehindAFailure(unittest.TestCase):
         self.assertEqual(plan['identity']['last_sql_errno'], 3030, 'the re-read compares the status as it is')
         self.assertEqual(plan['identity']['gtid'], self.U3 + ':15')
         self.assertEqual(plan['error']['errno'], 1062)
+        self.assertEqual(c['failure']['worker_id'], 1)
+        self.assertEqual(c['failure']['status_message'], c['sql']['error']['message'])
         self.assertIn('Duplicate entry', plan['error']['message'])
         self.assertTrue(any('3030' in n for n in plan['notes']))
+
+    def test_3030_keeps_its_note_and_worker_identity_without_summary_note(self):
+        report, _ = status('mysql-8.4-mta-3030-error')
+        plan = channel(report)['skip_plan']
+        self.assertTrue(any('The status reports error 3030:' in note for note in plan['notes']))
+        self.assertFalse(any("The status shows the coordinator's summary" in note for note in plan['notes']))
+        self.assertEqual(plan['identity']['worker_error'], {
+            key: plan['error'][key] for key in ('errno', 'message', 'timestamp', 'table')})
+
+    def test_multiple_real_failures_follow_source_log_order_before_timestamp(self):
+        for log_kind, later_file, later_pos in (('source', 'binlog.000003', 10000),
+                                                ('master', 'binlog.000003', 10000),
+                                                ('source', 'binlog.000004', 100)):
+            with self.subTest(log_kind=log_kind, later_file=later_file, later_pos=later_pos):
+                def edit(sql, text, n):
+                    if 'replication_applier_status_by_worker' not in sql:
+                        return text
+                    rows = [line.split('\t') for line in text.splitlines()]
+                    first = next(row for row in rows if row[1] == '1')
+                    later = next(row for row in rows if row[1] == '3')
+                    # Worker 3 fails first in wall-clock time, but its :17 is
+                    # after worker 1's :15 in the source binary log.
+                    later[:] = first[:]
+                    later[1] = '3'
+                    later[3] = first[3].replace('Worker 1', 'Worker 3').replace(self.U3 + ':15', self.U3 + ':17')
+                    later[3] = later[3].replace('binlog.000003', later_file).replace('2793', str(later_pos))
+                    later[4] = '2026-10-15 18:12:29.263426'
+                    later[5] = self.U3 + ':17'
+                    for row in rows:
+                        row[3] = row[3].replace('at source log', 'at %s log' % log_kind)
+                    return '\n'.join('\t'.join(row) for row in rows) + '\n'
+
+                report, _ = status('mysql-8.4-mta-3030-error', edit=edit)
+                c = channel(report)
+                plan = c['skip_plan']
+                self.assertEqual([row['worker_id'] for row in c['worker']['failed']], [1, 3, 2])
+                self.assertEqual(c['worker']['failing_worker_id'], 1)
+                self.assertEqual(c['failure']['worker_id'], 1)
+                self.assertEqual(c['failure']['end_log_pos'], 2793)
+                self.assertEqual(c['failing_gtid'], self.U3 + ':15')
+                self.assertTrue(plan['available'], plan['message'])
+                self.assertEqual(plan['statements'][0], "SET GTID_NEXT = '%s:15'" % self.U3)
+                self.assertEqual(plan['identity']['gtid'], self.U3 + ':15')
+                self.assertEqual(plan['identity']['worker_error']['message'], c['worker']['error']['message'])
+                self.assertIn("Workers 1 and 3 failed; myflames skips the one earliest in the source's binary log "
+                              "(worker 1, %s:15). The other fails again after the restart and needs its own review."
+                              % self.U3, plan['notes'])
+
+    def test_workers_without_source_positions_fall_back_to_timestamp(self):
+        def edit(sql, text, n):
+            if 'replication_applier_status_by_worker' not in sql:
+                return text
+            rows = [line.split('\t') for line in text.splitlines()]
+            first = next(row for row in rows if row[1] == '1')
+            later = next(row for row in rows if row[1] == '3')
+            later[:] = first[:]
+            later[1] = '3'
+            later[3] = first[3].replace('Worker 1', 'Worker 3').replace(self.U3 + ':15', self.U3 + ':17')
+            later[4] = '2026-10-15 18:12:29.263426'
+            later[5] = self.U3 + ':17'
+            for row in (first, later):
+                row[3] = re.sub(r' at source log [^,]+, end_log_pos \d+;', ';', row[3], count=1)
+            return '\n'.join('\t'.join(row) for row in rows) + '\n'
+
+        report, _ = status('mysql-8.4-mta-3030-error', edit=edit)
+        c = channel(report)
+        self.assertEqual([row['worker_id'] for row in c['worker']['failed']], [3, 1, 2])
+        self.assertEqual(c['worker']['failing_worker_id'], 3)
+        self.assertEqual(c['failing_gtid'], self.U3 + ':17')
 
     def test_no_plan_when_only_the_stopped_worker_is_visible(self):
         def edit(sql, text, n):
@@ -1288,6 +1405,10 @@ class TestWorkerStoppedBehindAFailure(unittest.TestCase):
         report, conn = status('mysql-8.4-mta-3030-error', edit=edit)
         c = channel(report)
         self.assertIsNone(rp.effective_error(c))
+        self.assertEqual(c['failure']['errno'], 3030)
+        self.assertEqual(c['failure']['message'], c['sql']['error']['message'])
+        self.assertIsNone(c['failure']['worker_id'])
+        self.assertIsNone(c['failure']['status_message'])
         self.assertIsNone(c['failing_gtid'])
         self.assertFalse(c['skip_plan']['available'])
         self.assertIn('cannot tell which transaction to skip', c['skip_plan']['message'])
@@ -1309,6 +1430,879 @@ class TestWorkerStoppedBehindAFailure(unittest.TestCase):
         final, unused_clock, unused_loop = h.run(codes=(3030,), max_skips=1)
         self.assertEqual(final['stop_reason'], 'unselected_error', 'the error that failed is 1062, not 3030')
         self.assertEqual(h.skips, [])
+
+
+class CapturedPacketReplay(ReplayConn):
+    """Replay the December captures through the existing synthetic adapter.
+
+    These captures include the target-evidence prefix in each SQL packet and
+    response. Unwrap both together before ReplayConn supplies its explicitly
+    synthetic identity. The status, workers and relay rows stay as captured;
+    neither the recording nor its stored report is changed.
+    """
+
+    def __init__(self, calls, *args, **kwargs):
+        from _reviewed_replay import evidence_body
+        unwrapped = []
+        for original in calls:
+            call = list(original)
+            body, marker = evidence_body(call[0])
+            if marker and call[1] is not None:
+                if call[1].startswith('<?xml'):
+                    results = re.findall(r'<resultset\b[^>]*(?:/>|>.*?</resultset>)', call[1], re.S)
+                    assert len(results) >= 4 and marker in results[2], 'missing captured XML evidence'
+                    call[1] = '\n'.join(results[3:])
+                else:
+                    _prefix, separator, response = call[1].partition(marker + '\n')
+                    assert separator, 'missing captured batch evidence'
+                    call[1] = response
+            call[0] = body
+            unwrapped.append(call)
+        super(CapturedPacketReplay, self).__init__(unwrapped, *args, **kwargs)
+
+
+class TestRecordedPartitionFailure(unittest.TestCase):
+    """Live four-worker replicas stopped by a failed DROP PARTITION query."""
+
+    def check_recording(self, name, end_log_pos, timestamp):
+        # status() still uses the common fixture supplements, including the
+        # optional reads absent from these captures. Only transport framing
+        # differs from the older mysql-5.7-error recording.
+        with mock.patch(__name__ + '.ReplayConn', CapturedPacketReplay):
+            report, _conn = status(name)
+        c = channel(report)
+        reason = 'Error in list of partitions to DROP'
+        expected = {
+            'errno': 1507, 'message': c['worker']['error']['message'],
+            'timestamp': timestamp, 'worker_id': 1, 'reason': reason,
+            'database': None,
+            'statement': 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127',
+            'statement_cut': False, 'table': None, 'end_log_pos': end_log_pos,
+            'status_message': c['sql']['error']['message']}
+        self.assertEqual(c['failure'], expected)
+        self.assertTrue(expected['status_message'].startswith(
+            'Coordinator stopped because there were error(s) in the worker(s)'))
+        self.assertIn("; Error '" + reason + "' on query.", expected['message'])
+        plan = c['skip_plan']
+        self.assertTrue(plan['available'], plan['message'])
+        self.assertEqual(plan['method'], 'empty_gtid_transaction')
+        self.assertEqual(plan['error'], {key: value for key, value in expected.items() if key != 'status_message'})
+        self.assertEqual(plan['identity']['worker_error'], {
+            key: expected[key] for key in ('errno', 'message', 'timestamp', 'table')})
+        self.assertEqual(rp.check_expect(plan['identity']), plan['identity'])
+        self.assertTrue(any('worker 1' in why.lower() and reason in why for why in c['status_why']),
+                        c['status_why'])
+
+    def test_mysql_84_partition_error_recording(self):
+        self.check_recording('mysql-8.4-mta-partition-error', 2071, '2026-12-06 15:18:29.553679')
+
+    def test_mysql_57_partition_error_recording(self):
+        self.check_recording('mysql-5.7-mta-partition-error', 1792, '2026-12-06 15:18:29')
+
+
+class TestWorkerFailureDetails(unittest.TestCase):
+    GTID = '2eb40aff-d363-11ee-abc9-001e1e8f6574:148098871299'
+    PREFIX = ("Worker 1 failed executing transaction '%s' at master log mysql-bin.090021, "
+              "end_log_pos 163086271" % GTID)
+    STATEMENT = 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'
+    MESSAGE = (PREFIX + "; Error 'Error in list of partitions to DROP' on query. "
+               "Default database: 'nextbilling'. Query: '" + STATEMENT + "'")
+    SUMMARY = ("Coordinator stopped because there were error(s) in the worker(s). "
+               "The most recent failure being: " + PREFIX + ". See error log and/or "
+               "performance_schema.replication_applier_status_by_worker table for more details "
+               "about this failure or others, if any.")
+
+    @classmethod
+    def owner_edit(cls, sql, text, n):
+        # Keep the GTID the same in status, worker and relay evidence.
+        if text is None:
+            return text
+        text = text.replace(U + ':15', cls.GTID)
+        if '<resultset' in text and 'STATUS' in sql:
+            for key, value in (('Last_SQL_Errno', '1507'), ('Last_SQL_Error', cls.SUMMARY)):
+                text = re.sub(r'(<field name="%s">).*?(</field>)' % key,
+                              lambda match: match.group(1) + value + match.group(2), text)
+        if 'replication_applier_status_by_worker' in sql:
+            rows = []
+            for line in text.splitlines():
+                row = line.split('\t')
+                if len(row) > 4 and row[1] == '1':
+                    row[2:5] = ['1507', cls.MESSAGE, '2026-12-06 11:53:25']
+                rows.append('\t'.join(row))
+            text = '\n'.join(rows) + '\n'
+        return text
+
+    def test_error_parts_owner_query(self):
+        self.assertEqual(rp.error_parts(self.MESSAGE), {
+            'reason': 'Error in list of partitions to DROP', 'database': 'nextbilling',
+            'statement': self.STATEMENT, 'statement_cut': False, 'table': None,
+            'end_log_pos': 163086271})
+
+    def test_error_parts_recorded_row_event(self):
+        report, _ = status('mysql-8.4-on-permissive-error')
+        message = channel(report)['worker']['error']['message']
+        self.assertEqual(rp.error_parts(message), {
+            'reason': "Duplicate entry '31' for key 't.PRIMARY'", 'database': None,
+            'statement': None, 'statement_cut': False, 'table': 'shop.t', 'end_log_pos': 2832})
+
+    def test_error_parts_row_event_without_condition_omits_event_location(self):
+        for log_kind in ('source', 'master'):
+            with self.subTest(log_kind=log_kind):
+                message = ("Could not execute Write_rows event on table shop.t; handler error HA_ERR_FOUND_DUPP_KEY; "
+                           "the event's %s log binlog.000003, end_log_pos 2832" % log_kind)
+                self.assertEqual(rp.error_parts(message), {
+                    'reason': 'handler error HA_ERR_FOUND_DUPP_KEY', 'database': None,
+                    'statement': None, 'statement_cut': False, 'table': 'shop.t', 'end_log_pos': 2832})
+
+    def test_error_parts_quoted_statement_and_empty_database(self):
+        statement = "INSERT INTO t VALUES ('it''s broken', 'Query: quoted')"
+        message = "Error 'Duplicate entry '31' for key 't.PRIMARY'' on query. Default database: ''. Query: '%s'" % statement
+        self.assertEqual(rp.error_parts(message), {
+            'reason': "Duplicate entry '31' for key 't.PRIMARY'", 'database': None,
+            'statement': statement, 'statement_cut': False, 'table': None, 'end_log_pos': None})
+
+    def test_error_parts_cut_statement_and_utf8_byte_limit(self):
+        cut = self.MESSAGE[:-1]
+        self.assertEqual(rp.error_parts(cut)['statement'], self.STATEMENT)
+        self.assertTrue(rp.error_parts(cut)['statement_cut'])
+        prefix = "Error 'failure' on query. Default database: 'db'. Query: '"
+        for size, expected in ((1022, False), (1023, True), (1024, True)):
+            with self.subTest(bytes=size):
+                statement = 'x' * (size - len(prefix) - 1)
+                message = prefix + statement + "'"
+                self.assertEqual(len(message.encode('utf-8')), size)
+                self.assertEqual(rp.error_parts(message)['statement'], statement)
+                self.assertIs(rp.error_parts(message)['statement_cut'], expected)
+        message = prefix + ('\u00e9' * 500) + "'"
+        self.assertLess(len(message), 1023)
+        self.assertGreaterEqual(len(message.encode('utf-8')), 1023)
+        self.assertTrue(rp.error_parts(message)['statement_cut'])
+
+    def test_error_parts_group_replication_prefix(self):
+        message = "Worker 3 failed executing transaction '%s'; Error 'bad query' on query. Default database: 'shop'. Query: 'ALTER TABLE t DROP COLUMN c'" % self.GTID
+        self.assertEqual(rp.error_parts(message), {
+            'reason': 'bad query', 'database': 'shop', 'statement': 'ALTER TABLE t DROP COLUMN c',
+            'statement_cut': False, 'table': None, 'end_log_pos': None})
+
+    def test_error_parts_plain_empty_and_summary(self):
+        self.assertEqual(rp.error_parts('An applier error'), {
+            'reason': 'An applier error', 'database': None, 'statement': None,
+            'statement_cut': False, 'table': None, 'end_log_pos': None})
+        for message in ('', None, self.SUMMARY):
+            with self.subTest(message=message):
+                self.assertIsNone(rp.error_parts(message)['reason'])
+
+    def test_summary_uses_matching_workers_own_error(self):
+        report, _ = status('mysql-8.4-on-permissive-error')
+        c = channel(report)
+        failure = c['failure']
+        self.assertEqual(failure, {
+            'errno': 1062, 'message': c['worker']['error']['message'],
+            'timestamp': '2026-10-15 16:12:04.671133', 'worker_id': 1,
+            'reason': "Duplicate entry '31' for key 't.PRIMARY'", 'database': None,
+            'statement': None, 'statement_cut': False, 'table': 'shop.t', 'end_log_pos': 2832,
+            'status_message': c['sql']['error']['message']})
+        self.assertEqual(c['worker']['failed'], [dict(c['worker']['error'], worker_id=1, applying_transaction=U + ':15')])
+        self.assertEqual(c['failing_gtid'], U + ':15')
+        self.assertIn("stopped with error 1062 (worker 1): Duplicate entry '31' for key 't.PRIMARY'",
+                      c['status_why'][0])
+        plan = c['skip_plan']
+        for key in failure:
+            if key != 'status_message':
+                self.assertEqual(plan['error'][key], failure[key], key)
+        self.assertEqual(plan['identity']['worker_error'], {
+            key: failure[key] for key in ('errno', 'message', 'timestamp', 'table')})
+        self.assertEqual(rp.check_expect(plan['identity']), plan['identity'])
+        self.assertIn("The status shows the coordinator's summary; the error above is worker 1's own, "
+                      "from performance_schema.replication_applier_status_by_worker.", plan['notes'])
+        incomplete = dict(plan['identity'])
+        del incomplete['worker_error']
+        _verified, refusal = rp.verify_identity(c, plan, rp.check_expect(incomplete))
+        self.assertIn('worker error', refusal)
+
+    def test_owner_drop_partition_failure_and_text(self):
+        report, _ = status('mysql-8.4-on-permissive-error', edit=self.owner_edit)
+        c = channel(report)
+        self.assertEqual(c['failure'], dict(rp.error_parts(self.MESSAGE), errno=1507,
+            message=self.MESSAGE, timestamp='2026-12-06 11:53:25', worker_id=1,
+            status_message=self.SUMMARY))
+        self.assertEqual(c['failing_gtid'], self.GTID)
+        self.assertEqual(c['skip_plan']['error']['statement'], self.STATEMENT)
+        text = rp.format_text(report)
+        self.assertIn('Worker 1', text)
+        self.assertIn('Reason: Error in list of partitions to DROP', text)
+        self.assertIn('Statement: ' + self.STATEMENT, text)
+        def cut_edit(sql, text, n):
+            text = self.owner_edit(sql, text, n)
+            return text.replace(self.MESSAGE, self.MESSAGE[:-1]) \
+                if 'replication_applier_status_by_worker' in sql else text
+        cut_report, _ = status('mysql-8.4-on-permissive-error', edit=cut_edit)
+        self.assertIn('Statement: ' + self.STATEMENT + ' (cut by the server)', rp.format_text(cut_report))
+
+    def test_mismatched_worker_does_not_replace_summary(self):
+        changes = (("'%s:15'" % U, "'%s:16'" % U), ('\t1062\t', '\t1032\t'),
+                   ('Worker 1 failed', 'Worker 2 failed'), ('binlog.000003', 'binlog.000004'),
+                   ('end_log_pos 2832', 'end_log_pos 2833'), ('\t1\t1062', '\t2\t1062'))
+        for old, new in changes:
+            with self.subTest(change=(old, new)):
+                def edit(sql, text, n):
+                    return text.replace(old, new) if 'replication_applier_status_by_worker' in sql else text
+                report, _ = status('mysql-8.4-on-permissive-error', edit=edit)
+                c = channel(report)
+                self.assertEqual(rp.effective_error(c), c['sql']['error'])
+                self.assertEqual(c['failure']['message'], c['sql']['error']['message'])
+                self.assertIsNone(c['failure']['worker_id'])
+                self.assertIsNone(c['failure']['status_message'])
+                self.assertIsNone(c['failure']['reason'])
+                self.assertNotIn('worker_error', c['skip_plan']['identity'])
+
+    def test_changed_worker_message_invalidates_identity(self):
+        original, _ = status('mysql-8.4-on-permissive-error')
+        def edit(sql, text, n):
+            return text.replace("Duplicate entry '31'", "Duplicate entry '32'") \
+                if 'replication_applier_status_by_worker' in sql else text
+        changed, _ = status('mysql-8.4-on-permissive-error', edit=edit)
+        c = channel(changed)
+        self.assertEqual(c['sql']['error'], channel(original)['sql']['error'])
+        _verified, refusal = rp.verify_identity(c, c['skip_plan'], channel(original)['skip_plan']['identity'])
+        self.assertIn('worker error message', refusal)
+
+    def test_single_thread_mysql_and_mariadb_use_status_error(self):
+        for name, channel_name, reason, table in (
+                ('mysql-5.7-error', '', "Duplicate entry '7' for key 'PRIMARY'", 'review.repl_probe'),
+                ('mariadb-11.4-error', 'src1', "Duplicate entry '20' for key 'PRIMARY'", 'shop.t')):
+            with self.subTest(fixture=name):
+                report, _ = status(name)
+                c = channel(report, channel_name)
+                failure = c['failure']
+                self.assertEqual(failure['message'], c['sql']['error']['message'])
+                self.assertEqual(failure['timestamp'], c['sql']['error']['timestamp'])
+                self.assertEqual(failure['reason'], reason)
+                self.assertEqual(failure['table'], table)
+                self.assertIsNone(failure['worker_id'])
+                self.assertIsNone(failure['status_message'])
+
+    def test_healthy_channels_have_no_failure(self):
+        for name in ('mysql-8.4-healthy', 'mariadb-11.4-healthy'):
+            report, _ = status(name)
+            self.assertTrue(report['channels'])
+            for c in report['channels']:
+                self.assertIn('failure', c)
+                self.assertIsNone(c['failure'])
+
+    def test_loop_unselected_error_uses_worker_message(self):
+        report, _ = status('mysql-8.4-on-permissive-error')
+        harness = LoopHarness([report])
+        with mock.patch.object(rp, 'read_receiver_identity', return_value=((1, 'version-check', 1),)):
+            final, _clock, _loop = harness.run(codes=(1032,), max_skips=1)
+        self.assertEqual(final['stop_reason'], 'unselected_error')
+        self.assertIn(channel(report)['worker']['error']['message'], final['error'])
+        self.assertEqual(harness.skips, [])
+
+
+class TestServerWrittenTransactionFields(ReplicationCase):
+    """Failing GTID, source position and table come only from server-written fields."""
+
+    SRC84 = '7256d98a-c8b1-11f1-be59-aa9276ea306a'
+    SUMMARY84 = (
+        "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: "
+        "Worker 1 failed executing transaction '%s:13' at source log binlog.000003, end_log_pos 2256. See error log "
+        "and/or performance_schema.replication_applier_status_by_worker table for more details about this failure "
+        "or others, if any." % SRC84
+    )
+    WORKER84 = (
+        "Worker 1 failed executing transaction '%s:13' at source log binlog.000003, end_log_pos 2256; Could not execute "
+        "Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', Error_code: 1062; handler error "
+        "HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256" % SRC84
+    )
+
+    @classmethod
+    def sts84_edit(cls, text, errno='1146', applying=None, relay_gtid=None, executed=None):
+        def edit(sql, out, n):
+            if not out or not isinstance(out, str):
+                return out
+            if 'REPLICA STATUS' in sql and '<resultset' in out:
+                out = out.replace(cls.SUMMARY84, text.replace('&', '&amp;').replace('<', '&lt;'))
+                out = out.replace('<field name="Last_SQL_Errno">1062</field>', '<field name="Last_SQL_Errno">%s</field>' % errno)
+                out = out.replace('<field name="Last_Errno">1062</field>', '<field name="Last_Errno">%s</field>' % errno)
+                if executed is not None:
+                    out = out.replace('%s:1-12,' % cls.SRC84, '%s:%s,' % (cls.SRC84, executed))
+            elif 'replication_applier_status_by_worker' in sql:
+                first = out.split('\n')[0].replace(cls.WORKER84, text).replace('\t1\t1062\t', '\t0\t%s\t' % errno, 1)
+                if applying is not None:
+                    first = first.replace('\t%s:13\t2026-10-15 16:11:00.529635' % cls.SRC84,
+                                          '\t%s\t2026-10-15 16:11:00.529635' % applying)
+                out = first + '\n'
+            elif 'SHOW GLOBAL VARIABLES' in sql:
+                out = out.replace('replica_parallel_workers\t4', 'replica_parallel_workers\t0').replace(
+                    'slave_parallel_workers\t4', 'slave_parallel_workers\t0')
+            elif relay_gtid is not None and 'RELAYLOG EVENTS' in sql and 'LIMIT 100' in sql:
+                out = out.replace("GTID_NEXT= '%s:13'" % cls.SRC84, "GTID_NEXT= '%s'" % relay_gtid)
+            return out
+        return edit
+
+    def test_failing_transaction_states_and_sources(self):
+        prefix = "Worker 1 failed executing transaction '%s' at source log binlog.000003, end_log_pos 2256"
+        w_gtid = prefix % (self.SRC84 + ':13') + '; Error'
+        summary_gtid = rp._COORDINATOR_SUMMARY + (prefix % (self.SRC84 + ':13')) + '. See error log'
+        c_worker = {
+            'sql': {'error': {'errno': 1062, 'message': summary_gtid}},
+            'worker': {'failed': [{'worker_id': 1, 'errno': 1062, 'message': w_gtid,
+                                   'applying_transaction': self.SRC84 + ':13'}]},
+        }
+        self.assertEqual(rp.failing_transaction(c_worker),
+                         {'gtid': self.SRC84 + ':13', 'state': 'gtid', 'from': 'worker'})
+
+        w_anon = prefix % 'ANONYMOUS' + '; Error'
+        summary_anon = rp._COORDINATOR_SUMMARY + (prefix % 'ANONYMOUS') + '. See error log'
+        c_anon = {
+            'sql': {'error': {'errno': 1062, 'message': summary_anon}},
+            'worker': {'failed': [{'worker_id': 1, 'errno': 1062, 'message': w_anon,
+                                   'applying_transaction': 'anonymous'}]},
+        }
+        self.assertEqual(rp.failing_transaction(c_anon), {'gtid': None, 'state': 'anonymous', 'from': 'worker'})
+        self.assertIsNone(rp.failing_gtid(c_anon))
+
+        c_conflict = {
+            'sql': {'error': {'errno': 1062, 'message': summary_gtid}},
+            'worker': {'failed': [{'worker_id': 1, 'errno': 1062, 'message': w_gtid,
+                                   'applying_transaction': self.SRC84 + ':14'}]},
+        }
+        self.assertEqual(rp.failing_transaction(c_conflict), {'gtid': None, 'state': 'conflict', 'from': 'worker'})
+        self.assertIsNone(rp.failing_gtid(c_conflict))
+
+        c_3030_hidden = {
+            'sql': {'error': {'errno': 3030, 'message': summary_gtid}},
+            'worker': {'failed': [{'worker_id': 2, 'errno': 3030, 'message': w_gtid,
+                                   'applying_transaction': self.SRC84 + ':13'}]},
+            'relay': {'gtid': self.SRC84 + ':13'},
+        }
+        self.assertEqual(rp.failing_transaction(c_3030_hidden), {'gtid': None, 'state': 'unknown', 'from': None})
+        self.assertEqual(rp._channel_transaction(c_3030_hidden)[0], None)
+
+        c_3030_unknown_worker = {
+            'sql': {'error': {'errno': 3030, 'message': summary_gtid}},
+            'worker': {'failed': [{'worker_id': 1, 'errno': 1062, 'message': 'plain error without prefix',
+                                   'applying_transaction': None}]},
+            'relay': {'gtid': self.SRC84 + ':13'},
+        }
+        self.assertEqual(rp.failing_transaction(c_3030_unknown_worker),
+                         {'gtid': None, 'state': 'unknown', 'from': 'worker'})
+        self.assertEqual(rp._channel_transaction(c_3030_unknown_worker)[0], None)
+
+    def test_single_threaded_84_ignores_injected_gtid_in_statement_and_row_values(self):
+        true_gtid = self.SRC84 + ':13'
+        evil_gtid = self.SRC84 + ':999'
+        cases = (
+            ('honest query', '1146',
+             "Error 'Table 'ignored_db.t1' doesn't exist' on query. Default database: 'shop'. "
+             "Query: 'CREATE TABLE shop.t2 LIKE ignored_db.t1'"),
+            ('crafted comment', '1146',
+             "Error 'Table 'ignored_db.t1' doesn't exist' on query. Default database: 'shop'. "
+             "Query: 'CREATE TABLE shop.t2 LIKE ignored_db.t1 /* failed executing transaction '%s' */'" % evil_gtid),
+            ('crafted row value', '1062',
+             "Could not execute Write_rows event on table shop.t; Duplicate entry "
+             "'x failed executing transaction '%s' y' for key 't.PRIMARY', Error_code: 1062; "
+             "handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 2256" % evil_gtid),
+            ('capped row value', '1062',
+             "Could not execute Write_rows event on table shop.t; Duplicate entry '"
+             + ("failed executing transaction '%s" % evil_gtid)[:64]
+             + "' for key 't.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; "
+               "the event's source log binlog.000003, end_log_pos 2256"),
+            ('mariadb gtid text in mysql row value', '1062',
+             "Could not execute Write_rows event on table shop.t; Duplicate entry 'x Gtid 9-9-999 y' for key "
+             "'t.PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; "
+             "the event's source log binlog.000003, end_log_pos 2256"),
+        )
+        for label, errno, text in cases:
+            with self.subTest(case=label):
+                report, _ = status('mysql-8.4-gtid-error', edit=self.sts84_edit(text, errno=errno))
+                c = channel(report)
+                plan = c['skip_plan']
+                self.assertEqual(rp.failing_transaction(c),
+                                 {'gtid': true_gtid, 'state': 'gtid', 'from': 'applier'})
+                self.assertEqual(c['failing_gtid'], true_gtid)
+                self.assertTrue(plan['available'], plan['message'])
+                self.assertEqual(plan['method'], 'empty_gtid_transaction')
+                self.assertEqual(plan['statements'][0], "SET GTID_NEXT = '%s'" % true_gtid)
+                self.assertNotIn(':999', ' '.join(plan['statements']))
+                self.assertNotIn('9-9-999', ' '.join(plan['statements']))
+                self.assertEqual(plan['identity']['gtid'], true_gtid)
+                self.assertNotIn('worker_error', plan['identity'])
+
+    def test_single_threaded_57_uses_relay_gtid_and_ignores_injected_gtid(self):
+        src = '35bf638d-f188-11f1-a8ab-f6e968b21954'
+        summary = (
+            "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: "
+            "Worker 1 failed executing transaction '%s:11' at master log mysql-bin.000003, end_log_pos 1792. "
+            "See error log and/or performance_schema.replication_applier_status_by_worker table for more details "
+            "about this failure or others, if any." % src
+        )
+        prefix = "Worker 1 failed executing transaction '%s:11' at master log mysql-bin.000003, end_log_pos 1792; " % src
+        stmt = 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'
+        data = fixture('replication', 'mysql-5.7-mta-partition-error')
+        for label, extra in (('honest', ''), ('crafted', " /* failed executing transaction '%s:999' */" % src)):
+            with self.subTest(case=label):
+                text = "Error 'Error in list of partitions to DROP' on query. Default database: ''. Query: '%s%s'" % (stmt, extra)
+
+                def edit(sql, out, n):
+                    if not out or not isinstance(out, str):
+                        return out
+                    if 'SLAVE STATUS' in sql and '<resultset' in out:
+                        out = out.replace(summary, text)
+                    elif 'replication_applier_status_by_worker' in sql:
+                        out = out.split('\n')[0].replace(prefix, '').replace(stmt, stmt + extra).replace(
+                            '\t1\t1507\t', '\t0\t1507\t', 1) + '\n'
+                    elif 'SHOW GLOBAL VARIABLES' in sql:
+                        out = out.replace('slave_parallel_workers\t4', 'slave_parallel_workers\t0')
+                    return out
+
+                report = rp.read_status(CapturedPacketReplay(data['calls'], edit=edit))
+                c = channel(report)
+                plan = c['skip_plan']
+                self.assertEqual(rp.failing_transaction(c), {'gtid': None, 'state': 'unknown', 'from': 'applier'})
+                self.assertEqual(c['failing_gtid'], src + ':11')
+                self.assertTrue(plan['available'], plan['message'])
+                self.assertEqual(plan['method'], 'empty_gtid_transaction')
+                self.assertEqual(plan['statements'][0], "SET GTID_NEXT = '%s:11'" % src)
+                self.assertNotIn(':999', ' '.join(plan['statements']))
+
+    def test_mixed_anonymous_and_gtid_workers_keep_one_row_and_never_skip_other_worker(self):
+        p = self.SRC84
+        sum_old = "Worker 1 failed executing transaction '%s:15' at source log binlog.000003, end_log_pos 2832" % p
+        sum_new = "Worker 1 failed executing transaction 'ANONYMOUS' at source log binlog.000003, end_log_pos 2832"
+        empty2 = '\t2\t0\t\t0000-00-00 00:00:00.000000\t\t0000-00-00 00:00:00.000000\tNULL\t\t0000-00-00 00:00:00.000000\tNULL\n'
+        row2 = (
+            "\t2\t1032\tWorker 2 failed executing transaction '%s:14' at source log binlog.000003, end_log_pos 2500; "
+            "Could not execute Delete_rows event on table shop.orders; Can't find record in 'orders', Error_code: 1032; "
+            "handler error HA_ERR_KEY_NOT_FOUND; the event's source log binlog.000003, end_log_pos 2500\t"
+            "2026-10-15 16:12:04.600000\t%s:14\t2026-10-15 16:12:04.500000\t2234000\t\t0000-00-00 00:00:00.000000\tNULL\n"
+            % (p, p)
+        )
+
+        def mixed(sql, out, n):
+            if not isinstance(out, str):
+                return out
+            if 'REPLICA STATUS' in sql and '<resultset' in out:
+                out = out.replace(sum_old, sum_new)
+            elif 'replication_applier_status_by_worker' in sql:
+                out = out.replace(sum_old, sum_new).replace(
+                    '\t%s:15\t2026-10-15 16:12:04.669534' % p, '\tANONYMOUS\t2026-10-15 16:12:04.669534').replace(empty2, row2)
+            elif 'RELAYLOG EVENTS' in sql and 'LIMIT 100' in sql:
+                out = out.replace("GTID_NEXT= '%s:15'" % p, "GTID_NEXT= '%s:14'" % p)
+            return out
+
+        report, _ = status('mysql-8.4-on-permissive-error', edit=mixed)
+        c = channel(report)
+        plan = c['skip_plan']
+        self.assertEqual([f['worker_id'] for f in c['worker']['failed']], [2, 1])
+        self.assertEqual(rp.failing_transaction(c), {'gtid': None, 'state': 'anonymous', 'from': 'worker'})
+        self.assertIsNone(c['failing_gtid'])
+        # sql.error table and end_log_pos come from the effective worker (1), not failing[0] (2).
+        self.assertEqual((c['sql']['error']['table'], c['sql']['error']['end_log_pos']), ('shop.t', 2832))
+        self.assertEqual(c['failure']['worker_id'], 1)
+        self.assertEqual((plan['error']['errno'], plan['error']['worker_id'], plan['error']['table']), (1062, 1, 'shop.t'))
+        self.assertIsNone(plan['identity']['gtid'])
+        self.assertEqual(plan['identity']['worker_error']['errno'], 1062)
+        self.assertEqual(plan['identity']['worker_error']['table'], 'shop.t')
+        self.assertIn("transaction 'ANONYMOUS'", plan['identity']['worker_error']['message'])
+        self.assertNotIn(':14', ' '.join(plan['statements']))
+        self.assertFalse(plan['available'])
+        self.assertIn('anonymous', plan['message'])
+
+    def test_mariadb_row_value_gtid_text_keeps_plan_available_and_uses_relay_gtid(self):
+        def crafted(sql, out, n):
+            return out.replace("Duplicate entry '40' for key", "Duplicate entry 'x Gtid 9-9-999 y' for key") \
+                if isinstance(out, str) else out
+
+        report, _ = status('mariadb-11.4-default-error', edit=crafted)
+        c = channel(report)
+        plan = c['skip_plan']
+        self.assertEqual(rp.failing_transaction(c), {'gtid': None, 'state': 'unknown', 'from': None})
+        self.assertEqual(c['failing_gtid'], c['relay']['gtid'])
+        self.assertNotEqual(c['failing_gtid'], '9-9-999')
+        self.assertTrue(plan['available'], plan['message'])
+        self.assertEqual(plan['method'], 'skip_counter')
+        self.assertEqual(plan['identity']['gtid'], c['relay']['gtid'])
+        self.assertEqual(plan['skip']['gtid'], c['relay']['gtid'])
+
+    def test_conflicting_worker_or_applier_gtids_make_plan_unavailable(self):
+        # Worker prefix GTID disagrees with the same worker's APPLYING_TRANSACTION.
+        for bad_applying in (self.SRC84 + ':14', 'ANONYMOUS'):
+            with self.subTest(worker_applying=bad_applying):
+                def worker_conflict(sql, out, n):
+                    if isinstance(out, str) and 'replication_applier_status_by_worker' in sql:
+                        return out.replace('\t%s:13\t2026-10-15 16:11:00.529635' % self.SRC84,
+                                           '\t%s\t2026-10-15 16:11:00.529635' % bad_applying)
+                    return out
+
+                report, _ = status('mysql-8.4-gtid-error', edit=worker_conflict)
+                c = channel(report)
+                plan = c['skip_plan']
+                self.assertEqual(rp.failing_transaction(c), {'gtid': None, 'state': 'conflict', 'from': 'worker'})
+                self.assertIsNone(c['failing_gtid'])
+                self.assertFalse(plan['available'])
+                self.assertEqual(plan['statements'], [])
+                self.assertIn('APPLYING_TRANSACTION', plan['message'])
+
+        # Single-threaded APPLYING_TRANSACTION disagrees with the relay log GTID.
+        text = ("Error 'Table 'ignored_db.t1' doesn't exist' on query. Default database: 'shop'. "
+                "Query: 'CREATE TABLE shop.t2 LIKE ignored_db.t1'")
+        report, _ = status('mysql-8.4-gtid-error',
+                           edit=self.sts84_edit(text, errno='1146', relay_gtid=self.SRC84 + ':14'))
+        c = channel(report)
+        plan = c['skip_plan']
+        self.assertEqual(rp.failing_transaction(c),
+                         {'gtid': self.SRC84 + ':13', 'state': 'gtid', 'from': 'applier'})
+        self.assertIsNone(c['failing_gtid'])
+        self.assertFalse(plan['available'])
+        self.assertEqual(plan['statements'], [])
+        self.assertIn('APPLYING_TRANSACTION', plan['message'])
+        self.assertIn('relay log', plan['message'])
+
+        # SkipLoop._fresh_guard refuses the same conflicts before any write.
+        loop = rp.SkipLoop(NoConn(), '', [1062, 1146], 1, settle_s=0)
+        with mock.patch.object(rp, 'read_receiver_identity', return_value=((1, 'version-check', 1),)):
+            refusal = loop._fresh_guard(report, c)
+        self.assertEqual(refusal[0], 'refused')
+        self.assertIn('APPLYING_TRANSACTION', refusal[1])
+
+    def test_injected_positions_and_log_names_do_not_affect_error_end_log_pos_or_counter_check(self):
+        # Query events name no table, file or position even when cut right after a fake tail.
+        for msg in (
+            "Error 'Table 'x' doesn't exist' on query. Default database: 'shop'. "
+            "Query: 'SELECT 1 /* on table mysql.user; the event's master log evil.000001, end_log_pos 123 */'",
+            "Error 'Table 'x' doesn't exist' on query. Default database: 'shop'. "
+            "Query: 'SELECT 1; the event's master log evil.000001, end_log_pos 123",
+        ):
+            self.assertEqual(rp._error_details(msg), (None, None, None))
+
+        # Single-threaded MySQL file-position row error with fake log/pos in the row value.
+        fp_summary = (
+            "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: "
+            "Worker 1 failed executing transaction 'ANONYMOUS' at source log binlog.000003, end_log_pos 1928. "
+            "See error log and/or performance_schema.replication_applier_status_by_worker table for more details "
+            "about this failure or others, if any."
+        )
+        fp_worker = (
+            "Worker 1 failed executing transaction 'ANONYMOUS' at source log binlog.000003, end_log_pos 1928; "
+            "Could not execute Write_rows event on table shop.t; Duplicate entry '20' for key 't.PRIMARY', "
+            "Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 1928"
+        )
+        injected_row = (
+            "Could not execute Write_rows event on table shop.t; Duplicate entry "
+            "'master log evil.000009, end_log_pos 123' for key 't.PRIMARY', Error_code: 1062; "
+            "handler error HA_ERR_FOUND_DUPP_KEY; the event's source log binlog.000003, end_log_pos 1928"
+        )
+
+        def fp_sts(sql, out, n):
+            if not isinstance(out, str):
+                return out
+            if 'REPLICA STATUS' in sql and '<resultset' in out:
+                return out.replace(fp_summary, injected_row)
+            if 'replication_applier_status_by_worker' in sql:
+                return out.split('\n')[0].replace(fp_worker, injected_row).replace('\t1\t1062\t', '\t0\t1062\t', 1) + '\n'
+            if 'SHOW GLOBAL VARIABLES' in sql:
+                return out.replace('replica_parallel_workers\t4', 'replica_parallel_workers\t0')
+            return out
+
+        report, _ = status('mysql-8.4-filepos-error', edit=fp_sts)
+        c = channel(report)
+        plan = c['skip_plan']
+        self.assertEqual((c['sql']['error']['table'], c['sql']['error']['end_log_pos']), ('shop.t', 1928))
+        self.assertEqual(plan['skip']['error_end_log_pos'], 1928)
+        self.assertTrue(plan['available'], plan['message'])
+        self.assertEqual(plan['method'], 'skip_counter')
+
+        # MariaDB row error with fake log/pos in the row value stays available with real tail.
+        def maria_edit(sql, out, n):
+            return out.replace("Duplicate entry '40' for key",
+                               "Duplicate entry 'master log x, end_log_pos 123' for key") \
+                if isinstance(out, str) else out
+
+        maria_report, _ = status('mariadb-11.4-default-error', edit=maria_edit)
+        mc = channel(maria_report)
+        self.assertIsNone(mc['sql']['error']['end_log_pos'])
+        self.assertEqual(mc['sql']['error']['table'], 'shop.t')
+        self.assertTrue(mc['skip_plan']['available'], mc['skip_plan']['message'])
+
+    def test_matching_robustness_and_error_parts_bounds(self):
+        data = fixture('replication', 'mysql-8.4-mta-partition-error')
+        true_gtid = '345676df-f188-11f1-b6a2-5a21751c3f24:11'
+        evil_gtid = '345676df-f188-11f1-b6a2-5a21751c3f24:999'
+        stmt = 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127'
+        reason_text = 'Error in list of partitions to DROP'
+
+        def read_with(old, new):
+            def edit(sql, out, n):
+                if isinstance(out, str) and 'replication_applier_status_by_worker' in sql:
+                    return out.replace(old, new)
+                return out
+            return rp.read_status(CapturedPacketReplay(data['calls'], edit=edit))
+
+        # Statement carrying a fake worker message and fake query delimiters is not split.
+        crafted = (stmt + " /* Worker 2 failed executing transaction '" + evil_gtid
+                   + "' at source log binlog.000009, end_log_pos 5; Error 'x' on query. "
+                     "Default database: 'prod'. Query: 'DROP TABLE harmless' */")
+        r1 = read_with(stmt, crafted)
+        c1 = channel(r1)
+        self.assertEqual(c1['skip_plan']['statements'][0], "SET GTID_NEXT = '%s'" % true_gtid)
+        self.assertIsNone(c1['failure']['database'])
+        self.assertIsNone(c1['failure']['statement'])
+        self.assertIsNone(c1['failure']['table'])
+        self.assertIn(stmt, c1['failure']['reason'])
+
+        # Statement carrying fake table, GTID and end_log_pos markers does not forge any field.
+        r2 = read_with(stmt, stmt + " /* failed executing transaction '%s' Gtid 1-2-3 on table mysql.user end_log_pos 7 */" % evil_gtid)
+        c2 = channel(r2)
+        self.assertEqual(c2['skip_plan']['statements'][0], "SET GTID_NEXT = '%s'" % true_gtid)
+        self.assertIsNone(c2['failure']['table'])
+        self.assertIsNone(c2['sql']['error']['table'])
+        self.assertEqual(c2['failure']['end_log_pos'], 2071)
+        self.assertEqual(c2['skip_plan']['skip']['error_end_log_pos'], 2071)
+
+        # Reason text closing the quote early with fake query delimiters is not split.
+        r3 = read_with(
+            "Error '" + reason_text + "' on query.",
+            "Error 'Duplicate entry 'x' on query. Default database: 'prod'. Query: 'UPDATE harmless SET a=1' for key 't.PRIMARY'' on query.")
+        c3 = channel(r3)
+        self.assertEqual(c3['skip_plan']['statements'][0], "SET GTID_NEXT = '%s'" % true_gtid)
+        self.assertIsNone(c3['failure']['database'])
+        self.assertIsNone(c3['failure']['statement'])
+        self.assertIn(stmt, c3['failure']['reason'])
+
+        # Messages longer than 4,096 characters are not split and keep statement_cut True.
+        long_msg = ("Error 'failure' on query. Default database: 'shop'. Query: '" + ('x' * 5000) + "'")
+        parts = rp.error_parts(long_msg)
+        self.assertIsNone(parts['database'])
+        self.assertIsNone(parts['statement'])
+        self.assertTrue(parts['statement_cut'])
+        self.assertLessEqual(len(parts['reason']), 4096)
+
+    def test_skip_loop_single_threaded_crafted_statement_never_writes_injected_gtid(self):
+        import copy
+        from myflames import privileges
+
+        def query_text(value, tail=''):
+            return ("Error 'Duplicate entry '%s' for key 't.PRIMARY'' on query. Default database: 'shop'. "
+                    "Query: 'INSERT INTO t VALUES (%s)%s'" % (value, value, tail))
+
+        r1, _ = status('mysql-8.4-gtid-error',
+                       edit=self.sts84_edit(query_text('20'), errno='1062',
+                                            applying=self.SRC84 + ':13', relay_gtid=self.SRC84 + ':13', executed='1-12'))
+        crafted = query_text('21', " /* failed executing transaction '%s:999' */" % self.SRC84)
+        r2, _ = status('mysql-8.4-gtid-error',
+                       edit=self.sts84_edit(crafted, errno='1062',
+                                            applying=self.SRC84 + ':14', relay_gtid=self.SRC84 + ':14', executed='1-13'))
+        r3, _ = status('mysql-8.4-gtid-error',
+                       edit=self.sts84_edit(crafted, errno='1062',
+                                            applying=self.SRC84 + ':14', relay_gtid=self.SRC84 + ':14', executed='1-13:999'))
+        plan1 = rp.plan_skip(r1, '')
+        clock = FakeTime()
+        reads = [0]
+        script = [r1, r1, r1, r2, r2, r2, r2, r3, r3]
+
+        def read_status(conn):
+            report = copy.deepcopy(script[min(reads[0], len(script) - 1)])
+            reads[0] += 1
+            report['uptime_s'] = report['uptime_s'] + clock.now - 1000.0
+            return report
+
+        conn = TestReviewGateSurfaces.connection()
+        grants = privileges.parse_grants(['GRANT ALL PRIVILEGES ON *.* TO `operator`@`%`'],
+                                         engine='mysql', version='8.4.11')
+        with mock.patch.object(rp, 'read_status', read_status), \
+                mock.patch.object(privileges, 'read_privileges', return_value=grants), \
+                mock.patch.object(rp, 'read_receiver_identity', return_value=((1, 'version-check', 1),)):
+            loop = rp.SkipLoop(conn, '', [1062], 5, clock=clock.monotonic, sleep=clock.sleep, settle_s=0,
+                               expect={'engine': 'mysql', 'server_identity': plan1['identity']['server_identity']},
+                               first_failure=plan1['identity'], statements=plan1['statements'])
+            final = loop.run()
+        writes = [call.args[0] for call in conn.run_write.call_args_list]
+        self.assertEqual(len(writes), 2)
+        self.assertIn("SET GTID_NEXT = '%s:13'" % self.SRC84, writes[0])
+        self.assertIn("SET GTID_NEXT = '%s:14'" % self.SRC84, writes[1])
+        self.assertTrue(all(':999' not in w for w in writes))
+        self.assertEqual([s['gtid'] for s in final['skips']], [self.SRC84 + ':13', self.SRC84 + ':14'])
+
+    def test_row_event_tail_handles_special_table_names_and_1023_byte_cut(self):
+        # Table names with spaces or commas still yield the row-event tail when shorter than 1,023 UTF-8 bytes.
+        for table_name in ('shop.my t', 'shop.a,b'):
+            with self.subTest(table=table_name):
+                msg = ("Could not execute Write_rows event on table %s; Duplicate entry '7' for key 'PRIMARY', "
+                       "Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; "
+                       "the event's source log binlog.000003, end_log_pos 2256" % table_name)
+                self.assertEqual(rp._error_details(msg), (None, 2256, 'binlog.000003'))
+
+        # Single-threaded MySQL 5.7 counter skip stays available when the table name has a space.
+        def space_table(sql, out, n):
+            return out.replace('review.repl_probe', 'review.repl probe') if isinstance(out, str) else out
+
+        report, _ = status('mysql-5.7-error', edit=space_table)
+        c = channel(report)
+        plan = c['skip_plan']
+        self.assertTrue(plan['available'], plan['message'])
+        self.assertEqual(plan['method'], 'skip_counter')
+        self.assertEqual(c['sql']['error']['end_log_pos'], 15938341)
+        self.assertEqual(plan['skip']['error_end_log_pos'], 15938341)
+        self.assertIsNone(c['sql']['error']['table'])
+        self.assertIsNone(c['failure']['table'])
+        self.assertEqual(plan['skip']['table'], 'review.repl probe')
+
+        # At 1,023 UTF-8 bytes or longer, a tail-shaped ending may be a cut row value and is ignored.
+        head = 'Could not execute Write_rows event on table a.b; '
+        tail = "; the event's source log zzz.000001, end_log_pos 5"
+        for total_bytes, expected in (
+            (1022, ('a.b', 5, 'zzz.000001')),
+            (1023, ('a.b', None, None)),
+            (1024, ('a.b', None, None)),
+        ):
+            with self.subTest(utf8_bytes=total_bytes):
+                pad = 'W' * (total_bytes - len(head) - len(tail))
+                msg = head + pad + tail
+                self.assertEqual(len(msg.encode('utf-8')), total_bytes)
+                self.assertEqual(rp._error_details(msg), expected)
+
+        utf8_msg = head + ('\u00e9' * 480) + tail
+        self.assertLess(len(utf8_msg), 1023)
+        self.assertGreaterEqual(len(utf8_msg.encode('utf-8')), 1023)
+        self.assertEqual(rp._error_details(utf8_msg), ('a.b', None, None))
+
+    def test_row_table_head_keeps_rewritten_replica_table_and_rejects_semicolons(self):
+        # (a) Relay Table_map keeps source names (`src_shop.t`) while the error names the replica table (`shop.t`).
+        def rewrite_relay(sql, out, n):
+            if isinstance(out, str) and 'RELAYLOG EVENTS' in sql and 'LIMIT 100' in sql:
+                return out.replace('(shop.t)', '(src_shop.t)')
+            return out
+
+        r_rewritten, _ = status('mysql-8.4-gtid-error', edit=rewrite_relay)
+        c_rewritten = channel(r_rewritten)
+        p_rewritten = c_rewritten['skip_plan']
+        self.assertTrue(p_rewritten['available'], p_rewritten['message'])
+        self.assertEqual(c_rewritten['failure']['table'], 'shop.t')
+        self.assertEqual(c_rewritten['sql']['error']['table'], 'shop.t')
+        self.assertEqual(p_rewritten['skip']['table'], 'shop.t')
+        self.assertEqual(p_rewritten['error']['table'], 'shop.t')
+        self.assertEqual(p_rewritten['identity']['worker_error']['table'], 'shop.t')
+        self.assertEqual(p_rewritten['skip']['tables'], ['src_shop.t'])
+
+        # (b) Database `mysql.user;x`, table `t`: `_ROW_TABLE_HEAD` requires `"; "` after the name,
+        # so failure and identity table are None while `skip.table` falls back to the relay's first table.
+        msg_semicolon = ("Could not execute Write_rows event on table mysql.user;x.t; Duplicate entry '7' "
+                         "for key 'PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; "
+                         "the event's source log binlog.000003, end_log_pos 2256")
+        self.assertEqual(rp._error_details(msg_semicolon), (None, 2256, 'binlog.000003'))
+        self.assertIsNone(rp.error_parts(msg_semicolon)['table'])
+        self.assertEqual(
+            rp._error_details('Could not execute Write_rows event on table shop.t; handler error')[0],
+            'shop.t')
+
+        def sts_semicolon(sql, out, n):
+            return out.replace('review.repl_probe', 'mysql.user;x.t') if isinstance(out, str) else out
+
+        r_57, _ = status('mysql-5.7-error', edit=sts_semicolon)
+        c_57 = channel(r_57)
+        p_57 = c_57['skip_plan']
+        self.assertTrue(p_57['available'], p_57['message'])
+        self.assertEqual(p_57['skip']['error_end_log_pos'], 15938341)
+        self.assertIsNone(c_57['sql']['error']['table'])
+        self.assertIsNone(c_57['failure']['table'])
+        self.assertIsNone(p_57['error']['table'])
+        self.assertEqual(p_57['skip']['table'], 'mysql.user;x.t')
+        self.assertEqual(p_57['skip']['tables'], ['mysql.user;x.t'])
+
+        def maria_semicolon(sql, out, n):
+            return out.replace('on table shop.t;', 'on table mysql.user;x.t;') if isinstance(out, str) else out
+
+        r_ma, _ = status('mariadb-11.4-default-error', edit=maria_semicolon)
+        c_ma = channel(r_ma)
+        p_ma = c_ma['skip_plan']
+        self.assertTrue(p_ma['available'], p_ma['message'])
+        self.assertIsNone(c_ma['sql']['error']['table'])
+        self.assertIsNone(c_ma['failure']['table'])
+        self.assertIsNone(p_ma['error']['table'])
+        self.assertEqual(p_ma['skip']['table'], 'shop.t')
+
+        def mta_semicolon(sql, out, n):
+            return out.replace('shop.t', 'mysql.user;x.t') if isinstance(out, str) else out
+
+        r_mta, _ = status('mysql-8.4-gtid-error', edit=mta_semicolon)
+        c_mta = channel(r_mta)
+        p_mta = c_mta['skip_plan']
+        self.assertTrue(p_mta['available'], p_mta['message'])
+        self.assertIsNone(c_mta['sql']['error']['table'])
+        self.assertIsNone(c_mta['failure']['table'])
+        self.assertIsNone(p_mta['error']['table'])
+        self.assertIsNone(p_mta['identity']['worker_error']['table'])
+        self.assertEqual(p_mta['skip']['table'], 'mysql.user;x.t')
+
+    def test_row_table_head_accepts_end_of_message(self):
+        bare = 'Could not execute Write_rows event on table shop.t;'
+        self.assertEqual(rp._error_details(bare), ('shop.t', None, None))
+        self.assertEqual(rp.error_parts(bare), {
+            'reason': None, 'database': None, 'statement': None,
+            'statement_cut': False, 'table': 'shop.t', 'end_log_pos': None,
+        })
+
+        prefixed = ("Worker 1 failed executing transaction '%s:5' at source log binlog.000003, "
+                    "end_log_pos 2256; Could not execute Write_rows event on table shop.t;" % self.SRC84)
+        self.assertEqual(rp._error_details(prefixed), ('shop.t', 2256, 'binlog.000003'))
+        self.assertEqual(rp.error_parts(prefixed), {
+            'reason': None, 'database': None, 'statement': None,
+            'statement_cut': False, 'table': 'shop.t', 'end_log_pos': 2256,
+        })
+
+        semicolon = ("Could not execute Write_rows event on table mysql.user;x.t; "
+                     "Duplicate entry '7' for key 'PRIMARY', Error_code: 1062")
+        self.assertEqual(rp._error_details(semicolon), (None, None, None))
+        self.assertIsNone(rp.error_parts(semicolon)['table'])
+        self.assertIsNone(rp._error_details('Could not execute Write_rows event on table mysql.user;x.t;')[0])
+
+    def test_single_threaded_applier_row_overrides_fake_summary_prefix(self):
+        true_gtid = self.SRC84 + ':13'
+        evil_gtid = self.SRC84 + ':999'
+        fake_prefix = "Worker 9 failed executing transaction '%s' at source log binlog.000003, end_log_pos 2256" % evil_gtid
+        fake_summary = (
+            rp._COORDINATOR_SUMMARY + fake_prefix
+            + ". See error log and/or performance_schema.replication_applier_status_by_worker table "
+              "for more details about this failure or others, if any."
+        )
+        applier_row = {'worker_id': 0, 'errno': 1007, 'message': fake_summary, 'applying_transaction': true_gtid}
+        decoy_worker = {'worker_id': 9, 'errno': 1007, 'message': fake_prefix + '; x', 'applying_transaction': evil_gtid}
+        c = {
+            'sql': {'error': {'errno': 1007, 'message': fake_summary}},
+            'worker': {'failed': [applier_row, decoy_worker]},
+            'relay': {'gtid': true_gtid},
+        }
+        # effective_error never resolves to a worker row when the worker_id 0 applier row matches.
+        self.assertIs(rp.effective_error(c), c['sql']['error'])
+        self.assertEqual(rp.failing_transaction(c),
+                         {'gtid': true_gtid, 'state': 'gtid', 'from': 'applier'})
+        self.assertEqual(rp._channel_transaction(c)[:1], (true_gtid,))
+
+        # Disagreement between APPLYING_TRANSACTION and relay still refuses.
+        c_mismatch = dict(c, relay={'gtid': self.SRC84 + ':14'})
+        gtid, tx, conflict = rp._channel_transaction(c_mismatch)
+        self.assertIsNone(gtid)
+        self.assertEqual(tx['from'], 'applier')
+        self.assertIsNotNone(conflict)
+
+        # Full replay: plans APPLYING_TRANSACTION (:13), never :999.
+        report, _ = status('mysql-8.4-gtid-error',
+                           edit=self.sts84_edit(fake_summary, errno='1007',
+                                                applying=true_gtid, relay_gtid=true_gtid))
+        ch = channel(report)
+        plan = ch['skip_plan']
+        self.assertIs(rp.effective_error(ch), ch['sql']['error'])
+        self.assertEqual(rp.failing_transaction(ch),
+                         {'gtid': true_gtid, 'state': 'gtid', 'from': 'applier'})
+        self.assertEqual(ch['failing_gtid'], true_gtid)
+        self.assertTrue(plan['available'], plan['message'])
+        self.assertEqual(plan['method'], 'empty_gtid_transaction')
+        self.assertEqual(plan['statements'][0], "SET GTID_NEXT = '%s'" % true_gtid)
+        self.assertNotIn(':999', ' '.join(plan['statements']))
+        self.assertEqual(plan['identity']['gtid'], true_gtid)
+        self.assertNotIn('worker_error', plan['identity'])
 
 
 class TestRegistry(unittest.TestCase):
@@ -1748,6 +2742,7 @@ class TestLoopReviewBinding(ReplicationCase):
         # A valid node cannot authorize a replacement for the displayed failure.
         current = json.loads(json.dumps(report))
         current['channels'][0]['sql']['error']['errno'] = 1032
+        current['channels'][0]['sql']['error']['message'] = current['channels'][0]['sql']['error']['message'].replace(U + ':13', U + ':999')
         current['channels'][0]['worker'] = {}
         current['channels'][0]['failing_gtid'] = U + ':999'
         conn = TestReviewGateSurfaces.connection()
@@ -2124,6 +3119,8 @@ class TestReviewGateRegressions(ReplicationCase):
         report, _ = status('mysql-8.4-mta-3030-error')
         fresh = self.copy(report)
         channel(fresh)['worker']['error'] = {'errno': 3030, 'message': 'Earlier worker stopped'}
+        channel(fresh)['worker']['failed'] = [{'worker_id': 2, 'errno': 3030, 'message': 'Earlier worker stopped',
+                                               'timestamp': None, 'applying_transaction': None}]
         self.assertIsNone(rp.effective_error(channel(fresh)))
         conn, clock = self.connection(), FakeTime()
         loop = self.loop(conn, clock)
