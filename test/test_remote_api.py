@@ -348,7 +348,7 @@ class RemoteAPITests(unittest.TestCase):
         connection = dict(self.connection(profile), group_name='other')
         status, result = self.request('/api/remote/service', {'connection': connection})
         self.assertEqual(status, 400)
-        self.assertIn('group', result['error'].lower())
+        self.assertIn('This saved connection is outside the current topology.', result['error'])
         self.assertEqual(self.databases, [])
         self.assertEqual(self.commands, [])
 

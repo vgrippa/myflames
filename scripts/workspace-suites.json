@@ -945,7 +945,7 @@
       "kind": "suite",
       "script": "test:remote-service",
       "timeout": 180,
-      "reason": "Remote management phase 1 (read-only): Server > Setup > Service view, saved connection Remote management section, all ten backend-generated remote-service-1.0 fixture states, revision conflict reload, Topology server picker and 720 px layout."
+      "reason": "Remote management phase 1 (read-only): Server > Setup > Service view, saved connection Remote management section, all eleven backend-generated remote-service-1.0 fixture states, revision conflict reload, Topology server picker and 720 px layout."
     },
     "replication-source-version.mjs": {
       "kind": "suite",

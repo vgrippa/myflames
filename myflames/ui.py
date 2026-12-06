@@ -3245,7 +3245,7 @@ def _remote_response(path, payload, workspace):
         if connection.get('group_name') is not None:
             _profiles, profile = connection_groups.request_profiles(store, connection, strict=True)
             if profile is None:
-                raise ProfileReadError('This saved connection is outside the current connection group.')
+                raise ProfileReadError('This saved connection is outside the current topology.')
         report = remote_service.base_report(store, profile_id)
         if report['state'] != 'ready':
             return report

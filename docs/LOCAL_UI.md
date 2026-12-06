@@ -65,7 +65,7 @@ The sidebar separates where you go from what you have open:
 | **Query digest** | Right below the Query editor: statement rankings with a named source, totals, a sortable table and a shared inspector. **Open in Query editor** and **Explain** are in the inspector and row menu; **Export** offers Text report and CSV. See [Query digest](#query-digest) |
 | **Database diagram** | After Query digest: the tables, columns and relationships of a database, read from the connection in use or imported without executing SQL, with a Diagram \| Mermaid view. See [Database diagram](#database-diagram) |
 | **Schema versions** | After Database diagram: versions of a database's schema saved on this computer, and comparisons of any two schemas (saved versions, or databases read now through any connection): what differs between a source and a target, and the sync script that would change the target to match the source. See [Schema versions](#schema-versions) |
-| **Server** | Views of the connection in use that only read (the exceptions are **Kill** in Locks or Sessions, which ends one session after you confirm and needs the privilege, parameter changes in **Parameters**, runtime instrument or consumer updates in **Instruments**, a dump, restore or clone in **Maintenance**, and account changes in **Users and roles**, each after its own confirmation), in a grouped sub-navigation: **Overview** (Health, which opens first, InnoDB, Error log), **Contention** (Locks), **Schema** (Indexes, Tables), **Setup** (Parameters, Instruments, Maintenance), and **Security** (Users and roles). See [The Server place](#the-server-place) |
+| **Server** | Views of the connection in use that only read (the exceptions are **Kill** in Locks or Sessions, which ends one session after you confirm and needs the privilege, parameter changes in **Parameters**, runtime instrument or consumer updates in **Instruments**, a dump, restore or clone in **Maintenance**, and account changes in **Users and roles**, each after its own confirmation), in a grouped sub-navigation: **Overview** (Health, which opens first, InnoDB, Error log), **Contention** (Locks), **Schema** (Indexes, Tables), **Setup** (Parameters, Instruments, Maintenance, Service), and **Security** (Users and roles). See [The Server place](#the-server-place) |
 | **Workload** | The same kind of views for the statements and resources: **Queries** (Top statements, Processlist) and **Resources** (Waits, I/O, Memory) |
 | **Topology** | The whole topology in use without background polling: **Map** (verified links and outside peers), **Members**, and **Parameters**, **Accounts** and **Plugins** drift comparisons with **Change on every member…** for rolling parameter changes (or offers **Open topology** / **New topology…** for a single saved connection) |
 | **Replication** | Replication channels or connections of the connection in use, with a skip after its own confirmation. A server with no asynchronous channel reads **Not a replica** (never Unknown), and the item is greyed in the sidebar once a read says so |
@@ -1298,6 +1298,34 @@ never saved, and a clone always requires TLS to the donor (the donor address
 can differ when the recipient reaches it by another name). Clone is MySQL
 only; MariaDB is pointed to mariadb-backup on the server host.
 
+**Service** (Setup) reads the database host's `systemd` service over the
+saved SSH connection linked in **Remote management** (Linux hosts running
+`systemd` only; phase 1 is read-only and changes nothing on the host). It reads
+only when opened on screen or when you click **Refresh** (never polled and
+never included in **Refresh all**); on an open topology it reads the member
+chosen in the **Server:** picker. When ready, it shows the canonical unit name
+and status pill (**Active (running)**, **Active (`<sub_state>`)**, **Activating**,
+**Reloading**, **Deactivating**, **Failed**, **Inactive**, **Unknown**, or
+**Not detected** with **Choose unit in Remote management** and any loaded
+candidate units when no single unit could be chosen), **Since** (local time,
+with the raw timestamp on hover), **Main PID**, **Restarts**, **Unit file**,
+**SSH**, and **Same server** (**Proved**, **Warning**, **Failed** or **Unknown**)
+with collapsible **Same-server checks** (**Process ID**, **Start time** and
+**Hostname**, each marked **Matched**, **Mismatch** or **Unavailable**), plus a
+notes button when read notes exist. Status reads do not use `sudo`; when the
+SSH account lacks passwordless `sudo` for `systemctl restart <unit>`, or when
+`sudo` is missing or cannot be confirmed, **Service actions unavailable** gives
+the reason and the exact `sudoers` line beside **Copy** (omitted if the SSH
+username is `ALL`). Empty and error states guide the next step: **Set up Remote
+management** (not linked) and **Remote management link needs review** (saved
+endpoint changed or active route mismatch) jump straight to that connection's
+**Remote management** section on **Home**; **Could not reach host over SSH**
+offers **Open File transfer**; and **Remote management is not available**
+reports hosts that do not run Linux with `systemd`. Its sub-navigation marker
+reflects the loaded state (red for failed or inactive service, failed proof or
+SSH error; amber for transitional states, proof warning or link needing review;
+neutral for not set up or not `systemd`).
+
 **Show statements** links a server number to the statements behind it.
 Health's "Joins without an index", "Full scans of the first table", and "Rows
 read by full scans", and a table in Indexes > Full scans, have it in their
@@ -1700,6 +1728,30 @@ type. CLONE is not offered through SSH, and the MariaDB error log file is
 read only for a server on this computer, so not through SSH. From the command
 line: `myflames profiles set NAME --ssh HOST [--ssh-user USER] [--ssh-port
 PORT]` or `--no-ssh`.
+
+**Remote management** (a collapsed section below **Connect through SSH**) pairs
+a saved database connection with a saved SSH connection from **File transfer**
+and an optional `systemd` service unit on a Linux host running `systemd`. An
+unsaved connection shows `Save the connection first.`. Once saved, **SSH
+connection** pre-selects a matching saved SSH connection when its host equals
+the database host (`Suggested: Same host as this connection. Not saved until
+you click Save link.`) or the SSH tunnel host (`Suggested: The SSH tunnel's
+host. Not saved until you click Save link.`), never saving automatically, and
+**Open File transfer** jumps to **File transfer** to add or trust a host key
+first. Leave **Service unit** empty to auto-detect (`mysqld.service`,
+`mysql.service`, `mariadb.service`) or enter a unit ending in `.service`.
+**Save link** stores the link locally (allowed on **Read-only** connections,
+audited without secrets, and reloading the latest settings on a revision
+conflict) and **Remove link** removes it; neither opens SQL or SSH. **Check**
+(enabled once a link is saved; it tests the saved link) opens SQL and SSH once
+to show **Same server: Proved** / **Warning** / **Failed** / **Unknown**,
+**Sudo ready** / **Sudo denied** / **sudo missing** / **Sudo unknown**, or
+**SSH error** / **Not systemd** / **Link needs review** / **Not linked**, and
+fills the **Service unit** pick list with detected units. Editing the saved
+connection's endpoint fields marks the link `needs review` until saved again,
+deleting the linked SSH connection clears it, deleting the database connection
+removes it, and Galera's Node access shares the same SSH link.
+
 Recent work stays beside the table at desktop widths and follows it on phones;
 the phone table starts with selection and names, with more columns available
 from Columns. Wide tables scroll inside their frame.
@@ -2530,6 +2582,7 @@ Workspace routing in `myflames/ui.py` (`api_response`) dispatches across dedicat
 - CSV import (`/api/import/csv/choose`, `open-path`, `inspect`, `plan`, `apply`, `progress` and `stop`; apply is a reviewed write).
 - Parameter snapshots and server comparison (`/api/config/snapshots/list`, `save`, `get`, `delete`, `/api/config/compare`, `/api/accounts/compare`, `/api/accounts/export`; each side reads with its own connection and nothing is executed).
 - Baselines (`/api/baselines/list`, `save`, `get`, `delete`; Health and Query digest readings kept on this computer, tied to the server's identity; `list` probes the server's identity, and `save` verifies the server's identity in one bounded probe).
+- Remote management (`/api/remote/access/get`, `save`, `delete`, `/api/remote/service`, `/api/remote/check`; phase 1 is read-only for Linux `systemd` hosts and returns `remote-service-1.0`).
 - Live diagnostics, Server views, and actions (`/api/live/*`, including `health`, `watch` and `watch/capture`, `innodb`, `error-log`, `top`, `index-suggestion`, `digest-histogram`, `digest-tables`, `table-structure`, `slow-log`, `sessions`, `sessions/history`, `ddl-progress`, `running`, `locks`, `kill/prepare`, `kill`, `waits`, `indexes`, `tables`, `io`, `memory`, `config`, `variable`, `instruments`, `replication`, `cluster`, `proxysql`, `readyset`, `privileges`, `catalog`, `schemas`, and `object-search`).
 
 Detailed schemas and request/response payloads are documented in [QUERY_WORKSPACE.md](QUERY_WORKSPACE.md#api-additions).

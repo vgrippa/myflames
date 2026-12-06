@@ -13331,10 +13331,10 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
     same 409 conflict contract and `remote_access` audit.
   - `/api/remote/service` `{connection}` (in `_CANCELLABLE_READ_PATHS`, not
     `_SERVER_VIEW_PATHS` or `_CONNECTION_PATHS`, because `_remote_response`
-    fills credentials itself only after validating the link, group consent and
-    endpoint; when `group_name` is present, refuses out-of-group members with
-    HTTP 400 `ProfileReadError` before any transport; for ungrouped
-    connections, turns an endpoint mismatch into `state: "invalid_link"`) and
+    fills credentials itself only after validating the link, topology consent and
+    endpoint; when `group_name` is present, refuses members outside the topology
+    with HTTP 400 `ProfileReadError` before any transport; for connections
+    outside a topology, turns an endpoint mismatch into `state: "invalid_link"`) and
     `/api/remote/check` `{profile_id}` (in `_CANCELLABLE_READ_PATHS`; opens
     that saved profile's SQL once, only on this click) -> `remote-service-1.0`
     report.
@@ -13344,7 +13344,7 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
   `galera_host.run(..., cancel=read_cancel.current(), read_only=True, timeout_s=20, cap=65536)`
   with `StrictHostKeyChecking=yes`, pinned workspace `ssh_known_hosts`, askpass
   secret rules, `-o RequestTTY=no`, and `before_login` re-checking
-  `read_cancel.check()`, group consent, and saved link/SSH records.
+  `read_cancel.check()`, topology consent, and saved link/SSH records.
   `read_service` calls `read_cancel.check()` inside `current()` (so both SSH
   and SFTP `before_login` guards refuse after a cancel) and immediately after
   every `galera_host.run` call so a stopped read always raises
@@ -13474,7 +13474,7 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
     `Defaults:<user> !authenticate` on sudo 1.9.15+, or `Defaults!<cmd> !authenticate`
     when Step 1 exits with a password-required error).
 - **Report states**: `no_link` (no `remote_access` record), `invalid_link`
-  (endpoint changed or ungrouped route mismatch), `ssh_error` (classified
+  (endpoint changed or route mismatch outside a topology), `ssh_error` (classified
   `sftp.py` host key, auth, missing ssh or transport failure; never a cancelled
   read or a truncated sudo listing), `not_systemd`
   (`systemctl` missing or host not booted with systemd PID 1; skips SFTP and

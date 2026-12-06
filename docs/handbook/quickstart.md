@@ -95,7 +95,7 @@ Step-by-step how-to guides:
 - [Query editor](howto.md): multiple cursors, suggestions, find and replace, themes, layout, and running and explaining SQL
 - [Plans and schemas](howto-plans.md): exploring and comparing execution plans, and comparing or exporting schemas
 - [Server and workload](howto-server.md): inspecting live health, sessions, locks, parameters and query digests
-- [Connections and files](howto-connections.md): managing saved connections, topologies, and SSH/SFTP file transfer
+- [Connections and files](howto-connections.md): managing saved connections, topologies, Remote management and SSH/SFTP file transfer
 - [Replication, clusters and proxies](howto-topology.md): inspecting Replication, Cluster, ProxySQL and Readyset topologies
 
 Workflows and reference:

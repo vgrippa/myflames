@@ -650,11 +650,11 @@ try {
   await page.setViewport({ width: 1440, height: 900 });
   await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
 
-  // ---- 14. Topology (Group connection): Service view uses the member chosen in Server picker ----
+  // ---- 14. Topology: Service view uses the member chosen in Server picker ----
   await h.server();
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection prod-topo"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent?.includes("Group connection prod-topo"));
+  await page.click('button[aria-label="Open topology prod-topo"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent?.includes("Topology prod-topo · 2 servers"));
   await h.view("service");
   // The active member is p-db1; Refresh reads for p-db1.
   await refreshServiceWith(FIXTURES.readyProved);
