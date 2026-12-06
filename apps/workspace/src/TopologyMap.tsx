@@ -411,7 +411,7 @@ export function TopologyMap({ map, selection, onOpenNode, openPlaceName }: { map
   const labelsOmitted = drawnEdges.some((item) => item && !item.label);
   const arrow = `topology-arrow-${useId().replace(/:/g, "")}`;
   if (!map.nodes.length && !map.clusters.length) return <p className="hint">No servers were reported.</p>;
-  return <section className="topology-map-diagram" aria-label="Group topology diagram">
+  return <section className="topology-map-diagram" aria-label="Topology diagram">
     <div className="topology-map-legend">
       <span>Source → replica</span><span>Solid: verified</span><span>Dashed: not verified (address or server ID match)</span>
       <span>Dotted: same server (alias)</span>
@@ -438,7 +438,7 @@ export function TopologyMap({ map, selection, onOpenNode, openPlaceName }: { map
               ? (labels.get(node.duplicate_of) || node.duplicate_of)
               : null;
             const tone = peer ? "unknown" : node.outcome === "failed" ? "problem" : node.outcome === "not_reached" ? "watch" : stateTone(node.state);
-            const status = peer ? "Not in this group" : node.outcome !== "read" ? OUTCOME[node.outcome] : node.state || "State not reported";
+            const status = peer ? "Not in this topology" : node.outcome !== "read" ? OUTCOME[node.outcome] : node.state || "State not reported";
             const engine = peer ? "Reported peer" : villageSQLLabel(node.version, node.server_base, node.product) || [node.product || (node.engine === "mariadb" ? "MariaDB" : node.engine === "mysql" ? "MySQL" : "Server"), node.version].filter(Boolean).join(" ");
             const nodeLabel = peer && !node.host && /^\?(?::\d+)?$/.test(node.label) ? "Replica without a reported address" : node.label;
             // A member card navigates to its place (onOpenNode); only a peer

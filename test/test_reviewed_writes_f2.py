@@ -101,7 +101,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_consent_refusal_survives_optional_catch_and_plan_lock(self):
         router = AccountRouter()
-        error = ProfileReadError('This saved connection is outside the current connection group.')
+        error = ProfileReadError('This saved connection is outside the current topology.')
         router.fail_at, router.read_error = 'SHOW CREATE USER', error
         scope = dbops.TargetEvidenceConnection(router)
         with self.assertRaises(ProfileReadError) as caught:
@@ -180,7 +180,7 @@ class AccountScopeTests(unittest.TestCase):
         answer = router.answer
         def lose_consent(body, flags):
             if router.writes and 'SHOW CREATE USER' in body:
-                raise ProfileReadError('This saved connection left the current connection group.')
+                raise ProfileReadError('This saved connection left the current topology.')
             return answer(body, flags)
         router.answer = lose_consent
         out = accounts.apply(router, plan, plan['expect'], confirmed=True, store=self.store)

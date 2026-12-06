@@ -1585,7 +1585,7 @@ class TopologyChangeTests(GroupCase):
         result = self.apply(plan)
         self.assertEqual(result['status'], 'refused', result)
         self.assertEqual(result['members'][0]['message'],
-                         'The saved member, group or endpoint changed. Review again.')
+                         'The saved member, topology or endpoint changed. Review again.')
         self.assertEqual(self.records()[0]['outcome'], 'changed_target')
         self.assertEqual(self.written_ids(), [])
 
@@ -1766,7 +1766,7 @@ class TopologyChangeTests(GroupCase):
             # client, after the real variable checks made the row durable.
             pending.extend(row for row in self.records() if row['status'] == 'pending')
             raise connection_groups.ProfileReadError(
-                'This saved connection is outside the current connection group.')
+                'This saved connection is outside the current topology.')
 
         self.client(0).before_write = refuse_login
         result = self.apply(plan)
@@ -1781,7 +1781,7 @@ class TopologyChangeTests(GroupCase):
         self.assertEqual(record['statements'], [variables.TAG + plan['members'][0]['statement']])
         self.assertEqual(record['message'], result['members'][0]['message'])
         self.assertEqual(record['message'],
-                         'The saved member, group or endpoint changed. Review again.')
+                         'The saved member, topology or endpoint changed. Review again.')
 
     def test_member_unsent_completion_without_attempt_leaves_owner_state_alone(self):
         plan = self.plan(member_ids=['member-1'])

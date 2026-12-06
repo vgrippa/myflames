@@ -122,10 +122,10 @@ export function connectionLabel(c: Identity): string {
   return c.name && c.name !== target ? `${c.name} (${target})` : target;
 }
 
-/** "Group connection mf-ic · 3 servers": the name of a connection group
- * opened as one Group connection (the top bar and the status bar). */
+/** "Topology mf-ic · 3 servers": the name of a topology opened as one
+ * connection (the top bar and the status bar). */
 export function groupConnectionLabel(name: string, count: number): string {
-  return `Group connection ${name} · ${count} ${count === 1 ? "server" : "servers"}`;
+  return `Topology ${name} · ${count} ${count === 1 ? "server" : "servers"}`;
 }
 
 /** One read: the connection it was sent to and the parameters it asked for. */

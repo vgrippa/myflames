@@ -40,19 +40,19 @@ Open **Settings** > **Audit log** (from the sidebar gear, `⌘,` on macOS or `Ct
 
 Reads can still consume CPU, buffer pool pages, disk I/O and metadata or InnoDB locks. **Run analysis** executes the `SELECT` inside a read-only transaction to measure actual operator timings. **Read-only** blocks state changes, not expensive reads: start with **Explain** for estimated plans when investigating a busy server.
 
-## Connection groups and topology consent
+## Topologies and consent
 
-When you open **Cluster**, **Replication**, **ProxySQL** or **Readyset**, myflames can read related servers (such as replication sources or linked ProxySQL and Readyset instances) to build the multi-tier topology and check source versions. A saved connection's **Group** is your consent for those peer logins:
+When you open **Cluster**, **Replication**, **ProxySQL** or **Readyset**, myflames can read related servers (such as replication sources or linked ProxySQL and Readyset instances) to build the multi-tier topology and check source versions. A saved connection's **Topology** is your consent for those peer logins:
 
-- myflames logs in with saved passwords only to the connection in use or to other saved connections in the same non-empty **Group** as the connection in use.
-- If the connection in use is unsaved, has an empty **Group**, or its host, port, user, TLS or SSH fields were edited away from the saved connection, myflames reads only the connection you opened. Imported connections always start with an empty **Group**.
-- Before every statement of a peer read, myflames verifies again that both connections remain in the same **Group** and that the peer's endpoint and saved password have not changed. Notes about unreached or failed group peers use fixed plain phrases and never expose SQL or raw client errors.
+- myflames logs in with saved passwords only to the connection in use or to other saved connections in the same non-empty **Topology** as the connection in use.
+- If the connection in use is unsaved, has an empty **Topology**, or its host, port, user, TLS or SSH fields were edited away from the saved connection, myflames reads only the connection you opened. Imported connections always start with an empty **Topology**.
+- Before every statement of a peer read, myflames verifies again that both connections remain in the same **Topology** and that the peer's endpoint and saved password have not changed. Notes about unreached or failed topology peers use fixed plain phrases and never expose SQL or raw client errors.
 
-When other saved connections match the open server's topology (matched without logging in, from server identities remembered when you opened those connections directly or from addresses reported by the open server), the connection-group bar above the topology shows which group members were read and offers **Add to** (for example **Add to prod-cluster**), **Review…** or **Create a group…**.
+When other saved connections match the open server's topology (matched without logging in, from server identities remembered when you opened those connections directly or from addresses reported by the open server), the topology bar above the diagram shows which topology members were read and offers **Add to** (for example **Add to prod-cluster**), **Review…** or **Create a topology…**.
 
 ## Local data, credentials and sharing
 
-Unexpected-error logs hide passwords supplied or used by that request, including those of an existing session or job you own and saved SSH credentials used for that request. Logging never retrieves additional saved passwords, including passwords of other group members or connections that have left the group.
+Unexpected-error logs hide passwords supplied or used by that request, including those of an existing session or job you own and saved SSH credentials used for that request. Logging never retrieves additional saved passwords, including passwords of other topology members or connections that have left the topology.
 
 Workspace state, saved investigations and the **Audit log** stay on your computer (`~/Library/Application Support/myflames-desktop` on macOS, `%APPDATA%\myflames-desktop` on Windows). Saved database passwords are stored in the local encrypted vault (`credentials.vault` and `vault.key` under `backend-home/.myflames`), never in `workspace.sqlite3`, captures or exports. File pickers (**Import CSV**, the **Slow log** file source and the **Files** local browser) refuse myflames' own private folder, so the vault and the workspace database cannot be read through them. On Windows, downloaded updates and the tools myflames downloads (such as MySQL Shell) live in the machine-local profile (`%LOCALAPPDATA%\myflames-desktop`), not the roaming one. Database SSH tunnels run your system `ssh` with your `~/.ssh/config`, keys and agent; in **File transfer**, host keys you trust are stored in myflames' own `ssh_known_hosts` file without modifying `~/.ssh/known_hosts`.
 

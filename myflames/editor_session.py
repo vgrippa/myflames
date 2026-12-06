@@ -4005,7 +4005,7 @@ def _connection_facts(payload, store, allow_group_revoked=False):
         group = validate_group(connection["group_name"])
         if not group or not isinstance(profile, dict) or profile.get("group") != group:
             if not allow_group_revoked:
-                raise ValueError("This saved connection is outside the current connection group.")
+                raise ValueError("This saved connection is outside the current topology.")
             revoked = True
     safety = (dbops.connection_safety(profile, connection) if revoked
               else dbops.connection_safety(profile, connection, store=store))

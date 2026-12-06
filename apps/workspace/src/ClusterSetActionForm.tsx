@@ -185,11 +185,11 @@ function CreateForm({ action, catalog, cs, onCancel, onReview }: {
   return (
     <ConfirmSheet className="clusterset-form" eyebrow="ClusterSet.createReplicaCluster"
       title="Create a replica cluster"
-      description="The target is a saved connection of this group that is not in any cluster; the next step is the normal review with the exact call."
+      description="The target is a saved connection of this topology that is not in any cluster; the next step is the normal review with the exact call."
       confirmTone="primary" confirmLabel="Review the change…" confirmDisabled={!ready}
       onCancel={onCancel} onConfirm={() => { if (ready) onReview(target, { name, recoveryMethod: method }); }}>
       <label className="clusterset-field">
-        <span>Target (a saved connection of this group)</span>
+        <span>Target (a saved connection of this topology)</span>
         <Select value={target.id} options={targets.map((a) => [a.id, targetLabel(a)] as [string, string])}
           onChange={setTargetId} />
       </label>

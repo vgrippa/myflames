@@ -169,7 +169,7 @@ export function RollingChangeSheet({ connection, report, row, onClose, onChanged
   const otherRunText = otherRun
     ? otherRun.binding === binding
       ? `A rolling change is already running: ${otherRun.plan.name}. Its sheet opens from the Topology place banner.`
-      : `A rolling change is already running in group ${otherRun.plan.group_name || otherRun.connection.group_name}: ${otherRun.plan.name}.`
+      : `A rolling change is already running in topology ${otherRun.plan.group_name || otherRun.connection.group_name}: ${otherRun.plan.name}.`
     : "";
   const [value, setValue] = useState(() => commonValue(row, members.map((m) => m.profile_id)));
   const [mode, setMode] = useState<RollingChangeMode>(allMaria ? "global" : "persist");

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Galera recovery evidence, node access and reviewed host commands",
-  "description": "Server-built recovery evidence for a saved Group connection. Positions and view sequence numbers are decimal text. Internal recovery_nodes snapshots, passwords and raw provider options never leave the server. The collect and evidence endpoints return a report; node, commands, review, run and cancel return the corresponding response envelope.",
+  "description": "Server-built recovery evidence for a saved topology. Positions and view sequence numbers are decimal text. Internal recovery_nodes snapshots, passwords and raw provider options never leave the server. The collect and evidence endpoints return a report; node, commands, review, run and cancel return the corresponding response envelope.",
   "$defs": {
     "report": {
       "type": "object",

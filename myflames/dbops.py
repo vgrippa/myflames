@@ -3160,7 +3160,7 @@ def connection_safety(profile=None, connection=None, store=None, target_profile=
 
 
 def _group_safety(safety, profile, connection, store, target_profile=None):
-    """Raise *safety* to the group connection's effective type (never lower it).
+    """Raise *safety* to the topology's effective type (never lower it).
 
     Applies when the request names ``group_name`` or targets a member other
     than the active one. The group's members are read from the store at every
@@ -3274,7 +3274,7 @@ def identity_group(identity):
     """The store-derived consent binding, apart from endpoint and policy.
 
     Account plans allow a policy change to reach the current policy gate,
-    but must never survive changing or recreating their connection group.
+    but must never survive changing or recreating their topology.
     """
     try:
         key = json.loads(identity) if isinstance(identity, str) else None

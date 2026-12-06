@@ -395,7 +395,7 @@ class TestReadConsent(GroupCase):
         self.assertEqual(rows['peer-1']['outcome'], 'failed')
         self.assertEqual(rows['peer-6']['outcome'], 'not_reached')
         self.assertEqual(rows['no-password']['outcome'], 'not_reached')
-        self.assertEqual(rows['peer-1']['message'], 'Saved connection Database on its default port in group G could not be read: timed out after 2 s.')
+        self.assertEqual(rows['peer-1']['message'], 'Saved connection Database on its default port in topology G could not be read: timed out after 2 s.')
         notes = json.dumps(rows) + json.dumps(report['topology']['notes'])
         for forbidden in ('SHOW GLOBAL VARIABLES', '/*myflames:', 'secret'):
             self.assertNotIn(forbidden, notes)
@@ -746,9 +746,9 @@ class TestPeerIdentityRecording(GroupCase):
                 self.assertEqual(action['why_not'], 'db-2 and db-3 both reach this member.')
                 self.assertEqual(action['fix'],
                                  'A MySQL Router or ProxySQL connection reaches whichever server is primary. '
-                                 'Connect to db-2 to act on this member, or keep only one of them in the group.')
+                                 'Connect to db-2 to act on this member, or keep only one of them in the topology.')
             else:
-                self.assertEqual(action['why_not'], 'Add a saved connection for db-2 to this group.')
+                self.assertEqual(action['why_not'], 'Add a saved connection for db-2 to this topology.')
         self.assertEqual(len(self.opened), 3)
 
     def test_ungrouped_read_never_records_peer_identities_or_opens_peers(self):
@@ -1537,7 +1537,7 @@ class TestReviewRegressions(GroupCase):
 
 
 class TestGroupEffectiveSafety(GroupCase):
-    """F5: one server-side rule for a group connection's safety type.
+    """F5: one server-side rule for a topology's safety type.
 
     The strictest type of the active member, the target and every current
     member of the group (production > staging > development > local > unset)
@@ -1677,7 +1677,7 @@ class _FakeMemberConn(object):
 
 
 class TestGroupConnect(GroupCase):
-    """F8/F10: POST /api/connect opens a group as one Group connection."""
+    """F8/F10: POST /api/connect opens a group as one topology."""
 
     UUIDS = {'dev-a.example': 'aaaaaaaa-0000-4000-8000-000000000001',
              'prod-b.example': 'bbbbbbbb-0000-4000-8000-000000000002',

@@ -72,9 +72,9 @@ function gateUngroupedRoutes(actions: ClusterAction[] | undefined, groupName: st
     const group = (profiles?.find((p) => p.id === a.target?.profile_id)?.group || "").trim();
     return { ...a, enabled: false,
       why_not: peerReads
-        ? "This change needs reads from other ClusterSet members through their saved connections, which only an open Group connection may use."
-        : `This change runs on ${a.target.member_name || "another server"} through its saved connection, which only an open Group connection may use.`,
-      fix: group ? `Open the ${group} connection group, then try again.` : "Open the server's connection group, then try again." };
+        ? "This change needs reads from other ClusterSet members through their saved connections, which only an open topology may use."
+        : `This change runs on ${a.target.member_name || "another server"} through its saved connection, which only an open topology may use.`,
+      fix: group ? `Open the ${group} topology, then try again.` : "Open the server's topology, then try again." };
   });
 }
 
@@ -420,7 +420,7 @@ function ActionGroup({ list, label, blocked, readBlocked = blocked, planning, bu
             <>
               {editGroup && (
                 <button type="button" className="text-button cluster-edit-group" onClick={editGroup}>
-                  Edit group…
+                  Edit topology…
                 </button>
               )}
               {use && onSwitchConnection && (
@@ -914,9 +914,9 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
       </button>
     ) : connection.group_name ? (
       <p className="hint">
-        Add a saved connection for a {zoom.name} member to this group.
+        Add a saved connection for a {zoom.name} member to this topology.
         {onEditGroup && !stale && (
-          <> <button type="button" className="text-button cluster-edit-group" onClick={() => onEditGroup(connection.group_name!)}>Edit group…</button></>
+          <> <button type="button" className="text-button cluster-edit-group" onClick={() => onEditGroup(connection.group_name!)}>Edit topology…</button></>
         )}
       </p>
     ) : (
@@ -1038,9 +1038,9 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   // across the group. Server text renders as text only.
   const peerFindings = isCluster && peersReport && (peersReport.findings || []).length > 0 && shownTab !== "routers" ? (
     <div className="cluster-peer-findings" key={`peer-findings:${bound?.key}`}>
-      <span className="cluster-row-label">Read across the group</span>
+      <span className="cluster-row-label">Read across the topology</span>
       <FindingList findings={peersReport.findings || []} names={new Map(report!.members.map((m) => [m.key, m.name]))}
-        selection={selection} label="Findings read across the group" />
+        selection={selection} label="Findings read across the topology" />
     </div>
   ) : null;
   // The compact "Last N s" block (U-4: one section, metrics then its
@@ -1106,24 +1106,24 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
           onStop={reads.loading ? reads.stop : undefined} onRetry={failed && !actions.error ? () => { void load(true, "after-report"); } : undefined} doneAt={reads.doneAt} />
         {peersHere?.phase === "reading" && (
           <p className="cluster-peers-status" role="status">
-            Reading {groupSize ? plural(groupSize, "group member") : "group members"}…
+            Reading {groupSize ? plural(groupSize, "topology member") : "topology members"}…
             <button type="button" className="text-button cluster-peers-stop" onClick={stopPeers}>Stop</button>
           </p>
         )}
         {peersHere?.phase === "stopped" && (
           <p className="cluster-peers-status" role="status">
-            Stopped: the group members were not read.
+            Stopped: the topology members were not read.
             <button type="button" className="text-button" onClick={() => { void readPeers(); }}>Read them</button>
           </p>
         )}
         {peersHere?.phase === "error" && (
           <p className="cluster-peers-status" role="status">
-            The group members could not be read: {peersHere.message}
+            The topology members could not be read: {peersHere.message}
             <button type="button" className="text-button" onClick={() => { void readPeers(); }}>Retry</button>
           </p>
         )}
         {peersHere?.phase === "done" && !peersHere.report.available && (
-          <p className="cluster-peers-status" role="status">{peersHere.report.message || "The group members were not read."}</p>
+          <p className="cluster-peers-status" role="status">{peersHere.report.message || "The topology members were not read."}</p>
         )}
         {windowHere?.phase === "reading" && (
           <p className="cluster-window-status" role="status"><span className="cluster-window-busy" aria-hidden="true" />Measuring the last 5 s…</p>
@@ -1271,7 +1271,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
                   groupName={!stale ? connection.group_name : undefined} peers={peersByMember} />
                 {/* The whole-cluster read: each saved connection, read or not and why. */}
                 {galera && connection.group_name && peersReport && (
-                  <section className="cluster-peers" aria-label="Each node's own read through the group">
+                  <section className="cluster-peers" aria-label="Each node's own read through the topology">
                     <span className="cluster-row-label">Each node's own read · {connection.group_name}</span>
                     <ul>
                       {(peersReport.peers || []).map((p) => (
@@ -1498,7 +1498,7 @@ function memberInspector(report: ClusterReport, m: ClusterMember, readOn: string
     body: <>
       <InspectorSection title={memberNoun(report)}>
         <Fields rows={[
-          source ? ["Read from", `Read on ${source.profile_name || "its saved connection"} through the group`] as [string, ReactNode]
+          source ? ["Read from", `Read on ${source.profile_name || "its saved connection"} through the topology`] as [string, ReactNode]
             : ["Read from", m.state_source ? SOURCE_TEXT[m.state_source] || m.state_source : "Not readable from this server"] as [string, ReactNode],
           !source && !!m.pxc_status && m.state_source === "pxc_cluster_view" && ["pxc_cluster_view STATUS", m.pxc_status],
           !!source?.cluster_status && ["Cluster status", source.cluster_status],

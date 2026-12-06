@@ -413,11 +413,11 @@ class TestSavedConnection(Fresh, ReplicationCase):
         self.assertIsNone(found['version'])
         self.assertIsNone(found['hint'])
         self.assertEqual(len(found['attempts']), 2)
-        self.assertEqual(found['attempts'][1], 'Saved connection Local 9.7 in group source-tests could not be read: '
+        self.assertEqual(found['attempts'][1], 'Saved connection Local 9.7 in topology source-tests could not be read: '
                          'the connection could not be read.')
         # The reason says why the relay log gave none and how the saved connection went.
         self.assertTrue(found['reason'].startswith('Reading the relay log'))
-        self.assertIn('Local 9.7 in group source-tests could not be read', found['reason'])
+        self.assertIn('Local 9.7 in topology source-tests could not be read', found['reason'])
 
     def test_password_is_redacted_from_profile_errors(self):
         class Refusing(object):
