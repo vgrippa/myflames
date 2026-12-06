@@ -40,6 +40,7 @@ import "./indexes.css";
 import "./tables.css";
 import "./config.css";
 import "./ops.css";
+import "./service.css";
 import "./topology-presentation.css";
 import "./group-connections.css";
 import "./replication-topology.css";

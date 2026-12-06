@@ -125,7 +125,7 @@ export const SERVER_GROUPS = {
   Overview: ["Health", "InnoDB", "Error log"],
   Contention: ["Locks"],
   Schema: ["Indexes", "Tables"],
-  Setup: ["Parameters", "Instruments", "Maintenance"],
+  Setup: ["Parameters", "Instruments", "Maintenance", "Service"],
   Security: ["Users and roles"],
 };
 export const WORKLOAD_GROUPS = {
@@ -293,7 +293,7 @@ export async function open(endpoint, name, extra = {}, {
     if (pathname !== endpoint) {
       // Other live views are recorded and refused, so a test never reaches a real server.
       if ((pathname.startsWith("/api/live/") && pathname !== "/api/live/kill/prepare") || pathname.startsWith("/api/connection/") ||
-          ["/api/lifecycle/tools", "/api/accounts/list", "/api/schema-diagram/read"].includes(pathname) || (refuse && refuse.test(pathname))) {
+          ["/api/lifecycle/tools", "/api/accounts/list", "/api/schema-diagram/read", "/api/remote/service"].includes(pathname) || (refuse && refuse.test(pathname))) {
         state.other.push({ path: pathname, body: JSON.parse(request.postData() || "{}") });
         return request.respond({ status: 400, contentType: "application/json",
           body: JSON.stringify({ error: "Not mocked in this suite." }) });

@@ -1,0 +1,62 @@
+{
+ "schema": "remote-service-1.0",
+ "profile_id": "p-db1",
+ "revision": 1,
+ "read_at": "2026-12-06T20:01:03+00:00",
+ "ssh": {
+  "id": "11111111111111111111111111111111",
+  "name": "db1-host",
+  "target": "operator@db1.example",
+  "host_key": "trusted"
+ },
+ "unit": "mariadb.service",
+ "units": [
+  {
+   "unit": "mariadb.service",
+   "load_state": "loaded",
+   "active_state": "active"
+  }
+ ],
+ "service": {
+  "unit": "mariadb.service",
+  "load_state": "loaded",
+  "active_state": "active",
+  "sub_state": "running",
+  "main_pid": 277,
+  "started_at": "2026-12-06T19:59:23+00:00",
+  "restarts": 0,
+  "fragment_path": "/usr/lib/systemd/system/mariadb.service",
+  "timeout_stop_s": 90.0,
+  "timeout_start_s": 90.0
+ },
+ "proof": {
+  "status": "proved",
+  "detail": "The process ID and service start time identify the SQL server on this host.",
+  "checks": [
+   {
+    "id": "pid",
+    "ok": true,
+    "detail": "PID 277 (pid_file); service MainPID 277."
+   },
+   {
+    "id": "start_time",
+    "ok": true,
+    "detail": "Service start is within 10 seconds of SQL time minus Uptime."
+   },
+   {
+    "id": "hostname",
+    "ok": true,
+    "detail": "SSH /etc/hostname matches SQL @@hostname."
+   }
+  ]
+ },
+ "sudo": {
+  "status": "missing",
+  "detail": "sudo is not installed on the SSH host.",
+  "sudoers_line": "operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, /usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service"
+ },
+ "systemd": true,
+ "state": "ready",
+ "reason": null,
+ "notes": []
+}

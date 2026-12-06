@@ -2700,6 +2700,20 @@ function App() {
     go("home");
     setAddConnection((n) => n + 1);
   }
+  // Open a saved (or active) connection's form at a specific section (e.g.
+  // Remote management from Server > Setup > Service).
+  const [editConnection, setEditConnection] = useState<{ profileId: string; section: "remote"; n: number } | null>(null);
+  function openRemoteSetup(profileId?: string | null) {
+    const back = linkOrigin();
+    go("home");
+    setEditConnection((prev) => ({ profileId: profileId || "", section: "remote", n: (prev?.n || 0) + 1 }));
+    finishLink(back);
+  }
+  function openFilesPlace() {
+    const back = linkOrigin();
+    go("files");
+    finishLink(back);
+  }
   // The Query editor's schema browser opens Indexes or Tables on one table.
   const [serverLink, setServerLink] = useState<{
     view: "indexes" | "tables" | "health";
@@ -3268,6 +3282,9 @@ function App() {
                   activeGroup={groupActive ? { name: groupActive.group_name, count: groupActive.members.length } : null}
                   addRequest={addConnection}
                   onAddHandled={() => setAddConnection(0)}
+                  editRequest={editConnection}
+                  onEditHandled={() => setEditConnection(null)}
+                  onOpenFiles={openFilesPlace}
                 />
               }
               onDropFile={importFile}
@@ -3446,6 +3463,8 @@ function App() {
                   go("investigations");
                   finishLink(back);
                 }}
+                onOpenRemoteSetup={openRemoteSetup}
+                onOpenFiles={openFilesPlace}
               />
               </ViewOnScreenContext.Provider>
               </WritePolicyContext.Provider>

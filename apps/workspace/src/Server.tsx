@@ -120,6 +120,8 @@ import { LocksView } from "./Locks";
 import type { TableFocus } from "./Tables";
 import { InstrumentsLinkContext, InstrumentsView } from "./Instruments";
 import { MaintenanceView, adoptJobs, emptyMaintenance, lifecycleJobLabel, type MaintenanceMemory, type MaintenanceSection } from "./Maintenance";
+import { ServiceView, serviceNavMarker } from "./ServiceView";
+import type { RemoteServiceReport } from "./remoteApi";
 import { ReplicationLoopBanner } from "./Replication";
 import {
   JOB_POLL_MS,
@@ -330,6 +332,8 @@ export function Server({
   onOpenLesson,
   onOpenSql,
   onOpenInvestigation,
+  onOpenRemoteSetup,
+  onOpenFiles,
   link,
   instrumentsLink,
   navigation,
@@ -403,6 +407,10 @@ export function Server({
   onOpenSql?: (sql: string, options?: SqlOpenOptions) => void;
   /** Open a saved investigation in Investigations (e.g. from Health's Capture when…). */
   onOpenInvestigation?: (id: string) => void;
+  /** Open the connection form at the Remote management section (for a saved or active connection). */
+  onOpenRemoteSetup?: (profileId?: string | null) => void;
+  /** Open the File transfer place to add or trust an SSH connection. */
+  onOpenFiles?: () => void;
   /** A link from the Query editor's schema browser: open Indexes or Tables
    * on one table (n changes per click; from is the key it was read with). */
   link?: { view: "indexes" | "tables" | "health"; schema: string; table: string; from: string; n: number } | null;
@@ -716,6 +724,7 @@ export function Server({
   const [accounts, setAccounts] = useState<Bound<AccountsReport> | null>(null);
   const [instruments, setInstruments] = useState<Bound<InstrumentsReport> | null>(null);
   const [extensions, setExtensions] = useState<Bound<ExtensionsReport> | null>(null);
+  const [service, setService] = useState<Bound<RemoteServiceReport> | null>(null);
   const [localReplication, setLocalReplication] = useState<Bound<ReplicationReport> | null>(null);
   const replication = propReplication !== undefined ? propReplication : localReplication;
   const setReplication = useCallback(
@@ -780,7 +789,7 @@ export function Server({
       innodb, errorlog, sessions, memory, waits, io, locks, indexes, tables, config, instruments, extensions, replication, cluster,
       accounts,
       diagram && diagram.source.key === activeKey ? { key: activeKey, report: diagram.diagram } : null,
-      maintenance.tools, maintenance.upgrade, analysis, topStatements.top];
+      maintenance.tools, maintenance.upgrade, service, analysis, topStatements.top];
     let at: number | undefined;
     let engineVersion: string | undefined;
     let versionAt = -1;
@@ -815,7 +824,7 @@ export function Server({
       ? old : { key: activeKey, at, engineVersion });
     setServerFlavor((old) => old.key === activeKey && old.flavor === flavor ? old : { key: activeKey, flavor });
   }, [activeKey, readiness.facts, readiness.stale, health.report, health.key, innodb, errorlog, sessions, memory, waits, io, locks, indexes, tables,
-    config, instruments, extensions, replication, cluster, accounts, diagram, maintenance.tools, maintenance.upgrade, analysis, topStatements.top, topStatements.refreshedAt]);
+    config, instruments, extensions, replication, cluster, accounts, diagram, maintenance.tools, maintenance.upgrade, service, analysis, topStatements.top, topStatements.refreshedAt]);
 
   // Links between views.
   const [instrumentsTarget, setInstrumentsTarget] = useState<{ row: string; n: number } | null>(null);
@@ -847,6 +856,7 @@ export function Server({
     accounts: accounts?.key || "",
     maintenance:
       (maintenanceSection === "upgrade" ? maintenance.upgrade?.key : maintenance.tools?.key) || "",
+    service: service?.key || "",
   };
   // The selected row of each view (kept while switching views), bound to the
   // report it was chosen in: once the view holds a report from another
@@ -992,11 +1002,11 @@ export function Server({
   // shell, so Refresh all and the loop banner below still cover it.
   const [keptViews, setKeptViews] = useState<ServerKind[]>(() => {
     const list: ServerKind[] = [];
-    if (initial?.kind && ["maintenance", "tables", "instruments", "accounts", "config"].includes(initial.kind)) list.push(initial.kind);
+    if (initial?.kind && ["maintenance", "service", "tables", "instruments", "accounts", "config"].includes(initial.kind)) list.push(initial.kind);
     return list;
   });
   function keepMounted(view: ServerKind) {
-    if (["maintenance", "tables", "instruments", "accounts", "config"].includes(view))
+    if (["maintenance", "service", "tables", "instruments", "accounts", "config"].includes(view))
       setKeptViews((list) => (list.includes(view) ? list : [...list, view]));
   }
   /** A link from a report may read with that report's schema or table only
@@ -1161,6 +1171,7 @@ export function Server({
       extensions: extensions?.report,
       accounts: accounts?.report,
       maintenance: maintenanceSection === "upgrade" ? maintenance.upgrade?.report : maintenance.tools?.report,
+      service: service?.report,
     })[view] ?? null;
   const reportOfRef = useRef(reportOf);
   reportOfRef.current = reportOf;
@@ -1563,6 +1574,11 @@ export function Server({
     badges.maintenance = count(maintenanceFailed.length, "danger", `${maintenanceFailed.length} failed`);
   const accountsNow = current(accounts);
   if (accountsNow) badges.accounts = count(accountsNow.accounts.length, "neutral", `${accountsNow.accounts.length} accounts read${accountsNow.complete ? "" : " (partial list)"}`);
+  const serviceNow = current(service);
+  if (serviceNow) {
+    const marker = serviceNavMarker(serviceNow);
+    badges.service = dot(marker.tone, marker.text);
+  }
   // Refresh all on this connection: a spinner while a view waits or reads, and
   // a mark on a view it could not refresh (its report is the previous one).
   const refreshHere = refresh && refresh.key === activeKey ? refresh : null;
@@ -1609,7 +1625,8 @@ export function Server({
   }));
   // Counting does not allocate request closures or inspect in-flight reads on
   // every render; build the actual tasks only when Refresh all starts.
-  const refreshableCount = ALL_SERVER_VIEWS.length - (villagesql ? 0 : 1) + EXTRA_REFRESH_SECTIONS.length +
+  // Service reads over SSH only on view open or its own Refresh, never in Refresh all.
+  const refreshableCount = ALL_SERVER_VIEWS.length - 1 - (villagesql ? 0 : 1) + EXTRA_REFRESH_SECTIONS.length +
     (refreshDiagramDatabase(diagram, diagramDatabase, activeKey) ? 1 : 0);
   const refreshDone = refreshHere ? refreshHere.views.filter((v) => outcome(v) === "ok").length : 0;
   const refreshFailed = refreshHere ? refreshHere.views.filter((v) => v.state === "failed") : [];
@@ -2323,6 +2340,7 @@ export function Server({
       case "replication":
       case "cluster":
       case "maintenance":
+      case "service":
       case "tables":
       case "instruments":
       case "accounts":
@@ -2655,6 +2673,21 @@ export function Server({
                     profiles={profiles}
                     jobCancelErrors={jobCancelErrors}
                     onJobCancelled={clearJobCancelError}
+                  />
+                  </ViewOnScreenContext.Provider>
+                  </ViewSwitcherContext.Provider>
+                </div>
+              )}
+              {keptViews.includes("service") && (
+                <div className="server-keep" hidden={kind !== "service"}>
+                  <ViewSwitcherContext.Provider value={switcherFor("service")}>
+                  <ViewOnScreenContext.Provider value={onScreen && kind === "service" && !(compact && showList)}>
+                  <ServiceView
+                    {...common}
+                    report={service}
+                    onReport={setService}
+                    onOpenRemoteSetup={onOpenRemoteSetup}
+                    onOpenFiles={onOpenFiles}
                   />
                   </ViewOnScreenContext.Provider>
                   </ViewSwitcherContext.Provider>
