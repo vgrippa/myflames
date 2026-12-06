@@ -1590,9 +1590,7 @@ class TestExplainAndExportCaches(ReadysetBase):
                     self.assertEqual(readyset._split_export_use(conn.definition),
                                      (None, conn.definition))
                     result = readyset.export_caches(conn)
-                    # XML normalizes CR to LF before the exporter sees it.
-                    received = "\n" if control == "\r" else control
-                    visible = ("\\u%04x" if ord(received) <= 0xffff else "\\U%08x") % ord(received)
+                    visible = ("\\u%04x" if ord(control) <= 0xffff else "\\U%08x") % ord(control)
                     for text in (result["sql"], result["caches"][0]["statement"]):
                         self.assertIn(visible, text)
                         self.assertNotIn(control, text.replace("\n", ""))
@@ -2896,9 +2894,7 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
                 conn.definition = line_break.join((
                     "CREATE SHALLOW CACHE c FROM", "SELECT PASSWORD('rs-secret-pw')", "FROM orders;"))
                 result = readyset.export_caches(conn)
-                # XML has already normalized CR and CRLF to LF.
-                received_break = "\n" if "\r" in line_break else line_break
-                visible_break = "".join("\\u%04x" % ord(ch) for ch in received_break)
+                visible_break = "".join("\\u%04x" % ord(ch) for ch in line_break)
                 expected = "-- " + visible_break.join((
                     "CREATE SHALLOW CACHE c FROM", "SELECT PASSWORD('[redacted]')", "FROM orders;"))
                 self.assertEqual(result["caches"][0]["statement"], expected)

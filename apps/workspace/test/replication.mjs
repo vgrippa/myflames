@@ -1140,10 +1140,10 @@ try {
   await h.refresh();
   await waitRow("");
   await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
-    .some((e) => e.getClientRects().length > 0 && /The server cut this text at 1,024 bytes\./.test(e.querySelector(".replication-failure-block .hint")?.textContent || "")));
-  assert.equal((await liveInspectorState()).hint, "The server cut this text at 1,024 bytes.");
+    .some((e) => e.getClientRects().length > 0 && /The server may have cut the end of this text\./.test(e.querySelector(".replication-failure-block .hint")?.textContent || "")));
+  assert.equal((await liveInspectorState()).hint, "The server may have cut the end of this text.");
   await openSheet("Skip this transaction");
-  assert.equal(await text(`${sheet} .replication-failure-block .hint`), "The server cut this text at 1,024 bytes.");
+  assert.equal(await text(`${sheet} .replication-failure-block .hint`), "The server may have cut the end of this text.");
   declines = calls(DECLINED).length;
   await page.keyboard.press("Escape");
   await closedSheet();

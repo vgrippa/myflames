@@ -676,8 +676,8 @@ status error when no exact match with the same error number is found. The
 the inspector shows the threads, the last error once (**Error** with number
 and time, **Worker**, **Reason**, **Default database**, **Table**, **Failing
 GTID**, **Failed statement** or the full error text for row events with a hint
-when the server cut it at 1,024 bytes, and the coordinator summary in a closed
-**Status message** disclosure), the lag signals with their caveats
+when the server may have cut the end of the text, and the coordinator summary
+in a closed **Status message** disclosure), the lag signals with their caveats
 (Seconds_Behind_Source alone never says a replica is caught up), the
 positions and GTID state in one list (GTID mode and Enforce GTID consistency
 named in full), what recovery needs, and the raw channel status behind a
@@ -688,11 +688,12 @@ recovery actions. When the applier stopped
 on an error, the inspector offers two changes, each with its own confirmation
 sheet that reads the failure again before it opens and shows the **Error**
 (number, reason and table), a **Worker** row and **Default database** when
-present, the **Failed statement** (or **Error message**, with the 1,024-byte
-cut hint), the exact statements, the privileges they need, and the drift
-warning (a skipped transaction is missing on the replica); its review token
-binds the worker's error whenever the error comes from a worker, so a plan
-reviewed before that error changed is refused and planned again:
+present, the **Failed statement** (or **Error message**, with a hint when the
+server may have cut the end of the text), the exact statements, the privileges
+they need, and the drift warning (a skipped transaction is missing on the
+replica); its review token binds the worker's error whenever the error comes
+from a worker, so a plan reviewed before that error changed is refused and
+planned again:
 
 - **Skip this transaction…** skips the one failed transaction (an empty GTID
   transaction, or the skip counter where that is the safe method) and starts
