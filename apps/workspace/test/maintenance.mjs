@@ -236,9 +236,10 @@ try {
   await page.reload({ waitUntil: "networkidle0" });
   await h.server();
   await connect("Primary");
-  // Maintenance is the last view in Setup.
+  // Maintenance and Service are the last two views in Setup (Extensions appears only on VillageSQL).
   assert.deepEqual(await page.$$eval(".source-list .source-group", (groups) =>
-    [...groups.find((g) => g.querySelector("h3").textContent === "Setup").querySelectorAll(".source-item")].at(-1).dataset.view), "maintenance");
+    [...groups.find((g) => g.querySelector("h3").textContent === "Setup").querySelectorAll(".source-item")]
+      .slice(-2).map((item) => item.dataset.view)), ["maintenance", "service"]);
   state.fallback = { status: 200, body: tools };
   await h.view("maintenance");
   await page.waitForSelector(`${view} [data-row-key="tool:/usr/local/bin/mysqlsh"]`);
