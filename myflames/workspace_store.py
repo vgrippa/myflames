@@ -192,6 +192,55 @@ def _galera_key(profile_id):
     return GALERA_NODE_KIND + '.' + hashlib.sha256(profile_id.encode('utf-8')).hexdigest()
 
 
+REMOTE_ACCESS_KIND = 'remote_access'
+_REMOTE_ACCESS_FIELDS = {'profile_id', 'ssh_connection_id', 'unit', 'bound', 'revision'}
+REMOTE_UNIT = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\.service')
+
+
+class RemoteAccessConflict(ValueError):
+    """A local SSH link changed after the caller read it."""
+
+    def __init__(self):
+        super().__init__('Remote management changed; read it again before saving.')
+
+
+def _remote_key(profile_id):
+    _galera_text(profile_id, 'Profile ID', 200)
+    return REMOTE_ACCESS_KIND + '.' + hashlib.sha256(profile_id.encode('utf-8')).hexdigest()
+
+
+def remote_unit(value):
+    if value is not None and (not isinstance(value, str) or REMOTE_UNIT.fullmatch(value) is None):
+        raise ValueError('Use a service unit starting with a letter or digit, with at most 200 name characters '
+                         'and only letters, digits, @ . _ or -, followed by .service.')
+    return value
+
+
+def _remote_value(profile_id, value, stored=False):
+    from .ssh_connections import identifier
+    if not isinstance(value, dict) or set(value) - _REMOTE_ACCESS_FIELDS:
+        raise ValueError('Remote management must contain only remote access fields.')
+    if 'profile_id' in value and value['profile_id'] != profile_id:
+        raise ValueError('Remote management belongs to a different saved profile.')
+    ssh_id = value.get('ssh_connection_id')
+    if ssh_id is not None:
+        identifier(ssh_id)
+    clean = {'profile_id': profile_id, 'ssh_connection_id': ssh_id, 'unit': remote_unit(value.get('unit'))}
+    if 'bound' in value or stored:
+        bound = value.get('bound')
+        if (not isinstance(bound, dict) or set(bound) != {'endpoint_fingerprint'}
+                or not isinstance(bound['endpoint_fingerprint'], str)
+                or re.fullmatch(r'[0-9a-f]{24}', bound['endpoint_fingerprint']) is None):
+            raise ValueError('Remote management must be bound to a saved endpoint.')
+        clean['bound'] = dict(bound)
+    if 'revision' in value or stored:
+        revision = value.get('revision')
+        if type(revision) is not int or revision < 1:
+            raise ValueError('The saved remote access revision is invalid.')
+        clean['revision'] = revision
+    return clean
+
+
 def _galera_path(value, field):
     from .galera_recovery import _path
     if value is not None and (not isinstance(value, str) or len(value) > 4096):
@@ -677,6 +726,7 @@ class WorkspaceStore:
                 self._scrub_audit_secrets(conn)
             except Exception:
                 self.__dict__.pop('_audit_secret_scrubbed', None)
+            self._migrate_remote_access(conn)
             self._protect_sidecars()
         except BaseException:
             conn.close()
@@ -1342,6 +1392,7 @@ class WorkspaceStore:
                     node_key = None
                 if node_key is not None:
                     self._remove_galera_node(conn, node_key)
+                    self._remove_remote_access(conn, _remote_key(key))
             else:
                 value = {field: existing[field] for field in PROFILE_FIELDS if field in existing}
                 value.update(_safety_fields(existing, existing))
@@ -1704,6 +1755,185 @@ class WorkspaceStore:
                     conn.execute('DELETE FROM investigation_summaries WHERE id=?', (str(key),))
         return {'deleted': True}
 
+    # -- Remote management link (local metadata only) ------------------------
+
+    @staticmethod
+    def _remote_access_read(conn, profile_id):
+        row = conn.execute('SELECT payload FROM records WHERE id=? AND kind=?',
+                           (_remote_key(profile_id), REMOTE_ACCESS_KIND)).fetchone()
+        if row is None:
+            return None
+        try:
+            return _remote_value(profile_id, json.loads(row[0]), stored=True)
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def remote_access_get(self, profile_id):
+        _remote_key(profile_id)
+        if not self.path.exists():
+            return None
+        with closing(self._connect()) as conn:
+            return self._remote_access_read(conn, profile_id)
+
+    def remote_access_effective(self, profile_id):
+        _remote_key(profile_id)
+        if not self.path.exists():
+            return None
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN')
+            value = self._remote_access_read(conn, profile_id)
+            kind, profile = self._record(conn, profile_id)
+            if value is None or kind != 'profile':
+                return None
+            return value if value['bound'] == {'endpoint_fingerprint': _endpoint_fingerprint(profile)} else None
+
+    @staticmethod
+    def _write_remote_access(conn, value):
+        key = _remote_key(value['profile_id'])
+        kind = conn.execute('SELECT kind FROM records WHERE id=?', (key,)).fetchone()
+        if kind is not None and kind[0] != REMOTE_ACCESS_KIND:
+            raise ValueError('Record type does not match.')
+        conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
+                     (key, REMOTE_ACCESS_KIND, _now(), json.dumps(value, allow_nan=False)))
+        conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(value['revision'])))
+
+    def _remote_from_galera(self, conn, profile_id, profile, ssh_id):
+        """The shared SSH field changes under the caller's existing write lock."""
+        previous = self._remote_access_read(conn, profile_id)
+        bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+        if previous is None:
+            if ssh_id is None:
+                return
+        elif previous['bound'] != bound or previous['ssh_connection_id'] == ssh_id:
+            return
+        value = {'profile_id': profile_id, 'ssh_connection_id': ssh_id,
+                 'unit': previous['unit'] if previous else None, 'bound': bound,
+                 'revision': self._galera_revision(conn, _remote_key(profile_id), previous) + 1}
+        self._write_remote_access(conn, value)
+
+    def _migrate_remote_access(self, conn):
+        # No global completion flag: older versions can add another Galera
+        # record later. Absence is checked again under the cross-process lock.
+        rows = conn.execute('SELECT id, payload FROM records WHERE kind=?', (GALERA_NODE_KIND,)).fetchall()
+        candidates = []
+        for key, payload in rows:
+            try:
+                value = json.loads(payload)
+                if not isinstance(value, dict):
+                    continue
+                profile_id = value['profile_id']
+                value = _galera_stored(profile_id, value)
+                if key == _galera_key(profile_id) and value['ssh_connection_id']:
+                    if conn.execute('SELECT 1 FROM records WHERE id=?', (_remote_key(profile_id),)).fetchone() is None:
+                        candidates.append(profile_id)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                continue
+        if not candidates:
+            return
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            for profile_id in candidates:
+                try:
+                    remote_key = _remote_key(profile_id)
+                    if conn.execute('SELECT 1 FROM records WHERE id=?', (remote_key,)).fetchone():
+                        continue
+                    node = self._galera_node_read(conn, _galera_key(profile_id), profile_id)
+                    kind, profile = self._record(conn, profile_id)
+                    if not (node and node['ssh_connection_id'] and kind == 'profile' and isinstance(profile, dict)):
+                        continue
+                    # Keep the Galera node's own endpoint binding so a link that
+                    # was already stale before the upgrade stays invalid_link.
+                    value = _remote_value(profile_id, {
+                        'profile_id': profile_id,
+                        'ssh_connection_id': node['ssh_connection_id'],
+                        'unit': None,
+                        'bound': {'endpoint_fingerprint': node['bound']['endpoint_fingerprint']},
+                        'revision': self._galera_revision(conn, remote_key, None) + 1,
+                    }, stored=True)
+                    self._write_remote_access(conn, value)
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+
+    @staticmethod
+    def _remote_expect(previous, expect_revision):
+        if expect_revision is not None and (type(expect_revision) is not int or expect_revision < 1):
+            raise ValueError('expect_revision must be a positive integer or null.')
+        if (previous['revision'] if previous else None) != expect_revision:
+            raise RemoteAccessConflict()
+
+    def _sync_galera_ssh(self, conn, profile_id, ssh_id):
+        key = _galera_key(profile_id)
+        node = self._galera_node_read(conn, key, profile_id)
+        if node is not None:
+            # Sudo opt-in stays only while the synced SSH link is unchanged.
+            if ssh_id is None or node['ssh_connection_id'] != ssh_id:
+                node['sudo'] = False
+            node.update(ssh_connection_id=ssh_id, revision=self._galera_revision(conn, key, node) + 1)
+            self._write_galera_node(conn, key, node)
+
+    def remote_access_save(self, profile_id, value, expect_revision=None):
+        key = _remote_key(profile_id)
+        clean = _remote_value(profile_id, value)
+        conn = self._transaction()
+        try:
+            kind, profile = self._record(conn, profile_id)
+            if kind != 'profile':
+                raise ValueError('No saved database connection has that profile ID.')
+            if self._record(conn, key)[0] not in (None, REMOTE_ACCESS_KIND):
+                raise ValueError('Record type does not match.')
+            previous = self._remote_access_read(conn, profile_id)
+            self._remote_expect(previous, expect_revision)
+            ssh_id = clean['ssh_connection_id']
+            if ssh_id is not None and self._record(conn, ssh_id)[0] != 'ssh_connection':
+                raise ValueError('No saved SSH connection has that ID.')
+            bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+            if 'bound' in clean and clean['bound'] != bound:
+                raise ValueError('This remote access belongs to an earlier endpoint; link it again.')
+            clean.update(bound=bound, revision=self._galera_revision(conn, key, previous) + 1)
+            self._write_remote_access(conn, clean)
+            self._sync_galera_ssh(conn, profile_id, ssh_id)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return clean
+
+    def _remove_remote_access(self, conn, key):
+        kind, previous = self._record(conn, key)
+        if kind not in (None, REMOTE_ACCESS_KIND):
+            raise ValueError('Record type does not match.')
+        if previous is not None:
+            revision = self._galera_revision(conn, key, previous) + 1
+            conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, REMOTE_ACCESS_KIND))
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))
+
+    def remote_access_delete(self, profile_id, expect_revision=None):
+        key = _remote_key(profile_id)
+        conn = self._transaction()
+        try:
+            if self._record(conn, key)[0] not in (None, REMOTE_ACCESS_KIND):
+                raise ValueError('Record type does not match.')
+            previous = self._remote_access_read(conn, profile_id)
+            self._remote_expect(previous, expect_revision)
+            self._remove_remote_access(conn, key)
+            self._sync_galera_ssh(conn, profile_id, None)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return {'deleted': True}
+
     # -- Galera node access --------------------------------------------------
 
     def galera_node_get(self, profile_id):
@@ -1809,13 +2039,22 @@ class WorkspaceStore:
             revision = self._galera_revision(conn, key, previous)
             if 'revision' in value and value['revision'] != revision:
                 raise ValueError('Node access changed; read it again before saving.')
+            shared = self._remote_access_read(conn, profile_id)
+            remote_bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+            shared_stale = shared is not None and shared['bound'] != remote_bound
+            if 'ssh_connection_id' not in value and shared is not None and not shared_stale:
+                clean['ssh_connection_id'] = shared['ssh_connection_id']
             ssh_id = clean['ssh_connection_id']
+            if shared_stale and ssh_id is not None:
+                raise ValueError('The Remote management endpoint changed; save the SSH link again.')
             if ssh_id is not None:
                 ssh_kind, _ssh_record = self._record(conn, ssh_id)
                 if ssh_kind != 'ssh_connection':
                     raise ValueError('No saved SSH connection has that ID.')
             clean.update(bound=bound, revision=revision + 1)
             self._write_galera_node(conn, key, clean)
+            if not shared_stale:
+                self._remote_from_galera(conn, profile_id, profile, ssh_id)
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1857,13 +2096,17 @@ class WorkspaceStore:
     @staticmethod
     def _galera_nodes_for_ssh(conn, ssh_connection_id):
         result = []
-        for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (GALERA_NODE_KIND,)):
-            value = json.loads(payload)
-            if isinstance(value, dict) and value.get('ssh_connection_id') == ssh_connection_id:
-                profile_id = value.get('profile_id')
+        for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (GALERA_NODE_KIND,)).fetchall():
+            try:
+                value = json.loads(payload)
+                if not isinstance(value, dict) or value.get('ssh_connection_id') != ssh_connection_id:
+                    continue
+                profile_id = value['profile_id']
                 if key != _galera_key(profile_id):
-                    raise ValueError('The saved Galera node has an invalid profile binding.')
+                    continue
                 result.append((key, _galera_stored(profile_id, value)))
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                continue
         return result
 
     def galera_nodes_by_ssh_connection(self, ssh_connection_id):
@@ -1877,7 +2120,7 @@ class WorkspaceStore:
         return sorted((value for _key, value in rows), key=lambda value: value['profile_id'])
 
     def _delete_ssh_connection(self, ssh_connection_id):
-        """Delete the SSH record and clear every Galera link in one commit."""
+        """Delete the SSH record and clear every Remote management and Galera link in one commit."""
         from .ssh_connections import identifier
         identifier(ssh_connection_id)
         if not self.path.exists():
@@ -1885,9 +2128,26 @@ class WorkspaceStore:
         conn = self._transaction()
         try:
             conn.execute("DELETE FROM records WHERE id=? AND kind='ssh_connection'", (ssh_connection_id,))
+            for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (REMOTE_ACCESS_KIND,)).fetchall():
+                try:
+                    value = json.loads(payload)
+                    if not isinstance(value, dict) or value.get('ssh_connection_id') != ssh_connection_id:
+                        continue
+                    profile_id = value['profile_id']
+                    if key != _remote_key(profile_id):
+                        continue
+                    value = _remote_value(profile_id, value, stored=True)
+                    revision = self._galera_revision(conn, key, value) + 1
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+                value.update(ssh_connection_id=None, revision=revision)
+                self._write_remote_access(conn, value)
             for key, value in self._galera_nodes_for_ssh(conn, ssh_connection_id):
-                value.update(ssh_connection_id=None, sudo=False,
-                             revision=self._galera_revision(conn, key, value) + 1)
+                try:
+                    revision = self._galera_revision(conn, key, value) + 1
+                except (ValueError, TypeError):
+                    continue
+                value.update(ssh_connection_id=None, sudo=False, revision=revision)
                 self._write_galera_node(conn, key, value)
             conn.execute('COMMIT')
         except BaseException:

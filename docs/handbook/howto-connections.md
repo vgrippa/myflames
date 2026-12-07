@@ -6,6 +6,7 @@ Task guides for saved connections, topologies and moving files over SSH. A saved
 - [Open a topology and work on any server](howto-connections.md#open-a-topology-and-work-on-any-server)
 - [Edit a topology](howto-connections.md#edit-a-topology)
 - [Move files between your computer and a server](howto-connections.md#move-files-between-your-computer-and-a-server)
+- [Set up Remote management](howto-connections.md#set-up-remote-management)
 - [Import saved connections from MySQL Workbench or DBeaver](howto-connections.md#import-saved-connections-from-mysql-workbench-or-dbeaver)
 
 ## Group saved connections for topology reads
@@ -94,6 +95,29 @@ Good to know:
 - On Windows, uploads and downloads are not available yet.
 
 Related: [File transfer and SSH](files.md).
+
+## Set up Remote management
+
+Use this to pair a saved MySQL or MariaDB connection with a saved SSH login to the same Linux `systemd` host, so **Server** > **Setup** > **Service** can inspect the database service and check same-server proof and `sudo` readiness.
+
+1. Add and test the host's SSH connection in **File transfer** first so its host key is trusted in `~/.myflames/ssh_known_hosts` (see [Move files between your computer and a server](howto-connections.md#move-files-between-your-computer-and-a-server)). Remote management never trusts an unknown host key automatically.
+2. Open **Home** and select the database connection (or fill in a new connection and click **Save connection** first; until the connection is saved, **Remote management** shows `Save the connection first.`).
+3. Expand **Remote management** below **Connect through SSH**.
+4. Under **SSH connection**, keep the suggested SSH connection if one matches the database host (`Suggested: Same host as this connection. Not saved until you click Save link.`) or SSH tunnel host (`Suggested: The SSH tunnel's host. Not saved until you click Save link.`), or pick another saved SSH connection. Click **Open File transfer** at the bottom of the section if you need to add or trust an SSH connection first.
+5. Leave **Service unit** empty to auto-detect (`mysqld.service`, `mysql.service`, `mariadb.service`), or enter a specific unit name ending in `.service` (such as `mysqld.service`).
+6. Click **Save link** to store the link locally (**Check** stays disabled until a link is saved, and always tests the saved link).
+7. Click **Check** to read the host once over SQL and SSH, verify the same-server proof and check passwordless `sudo` readiness. If the host uses a custom unit or multiple units are installed, pick a detected unit in **Service unit**, then click **Save link** and **Check** again.
+
+What you see: the form shows **Same server: Proved** (or **Same server: Warning**, **Same server: Failed** or **Same server: Unknown**) with the unit name and reason, plus **Sudo ready**, **Sudo denied**, **sudo missing** or **Sudo unknown** (or **SSH error**, **Not systemd**, **Link needs review** or **Not linked**). Opening **Server** > **Setup** > **Service** shows the full service details, **Same-server checks**, and the exact `sudoers` line with **Copy** whenever passwordless `sudo` is unavailable.
+
+Good to know:
+
+- Phase 1 is read-only and supports Linux hosts running `systemd` only. Nothing changes on the host; **Save link** and **Remove link** never open SQL or SSH.
+- Saving or removing a link is permitted on **Read-only** connections (local metadata only) and is recorded in the **Audit log** without secrets.
+- Editing the saved connection's host, port, user, TLS or SSH tunnel settings invalidates the link (`needs review`) until you review it and click **Save link** again. Deleting the linked SSH connection clears the link; deleting the database connection removes it.
+- **Remote management** and Galera's Node access share the same saved SSH link.
+
+Related: [Service](server.md#service), [Move files between your computer and a server](howto-connections.md#move-files-between-your-computer-and-a-server), [File transfer and SSH](files.md) and [Remote management over SSH](safety.md#remote-management-over-ssh).
 
 ## Import saved connections from MySQL Workbench or DBeaver
 

@@ -3663,6 +3663,7 @@ main:has(> .library) { padding: 0; max-width: none; }
   padding: var(--space-3) var(--space-5);
 }
 .connection-panel {
+  position: relative;
   margin: var(--space-4) var(--space-5);
   padding: var(--space-4);
   border: 1px solid var(--line);
@@ -3742,6 +3743,8 @@ main:has(> .library) { padding: 0; max-width: none; }
   .home-launcher {
     min-height: 0;
     overflow: auto;
+    /* Keep scrolled-to controls clear of the status bar at the bottom edge. */
+    scroll-padding-bottom: var(--space-4);
   }
 }
 @media (max-width: 650px) {

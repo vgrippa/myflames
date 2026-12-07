@@ -105,7 +105,7 @@ function assertNoStaticLazyImports(text, file) {
       `${file} imports ${m[1]} statically and dynamically`);
   }
 }
-for (const file of ["main.tsx", "Server.tsx", "QueryLab.tsx", "PlanScreen.tsx"])
+for (const file of ["main.tsx", "Connections.tsx", "Server.tsx", "QueryLab.tsx", "PlanScreen.tsx"])
   assertNoStaticLazyImports(await read(file), file);
 
 // Prove the guard covers all three shell imports, with both value forms,
@@ -265,6 +265,7 @@ if (html) {
   for (const [name, markers] of [
     ["PlanScreen", ["No plan is open", "Comparison measurements"]],
     ["Teach", ["myflames-lesson-focus", "Loading lesson"]],
+    ["RemoteSettings", ["Remote management link saved.", "remote-check-result"]],
   ]) {
     const chunk = files.find((f) => f.startsWith(`${name}-`) && f.endsWith(".js"));
     assert.ok(chunk, `build has a ${name} chunk`);
@@ -274,7 +275,8 @@ if (html) {
       assert.ok(!entryText.includes(marker), `entry chunk ${entry} includes ${name} marker ${marker}`);
     }
   }
-  console.log(`Entry chunk: ${entry} (${size} bytes); Plans and Learn remain lazy.`);
+  assert.ok(!entryText.includes("remote/access/get"), `entry chunk ${entry} includes remoteApi endpoint marker`);
+  console.log(`Entry chunk: ${entry} (${size} bytes); Plans, Learn and RemoteSettings remain lazy.`);
 
   const queryLab = files.find((f) => /^QueryLab.*\.js$/.test(f));
   assert.ok(queryLab, "build has a QueryLab chunk");

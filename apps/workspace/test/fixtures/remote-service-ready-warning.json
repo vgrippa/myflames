@@ -1,0 +1,64 @@
+{
+ "schema": "remote-service-1.0",
+ "profile_id": "p-db1",
+ "revision": 1,
+ "read_at": "2026-12-06T20:01:03+00:00",
+ "ssh": {
+  "id": "11111111111111111111111111111111",
+  "name": "db1-host",
+  "target": "operator@db1.example",
+  "host_key": "trusted"
+ },
+ "unit": "mariadb.service",
+ "units": [
+  {
+   "unit": "mariadb.service",
+   "load_state": "loaded",
+   "active_state": "active"
+  }
+ ],
+ "service": {
+  "unit": "mariadb.service",
+  "load_state": "loaded",
+  "active_state": "active",
+  "sub_state": "running",
+  "main_pid": 277,
+  "started_at": "2026-12-06T19:59:23+00:00",
+  "restarts": 0,
+  "fragment_path": "/usr/lib/systemd/system/mariadb.service",
+  "timeout_stop_s": 90.0,
+  "timeout_start_s": 90.0
+ },
+ "proof": {
+  "status": "warning",
+  "detail": "Enable performance_schema, or add operator to the group that can read /run/mysqld/mysqld.pid.",
+  "checks": [
+   {
+    "id": "pid",
+    "ok": null,
+    "detail": "PID unavailable (neither performance_schema nor pid_file provided a process ID); service MainPID 277."
+   },
+   {
+    "id": "start_time",
+    "ok": true,
+    "detail": "Service start is within 10 seconds of SQL time minus Uptime."
+   },
+   {
+    "id": "hostname",
+    "ok": true,
+    "detail": "SSH /etc/hostname matches SQL @@hostname."
+   }
+  ]
+ },
+ "sudo": {
+  "status": "ok",
+  "detail": "operator can run systemctl restart mariadb.service through sudo without a password on this host.",
+  "sudoers_line": "operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, /usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service"
+ },
+ "systemd": true,
+ "state": "ready",
+ "reason": null,
+ "notes": [
+  "/run/mysqld/mysqld.pid: The SSH user cannot read /run/mysqld/mysqld.pid (permission denied). Add it to the group that owns the data directory, often mysql, then read again."
+ ]
+}

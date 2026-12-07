@@ -25,6 +25,7 @@ import { lazyComponent } from "./lazy";
 import { defaultConnection, relativeTime, SSL_MODES, type SessionConnection } from "./session";
 
 const ImportConnections = lazy(() => import("./ImportConnections").then(module => ({ default: module.ImportConnections })));
+const RemoteSettingsBody = lazyComponent(() => import("./RemoteSettings").then((m) => m.RemoteSettingsBody));
 
 /** connection/test: the version, the product named in @@version_comment, and the bounded database list. */
 type ConnectionTestResult = {
@@ -394,6 +395,9 @@ export function Connections({
   loadError = "",
   addRequest = 0,
   onAddHandled,
+  editRequest = null,
+  onEditHandled,
+  onOpenFiles,
 }: {
   profiles: Profile[];
   secretStore: SecretStore | null;
@@ -419,6 +423,11 @@ export function Connections({
    * the Add connection form, then call onAddHandled so it opens only once. */
   addRequest?: number;
   onAddHandled?: () => void;
+  /** Open a saved (or active) connection form at a section (e.g. Remote management). */
+  editRequest?: { profileId: string; section: "remote"; n: number } | null;
+  onEditHandled?: () => void;
+  /** Open the File transfer place to add or trust an SSH connection. */
+  onOpenFiles?: () => void;
 }) {
   // null: the form is closed. "": a new connection. Otherwise the id being edited.
   const [importingConnections, setImportingConnections] = useState(false);
@@ -440,6 +449,8 @@ export function Connections({
   const [testing, setTesting] = useState(false);
   const [testSince, setTestSince] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [profileSaveRev, setProfileSaveRev] = useState(0);
+  const [remoteOpenSeq, setRemoteOpenSeq] = useState(0);
   const [forgetting, setForgetting] = useState(false);
   // One save at a time (the ref answers before React re-renders).
   const savingRef = useRef(false);
@@ -558,7 +569,7 @@ export function Connections({
     label: `${connectionTarget({ user: c.user || "", host: c.host || "", port: c.port || 3306, ssh_host: c.ssh_host })}${c.ssl_mode ? ` (TLS ${c.ssl_mode})` : ""}`,
   });
 
-  function openForm(p?: Profile, fields?: SessionConnection) {
+  function openForm(p?: Profile, fields?: SessionConnection, options?: { skipFocus?: boolean }) {
     statusFromTest.current = false;
     formGen.current++;
     draftGen.current++;
@@ -583,7 +594,7 @@ export function Connections({
     setTypingSchema(false);
     setStatus("");
     setError("");
-    if (!sheet) window.setTimeout(() => nameField.current?.focus());
+    if (!sheet && !options?.skipFocus) window.setTimeout(() => nameField.current?.focus());
   }
   function closeForm() {
     formGen.current++;
@@ -598,6 +609,15 @@ export function Connections({
     openForm();
     onAddHandled?.();
   }, [addRequest]);
+  // Open a connection's form straight at Remote management (from Server > Setup > Service).
+  useEffect(() => {
+    if (!editRequest) return;
+    const p = editRequest.profileId ? profiles.find((item) => item.id === editRequest.profileId) : undefined;
+    if (editRequest.profileId && !p && loading) return;
+    openForm(p, p ? undefined : active.fields, { skipFocus: true });
+    setRemoteOpenSeq((n) => n + 1);
+    onEditHandled?.();
+  }, [editRequest, profiles, loading]);
   function chooseType(type: ConnectionType) {
     setDevFor(type === "development" ? developmentFor(draft) : null);
   }
@@ -693,6 +713,7 @@ export function Connections({
       if (formGen.current === gen) {
         setEditingId(p.id);
         setDevFor(settings.type === "development" ? developmentFor(settings) : null);
+        setProfileSaveRev((n) => n + 1);
       }
       // A successful list read supersedes the kept save answers it names,
       // even when its content is unchanged (the list then keeps its identity
@@ -1217,6 +1238,13 @@ export function Connections({
             </div>
           </details>
           <SshSettings draft={draft} edit={edit} formKey={formGen.current} />
+          <RemoteSettings
+            profileId={editingId || ""}
+            formKey={formGen.current}
+            saveRev={profileSaveRev}
+            openRequest={remoteOpenSeq}
+            onOpenFiles={onOpenFiles}
+          />
           <div className="button-row">
             {/* Busy buttons keep focus (aria-disabled): a spinner, a
                 present-tense label, and a second click sends nothing. */}
@@ -1860,6 +1888,69 @@ function SshSettings({ draft, edit, formKey }: {
         {through ? " Host and Port above are the database as the SSH host reaches it, often 127.0.0.1." : ""}
       </p>
       {hosts && !hosts.ssh_found && <p className="hint safety-hint is-warning" role="note">{hosts.message}</p>}
+    </details>
+  );
+}
+
+/** Remote management section shell: keeps <details>, <summary> focus handling
+ * and the unsaved hint eager; loads RemoteSettingsBody lazily on first open. */
+function RemoteSettings({
+  profileId,
+  formKey,
+  saveRev,
+  openRequest,
+  onOpenFiles,
+}: {
+  profileId: string;
+  formKey: number;
+  saveRev: number;
+  openRequest: number;
+  onOpenFiles?: () => void;
+}) {
+  const [state, setState] = useState(() => ({ formKey, open: openRequest > 0, req: openRequest }));
+  const [summary, setSummary] = useState<{ target: string; text: string }>({ target: "", text: "" });
+  const lastOpenRequest = useRef(0);
+  const openedFor = useRef("");
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const summaryRef = useRef<HTMLElement>(null);
+  const isOpen = state.req !== openRequest ? true : state.formKey === formKey ? state.open : false;
+  const currentTarget = profileId ? `${formKey}:${profileId}` : "";
+
+  useEffect(() => {
+    if (openRequest === lastOpenRequest.current) return;
+    lastOpenRequest.current = openRequest;
+    setState({ formKey, open: true, req: openRequest });
+    window.setTimeout(() => {
+      detailsRef.current?.scrollIntoView({ block: "nearest" });
+      summaryRef.current?.focus();
+    });
+  }, [openRequest, formKey]);
+
+  if (isOpen && currentTarget) openedFor.current = currentTarget;
+  const showBody = !!currentTarget && (isOpen || openedFor.current === currentTarget);
+  const summarySuffix = summary.target === currentTarget ? summary.text : "";
+
+  return (
+    <details
+      ref={detailsRef}
+      data-section="remote"
+      open={isOpen}
+      onToggle={(e) => setState({ formKey, open: (e.currentTarget as HTMLDetailsElement).open, req: openRequest })}
+    >
+      <summary ref={summaryRef}>Remote management{summarySuffix}</summary>
+      {!profileId ? (
+        <p className="hint">Save the connection first.</p>
+      ) : showBody ? (
+        <RemoteSettingsBody
+          key={currentTarget}
+          profileId={profileId}
+          formKey={formKey}
+          saveRev={saveRev}
+          open={isOpen}
+          onOpenFiles={onOpenFiles}
+          onSummary={(text) => setSummary((prev) => (prev.target === currentTarget && prev.text === text ? prev : { target: currentTarget, text }))}
+        />
+      ) : null}
     </details>
   );
 }

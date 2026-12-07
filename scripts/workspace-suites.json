@@ -936,6 +936,17 @@
       "script": null,
       "reason": "Captures the release-verification screenshots (each release-notes view at 1440 and 720 px, light and dark) with a sha256 manifest; produces release evidence, not a pass/fail check."
     },
+    "remote-fixtures.py": {
+      "kind": "generator",
+      "script": null,
+      "reason": "Regenerates the remote-service-1.0 replay fixtures in apps/workspace/test/fixtures from myflames/remote_service.py over the systemd 255 lab outputs in test/test_remote_service.py; run by hand after backend changes."
+    },
+    "remote-service.mjs": {
+      "kind": "suite",
+      "script": "test:remote-service",
+      "timeout": 180,
+      "reason": "Remote management phase 1 (read-only): Server > Setup > Service view, saved connection Remote management section, all eleven backend-generated remote-service-1.0 fixture states, revision conflict reload, Topology server picker and 720 px layout."
+    },
     "replication-source-version.mjs": {
       "kind": "suite",
       "script": "test:replication-source-version",

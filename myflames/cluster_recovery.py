@@ -262,6 +262,8 @@ def _save_record(workspace, profile_id, value, guard):
             raise
 
     writer._transaction = transaction
+    # The store writes the shared Remote management SSH link in this same
+    # transaction; Galera's sudo flag and review binding stay node-owned.
     return writer.galera_node_save(profile_id, value)
 
 

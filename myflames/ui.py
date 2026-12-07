@@ -1919,6 +1919,10 @@ _WRITE_PATHS = _WRITE_PATHS + ("/api/live/cluster/recovery/run",)
 from .ui_routes import CSV_IMPORT_PATHS as _CSV_IMPORT_PATHS, CSV_IMPORT_WRITE_PATHS as _CSV_IMPORT_WRITE_PATHS
 from .ui_routes import SLOW_LOG_PATHS as _SLOW_LOG_PATHS
 _WRITE_PATHS = _WRITE_PATHS + _CSV_IMPORT_WRITE_PATHS
+# Remote management reads and local link metadata bypass database write policy
+# and _CONNECTION_PATHS: _remote_response fills credentials only after
+# validating the saved link, group consent and endpoint.
+from .remote_service import PATHS as _REMOTE_PATHS
 #: Files uses SSH credentials in its own endpoint-bound namespace. These
 #: host-level file operations are independent of database write policy.
 _SSH_CONNECTION_PATHS = ("/api/ssh/connections/list", "/api/ssh/connections/save",
@@ -1940,7 +1944,8 @@ _CANCELLABLE_READ_PATHS = (_SERVER_VIEW_PATHS + _REPLICATION_READ_PATHS + _CATAL
                          + _TABLE_COLUMNS_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_READ_PATHS
                          + ("/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
                             "/api/live/cluster/recovery/collect",
-                            "/api/live/readiness"))
+                            "/api/live/readiness",
+                            "/api/remote/service", "/api/remote/check"))
 _ACTION_PROGRESS_LOCK = threading.Lock()
 #: Maximum database names returned by /api/connection/test.
 _TEST_DATABASES_LIMIT = 1000
@@ -3212,11 +3217,112 @@ def _session_capture_response(payload, workspace):
     return {"id": job.id, "state": job.state}
 
 
+def _remote_response(path, payload, workspace):
+    """Exact Remote management requests; local metadata never opens a server."""
+    from . import connection_groups, dbops, remote_service
+    from .accounts_api import _group_login_guard
+    from .live import connection_options
+    from .workspace_store import ENDPOINT_FIELDS, _remote_key, remote_unit
+    fields = {
+        '/api/remote/access/get': {'profile_id'},
+        '/api/remote/access/save': {'profile_id', 'ssh_connection_id', 'unit', 'expect_revision'},
+        '/api/remote/access/delete': {'profile_id', 'expect_revision'},
+        '/api/remote/service': {'connection'},
+        '/api/remote/check': {'profile_id'},
+    }
+    if set(payload) != fields[path]:
+        raise ValueError('Send exactly these Remote management fields: ' + ', '.join(sorted(fields[path])) + '.')
+    store = workspace.store
+    if path == '/api/remote/service':
+        connection = payload['connection']
+        if not isinstance(connection, dict):
+            raise ValueError('Enter connection settings.')
+        profile_id = connection.get('profile_id')
+        if profile_id == '':
+            profile_id = None
+        if profile_id is not None:
+            _remote_key(profile_id)
+        if connection.get('group_name') is not None:
+            _profiles, profile = connection_groups.request_profiles(store, connection, strict=True)
+            if profile is None:
+                raise ProfileReadError('This saved connection is outside the current topology.')
+        report = remote_service.base_report(store, profile_id)
+        if report['state'] != 'ready':
+            return report
+        if connection.get('group_name') is None:
+            _profiles, profile = connection_groups.request_profiles(store, connection, strict=True)
+            if profile is None:
+                # Never borrow a saved host link for an edited or different route.
+                report.update(state='invalid_link', reason='The connection in use differs from the saved endpoint. Save the connection and SSH link again.')
+                return report
+    else:
+        profile_id = payload['profile_id']
+        _remote_key(profile_id)
+        profile = store.get('profile', profile_id)
+        if profile is None:
+            raise ValueError('No saved database connection has that profile ID.')
+        connection = {key: profile[key] for key in ENDPOINT_FIELDS + ('database',) if key in profile}
+        connection['profile_id'] = profile_id
+        if path == '/api/remote/access/get':
+            return {'access': remote_service.access(store, profile_id),
+                    'suggestions': remote_service.suggestions(store, profile)}
+        if path in ('/api/remote/access/save', '/api/remote/access/delete'):
+            if path.endswith('/save'):
+                # Validate before recording user input in the secret-free audit.
+                remote_unit(payload['unit'])
+                if payload['ssh_connection_id'] is not None:
+                    from .ssh_connections import identifier
+                    identifier(payload['ssh_connection_id'])
+            safety = dbops.connection_safety(profile, connection, store=store)
+            audit = dbops.AuditTrail(store, 'remote_access', 'ui', connection=connection, safety=safety)
+            target = {'profile_id': profile_id, 'scope': 'local_metadata'}
+            if path.endswith('/save'):
+                target.update(ssh_connection_id=payload['ssh_connection_id'], unit=payload['unit'])
+            else:
+                previous = store.remote_access_get(profile_id) or {}
+                target.update(ssh_connection_id=previous.get('ssh_connection_id'), unit=previous.get('unit'))
+            audit.attempt([], target=target)
+            try:
+                if path.endswith('/save'):
+                    store.remote_access_save(profile_id, {'ssh_connection_id': payload['ssh_connection_id'],
+                                                         'unit': payload['unit']}, payload['expect_revision'])
+                    result = {'access': remote_service.access(store, profile_id)}
+                else:
+                    result = store.remote_access_delete(profile_id, payload['expect_revision'])
+            except BaseException as exc:
+                audit.complete('error', outcome='error', message=str(exc))
+                raise
+            audit.complete('ok', outcome='saved' if path.endswith('/save') else 'deleted')
+            return result
+        report = remote_service.base_report(store, profile_id)
+        if report['state'] != 'ready':
+            return report
+    # Reuse the Server view's credential fill and per-login group consent for
+    # the actual selected member. Check uses exactly one saved-profile SQL
+    # context and never tries other members or SSH suggestions.
+    read_cancel.check()
+    request = _with_saved_password({'connection': connection}, workspace)
+    connection = request['connection']
+    options = connection_options(connection)
+    options.update(query_timeout=20, connect_timeout=20)
+    guard = _group_login_guard(store, connection)
+    try:
+        with _group_guarded_connection(options, connection, store) as conn:
+            return remote_service.read_service(store, profile_id, conn, guard=guard,
+                                               database_password=options.get('password'))
+    except (ValueError, ConnectorError) as exc:
+        _reraise_redacted(exc, options.get('password'))
+
+
 @request_secrets.scoped
 def api_response(path, payload, workspace=None):
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON request object.")
     request_secrets.capture_many(_secret_values(payload))
+    if path in _REMOTE_PATHS:
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        return _remote_response(path, payload, workspace)
     if path == "/api/connections/import":
         from .connection_import import response
         return response(payload)
@@ -4467,7 +4573,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/analysis/prepare-query") + _LIFECYCLE_PATHS \
                 + _REPLICATION_PATHS + _CATALOG_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_PATHS + _TOPOLOGY_CHANGE_PATHS + _ACTION_PATHS + _ACCOUNT_PATHS + _DIAGRAM_PATHS + _SCHEMA_VERSION_PATHS + _COMPARE_PATHS + _APP_UPDATE_PATHS \
                 + _CLIENT_PATHS + _MANAGED_SHELL_PATHS + _NEWS_PATHS + _SETTINGS_PATHS + _PARAM_VERSION_PATHS + _CSV_IMPORT_PATHS + _SLOW_LOG_PATHS \
-                + _SSH_CONNECTION_PATHS + _FILES_PATHS + _CLUSTER_RECOVERY_PATHS + ("/api/live/readiness", "/api/connections/import") \
+                + _SSH_CONNECTION_PATHS + _FILES_PATHS + _CLUSTER_RECOVERY_PATHS + _REMOTE_PATHS + ("/api/live/readiness", "/api/connections/import") \
                 + _BASELINE_PATHS \
                 + (_ACTION_PROGRESS_PATH, "/api/live/proxysql/digests", "/api/live/readyset",
                    "/api/live/readyset/explain-cache", "/api/live/readyset/export-caches"):
@@ -4476,7 +4582,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json":
             self._send(415, {"error": "Send application/json."})
             return
-        from .workspace_store import SessionConflict, SessionTooLarge
+        from .workspace_store import SessionConflict, SessionTooLarge, RemoteAccessConflict
         from .editor_session import EditorError
         session = self.path == "/api/session/save"
         large = session or self.path in _SCHEMA_VERSION_LARGE
@@ -4517,6 +4623,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             # The caller has gone away. No response and no error/fallback read.
             self.close_connection = True
             return
+        except RemoteAccessConflict as exc:
+            self._send_error(409, {"error": str(exc), "code": "revision_changed"})
         except SessionConflict as exc:
             self._send_error(409, {"error": str(exc), "code": "session_conflict", "revision": exc.revision})
         except SessionTooLarge as exc:

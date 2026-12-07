@@ -1,0 +1,204 @@
+/* Server > Setup > Service view styles (tokens only, light and dark). */
+.service-view .service-ready {
+  min-width: 0;
+}
+
+.service-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.service-head-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.service-unit {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-md);
+  line-height: var(--leading-md);
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.service-section {
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.service-section .inspector-fields {
+  max-width: 920px;
+}
+
+.service-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.service-path {
+  font-family: var(--font-mono);
+  font-size: var(--text-code-xs);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.service-since {
+  text-decoration: underline dotted var(--line-strong);
+  text-underline-offset: 2px;
+}
+
+.service-proof-cell {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-1-5, 6px);
+  min-width: 0;
+}
+
+.service-proof-detail {
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.service-checks-disclosure {
+  margin-top: var(--space-3);
+  max-width: 920px;
+}
+
+.service-checks {
+  list-style: none;
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.service-check-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  min-width: 0;
+}
+
+.service-check-name {
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 110px;
+}
+
+.service-check-detail {
+  flex: 1 1 200px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.service-sudo {
+  background: var(--warn-soft);
+}
+
+.service-sudo-reason {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink);
+  max-width: 80ch;
+}
+
+.service-sudo .ops-commands {
+  max-width: 920px;
+  margin-top: var(--space-2);
+}
+
+.service-sudo .ops-pre {
+  font-family: var(--font-mono);
+  font-size: var(--text-code-xs);
+  line-height: var(--leading-code-sm);
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.service-section-actions {
+  margin-top: var(--space-2);
+}
+
+.service-state-wrap {
+  min-width: 0;
+}
+
+/* Connections form > Remote management section */
+.remote-settings-body {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  min-width: 0;
+}
+
+.remote-settings-body .connection-fields {
+  margin-top: 0;
+}
+
+.remote-actions {
+  margin-top: 0;
+}
+
+.remote-feedback {
+  margin: 0;
+}
+
+.remote-check-result {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  min-width: 0;
+}
+
+.remote-check-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.remote-files-link {
+  margin: 0;
+}
+

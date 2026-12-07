@@ -204,14 +204,14 @@ function receiptEffect() {
   let clock = 1000, lastRead, serverFlavor;
   const code = refs.join("\n") + `\nreturn context => { const { activeKey, readiness, health, innodb, errorlog,
     sessions, memory, waits, io, locks, indexes, tables, config, instruments, extensions, replication, cluster,
-    accounts, diagram, maintenance, analysis, topStatements } = context; return (${effects[0]})(); };`;
+    accounts, diagram, maintenance, service, analysis, topStatements } = context; return (${effects[0]})(); };`;
   const compiled = ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
   const step = new Function("useRef", "Date", "setLastRead", "setServerFlavor", "villageSQLLabel", compiled)(
     current => ({ current }), { now: () => clock },
     update => { lastRead = update(lastRead || {}); }, update => { serverFlavor = update(serverFlavor || {}); }, identity.villageSQLLabel);
   const context = { activeKey: "current", readiness: {}, health: {}, maintenance: {}, topStatements: {} };
   for (const name of ["innodb", "errorlog", "sessions", "memory", "waits", "io", "locks", "indexes", "tables", "config",
-    "instruments", "extensions", "replication", "cluster", "accounts", "diagram", "analysis"]) context[name] = null;
+    "instruments", "extensions", "replication", "cluster", "accounts", "diagram", "service", "analysis"]) context[name] = null;
   return { context, step: () => { step(context); return { lastRead, serverFlavor }; }, setClock: value => { clock = value; } };
 }
 const receipts = receiptEffect();

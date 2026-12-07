@@ -66,6 +66,7 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
   - [Command line removed (3.7.0)](#command-line-removed-370)
   - [MySQL Shell](#mysql-shell)
   - [File transfer: SSH connections and SFTP](#file-transfer-ssh-connections-and-sftp)
+    - [Remote management](#remote-management)
   - [Test runner and CI](#test-runner-and-ci)
   - [MySQL Fixtures](#mysql-fixtures)
   - [MariaDB Fixtures](#mariadb-fixtures)
@@ -8316,7 +8317,16 @@ passwords and raw provider options are not serialized.
 Node access is set only in Cluster, not the Connections form. A `galera_node`
 record links one saved database profile to a saved SSH connection and an
 optional absolute `sftp_state_dir` override for the provider directory as
-seen over SSH. `sudo` is false by default and opts into `sudo -n --` only;
+seen over SSH. Node access's SSH link is the connection's Remote management
+link (`remote_access`): saves from either side keep both records'
+`ssh_connection_id` equal in one transaction while Galera's `sudo` flag and
+`galera_node` review binding remain node-owned (see
+[Remote management](#remote-management)). A Galera save never rewrites a stale
+`remote_access` link and never creates a `remote_access` row without an SSH ID;
+changing or clearing the linked SSH connection resets Galera's `sudo` flag
+(a unit-only Remote management change keeps it), and after a topology move a
+later Collect may reuse the link but never the `sudo` flag, the state directory
+or node facts. `sudo` is false by default and opts into `sudo -n --` only;
 there is no sudo password or `-S`. Every edit bumps `revision`; changed
 profile endpoints, topology or topology generation invalidate its binding. SSH
 connection deletion clears its links. Collection may read SQL even while
@@ -13261,6 +13271,219 @@ host:port" is checked; a scan without a warning adds no extra step
 (refused, unknown host) or the 15 s timeout. The lines wait under a random
 token for 5 minutes (at most 256 pending); `hostkey/trust` appends exactly
 those lines (identical lines once) and consumes the token.
+
+### Remote management
+
+Phase 1 pairs one saved database profile with one saved SSH connection for
+on-demand, read-only Linux `systemd` service inspection, same-machine proof
+and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
+`docs/schemas/remote-service-1.0.json`).
+
+- **Record and lifecycle (`myflames/workspace_store.py`)**: stored in `records`
+  with kind `remote_access` and key `remote_access.<sha256(profile_id)>`, shape
+  `{profile_id, ssh_connection_id, unit, bound: {endpoint_fingerprint}, revision}`.
+  `unit` is `null` or a literal systemd service name matching
+  `^[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\.service$` (no escapes). `revision` is a
+  monotonic integer stored under `<key>.revision` in `settings` so deleting and
+  recreating a link never makes an earlier revision reusable. Editing a
+  profile's `ENDPOINT_FIELDS` invalidates the link (`valid: false`, kept for
+  display until saved again). Deleting a profile removes its `remote_access`
+  row in the same commit; deleting an SSH connection clears
+  `ssh_connection_id` and bumps `revision` in the same commit. Record-kind
+  guards refuse collisions on both Remote management and Galera-side writes.
+- **Migration and Galera sync**: on store open, `_migrate_remote_access`
+  idempotently creates a `remote_access` record (`unit: null`) for each
+  `galera_node` with a non-null `ssh_connection_id` and no existing
+  `remote_access` row. Migration keeps the Galera link's own endpoint binding,
+  so a link that was stale before the upgrade stays invalid (`invalid_link`)
+  until saved again. `galera_node.ssh_connection_id` stays stored and equal to
+  `remote_access.ssh_connection_id` across saves and deletes from either side
+  in one SQLite transaction:
+  - A Galera save never rewrites a stale `remote_access` link: the Galera
+    record gets no SSH ID and the link keeps showing `invalid_link` until saved
+    again.
+  - No `remote_access` row is created by a Galera save without an SSH ID.
+  - Cluster's Node access saves with a valid SSH ID update `remote_access`
+    while preserving `unit`; first-time Galera saves omitting
+    `ssh_connection_id` inherit a valid `remote_access` link (never a stale
+    one).
+  - Remote management saves or deletes update a matching `galera_node` and bump
+    its `revision`. The Galera `sudo` flag resets whenever the linked SSH
+    connection changes or is cleared, and is kept for a unit-only change.
+  - After a topology move, a later Collect may reuse the `remote_access` link
+    but never the `sudo` flag, `sftp_state_dir` or node facts.
+- **Endpoints and exact outer key allowlists (`myflames/ui.py`)**: all five
+  endpoints are workspace-authenticated POST JSON routes and none is in
+  `_WRITE_PATHS`:
+  - `/api/remote/access/get` `{profile_id}` -> `{access, suggestions}`:
+    `access` is `null` or `{profile_id, ssh_connection_id, ssh_name, unit, revision, valid}`;
+    `suggestions` lists saved SSH connections `{ssh_connection_id, name, reason}`
+    whose host matches the profile's database host case-insensitively
+    (`same_host`) or, when the database host is loopback and the profile uses
+    an SSH tunnel, matches `ssh_host` (`tunnel_host`). Never opens SQL or SSH
+    or reads secrets.
+  - `/api/remote/access/save` `{profile_id, ssh_connection_id, unit, expect_revision}` -> `{access}`:
+    `expect_revision` is `null` for a new link; stale revisions return HTTP 409
+    `{error, code: "revision_changed"}`. Allowed on Read-only connections as
+    local metadata and audited under operation `remote_access` (profile ID, SSH
+    ID and unit only; never secrets).
+  - `/api/remote/access/delete` `{profile_id, expect_revision}` -> `{deleted: true}`:
+    same 409 conflict contract and `remote_access` audit.
+  - `/api/remote/service` `{connection}` (in `_CANCELLABLE_READ_PATHS`, not
+    `_SERVER_VIEW_PATHS` or `_CONNECTION_PATHS`, because `_remote_response`
+    fills credentials itself only after validating the link, topology consent and
+    endpoint; when `group_name` is present, refuses members outside the topology
+    with HTTP 400 `ProfileReadError` before any transport; for connections
+    outside a topology, turns an endpoint mismatch into `state: "invalid_link"`) and
+    `/api/remote/check` `{profile_id}` (in `_CANCELLABLE_READ_PATHS`; opens
+    that saved profile's SQL once, only on this click) -> `remote-service-1.0`
+    report.
+- **Host reads, cancellation and exact argv**: classified `read` (no review
+  token, no audit; run only on view open, Refresh or Check, never polled).
+  Every command runs through
+  `galera_host.run(..., cancel=read_cancel.current(), read_only=True, timeout_s=20, cap=65536)`
+  with `StrictHostKeyChecking=yes`, pinned workspace `ssh_known_hosts`, askpass
+  secret rules, `-o RequestTTY=no`, and `before_login` re-checking
+  `read_cancel.check()`, topology consent, and saved link/SSH records.
+  `read_service` calls `read_cancel.check()` inside `current()` (so both SSH
+  and SFTP `before_login` guards refuse after a cancel) and immediately after
+  every `galera_host.run` call so a stopped read always raises
+  `read_cancel.CancelledRead` and never becomes `ssh_error` or starts another
+  login.
+  1. Service status: `["systemctl", "show", "--property=Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,FragmentPath,NRestarts,TimeoutStopUSec,TimeoutStartUSec", "--timestamp=unix", "--", <saved_unit | mysqld.service mysql.service mariadb.service>]`. If an older systemd rejects `--timestamp=unix`, one retry omits `--timestamp=unix` and parses explicit-offset (including two-digit signed offsets such as `-03` and `+04`, normalized to four digits) or UTC/GMT text timestamps; unknown letter timezone abbreviations remain unknown. Output is parsed in systemd's own property order with blank lines separating blocks; units are deduplicated by canonical `Id` (validated with `remote_unit`; inconsistent duplicate blocks yield no evidence), and the canonical `Id` is used everywhere (report `unit`, `units`, `service`, sudo check and `sudoers_line`).
+  2. Sudo permission listing (only when a unit is selected and the SSH user is not named `ALL` in any case):
+     - Step 1: `["sudo", "-n", "-l", "-l", "--", "systemctl", "restart", <canonical_unit>]` (no `--` before the unit because sudoers matches arguments verbatim; lists permission without executing restart).
+     - Step 2 (older sudo that exits 0 printing only `/usr/bin/systemctl restart <unit>` or `/bin/systemctl restart <unit>`): `["sudo", "-n", "-l", "-l"]`.
+  3. Bounded SFTP reads (`sftp.SftpSession.read_small`, pinned known hosts, 20 s packet timeout): `@@pid_file` (regular file, max 64 bytes, decimal digits plus optional newline, read only when `performance_schema` did not yield a PID) and `/etc/hostname` (regular file, max 255 bytes). Per-file refusals (`missing`, `permission`, `not_regular`, `too_large`, `changed`) and unsafe SQL `@@pid_file` paths append notes and leave the value unavailable; protocol or transport failures (`io`, `None`, host key or auth errors) abort the report to `state: "ssh_error"`.
+  4. SQL reads on the active session: `SELECT @@pid_file, @@hostname, UNIX_TIMESTAMP(), @@version`, `SHOW GLOBAL STATUS LIKE 'Uptime'`, and `SELECT THREAD_OS_ID FROM performance_schema.threads WHERE NAME = 'thread/sql/main'` (a failed or empty read is not an error).
+- **Read-only runner shapes (`myflames/galera_host.py`)**: `_command(argv, read_only=True)`
+  runs before `sftp.find_ssh()`, `sftp.ssh_options()` or `subprocess.Popen()`.
+  It accepts only the `systemctl show` shape above (exact `SERVICE_PROPERTIES`,
+  optional `--timestamp=unix`, `--`, and either one valid unit or exact
+  `SERVICE_CANDIDATES`) and exactly two sudo tuples compared by equality:
+  `("sudo", "-n", "-l", "-l", "--", "systemctl", "restart", <unit>)` and
+  `("sudo", "-n", "-l", "-l")`. The single `-l` shape is removed. Every unit
+  must satisfy `remote_unit`; `-ll`, single `-l`, `-U`, `-u`, `-h`, `-S`, `-A`,
+  `-k`, `-K`, `-v`, a trailing `--`, extra elements, `start`/`stop`, an
+  absolute `systemctl` path, shell metacharacters, spaces, leading `-`, `\x2d`,
+  names over 200 characters before `.service`, multiple saved units, reordered
+  candidates, or `restart -- <unit>` raise `ValueError` before SSH is resolved.
+  Galera run mode (`read_only=False`) is unchanged.
+- **Unit selection, proof sources and matrix (revision 3)**: `choose_unit` picks
+  the saved unit (or the single canonical `Id` returned for a saved alias),
+  else the unique candidate whose `MainPID` matches the resolved PID, else the
+  sole `active` candidate, else `null` (`units` still listed). PID resolution
+  tries `performance_schema.threads` (`NAME = 'thread/sql/main'`) first, then
+  `@@pid_file` over SFTP. `proof.checks` uses IDs `pid` (detail names
+  `performance_schema` or `pid_file`), `start_time` (systemd
+  `ExecMainStartTimestamp` within 10 s of SQL `UNIX_TIMESTAMP() - Uptime`), and
+  `hostname` (`/etc/hostname` vs SQL `@@hostname`, first label,
+  case-insensitive). `proof.status` follows the revision 3 matrix:
+  - `proved`: `pid` matches `MainPID`, `start_time` is within 10 s, the unit is
+    not contradicted as inactive, `hostname` does not differ, and when `pid`
+    came from `pid_file`, `hostname` matches (`performance_schema` keeps
+    allowing unavailable `hostname`).
+  - `warning`: either (a) `pid` and `start_time` match while `hostname` differs
+    (`proof.detail` names the `/etc/hostname` vs `@@hostname` mismatch, for
+    both `performance_schema` and `pid_file`), or (b) `pid` is unavailable and
+    both `start_time` and `hostname` match (`proof.detail` reads
+    `Enable performance_schema, or add <user> to the group that can read <pid file>.`,
+    naming `@@pid_file` only when it passes the safe absolute SFTP path check
+    (`/`-prefixed, no `..`, `[A-Za-z0-9_./-]`) and is at most 255 characters;
+    otherwise it says `the pid file`).
+  - `failed`: `pid` differs (including `MainPID=0`), `start_time` differs by
+    more than 10 s, `hostname` differs while `pid` is unavailable, or the
+    unit's `active_state` is not `active` while SQL answers.
+  - `unknown`: all remaining combinations (including `pid_file` with
+    unavailable `hostname`, matching `pid` with unknown `start_time`, or
+    missing `hostname` when `pid` is unavailable).
+- **Sudo check (revision 3) and sudoers line**: exit 0 from `sudo -n -l -- cmd`
+  only proves the command is allowed, not that it runs without a password:
+  under `listpw=any` (the default) with a password rule covering `systemctl`
+  plus any unrelated `NOPASSWD` rule, or under `Defaults listpw=never`,
+  `sudo -n -l -- cmd` exits 0 while `sudo -n` still requires a password. The
+  status remains advisory (phase 2 runs `sudo -n`, which refuses on its own)
+  and decides as follows:
+  - **User named `ALL` (any case)**: `unknown` with `sudoers_line: null` and a
+    clear detail; sudo is not run.
+  - **Step 1 (`sudo -n -l -l -- systemctl restart <unit>`)**:
+    - Non-zero exit: `"a password is required"`, `"may not run"`, `"not allowed"`,
+      or exit 1 with no text -> `denied`; exit 127 with `"sudo: not found"` or
+      `"command not found"` -> `missing`; anything else -> `unknown`.
+    - Exit 0 with exactly one `Sudoers entry` block whose `Matched:` line
+      equals `/usr/bin/systemctl restart <unit>` or
+      `/bin/systemctl restart <unit>` (sudo 1.9.15+): evaluate that block's
+      `RunAsUsers` first (`_eval_runas_users`), answering `unknown` unless it
+      applies (plain list containing `root` or `ALL`, so rules such as
+      `RunAsUsers: nobody` under `Defaults runas_default=nobody` or `#0` never
+      grant `ok`); when it applies, `ok` only if that block's own `Options:`
+      line contains the token `!authenticate`, otherwise `denied`.
+    - Exit 0 printing only `/usr/bin/systemctl restart <unit>` or
+      `/bin/systemctl restart <unit>` (older sudo such as 1.8.31 and 1.9.5p2):
+      run Step 2 (`sudo -n -l -l`), passing the exact printed line into the
+      listing parser.
+    - Truncated by the 64 KiB output cap, over cap, binary/control/CR LF text,
+      or unrecognized output -> `unknown` (never `ssh_error`).
+  - **Step 2 (`sudo -n -l -l`, fail-closed allowlist parser)**: a failed Step 2
+    (non-zero exit, truncation or unreadable output) after a successful Step 1
+    gives `unknown`, not `denied`. Accepts only optional leading `sudo: `
+    warning lines, `Matching Defaults entries ...` with its indented lines,
+    `User <u> may run the following commands on <host>:`, blank lines,
+    `Sudoers entry:` (with or without a file name), `    RunAsUsers: ...`,
+    `    RunAsGroups: ...`, `    Options: ...`, `    Commands:`, and
+    tab-indented command lines; any other line, control or CR LF character, or
+    truncation gives `unknown`. An entry is proven irrelevant only when
+    `RunAsUsers` is plain lowercase users without `root` or `ALL`, or every
+    command line is a non-wildcard full path other than `systemctl` (or
+    companion `start`/`stop <unit>`). When `RunAsUsers` is a plain list
+    containing `root` or `ALL`, an entry is a **definite** match if it lists
+    `ALL` or the exact line Step 1 printed, and a **possible** match if it
+    lists only the other expected path (`/usr/bin/systemctl restart <unit>`
+    versus `/bin/systemctl restart <unit>`; kept rather than ignored because
+    the other path matches on merged-`/usr` hosts and does not match on
+    non-merged hosts). Any other rule that could cover the command
+    (`ALL, !root`, `#0`, directories such as `/usr/bin/`, bare `systemctl`,
+    wildcards `*?[`, regexes `^...$`, digests `sha*:`, negations `!`,
+    `systemctl` in another directory, or other `systemctl` arguments) gives
+    `unknown`. Answer `unknown` when a possible match comes after the last
+    definite entry with a different password tag (`!authenticate` versus
+    password required), or when there is no definite entry and possible matches
+    disagree. Otherwise the deciding entry's own `Options:` determines `ok`
+    (`!authenticate`) or `denied`, and no matching entry gives `denied`.
+    Defaults never grant `ok` (`Defaults !authenticate` when the deciding entry
+    lacks `!authenticate`, or explicit `Defaults authenticate` / non-root
+    `runas_default`, gives `unknown`).
+  - **No echo, selective redaction, quoting**: nothing from either sudo output
+    (not even the sudoers file name) is echoed into any `detail`, `note` or
+    report, and the listing is never stored; `unknown` details use fixed text.
+    Secret redaction runs only over untrusted text (`notes`,
+    `service.fragment_path`, `ssh_error` `reason`), never over app-built
+    sentences or `sudoers_line`. `sudo.sudoers_line` uses the `systemctl` path
+    Step 1 printed when it printed one (`/bin/systemctl` on a non-merged host,
+    from either older sudo's single line or 1.9.15+'s `Matched:` line) and
+    `/usr/bin/systemctl` otherwise:
+    `<user> ALL=(root) NOPASSWD: <systemctl> restart <unit>, <systemctl> start <unit>, <systemctl> stop <unit>`
+    naming the canonical unit without `--`; `<user>` stays unquoted when it
+    matches `^[a-z_][a-z0-9_-]*$` and is wrapped in double quotes otherwise
+    (so uppercase names such as `"DBA"` are not read as a `User_Alias`).
+  - **Known limits**: Defaults-only rules, command patterns/wildcards (on sudo
+    before 1.9.15), negations, and a `sudo: unable to resolve host` warning
+    with exit 1 give `unknown`. Fail-safe denials (advisory `denied` even when
+    `sudo -n` would succeed without a password): `Defaults listpw=always` or
+    `listpw=all`, and `!authenticate` set through `Defaults` (for example
+    `Defaults:<user> !authenticate` on sudo 1.9.15+, or `Defaults!<cmd> !authenticate`
+    when Step 1 exits with a password-required error).
+- **Report states**: `no_link` (no `remote_access` record), `invalid_link`
+  (endpoint changed or route mismatch outside a topology), `ssh_error` (classified
+  `sftp.py` host key, auth, missing ssh or transport failure; never a cancelled
+  read or a truncated sudo listing), `not_systemd`
+  (`systemctl` missing or host not booted with systemd PID 1; skips SFTP and
+  sudo), and `ready` (service read; proof and sudo populated).
+- **Never run in phase 1**: no `systemctl restart`, `start` or `stop` (nor any
+  other host write or `sudo -n --` command), no shell-expanded or
+  client-supplied argv, no polling or background probes, no sudo fallback for
+  SFTP reads, no automatic host-key trusting, and no SQL, SSH or secret access
+  on `access/get`, `access/save`, `access/delete`, `no_link` or `invalid_link`.
 
 ### Listings and file operations
 
