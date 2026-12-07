@@ -3743,6 +3743,8 @@ main:has(> .library) { padding: 0; max-width: none; }
   .home-launcher {
     min-height: 0;
     overflow: auto;
+    /* Keep scrolled-to controls clear of the status bar at the bottom edge. */
+    scroll-padding-bottom: var(--space-4);
   }
 }
 @media (max-width: 650px) {

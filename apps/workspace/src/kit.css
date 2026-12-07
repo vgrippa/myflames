@@ -788,6 +788,9 @@
   min-height: 0;
   overflow: auto;
   padding: var(--space-3) var(--space-4) var(--space-4);
+  /* Match the bottom padding so scrollIntoView/focus clears the status bar
+     instead of stopping flush on a subpixel boundary. */
+  scroll-padding-bottom: var(--space-4);
   font-size: var(--text-md);
   line-height: var(--leading-md);
   /* Long identifiers (performance_schema.table_io_waits_summary_by_index_usage)
