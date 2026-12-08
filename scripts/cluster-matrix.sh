@@ -1590,6 +1590,11 @@ cmd_up() {
   if [ -n "$version" ] || [ "$arbitrator" = 1 ] || [ "$segments" = 1 ] || [ "$ssh" = 1 ] || [ "$sshexec" = 1 ]; then
     [ -n "$wsrep_sel" ] || die "--version/--arbitrator/--segments/--ssh/--ssh-exec apply to galera, pxc or codership"
   fi
+  case " $wsrep_sel " in
+    *" codership "*)
+      [ "$arbitrator" = 1 ] && die "--arbitrator is not built for codership yet: use galera or pxc"
+      [ "$sshexec" = 1 ] && die "--ssh-exec is not built for codership yet: use galera or pxc" ;;
+  esac
   if [ -n "$version" ]; then
     # shellcheck disable=SC2086   # word splitting intended: one cluster per line list
     set -- $wsrep_sel
