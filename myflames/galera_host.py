@@ -51,8 +51,16 @@ def _validate_service_action(tail):
         allowed = ('start', 'stop') if unit == BOOTSTRAP_UNIT else REMOTE_ACTION_VERBS
         if verb in allowed:
             return
-    raise ValueError('Only fixed systemctl restart/stop/start (or start/stop on '
-                     'mysql@bootstrap.service) and galera_new_cluster commands are allowed.')
+    if len(tail) == 4 and tail[:3] == ('systemctl', 'start', '--no-block'):
+        unit = tail[3]
+        if not isinstance(unit, str):
+            raise ValueError('A systemd service unit is required.')
+        remote_unit(unit)
+        if unit != BOOTSTRAP_UNIT:
+            return
+    raise ValueError('Only fixed systemctl restart/stop/start, systemctl start --no-block '
+                     '(or start/stop on mysql@bootstrap.service) and galera_new_cluster '
+                     'commands are allowed.')
 
 
 def _command(argv, read_only=False, remote_action=False):
@@ -87,6 +95,12 @@ def _command(argv, read_only=False, remote_action=False):
             pass
         elif len(args) == 8 and args == ('sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', args[7]):
             remote_unit(args[7])
+            if args[7] == BOOTSTRAP_UNIT:
+                raise ValueError('Only service status and sudo permission reads are allowed.')
+        elif len(args) == 9 and args == ('sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', args[8]):
+            remote_unit(args[8])
+            if args[8] == BOOTSTRAP_UNIT:
+                raise ValueError('Only service status and sudo permission reads are allowed.')
         else:
             raise ValueError('Only service status and sudo permission reads are allowed.')
         return ' '.join(args)
