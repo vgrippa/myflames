@@ -192,37 +192,42 @@ try {
   assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
     /Choose an SSH connection to browse its files\./, 'the empty pane asks to choose an SSH connection');
 
-  // ---- Selection: arrows move focus without connecting; click/Enter open -----
-  await page.focus(row(1));
+  // ---- Selection: Tab reaches row 1, arrows move focus without connecting; click/Enter open -----
+  assert.equal(await page.$eval(row(1), (el) => el.tabIndex), 0, 'first row gets tabIndex 0 when nothing is selected');
+  assert.equal(await page.$eval(row(2), (el) => el.tabIndex), -1, 'other rows keep tabIndex -1 when nothing is selected');
+  await page.focus('.ssh-connections-head .button');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'aa11',
+    'Tab reaches the first row on a first visit with nothing remembered');
   await page.keyboard.press('ArrowDown');
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'bb22',
     'ArrowDown moves focus to the next row');
   await page.keyboard.press('ArrowUp');
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'aa11');
   await sleep(300);
-  assert.equal(remoteRequests().length, 0, 'arrow keys never open a connection');
-  assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'arrow keys never select a connection');
+  assert.equal(remoteRequests().length, 0, 'no /api/files/remote/* request is sent before Enter');
+  assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'Tab and arrow keys never select a connection');
 
-  // Clicking a row opens it and lists the server.
-  await page.click(row(1));
+  // Enter opens the focused row and lists the server.
+  await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.querySelector('.ssh-connection-main[aria-current="page"]')?.dataset.rowKey === 'aa11');
   await waitFor(() => remoteLists().some((r) => r.body.ssh === 'aa11'));
-  const remoteAfterClick = remoteRequests().length;
-  assert.ok(remoteAfterClick > 0, 'clicking a row opens it and lists its server');
+  const remoteAfterEnter = remoteRequests().length;
+  assert.ok(remoteAfterEnter > 0, 'Enter opens the focused first row and lists its server');
 
   // Arrows while a row is open move focus without moving the open connection.
   await page.focus(row(1));
   await page.keyboard.press('ArrowDown');
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'bb22');
   await sleep(300);
-  assert.equal(remoteRequests().length, remoteAfterClick, 'arrow keys never switch connections');
+  assert.equal(remoteRequests().length, remoteAfterEnter, 'arrow keys never switch connections');
   assert.equal(await page.$eval('.ssh-connection-main[aria-current="page"]', (el) => el.dataset.rowKey), 'aa11',
     'focus movement does not move the open connection');
-  await page.focus(row(2));
-  await page.keyboard.press('Enter');
+  // Clicking a row opens it and lists the server.
+  await page.click(row(2));
   await page.waitForFunction(() => document.querySelector('.ssh-connection-main[aria-current="page"]')?.dataset.rowKey === 'bb22');
-  await waitFor(() => remoteLists().some((r) => r.body.ssh === 'bb22'));
-  assert.ok(remoteLists().some((r) => r.body.ssh === 'bb22'), 'Enter opens the focused row and lists its server');
+  await waitFor(() => remoteRequests().length > remoteAfterEnter && remoteLists().at(-1)?.body.ssh === 'bb22');
+  assert.ok(remoteLists().some((r) => r.body.ssh === 'bb22'), 'clicking a row opens it and lists its server');
 
   // ---- Row menu: right-click, ⋯ button, keyboard ---------------------------
   const remoteBeforeMenu = remoteLists().length;
