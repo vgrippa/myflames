@@ -879,6 +879,25 @@ class TestReviewRegressions(GroupCase):
         self.assertFalse(any(row['evidence'] in ('same_group_replication_group',
                          'same_innodb_cluster', 'same_clusterset') for row in suggestions))
 
+    def test_innodb_cluster_read_records_router_hosts_for_the_connections_area(self):
+        current = self.save('current')
+        clustered = CF.report('ic-8.4-healthy')
+        stored = self.finish(current, clustered)
+        self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
+        # A later read without routers clears the list; other views leave it alone.
+        replication = {'schema_version': 'replication-1.0', 'channels': []}
+        stored = self.finish(current, replication, {'server_uuid': stored['server_uuid']})
+        self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
+        stored = self.finish(current, dict(clustered, routers=[]))
+        self.assertEqual(stored['router_hosts'], [])
+        # Only InnoDB Cluster reports name routers; Galera and Group Replication never do.
+        self.assertNotIn('router_hosts', cg.identity_from_report(dict(clustered, kind='group_replication')))
+        # Oversized or malformed lists are refused, never truncated.
+        self.store.record_topology_identity('current', {'router_hosts': ['h' * 256]})
+        self.assertNotIn('router_hosts', self.store._profile('current')['topology_identity'])
+        self.store.record_topology_identity('current', {'router_hosts': ['r%d' % i for i in range(33)]})
+        self.assertNotIn('router_hosts', self.store._profile('current')['topology_identity'])
+
     def test_each_identity_view_preserves_uninspected_fields(self):
         current = self.save('current')
         clustered = CF.report('ic-8.4-healthy')

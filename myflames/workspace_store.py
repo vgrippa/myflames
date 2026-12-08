@@ -1734,13 +1734,17 @@ class WorkspaceStore:
             return
         # Refuse oversized values instead of truncating: shared prefixes must
         # never turn unrelated servers into an apparent topology match.
-        inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids'})
+        inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids', 'router_hosts'})
         clean = {key: identity[key] for key in IDENTITY_FIELDS
                  if isinstance(identity.get(key), str) and 0 < len(identity[key]) <= 128}
         sources = identity.get('source_uuids')
         if (isinstance(sources, (list, tuple)) and len(sources) <= 32 and
                 all(isinstance(value, str) and 0 < len(value) <= 128 for value in sources)):
             clean['source_uuids'] = list(dict.fromkeys(sources))
+        routers = identity.get('router_hosts')
+        if (isinstance(routers, (list, tuple)) and len(routers) <= 32 and
+                all(isinstance(value, str) and 0 < len(value) <= 255 for value in routers)):
+            clean['router_hosts'] = list(dict.fromkeys(routers))
         if not inspected:
             return
         if observation is None:
@@ -1944,6 +1948,49 @@ class WorkspaceStore:
                 links.append({'profile_id': profile_id, 'ssh_connection_id': value['ssh_connection_id'],
                               'unit': value['unit'], 'state': state})
         return sorted(links, key=lambda link: link['profile_id'])
+
+    def galera_node_links(self):
+        """Every Cluster Node access SSH setting, by profile ID.
+
+        Saved metadata only: no secret, host key or server read. ``state`` is
+        ``stale`` when the node access binding (endpoint, topology and its
+        generation) no longer matches the profile, so Cluster does not use it
+        (galera_node_effective), else ``missing`` when its SSH connection no
+        longer exists, else ``linked``. ``ssh_connection_id`` is null for node
+        access saved without an SSH connection.
+        """
+        if not self.path.exists():
+            return []
+        nodes = []
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN')
+            ssh_ids = {row[0] for row in conn.execute("SELECT id FROM records WHERE kind='ssh_connection'")}
+            for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?',
+                                             (GALERA_NODE_KIND,)).fetchall():
+                try:
+                    value = json.loads(payload)
+                    profile_id = value['profile_id']
+                    if key != _galera_key(profile_id):
+                        continue
+                    value = _galera_stored(profile_id, value)
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+                kind, profile = self._record(conn, profile_id)
+                if kind != 'profile' or not isinstance(profile, dict):
+                    continue
+                try:
+                    current = self._galera_profile_bound(profile)
+                except (ValueError, TypeError):
+                    current = None
+                ssh_id = value['ssh_connection_id']
+                if value['bound'] != current:
+                    state = 'stale'
+                elif ssh_id is not None and ssh_id not in ssh_ids:
+                    state = 'missing'
+                else:
+                    state = 'linked'
+                nodes.append({'profile_id': profile_id, 'ssh_connection_id': ssh_id, 'state': state})
+        return sorted(nodes, key=lambda node: node['profile_id'])
 
     @staticmethod
     def _write_remote_access(conn, value):

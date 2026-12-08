@@ -17,6 +17,10 @@ import type {
 } from "./connectionsModel";
 import type { SshAuth } from "./filesApi";
 import { Fields, InspectorSection, StatusPill, type Tone } from "./kit";
+import {
+  CLUSTER_LABEL, clusterText, lastRead, memberCluster, memberRole, membersOf, sshMemberLabel, topologyCluster,
+  type ClusterSuggestion,
+} from "./connectionsIdentity";
 
 export type InspectorActions = {
   onUse(profileId: string): void;
@@ -31,12 +35,16 @@ export type InspectorActions = {
   onEditTopology(name: string): void;
   onNewTopology(member: ConnRef): void;
   onDeleteTopology(name: string): void;
+  /** Open the topology editor pre-filled with a cluster's saved database connections. */
+  onCreateTopologyFrom(suggestion: ClusterSuggestion): void;
   onSelect(ref: ConnRef): void;
 };
 
 export type ConnectionsInspectorProps = {
   item: ConnRef;
   data: ConnectionsData;
+  /** Clusters whose saved database connections are not in one topology together. */
+  suggestions?: ClusterSuggestion[];
   activeProfileId: string | null;
   activeTopology: string | null;
   busy?: boolean;
@@ -75,6 +83,42 @@ function linkStateExplanation(state: LinkState): string {
     return "The SSH connection was deleted.";
   }
   return "";
+}
+
+/** When the Cluster place's Galera node SSH settings and the Remote management
+ * link of one database connection differ, which one applies and how to fix it. */
+export function galeraNote(server: ConnServer, data: ConnectionsData): { text: string; fix: "link" | "cluster" } | null {
+  const g = server.galera;
+  if (!g) return null;
+  const name = (id: string | null) => {
+    const ssh = id ? data.ssh.find((s) => s.id === id) : undefined;
+    return ssh ? sshDisplayName(ssh) : id ? "a deleted SSH connection" : "no SSH connection";
+  };
+  if (server.source === "galera") {
+    return {
+      text: `These are the Cluster place's Galera node SSH settings (${name(g.ssh_connection_id)}); this database connection has no Remote management link, so service control and host reads have no SSH connection.${g.state === "stale" ? " The node settings also belong to an earlier address or topology, so Cluster node operations do not use them." : ""}`,
+      fix: "link",
+    };
+  }
+  if (g.state === "stale") {
+    return {
+      text: `The Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them; Remote management uses ${name(server.ssh_connection_id)}. Save Node access again in the Cluster place.`,
+      fix: "cluster",
+    };
+  }
+  if (g.ssh_connection_id !== server.ssh_connection_id) {
+    return {
+      text: `Cluster node operations use ${name(g.ssh_connection_id)} (Galera node SSH settings); Remote management uses ${name(server.ssh_connection_id)}${server.state === "stale" ? ", whose link is stale" : ""}. Link the SSH connection again so both use one.`,
+      fix: "link",
+    };
+  }
+  if (server.state === "stale") {
+    return {
+      text: `Cluster node operations use ${name(g.ssh_connection_id)} (Galera node SSH settings); the Remote management link is stale because the database connection's address changed.`,
+      fix: "link",
+    };
+  }
+  return null;
 }
 
 function dbDisplayName(db: ConnDatabase): string {
@@ -148,12 +192,14 @@ function InspectorHeading({
 function DatabaseInspector({
   db,
   data,
+  suggestion,
   isActive,
   busy,
   actions,
 }: {
   db: ConnDatabase;
   data: ConnectionsData;
+  suggestion?: ClusterSuggestion;
   isActive: boolean;
   busy: boolean;
   actions: InspectorActions;
@@ -163,6 +209,9 @@ function DatabaseInspector({
   const topologyName = db.topology.trim();
   const topology = topologyName ? data.topologies.find((t) => t.name === topologyName) : undefined;
   const resolvedType = db.type === "development" ? "development" : "production";
+  const fact = memberCluster(db.identity);
+  const role = memberRole(db, topology ? membersOf(topology, data.databases) : [db]);
+  const readAt = lastRead(role.at);
 
   return (
     <>
@@ -174,9 +223,26 @@ function DatabaseInspector({
             ["Target", <code className="conn-inspector-code">{db.target || "No host set"}</code>],
             ["Type", <SafetyTags type={resolvedType} readOnly={db.read_only} />],
             ["Read-only", db.read_only ? "Yes (changes refused)" : "No"],
+            ["Cluster", <span data-testid="conn-inspector-cluster">{clusterText(fact ? { label: CLUSTER_LABEL[fact.kind], name: fact.name } : null)}</span>],
+            role.role && ["Last known role", <span data-testid="conn-inspector-role">{role.role}</span>],
+            readAt && ["Last read", readAt.replace(/^Last read /, "")],
           ]}
         />
       </InspectorSection>
+      {suggestion && (
+        <InspectorSection title="Same cluster">
+          <p className="hint" data-testid="conn-inspector-suggestion">
+            {suggestion.profile_ids.length} saved database connections were read in the same {suggestion.label}
+            {suggestion.name ? ` (${suggestion.name})` : ""} but are not in one topology together.
+          </p>
+          <div className="button-row">
+            <button type="button" className="button" data-action="create-topology-from-cluster" disabled={busy}
+              onClick={() => actions.onCreateTopologyFrom(suggestion)}>
+              Create topology from this cluster
+            </button>
+          </div>
+        </InspectorSection>
+      )}
       <InspectorSection title="Server connection">
         {server ? (
           <ul className="conn-inspector-rel-list">
@@ -405,8 +471,10 @@ function ServerInspector({
   const ssh = data.ssh.find((s) => s.id === server.ssh_connection_id);
   const topologyName = db?.topology.trim() || "";
   const topology = topologyName ? data.topologies.find((t) => t.name === topologyName) : undefined;
-  const explanation = linkStateExplanation(server.state);
+  const fromGalera = server.source === "galera";
+  const explanation = fromGalera ? "" : linkStateExplanation(server.state);
   const statePill = linkStatePill(server.state);
+  const galera = galeraNote(server, data);
 
   return (
     <>
@@ -421,10 +489,25 @@ function ServerInspector({
           <span>{explanation}</span>
         </p>
       )}
+      {galera && (
+        <div className="conn-inspector-warning is-stale" role="note" data-testid="conn-inspector-galera-note">
+          <Icon name="warning" size={14} />
+          <span>{galera.text}</span>
+          {galera.fix === "link" && db && (
+            <button type="button" className="text-button" data-action="fix-galera-link" disabled={busy}
+              onClick={() => actions.onLinkSsh(server.profile_id)}>
+              Link SSH connection again…
+            </button>
+          )}
+        </div>
+      )}
       <InspectorSection title="Details">
         <Fields
           label="Server connection details"
           rows={[
+            ["Settings from", <span data-testid="conn-inspector-settings-from">{fromGalera
+              ? "Galera node SSH settings (Cluster, Node access)"
+              : server.galera ? "Remote management and Galera node SSH settings" : "Remote management"}</span>],
             ["Link state", <StatusPill tone={statePill.tone} label={statePill.label} />],
             [
               "Service unit",
@@ -523,7 +606,7 @@ function ServerInspector({
         >
           Edit SSH connection…
         </button>
-        {server.state !== "linked" && db && (
+        {server.state !== "linked" && db && !galera?.fix && (
           <button
             type="button"
             className="button"
@@ -534,15 +617,17 @@ function ServerInspector({
             Link SSH connection…
           </button>
         )}
-        <button
-          type="button"
-          className="button danger"
-          data-action="remove-link"
-          disabled={busy}
-          onClick={() => actions.onRemoveLink(server.profile_id)}
-        >
-          Remove link…
-        </button>
+        {!fromGalera && (
+          <button
+            type="button"
+            className="button danger"
+            data-action="remove-link"
+            disabled={busy}
+            onClick={() => actions.onRemoveLink(server.profile_id)}
+          >
+            Remove link…
+          </button>
+        )}
       </div>
     </>
   );
@@ -566,6 +651,8 @@ function TopologyInspector({
   const serverByProfileId = new Map(data.servers.map((s) => [s.profile_id, s]));
   const serverMemberCount = topology.profile_ids.filter((id) => serverByProfileId.has(id)).length;
   const resolvedType = topology.type === "development" ? "development" : "production";
+  const members = membersOf(topology, data.databases);
+  const cluster = topologyCluster(members);
 
   return (
     <>
@@ -574,6 +661,7 @@ function TopologyInspector({
         <Fields
           label="Topology details"
           rows={[
+            ["Kind", <span data-testid="conn-inspector-topology-kind">{clusterText(cluster)}</span>],
             topology.profile_ids.length > 0 && [
               "Type",
               <SafetyTags type={resolvedType} readOnly={topology.read_only} />,
@@ -593,6 +681,8 @@ function TopologyInspector({
               const linkedSsh = srv ? sshById.get(srv.ssh_connection_id) : undefined;
               const detailParts: string[] = [];
               if (db?.target && db.name && db.name !== db.target) detailParts.push(db.target);
+              const role = db ? memberRole(db, members).role : null;
+              if (role) detailParts.push(role);
               if (srv) {
                 detailParts.push(
                   linkedSsh ? `SSH: ${sshDisplayName(linkedSsh)}` : "SSH link missing",
@@ -627,12 +717,14 @@ function TopologyInspector({
           <ul className="conn-inspector-rel-list">
             {topology.ssh_ids.map((id) => {
               const ssh = sshById.get(id);
+              const hostLabel = ssh ? sshMemberLabel(ssh, cluster?.kind ?? null, members) : null;
+              const target = ssh?.name && ssh.target && ssh.name !== ssh.target ? ssh.target : "";
               return (
                 <li key={id}>
                   <RelatedButton
                     icon="key"
                     title={ssh ? sshDisplayName(ssh) : id}
-                    detail={ssh?.name && ssh.target && ssh.name !== ssh.target ? ssh.target : undefined}
+                    detail={[hostLabel, target].filter(Boolean).join(" · ") || undefined}
                     onClick={() => actions.onSelect({ kind: "ssh", id })}
                   />
                 </li>
@@ -679,6 +771,7 @@ function TopologyInspector({
 export default function ConnectionsInspector({
   item,
   data,
+  suggestions = [],
   activeProfileId,
   activeTopology,
   busy = false,
@@ -692,6 +785,7 @@ export default function ConnectionsInspector({
       <DatabaseInspector
         db={db}
         data={data}
+        suggestion={suggestions.find((s) => s.profile_ids.includes(db.id))}
         isActive={activeProfileId === db.id}
         busy={busy}
         actions={actions}

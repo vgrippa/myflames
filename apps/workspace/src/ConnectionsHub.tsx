@@ -11,11 +11,13 @@ import { profileGroups, type Profile } from "./api";
 import { connectionTarget } from "./Connections";
 import { ActionStatus, ConfirmSheet, errorText, SearchField, Select, useAction, type InspectorContent } from "./kit";
 import { sshConnectionDelete, sshConnections, type SshConnection } from "./filesApi";
-import { remoteAccessDelete, remoteAccessGet, remoteAccessList, type RemoteLink } from "./remoteApi";
+import { remoteAccessDelete, remoteAccessGet, remoteAccessList, type GaleraNodeLink, type RemoteLink } from "./remoteApi";
+import { cleanIdentity, clusterSuggestions } from "./connectionsIdentity";
 import { targetLabel } from "./SshConnections";
 import { ServerConnectionsSection, SshConnectionsSection } from "./ConnectionsSections";
 import {
   type ConnectionsData,
+  type ConnServer,
   type ConnKind,
   type ConnRef,
   type ConnViewProps,
@@ -74,7 +76,8 @@ export type ConnectionsHost = {
   openTopology(name: string): void;
   editTopology(name: string): void;
   deleteTopology(name: string): void;
-  newTopology(profileIds: string[], sshIds: string[]): void;
+  /** Open the topology editor in create mode with these members ticked (and this name, when given). */
+  newTopology(profileIds: string[], sshIds: string[], name?: string): void;
   openFiles(): void;
   /** The inspector for the selected item (null: none selected). */
   setInspector(content: InspectorContent | null): void;
@@ -86,10 +89,30 @@ export type ConnectionsHost = {
 
 type Read<T> = { items: T; error: string };
 
+/** Server connections: every Remote management link, with the Galera node SSH
+ * settings of the same database connection attached, plus a server connection
+ * for Galera node SSH settings that have an SSH connection but no Remote
+ * management link. Saved metadata only. */
+export function serversOf(profiles: Profile[], links: RemoteLink[], nodes: GaleraNodeLink[]): ConnServer[] {
+  const known = new Set(profiles.map((p) => p.id));
+  const galera = new Map(nodes.filter((n) => known.has(n.profile_id)).map((n) => [n.profile_id, n]));
+  const out: ConnServer[] = links.filter((l) => known.has(l.profile_id)).map((l) => {
+    const node = galera.get(l.profile_id);
+    return { ...l, source: "remote", galera: node ? { ssh_connection_id: node.ssh_connection_id, state: node.state } : null };
+  });
+  for (const node of galera.values()) {
+    if (!node.ssh_connection_id || out.some((s) => s.profile_id === node.profile_id)) continue;
+    out.push({ profile_id: node.profile_id, ssh_connection_id: node.ssh_connection_id, unit: null, state: node.state,
+      source: "galera", galera: { ssh_connection_id: node.ssh_connection_id, state: node.state } });
+  }
+  return out.sort((a, b) => a.profile_id.localeCompare(b.profile_id));
+}
+
 export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const { profiles, view, setInspector, register } = host;
   const [sshRead, setSshRead] = useState<Read<SshConnection[]>>({ items: [], error: "" });
   const [linkRead, setLinkRead] = useState<Read<RemoteLink[]>>({ items: [], error: "" });
+  const [galeraNodes, setGaleraNodes] = useState<GaleraNodeLink[]>([]);
   const [selected, setSelected] = useState<ConnRef | null>(null);
   const [linkSheet, setLinkSheet] = useState<null | { profileId?: string; sshId?: string }>(null);
   const [sshSheet, setSshSheet] = useState<null | "new" | SshConnection>(null);
@@ -146,6 +169,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     setLinkRead((prev) => links.status === "fulfilled"
       ? { items: Array.isArray(links.value.links) ? links.value.links : [], error: "" }
       : { items: prev.items, error: errorText(links.reason) });
+    if (links.status === "fulfilled") setGaleraNodes(Array.isArray(links.value.galera_nodes) ? links.value.galera_nodes : []);
     setReading(false);
   }, []);
   // A new list of saved connections (any save, delete or topology change) reads the rest again.
@@ -168,6 +192,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
         type: p.type === "development" ? "development" : p.type === "production" ? "production" : null,
         read_only: p.read_only === true,
         topology: (p.group || "").trim(),
+        identity: cleanIdentity(p.topology_identity),
       })),
       // An SSH record naming a topology that has no database member counts as in none.
       ssh: sshRead.items.map((c) => ({
@@ -176,8 +201,9 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
         target: targetLabel(c),
         auth: c.auth,
         topology: sshTopologyName(c.group, known),
+        host: c.host,
       })),
-      servers: linkRead.items.filter((l) => profiles.some((p) => p.id === l.profile_id)),
+      servers: serversOf(profiles, linkRead.items, galeraNodes),
       topologies: groups.map((g) => ({
         name: g.name,
         type: g.type,
@@ -186,7 +212,8 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
         ssh_ids: sshOf(g.name),
       })),
     };
-  }, [profiles, sshRead.items, linkRead.items]);
+  }, [profiles, sshRead.items, linkRead.items, galeraNodes]);
+  const suggestions = useMemo(() => clusterSuggestions(data.databases, data.topologies), [data]);
 
   // ---- Scope and search: the Map and the List show what passes both ----------
   const scope = defaultScope(data, view, stored[view], host.activeTopology);
@@ -288,6 +315,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
       else if (member.kind === "server") hostRef.current.newTopology([member.profile_id], []);
     },
     onDeleteTopology: (name) => hostRef.current.deleteTopology(name),
+    onCreateTopologyFrom: (s) => hostRef.current.newTopology(s.profile_ids, [], s.suggested_name),
     onSelect: choose,
   }), [sshRead.items, choose]);
 
@@ -327,6 +355,8 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     onOpen,
     onAdd,
     busy,
+    // A hint on the Map for each cluster that has a connection in the scope.
+    suggestions: suggestions.filter((s) => s.profile_ids.some((id) => inScope.databases.some((d) => d.id === id))),
   };
 
   // ---- The inspector slot of the pane --------------------------------------
@@ -344,12 +374,12 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
       meta: kind,
       body: (
         <Suspense fallback={<p role="status">Loading details…</p>}>
-          <ConnectionsInspector item={selected} data={data} activeProfileId={host.activeProfileId}
+          <ConnectionsInspector item={selected} data={data} suggestions={suggestions} activeProfileId={host.activeProfileId}
             activeTopology={host.activeTopology} busy={busy} actions={actions} />
         </Suspense>
       ),
     };
-  }, [selected, data, host.activeProfileId, host.activeTopology, busy, actions]);
+  }, [selected, data, suggestions, host.activeProfileId, host.activeTopology, busy, actions]);
   useEffect(() => { setInspector(inspector); }, [inspector, setInspector]);
   useEffect(() => () => setInspector(null), [setInspector]);
 

@@ -359,6 +359,12 @@ def identity_from_report(report, extra=None):
                if ch.get('source', {}).get('uuid')]
     if 'channels' in report:
         identity['source_uuids'] = sources
+    if kind == 'innodb_cluster' and isinstance(report.get('routers'), list):
+        # Router hosts as the cluster metadata names them (v2_routers.address);
+        # the Connections area labels an SSH member on one of them a Router host.
+        identity['router_hosts'] = list(dict.fromkeys(
+            row['address'] for row in report['routers']
+            if isinstance(row, dict) and isinstance(row.get('address'), str) and row['address']))
     if identity:
         identity['recorded_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     return identity

@@ -4,6 +4,7 @@
 // ConnectionsData from saved metadata only; nothing here opens a session.
 import type { ConnectionType } from "./api";
 import type { SshAuth } from "./filesApi";
+import type { ClusterSuggestion, TopologyIdentity } from "./connectionsIdentity";
 
 /** A saved database connection (a profile). */
 export type ConnDatabase = {
@@ -15,6 +16,8 @@ export type ConnDatabase = {
   read_only: boolean;
   /** Topology name; "" when it is in none. */
   topology: string;
+  /** The saved topology identity from earlier reads (connectionsIdentity.ts); null when none. */
+  identity?: TopologyIdentity | null;
 };
 
 /** A saved SSH connection. */
@@ -26,6 +29,8 @@ export type ConnSsh = {
   auth: SshAuth;
   /** Topology name; "" when it is in none. */
   topology: string;
+  /** The SSH host alone, when known (Router host labels compare it). */
+  host?: string;
 };
 
 /** linked: endpoint unchanged and SSH connection present; stale: the database
@@ -41,7 +46,16 @@ export type ConnServer = {
   /** The systemd unit, when one was saved. */
   unit: string | null;
   state: LinkState;
+  /** Where the link comes from: Remote management (default) or only the
+   * Cluster place's Galera node SSH settings (Node access). */
+  source?: "remote" | "galera";
+  /** The Galera node SSH settings of this database connection, when saved. */
+  galera?: GaleraNodeSsh | null;
 };
+
+/** The Cluster place's per-node SSH settings (Node access), as saved: stale when
+ * the node access belongs to an earlier endpoint or topology (Cluster ignores it). */
+export type GaleraNodeSsh = { ssh_connection_id: string | null; state: LinkState };
 
 /** A topology: database members (and so their server connections) and SSH members. */
 export type ConnTopology = {
@@ -117,6 +131,8 @@ export type ConnViewProps = ConnectionsData & {
   onAdd: (kind: ConnKind) => void;
   /** Disable the Add buttons while a save or delete runs. */
   busy?: boolean;
+  /** Saved database connections of one cluster that are not in one topology together. */
+  suggestions?: ClusterSuggestion[];
 };
 
 export function sameRef(a: ConnRef | null, b: ConnRef | null): boolean {

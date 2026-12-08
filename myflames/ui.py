@@ -3242,7 +3242,7 @@ def _remote_response(path, payload, workspace):
     store = workspace.store
     if path == '/api/remote/access/list':
         # Saved links and their state only: no secret, host key or server read.
-        return {'links': store.remote_access_links()}
+        return {'links': store.remote_access_links(), 'galera_nodes': store.galera_node_links()}
     if path == '/api/remote/service':
         connection = payload['connection']
         if not isinstance(connection, dict):
