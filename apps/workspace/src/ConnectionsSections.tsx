@@ -2,11 +2,10 @@
 // Server connections and SSH connections. Presentational only: data and
 // callbacks come through ConnViewProps (connectionsModel.ts); styles live in
 // connections-sections.css (already imported from styles.ts).
-import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { TypeDot } from "./Connections";
 import { DataTable, Pill, StatusPill, ToolbarButton, type Column, type SortState, type Tone } from "./kit";
 import {
-  sameRef,
   type ConnDatabase,
   type ConnRef,
   type ConnServer,
@@ -78,6 +77,13 @@ function compareOptionalText(a: string, b: string, dir: "asc" | "desc"): number 
   if (aEmpty) return 1;
   if (bEmpty) return -1;
   return a.localeCompare(b) * (dir === "asc" ? 1 : -1);
+}
+
+function clickedRowKey(e: MouseEvent<HTMLDivElement>): string | null {
+  const el = e.target as HTMLElement;
+  const row = el.closest<HTMLElement>("tbody [data-row-key]");
+  if (!row || el.closest("button, label, input, select, a, [role=menu]")) return null;
+  return row.dataset.rowKey || null;
 }
 
 function handleTableWrapperKeyDown(e: KeyboardEvent<HTMLDivElement>, ref: RefObject<HTMLDivElement>) {
@@ -301,7 +307,13 @@ export function ServerConnectionsSection({
     [],
   );
 
-  const selectedKey = selected && selected.kind === "server" ? selected.profile_id : "\0";
+  const selectedKey = selected && selected.kind === "server" ? selected.profile_id : "";
+  const selectedElsewhere = selected !== null && selected.kind !== "server";
+  const [cursor, setCursor] = useState(selectedKey);
+  useEffect(() => {
+    if (selectedKey) setCursor(selectedKey);
+    else if (selectedElsewhere) setCursor("");
+  }, [selectedKey, selectedElsewhere]);
 
   return (
     <section
@@ -348,6 +360,12 @@ export function ServerConnectionsSection({
           tabIndex={-1}
           aria-label="Server connections table"
           data-compact={compact || undefined}
+          onClick={(e) => {
+            const key = clickedRowKey(e);
+            if (!key) return;
+            setCursor(key);
+            onSelect({ kind: "server", profile_id: key });
+          }}
           onKeyDown={(e) => handleTableWrapperKeyDown(e, tableRef)}
         >
           <DataTable
@@ -358,18 +376,18 @@ export function ServerConnectionsSection({
             sort={sort}
             onSortChange={setSort}
             selection={{
-              key: selectedKey,
-              select: (key) => onSelect({ kind: "server", profile_id: key }),
+              key: cursor || "\0",
+              select: (key, open) => {
+                setCursor(key);
+                if (open) onSelect({ kind: "server", profile_id: key });
+              },
             }}
+            selectionHighlight="active"
             onActivate={(row) => onOpen(row.ref)}
             rowClass={(row) => `connection-row${row.isActive ? " is-active" : ""}`}
-            rowAttrs={(row) => {
-              const isSelected = sameRef(selected, row.ref);
-              return {
-                "aria-selected": isSelected ? "true" : "false",
-                "aria-label": `${row.dbName} with ${row.sshName}, ${row.stateMeta.label}${row.unit ? `, service ${row.unit}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.isActive ? ", in use" : ""}`,
-              };
-            }}
+            rowAttrs={(row) => ({
+              "aria-label": `${row.dbName} with ${row.sshName}, ${row.stateMeta.label}${row.unit ? `, service ${row.unit}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.isActive ? ", in use" : ""}`,
+            })}
             compact={compact}
             detailColumns={detailColumns}
           />
@@ -554,7 +572,13 @@ export function SshConnectionsSection({
     [],
   );
 
-  const selectedKey = selected && selected.kind === "ssh" ? selected.id : "\0";
+  const selectedKey = selected && selected.kind === "ssh" ? selected.id : "";
+  const selectedElsewhere = selected !== null && selected.kind !== "ssh";
+  const [cursor, setCursor] = useState(selectedKey);
+  useEffect(() => {
+    if (selectedKey) setCursor(selectedKey);
+    else if (selectedElsewhere) setCursor("");
+  }, [selectedKey, selectedElsewhere]);
 
   return (
     <section
@@ -601,6 +625,12 @@ export function SshConnectionsSection({
           tabIndex={-1}
           aria-label="SSH connections table"
           data-compact={compact || undefined}
+          onClick={(e) => {
+            const key = clickedRowKey(e);
+            if (!key) return;
+            setCursor(key);
+            onSelect({ kind: "ssh", id: key });
+          }}
           onKeyDown={(e) => handleTableWrapperKeyDown(e, tableRef)}
         >
           <DataTable
@@ -611,18 +641,18 @@ export function SshConnectionsSection({
             sort={sort}
             onSortChange={setSort}
             selection={{
-              key: selectedKey,
-              select: (key) => onSelect({ kind: "ssh", id: key }),
+              key: cursor || "\0",
+              select: (key, open) => {
+                setCursor(key);
+                if (open) onSelect({ kind: "ssh", id: key });
+              },
             }}
+            selectionHighlight="active"
             onActivate={(row) => onOpen(row.ref)}
             rowClass={() => "connection-row"}
-            rowAttrs={(row) => {
-              const isSelected = sameRef(selected, row.ref);
-              return {
-                "aria-selected": isSelected ? "true" : "false",
-                "aria-label": `${row.name}, ${row.authLabel}${row.target ? `, ${row.target}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.usedByText ? `, used by ${row.usedByText}` : ""}`,
-              };
-            }}
+            rowAttrs={(row) => ({
+              "aria-label": `${row.name}, ${row.authLabel}${row.target ? `, ${row.target}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.usedByText ? `, used by ${row.usedByText}` : ""}`,
+            })}
             compact={compact}
             detailColumns={detailColumns}
           />

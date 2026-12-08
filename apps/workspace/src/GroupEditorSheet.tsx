@@ -56,11 +56,14 @@ export function GroupEditorSheet({
   // read fails, ssh_ids is not sent and SSH membership stays as it is.
   const [sshList, setSshList] = useState<SshConnection[] | null>(null);
   const [sshError, setSshError] = useState("");
+  const [sshReadAttempt, setSshReadAttempt] = useState(0);
   const [sshMembers, setSshMembers] = useState<Set<string>>(new Set());
   useEffect(() => {
     const controller = new AbortController();
+    setSshError("");
     sshConnections(controller.signal).then(
       (answer) => {
+        if (controller.signal.aborted) return;
         const list = Array.isArray(answer.connections) ? answer.connections : [];
         setSshList(list);
         setSshMembers(new Set(group === null
@@ -70,7 +73,7 @@ export function GroupEditorSheet({
       (e) => { if (!controller.signal.aborted) setSshError(errorText(e)); },
     );
     return () => controller.abort();
-  }, []);
+  }, [sshReadAttempt]);
   const action = useAction(`group-editor:${group || "new"}`);
   const remove = useAction(`group-editor-delete:${group || "new"}`);
 
@@ -81,10 +84,11 @@ export function GroupEditorSheet({
   const existingGroups = new Set(profiles.map((p) => (p.group || "").trim()).filter(Boolean));
   const duplicate = creating && trimmed && existingGroups.has(trimmed) ? trimmed : "";
   const sshTicked = (sshList || []).filter((c) => sshMembers.has(c.id));
+  const needsSshList = creating && (initialSshMembers || []).length > 0;
   const saveDisabled = !trimmed || ticked.length === 0 || ticked.length > 16 || !!duplicate || sshTicked.length > 16
     // Without the SSH list read, ssh_ids is not sent and SSH membership stays; a create that
-    // starts with SSH members waits for the list so they are not dropped.
-    || (sshList === null && !sshError && (initialSshMembers || []).length > 0);
+    // starts with SSH members keeps Save disabled until the list loads so they are not dropped.
+    || (sshList === null && needsSshList);
 
   function toggle(id: string, checked: boolean) {
     setMembers((prev) => {
@@ -161,7 +165,7 @@ export function GroupEditorSheet({
         confirmLabel="Delete topology"
         busy={remove.pending}
         busyLabel="Deleting…"
-        onCancel={() => setConfirmDelete(false)}
+        onCancel={() => (startDeleting ? onClose() : setConfirmDelete(false))}
         onConfirm={drop}
       >
         <ActionStatus state={remove} />
@@ -219,7 +223,23 @@ export function GroupEditorSheet({
       </ul>
       <h4 className="group-editor-heading">SSH connections</h4>
       {sshList === null && !sshError && <p className="hint" role="status">Reading the saved SSH connections…</p>}
-      {sshError && <p className="hint" role="note">The saved SSH connections could not be read ({sshError}). Their membership stays as it is.</p>}
+      {sshError && (
+        <p className={needsSshList ? "error" : "hint"} role={needsSshList ? "alert" : "note"}>
+          {needsSshList
+            ? `The saved SSH connections could not be read (${sshError}). Retry to include the chosen SSH connection${(initialSshMembers || []).length === 1 ? "" : "s"}.`
+            : creating
+              ? `The saved SSH connections could not be read (${sshError}).`
+              : `The saved SSH connections could not be read (${sshError}). Their membership stays as it is.`}{" "}
+          <button
+            type="button"
+            className="text-button"
+            disabled={action.pending}
+            onClick={() => setSshReadAttempt((n) => n + 1)}
+          >
+            Retry
+          </button>
+        </p>
+      )}
       {sshList && sshList.length === 0 && <p className="hint">No SSH connections are saved. Add one in Connections or File transfer.</p>}
       {sshList && sshList.length > 0 && (
         <ul className="group-editor-list" aria-label="SSH connections in this topology">
