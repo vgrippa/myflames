@@ -15,16 +15,19 @@ Task guides for saved connections, topologies and moving files over SSH. A saved
 Use **Home** to view, organize and edit your **Topologies**, **Server connections**, **Database connections** and **SSH connections** in one place without opening any server session.
 
 1. Open **Home** in the sidebar. Connections are always split into four separate areas in this order: **Topologies**, **Server connections**, **Database connections** and **SSH connections**.
-2. Switch between **Map** (the default) and **List** in the Connections header; myflames remembers your choice on this computer.
-   - **Map** draws the hierarchy in tiers from top to bottom: **Topologies**, **Server connections**, and **Database connections** beside **SSH connections** at the base (stacked at narrow widths). Cards state their relationships in text and draw lines between related cards across tiers (all links faintly when there are at most 40, or only the selected or hovered card's links when there are more).
+2. Switch between **Map** (the default) and **List** in the Connections header (which holds only the view switch and the **⋯** menu); myflames remembers your choice on this computer.
+   - **Map** draws the hierarchy in tiers from top to bottom: **Topologies**, **Server connections**, and **Database connections** beside **SSH connections** at the base (stacked at narrow widths). Cards state their relationships in text and draw lines between related cards across tiers (all links faintly when there are at most 40 and the map is at least 600 px wide, or only the selected or hovered card's links otherwise).
    - **List** stacks the four areas as separate sections, each with its heading, count and add button.
-3. Click any map card or list row to open it in the inspector with its details, clickable related items and actions:
+3. Narrow what is shown with the filter bar under the Connections header:
+   - Use the **Show** picker to focus on one topology at a time or **Not in a topology** on the **Map**, or choose **All connections**, a single topology or **Not in a topology** in the **List** (**All connections** is available only in **List**). myflames remembers your last **Show** choice separately for **Map** and **List**.
+   - Type in **Search connections** to filter all four areas by name, target or service unit. When a filter hides items, each area's count shows **shown of total** (for example, `2 of 7`), and an emptied area offers **Clear search**.
+4. Click any map card or list row (plain click above 1040 px in the list) to open it in the inspector with its details, clickable related items and actions:
    - **Database connection**: **Use**, **Edit…**, **Link SSH connection…**, **Topology…** and **Delete…**.
    - **SSH connection**: **Edit…**, **Open in File transfer**, **Topology…** and **Delete…**.
    - **Server connection** (a database connection linked to an SSH connection on the same host): **Use**, **Edit database connection…**, **Edit SSH connection…** and **Remove link…**.
    - **Topology**: **Open**, **Edit topology…** and **Delete topology…**.
-4. Double-click a database or server connection (or press Enter on its list row) to use it, or double-click a topology to open it.
-5. Use each area's add button to create or link items: **New topology…** under **Topologies**, **Link SSH connection…** under **Server connections**, **Add connection** under **Database connections**, and **Add SSH connection…** under **SSH connections**.
+5. Double-click a database or server connection (or press Enter on its list row) to use it, double-click a topology to open it, or double-click an SSH connection to edit it.
+6. Use each area's own add button to create or link items: **New topology…** under **Topologies**, **Link SSH connection…** under **Server connections**, **Add connection** under **Database connections**, and **Add SSH connection…** under **SSH connections**.
 
 What you see: each kind of connection stays in its own area, and selecting or hovering a card in **Map** highlights its related cards and lines while dimming the rest.
 

@@ -11777,8 +11777,8 @@ Database diagram (`SchemaDiagram.tsx`, `schema-diagram.css`): choosing a databas
 #### Connections area: Map and List
 
 Contract for the Home > Connections pane (`Connections.tsx`,
-`connectionsModel.ts`, `ConnectionsMap.tsx`, `ConnectionsSections.tsx`,
-`ConnectionsInspector.tsx`, `ServerLinkSheet.tsx`):
+`connectionsModel.ts`, `connectionsFilter.ts`, `ConnectionsMap.tsx`,
+`ConnectionsSections.tsx`, `ConnectionsInspector.tsx`, `ServerLinkSheet.tsx`):
 
 - **No session opens**: nothing in the Connections area opens a database or SSH
   session to draw or list anything. `Connections.tsx` builds `ConnectionsData`
@@ -11795,13 +11795,20 @@ Contract for the Home > Connections pane (`Connections.tsx`,
   - **SSH connection** (`ConnSsh`: `{id, name, target, auth, topology}`): a
     saved SSH login (`myflames/ssh_connections.py`, `SshConnection` in
     `apps/workspace/src/filesApi.ts`). Still managed in File transfer as
-    before; the Connections area also lists and edits them.
+    before; the Connections area also lists and edits them. An SSH record whose
+    topology has no database member counts as in no topology. Topology
+    membership does not change an SSH connection's save time, and
+    `ssh_connections.get()` leaves `group` out of the transport record (open
+    file transfers and host reads are not interrupted).
   - **Server connection** (`ConnServer`: `{profile_id, ssh_connection_id, unit,
     state}` with `LinkState` `"linked" | "stale" | "missing"`): a database
     connection whose Remote management links an SSH connection on the same
     host (`remote/access/*`, `RemoteSettings.tsx`). Not a new stored object: it
     is that link. At most one per database connection; one SSH connection may
     serve several database connections (several `mysqld` instances on one host).
+    In `POST /api/remote/access/list`, a link that is both stale and missing
+    reads `"stale"`; deleting an SSH connection clears its links (phase 1), so
+    `"missing"` only appears for older records.
   - **Topology** (`ConnTopology`: `{name, type, read_only, profile_ids,
     ssh_ids}`): a named set of members (formerly "group connection"), with
     `type` the strictest member type and `read_only` true only when every
@@ -11811,38 +11818,94 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     topology needs at least one database connection (at most 16 database members,
     `GROUP_MAX_MEMBERS`, and at most 16 SSH members; opening a topology reads
     database members only, while SSH members are listed and drawn, never read).
-    A connection belongs to at most one topology.
-- **Four separate areas and their order**: always separate, never mixed, and
-  always in this order: `"Topologies"`, `"Server connections"`, `"Database
-  connections"`, `"SSH connections"`.
+    A connection belongs to at most one topology. In `POST /api/profiles/groups/save`,
+    `ssh_ids: null` is refused (leave the field out to keep SSH members) and
+    duplicate IDs are refused; `ssh_connections` in topology save and delete
+    responses is the array of public SSH connections (as `POST /api/ssh/connections/list`'s
+    `connections`, without `known_hosts_file`). When a topology's last database
+    connection leaves (deleted, moved or reassigned), its SSH members leave in
+    the same transaction.
+- **Four separate areas, pane header and Add buttons**: always separate, never
+  mixed, and always in this order: `"Topologies"`, `"Server connections"`,
+  `"Database connections"`, `"SSH connections"`. The pane header keeps only the
+  `"Map"` / `"List"` switch and the `"…"` menu (no Add buttons in the pane
+  header); each area has its own Add button, and keyboard focus that used to go
+  to the header `"Add connection"` goes to the Database connections area's Add
+  button.
   - Add buttons: Topologies `"New topology…"` (`GroupEditorSheet.tsx`, keeping
     database connections and SSH connections in two separate lists with their
     own headings); Server connections `"Link SSH connection…"`
     (`ServerLinkSheet.tsx`, titled `"Link SSH connection"`, selecting a
     database connection, an SSH connection and an optional systemd `unit`
-    validated with `remoteUnitProblem` from `remoteApi.ts`, then calling
-    `remoteAccessGet(profileId)` for the current revision and saving through
-    `remoteAccessSave` just as `RemoteSettings.tsx` does, replacing any existing
-    link on that database connection); Database connections `"Add connection"`
-    (existing form); SSH connections `"Add SSH connection…"` (the existing
-    `SshConnectionSheet` from `SshConnections.tsx`).
+    validated with `remoteUnitProblem` from `remoteApi.ts`, reading
+    `remoteAccessGet(profileId)` when the database connection is chosen on open
+    and on change and saving with that revision through `remoteAccessSave` just
+    as `RemoteSettings.tsx` does so concurrent changes conflict instead of
+    overwriting, replacing any existing link on that database connection);
+    Database connections `"Add connection"` (existing form); SSH connections
+    `"Add SSH connection…"` (the existing `SshConnectionSheet` from
+    `SshConnections.tsx`).
+- **Scope and search** (`connectionsFilter.ts`): a filter bar sits under the
+  Connections header in both views with a `"Show"` picker and one search field
+  (`"Search connections"`), replacing the database table's own search field.
+  - Scope model: `ConnScope` is `{ kind: "all" } | { kind: "topology"; name: string } | { kind: "none" }`,
+    with `filterConnections(data, scope, query)`, `scopeOptions(data, view)` and
+    `defaultScope(data, view, stored, activeTopology)`.
+  - Picker options per view: in the **Map**, one option per topology (label is
+    the topology name, detail `"N database · M SSH"`), then `"Not in a topology"`;
+    never `"All connections"`. In the **List**, `"All connections"` first, then
+    the same options.
+  - Scope rules: for topology `T`, topologies = `[T]`, databases = members of
+    `T`, servers = the server connections of those databases, and SSH = SSH
+    members of `T` plus the SSH connections those servers use. For `"Not in a
+    topology"` (`kind: "none"`), there is no topology card, databases are those
+    with no topology, servers are their server connections, and SSH are SSH
+    connections with no topology plus those their servers use. For `"All
+    connections"` (`kind: "all"`), everything is included.
+  - Defaults and storage: the last choice is stored per view in `localStorage`
+    under `myflames.connections.scope.map` and `myflames.connections.scope.list`
+    (JSON of `ConnScope`). Map defaults to the stored scope if it still exists
+    and is not `"all"`, else the active topology, else the first topology by
+    name, else `"Not in a topology"`. List defaults to the stored scope if it
+    still exists, else `"All connections"`. A topology renamed or deleted falls
+    back to the default.
+  - Search rules: case-insensitive substring, trimmed (empty means no filter),
+    matching name and target of database and SSH connections, the topology name,
+    and a server connection's database name, SSH name and unit. Within the
+    scope, a card or row shows when it matches; a server connection also shows
+    when its database or its SSH connection matches; a topology card shows when
+    its name matches or any of its shown members does. Map lines are drawn only
+    between shown cards. In List view, the Topologies list, Server connections
+    table, Database connections table and SSH connections table all follow the
+    scope and search.
+  - Counts and empty states: every area keeps its heading, its Add button and
+    its count; the count shows `"shown of total"` (such as `"2 of 7"`) when a
+    filter hides some items, and Map and List count saved database connections
+    the same way. An area emptied by the filter says `"Nothing in this topology
+    matches."` or `"No matches."` with a `"Clear search"` button when a search
+    is set.
 - **Map / List switch**: switched by a two-button segmented control `"Map"` /
   `"List"` in the pane header, remembered in `localStorage` key
   `myflames.connections.view` (`"map"` default, `"list"`).
   - **Map view (`ConnectionsMap.tsx`, `connections-map.css`)**: draws the
-    hierarchy in the visual language of `TopologyTiers.tsx` (labelled tier rows,
+    hierarchy in the visual language of `TopologyTiers.tsx` (labeled tier rows,
     Cluster card anatomy, stems/links between tiers). Tiers top to bottom:
     Topologies; Server connections; then the base tier split into two separate,
     separately titled areas side by side: Database connections (left) and SSH
     connections (right), stacked at narrow widths. Each tier has its own heading
     and Add button. Relationships always appear in card text (a topology chip
-    on member cards; a server card names its database and SSH connection; a
-    topology card counts members by kind) and as lines between related cards
-    across tiers.
-  - **Map link drawing rule**: draw all links faintly when there are at most 40
-    links; otherwise draw only the selected or hovered card's links. The
-    selected or hovered card's related cards and lines are emphasized and the
-    rest dimmed.
+    on member cards; a server card titled `"<database> · <SSH>"` with target and
+    unit meta lines only; a topology card counting members by kind) and as lines
+    between related cards across tiers.
+  - **Map link drawing rule**: cards, tier headings and Add buttons sit above
+    the line layer (opaque card backgrounds), and each link routes from the
+    bottom center of the upper card to the top center of the lower card so lines
+    never cross over cards, headings or buttons. Draw all links faintly when
+    there are at most 40 links and the map width is at least 600 px; otherwise
+    (more than 40 links, or below 600 px of map width) draw only the selected or
+    hovered card's links. Lines are drawn only between shown cards; the selected
+    or hovered card's related cards and lines are emphasized and the rest
+    dimmed.
   - **List view (`Connections.tsx`, `ConnectionsSections.tsx`,
     `connections-sections.css`)**: renders the four areas as stacked sections,
     each with its heading, count and Add button: the existing Topologies list
@@ -11853,31 +11916,33 @@ Contract for the Home > Connections pane (`Connections.tsx`,
 - **Inspector and item actions (`ConnectionsInspector.tsx`,
   `connections-inspector.css`)**: selecting a map card or list row opens the
   item in the pane's existing `inspector` slot (`ConnectionsInspectorProps` with
-  `InspectorActions` callbacks). It shows a heading with the kind (`"Database
-  connection"`, `"SSH connection"`, `"Server connection"`, `"Topology"`) and
-  name, key facts (target, type and read-only for databases; auth method for
-  SSH; unit and link state for server connections; member counts by kind for
-  topologies), related items as buttons calling `onSelect` (from a database
-  connection to its server connection and topology; from an SSH connection to
-  its server connections and topology; from a server connection to its database
-  and SSH connection; and from a topology to its database connections and SSH
-  connections in two separate lists), and action buttons disabled while
-  `busy`, never showing a secret. A stale link explains `"The database
-  connection's address changed after this link was saved; link it again."`, and
-  a missing link explains `"The SSH connection was deleted."`.
+  `InspectorActions` callbacks); a list row opens the inspector on a plain click
+  above 1040 px. It shows a heading with the kind (`"Database connection"`,
+  `"SSH connection"`, `"Server connection"`, `"Topology"`) and name, key facts
+  (target, type and read-only for databases; auth method for SSH; unit and link
+  state for server connections; member counts by kind for topologies), related
+  items as buttons calling `onSelect` (from a database connection to its server
+  connection and topology; from an SSH connection to its server connections and
+  topology; from a server connection to its database and SSH connection; and
+  from a topology to its database connections and SSH connections in two
+  separate lists), and action buttons disabled while `busy`, never showing a
+  secret. A stale link explains `"The database connection's address changed
+  after this link was saved; link it again."`, and a missing link explains
+  `"The SSH connection was deleted."`.
   - Database actions: `Use` (`onUse`), `Edit…` (`onEditDatabase`), `Link SSH
     connection…` (`onLinkSsh`), `Topology…` (`onEditTopology` /
     `onNewTopology`), `Delete…` (`onDeleteDatabase`).
-  - SSH actions: `Edit…` (`onEditSsh`), `Open in File transfer` (`onOpenFiles`),
-    `Topology…` (`onEditTopology` / `onNewTopology`), `Delete…` (`onDeleteSsh`
-    confirmation then `ssh/connections/delete`).
+  - SSH actions: `Edit…` (`onEditSsh`), `Open in File transfer` (`onOpenFiles`,
+    selecting the connection through `myflames.files.selected`), `Topology…`
+    (`onEditTopology` / `onNewTopology`), `Delete…` (`onDeleteSsh` confirmation
+    then `ssh/connections/delete`).
   - Server actions: `Use` (`onUse`), `Edit database connection…`
     (`onEditDatabase`), `Edit SSH connection…` (`onEditSsh`), `Remove link…`
     (`onRemoveLink` confirmation then `remote/access/delete`).
   - Topology actions: `Open` (`onOpenTopology`), `Edit topology…`
     (`onEditTopology`), `Delete topology…` (`onDeleteTopology`).
   - Double click (or Enter on a list row) uses a database or server connection,
-    opens a topology, or (via `onOpen`) edits an SSH connection.
+    opens a topology, or edits an SSH connection.
 - **Lazy loading and entry-chunk boundary**: `ConnectionsMap`,
   `ServerConnectionsSection`, `SshConnectionsSection` and `ConnectionsInspector`
   are presentational (no API calls, no global state, no router; props callbacks
