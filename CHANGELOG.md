@@ -11,6 +11,10 @@ This file lists the changes merged since the last release. Add an entry under [U
 - Adds **Map** and **List** views to **Connections**, showing **Topologies**, **Server connections**, **Database connections** and **SSH connections** in four separate areas without opening any session. Switch between a map of how they relate and separate lists, narrow both views with the **Show** picker (one topology at a time on the map) and search field, edit or link any item from the inspector, and include SSH connections as topology members.
 - Added **Remote management** (phase 1, read-only) for Linux database hosts running `systemd`. Pair a saved connection with a saved **File transfer** SSH connection and an optional service unit in the connection form's **Remote management** section, save and check the link, and open **Server > Setup > Service** to inspect unit state, start time, main PID, restarts, unit file, same-server proof (process ID, start time and hostname) and passwordless `sudo` readiness (with the exact `sudoers` line to copy when unavailable). Phase 1 only reads when you open the view or click **Refresh** or **Check**; nothing changes on the host.
 
+### Improvements
+
+- Added detection and end-to-end redaction for VillageSQL and MySQL server-marked sensitive system variables (including detecting missing `SENSITIVE_VARIABLES_OBSERVER` privileges on single-variable reads and honoring optional sensitivity flags across **Parameters**, **Compare**, **Extensions**, rolling changes, **Full analysis**, exports, editor history and the **Audit log**), alongside VillageSQL's sensitive-variable catalog for releases such as 0.0.8 that do not mark variables sensitive on the server yet.
+
 ### Changes
 
 - Renamed **Group connection** to **Topology** everywhere in the workspace and documentation; saved groups, their members and settings are unchanged.

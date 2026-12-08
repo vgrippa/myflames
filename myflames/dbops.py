@@ -63,7 +63,7 @@ import time
 import uuid
 
 from .live import DASH_CONTROL
-from .server_info import parse_version_tuple
+from .server_info import VILLAGESQL_SENSITIVE_VARIABLES, parse_version_tuple
 from .workspace_store import CONNECTION_TYPES
 
 KINDS = ("read", "write", "risky")
@@ -3751,12 +3751,48 @@ _SECRET_VARIABLES = frozenset((
     'telemetry.otel_exporter_otlp_logs_secret_headers',
     'telemetry.otel_exporter_otlp_metrics_secret_headers',
     'telemetry.otel_exporter_otlp_traces_secret_headers',
-    'vsql_rest.jwt_secret'))
+    'vsql_rest.jwt_secret')) | VILLAGESQL_SENSITIVE_VARIABLES
 
 
 def sensitive(name):
     """Whether a system variable's value is always treated as a secret."""
     return name.lower() in _SECRET_VARIABLES
+
+
+def parse_sensitive_flag(value):
+    """Interpret a server-reported sensitivity flag (bool, 0/1, ON/YES/TRUE/SENSITIVE)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes', 'on', 'y', 't', 'sensitive')
+    return False
+
+
+def row_sensitive_flag(row, min_cols=None):
+    """Read an optional sensitivity flag from a row dict or trailing tuple column."""
+    if isinstance(row, dict):
+        if 'sensitive' in row:
+            return parse_sensitive_flag(row.get('sensitive'))
+        if 'is_sensitive' in row:
+            return parse_sensitive_flag(row.get('is_sensitive'))
+        return False
+    if min_cols is not None and isinstance(row, (list, tuple)) and len(row) > min_cols:
+        return parse_sensitive_flag(row[min_cols])
+    return False
+
+
+def is_sensitive_observer_error(exc):
+    """True when the server refused a read because SENSITIVE_VARIABLES_OBSERVER is missing.
+
+    Upstream MySQL (`sql/item_func.cc:8382-8425`, `sql/set_var.cc:776,787,807,833,1367-1380`)
+    raises ER_SPECIFIC_ACCESS_DENIED_ERROR (1227, SQLSTATE 42000) naming
+    SENSITIVE_VARIABLES_OBSERVER, whereas unknown names raise 1193.
+    """
+    upper = str(exc or '').upper()
+    return 'SENSITIVE_VARIABLES_OBSERVER' in upper and (
+        '1227' in upper or '42000' in upper or 'ACCESS DENIED' in upper or 'PRIVILEGE' in upper)
 
 
 _STRING = r"""(?:'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*(?:'|\\?\Z)|"[^"\\]*(?:(?:""|\\[\s\S])[^"\\]*)*(?:"|\\?\Z))"""

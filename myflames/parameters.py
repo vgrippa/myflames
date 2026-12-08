@@ -135,8 +135,19 @@ def _flavor(engine, flavor, globals_):
     return product_identity(globals_.get("version"), globals_.get("version_comment"))["flavor"]
 
 
+def _sensitive_map(sensitive_names, *sources):
+    out = {n.lower() for n in (sensitive_names or ()) if isinstance(n, str) and n}
+    for rows, min_cols in sources:
+        for row in rows or []:
+            name = row.get("name") if isinstance(row, dict) else (row[0] if row else None)
+            if isinstance(name, str) and name and dbops.row_sensitive_flag(row, min_cols):
+                out.add(name.lower())
+    return out
+
+
 def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persisted_rows=None,
-                       metadata_rows=None, catalog_rows=None, checks=None, notes=None, flavor=None, base=None):
+                       metadata_rows=None, catalog_rows=None, checks=None, notes=None, flavor=None, base=None,
+                       sensitive_names=None):
     """Build ``parameters-1.0`` from decoded positional rows, without I/O.
 
     Row order follows the SELECT constants above; ``rows`` is SHOW GLOBAL
@@ -170,6 +181,13 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
     if flavor == "villagesql" and base is None:
         base = product_identity(globals_.get("version"), globals_.get("version_comment"),
                                 globals_.get("villagesql_server_version")).get("base")
+    reported_sensitive = _sensitive_map(
+        sensitive_names,
+        (rows, 2),
+        (info_rows, len(_INFO_KEYS)),
+        (metadata_rows, len(_METADATA_KEYS)),
+        (catalog_rows, len(_CATALOG_KEYS)),
+    )
     items = []
     for name, value in sorted(globals_.items()):
         info = {"name": name, "engine": engine, "version_tuple": version_tuple,
@@ -196,7 +214,7 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
                 # MySQL 5.7 has no SET PERSIST_ONLY: only the option file changes it.
                 modifiable = "option_file" if not mysql or mysql57 or "np" in flags else "restart"
         description = cat.get("comment") if not mysql else meta.get("documentation") or source_help(version_tuple, name)
-        is_sensitive = dbops.sensitive(name)
+        is_sensitive = dbops.sensitive(name) or name in reported_sensitive
         default = variables._default(info)
         items.append({
             "name": name,
@@ -260,7 +278,9 @@ def read_parameters(reader, server, notes, checks):
     # The enclosing report may already say the same thing (config_review's 5.7 note).
     notes.extend(n for n in local_notes if n not in notes)
     report = compute_parameters(server.engine, server.version_tuple, checks=checks, notes=local_notes,
-                                flavor=getattr(server, "flavor", None), base=getattr(server, "base", None), **data)
+                                flavor=getattr(server, "flavor", None), base=getattr(server, "base", None),
+                                sensitive_names=_sensitive_map(None, (value_rows or [], 2 if server.engine == "mysql" else len(_CATALOG_KEYS))),
+                                **data)
     if not resolved:
         # SQL NULL and the text NULL are still indistinguishable for some values.
         report["complete"] = False
@@ -281,7 +301,8 @@ def _resolve_nulls(reader, engine, rows, notes):
     outside the variable name syntax, names the catalog does not return and a
     failed read (one note) keep None. False when a read failed."""
     pending = {row[0].lower(): row for row in rows or []
-               if len(row) > 1 and row[1] is None and row[0] and variables._NAME.match(row[0].lower())}
+               if len(row) > 1 and row[1] is None and row[0] and variables._NAME.match(row[0].lower())
+               and not dbops.sensitive(row[0]) and not dbops.row_sensitive_flag(row, 2)}
     names = sorted(pending)
     if not names:
         return True
@@ -293,11 +314,14 @@ def _resolve_nulls(reader, engine, rows, notes):
         if found is None:
             return False
         for cells in found:
-            row = pending.get((cells[0] or "").lower()) if len(cells) == 3 else None
+            row = pending.get((cells[0] or "").lower()) if len(cells) >= 3 else None
             if row is None:
                 continue
+            if dbops.row_sensitive_flag(cells, 3) and isinstance(row, list) and len(row) == 2:
+                row.append(True)
+                continue
             try:
-                row[1] = variables._decode_value(cells[1:])
+                row[1] = variables._decode_value(cells[1:3])
             except ValueError:
                 pass
     return True

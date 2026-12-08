@@ -208,6 +208,19 @@ VILLAGESQL_VARIABLES = frozenset((
     "villagesql_vef_server_protocol", "vsql_allow_preview_extensions", "veb_dir",
 ))
 
+# VillageSQL system variables marked sensitive in upstream `main` source
+# (`../villagesql-server` commit `4ddadf842ff`: `sys_var.h:110-119`, `.sensitive()`
+# at `preview/sys_var.h:178-181`, `PLUGIN_VAR_SENSITIVE` at `sys_var.cc:466`).
+# Released VillageSQL 0.0.8 (`release/0.0.8`, `publish/*_0.0.8`) lacks commit
+# `4ddadf842ff` and does not mark variables sensitive yet.
+VILLAGESQL_SENSITIVE_VARIABLES = frozenset((
+    # Bundled `vsql-rest` extension (`dev_server/bundled_extensions.txt:36`).
+    "vsql_rest.jwt_secret",
+    # Only `.sensitive()` sys_var in `villagesql-server` `main`:
+    # `villagesql/test-extensions/vsql-sys-var-sensitive-test/src/extension.cc:48-49`.
+    "vsql_sys_var_sensitive_test.api_token",
+))
+
 
 def villagesql_variable(name, flavor):
     """Only VillageSQL owns these variables; an unrecognized name is unmarked."""

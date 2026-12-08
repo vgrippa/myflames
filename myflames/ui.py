@@ -2485,6 +2485,10 @@ def _variable_plan(payload, workspace):
             plan = variables.plan_change(conn, name, payload.get("value"), mode)
     except (ValueError, ConnectorError) as exc:
         _reraise_redacted(exc, options.get("password"))
+    if mode == "session" and variables._plan_sensitive(plan):
+        return {"schema_version": variables.PLAN_SCHEMA, "name": name, "mode": mode,
+                "sensitive": True, "status": "refused", "statement": None, "expect": None,
+                "problems": [{"code": "mode_unavailable", "message": _SECRET_SESSION_REASON}]}
     safety, decision = _variable_policy(name, mode, payload.get("connection"), workspace.store)
     if plan.get("expect") is not None:
         plan["expect"]["connection_identity"] = dbops.connection_identity(payload.get("connection"), safety)
@@ -2536,7 +2540,9 @@ def _variable_apply(payload, workspace):
                              connection={k: plain.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}, safety=safety,
                              password=plain.get("password") if isinstance(plain.get("password"), str) else None,
                              policy=dbops.policy_summary(decision))
-    if param_compare.sensitive(name):
+    is_sensitive = (param_compare.sensitive(name) or bool(payload.get("sensitive"))
+                    or isinstance(payload.get("expect"), dict) and "value_bindings" in payload["expect"])
+    if is_sensitive:
         audit = variables._SensitiveAudit(audit)
     request = {"name": name, "mode": mode, "requested": None if mode == "reset_persist" else value}
     if payload.get("declined") is True:
@@ -2553,7 +2559,8 @@ def _variable_apply(payload, workspace):
         message = ("Cancelled. This review had already been used or had expired, "
                    "so check the change's result before retrying.") if missing_review else "Nothing was sent."
         result = variables.unsent_result(name, mode, request["requested"], "declined", message,
-                                         outcome="declined_stale" if missing_review else None)
+                                         outcome="declined_stale" if missing_review else None,
+                                         sensitive=is_sensitive)
         statements = [variables.TAG + reviewed] if reviewed else []
         if missing_review and isinstance(audit, variables._SensitiveAudit):
             # Preserve the fixed, value-free warning while applying the same
@@ -2568,14 +2575,15 @@ def _variable_apply(payload, workspace):
     token = expect.pop("review_token", None)  # Review credentials never enter the audit trail.
     blocked = dbops.gate(decision, confirmed=payload.get("confirmed") is True)
     if blocked:
-        result = variables.unsent_result(name, mode, request["requested"], blocked[0], blocked[1])
+        result = variables.unsent_result(name, mode, request["requested"], blocked[0], blocked[1],
+                                         sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="read_only" if blocked[0] == "refused" else blocked[0],
                                            message=blocked[1], target=expect)
         return result
     if expect.get("connection_identity") != dbops.connection_identity(connection, safety):
         message = "The connection changed since you reviewed the plan, so nothing was sent. Review it again."
-        result = variables.unsent_result(name, mode, request["requested"], "refused", message)
+        result = variables.unsent_result(name, mode, request["requested"], "refused", message, sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="changed", message=message, target=expect)
         return result
@@ -2584,7 +2592,8 @@ def _variable_apply(payload, workspace):
     try:
         consume = _review_tokens(workspace).consumer(token, "variable", identity, details)
     except ValueError as exc:
-        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc))
+        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc),
+                                         sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="review_changed", message=result["message"], target=expect)
         return result
@@ -2606,17 +2615,18 @@ def _variable_apply(payload, workspace):
             return variables.apply_change(conn, request, expect, decision=decision, confirmed=True, audit=audit,
                                           before_send=before_send)
     except ProfileReadError as exc:
-        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc))
+        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc),
+                                         sensitive=is_sensitive)
         result["audit_id"] = _group_login_refusal(audit, [variables.TAG + expect["statement"]], exc, expect,
                                                    packet_unsent=True)
         return result
     except (ValueError, ConnectorError) as exc:
         audit.fail(exc, [variables.TAG + expect["statement"]])
-        if param_compare.sensitive(name) and getattr(exc, "variable_write_unknown", False):
+        if is_sensitive and getattr(exc, "variable_write_unknown", False):
             # Preserve uncertainty through HTTP: a 400 would label this as a
             # known refusal in the single-variable and batch result panels.
-            return variables._result(request, "unknown", str(exc), outcome="unknown", audit_id=audit.id,
-                                     statement=expect["statement"], sent=[expect["statement"]])
+            return variables._result(dict(request, sensitive=True), "unknown", str(exc), outcome="unknown",
+                                     audit_id=audit.id, statement=expect["statement"], sent=[expect["statement"]])
         _reraise_redacted(exc, password)
 
 

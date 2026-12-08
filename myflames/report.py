@@ -80,7 +80,7 @@ import textwrap
 import threading
 import time
 
-from . import __version__
+from . import __version__, dbops
 from .connector import ConnectorError, terminal_text
 from .server_info import product_name, server_label
 from .perf_common import (ALL_SCHEMAS_TABLE_LIMIT, Reader, _bytes_text, _count_text, _duration_text,
@@ -157,9 +157,26 @@ NOT_CHECKED = (
 # ---- running the views ------------------------------------------------------------------------
 
 
+_CONFIG_SECRET_LINE = (
+    re.compile(
+        r"(?im)^(\s*(?:(?:loose|maximum|persisted)[-_])?(?:"
+        + "|".join(sorted((re.escape(n) for n in dbops._SECRET_VARIABLES), key=len, reverse=True))
+        + r")\s*=\s*)([^\r\n#]*?)(\s*(?:#.*)?)$"
+    )
+    if dbops._SECRET_VARIABLES else None
+)
+
+
+def _redact_config(text):
+    redacted = dbops.redact(text)
+    if _CONFIG_SECRET_LINE is not None:
+        redacted = _CONFIG_SECRET_LINE.sub(r"\1[redacted]\3", redacted)
+    return redacted
+
+
 def _redact(text, password):
     text = " ".join(str(text).split())
-    return text.replace(password, "[redacted]") if password else text
+    return dbops.redact(text, password)
 
 
 def _timed(key, fn, conn, password):
@@ -404,6 +421,20 @@ def _attribution(conn, server, runs, workers, cancel, password):
 # ---- composing -------------------------------------------------------------------------------
 
 
+def _redact_setting(setting):
+    if not isinstance(setting, dict):
+        return setting
+    name = setting.get("name") or ""
+    alias = setting.get("alias") or ""
+    if not (setting.get("sensitive") or (name and dbops.sensitive(name)) or (alias and dbops.sensitive(alias))):
+        return setting
+    out = dict(setting, sensitive=True)
+    for key in ("value", "display", "default"):
+        if out.get(key) is not None:
+            out[key] = dbops.REDACTED
+    return out
+
+
 def _finding(fid, family, status, title, headline="", verdict="", why="", rule=None, caveat=None, action=None,
              numbers=(), settings=(), links=(), source=None, learn=None, impact=None, attribution=None):
     verdict = verdict or ""
@@ -417,9 +448,17 @@ def _finding(fid, family, status, title, headline="", verdict="", why="", rule=N
     for link in links:
         if link and link not in unique:
             unique.append(link)
+    if isinstance(action, dict):
+        action = dict(action)
+        if isinstance(action.get("sql"), str):
+            action["sql"] = dbops.redact(action["sql"])
+        if isinstance(action.get("config"), str):
+            action["config"] = _redact_config(action["config"])
     return {"id": fid, "family": family, "status": status if status in STATUS_RANK else "unknown", "title": title,
-            "headline": headline or "", "verdict": verdict, "why": why or "", "rule": rule, "caveat": caveat,
-            "action": action, "numbers": [n for n in numbers if n], "settings": [s for s in settings if s],
+            "headline": headline or "", "verdict": dbops.redact(verdict) if verdict else "",
+            "why": dbops.redact(why) if why else "", "rule": rule, "caveat": dbops.redact(caveat) if caveat else caveat,
+            "action": action, "numbers": [n for n in numbers if n],
+            "settings": [_redact_setting(s) for s in settings if s],
             "links": unique, "source": source, "learn": learn,
             "impact": impact if isinstance(impact, (int, float)) and not isinstance(impact, bool) else None,
             "attribution": attribution}
@@ -1106,7 +1145,7 @@ def compose_report(server, runs, attribution, interval=DEFAULT_INTERVAL, schemas
         "look_first": first,
         "findings": findings,
         "sections": sections,
-        "attribution": attribution,
+        "attribution": _redact_attribution(attribution),
         "checklist": {"covered": [{"key": k, "label": l} for k, l in COVERED], "not_checked": list(NOT_CHECKED)},
         "health_metrics": health_metrics(health),
         "notes": notes,
@@ -1327,7 +1366,7 @@ def _action_lines(action):
 
 def _statement_text(item, width):
     text = item.get("sample_text") or item.get("digest_text") or ""
-    text = " ".join(text.split())
+    text = dbops.redact(" ".join(text.split()))
     return text if len(text) <= width else text[:width - 1] + "…"
 
 
@@ -1752,6 +1791,48 @@ def format_html(report):
 FORMATS = {"text": format_text, "digest": format_digest, "markdown": format_markdown, "html": format_html}
 
 
+def _redact_attribution(node):
+    if isinstance(node, list):
+        return [_redact_attribution(item) for item in node]
+    if isinstance(node, dict):
+        out = {}
+        for key, val in node.items():
+            if key in ("sample_text", "digest_text") and isinstance(val, str):
+                out[key] = dbops.redact(val)
+            else:
+                out[key] = _redact_attribution(val)
+        return out
+    return node
+
+
+def _sanitize_report(report):
+    out = dict(report)
+    if isinstance(out.get("findings"), list):
+        cleaned = []
+        for f in out["findings"]:
+            if not isinstance(f, dict):
+                cleaned.append(f)
+                continue
+            item = dict(f)
+            if isinstance(item.get("settings"), list):
+                item["settings"] = [_redact_setting(s) for s in item["settings"]]
+            if isinstance(item.get("action"), dict):
+                act = dict(item["action"])
+                if isinstance(act.get("sql"), str):
+                    act["sql"] = dbops.redact(act["sql"])
+                if isinstance(act.get("config"), str):
+                    act["config"] = _redact_config(act["config"])
+                item["action"] = act
+            for field in ("verdict", "why", "caveat"):
+                if isinstance(item.get(field), str):
+                    item[field] = dbops.redact(item[field])
+            cleaned.append(item)
+        out["findings"] = cleaned
+    if isinstance(out.get("attribution"), dict):
+        out["attribution"] = _redact_attribution(out["attribution"])
+    return out
+
+
 def export(report, fmt, source=None):
     """*report* (a report-1.0 dict) as text, digest, markdown, html or json.
     *source* names the connection it was read from (normalize_source); it is
@@ -1759,7 +1840,7 @@ def export(report, fmt, source=None):
     if not isinstance(report, dict) or report.get("schema_version") != SCHEMA_VERSION:
         raise ValueError("Expected a report-1.0 report.")
     src = normalize_source(source if source is not None else report.get("source"))
-    report = dict(report)
+    report = _sanitize_report(report)
     report.pop("source", None)
     if src:
         report["source"] = src

@@ -28,7 +28,7 @@ IDENTITY_NAMES = frozenset(('server_id', 'server_uuid', 'hostname', 'port', 'ext
     'innodb_data_home_dir', 'innodb_log_group_home_dir', 'innodb_undo_directory', 'wsrep_node_name',
     'wsrep_node_address', 'wsrep_cluster_address', 'wsrep_data_home_dir'))
 _ITEM_FIELDS = ('name', 'value', 'default', 'type', 'values', 'apply_type', 'dynamic', 'source',
-                'source_label', 'scope', 'modifiable', 'group', 'truncated', 'redacted')
+                'source_label', 'scope', 'modifiable', 'group', 'truncated', 'redacted', 'sensitive')
 _SERVER_FIELDS = ('host', 'port', 'engine', 'flavor', 'server_product', 'server_version', 'server_base',
                   'profile_id', 'profile_name')
 
@@ -165,7 +165,7 @@ def validate_snapshot(value):
         if row.get('values') is not None and (not isinstance(row['values'], list) or
                 not all(isinstance(v, str) for v in row['values'])):
             raise ValueError('Invalid parameter allowed values.')
-        for key in ('dynamic', 'truncated', 'redacted'):
+        for key in ('dynamic', 'truncated', 'redacted', 'sensitive'):
             if row.get(key) is not None and type(row[key]) is not bool:
                 raise ValueError('Invalid parameter state.')
         for key in ('value', 'default'):
@@ -184,12 +184,16 @@ def validate_snapshot(value):
             row['values'], row['truncated'] = None, True
         if 'dynamic' not in row and row.get('apply_type') in ('dynamic', 'static'):
             row['dynamic'] = row['apply_type'] == 'dynamic'
-        if sensitive(name):
+        item_sensitive = sensitive(name) or bool(row.get('sensitive'))
+        if item_sensitive:
             row['values'] = None
+            row['sensitive'] = True
+        else:
+            row.pop('sensitive', None)
         for key in ('value', 'default'):
             if key in oversized:
                 continue
-            if sensitive(name):
+            if item_sensitive:
                 row[key], row['redacted'] = '[redacted]', True
             elif isinstance(row.get(key), str):
                 row[key] = _redact_parameter_value(row[key])
@@ -394,13 +398,17 @@ def compare_many(snapshots, role_settings=None, active_clusters=None):
             # Reapply the capture projection at this pure-function boundary.
             # Do not trust a caller to have removed a secret already.
             oversized = isinstance(raw, str) and len(raw) > MAX_VALUE_CHARS
-            value = (None if oversized else '[redacted]' if sensitive(name) else
+            item_sensitive = sensitive(name) or bool(item.get('sensitive'))
+            value = (None if oversized else '[redacted]' if item_sensitive else
                      _redact_parameter_value(raw))
             json.dumps(value, allow_nan=False)
+            extra = {'sensitive': True, 'values': None} if item_sensitive else {}
+            if item_sensitive and 'default' in item and item['default'] is not None:
+                extra['default'] = '[redacted]'
             items[name] = dict(item, value=value, redacted=bool(
-                item.get('redacted') or sensitive(name) or not oversized and value != raw),
+                item.get('redacted') or item_sensitive or not oversized and value != raw),
                 truncated=bool(item.get('truncated') or oversized),
-                unavailable='value' not in item)
+                unavailable='value' not in item, **extra)
         indexed[pid] = items
     per_server = set(IDENTITY_NAMES) | {'group_replication_local_address', 'group_replication_group_seeds',
         'gtid_binlog_state', 'gtid_owned', 'bind_address', 'admin_address',
