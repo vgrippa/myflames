@@ -528,8 +528,9 @@ export function Connections({
   // Create mode of the same sheet: the saved connections ticked when it opens
   // (null: closed). The unsaved "active" row is never a member.
   const [creatingGroup, setCreatingGroup] = useState<string[] | null>(null);
-  // The SSH connections ticked in create mode, and "Delete topology…" from an inspector.
+  // The SSH connections ticked and suggested name in create mode, and "Delete topology…" from an inspector.
   const [creatingSsh, setCreatingSsh] = useState<string[]>([]);
+  const [creatingName, setCreatingName] = useState("");
   const [groupDeleting, setGroupDeleting] = useState(false);
   // Map or List; the Map is the default. The hub (ConnectionsHub) owns the reads and the selection.
   const [view, setViewState] = useState<"map" | "list">(() => { try { return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "map"; } catch { return "map"; } });
@@ -965,11 +966,12 @@ export function Connections({
   // Only saved connections can join a group; the unsaved "active" row cannot.
   const selectedSaved = selectedRows.filter(row => row.profile);
   /** Open the group editor in create mode, with these saved connections ticked. */
-  function openNewGroup(members: string[], sshIds: string[] = []) {
+  function openNewGroup(members: string[], sshIds: string[] = [], name = "") {
     if (deleting || saving) return;
     setEditingGroup(null);
     setGroupDeleting(false);
     setCreatingSsh(sshIds);
+    setCreatingName(name);
     setCreatingGroup(members);
   }
   async function groupSavedHere(result: GroupSaveResult, previousName: string) {
@@ -1406,7 +1408,7 @@ export function Connections({
     openTopology: name => onOpenGroup?.(name),
     editTopology: name => { setGroupDeleting(false); setEditingGroup(name); },
     deleteTopology: name => { setGroupDeleting(true); setEditingGroup(name); },
-    newTopology: (ids, sshIds) => openNewGroup(ids.length || sshIds.length ? ids : activeSavedId, sshIds),
+    newTopology: (ids, sshIds, name) => openNewGroup(ids.length || sshIds.length ? ids : activeSavedId, sshIds, name || ""),
     openFiles: () => onOpenFiles?.(),
     setInspector: setHubInspector,
     chosen: () => { if (editingId !== null && !saving) closeForm(); },
@@ -1465,6 +1467,7 @@ export function Connections({
         <Suspense fallback={<p role="status">Loading the topology editor…</p>}>
           <GroupEditorSheet
             group={null}
+            initialName={creatingName}
             initialMembers={creatingGroup}
             initialSshMembers={creatingSsh}
             profiles={profiles.filter(p => !deletedIds.includes(p.id))}

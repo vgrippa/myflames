@@ -1734,7 +1734,7 @@ class WorkspaceStore:
             return
         # Refuse oversized values instead of truncating: shared prefixes must
         # never turn unrelated servers into an apparent topology match.
-        inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids', 'router_hosts'})
+        inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids', 'router_hosts', 'member_role'})
         clean = {key: identity[key] for key in IDENTITY_FIELDS
                  if isinstance(identity.get(key), str) and 0 < len(identity[key]) <= 128}
         sources = identity.get('source_uuids')
@@ -1745,6 +1745,8 @@ class WorkspaceStore:
         if (isinstance(routers, (list, tuple)) and len(routers) <= 32 and
                 all(isinstance(value, str) and 0 < len(value) <= 255 for value in routers)):
             clean['router_hosts'] = list(dict.fromkeys(routers))
+        if identity.get('member_role') in ('primary', 'secondary'):
+            clean['member_role'] = identity['member_role']
         if not inspected:
             return
         if observation is None:

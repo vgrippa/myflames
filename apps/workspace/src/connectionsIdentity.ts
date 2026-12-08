@@ -16,6 +16,7 @@ export type TopologyIdentity = {
   clusterset_name?: string;
   wsrep_cluster_uuid?: string;
   wsrep_node_uuid?: string;
+  member_role?: string;
   source_uuids?: string[];
   router_hosts?: string[];
   recorded_at?: string;
@@ -52,7 +53,7 @@ export function cleanIdentity(raw: unknown): TopologyIdentity | null {
   const r = raw as Record<string, unknown>;
   const out: TopologyIdentity = {};
   for (const key of ["server_uuid", "gr_group_name", "cluster_kind", "cluster_name", "cluster_id", "clusterset_id",
-    "clusterset_name", "wsrep_cluster_uuid", "wsrep_node_uuid", "recorded_at"] as const) {
+    "clusterset_name", "wsrep_cluster_uuid", "wsrep_node_uuid", "member_role", "recorded_at"] as const) {
     if (text(r[key])) out[key] = text(r[key]);
   }
   if (Array.isArray(r.source_uuids)) out.source_uuids = list(r.source_uuids);
@@ -65,12 +66,14 @@ export function memberCluster(id: TopologyIdentity | null | undefined): ClusterF
   if (!id) return null;
   if (id.clusterset_id) return { kind: "clusterset", field: "clusterset_id", value: id.clusterset_id, name: id.clusterset_name || "" };
   const kind = id.cluster_kind;
-  if ((kind === "galera" || kind === "pxc") && id.wsrep_cluster_uuid) {
-    return { kind, field: "wsrep_cluster_uuid", value: id.wsrep_cluster_uuid, name: id.cluster_name || "" };
+  if (id.wsrep_cluster_uuid && (!kind || kind === "galera" || kind === "pxc")) {
+    return { kind: kind === "pxc" ? "pxc" : "galera", field: "wsrep_cluster_uuid", value: id.wsrep_cluster_uuid, name: id.cluster_name || "" };
   }
-  if (kind === "innodb_cluster" && id.cluster_id) return { kind, field: "cluster_id", value: id.cluster_id, name: id.cluster_name || "" };
-  if ((kind === "group_replication" || kind === "innodb_cluster") && id.gr_group_name) {
-    return { kind, field: "gr_group_name", value: id.gr_group_name, name: id.cluster_name || "" };
+  if (id.cluster_id && (!kind || kind === "innodb_cluster")) {
+    return { kind: "innodb_cluster", field: "cluster_id", value: id.cluster_id, name: id.cluster_name || "" };
+  }
+  if (id.gr_group_name && (!kind || kind === "group_replication" || kind === "innodb_cluster")) {
+    return { kind: kind === "innodb_cluster" ? "innodb_cluster" : "group_replication", field: "gr_group_name", value: id.gr_group_name, name: id.cluster_name || "" };
   }
   return null;
 }
@@ -106,12 +109,15 @@ export function topologyCluster(members: ConnDatabase[]): TopologyCluster | null
 export type MemberRole = { role: string | null; at: string | null };
 
 /** A member's last known role from saved identities (null when none is recorded)
- * and the time of its last recorded read. Group Replication primary and
- * secondary roles are not saved with the identity, so they are never shown. */
+ * and the time of its last recorded read. */
 export function memberRole(db: ConnDatabase, members: ConnDatabase[]): MemberRole {
   const at = db.identity?.recorded_at || null;
   const fact = memberCluster(db.identity);
   if (fact && (fact.kind === "galera" || fact.kind === "pxc")) return { role: "node", at };
+  if (fact && (fact.kind === "innodb_cluster" || fact.kind === "group_replication" || fact.kind === "clusterset")) {
+    const recorded = db.identity?.member_role?.toLowerCase();
+    if (recorded === "primary" || recorded === "secondary") return { role: recorded, at };
+  }
   const source = isSourceOf(db, members);
   const replica = isReplica(db);
   return { role: source && replica ? "source and replica" : source ? "source" : replica ? "replica" : null, at };
@@ -123,6 +129,14 @@ export function lastRead(at: string | null): string | null {
   const when = new Date(at);
   if (Number.isNaN(when.getTime())) return null;
   return `Last read ${when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`;
+}
+
+function hostOnly(raw: string): string {
+  let host = raw.trim();
+  if (host.startsWith("[")) return host.slice(1, host.indexOf("]") > 0 ? host.indexOf("]") : undefined).trim().toLowerCase();
+  const colon = host.lastIndexOf(":");
+  if (colon > 0 && host.indexOf(":") === colon) host = host.slice(0, colon);
+  return host.trim().toLowerCase();
 }
 
 /** The host part of an SSH connection's user@host:port target. */
@@ -140,8 +154,8 @@ export function sshHostOf(ssh: ConnSsh): string {
  * lists a router on the SSH host, otherwise "SSH host"; null in any other topology. */
 export function sshMemberLabel(ssh: ConnSsh, topologyKind: ClusterKind | null, members: ConnDatabase[]): string | null {
   if (topologyKind !== "innodb_cluster" && topologyKind !== "clusterset") return null;
-  const host = sshHostOf(ssh).trim().toLowerCase();
-  const routers = new Set(members.flatMap((m) => m.identity?.router_hosts ?? []).map((h) => h.trim().toLowerCase()));
+  const host = hostOnly(sshHostOf(ssh));
+  const routers = new Set(members.flatMap((m) => m.identity?.router_hosts ?? []).map(hostOnly).filter(Boolean));
   return host && routers.has(host) ? "Router host" : "SSH host";
 }
 
@@ -161,8 +175,10 @@ export function clusterSuggestions(databases: ConnDatabase[], topologies: ConnTo
     if (!fact) continue;
     const key = `${fact.field}\u0000${fact.value}`;
     const g = groups.get(key);
-    if (g) g.ids.push(db.id);
-    else groups.set(key, { fact, ids: [db.id] });
+    if (g) {
+      g.ids.push(db.id);
+      if (!g.fact.name && fact.name) g.fact = fact;
+    } else groups.set(key, { fact, ids: [db.id] });
   }
   const taken = new Set(topologies.map((t) => t.name));
   const out: ClusterSuggestion[] = [];

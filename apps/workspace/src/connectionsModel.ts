@@ -108,6 +108,7 @@ export type ConnFilterState = {
 export type ConnLookup = {
   databases: Map<string, ConnDatabase>;
   ssh: Map<string, ConnSsh>;
+  topologies?: Map<string, ConnTopology>;
 };
 
 /** Props of every presentational Connections view. */
@@ -133,6 +134,8 @@ export type ConnViewProps = ConnectionsData & {
   busy?: boolean;
   /** Saved database connections of one cluster that are not in one topology together. */
   suggestions?: ClusterSuggestion[];
+  /** Open the topology editor pre-filled with a cluster's saved database connections. */
+  onCreateTopologyFrom?: (suggestion: ClusterSuggestion) => void;
 };
 
 export function sameRef(a: ConnRef | null, b: ConnRef | null): boolean {

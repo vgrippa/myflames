@@ -79,11 +79,11 @@ try {
   assert.deepEqual(await kinds("topology"), ["Prod"], "a topology with a shown member stays");
   assert.deepEqual(
     await page.$eval(".connections .cmap [data-ckey='topology:Prod']", (e) => [
-      e.querySelector(".cluster-meta")?.textContent.trim(),
+      [...e.querySelectorAll(".cluster-meta")].map((m) => m.textContent.trim()),
       e.getAttribute("aria-label"),
     ]),
-    ["2 database · 1 SSH", "Topology Prod, 2 database connections, 1 SSH connection"],
-    "Z7: topology card keeps real member counts when search hides its database connections",
+    [["2 database · 1 SSH", "Kind not read yet"], "Topology Prod, Kind not read yet, 2 database connections, 1 SSH connection"],
+    "Z7: topology card keeps real member counts and cluster kind when search hides its database connections",
   );
   assert.equal((await kinds("server")).length, 1, "a server connection shows when its SSH connection matches");
   // N1: the server card shows through its SSH side only and still names both sides.
@@ -287,7 +287,177 @@ try {
   assert.equal(calls.groupSave[0].profile_ids.length, 2, "a topology still sends its database connections");
 
   assert.deepEqual(h.errors, []);
-  console.log("Connections hub browser checks passed.");
+  console.log("Connections hub base checks passed.");
 } finally {
   await h.close();
+}
+
+// 9. Cluster identities, last known roles, Galera node SSH links, InnoDB Cluster
+// Router host labels, and "Create topology from this cluster" (Map hint + inspector).
+const clusterSeed = `from myflames.workspace_store import WorkspaceStore
+import json, sys
+s = WorkspaceStore(sys.argv[1]); ids = {}
+def add(key, name, host, group, identity=None):
+    p = s.save('profile', dict(name=name, host=host, port=3306, user='dba', database='shop', ssl_mode='REQUIRED', type='production', read_only=False, group=group))
+    if identity:
+        s.record_topology_identity(p['id'], identity)
+    ids[key] = p['id']
+
+add('g1', 'Galera 1', 'g1.example', 'ShopGalera', {
+    'server_uuid': 'u-g1', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-shop', 'cluster_name': 'shop'})
+add('g2', 'Galera 2', 'g2.example', 'ShopGalera', {
+    'server_uuid': 'u-g2', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-shop', 'cluster_name': 'shop'})
+add('ic1', 'IC Primary', 'ic1.example', 'ProdIC', {
+    'server_uuid': 'u-ic1', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': 'gr-prod',
+    'cluster_name': 'prod', 'member_role': 'primary', 'router_hosts': ['router1.example']})
+add('ic2', 'IC Secondary', 'ic2.example', 'ProdIC', {
+    'server_uuid': 'u-ic2', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': 'gr-prod',
+    'cluster_name': 'prod', 'member_role': 'secondary'})
+add('m1', 'Mix 1', 'm1.example', 'Mixed', {
+    'server_uuid': 'u-m1', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-mix', 'cluster_name': 'mix'})
+add('m2', 'Mix 2', 'm2.example', 'Mixed', None)
+add('r1', 'Repl Source', 'r1.example', 'Repl', {'server_uuid': 'u-src'})
+add('r2', 'Repl Replica', 'r2.example', 'Repl', {'server_uuid': 'u-rep', 'source_uuids': ['u-src']})
+add('u1', 'Billing 1', 'b1.example', '', {
+    'server_uuid': 'u-b1', 'cluster_kind': 'pxc', 'wsrep_cluster_uuid': 'wsrep-billing', 'cluster_name': 'billing'})
+add('u2', 'Billing 2', 'b2.example', '', {
+    'server_uuid': 'u-b2', 'cluster_kind': 'pxc', 'wsrep_cluster_uuid': 'wsrep-billing', 'cluster_name': 'billing'})
+print(json.dumps(ids))`;
+
+const clusterSsh = [
+  { id: "ssh-g1", name: "Galera Host 1", host: "g1.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-01T00:00:00Z", group: "ShopGalera" },
+  { id: "ssh-g2", name: "Galera Host 2", host: "g2.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-01T00:00:00Z", group: "ShopGalera" },
+  { id: "ssh-rtr", name: "Router Box", host: "router1.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-01T00:00:00Z", group: "ProdIC" },
+  { id: "ssh-ops", name: "Ops Box", host: "ops.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-01T00:00:00Z", group: "ProdIC" },
+];
+let cIds = {};
+const clusterExtra = {
+  "/api/ssh/connections/list": () => ({ status: 200, body: { connections: clusterSsh, known_hosts_file: "" } }),
+  "/api/remote/access/list": () => ({
+    status: 200,
+    body: {
+      // g2 has a Remote management link whose Galera node access is stale;
+      // g1 has only Galera node SSH settings (no Remote management link).
+      links: cIds.g2 ? [{ profile_id: cIds.g2, ssh_connection_id: "ssh-g2", unit: "mariadb.service", state: "linked" }] : [],
+      galera_nodes: cIds.g1 ? [
+        { profile_id: cIds.g1, ssh_connection_id: "ssh-g1", state: "linked" },
+        { profile_id: cIds.g2, ssh_connection_id: "ssh-g2", state: "stale" },
+      ] : [],
+    },
+  }),
+};
+
+const h2 = await open("/api/unused-connections-hub-clusters", "connections-hub-clusters", clusterExtra, { seed: clusterSeed, connectionsView: null });
+try {
+  const { page } = h2;
+  cIds = h2.seeded;
+  await page.reload({ waitUntil: "networkidle0" });
+  const pick2 = async (label) => {
+    const value = await page.$$eval(".connections-filter select option", (os, l) => os.find((o) => o.textContent.startsWith(l + " ("))?.value, label);
+    assert.ok(value, `scope option ${label}`);
+    await page.select(".connections-filter select", value);
+  };
+  await page.waitForSelector(".connections .cmap [data-ckey]");
+
+  // 9a. InnoDB Cluster: topology kind/name, primary/secondary + Last read, Router host vs SSH host.
+  await pick2("ProdIC");
+  await page.waitForSelector(".connections .cmap [data-ckey='topology:ProdIC']");
+  const icCardText = await page.$eval(".connections .cmap [data-ckey='topology:ProdIC']", (e) => e.textContent);
+  assert.ok(icCardText.includes("InnoDB Cluster · prod"), `ProdIC card should show kind and name: ${icCardText}`);
+  const ic1Meta = await page.$$eval(`.connections .cmap [data-ckey='database:${cIds.ic1}'] .cluster-meta`, (els) => els.map((e) => e.textContent.trim()));
+  assert.ok(ic1Meta.some((m) => /^primary · Last read /.test(m)), `IC primary card meta: ${JSON.stringify(ic1Meta)}`);
+  const ic2Meta = await page.$$eval(`.connections .cmap [data-ckey='database:${cIds.ic2}'] .cluster-meta`, (els) => els.map((e) => e.textContent.trim()));
+  assert.ok(ic2Meta.some((m) => /^secondary · Last read /.test(m)), `IC secondary card meta: ${JSON.stringify(ic2Meta)}`);
+  assert.equal(await page.$eval(".connections .cmap [data-ckey='ssh:ssh-rtr'] .cluster-role", (e) => e.textContent.trim()), "Router host");
+  assert.equal(await page.$eval(".connections .cmap [data-ckey='ssh:ssh-ops'] .cluster-role", (e) => e.textContent.trim()), "SSH host");
+  // Topology inspector shows kind, member roles, and Router host vs SSH host.
+  await page.locator(".connections .cmap [data-ckey='topology:ProdIC']").click();
+  await page.waitForSelector('[data-testid="conn-inspector-topology-kind"]');
+  assert.equal(await page.$eval('[data-testid="conn-inspector-topology-kind"]', (e) => e.textContent.trim()), "InnoDB Cluster · prod");
+  const icInspectorText = await page.$eval(".connections-inspector", (e) => e.textContent);
+  assert.ok(icInspectorText.includes("Router host") && icInspectorText.includes("SSH host"), `Topology inspector SSH labels: ${icInspectorText}`);
+  assert.ok(icInspectorText.includes("primary") && icInspectorText.includes("secondary"), `Topology inspector roles: ${icInspectorText}`);
+  // SSH inspector shows Role in topology.
+  await page.locator(".connections .cmap [data-ckey='ssh:ssh-rtr']").click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.trim() === "Router Box");
+  assert.equal(await page.$eval('[data-testid="conn-inspector-ssh-role"]', (e) => e.textContent.trim()), "Router host");
+  await page.locator(".connections .cmap [data-ckey='ssh:ssh-ops']").click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.trim() === "Ops Box");
+  assert.equal(await page.$eval('[data-testid="conn-inspector-ssh-role"]', (e) => e.textContent.trim()), "SSH host");
+
+  // 9b. Galera topology: kind/name, node role, Galera node SSH server connections & mismatch note.
+  await pick2("ShopGalera");
+  await page.waitForSelector(".connections .cmap [data-ckey='topology:ShopGalera']");
+  assert.ok((await page.$eval(".connections .cmap [data-ckey='topology:ShopGalera']", (e) => e.textContent)).includes("Galera · shop"));
+  const g1Meta = await page.$$eval(`.connections .cmap [data-ckey='database:${cIds.g1}'] .cluster-meta`, (els) => els.map((e) => e.textContent.trim()));
+  assert.ok(g1Meta.some((m) => /^node · Last read /.test(m)), `Galera node card meta: ${JSON.stringify(g1Meta)}`);
+  // Galera-only node SSH appears as a server connection card; inspector says which applies + fix button.
+  await page.waitForSelector(`.connections .cmap [data-ckey='server:${cIds.g1}']`);
+  assert.ok((await page.$eval(`.connections .cmap [data-ckey='server:${cIds.g1}']`, (e) => e.textContent)).includes("Galera node SSH"));
+  await page.locator(`.connections .cmap [data-ckey='server:${cIds.g1}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 1"));
+  assert.match(await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent), /Galera node SSH settings.*no Remote management link/);
+  assert.ok(await page.$('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-link"]'), "Galera-only server offers link fix button");
+  // Stale Galera node access vs linked Remote management shows warning + link to open topology.
+  await page.locator(`.connections .cmap [data-ckey='server:${cIds.g2}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 2"));
+  assert.match(await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent), /Cluster node operations do not use them; Remote management uses Galera Host 2/);
+  assert.ok(await page.$('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-cluster"]'), "Stale Galera node access offers open-topology fix link");
+
+  // 9c. Disagreeing / unread members show "Kind not read yet".
+  await pick2("Mixed");
+  await page.waitForSelector(".connections .cmap [data-ckey='topology:Mixed']");
+  assert.ok((await page.$eval(".connections .cmap [data-ckey='topology:Mixed']", (e) => e.textContent)).includes("Kind not read yet"));
+
+  // 9d. Replication topology shows Replication and source / replica roles.
+  await pick2("Repl");
+  await page.waitForSelector(".connections .cmap [data-ckey='topology:Repl']");
+  assert.ok((await page.$eval(".connections .cmap [data-ckey='topology:Repl']", (e) => e.textContent)).includes("Replication"));
+  const r1Meta = await page.$$eval(`.connections .cmap [data-ckey='database:${cIds.r1}'] .cluster-meta`, (els) => els.map((e) => e.textContent.trim()));
+  const r2Meta = await page.$$eval(`.connections .cmap [data-ckey='database:${cIds.r2}'] .cluster-meta`, (els) => els.map((e) => e.textContent.trim()));
+  assert.ok(r1Meta.some((m) => /^source · Last read /.test(m)), `Source meta: ${JSON.stringify(r1Meta)}`);
+  assert.ok(r2Meta.some((m) => /^replica · Last read /.test(m)), `Replica meta: ${JSON.stringify(r2Meta)}`);
+  await page.locator(`.connections .cmap [data-ckey='database:${cIds.r2}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.trim() === "Repl Replica");
+  assert.equal(await page.$eval('[data-testid="conn-inspector-cluster"]', (e) => e.textContent.trim()), "Replication");
+  assert.equal(await page.$eval('[data-testid="conn-inspector-role"]', (e) => e.textContent.trim()), "replica");
+
+  // 9e. Cluster suggestion hint on Map and action in Inspector open topology editor pre-filled.
+  await pick2("Not in a topology");
+  await page.waitForSelector('[data-testid="cmap-cluster-suggestion"]');
+  const sugText = await page.$eval('[data-testid="cmap-cluster-suggestion"]', (e) => e.textContent);
+  assert.ok(sugText.includes("Billing 1") && sugText.includes("Billing 2") && sugText.includes("Percona XtraDB Cluster (billing)"), `Map suggestion text: ${sugText}`);
+  await page.locator('[data-testid="cmap-cluster-suggestion"] [data-action="create-topology-from-cluster"]').click();
+  await page.waitForSelector("dialog.group-editor-sheet[open]");
+  assert.equal(await page.$eval('dialog.group-editor-sheet input[aria-label="Topology name"]', (e) => e.value), "billing");
+  const preTicked = await page.$$eval("dialog.group-editor-sheet .group-editor-item", (els) =>
+    els.filter((li) => li.querySelector("input[type=checkbox]").checked).map((li) => li.dataset.profileId).sort());
+  assert.deepEqual(preTicked, [cIds.u1, cIds.u2].sort(), "Map hint pre-fills both cluster connections");
+  await page.locator("dialog.group-editor-sheet button ::-p-text(Cancel)").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet[open]"));
+
+  // Same action from the database inspector opens the editor pre-filled too.
+  await page.locator(`.connections .cmap [data-ckey='database:${cIds.u1}']`).click();
+  await page.waitForSelector('[data-testid="conn-inspector-suggestion"]');
+  await page.locator('.connections-inspector [data-action="create-topology-from-cluster"]').click();
+  await page.waitForSelector("dialog.group-editor-sheet[open]");
+  assert.equal(await page.$eval('dialog.group-editor-sheet input[aria-label="Topology name"]', (e) => e.value), "billing");
+  const preTicked2 = await page.$$eval("dialog.group-editor-sheet .group-editor-item", (els) =>
+    els.filter((li) => li.querySelector("input[type=checkbox]").checked).map((li) => li.dataset.profileId).sort());
+  assert.deepEqual(preTicked2, [cIds.u1, cIds.u2].sort(), "Inspector action pre-fills both cluster connections");
+  await page.locator("dialog.group-editor-sheet button ::-p-text(Cancel)").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet[open]"));
+
+  // 9f. List view SSH table shows Router host and SSH host pills for ProdIC.
+  await page.locator('.connections-view-switch button[data-value="list"]').click();
+  await page.waitForSelector('[aria-label="SSH connections table"]');
+  const rtrRowText = await page.$eval('[aria-label="SSH connections table"] [data-row-key="ssh-rtr"]', (e) => e.textContent);
+  const opsRowText = await page.$eval('[aria-label="SSH connections table"] [data-row-key="ssh-ops"]', (e) => e.textContent);
+  assert.ok(rtrRowText.includes("Router host"), `List SSH router row: ${rtrRowText}`);
+  assert.ok(opsRowText.includes("SSH host"), `List SSH non-router row: ${opsRowText}`);
+
+  assert.deepEqual(h2.errors, []);
+  console.log("Connections hub browser checks passed.");
+} finally {
+  await h2.close();
 }

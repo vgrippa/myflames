@@ -241,6 +241,44 @@
   padding: 0;
 }
 
+.cmap-suggestions {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cmap-suggestion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-secondary);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.cmap-suggestion > svg {
+  flex: none;
+  color: var(--ink-muted);
+}
+
+.cmap-suggestion-text {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.cmap-suggestion .button {
+  flex: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cmap-line { transition: none; }
 }

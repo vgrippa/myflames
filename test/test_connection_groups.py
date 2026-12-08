@@ -898,6 +898,35 @@ class TestReviewRegressions(GroupCase):
         self.store.record_topology_identity('current', {'router_hosts': ['r%d' % i for i in range(33)]})
         self.assertNotIn('router_hosts', self.store._profile('current')['topology_identity'])
 
+    def test_gr_and_innodb_cluster_reads_record_local_member_role(self):
+        current = self.save('current')
+        clustered = CF.report('ic-8.4-healthy')
+        stored = self.finish(current, clustered)
+        self.assertEqual(stored['member_role'], 'secondary')
+        # A later read where the local member is PRIMARY updates the role.
+        promoted = copy.deepcopy(clustered)
+        for member in promoted['members']:
+            if member.get('local'):
+                member['role'] = 'PRIMARY'
+        stored = self.finish(current, promoted)
+        self.assertEqual(stored['member_role'], 'primary')
+        # Non-cluster reads (Replication) leave the recorded role alone.
+        replication = {'schema_version': 'replication-1.0', 'channels': []}
+        stored = self.finish(current, replication, {'server_uuid': stored['server_uuid']})
+        self.assertEqual(stored['member_role'], 'primary')
+        # A standalone Cluster read clears member_role.
+        standalone = CF.report('mysql-8.4-standalone')
+        standalone['server']['server_uuid'] = stored['server_uuid']
+        stored = self.finish(current, standalone)
+        self.assertNotIn('member_role', stored)
+        # A read replica does not record a GR primary/secondary role.
+        rr = copy.deepcopy(promoted)
+        rr['metadata'] = dict(rr.get('metadata') or {}, local_copy='read_replica')
+        self.assertIsNone(cg.identity_from_report(rr).get('member_role'))
+        # Arbitrary or unknown role values are refused.
+        self.store.record_topology_identity('current', {'member_role': 'leader'})
+        self.assertNotIn('member_role', self.store._profile('current')['topology_identity'])
+
     def test_each_identity_view_preserves_uninspected_fields(self):
         current = self.save('current')
         clustered = CF.report('ic-8.4-healthy')

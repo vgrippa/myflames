@@ -2755,7 +2755,7 @@ Saved connections and their saved passwords are managed in the Connections UI
   (`connection_groups.IDENTITY_FIELDS`: `server_uuid`, `gr_group_name`,
   `cluster_kind`, `cluster_name`, `cluster_id`, `clusterset_id`,
   `clusterset_name`, `wsrep_cluster_uuid`, `wsrep_node_uuid`, plus
-  `source_uuids` and `recorded_at`), neither secret. `group` is returned by `/api/profiles/list|save`
+  `source_uuids`, `router_hosts`, `member_role` and `recorded_at`), neither secret. `group` is returned by `/api/profiles/list|save`
   (`_present` defaults it to `""`) and accepted by
   `/api/profiles/save` (`value.group`; omitting `group` on an update preserves
   the stored value, and `forget_password` keeps both `group` and
@@ -2779,12 +2779,17 @@ Saved connections and their saved passwords are managed in the Connections UI
   `server_uuid` and `source_uuids`, never a Group Replication group name (only
   the Cluster read is authoritative for `CLUSTER_IDENTITY_FIELDS`).
   `record_topology_identity` replaces or clears only the fields the view
-  inspected (`set(identity) & (set(IDENTITY_FIELDS) | {"source_uuids"})`),
+  inspected (`set(identity) & (set(IDENTITY_FIELDS) | {"source_uuids", "router_hosts", "member_role"})`),
   leaving fields owned by the other view intact unless a previously recorded `server_uuid` changed on
   the same endpoint (which drops the previous identity first); string values
-  over 128 characters and `source_uuids` lists with more than 32 entries (or an
-  entry over 128 characters) are refused (clearing that inspected field), never
-  truncated, and an identity write error never fails the status read.
+  over 128 characters, `source_uuids` lists with more than 32 entries (or an
+  entry over 128 characters), `router_hosts` lists with more than 32 entries
+  (or an entry over 255 characters), and `member_role` values outside
+  `("primary", "secondary")` are refused (clearing that inspected field), never
+  truncated, and an identity write error never fails the status read. InnoDB
+  Cluster reads record `router_hosts` from `v2_routers.address`, and Group
+  Replication / InnoDB Cluster reads (excluding read replicas) record the local
+  member's `member_role` (`"primary"` or `"secondary"`).
   Existing consenting topology probes run standard database queries inside
   `dbops.TargetEvidenceConnection`, reading the identity variables,
   `server_uuid` and `wsrep_gcomm_uuid` in one bound session and recording
@@ -11777,8 +11782,9 @@ Database diagram (`SchemaDiagram.tsx`, `schema-diagram.css`): choosing a databas
 #### Connections area: Map and List
 
 Contract for the Home > Connections pane (`Connections.tsx`,
-`connectionsModel.ts`, `connectionsFilter.ts`, `ConnectionsMap.tsx`,
-`ConnectionsSections.tsx`, `ConnectionsInspector.tsx`, `ServerLinkSheet.tsx`):
+`connectionsModel.ts`, `connectionsFilter.ts`, `connectionsIdentity.ts`,
+`ConnectionsMap.tsx`, `ConnectionsSections.tsx`, `ConnectionsInspector.tsx`,
+`ServerLinkSheet.tsx`):
 
 - **No session opens**: nothing in the Connections area opens a database or SSH
   session to draw or list anything. `Connections.tsx` builds `ConnectionsData`
@@ -11801,14 +11807,24 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     `ssh_connections.get()` leaves `group` out of the transport record (open
     file transfers and host reads are not interrupted).
   - **Server connection** (`ConnServer`: `{profile_id, ssh_connection_id, unit,
-    state}` with `LinkState` `"linked" | "stale" | "missing"`): a database
-    connection whose Remote management links an SSH connection on the same
-    host (`remote/access/*`, `RemoteSettings.tsx`). Not a new stored object: it
-    is that link. At most one per database connection; one SSH connection may
-    serve several database connections (several `mysqld` instances on one host).
-    In `POST /api/remote/access/list`, a link that is both stale and missing
-    reads `"stale"`; deleting an SSH connection clears its links (phase 1), so
-    `"missing"` only appears for older records.
+    state, source?, galera?}` with `LinkState` `"linked" | "stale" | "missing"`):
+    a database connection whose Remote management links an SSH connection on the
+    same host (`remote/access/*`, `RemoteSettings.tsx`), or whose Cluster place
+    Galera node SSH settings (`galera_node` record, returned alongside `links`
+    as `galera_nodes` by `POST /api/remote/access/list` via
+    `WorkspaceStore.galera_node_links()`, without changing storage or sync
+    rules) record an SSH connection with no Remote management link
+    (`source: "galera"`). Not a new stored object: it is that link. At most one
+    per database connection; one SSH connection may serve several database
+    connections (several `mysqld` instances on one host). In
+    `POST /api/remote/access/list`, a link that is both stale and missing reads
+    `"stale"`; deleting an SSH connection clears its links (phase 1), so
+    `"missing"` only appears for older records. When a node's Galera node SSH
+    settings and Remote management link differ (Galera-only link, stale Galera
+    node binding after a topology or address change, different SSH IDs, or stale
+    Remote management link), `ServerInspector` explains which one applies and
+    provides a direct link to fix it (`Link SSH connection again…` or
+    `Open <topology>…`).
   - **Topology** (`ConnTopology`: `{name, type, read_only, profile_ids,
     ssh_ids}`): a named set of members (formerly "group connection"), with
     `type` the strictest member type and `read_only` true only when every
@@ -11961,6 +11977,35 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     (`onEditTopology`), `Delete topology…` (`onDeleteTopology`).
   - Double click (or Enter on a list row) uses a database or server connection,
     opens a topology, or edits an SSH connection.
+- **Cluster identity, roles, Router host labels and topology suggestions
+  (`connectionsIdentity.ts`)**: derived strictly from saved `topology_identity`
+  metadata on profiles (never guessed from connection names or ports, and never
+  opening a session).
+  - **Cluster kind and name**: topology cards and `TopologyInspector` show the
+    cluster kind and recorded name when every database member's saved identity
+    agrees (`Galera`, `Percona XtraDB Cluster`, `InnoDB Cluster`, `Group
+    Replication`, `InnoDB ClusterSet`, or `Replication` when every member is a
+    recorded source or replica of another member). When members disagree or
+    nothing has been recorded, they display `"Kind not read yet"`.
+  - **Member roles and read time**: database member cards and the inspector show
+    the member's last known role (`primary`, `secondary`, `source`, `replica`,
+    `source and replica`, or `node` for Galera/PXC) together with
+    `"Last read <time>"` when `recorded_at` is present.
+  - **InnoDB Cluster Router host labels**: in an `InnoDB Cluster` or
+    `InnoDB ClusterSet` topology, an SSH member whose host matches any member's
+    saved `router_hosts` (case-insensitive, port/brackets stripped) is labelled
+    `"Router host"`; other SSH members of that topology are labelled
+    `"SSH host"` (on Map cards, in the List SSH table, and in the Topology and
+    SSH inspectors).
+  - **Create topology from this cluster**: when two or more saved database
+    connections share `wsrep_cluster_uuid`, `gr_group_name`, `cluster_id` or
+    `clusterset_id` but are not all in one topology together, the Map shows a
+    suggestion hint (`.cmap-suggestions`, marked `data-cobs` so link lines route
+    around it) and the inspector shows a **Same cluster** section, each with a
+    **Create topology from this cluster** button that opens `GroupEditorSheet`
+    pre-filled with those members and the cluster's suggested name
+    (`initialName`). Tests: `connections-filter.mjs`, `connections-hub.mjs`,
+    `test/test_connection_groups.py`, `test/test_connections_area.py`.
 - **Lazy loading and entry-chunk boundary**: `ConnectionsHub`, `ConnectionsMap`,
   `ServerConnectionsSection`, `SshConnectionsSection` and `ConnectionsInspector`
   keep the four-area UI out of the entry chunk; the views and inspector are

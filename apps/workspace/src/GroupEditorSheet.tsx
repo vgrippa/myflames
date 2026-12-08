@@ -19,6 +19,7 @@ import "./group-connections.css";
 
 export function GroupEditorSheet({
   group,
+  initialName,
   initialMembers,
   initialSshMembers,
   startDeleting = false,
@@ -29,6 +30,8 @@ export function GroupEditorSheet({
 }: {
   /** The group's current name, or null to create a group. */
   group: string | null;
+  /** Create mode: the suggested name pre-filled when the sheet opens. */
+  initialName?: string;
   /** Create mode: the saved connections ticked when the sheet opens. */
   initialMembers?: string[];
   /** Create mode: the SSH connections ticked when the sheet opens. */
@@ -44,7 +47,7 @@ export function GroupEditorSheet({
   onClose: () => void;
 }) {
   const creating = group === null;
-  const [name, setName] = useState(group || "");
+  const [name, setName] = useState(group ?? initialName ?? "");
   const [members, setMembers] = useState<Set<string>>(() =>
     new Set(group === null
       ? (initialMembers || []).filter((id) => profiles.some((p) => p.id === id))

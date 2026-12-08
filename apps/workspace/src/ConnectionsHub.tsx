@@ -357,6 +357,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     busy,
     // A hint on the Map for each cluster that has a connection in the scope.
     suggestions: suggestions.filter((s) => s.profile_ids.some((id) => inScope.databases.some((d) => d.id === id))),
+    onCreateTopologyFrom: actions.onCreateTopologyFrom,
   };
 
   // ---- The inspector slot of the pane --------------------------------------
