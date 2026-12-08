@@ -1205,6 +1205,8 @@ class WorkspaceStore:
         key = str(key or uuid.uuid4().hex)
         if len(key) > 200:
             raise ValueError('Invalid record ID.')
+        if kind == 'ssh_connection':
+            return self._write_ssh_connection(value, key)
         updated = _now()
         with closing(self._connect()) as conn, conn:
             existing = conn.execute('SELECT kind FROM records WHERE id=?', (key,)).fetchone()
@@ -1214,6 +1216,79 @@ class WorkspaceStore:
             if kind == 'investigation':
                 _save_investigation_summary(conn, key, updated, value)
         return _present(kind, dict(id=key, updated_at=updated, **value))
+
+    def _write_ssh_connection(self, value, key):
+        """Write an SSH connection's own fields and keep its stored topology.
+
+        The read and the write share one write transaction, so saving an SSH
+        connection never undoes a topology change committed in between.
+        """
+        value = {field: item for field, item in value.items() if field != 'group'}
+        conn = self._transaction()
+        try:
+            kind, existing = self._record(conn, key)
+            if kind not in (None, 'ssh_connection'):
+                raise ValueError('Record type does not match.')
+            group = existing.get('group') if isinstance(existing, dict) else None
+            if isinstance(group, str) and group:
+                value['group'] = group
+            updated = _now()
+            conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
+                         (key, 'ssh_connection', updated, json.dumps(value, allow_nan=False)))
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return _present('ssh_connection', dict(id=key, updated_at=updated, **value))
+
+    @staticmethod
+    def _ssh_members(conn):
+        """(id, payload) of every SSH connection in a topology, inside the caller's transaction."""
+        rows = []
+        for key, payload in conn.execute("SELECT id, payload FROM records WHERE kind='ssh_connection'").fetchall():
+            try:
+                value = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(value, dict) and isinstance(value.get('group'), str) and value['group']:
+                rows.append((key, value))
+        return rows
+
+    @staticmethod
+    def _write_ssh_group(conn, key, value, group):
+        """Set or clear an SSH connection's topology. Its save time stays: open
+        file transfers key their session on it, and membership is not a
+        connection setting."""
+        if group:
+            value['group'] = group
+        else:
+            value.pop('group', None)
+        conn.execute("UPDATE records SET payload=? WHERE id=? AND kind='ssh_connection'",
+                     (json.dumps(value, allow_nan=False), key))
+
+    def _release_lone_ssh_members(self, conn):
+        """A topology needs a database connection: once the last one leaves,
+        its SSH connections leave too, in the caller's transaction."""
+        members = self._ssh_members(conn)
+        if not members:
+            return []
+        names = set()
+        for (payload,) in conn.execute("SELECT payload FROM records WHERE kind='profile'").fetchall():
+            try:
+                value = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(value, dict) and isinstance(value.get('group'), str) and value['group']:
+                names.add(value['group'])
+        released = []
+        for key, value in members:
+            if value['group'] not in names:
+                self._write_ssh_group(conn, key, value, '')
+                released.append(key)
+        return released
 
     def _save_profile(self, payload, key, password, remember):
         from . import secret_store
@@ -1309,6 +1384,7 @@ class WorkspaceStore:
                 updated = _now()
                 conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
                              (key, 'profile', updated, json.dumps(value, allow_nan=False)))
+                self._release_lone_ssh_members(conn)
                 conn.execute('COMMIT')
             except BaseException:
                 if conn.in_transaction:
@@ -1393,6 +1469,7 @@ class WorkspaceStore:
                 if node_key is not None:
                     self._remove_galera_node(conn, node_key)
                     self._remove_remote_access(conn, _remote_key(key))
+                self._release_lone_ssh_members(conn)
             else:
                 value = {field: existing[field] for field in PROFILE_FIELDS if field in existing}
                 value.update(_safety_fields(existing, existing))
@@ -1454,6 +1531,7 @@ class WorkspaceStore:
                     value.pop('group_generation', None)
                 conn.execute('UPDATE records SET updated=?, payload=? WHERE id=?',
                              (_now(), json.dumps(value, allow_nan=False), key))
+            self._release_lone_ssh_members(conn)
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1463,9 +1541,15 @@ class WorkspaceStore:
             conn.close()
         return {'updated': ids, 'group': group}
 
-    def save_connection_group(self, name, profile_ids, previous_name=None):
-        """Create or edit a topology (rename, add and remove members) in one write transaction."""
-        from .connection_groups import GROUP_MAX_MEMBERS, list_groups, validate_group
+    def save_connection_group(self, name, profile_ids, previous_name=None, ssh_ids=None):
+        """Create or edit a topology (rename, add and remove members) in one write transaction.
+
+        *ssh_ids* None keeps SSH membership (a rename moves it to the new name);
+        a list makes exactly those SSH connections the SSH members. Profiles and
+        SSH connections change together or not at all.
+        """
+        from .connection_groups import GROUP_MAX_MEMBERS, GROUP_MAX_SSH_MEMBERS, list_groups, validate_group
+        from .ssh_connections import identifier, public_list
         name = validate_group(name)
         if not name:
             raise ValueError('Enter a topology name.')
@@ -1479,8 +1563,23 @@ class WorkspaceStore:
             raise ValueError('A topology can have at most %d saved connections (1 to %d).'
                              % (GROUP_MAX_MEMBERS, GROUP_MAX_MEMBERS))
         id_set = set(ids)
+        if ssh_ids is not None:
+            if not isinstance(ssh_ids, list):
+                raise ValueError('Send ssh_ids as a list of saved SSH connection IDs.')
+            if len(ssh_ids) > GROUP_MAX_SSH_MEMBERS:
+                raise ValueError('A topology can have at most %d SSH connections.' % GROUP_MAX_SSH_MEMBERS)
+            for key in ssh_ids:
+                identifier(key)
+            if len(set(ssh_ids)) != len(ssh_ids):
+                raise ValueError('Each SSH connection can be listed once in a topology.')
         conn = self._transaction()
         try:
+            ssh_targets = []
+            for key in ssh_ids or ():
+                kind, value = self._record(conn, key)
+                if kind != 'ssh_connection' or not isinstance(value, dict):
+                    raise ValueError('Unknown SSH connection ID: %s' % key)
+                ssh_targets.append((key, value))
             target_rows = []
             for key in ids:
                 kind, value = self._record(conn, key)
@@ -1530,6 +1629,19 @@ class WorkspaceStore:
                     conn.execute('UPDATE records SET updated=?, payload=? WHERE id=?',
                                  (now, json.dumps(value, allow_nan=False), key))
                     updated_ids.append(key)
+            if ssh_ids is not None:
+                listed = set(ssh_ids)
+                for key, value in ssh_targets:
+                    if value.get('group') != name:
+                        self._write_ssh_group(conn, key, value, name)
+                for key, value in self._ssh_members(conn):
+                    if key not in listed and value['group'] in clear_groups:
+                        self._write_ssh_group(conn, key, value, '')
+            elif previous_name is not None and previous_name != name:
+                for key, value in self._ssh_members(conn):
+                    if value['group'] == previous_name:
+                        self._write_ssh_group(conn, key, value, name)
+            self._release_lone_ssh_members(conn)
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1539,11 +1651,14 @@ class WorkspaceStore:
             conn.close()
         profiles = self.list('profile')
         return {'group': name, 'name': name, 'profile_ids': ids, 'updated': updated_ids,
-                'groups': list_groups(profiles, {name: ids}), 'profiles': profiles}
+                'groups': list_groups(profiles, {name: ids}), 'profiles': profiles,
+                'ssh_connections': public_list(self)}
 
     def delete_connection_group(self, name):
-        """Clear a topology on its members while keeping every saved connection and password."""
+        """Clear a topology on its members (database and SSH connections) in one
+        write transaction, keeping every saved connection and password."""
         from .connection_groups import list_groups, validate_group
+        from .ssh_connections import public_list
         name = validate_group(name)
         if not name:
             raise ValueError('Enter a topology name.')
@@ -1563,6 +1678,9 @@ class WorkspaceStore:
                         conn.execute('UPDATE records SET updated=?, payload=? WHERE id=?',
                                      (now, json.dumps(value, allow_nan=False), key))
                         cleared_ids.append(key)
+                for key, value in self._ssh_members(conn):
+                    if value['group'] == name:
+                        self._write_ssh_group(conn, key, value, '')
                 conn.execute('COMMIT')
             except BaseException:
                 if conn.in_transaction:
@@ -1572,7 +1690,7 @@ class WorkspaceStore:
                 conn.close()
         profiles = self.list('profile')
         return {'deleted': True, 'group': name, 'name': name, 'updated': cleared_ids,
-                'groups': list_groups(profiles), 'profiles': profiles}
+                'groups': list_groups(profiles), 'profiles': profiles, 'ssh_connections': public_list(self)}
 
     def _topology_clock(self, conn):
         row = conn.execute('SELECT value FROM settings WHERE key=?', (_TOPOLOGY_CLOCK_SETTING,)).fetchone()
@@ -1786,6 +1904,45 @@ class WorkspaceStore:
             if value is None or kind != 'profile':
                 return None
             return value if value['bound'] == {'endpoint_fingerprint': _endpoint_fingerprint(profile)} else None
+
+    def remote_access_links(self):
+        """Every Remote management link to an SSH connection, by profile ID.
+
+        Saved metadata only: no secret, host key or server read. ``state`` is
+        ``stale`` when the profile's endpoint changed after the link was saved
+        (base_report's invalid_link), else ``missing`` when the SSH connection
+        no longer exists, else ``linked``.
+        """
+        if not self.path.exists():
+            return []
+        links = []
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN')
+            ssh_ids = {row[0] for row in conn.execute("SELECT id FROM records WHERE kind='ssh_connection'")}
+            for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?',
+                                             (REMOTE_ACCESS_KIND,)).fetchall():
+                try:
+                    value = json.loads(payload)
+                    profile_id = value['profile_id']
+                    if key != _remote_key(profile_id):
+                        continue
+                    value = _remote_value(profile_id, value, stored=True)
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+                if value['ssh_connection_id'] is None:
+                    continue
+                kind, profile = self._record(conn, profile_id)
+                if kind != 'profile' or not isinstance(profile, dict):
+                    continue
+                if value['bound'] != {'endpoint_fingerprint': _endpoint_fingerprint(profile)}:
+                    state = 'stale'
+                elif value['ssh_connection_id'] not in ssh_ids:
+                    state = 'missing'
+                else:
+                    state = 'linked'
+                links.append({'profile_id': profile_id, 'ssh_connection_id': value['ssh_connection_id'],
+                              'unit': value['unit'], 'state': state})
+        return sorted(links, key=lambda link: link['profile_id'])
 
     @staticmethod
     def _write_remote_access(conn, value):

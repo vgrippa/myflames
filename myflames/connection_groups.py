@@ -17,6 +17,8 @@ IDENTITY_FIELDS = ('server_uuid', 'gr_group_name', 'cluster_kind', 'cluster_name
 CLUSTER_IDENTITY_FIELDS = tuple(key for key in IDENTITY_FIELDS if key != 'server_uuid')
 GROUP_MAX_LEN = 80
 GROUP_MAX_MEMBERS = 16
+#: SSH connections drawn with a topology; never read when it opens.
+GROUP_MAX_SSH_MEMBERS = 16
 
 #: Strictness order of connection types for a group's effective safety:
 #: production first, then staging, development, local; anything else is unset.

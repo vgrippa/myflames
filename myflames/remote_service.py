@@ -18,7 +18,7 @@ from .workspace_store import ENDPOINT_FIELDS, _endpoint_fingerprint, _remote_key
 
 SCHEMA = 'remote-service-1.0'
 PATHS = tuple('/api/remote/' + suffix for suffix in
-              ('access/get', 'access/save', 'access/delete', 'service', 'check'))
+              ('access/list', 'access/get', 'access/save', 'access/delete', 'service', 'check'))
 SQL_IDENTITY = 'SELECT @@pid_file, @@hostname, UNIX_TIMESTAMP(), @@version'
 SQL_UPTIME = "SHOW GLOBAL STATUS LIKE 'Uptime'"
 SQL_MAIN_PID = "SELECT THREAD_OS_ID FROM performance_schema.threads WHERE NAME = 'thread/sql/main'"
