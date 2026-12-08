@@ -490,5 +490,35 @@ class RemoteAccessListTests(ConnectionsAreaBase):
         self.assertEqual(self.store.audit_records(), [])
 
 
+class DamagedProfileRowTests(ConnectionsAreaBase):
+    def test_an_unreadable_profile_row_releases_no_ssh_member(self):
+        self.profile('db1')
+        member = self.ssh('Alpha')
+        self.call(GROUP_SAVE, {'name': 'Prod', 'profile_ids': ['db1'], 'ssh_ids': [member['id']]})
+        with closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+            conn.execute('INSERT INTO records VALUES (?, ?, ?, ?)',
+                         ('damaged', 'profile', '2026-01-01T00:00:00+00:00', '{not json'))
+        self.call('/api/profiles/delete', {'id': 'db1'})
+        self.assertEqual(self.groups(), {member['id']: 'Prod'})
+
+
+class GroupNameLengthTests(unittest.TestCase):
+    def test_a_huge_name_is_refused_before_any_per_character_work(self):
+        import time
+        from myflames.connection_groups import validate_group
+        with self.assertRaises(ValueError) as short:
+            validate_group('x' * 81)
+        huge = 'x' * (12 * 1024 * 1024)
+        started = time.perf_counter()
+        with self.assertRaises(ValueError) as long:
+            validate_group(huge)
+        self.assertLess(time.perf_counter() - started, 0.05)
+        self.assertEqual(str(long.exception), str(short.exception))
+        self.assertEqual(str(short.exception), 'A topology name must have at most 80 characters.')
+        with self.assertRaisesRegex(ValueError, 'control characters'):
+            validate_group('a\x00b')
+        self.assertEqual(validate_group('  Prod  '), 'Prod')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1279,8 +1279,9 @@ class WorkspaceStore:
         for (payload,) in conn.execute("SELECT payload FROM records WHERE kind='profile'").fetchall():
             try:
                 value = json.loads(payload)
-            except ValueError:
-                continue
+            except (TypeError, ValueError):
+                # A damaged store cannot prove a topology has no database member.
+                return []
             if isinstance(value, dict) and isinstance(value.get('group'), str) and value['group']:
                 names.add(value['group'])
         released = []

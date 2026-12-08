@@ -167,14 +167,21 @@ class RemoteAPITests(unittest.TestCase):
         self.assertEqual(len(replies), 1)
         return replies[0]
 
-    def test_every_remote_endpoint_requires_workspace_authentication(self):
+    def endpoint_payloads(self):
         payloads = {
+            '/api/remote/access/list': {},
             '/api/remote/access/get': {'profile_id': 'p1'},
             '/api/remote/access/save': {'profile_id': 'p1', 'ssh_connection_id': self.ssh['id'],
                                         'unit': None, 'expect_revision': None},
             '/api/remote/access/delete': {'profile_id': 'p1', 'expect_revision': None},
             '/api/remote/service': {'connection': self.connection(self.profile)},
             '/api/remote/check': {'profile_id': 'p1'}}
+        # A new remote path must be added here, so it cannot skip the authentication test.
+        self.assertEqual(tuple(sorted(payloads)), tuple(sorted(remote_service.PATHS)))
+        return payloads
+
+    def test_every_remote_endpoint_requires_workspace_authentication(self):
+        payloads = self.endpoint_payloads()
         for path, payload in payloads.items():
             for override in ({'Host': 'evil.test'}, {'Origin': 'https://evil.test'}, {'Origin': ''},
                              {'Cookie': ''}, {'X-Myflames-Token': 'wrong'}):
@@ -186,13 +193,7 @@ class RemoteAPITests(unittest.TestCase):
         self.assertIsNone(self.store.remote_access_get('p1'))
 
     def test_exact_outer_key_allowlists_refuse_missing_and_extra_fields(self):
-        payloads = {
-            '/api/remote/access/get': {'profile_id': 'p1'},
-            '/api/remote/access/save': {'profile_id': 'p1', 'ssh_connection_id': self.ssh['id'],
-                                        'unit': None, 'expect_revision': None},
-            '/api/remote/access/delete': {'profile_id': 'p1', 'expect_revision': None},
-            '/api/remote/service': {'connection': self.connection(self.profile)},
-            '/api/remote/check': {'profile_id': 'p1'}}
+        payloads = self.endpoint_payloads()
         for path, payload in payloads.items():
             for key in ('command', 'argv', 'sudo', 'unit_override', 'units', 'unknown'):
                 with self.subTest(path=path, extra=key):
