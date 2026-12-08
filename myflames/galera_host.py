@@ -93,14 +93,8 @@ def _command(argv, read_only=False, remote_action=False):
                 raise ValueError('Expected one saved service unit or the fixed candidates.')
         elif args == ('sudo', '-n', '-l', '-l'):
             pass
-        elif len(args) == 8 and args == ('sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', args[7]):
-            remote_unit(args[7])
-            if args[7] == BOOTSTRAP_UNIT:
-                raise ValueError('Only service status and sudo permission reads are allowed.')
-        elif len(args) == 9 and args == ('sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', args[8]):
-            remote_unit(args[8])
-            if args[8] == BOOTSTRAP_UNIT:
-                raise ValueError('Only service status and sudo permission reads are allowed.')
+        elif args[:5] == ('sudo', '-n', '-l', '-l', '--') and len(args) > 5:
+            _validate_service_action(args[5:])
         else:
             raise ValueError('Only service status and sudo permission reads are allowed.')
         return ' '.join(args)

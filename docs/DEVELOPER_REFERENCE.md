@@ -13534,10 +13534,12 @@ those lines (identical lines once) and consumes the token.
 
 ### Remote management
 
-Phase 1 pairs one saved database profile with one saved SSH connection for
-on-demand, read-only Linux `systemd` service inspection, same-machine proof
-and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
-`docs/schemas/remote-service-1.0.json`).
+Phase 1 and Phase 2 pair one saved database profile with one saved SSH
+connection for on-demand, read-only Linux `systemd` service inspection,
+same-machine proof, per-verb noninteractive `sudo` permission checks and
+reviewed service actions (`myflames/remote_service.py`,
+`myflames/remote_actions.py`, `docs/schemas/remote-service-1.1.json`,
+backward-compatible with `docs/schemas/remote-service-1.0.json`).
 
 - **Record and lifecycle (`myflames/workspace_store.py`)**: stored in `records`
   with kind `remote_access` and key `remote_access.<sha256(profile_id)>`, shape
@@ -13606,8 +13608,9 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
     with HTTP 400 `ProfileReadError` before any transport; for connections
     outside a topology, turns an endpoint mismatch into `state: "invalid_link"`) and
     `/api/remote/check` `{profile_id}` (in `_CANCELLABLE_READ_PATHS`; opens
-    that saved profile's SQL once, only on this click) -> `remote-service-1.0`
-    report.
+    that saved profile's SQL once, only on this click) -> `remote-service-1.1`
+    report (adding `sudo.verbs` for `restart`, `start` and `stop`,
+    `last_proved` summary, and `actions[]`).
 - **Host reads, cancellation and exact argv**: classified `read` (no review
   token, no audit; run only on view open, Refresh or Check, never polled).
   Every command runs through
@@ -13621,31 +13624,31 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
   `read_cancel.CancelledRead` and never becomes `ssh_error` or starts another
   login.
   1. Service status: `["systemctl", "show", "--property=Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,FragmentPath,NRestarts,TimeoutStopUSec,TimeoutStartUSec", "--timestamp=unix", "--", <saved_unit | mysqld.service mysql.service mariadb.service>]`. If an older systemd rejects `--timestamp=unix`, one retry omits `--timestamp=unix` and parses explicit-offset (including two-digit signed offsets such as `-03` and `+04`, normalized to four digits) or UTC/GMT text timestamps; unknown letter timezone abbreviations remain unknown. Output is parsed in systemd's own property order with blank lines separating blocks; units are deduplicated by canonical `Id` (validated with `remote_unit`; inconsistent duplicate blocks yield no evidence), and the canonical `Id` is used everywhere (report `unit`, `units`, `service`, sudo check and `sudoers_line`).
-  2. Sudo permission listing (only when a unit is selected and the SSH user is not named `ALL` in any case; `remote_service.check_sudo` / `sudo_check_argv` parameterize `action="restart"` by default and `action="restart_all"` for Galera `restart_all`):
-     - Step 1: `["sudo", "-n", "-l", "-l", "--", "systemctl", "restart", <canonical_unit>]` for `restart`, or `["sudo", "-n", "-l", "-l", "--", "systemctl", "start", "--no-block", <canonical_unit>]` for `restart_all` (no `--` before the unit because sudoers matches arguments verbatim; lists permission without executing the action).
-     - Step 2 (older sudo that exits 0 printing only `/usr/bin/systemctl <action_args> <unit>` or `/bin/systemctl <action_args> <unit>`): `["sudo", "-n", "-l", "-l"]`.
+  2. Sudo permission listing (only when a unit is selected and the SSH user is not named `ALL` in any case; `read_service` checks `SERVICE_VERBS = ('restart', 'start', 'stop')`, or `('start', 'stop')` for `mysql@bootstrap.service`, running Step 2 at most once across verbs and short-circuiting on missing `sudo`; `remote_service.check_sudo` / `check_sudo_verb` / `sudo_check_argv` parameterize `restart`, `start`, `stop`, `restart_all` for Galera `start --no-block`, and `galera_new_cluster`):
+     - Step 1: `["sudo", "-n", "-l", "-l", "--", "systemctl", "<verb>", <canonical_unit>]` for `restart`, `start`, or `stop`, `["sudo", "-n", "-l", "-l", "--", "systemctl", "start", "--no-block", <canonical_unit>]` for `restart_all`, or `["sudo", "-n", "-l", "-l", "--", "galera_new_cluster"]` (no `--` before the unit because sudoers matches arguments verbatim; lists permission without executing the action).
+     - Step 2 (older sudo that exits 0 printing only the resolved command path): `["sudo", "-n", "-l", "-l"]`.
   3. Bounded SFTP reads (`sftp.SftpSession.read_small`, pinned known hosts, 20 s packet timeout): `@@pid_file` (regular file, max 64 bytes, decimal digits plus optional newline, read only when `performance_schema` did not yield a PID) and `/etc/hostname` (regular file, max 255 bytes). Per-file refusals (`missing`, `permission`, `not_regular`, `too_large`, `changed`) and unsafe SQL `@@pid_file` paths append notes and leave the value unavailable; protocol or transport failures (`io`, `None`, host key or auth errors) abort the report to `state: "ssh_error"`.
   4. SQL reads on the active session: `SELECT @@pid_file, @@hostname, UNIX_TIMESTAMP(), @@version`, `SHOW GLOBAL STATUS LIKE 'Uptime'`, and `SELECT THREAD_OS_ID FROM performance_schema.threads WHERE NAME = 'thread/sql/main'` (a failed or empty read is not an error).
 - **Read-only and write runner shapes (`myflames/galera_host.py`)**: `_command(argv, read_only=True)`
   runs before `sftp.find_ssh()`, `sftp.ssh_options()` or `subprocess.Popen()`.
   It accepts only the `systemctl show` shape above (exact `SERVICE_PROPERTIES`,
   optional `--timestamp=unix`, `--`, and either one valid unit or exact
-  `SERVICE_CANDIDATES`) and three sudo tuples compared by equality:
-  `("sudo", "-n", "-l", "-l", "--", "systemctl", "restart", <unit>)`,
-  `("sudo", "-n", "-l", "-l", "--", "systemctl", "start", "--no-block", <unit>)`
-  (both excluding `mysql@bootstrap.service`) and
-  `("sudo", "-n", "-l", "-l")`. The single `-l` shape is removed. Every unit
-  must satisfy `remote_unit`; `-ll`, single `-l`, `-U`, `-u`, `-h`, `-S`, `-A`,
-  `-k`, `-K`, `-v`, a trailing `--`, extra elements, `start`/`stop`, `start --no-block -- <unit>`,
-  `mysql@bootstrap.service`, an absolute `systemctl` path, shell metacharacters,
-  spaces, leading `-`, `\x2d`, names over 200 characters before `.service`,
-  multiple saved units, reordered candidates, or `restart -- <unit>` raise
-  `ValueError` before SSH is resolved. In write mode (`remote_action=True`,
-  requiring `sudo -n --`, and default mode for `systemctl`/`galera_new_cluster`),
-  `_validate_service_action` accepts only `systemctl restart|stop|start <unit>`,
+  `SERVICE_CANDIDATES`), `("sudo", "-n", "-l", "-l")`, and
+  `("sudo", "-n", "-l", "-l", "--", <tail>)` where `<tail>` passes
+  `_validate_service_action`: `systemctl restart|stop|start <unit>` (or
+  `start`/`stop` on `mysql@bootstrap.service`),
   `systemctl start --no-block <unit>` (excluding `mysql@bootstrap.service`),
-  `systemctl start|stop mysql@bootstrap.service`, and `galera_new_cluster` (no
-  `--` after verbs or options).
+  and `galera_new_cluster`. The single `-l` shape is removed. Every unit
+  must satisfy `remote_unit`; `-ll`, single `-l`, `-U`, `-u`, `-h`, `-S`, `-A`,
+  `-k`, `-K`, `-v`, a trailing `--`, extra elements, `status`/`enable`,
+  `start --no-block -- <unit>`, `restart` or `start --no-block` on
+  `mysql@bootstrap.service`, an absolute `systemctl` or `galera_new_cluster`
+  path, shell metacharacters, spaces, leading `-`, `\x2d`, names over 200
+  characters before `.service`, multiple saved units, reordered candidates, or
+  `restart -- <unit>` raise `ValueError` before SSH is resolved. In write mode
+  (`remote_action=True`, requiring `sudo -n --`, and default mode for
+  `systemctl`/`galera_new_cluster`), `_validate_service_action` enforces the
+  same exact service-action allowlist (no `--` after verbs or options).
 - **Unit selection, proof sources and matrix (revision 3)**: `choose_unit` picks
   the saved unit (or the single canonical `Id` returned for a saved alias),
   else the unique candidate whose `MainPID` matches the resolved PID, else the
@@ -13683,7 +13686,7 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
   and decides as follows:
   - **User named `ALL` (any case)**: `unknown` with `sudoers_line: null` and a
     clear detail; sudo is not run.
-  - **Step 1 (`sudo -n -l -l -- systemctl restart <unit>`, or `start --no-block <unit>` for `action="restart_all"`)**:
+  - **Step 1 (`sudo -n -l -l -- <service_action_argv>`, per verb or action)**:
     - Non-zero exit: `"a password is required"`, `"may not run"`, `"not allowed"`,
       or exit 1 with no text -> `denied`; exit 127 with `"sudo: not found"` or
       `"command not found"` -> `missing`; anything else -> `unknown`.

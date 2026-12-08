@@ -140,8 +140,13 @@ class RemoteAPITests(unittest.TestCase):
         elif argv == ['sudo', '-n', '-l', '-l']:
             code, output = self.sudo_listing_code, self.sudo_listing_output or ''
         else:
-            self.assertEqual(argv, ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', self.sudo_expected_unit])
-            code, output = self.sudo_code, self.sudo_output
+            self.assertEqual(len(argv), 8)
+            self.assertEqual(argv[:6], ['sudo', '-n', '-l', '-l', '--', 'systemctl'])
+            self.assertIn(argv[6], remote_service.SERVICE_VERBS)
+            self.assertEqual(argv[7], self.sudo_expected_unit)
+            code = self.sudo_code
+            output = (self.sudo_output.replace('systemctl restart ', 'systemctl %s ' % argv[6])
+                      if self.sudo_output == SUDO_OK else self.sudo_output)
         return {'exit_code': code, 'output': output, 'truncated': False,
                 'outcome': 'ok' if code == 0 else 'error', 'reason': None}
 

@@ -1,0 +1,2315 @@
+# Copyright 2026 Vinicius Grippa / myflames contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Reviewed Linux systemd service actions (restart, stop, start) over SSH.
+
+Every action is classified risky, refused on Read-only connections, gated by
+live or persisted same-machine proof, exact per-verb passwordless sudo,
+cluster quorum guards (Galera and Group Replication on every surface), local
+SSH transport trust, and single-use review tokens bound to server-built argv.
+
+Execution machinery (spawn guard, transport trust, pinned host-key reading,
+in-process run lock and unknown-outcome exception) is imported directly from
+cluster_recovery rather than copied.
+"""
+import copy
+import datetime
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+import threading
+import time
+
+from . import (
+    cluster_recovery,
+    connection_groups,
+    dbops,
+    galera_host,
+    galera_peers,
+    galera_recovery,
+    group_members,
+    read_cancel,
+    remote_service,
+    request_secrets,
+    reviewed_writes,
+    sftp,
+    ssh_connections,
+)
+from .connector import ConnectorError, PartialReadError, terminal_text
+from .workspace_store import ENDPOINT_FIELDS, _endpoint_fingerprint, _remote_key, _same_endpoint, remote_unit
+
+PLAN_SCHEMA = 'remote-action-plan-1.0'
+RESULT_SCHEMA = 'remote-action-result-1.0'
+OPERATION = 'remote_service_action'
+CLUSTER_OPERATION = 'remote_cluster_action'
+HOST_CLAIM_OPERATIONS = (OPERATION, CLUSTER_OPERATION, cluster_recovery.OPERATION)
+
+ACTIONS = {
+    'service_restart': {'verb': 'restart', 'label': 'Restart service', 'stopped': False},
+    'service_stop': {'verb': 'stop', 'label': 'Stop service', 'stopped': False},
+    'service_start': {'verb': 'start', 'label': 'Start service', 'stopped': True},
+}
+
+PLAN_FIELDS = frozenset({'connection', 'profile_id', 'action', 'options'})
+RUN_FIELDS = frozenset({'connection', 'profile_id', 'action', 'options', 'review_token', 'typed', 'progress_id'})
+CANCEL_FIELDS = frozenset({'connection', 'profile_id', 'progress_id'})
+ACK_FIELDS = frozenset({'connection', 'profile_id'})
+
+SQL_TIMEOUT = 20
+SSH_READ_TIMEOUT = 20
+VERIFY_POLL_S = 2.0
+VERIFY_TIMEOUT_S = 120
+VERIFY_GALERA_TIMEOUT_S = 300
+MIN_RUN_TIMEOUT = 120
+MAX_RUN_TIMEOUT = cluster_recovery.RUN_TIMEOUT
+OUTPUT_CAP = 1 << 20
+PREVIEW_CAP = 4096
+
+SQL_PING = 'SELECT 1'
+SQL_GALERA_VARS = (
+    "SHOW GLOBAL VARIABLES WHERE Variable_name IN "
+    "('wsrep_on','wsrep_cluster_address','wsrep_provider_options',"
+    "'wsrep_data_home_dir','datadir','wsrep_desync','wsrep_node_name')"
+)
+SQL_GALERA_STATUS = (
+    "SHOW GLOBAL STATUS WHERE Variable_name IN "
+    "('wsrep_cluster_status','wsrep_cluster_size','wsrep_cluster_state_uuid',"
+    "'wsrep_local_state','wsrep_local_state_comment','wsrep_local_state_uuid',"
+    "'wsrep_last_committed','wsrep_ready','wsrep_connected','wsrep_gcomm_uuid',"
+    "'wsrep_local_recv_queue','wsrep_cluster_weight')"
+)
+SQL_GR_VARS = (
+    'SELECT @@server_uuid, @@global.group_replication_start_on_boot, '
+    '@@global.group_replication_bootstrap_group, '
+    '@@global.group_replication_single_primary_mode, @@global.super_read_only'
+)
+SQL_GR_VARS_FALLBACK = (
+    "SHOW GLOBAL VARIABLES WHERE Variable_name IN "
+    "('server_uuid','group_replication_group_name','group_replication_start_on_boot',"
+    "'group_replication_bootstrap_group','group_replication_single_primary_mode','super_read_only')"
+)
+SQL_GR_MEMBERS = (
+    'SELECT MEMBER_ID, MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE '
+    'FROM performance_schema.replication_group_members'
+)
+SQL_GR_MEMBERS_57 = (
+    'SELECT MEMBER_ID, MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, NULL '
+    'FROM performance_schema.replication_group_members'
+)
+
+_C_SPACE = ' \t\n\v\f\r'
+_WEIGHT_INT = re.compile(r'[0-9]{1,10}')
+_PEER_HOST_RE = re.compile(r'(?:\[([0-9a-fA-F:.]+)\]|([A-Za-z0-9_.-]+))(?::([0-9]{1,5}))?')
+
+
+class RemoteActionRefusal(ValueError):
+    """Structured refusal carrying HTTP 400 error fields without issuing a token."""
+
+    def __init__(self, message, code='refused', fix=None, sudoers_line=None):
+        super().__init__(message)
+        self.code = code
+        self.fix = fix
+        self.sudoers_line = sudoers_line
+
+    def to_error_dict(self):
+        return {
+            'error': str(self),
+            'code': self.code,
+            'fix': self.fix,
+            'sudoers_line': self.sudoers_line,
+        }
+
+
+def _now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _check_fields(payload, expected):
+    if not isinstance(payload, dict) or set(payload) != expected:
+        raise RemoteActionRefusal(
+            'Send exactly these remote action fields: %s.' % ', '.join(sorted(expected)),
+            code='invalid_request',
+        )
+
+
+def _check_workspace(workspace):
+    if workspace is None or getattr(workspace, 'store', None) is None:
+        raise RemoteActionRefusal('This operation requires a running workspace.', code='no_workspace')
+
+
+def _check_connection_dict(connection):
+    if not isinstance(connection, dict) or set(connection) - cluster_recovery._CONNECTION_FIELDS:
+        raise RemoteActionRefusal('Send valid connection fields only.', code='invalid_request')
+    return connection
+
+
+def _check_action(action):
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise RemoteActionRefusal('Unknown remote service action.', code='invalid_action')
+    return ACTIONS[action]
+
+
+def _check_options(options, action):
+    if not isinstance(options, dict) or set(options):
+        raise RemoteActionRefusal(
+            'Options for %s must be an empty object.' % action,
+            code='invalid_request',
+        )
+    return {}
+
+
+def _check_profile_id(profile_id):
+    try:
+        _remote_key(profile_id)
+    except ValueError as exc:
+        raise RemoteActionRefusal(str(exc), code='invalid_request') from None
+    return profile_id
+
+
+def _redact_text(text, *secrets_to_hide, truncated=False):
+    value = '' if text is None else str(text)
+    if truncated:
+        raw = value.encode('utf-8', 'replace')
+        for secret in secrets_to_hide:
+            if not isinstance(secret, str) or not secret:
+                continue
+            encoded_sec = secret.encode('utf-8')
+            for length in range(min(len(raw), len(encoded_sec) - 1), 0, -1):
+                if raw.endswith(encoded_sec[:length]):
+                    raw = raw[:-length] + b'[redacted]'
+                    break
+        value = raw.decode('utf-8', 'replace')
+    for secret in secrets_to_hide:
+        if isinstance(secret, str) and secret:
+            value = dbops.redact(value, secret)
+    return terminal_text(dbops.redact(value))
+
+
+def _bool_var(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0 if value in (0, 1) else None
+    text = str(value).strip().upper()
+    if text in ('ON', '1', 'TRUE', 'YES'):
+        return True
+    if text in ('OFF', '0', 'FALSE', 'NO'):
+        return False
+    return None
+
+
+def _int_val(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,20}', value.strip()):
+        return int(value.strip())
+    return None
+
+
+def _parse_pc_weight(provider_options):
+    """Parse pc.weight from wsrep_provider_options using strict gu::Config::print order."""
+    if not isinstance(provider_options, str) or not provider_options or len(provider_options) > 65536 or '\x00' in provider_options:
+        return None
+    segments = provider_options.split(';')
+    terminated = len(segments) - 1
+    found = []
+    previous = None
+    for index, segment in enumerate(segments):
+        key, sep, val = segment.partition('=')
+        key = key.strip(_C_SPACE)
+        if index < terminated:
+            if not sep:
+                if segment.strip(_C_SPACE):
+                    return None
+                continue
+            ordered = key.encode('utf-8', 'surrogatepass')
+            if previous is not None and ordered <= previous:
+                return None
+            previous = ordered
+        if key != 'pc.weight':
+            continue
+        if index >= terminated or '=' in val or '\\' in segment:
+            return None
+        found.append(val.strip(_C_SPACE))
+    if len(found) != 1 or not _WEIGHT_INT.fullmatch(found[0]):
+        return None
+    return int(found[0])
+
+
+def _bootstrap_cluster_address_problem(address):
+    """Return a refusal sentence if wsrep_cluster_address is empty or wildcard gcomm://."""
+    if not isinstance(address, str):
+        return None
+    stripped = address.strip()
+    if not stripped:
+        return None
+    if not stripped.startswith('gcomm://'):
+        return None
+    authority = stripped[len('gcomm://'):].partition('?')[0].strip()
+    if not authority:
+        return 'wsrep_cluster_address is set to an empty bootstrap address (gcomm://). Configure peer addresses before restarting.'
+    for peer in authority.split(','):
+        peer = peer.strip()
+        match = _PEER_HOST_RE.fullmatch(peer)
+        if match is None:
+            continue
+        host = match.group(1) or match.group(2)
+        try:
+            if ipaddress.ip_address(host).is_unspecified:
+                return 'wsrep_cluster_address uses a wildcard bootstrap address (%s). Configure explicit peer addresses first.' % stripped
+        except ValueError:
+            pass
+    return None
+
+
+def _ssh_timeout_seconds(service):
+    stop_s = service.get('timeout_stop_s') if isinstance(service, dict) else None
+    start_s = service.get('timeout_start_s') if isinstance(service, dict) else None
+    total = (stop_s or 90) + (start_s or 90) + 60
+    return max(MIN_RUN_TIMEOUT, min(MAX_RUN_TIMEOUT, int(math.ceil(total))))
+
+
+def _run_key(workspace, profile_id):
+    return (os.path.abspath(str(workspace.store.path)), 'remote_service', profile_id)
+
+
+def _host_claim_id(workspace, profile_id, ssh_id, unit):
+    return cluster_recovery._hash([os.path.abspath(str(workspace.store.path)), profile_id, ssh_id, unit])
+
+
+def _owner_key(connection, profile_id, group_name):
+    if group_name:
+        return ('group', group_name, dbops.identity_endpoint(dbops.connection_identity(connection)))
+    return ('profile', profile_id, dbops.identity_endpoint(dbops.connection_identity(connection)))
+
+
+def _resolve_target(store, connection, profile_id):
+    """Validate saved profile, topology consent, endpoint match and effective write safety."""
+    profile = store.get('profile', profile_id)
+    if not isinstance(profile, dict):
+        raise RemoteActionRefusal(
+            'Save this database connection before running service actions.',
+            code='unsaved_profile',
+            fix='Save the connection and link an SSH connection in Remote management.',
+        )
+    group_name = connection.get('group_name')
+    if isinstance(group_name, str) and group_name.strip():
+        try:
+            group_name = connection_groups.validate_group(group_name)
+        except ValueError as exc:
+            raise RemoteActionRefusal(str(exc), code='outside_topology') from None
+        _profiles, active = connection_groups.request_profiles(store, connection, strict=True)
+        if active is None:
+            raise RemoteActionRefusal(
+                'This saved connection is outside the current topology.',
+                code='outside_topology',
+            )
+        try:
+            group_name, _profiles, members, active = connection_groups.read_group_members(
+                store, group_name, active['id'], active, active.get('group_generation'),
+                read_name='Remote management',
+            )
+        except ValueError as exc:
+            raise RemoteActionRefusal(str(exc), code='outside_topology') from None
+        target_profile = next((m for m in members if m['id'] == profile_id), None)
+        if target_profile is None:
+            raise RemoteActionRefusal(
+                'This saved connection is outside the current topology.',
+                code='outside_topology',
+            )
+        route = {k: target_profile[k] for k in ENDPOINT_FIELDS + ('database',) if k in target_profile and target_profile[k] not in (None, '')}
+        route['profile_id'] = profile_id
+        route['group_name'] = group_name
+        if connection.get('read_only') is True:
+            route['read_only'] = True
+        safety = dbops.connection_safety(target_profile, route, store=store)
+        active_safety = dbops.connection_safety(active, connection, store=store, target_profile=target_profile)
+        safety['type'] = connection_groups.strictest_type((safety['type'], active_safety['type'])) or dbops.DEFAULT_CONNECTION_TYPE
+        safety['read_only'] = bool(safety['read_only'] or active_safety['read_only'])
+        scope_snapshot = sorted((m['id'], m.get('group'), m.get('group_generation'),
+                                 tuple(m.get(k) for k in ENDPOINT_FIELDS)) for m in members)
+        return {
+            'profile': target_profile,
+            'active': active,
+            'members': members,
+            'group_name': group_name,
+            'group_generation': active.get('group_generation') or '',
+            'scope': scope_snapshot,
+            'route': route,
+            'safety': safety,
+            'consented_topology': True,
+        }
+
+    if connection.get('profile_id') not in (None, '', profile_id):
+        raise RemoteActionRefusal(
+            'The target profile does not match the connection in use.',
+            code='endpoint_mismatch',
+        )
+    if not _same_endpoint(profile, connection):
+        raise RemoteActionRefusal(
+            'The connection in use differs from the saved endpoint. Save the connection and SSH link again.',
+            code='invalid_link',
+            fix='Save the connection settings and re-link Remote management.',
+        )
+    route = {k: profile[k] for k in ENDPOINT_FIELDS + ('database',) if k in profile and profile[k] not in (None, '')}
+    route['profile_id'] = profile_id
+    if connection.get('read_only') is True:
+        route['read_only'] = True
+    safety = dbops.connection_safety(profile, route, store=store)
+    saved_group = (profile.get('group') or '').strip() if isinstance(profile.get('group'), str) else ''
+    if saved_group:
+        # Local metadata only (no network login): enforce strictest topology policy
+        # and bind group_generation even when invoked from standalone views.
+        all_profiles = store.list('profile')
+        group_type = connection_groups.group_effective_safety(all_profiles, saved_group)
+        safety['type'] = connection_groups.strictest_type((safety['type'], group_type)) or dbops.DEFAULT_CONNECTION_TYPE
+        safety['group_name'] = saved_group
+        safety['group_generation'] = profile.get('group_generation') or ''
+    return {
+        'profile': profile,
+        'active': profile,
+        'members': [profile],
+        'group_name': None,
+        'group_generation': profile.get('group_generation') or '',
+        'scope': None,
+        'route': route,
+        'safety': safety,
+        'consented_topology': False,
+    }
+
+
+def _recheck_consent(store, connection, profile_id, expected_ctx):
+    """Recheck saved endpoint, topology membership, generation and policy."""
+    current = _resolve_target(store, connection, profile_id)
+    if not _same_endpoint(current['profile'], expected_ctx['profile']):
+        raise RemoteActionRefusal('The saved database endpoint changed. Review again; nothing was run.', code='endpoint_changed')
+    if current['group_name'] != expected_ctx['group_name']:
+        raise RemoteActionRefusal('The topology changed. Review again; nothing was run.', code='topology_changed')
+    if current['group_generation'] != expected_ctx['group_generation']:
+        raise RemoteActionRefusal('The topology was recreated or changed. Review again; nothing was run.', code='topology_changed')
+    if expected_ctx['scope'] is not None and current['scope'] != expected_ctx['scope']:
+        raise RemoteActionRefusal('The topology membership changed. Review again; nothing was run.', code='topology_changed')
+    if current['safety']['type'] != expected_ctx['safety']['type'] or current['safety']['read_only'] != expected_ctx['safety']['read_only']:
+        raise RemoteActionRefusal('The connection write policy changed. Review again; nothing was run.', code='policy_changed')
+    return current
+
+
+def _policy_decision(ctx):
+    safety = ctx['safety']
+    profile = ctx['profile']
+    decision = dbops.decide('risky', safety['type'], safety['read_only'], profile.get('name') or profile['id'])
+    if decision['action'] == 'refuse':
+        raise RemoteActionRefusal(
+            decision['text'],
+            code='read_only',
+            fix='Turn off Read-only in this connection\'s settings.',
+        )
+    typed_guard = (profile.get('name') or profile['id']) if decision['connection_type'] == 'production' else None
+    return decision, typed_guard
+
+
+def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None):
+    """Yield pending host-command audits matching this profile, SSH/unit pair, claim or gcomm UUID."""
+    placeholders = ','.join('?' for _ in HOST_CLAIM_OPERATIONS)
+    if connection is None:
+        rows = [row for row in workspace.store.audit_records(status='pending')
+                if row.get('operation') in HOST_CLAIM_OPERATIONS]
+    else:
+        query = 'SELECT id, attempted_at, operation, target FROM audit WHERE status = ? AND operation IN (%s)' % placeholders
+        rows = [
+            {'id': key, 'attempted_at': attempted_at, 'operation': operation, 'target': json.loads(target or '{}')}
+            for key, attempted_at, operation, target in connection.execute(query, ('pending',) + HOST_CLAIM_OPERATIONS)
+        ]
+    claim = _host_claim_id(workspace, profile_id, ssh_id, unit) if ssh_id and unit else None
+    fixed_gcomm = galera_recovery._fixed_uuid(gcomm_uuid) if galera_recovery._uuid(gcomm_uuid) else None
+    for row in rows:
+        target = row.get('target') or {}
+        if not isinstance(target, dict):
+            continue
+        if target.get('profile_id') == profile_id or target.get('node') == profile_id:
+            yield row
+            continue
+        if claim is not None and target.get('host_claim') == claim:
+            yield row
+            continue
+        if ssh_id and unit and target.get('ssh_id') == ssh_id and target.get('unit') == unit:
+            yield row
+            continue
+        if fixed_gcomm:
+            for field in ('gcomm_uuid', 'member_uuid'):
+                recorded = target.get(field)
+                if galera_recovery._uuid(recorded) and galera_recovery._fixed_uuid(recorded) == fixed_gcomm:
+                    yield row
+                    break
+
+
+def _check_no_pending(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None):
+    for _row in _pending_rows(profile_id, ssh_id, unit, workspace, connection=connection, gcomm_uuid=gcomm_uuid):
+        raise RemoteActionRefusal(
+            'This node has an unacknowledged pending host-command audit. '
+            'Check its outcome or acknowledge it after timeout before running another action. Nothing was run.',
+            code='pending_audit',
+            fix='Wait for the running command to finish or acknowledge an abandoned claim after timeout.',
+        )
+
+
+def _claim_attempt(audit, profile_id, ssh_id, unit, workspace, command, target, verified, gcomm_uuid=None):
+    """Write cross-process BEGIN IMMEDIATE pending host-command claim under SQLite write lock."""
+    store = audit.store
+    writer = copy.copy(store)
+    claim = _host_claim_id(workspace, profile_id, ssh_id, unit)
+
+    def transaction():
+        conn = store._transaction()
+        try:
+            _check_no_pending(profile_id, ssh_id, unit, workspace, connection=conn, gcomm_uuid=gcomm_uuid)
+            return conn
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            conn.close()
+            raise
+
+    def insert(row):
+        row = dict(row)
+        clean_target = json.loads(row['target'])
+        clean_target['host_claim'] = claim
+        row['target'] = json.dumps(clean_target)
+        return type(store).audit_insert(writer, row)
+
+    writer._transaction, writer.audit_insert = transaction, insert
+    audit.store = writer
+    try:
+        return audit.attempt([command], target=target, verified=verified)
+    finally:
+        audit.store = store
+
+
+def _record_spawn(audit, operation=OPERATION):
+    """Durably stamp spawned_at on the pending audit row right after Popen succeeds."""
+    conn = audit.store._transaction()
+    try:
+        row = conn.execute(
+            'SELECT target FROM audit WHERE id = ? AND status = ? AND operation = ?',
+            (audit.id, 'pending', operation),
+        ).fetchone()
+        if row is None:
+            raise ValueError('The pending host-command audit could not record when SSH started.')
+        target = json.loads(row[0])
+        target['spawned_at'] = _now_iso()
+        conn.execute('UPDATE audit SET target = ? WHERE id = ?', (json.dumps(target), audit.id))
+        conn.execute('COMMIT')
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute('ROLLBACK')
+        raise
+    finally:
+        conn.close()
+
+
+def _open_sql(workspace, route, guard=None, session_password=None):
+    """Open a guarded single-profile SQL connection, returning (conn_cm, password)."""
+    from . import ui
+    from .live import connection_options
+    conn_dict = dict(route)
+    if session_password is not None and not conn_dict.get('password'):
+        conn_dict['password'] = session_password
+    filled = ui._with_saved_password({'connection': conn_dict}, workspace)
+    options = connection_options(filled['connection'])
+    options.update(query_timeout=SQL_TIMEOUT, connect_timeout=SQL_TIMEOUT)
+    password = options.get('password')
+    if password:
+        request_secrets.capture(password)
+    conn = ui._group_guarded_connection(options, filled['connection'], workspace.store)
+    if guard is not None:
+        existing_guard = getattr(conn, '_login_guard', None)
+
+        def combined_guard():
+            guard()
+            if existing_guard is not None:
+                existing_guard()
+
+        conn._login_guard = combined_guard
+    return conn, password
+
+
+def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_password=None):
+    """Read target SQL identity, uptime, main PID and (optionally) Galera/GR state."""
+    sql = {'answered': False, 'version': None, 'hostname': None, 'pid_file': None, 'now': None, 'uptime': None}
+    pid, pid_source = None, None
+    galera_vars, galera_status = {}, {}
+    gr_vars, gr_members = {}, None
+    gr_members_error = None
+    password = session_password
+    try:
+        conn, password = _open_sql(workspace, route, guard=guard, session_password=session_password)
+        with conn:
+            try:
+                rows = conn.query_rows(remote_service.SQL_IDENTITY)
+                if rows and len(rows[0]) == 4:
+                    sql.update(pid_file=rows[0][0], hostname=rows[0][1], now=rows[0][2],
+                               version=rows[0][3], answered=True)
+            except PartialReadError:
+                sql['answered'] = True
+            except ConnectorError as exc:
+                if galera_peers._server_answered(exc):
+                    sql['answered'] = True
+                return {
+                    'sql': sql, 'pid': None, 'pid_source': None,
+                    'galera_vars': galera_vars, 'galera_status': galera_status,
+                    'gr_vars': gr_vars, 'gr_members': gr_members, 'gr_members_error': None,
+                    'password': password,
+                }
+            if not sql['answered']:
+                return {
+                    'sql': sql, 'pid': None, 'pid_source': None,
+                    'galera_vars': galera_vars, 'galera_status': galera_status,
+                    'gr_vars': gr_vars, 'gr_members': gr_members, 'gr_members_error': None,
+                    'password': password,
+                }
+            try:
+                rows = conn.query_rows(remote_service.SQL_UPTIME)
+                if rows and len(rows[0]) >= 2 and str(rows[0][0]).casefold() == 'uptime':
+                    sql['uptime'] = rows[0][1]
+            except ConnectorError:
+                pass
+            try:
+                rows = conn.query_rows(remote_service.SQL_MAIN_PID)
+                if len(rows) == 1 and len(rows[0]) == 1:
+                    found = remote_service._positive_pid(rows[0][0])
+                    if found is not None:
+                        pid, pid_source = found, 'performance_schema'
+            except ConnectorError:
+                pass
+            if read_cluster:
+                try:
+                    for row in conn.query_rows(SQL_GALERA_VARS):
+                        if len(row) >= 2:
+                            galera_vars[str(row[0]).lower()] = row[1]
+                except ConnectorError:
+                    pass
+                try:
+                    for row in conn.query_rows(SQL_GALERA_STATUS):
+                        if len(row) >= 2:
+                            galera_status[str(row[0]).lower()] = row[1]
+                except ConnectorError:
+                    pass
+                gr_vars_read = False
+                try:
+                    rows = conn.query_rows(SQL_GR_VARS)
+                    if rows and len(rows[0]) == 5:
+                        gr_vars = {
+                            'server_uuid': rows[0][0],
+                            'group_replication_start_on_boot': rows[0][1],
+                            'group_replication_bootstrap_group': rows[0][2],
+                            'group_replication_single_primary_mode': rows[0][3],
+                            'super_read_only': rows[0][4],
+                        }
+                        gr_vars_read = True
+                except ConnectorError:
+                    pass
+                if not gr_vars_read:
+                    try:
+                        for row in conn.query_rows(SQL_GR_VARS_FALLBACK):
+                            if len(row) >= 2:
+                                gr_vars[str(row[0]).lower()] = row[1]
+                    except ConnectorError:
+                        pass
+                try:
+                    rows = conn.query_rows(SQL_GR_MEMBERS)
+                    gr_members = [
+                        {
+                            'member_id': row[0],
+                            'member_host': row[1],
+                            'member_port': _int_val(row[2]),
+                            'state': str(row[3]).upper() if row[3] is not None else '',
+                            'role': str(row[4]).upper() if len(row) > 4 and row[4] is not None else '',
+                        }
+                        for row in rows if len(row) >= 4
+                    ]
+                except ConnectorError as exc:
+                    if 'member_role' in str(exc).lower():
+                        try:
+                            rows = conn.query_rows(SQL_GR_MEMBERS_57)
+                            gr_members = [
+                                {
+                                    'member_id': row[0],
+                                    'member_host': row[1],
+                                    'member_port': _int_val(row[2]),
+                                    'state': str(row[3]).upper() if row[3] is not None else '',
+                                    'role': '',
+                                }
+                                for row in rows if len(row) >= 4
+                            ]
+                        except ConnectorError as exc57:
+                            gr_members_error = str(exc57)
+                    else:
+                        gr_members_error = str(exc)
+    except ConnectorError as exc:
+        if galera_peers._server_answered(exc):
+            sql['answered'] = True
+    return {
+        'sql': sql, 'pid': pid, 'pid_source': pid_source,
+        'galera_vars': galera_vars, 'galera_status': galera_status,
+        'gr_vars': gr_vars, 'gr_members': gr_members, 'gr_members_error': gr_members_error,
+        'password': password,
+    }
+
+
+def _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard):
+    """Read consenting saved topology peers for Galera quorum verification."""
+    peers = []
+    passwords = []
+    if not ctx['consented_topology'] or not ctx['group_name']:
+        return peers, passwords
+    other_members = [m for m in ctx['members'] if m['id'] != target_profile_id]
+    for member in other_members:
+        consent_guard()
+        if not member.get('remember_password'):
+            raise RemoteActionRefusal(
+                'Cannot verify Galera peer %s because its database password is not saved.'
+                % (member.get('name') or member['id']),
+                code='galera_peer_unverified',
+                fix='Save passwords for all topology members so peer Synced state can be verified.',
+            )
+        try:
+            with group_members.open_group_member(
+                workspace.store, ctx['group_name'], member, consent_guard,
+                options_override={'query_timeout': SQL_TIMEOUT, 'connect_timeout': SQL_TIMEOUT},
+            ) as (conn, opts):
+                if opts.get('password'):
+                    passwords.append(opts['password'])
+                pvars, pstatus = {}, {}
+                for row in conn.query_rows(SQL_GALERA_VARS):
+                    if len(row) >= 2:
+                        pvars[str(row[0]).lower()] = row[1]
+                for row in conn.query_rows(SQL_GALERA_STATUS):
+                    if len(row) >= 2:
+                        pstatus[str(row[0]).lower()] = row[1]
+                peers.append({
+                    'profile_id': member['id'],
+                    'name': member.get('name') or member['id'],
+                    'vars': pvars,
+                    'status': pstatus,
+                })
+        except ConnectorError:
+            raise RemoteActionRefusal(
+                'Galera topology peer %s could not be reached to confirm Primary and Synced state.'
+                % (member.get('name') or member['id']),
+                code='galera_peer_unhealthy',
+                fix='Ensure every Galera peer is running, Primary and Synced before stopping or restarting this node.',
+            ) from None
+    return peers, passwords
+
+
+def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera_vars, galera_status, galera_node, consent_guard):
+    """Enforce Galera/PXC quorum and startup config guards across all surfaces."""
+    warnings = []
+    extra_passwords = []
+    wsrep_on = _bool_var(galera_vars.get('wsrep_on'))
+    cluster_status = galera_status.get('wsrep_cluster_status')
+    cluster_size = _int_val(galera_status.get('wsrep_cluster_size'))
+    is_galera = bool(wsrep_on is True or (cluster_status in ('Primary', 'non-Primary', 'Disconnected')))
+    if not is_galera:
+        return None, warnings, extra_passwords
+
+    if cluster_status != 'Primary':
+        raise RemoteActionRefusal(
+            'This Galera node is not in a Primary component (wsrep_cluster_status=%s). Refusing to %s.'
+            % (cluster_status or 'unknown', verb),
+            code='galera_non_primary',
+            fix='Restore Primary quorum before stopping or restarting this node.',
+        )
+    if cluster_size is None or cluster_size <= 1:
+        raise RemoteActionRefusal(
+            'This is the only node in the Galera Primary component (wsrep_cluster_size=%s). '
+            'Refusing to %s the sole Primary node.' % (cluster_size if cluster_size is not None else 'unknown', verb),
+            code='galera_sole_primary',
+            fix='Ensure at least two other Primary Synced peers are online before stopping or restarting this node.',
+        )
+
+    local_state = _int_val(galera_status.get('wsrep_local_state'))
+    ready = _bool_var(galera_status.get('wsrep_ready'))
+    if local_state != 4 or ready is not True:
+        raise RemoteActionRefusal(
+            'This Galera node is not Synced and ready (wsrep_local_state=%s, wsrep_ready=%s).'
+            % (galera_status.get('wsrep_local_state_comment') or local_state, galera_status.get('wsrep_ready')),
+            code='galera_not_synced',
+            fix='Wait until this node is Synced and wsrep_ready=ON before stopping or restarting it.',
+        )
+
+    # Refuse persistent bootstrap config or empty gcomm:// cluster address.
+    addr_problem = _bootstrap_cluster_address_problem(galera_vars.get('wsrep_cluster_address'))
+    if addr_problem:
+        raise RemoteActionRefusal(
+            addr_problem,
+            code='galera_bootstrap_config',
+            fix='Configure wsrep_cluster_address with peer addresses and remove any persistent bootstrap flag.',
+        )
+    saved_cfg = ((galera_node or {}).get('install') or {}).get('config') or {}
+    if saved_cfg.get('wsrep_new_cluster') is True or saved_cfg.get('bootstrap_address') is True:
+        raise RemoteActionRefusal(
+            'Persistent --wsrep-new-cluster or bootstrap address is recorded for this Galera node.',
+            code='galera_bootstrap_config',
+            fix='Remove the persistent bootstrap option before restarting this node.',
+        )
+
+    cluster_weight = _int_val(galera_status.get('wsrep_cluster_weight'))
+    parsed_weight = _parse_pc_weight(galera_vars.get('wsrep_provider_options'))
+    if cluster_weight is not None and cluster_weight != cluster_size:
+        if parsed_weight is None:
+            raise RemoteActionRefusal(
+                'Galera node weights differ (wsrep_cluster_weight=%d for %d nodes), and this node\'s pc.weight '
+                'could not be read from wsrep_provider_options.' % (cluster_weight, cluster_size),
+                code='galera_weight_unknown',
+                fix='Verify pc.weight on every node before stopping or restarting this node.',
+            )
+        local_weight = parsed_weight
+        total_pc_weight = cluster_weight
+    else:
+        local_weight = parsed_weight if parsed_weight is not None else 1
+        total_pc_weight = cluster_weight if cluster_weight is not None else cluster_size
+
+    cluster_state_uuid = galera_status.get('wsrep_cluster_state_uuid')
+    gcomm_uuid = galera_status.get('wsrep_gcomm_uuid')
+
+    peers, extra_passwords = _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard)
+    peer_snapshot = []
+    if peers:
+        peer_weight_sum = 0
+        for peer in peers:
+            pstatus = peer['status']
+            pvars = peer['vars']
+            p_comp = pstatus.get('wsrep_cluster_status')
+            p_state = _int_val(pstatus.get('wsrep_local_state'))
+            p_ready = _bool_var(pstatus.get('wsrep_ready'))
+            p_desync = _bool_var(pvars.get('wsrep_desync'))
+            p_uuid = pstatus.get('wsrep_cluster_state_uuid')
+            if (p_comp != 'Primary' or p_state != 4 or p_ready is not True or p_desync is True
+                    or (cluster_state_uuid and p_uuid and p_uuid != cluster_state_uuid)):
+                raise RemoteActionRefusal(
+                    'Galera peer %s is not a healthy Synced Primary member (status=%s, state=%s, ready=%s, desync=%s).'
+                    % (peer['name'], p_comp, pstatus.get('wsrep_local_state_comment') or p_state,
+                       pstatus.get('wsrep_ready'), pvars.get('wsrep_desync')),
+                    code='galera_peer_unhealthy',
+                    fix='Wait until every Galera peer is Primary, Synced, wsrep_ready=ON and wsrep_desync=OFF.',
+                )
+            pw = _parse_pc_weight(pvars.get('wsrep_provider_options'))
+            if pw is None:
+                if cluster_weight is not None and cluster_weight != cluster_size:
+                    raise RemoteActionRefusal(
+                        'Galera peer %s pc.weight could not be read while cluster weights differ.' % peer['name'],
+                        code='galera_weight_unknown',
+                        fix='Verify pc.weight on every node before stopping or restarting this node.',
+                    )
+                pw = 1
+            peer_weight_sum += pw
+            peer_snapshot.append([peer['profile_id'], pstatus.get('wsrep_gcomm_uuid'), pw])
+        if len(peers) >= cluster_size - 1:
+            remaining_weight = peer_weight_sum
+        else:
+            remaining_weight = max(0, total_pc_weight - local_weight)
+    else:
+        remaining_weight = max(0, total_pc_weight - local_weight)
+        warnings.append(
+            'This connection is not opened as a topology, so peer Synced and wsrep_desync states were inferred from '
+            'wsrep_cluster_size (%d) and wsrep_cluster_weight (%d).' % (cluster_size, total_pc_weight)
+        )
+
+    # Quorum-loss guard (galera/gcomm/src/pc_proto.cpp:548-555): an ungraceful
+    # stop/crash yields left=0, so require remaining_synced_weight * 2 > total_pc_weight.
+    if remaining_weight * 2 <= total_pc_weight:
+        raise RemoteActionRefusal(
+            'Refusing to %s this Galera node: remaining Synced weight (%d of %d) would not retain a strict majority '
+            'if the node stops ungracefully.' % (verb, remaining_weight, total_pc_weight),
+            code='galera_quorum_loss',
+            fix='Add or restore another Primary Synced Galera node (or arbitrator) so remaining weight exceeds half of total weight.',
+        )
+
+    recv_q = _int_val(galera_status.get('wsrep_local_recv_queue'))
+    if recv_q and recv_q > 0:
+        warnings.append('This node currently has %d write sets in wsrep_local_recv_queue.' % recv_q)
+
+    impact = {
+        'kind': 'galera',
+        'cluster_size': cluster_size,
+        'cluster_state_uuid': cluster_state_uuid,
+        'member_uuid': gcomm_uuid,
+        'local_weight': local_weight,
+        'weight_before': total_pc_weight,
+        'weight_after': remaining_weight,
+        'quorum_before': True,
+        'quorum_after': remaining_weight * 2 > total_pc_weight,
+        'peers_checked': len(peers),
+        'primary_failover': False,
+        '_snapshot': {
+            'kind': 'galera',
+            'cluster_state_uuid': cluster_state_uuid,
+            'cluster_size': cluster_size,
+            'cluster_weight': total_pc_weight,
+            'local_weight': local_weight,
+            'gcomm_uuid': gcomm_uuid,
+            'peers': sorted(peer_snapshot),
+        },
+    }
+    return impact, warnings, extra_passwords
+
+
+def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error):
+    """Enforce Group Replication / InnoDB Cluster quorum and boot-rejoin guards across all surfaces."""
+    warnings = []
+    server_uuid = gr_vars.get('server_uuid')
+    bootstrap = _bool_var(gr_vars.get('group_replication_bootstrap_group'))
+    start_on_boot = _bool_var(gr_vars.get('group_replication_start_on_boot'))
+    single_primary = _bool_var(gr_vars.get('group_replication_single_primary_mode'))
+    group_name = (gr_vars.get('group_replication_group_name') or '').strip()
+    has_gr_vars = any(key in gr_vars for key in (
+        'group_replication_start_on_boot',
+        'group_replication_bootstrap_group',
+        'group_replication_single_primary_mode',
+    ))
+
+    if gr_members is None:
+        if bootstrap is True:
+            raise RemoteActionRefusal(
+                'group_replication_bootstrap_group is ON. Restarting this server would create a split group.',
+                code='gr_bootstrap_on',
+                fix='Set GLOBAL group_replication_bootstrap_group = OFF before restarting.',
+            )
+        if has_gr_vars:
+            raise RemoteActionRefusal(
+                'Group Replication is installed on this server, but performance_schema.replication_group_members '
+                'could not be read to verify majority quorum.',
+                code='gr_unreadable',
+                fix='Enable performance_schema and grant SELECT on performance_schema.replication_group_members.',
+            )
+        return None, warnings
+
+    if not gr_members:
+        if bootstrap is True:
+            raise RemoteActionRefusal(
+                'group_replication_bootstrap_group is ON. Restarting this server would create a split group.',
+                code='gr_bootstrap_on',
+                fix='Set GLOBAL group_replication_bootstrap_group = OFF before restarting.',
+            )
+        return None, warnings
+
+    local = next((m for m in gr_members if server_uuid and m.get('member_id') == server_uuid), None)
+    if (len(gr_members) == 1 and local is not None and local.get('state') == 'OFFLINE'
+            and not group_name and bootstrap is not True):
+        return None, warnings
+
+    # Active Group Replication member: enforce every guard (fail closed).
+    if bootstrap is True:
+        raise RemoteActionRefusal(
+            'group_replication_bootstrap_group is ON. Restarting this server would create a split group.',
+            code='gr_bootstrap_on',
+            fix='Set GLOBAL group_replication_bootstrap_group = OFF before stopping or restarting.',
+        )
+    total = len(gr_members)
+    reachable = [m for m in gr_members if m.get('state') not in ('UNREACHABLE', 'OFFLINE', 'ERROR', '')]
+    online = [m for m in gr_members if m.get('state') == 'ONLINE']
+    if total == 0 or len(reachable) <= total // 2:
+        raise RemoteActionRefusal(
+            'This Group Replication group currently lacks majority quorum (%d of %d reachable).'
+            % (len(reachable), total),
+            code='gr_no_quorum',
+            fix='Restore Group Replication quorum before stopping or restarting members.',
+        )
+    if local is None or local.get('state') != 'ONLINE':
+        raise RemoteActionRefusal(
+            'This Group Replication member is not ONLINE (state=%s).'
+            % (local.get('state') if local else 'unknown'),
+            code='gr_member_not_online',
+            fix='Ensure this member is ONLINE before stopping or restarting it.',
+        )
+    unhealthy = [m for m in gr_members if m.get('state') != 'ONLINE']
+    if unhealthy:
+        states = ', '.join(sorted({m.get('state') or 'UNKNOWN' for m in unhealthy}))
+        raise RemoteActionRefusal(
+            'Another Group Replication member is not ONLINE (%s). Refusing to %s while the group is degraded.'
+            % (states, verb),
+            code='gr_unhealthy_member',
+            fix='Wait until every group member is ONLINE before stopping or restarting this member.',
+        )
+    if len(online) <= 1:
+        raise RemoteActionRefusal(
+            'This is the only ONLINE member in the Group Replication group. Refusing to %s.' % verb,
+            code='gr_sole_member',
+            fix='Add ONLINE secondary members before stopping or restarting this member.',
+        )
+    if (len(online) - 1) <= (total // 2):
+        raise RemoteActionRefusal(
+            'Refusing to %s this Group Replication member: %d of %d members would remain ONLINE, '
+            'risking loss of majority quorum.' % (verb, len(online) - 1, total),
+            code='gr_quorum_loss',
+            fix='Ensure enough ONLINE members exist so at least a strict majority remains while this member is down.',
+        )
+
+    if action == 'service_restart' and start_on_boot is not True:
+        raise RemoteActionRefusal(
+            'group_replication_start_on_boot is OFF (or unknown). Restarting the service would boot this server '
+            'with Group Replication OFFLINE.',
+            code='gr_start_on_boot_off',
+            fix='Persist group_replication_start_on_boot = ON (SET PERSIST group_replication_start_on_boot = ON) '
+                'or use Cluster Stop/Start Group Replication.',
+        )
+    if action == 'service_stop' and start_on_boot is False:
+        warnings.append(
+            'group_replication_start_on_boot is OFF: when this service is started again, Group Replication will remain OFFLINE until started manually.'
+        )
+
+    member_role = local.get('role') or ''
+    primary_failover = False
+    if member_role == 'PRIMARY':
+        other_online = [m for m in online if m.get('member_id') != server_uuid]
+        if not other_online:
+            raise RemoteActionRefusal(
+                'This is the only ONLINE PRIMARY member with no secondary available for election.',
+                code='gr_sole_member',
+                fix='Ensure at least one ONLINE secondary member is present before stopping or restarting the primary.',
+            )
+        primary_failover = True
+        warnings.append(
+            'This member is the current Group Replication PRIMARY. %s will trigger a primary failover; '
+            'consider running Make primary in Cluster first.' % label
+        )
+
+    impact = {
+        'kind': 'group_replication',
+        'total_members': total,
+        'online_before': len(online),
+        'online_after': len(online) - 1,
+        'quorum_before': len(reachable) > total // 2,
+        'quorum_after': (len(online) - 1) > total // 2,
+        'member_uuid': server_uuid,
+        'member_role': member_role or None,
+        'single_primary_mode': single_primary,
+        'primary_failover': primary_failover,
+        'start_on_boot': start_on_boot,
+        '_snapshot': {
+            'kind': 'group_replication',
+            'member_uuid': server_uuid,
+            'single_primary_mode': single_primary,
+            'start_on_boot': start_on_boot,
+            'members': sorted([m.get('member_id'), m.get('state'), m.get('role')] for m in gr_members),
+        },
+    }
+    return impact, warnings
+
+
+def _read_systemd_units(run_ro, units):
+    argv = ['systemctl', 'show', '--property=' + galera_host.SERVICE_PROPERTIES, '--timestamp=unix', '--'] + list(units)
+    result = run_ro(argv)
+    output = result.get('output', '')
+    if result['exit_code'] != 0 and 'timestamp' in output.lower() and re.search(
+            r'(?:unrecognized|unknown|invalid|unsupported|not supported)', output, re.I):
+        argv.remove('--timestamp=unix')
+        result = run_ro(argv)
+        output = result.get('output', '')
+    lower = output.lower()
+    if (result['exit_code'] == 127 or 'system has not been booted with systemd' in lower
+            or ('failed to connect to bus' in lower and 'host is down' in lower)
+            or re.search(r'systemctl: (?:command )?not found', lower)):
+        raise RemoteActionRefusal(
+            'This SSH host does not run Linux with systemd.',
+            code='not_systemd',
+            fix='Manage this service directly on the host.',
+        )
+    return remote_service.parse_show(output, units)
+
+
+def _preflight(workspace, connection, profile_id, action, cancel_event=None, check_read_cancel=False):
+    """Run all preflight reads, refusals, transport trust and token-binding construction."""
+    store = workspace.store
+    spec = _check_action(action)
+    verb = spec['verb']
+    is_stopped_action = spec['stopped']
+
+    ctx = _resolve_target(store, connection, profile_id)
+    decision, typed_guard = _policy_decision(ctx)
+
+    raw_link = store.remote_access_get(profile_id)
+    if raw_link is None or not raw_link.get('ssh_connection_id'):
+        raise RemoteActionRefusal(
+            'No SSH connection is linked to this server.',
+            code='no_link',
+            fix='Link an SSH connection in Remote management.',
+        )
+    link = store.remote_access_effective(profile_id)
+    if link is None:
+        raise RemoteActionRefusal(
+            'The saved database endpoint changed after this SSH link was saved.',
+            code='invalid_link',
+            fix='Save the SSH link again in Remote management.',
+        )
+    link_core = remote_service._link_core(link)
+
+    try:
+        ssh = ssh_connections.get(store, link['ssh_connection_id'])
+    except ValueError:
+        raise RemoteActionRefusal(
+            'The linked SSH connection no longer exists.',
+            code='ssh_missing',
+            fix='Link an existing SSH connection in Remote management.',
+        ) from None
+
+    if remote_service._is_all_user(ssh.get('user')):
+        raise RemoteActionRefusal(
+            'A user named ALL conflicts with the sudoers ALL keyword. Use another SSH user name.',
+            code='sudo_unknown',
+            fix='Configure an SSH user name other than ALL.',
+            sudoers_line=None,
+        )
+
+    try:
+        trust = cluster_recovery._host_keys(ssh)
+    except ValueError as exc:
+        raise RemoteActionRefusal(
+            str(exc),
+            code='host_key_unknown',
+            fix="Trust this host's key in Files > SSH connections first.",
+        ) from None
+
+    galera_node = store.galera_node_effective(profile_id)
+    galera_node_revision = galera_node['revision'] if isinstance(galera_node, dict) else None
+    gcomm_from_store = ((galera_node or {}).get('install_provenance') or {}).get('gcomm_uuid')
+
+    _check_no_pending(profile_id, ssh['id'], link.get('unit'), workspace, gcomm_uuid=gcomm_from_store)
+
+    def current():
+        if check_read_cancel:
+            read_cancel.check()
+        if cancel_event is not None and cancel_event.is_set():
+            raise RemoteActionRefusal('Cancelled before SSH started. Nothing was run.', code='cancelled')
+        _recheck_consent(store, connection, profile_id, ctx)
+        if remote_service._link_core(store.remote_access_effective(profile_id)) != link_core:
+            raise RemoteActionRefusal('Remote management changed. Review again; nothing was run.', code='link_changed')
+        try:
+            latest_ssh = ssh_connections.get(store, ssh['id'])
+        except ValueError:
+            raise RemoteActionRefusal('The linked SSH connection was removed. Nothing was run.', code='ssh_missing') from None
+        if cluster_recovery._hash(latest_ssh) != cluster_recovery._hash(ssh):
+            raise RemoteActionRefusal('The SSH connection changed. Review again; nothing was run.', code='ssh_changed')
+
+    current()
+    ssh_secret = None
+    session_password = (connection.get('password')
+                        if isinstance(connection.get('password'), str) and connection.get('password')
+                        and ctx['active']['id'] == profile_id else None)
+    if session_password:
+        request_secrets.capture(session_password)
+    db_password = session_password
+    peer_passwords = []
+    try:
+        try:
+            ssh_secret = cluster_recovery._secret(ssh)
+        except ValueError as exc:
+            raise RemoteActionRefusal(str(exc), code='ssh_auth') from None
+
+        sql_data = _read_sql_state(workspace, ctx['route'], guard=current,
+                                   read_cluster=not is_stopped_action,
+                                   session_password=session_password)
+        sql = sql_data['sql']
+        pid = sql_data['pid']
+        pid_source = sql_data['pid_source']
+        db_password = sql_data['password']
+
+        if is_stopped_action and sql.get('answered'):
+            raise RemoteActionRefusal(
+                'The database server answered over SQL. Stop it before running Start.',
+                code='already_running',
+                fix='Use Restart or Stop while the server is running.',
+            )
+
+        current()
+        active_cancel = cancel_event if cancel_event is not None else (read_cancel.current() if check_read_cancel else None)
+        alias = cluster_recovery._host_key_alias(ssh)
+
+        def run_ro(argv, allow_truncated=False):
+            current()
+            result = galera_host.run(
+                argv, ssh, ssh_secret, SSH_READ_TIMEOUT,
+                cancel=active_cancel, cap=remote_service.OUTPUT_CAP,
+                host_key_alias=alias, read_only=True, before_login=current,
+            )
+            if check_read_cancel:
+                read_cancel.check()
+            if cancel_event is not None and cancel_event.is_set():
+                raise RemoteActionRefusal('Cancelled before SSH started. Nothing was run.', code='cancelled')
+            if result.get('truncated') and allow_truncated:
+                return result
+            if result.get('exit_code') in (None, 255) or result.get('outcome') == 'unknown' or result.get('truncated'):
+                err = remote_service._ssh_failure(result, ssh)
+                raise RemoteActionRefusal(
+                    _redact_text(str(err), ssh_secret, db_password),
+                    code=getattr(err, 'reason', None) or 'ssh_error',
+                )
+            return result
+
+        units = (link['unit'],) if link['unit'] else galera_host.SERVICE_CANDIDATES
+        services = _read_systemd_units(run_ro, units)
+
+        # SFTP reads: /etc/hostname, optional @@pid_file, optional Galera state files on stopped start.
+        host_hostname = None
+        grastate_parsed = None
+        gvwstate_parsed = None
+        sftp_notes = []
+        open_sftp = cluster_recovery._transport_function(sftp, 'SftpSession', ('host_key_alias', 'pin_known_hosts'))
+        try:
+            with open_sftp(secret=ssh_secret, before_login=current, host_key_alias=alias,
+                           pin_known_hosts=True, packet_timeout=SSH_READ_TIMEOUT,
+                           **ssh_connections.session_spec(ssh)) as remote:
+                current()
+                if (not is_stopped_action and pid is None
+                        and isinstance(sql.get('pid_file'), str) and sql['pid_file'] not in ('', 'NULL')):
+                    raw = remote_service._file(remote, sql['pid_file'], 64, sftp_notes)
+                    found = remote_service.parse_pid(raw)
+                    if found is not None:
+                        pid, pid_source = found, 'pid_file'
+                current()
+                raw_host = remote_service._file(remote, '/etc/hostname', 255, sftp_notes)
+                if raw_host is not None:
+                    try:
+                        host_hostname = raw_host.decode('utf-8').strip()
+                    except UnicodeError:
+                        host_hostname = None
+                if is_stopped_action and isinstance(galera_node, dict) and galera_recovery._uuid(gcomm_from_store):
+                    state_dir = galera_node.get('sftp_state_dir') or (galera_node.get('install') or {}).get('state_dir')
+                    if state_dir:
+                        try:
+                            state_dir = galera_recovery._path(state_dir, 'state_dir')
+                        except ValueError:
+                            raise RemoteActionRefusal(
+                                'This Galera node\'s saved state directory is invalid.',
+                                code='galera_state_unreadable',
+                            ) from None
+                        current()
+                        try:
+                            raw_gra = remote.read_small(state_dir.rstrip('/') + '/grastate.dat', limit=65536)
+                            grastate_parsed = galera_recovery.parse_grastate(raw_gra.decode('utf-8'))
+                        except (sftp.SftpError, UnicodeError) as exc:
+                            raise RemoteActionRefusal(
+                                'Could not read Galera grastate.dat over SFTP: %s' % _redact_text(str(exc), ssh_secret, db_password),
+                                code='galera_state_unreadable',
+                            ) from None
+                        if grastate_parsed.get('problems'):
+                            raise RemoteActionRefusal(
+                                'grastate.dat could not be parsed: ' + ' '.join(grastate_parsed['problems']),
+                                code='galera_state_unreadable',
+                            )
+                        current()
+                        try:
+                            raw_gvw = remote.read_small(state_dir.rstrip('/') + '/gvwstate.dat', limit=65536)
+                            gvwstate_parsed = galera_recovery.parse_gvwstate(raw_gvw.decode('utf-8'))
+                            if gvwstate_parsed.get('problems'):
+                                raise RemoteActionRefusal(
+                                    'gvwstate.dat could not be parsed: ' + ' '.join(gvwstate_parsed['problems']),
+                                    code='galera_state_unreadable',
+                                )
+                        except sftp.SftpError as exc:
+                            if getattr(exc, 'reason', None) != 'missing':
+                                raise RemoteActionRefusal(
+                                    'Could not read Galera gvwstate.dat over SFTP: %s' % _redact_text(str(exc), ssh_secret, db_password),
+                                    code='galera_state_unreadable',
+                                ) from None
+                        except UnicodeError:
+                            raise RemoteActionRefusal('gvwstate.dat is not valid UTF-8 text.', code='galera_state_unreadable') from None
+        except sftp.SftpError as exc:
+            raise RemoteActionRefusal(
+                _redact_text(str(exc), ssh_secret, db_password),
+                code=getattr(exc, 'reason', None) or 'ssh_error',
+            ) from None
+
+        chosen = remote_service.choose_unit(link['unit'], services, pid)
+        if chosen is None and is_stopped_action:
+            saved_lp = link.get('last_proved')
+            if isinstance(saved_lp, dict) and isinstance(saved_lp.get('unit'), str):
+                ok_lp, _r = remote_service.validate_last_proved(
+                    saved_lp, link['bound']['endpoint_fingerprint'], link['ssh_connection_id'], unit=saved_lp['unit'])
+                if ok_lp:
+                    candidate = remote_service.choose_unit(saved_lp['unit'], services, None)
+                    if candidate is not None:
+                        chosen = candidate
+
+        if chosen is None:
+            raise RemoteActionRefusal(
+                'No single service unit could be selected.',
+                code='no_unit',
+                fix='Save the service unit in Remote management.',
+            )
+        unit = chosen['unit']
+        remote_unit(unit)
+        if chosen.get('load_state') in ('not-found', 'masked', 'error', None):
+            raise RemoteActionRefusal(
+                'The service unit %s is %s.' % (unit, chosen.get('load_state') or 'unavailable'),
+                code='invalid_unit',
+                fix='Save the installed service unit in Remote management.',
+            )
+        if unit == galera_host.BOOTSTRAP_UNIT:
+            raise RemoteActionRefusal(
+                'mysql@bootstrap.service is a bootstrap unit and cannot be managed with normal service actions.',
+                code='bootstrap_unit',
+                fix='Save the normal database service unit in Remote management.',
+            )
+
+        _check_no_pending(profile_id, ssh['id'], unit, workspace, gcomm_uuid=gcomm_from_store)
+
+        # Build argv strictly on the server (no `--` after the verb; unit is validated by remote_unit).
+        argv = ['sudo', '-n', '--', 'systemctl', verb, unit]
+        try:
+            command = galera_host._command(argv, remote_action=True)
+        except ValueError as exc:
+            raise RemoteActionRefusal(str(exc), code='invalid_command') from None
+
+        # Local SSH transport trust audit (no remote login).
+        try:
+            transport = cluster_recovery._transport_trust(ssh, trust, argv)
+        except ValueError as exc:
+            raise RemoteActionRefusal(str(exc), code='transport_untrusted') from None
+
+        # Exact per-verb passwordless sudo verification.
+        verb_sudo, sudo_matched = remote_service.check_sudo_verb(run_ro, ssh['user'], unit, verb=verb)
+        if verb_sudo['status'] != 'ok':
+            raise RemoteActionRefusal(
+                verb_sudo['detail'],
+                code='sudo_' + verb_sudo['status'],
+                fix=('Install sudo and grant passwordless sudo for systemctl %s %s.' % (verb, unit)
+                     if verb_sudo['status'] == 'missing' else
+                     'Grant passwordless sudo for systemctl %s %s on this host.' % (verb, unit)),
+                sudoers_line=verb_sudo.get('sudoers_line'),
+            )
+
+        warnings = []
+        cluster_impact = None
+        cluster_snapshot = {'kind': 'none'}
+        member_uuid = None
+
+        safe_fragment = (_redact_text(chosen['fragment_path'], ssh_secret, db_password)
+                         if chosen.get('fragment_path') else None)
+
+        if not is_stopped_action:
+            if chosen.get('active_state') != 'active':
+                raise RemoteActionRefusal(
+                    'The service %s is not active (%s).' % (unit, chosen.get('active_state') or 'unknown'),
+                    code='not_active',
+                    fix='Start the service instead.' if chosen.get('active_state') in ('inactive', 'failed')
+                    else 'Wait for the service state to settle and refresh.',
+                )
+            proof = remote_service.prove(sql, chosen, pid, host_hostname, pid_source=pid_source, ssh_user=ssh['user'])
+            if proof['status'] != 'proved':
+                raise RemoteActionRefusal(
+                    'Same-machine proof is %s: %s' % (proof['status'], proof['detail']),
+                    code='proof_' + proof['status'],
+                    fix='Establish full same-machine proof (matching PID, start time and hostname) before running service actions.',
+                )
+            proof_out = dict(
+                proof,
+                mode='live',
+                main_pid=chosen.get('main_pid'),
+                started_at=chosen.get('started_at'),
+                fragment_path=safe_fragment,
+                timeout_stop_s=chosen.get('timeout_stop_s'),
+                timeout_start_s=chosen.get('timeout_start_s'),
+            )
+            safe_sql_host = (_redact_text(remote_service._hostname_label(sql.get('hostname')), ssh_secret, db_password)
+                             if remote_service._hostname_label(sql.get('hostname')) else None)
+            safe_ssh_host = (_redact_text(remote_service._hostname_label(host_hostname), ssh_secret, db_password)
+                             if remote_service._hostname_label(host_hostname) else None)
+            proof_facts = {
+                'mode': 'live',
+                'status': 'proved',
+                'main_pid': chosen.get('main_pid'),
+                'started_at': chosen.get('started_at'),
+                'fragment_path': safe_fragment,
+                'sql_hostname': safe_sql_host,
+                'host_hostname': safe_ssh_host,
+                'pid_source': pid_source,
+            }
+
+            # Cluster quorum guards on EVERY surface (Galera and Group Replication).
+            galera_impact, g_warn, peer_passwords = _check_galera_quorum(
+                action, verb, workspace, ctx, profile_id,
+                sql_data['galera_vars'], sql_data['galera_status'], galera_node, current,
+            )
+            if galera_impact is not None:
+                cluster_snapshot = galera_impact.pop('_snapshot')
+                cluster_impact = galera_impact
+                member_uuid = galera_impact.get('member_uuid')
+                warnings.extend(g_warn)
+                if member_uuid:
+                    _check_no_pending(profile_id, ssh['id'], unit, workspace, gcomm_uuid=member_uuid)
+            else:
+                gr_impact, gr_warn = _check_gr_quorum(
+                    action, verb, spec['label'],
+                    sql_data['gr_vars'], sql_data['gr_members'], sql_data['gr_members_error'],
+                )
+                if gr_impact is not None:
+                    cluster_snapshot = gr_impact.pop('_snapshot')
+                    cluster_impact = gr_impact
+                    member_uuid = gr_impact.get('member_uuid')
+                    warnings.extend(gr_warn)
+        else:
+            if chosen.get('active_state') not in ('inactive', 'failed') or chosen.get('main_pid') != 0:
+                raise RemoteActionRefusal(
+                    'The service %s is not cleanly stopped (state=%s, MainPID=%s).'
+                    % (unit, chosen.get('active_state') or 'unknown', chosen.get('main_pid')),
+                    code='not_stopped',
+                    fix='Wait for the service to stop completely before starting it.',
+                )
+            saved_lp = link.get('last_proved')
+            ok_lp, lp_reason = remote_service.validate_last_proved(
+                saved_lp, link['bound']['endpoint_fingerprint'], link['ssh_connection_id'],
+                unit=unit, host_key_fingerprint=trust['fingerprint'],
+                host_hostname=host_hostname, require_hostname=True,
+            )
+            if not ok_lp:
+                raise RemoteActionRefusal(
+                    lp_reason or 'Saved same-machine proof is missing or does not match.',
+                    code='proof_missing' if not isinstance(saved_lp, dict) else 'proof_mismatch',
+                    fix='Start the service on the host and refresh Service status to save current same-machine proof.',
+                )
+            # Galera stopped UUID and startup-config check if linked as a Galera node.
+            grastate_uuid = None
+            gvwstate_my_uuid = None
+            if isinstance(galera_node, dict) and galera_recovery._uuid(gcomm_from_store):
+                saved_cfg = (galera_node.get('install') or {}).get('config') or {}
+                if saved_cfg.get('wsrep_new_cluster') is True or saved_cfg.get('bootstrap_address') is True:
+                    raise RemoteActionRefusal(
+                        'Persistent --wsrep-new-cluster or bootstrap address is recorded for this Galera node.',
+                        code='galera_bootstrap_config',
+                        fix='Remove the persistent bootstrap option before starting this node.',
+                    )
+                addr_prob = _bootstrap_cluster_address_problem(saved_cfg.get('wsrep_cluster_address'))
+                if addr_prob:
+                    raise RemoteActionRefusal(addr_prob, code='galera_bootstrap_config')
+                if gvwstate_parsed is not None:
+                    if galera_recovery._fixed_uuid(gvwstate_parsed['my_uuid']) != galera_recovery._fixed_uuid(gcomm_from_store):
+                        raise RemoteActionRefusal(
+                            'The SSH host gvwstate.dat UUID does not match this Galera node\'s last proved communication UUID.',
+                            code='galera_uuid_mismatch',
+                            fix='Verify that the linked SSH host is the same Galera node.',
+                        )
+                    gvwstate_my_uuid = gvwstate_parsed['my_uuid']
+                if grastate_parsed is not None:
+                    grastate_uuid = grastate_parsed.get('uuid')
+                member_uuid = gcomm_from_store
+
+            lp_summary = remote_service.last_proved_summary(
+                saved_lp, link['bound']['endpoint_fingerprint'], link['ssh_connection_id'],
+                unit=unit, host_key_fingerprint=trust['fingerprint'],
+                host_hostname=host_hostname, require_hostname=True,
+            )
+            proof_out = {
+                'mode': 'last_proved',
+                'status': 'proved',
+                'detail': 'Matched saved same-machine proof from %s and live /etc/hostname.'
+                          % (lp_summary.get('proved_at') or 'earlier read'),
+                'last_proved': lp_summary,
+                'fragment_path': safe_fragment,
+                'timeout_stop_s': chosen.get('timeout_stop_s'),
+                'timeout_start_s': chosen.get('timeout_start_s'),
+            }
+            safe_ssh_host = (_redact_text(remote_service._hostname_label(host_hostname), ssh_secret, db_password)
+                             if remote_service._hostname_label(host_hostname) else None)
+            proof_facts = {
+                'mode': 'last_proved',
+                'proved_at': saved_lp.get('proved_at'),
+                'endpoint_fingerprint': saved_lp.get('endpoint_fingerprint'),
+                'ssh_connection_id': saved_lp.get('ssh_connection_id'),
+                'unit': saved_lp.get('unit'),
+                'host_key_fingerprint': saved_lp.get('host_key_fingerprint'),
+                'hostname': safe_ssh_host,
+                'fragment_path': safe_fragment,
+                'grastate_uuid': grastate_uuid,
+                'gvwstate_my_uuid': gvwstate_my_uuid,
+            }
+
+        # Re-read local authority and host keys after network/local-tool work.
+        current()
+        latest_keys = cluster_recovery._host_keys(ssh)
+        if latest_keys != trust:
+            raise RemoteActionRefusal(
+                'The SSH trusted-key file changed during preflight. Review again; nothing was run.',
+                code='host_key_changed',
+            )
+
+        identity = {
+            'database': dbops.connection_identity(ctx['route'], ctx['safety']),
+            'ssh_fingerprint': ssh_connections._fingerprint(ssh),
+            'requesting_endpoint': dbops.identity_endpoint(dbops.connection_identity(connection)),
+        }
+        cluster_snapshot_hash = cluster_recovery._hash(cluster_snapshot)
+        details = {
+            'action': action,
+            'argv': list(argv),
+            'unit': unit,
+            'ssh_id': ssh['id'],
+            'ssh_record_hash': cluster_recovery._hash(ssh),
+            'host_key_fingerprint': trust['fingerprint'],
+            'known_hosts_hash': trust['file_hash'],
+            'ssh_known_hosts_path': trust['path'],
+            'transport': transport,
+            'remote_access_revision': link['revision'],
+            'galera_node_revision': galera_node_revision,
+            'proof_facts': proof_facts,
+            'sudo_matched_command': sudo_matched,
+            'cluster_snapshot_hash': cluster_snapshot_hash,
+            'order': None,
+            'ack': None,
+        }
+        profile_name = ctx['profile'].get('name') or profile_id
+        ssh_target = '%s@%s:%s' % (transport['user'], ssh['host'], ssh.get('port') or 22)
+        return {
+            'ctx': ctx,
+            'decision': decision,
+            'typed_guard': typed_guard,
+            'profile_name': profile_name,
+            'link': link,
+            'link_core': link_core,
+            'ssh': ssh,
+            'ssh_secret': ssh_secret,
+            'session_password': session_password,
+            'db_password': db_password,
+            'peer_passwords': peer_passwords,
+            'trust': trust,
+            'transport': transport,
+            'ssh_target': ssh_target,
+            'service': chosen,
+            'unit': unit,
+            'verb': verb,
+            'label': spec['label'],
+            'argv': argv,
+            'command': command,
+            'proof': proof_out,
+            'proof_facts': proof_facts,
+            'sudo': dict(verb_sudo, verb=verb, matched_command=sudo_matched),
+            'sudo_matched': sudo_matched,
+            'cluster_impact': cluster_impact,
+            'cluster_kind': cluster_impact['kind'] if cluster_impact else None,
+            'member_uuid': member_uuid,
+            'warnings': warnings,
+            'identity': identity,
+            'details': details,
+            'sql_version': sql.get('version'),
+            'host_hostname': host_hostname,
+        }
+    except RemoteActionRefusal:
+        raise
+    except read_cancel.CancelledRead:
+        raise
+    except Exception as exc:
+        raise RemoteActionRefusal(
+            _redact_text(str(exc), ssh_secret, db_password, *peer_passwords),
+            code='preflight_error',
+        ) from None
+
+
+@request_secrets.scoped
+def plan(payload, workspace):
+    """Plan one reviewed Phase 2 service action and issue a bound one-use review token."""
+    from . import ui
+    _check_workspace(workspace)
+    _check_fields(payload, PLAN_FIELDS)
+    connection = _check_connection_dict(payload['connection'])
+    profile_id = _check_profile_id(payload['profile_id'])
+    action = payload['action']
+    _check_action(action)
+    _check_options(payload['options'], action)
+
+    read_cancel.check()
+    pre = _preflight(workspace, connection, profile_id, action, check_read_cancel=True)
+    tokens = ui._review_tokens(workspace)
+    review_token = tokens.issue(OPERATION, pre['identity'], pre['details'])
+    progress_id = secrets.token_hex(16)
+    policy_out = {
+        key: pre['decision'].get(key)
+        for key in ('action', 'kind', 'category', 'connection_type', 'read_only', 'tone', 'title', 'text')
+    }
+    return {
+        'schema': PLAN_SCHEMA,
+        'action': action,
+        'label': pre['label'],
+        'danger': True,
+        'profile_id': profile_id,
+        'profile_name': pre['profile_name'],
+        'unit': pre['unit'],
+        'ssh_target': pre['ssh_target'],
+        'host_key_fingerprint': pre['trust']['fingerprint'],
+        'runs_as': 'root via sudo -n',
+        'commands': [{
+            'profile_id': profile_id,
+            'profile_name': pre['profile_name'],
+            'unit': pre['unit'],
+            'argv': list(pre['argv']),
+            'command': pre['command'],
+        }],
+        'proof': pre['proof'],
+        'sudo': pre['sudo'],
+        'cluster_impact': pre['cluster_impact'],
+        'warnings': pre['warnings'],
+        'typed_guard': pre['typed_guard'],
+        'progress_id': progress_id,
+        'review_token': review_token,
+        'expires_in': tokens.ttl,
+        'policy': policy_out,
+    }
+
+
+def _verify_after(workspace, pre, cancel_event):
+    """Bounded cancellable post-action verification poll (Design section 2.3)."""
+    action = pre['details']['action']
+    unit = pre['unit']
+    ssh = pre['ssh']
+    ssh_secret = pre['ssh_secret']
+    alias = cluster_recovery._host_key_alias(ssh)
+    before_pid = pre['service'].get('main_pid')
+    before_started = pre['service'].get('started_at')
+    cluster_kind = pre['cluster_kind']
+    before_gr_role = (pre['cluster_impact'] or {}).get('member_role')
+    before_galera_uuid = (pre['cluster_impact'] or {}).get('cluster_state_uuid')
+    verify_timeout = VERIFY_GALERA_TIMEOUT_S if cluster_kind == 'galera' else VERIFY_TIMEOUT_S
+    deadline = time.monotonic() + verify_timeout
+    last_galera_joining = False
+    last_snapshot = {}
+    recorded_proof = None
+
+    def poll_guard():
+        if cancel_event.is_set():
+            raise RemoteActionRefusal('Verification cancelled.', code='cancelled')
+        latest_profile = workspace.store.get('profile', pre['ctx']['profile']['id'])
+        if not isinstance(latest_profile, dict) or not _same_endpoint(latest_profile, pre['ctx']['profile']):
+            raise RemoteActionRefusal('The saved endpoint changed during verification.', code='endpoint_changed')
+
+    while True:
+        if cancel_event.is_set():
+            return {
+                'state': 'cancelled',
+                'detail': 'Verification was cancelled after the command exited 0.',
+            }, None
+
+        # 1. Read systemd state for the single canonical unit.
+        svc = None
+        try:
+            res = galera_host.run(
+                ['systemctl', 'show', '--property=' + galera_host.SERVICE_PROPERTIES, '--timestamp=unix', '--', unit],
+                ssh, ssh_secret, SSH_READ_TIMEOUT,
+                cancel=cancel_event, cap=remote_service.OUTPUT_CAP,
+                host_key_alias=alias, read_only=True, before_login=poll_guard,
+            )
+            out = res.get('output', '')
+            if res.get('exit_code') != 0 and 'timestamp' in out.lower() and re.search(
+                    r'(?:unrecognized|unknown|invalid|unsupported|not supported)', out, re.I):
+                res = galera_host.run(
+                    ['systemctl', 'show', '--property=' + galera_host.SERVICE_PROPERTIES, '--', unit],
+                    ssh, ssh_secret, SSH_READ_TIMEOUT,
+                    cancel=cancel_event, cap=remote_service.OUTPUT_CAP,
+                    host_key_alias=alias, read_only=True, before_login=poll_guard,
+                )
+                out = res.get('output', '')
+            if res.get('outcome') != 'unknown' and res.get('exit_code') not in (None, 255):
+                parsed = remote_service.parse_show(out, (unit,))
+                svc = remote_service.choose_unit(unit, parsed, None)
+        except Exception:
+            svc = None
+
+        if cancel_event.is_set():
+            return {
+                'state': 'cancelled',
+                'detail': 'Verification was cancelled after the command exited 0.',
+            }, None
+
+        # 2. Check SQL.
+        sql_ping_ok = False
+        sql_answered = False
+        sql_state = None
+        if action == 'service_stop':
+            try:
+                conn, _pw = _open_sql(workspace, pre['ctx']['route'], guard=poll_guard,
+                                      session_password=pre.get('session_password'))
+                with conn:
+                    conn.query_rows(SQL_PING)
+                    sql_answered = True
+            except PartialReadError:
+                sql_answered = True
+            except ConnectorError as exc:
+                sql_answered = galera_peers._server_answered(exc)
+            except Exception:
+                sql_answered = False
+            last_snapshot = {
+                'active_state': svc.get('active_state') if svc else None,
+                'sub_state': svc.get('sub_state') if svc else None,
+                'main_pid': svc.get('main_pid') if svc else None,
+                'sql_answered': sql_answered,
+            }
+            if svc and svc.get('active_state') in ('inactive', 'failed') and svc.get('main_pid') == 0 and not sql_answered:
+                return dict(last_snapshot, state='verified', detail='The service is stopped and SQL is not answering.'), None
+        else:
+            # service_start or service_restart
+            pid = None
+            pid_source = None
+            host_hostname = None
+            try:
+                conn, _pw = _open_sql(workspace, pre['ctx']['route'], guard=poll_guard,
+                                      session_password=pre.get('session_password'))
+                with conn:
+                    conn.query_rows(SQL_PING)
+                    sql_ping_ok = True
+                    sql_answered = True
+            except Exception:
+                sql_ping_ok = False
+            if sql_ping_ok:
+                sql_state = _read_sql_state(workspace, pre['ctx']['route'], guard=poll_guard,
+                                            read_cluster=True, session_password=pre.get('session_password'))
+                pid = sql_state['pid']
+                pid_source = sql_state['pid_source']
+                open_sftp = cluster_recovery._transport_function(sftp, 'SftpSession', ('host_key_alias', 'pin_known_hosts'))
+                try:
+                    with open_sftp(secret=ssh_secret, before_login=poll_guard, host_key_alias=alias,
+                                   pin_known_hosts=True, packet_timeout=SSH_READ_TIMEOUT,
+                                   **ssh_connections.session_spec(ssh)) as remote:
+                        notes = []
+                        if pid is None and isinstance(sql_state['sql'].get('pid_file'), str) and sql_state['sql']['pid_file'] not in ('', 'NULL'):
+                            raw = remote_service._file(remote, sql_state['sql']['pid_file'], 64, notes)
+                            found = remote_service.parse_pid(raw)
+                            if found is not None:
+                                pid, pid_source = found, 'pid_file'
+                        raw_host = remote_service._file(remote, '/etc/hostname', 255, notes)
+                        if raw_host is not None:
+                            try:
+                                host_hostname = raw_host.decode('utf-8').strip()
+                            except UnicodeError:
+                                host_hostname = None
+                except Exception:
+                    pass
+
+            active_ok = bool(
+                svc and svc.get('active_state') == 'active' and svc.get('sub_state') == 'running'
+                and svc.get('main_pid') is not None and svc.get('main_pid') > 0
+            )
+            restarted_ok = True
+            if action == 'service_restart' and svc is not None:
+                restarted_ok = (svc.get('main_pid') != before_pid) or (svc.get('started_at') != before_started)
+            proof = (remote_service.prove(sql_state['sql'], svc, pid, host_hostname, pid_source=pid_source, ssh_user=ssh['user'])
+                     if sql_state is not None and svc is not None else {'status': 'unknown'})
+            proof_ok = proof.get('status') == 'proved'
+            last_snapshot = {
+                'active_state': svc.get('active_state') if svc else None,
+                'sub_state': svc.get('sub_state') if svc else None,
+                'main_pid': svc.get('main_pid') if svc else None,
+                'started_at': svc.get('started_at') if svc else None,
+                'sql_answered': sql_ping_ok,
+                'proof_status': proof.get('status'),
+            }
+
+            if active_ok and restarted_ok and sql_ping_ok and proof_ok:
+                # Update persisted last_proved once per verify on live proof.
+                proved_record = recorded_proof
+                if recorded_proof is None:
+                    safe_host = (_redact_text(host_hostname, ssh_secret, pre['db_password'])[:255]
+                                 if isinstance(host_hostname, str) and host_hostname.strip() else None)
+                    if safe_host is not None and not any(ch.isspace() for ch in safe_host):
+                        candidate_proof = {
+                            'proved_at': _now_iso(),
+                            'endpoint_fingerprint': pre['link']['bound']['endpoint_fingerprint'],
+                            'ssh_connection_id': pre['link']['ssh_connection_id'],
+                            'unit': unit,
+                            'host_key_fingerprint': pre['trust']['fingerprint'],
+                            'hostname': safe_host,
+                        }
+                        try:
+                            remote_service.record_last_proved(
+                                workspace.store, pre['ctx']['profile']['id'], candidate_proof,
+                                expect_revision=pre['link']['revision'],
+                            )
+                            recorded_proof = candidate_proof
+                            proved_record = candidate_proof
+                        except ValueError:
+                            pass
+
+                # Cluster-specific post-verification when applicable.
+                g_status = sql_state['galera_status']
+                g_vars = sql_state['galera_vars']
+                is_galera = (cluster_kind == 'galera' or _bool_var(g_vars.get('wsrep_on')) is True
+                             or g_status.get('wsrep_cluster_status') in ('Primary', 'non-Primary', 'Disconnected'))
+                if is_galera:
+                    comp = g_status.get('wsrep_cluster_status')
+                    lstate = _int_val(g_status.get('wsrep_local_state'))
+                    ready = _bool_var(g_status.get('wsrep_ready'))
+                    cuuid = g_status.get('wsrep_cluster_state_uuid')
+                    if lstate in (2, 3):
+                        last_galera_joining = True
+                    uuid_ok = not before_galera_uuid or not cuuid or cuuid == before_galera_uuid
+                    if comp == 'Primary' and ready is True and lstate == 4 and uuid_ok:
+                        return dict(
+                            last_snapshot,
+                            state='verified',
+                            cluster_status=comp,
+                            local_state=lstate,
+                            detail='The service is running, proved, and Synced in the Primary Galera component.',
+                        ), proved_record
+                elif cluster_kind == 'group_replication' or (sql_state['gr_members'] and len(sql_state['gr_members']) > 0):
+                    members = sql_state['gr_members'] or []
+                    suuid = sql_state['gr_vars'].get('server_uuid')
+                    local_m = next((m for m in members if suuid and m.get('member_id') == suuid), None)
+                    online = [m for m in members if m.get('state') == 'ONLINE']
+                    if local_m and local_m.get('state') == 'ONLINE' and len(online) > len(members) // 2:
+                        new_role = local_m.get('role') or None
+                        switched = bool(before_gr_role == 'PRIMARY' and new_role and new_role != 'PRIMARY')
+                        detail = 'The service is running, proved, and ONLINE in Group Replication (%s).' % (new_role or 'ONLINE')
+                        if switched:
+                            detail += ' Primary role moved to another member.'
+                        return dict(
+                            last_snapshot,
+                            state='verified',
+                            member_state='ONLINE',
+                            member_role=new_role,
+                            primary_switched=switched,
+                            detail=detail,
+                        ), proved_record
+                else:
+                    return dict(
+                        last_snapshot,
+                        state='verified',
+                        detail='The service is active, SQL answers, and same-machine proof succeeded.',
+                    ), proved_record
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if last_galera_joining:
+                return dict(
+                    last_snapshot,
+                    state='joining',
+                    detail='The service started and is still syncing (Joining/Joined) with the Galera cluster.',
+                ), None
+            return dict(
+                last_snapshot,
+                state='timeout',
+                detail='The command exited 0, but verification did not confirm the expected state within %d seconds.'
+                       % verify_timeout,
+            ), None
+        cancel_event.wait(min(VERIFY_POLL_S, remaining))
+
+
+def _read_after_report(workspace, pre):
+    """Best-effort post-action remote-service-1.1 report; never fails a completed run."""
+    try:
+        def endpoint_guard():
+            latest = workspace.store.get('profile', pre['ctx']['profile']['id'])
+            if not isinstance(latest, dict) or not _same_endpoint(latest, pre['ctx']['profile']):
+                raise ValueError('The saved endpoint changed.')
+
+        conn, db_pw = _open_sql(workspace, pre['ctx']['route'], guard=endpoint_guard,
+                                session_password=pre.get('session_password'))
+        with conn:
+            return remote_service.read_service(
+                workspace.store, pre['ctx']['profile']['id'], conn,
+                guard=endpoint_guard,
+                database_password=db_pw,
+                read_only=pre['ctx']['safety']['read_only'],
+            )
+    except Exception:
+        return None
+
+
+def _refused_result(action, profile_id, unit, command, message, outcome, audit_id, progress_id):
+    return {
+        'schema': RESULT_SCHEMA,
+        'action': action,
+        'status': 'refused',
+        'outcome': outcome,
+        'message': message,
+        'audit_id': audit_id,
+        'progress_id': progress_id,
+        'steps': [{
+            'profile_id': profile_id,
+            'unit': unit,
+            'command': command,
+            'exit_code': None,
+            'outcome': 'not_sent',
+            'output': '',
+            'truncated': False,
+            'reason': message,
+            'verification': None,
+        }],
+        'after_report': None,
+    }
+
+
+@request_secrets.scoped
+def run(payload, workspace):
+    """Execute one reviewed Phase 2 service action with spawn-guard re-checks, audit and verification."""
+    from . import ui
+    _check_workspace(workspace)
+    _check_fields(payload, RUN_FIELDS)
+    connection = _check_connection_dict(payload['connection'])
+    profile_id = _check_profile_id(payload['profile_id'])
+    action = payload['action']
+    _check_action(action)
+    _check_options(payload['options'], action)
+
+    review_token = payload['review_token']
+    if not isinstance(review_token, str):
+        raise RemoteActionRefusal('Send the review_token string from plan.', code='invalid_request')
+    typed = payload['typed']
+    if typed is not None and (not isinstance(typed, str) or len(typed) > 512):
+        raise RemoteActionRefusal('typed must be a string or null.', code='invalid_request')
+    progress_id = payload['progress_id']
+    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.match(progress_id):
+        raise RemoteActionRefusal('Send a valid progress_id.', code='invalid_request')
+
+    store = workspace.store
+    # Build initial audit trail before authorization checks so every refusal is audited.
+    initial_profile = store.get('profile', profile_id)
+    initial_route = ({k: initial_profile[k] for k in ENDPOINT_FIELDS if k in initial_profile}
+                     if isinstance(initial_profile, dict) else {k: connection[k] for k in ENDPOINT_FIELDS if k in connection})
+    initial_route['profile_id'] = profile_id
+    if connection.get('group_name'):
+        initial_route['group_name'] = connection['group_name']
+    initial_safety = dbops.connection_safety(initial_profile, connection, store=store)
+    initial_policy = dbops.decide('risky', initial_safety['type'], initial_safety['read_only'],
+                                  (initial_profile or {}).get('name') or profile_id)
+    audit = dbops.AuditTrail(store, OPERATION, 'ui', connection=initial_route,
+                             safety=initial_safety, policy=initial_policy)
+
+    run_key = _run_key(workspace, profile_id)
+    gcomm_run_key = None
+    event = threading.Event()
+    owner = _owner_key(connection, profile_id, connection.get('group_name'))
+    with cluster_recovery._RUN_LOCK:
+        if run_key in cluster_recovery._RUNS:
+            msg = 'A service action is already running on this node. Nothing was run.'
+            audit.outcome([], 'refused', outcome='busy', message=msg,
+                          target={'action': action, 'profile_id': profile_id})
+            return _refused_result(action, profile_id, None, None, msg, 'busy', audit.id, progress_id)
+        cluster_recovery._RUNS[run_key] = {
+            'owner': owner,
+            'profile_id': profile_id,
+            'progress_id': progress_id,
+            'event': event,
+            'kind': OPERATION,
+        }
+
+    progress = None
+    spawned = False
+    pre = None
+    command = None
+    unit = None
+    ssh_secret = None
+    db_password = None
+    peer_passwords = []
+    try:
+        # Step 1: resolve context, policy and typed guard before SSH preflight.
+        ctx = _resolve_target(store, connection, profile_id)
+        audit.connection = dict(ctx['route'])
+        audit.safety = ctx['safety']
+        decision, typed_guard = _policy_decision(ctx)
+        audit.policy = decision
+
+        if typed_guard is not None and (not isinstance(typed, str) or typed != typed_guard):
+            raise RemoteActionRefusal(
+                'Type the connection name "%s" exactly before running this action. Nothing was run.' % typed_guard,
+                code='typed_guard',
+            )
+
+        # Step 2: full preflight re-run + non-consuming token verification.
+        pre = _preflight(workspace, connection, profile_id, action, cancel_event=event, check_read_cancel=False)
+        unit = pre['unit']
+        command = pre['command']
+        ssh_secret = pre['ssh_secret']
+        db_password = pre['db_password']
+        peer_passwords = list(pre['peer_passwords'])
+
+        if pre['member_uuid'] and galera_recovery._uuid(pre['member_uuid']):
+            gcomm_run_key = cluster_recovery._run_key(
+                workspace, {'node': profile_id, 'last_proved_gcomm_uuid': pre['member_uuid']})
+            with cluster_recovery._RUN_LOCK:
+                if gcomm_run_key in cluster_recovery._RUNS:
+                    gcomm_run_key = None
+                    raise RemoteActionRefusal(
+                        'A host command is already running on this node. Nothing was run.',
+                        code='busy',
+                    )
+                cluster_recovery._RUNS[gcomm_run_key] = cluster_recovery._RUNS[run_key]
+
+        audit.connection = dict(
+            ctx['route'],
+            ssh_host=pre['ssh']['host'],
+            ssh_user=pre['ssh'].get('user'),
+            ssh_port=pre['ssh'].get('port'),
+        )
+        audit.password = ssh_secret
+        audit.server(pre['cluster_kind'], pre['sql_version'])
+
+        try:
+            consume = ui._review_tokens(workspace).consumer(review_token, OPERATION, pre['identity'], pre['details'])
+        except ValueError as exc:
+            raise RemoteActionRefusal(str(exc), code='review') from None
+
+        # Step 3: secret safety assertion, progress start, cross-process pending claim.
+        if ssh_secret and any(ssh_secret in part for part in pre['argv']):
+            raise RemoteActionRefusal('A saved secret cannot be part of a host command. Nothing was run.', code='secret_in_argv')
+        if event.is_set():
+            raise RemoteActionRefusal('Cancelled before SSH started. Nothing was run.', code='cancelled')
+
+        ssh_timeout = _ssh_timeout_seconds(pre['service'])
+        progress = ui._action_progress(workspace).start(progress_id, 1, timeout=ssh_timeout)
+        if progress is None:
+            raise RemoteActionRefusal(
+                'This action progress ID was already used. Review again; nothing was run.',
+                code='progress_reused',
+            )
+        progress.cancel = event
+        progress.set('checking')
+
+        audit_target = {
+            'action': action,
+            'profile_id': profile_id,
+            'unit': unit,
+            'ssh_id': pre['ssh']['id'],
+            'host_key_fingerprint': pre['trust']['fingerprint'],
+            'remote_access_revision': pre['link']['revision'],
+            'spawned_at': None,
+            'cluster_kind': pre['cluster_kind'],
+            'member_uuid': pre['member_uuid'],
+        }
+        audit_verified = {
+            'proof': pre['proof_facts'],
+            'sudo': {
+                'status': pre['sudo']['status'],
+                'verb': pre['verb'],
+                'matched_command': pre['sudo_matched'],
+            },
+            'quorum_before': pre['cluster_impact'],
+        }
+        preparation_started = time.monotonic()
+        _claim_attempt(
+            audit, profile_id, pre['ssh']['id'], unit, workspace,
+            command, audit_target, audit_verified, gcomm_uuid=pre['member_uuid'],
+        )
+
+        # Step 4: final_check() inside cluster_recovery._SpawnGuard right before Popen.
+        def final_check():
+            latest_ctx = _recheck_consent(store, connection, profile_id, ctx)
+            _policy_decision(latest_ctx)
+            latest_link = store.remote_access_effective(profile_id)
+            if remote_service._link_core(latest_link) != pre['link_core']:
+                raise RemoteActionRefusal('Remote management changed before spawn. Review again; nothing was run.', code='link_changed')
+            try:
+                latest_ssh = ssh_connections.get(store, pre['ssh']['id'])
+            except ValueError:
+                raise RemoteActionRefusal('The SSH connection was removed before spawn. Nothing was run.', code='ssh_missing') from None
+            if cluster_recovery._hash(latest_ssh) != pre['details']['ssh_record_hash']:
+                raise RemoteActionRefusal('The SSH connection changed before spawn. Review again; nothing was run.', code='ssh_changed')
+            try:
+                latest_trust = cluster_recovery._host_keys(latest_ssh)
+            except ValueError as exc:
+                raise RemoteActionRefusal(str(exc), code='host_key_unknown') from None
+            if latest_trust != pre['trust']:
+                raise RemoteActionRefusal('The SSH trusted-key file changed before spawn. Review again; nothing was run.', code='host_key_changed')
+            try:
+                latest_transport = cluster_recovery._transport_trust(latest_ssh, latest_trust, pre['argv'])
+            except ValueError as exc:
+                raise RemoteActionRefusal(str(exc), code='transport_untrusted') from None
+            if latest_transport != pre['transport']:
+                raise RemoteActionRefusal('The effective SSH configuration changed before spawn. Review again; nothing was run.', code='transport_changed')
+            latest_identity = {
+                'database': dbops.connection_identity(latest_ctx['route'], latest_ctx['safety']),
+                'ssh_fingerprint': ssh_connections._fingerprint(latest_ssh),
+                'requesting_endpoint': dbops.identity_endpoint(dbops.connection_identity(connection)),
+            }
+            if latest_identity != pre['identity']:
+                raise RemoteActionRefusal('The connection identity or policy changed before spawn. Nothing was run.', code='identity_changed')
+            if time.monotonic() - preparation_started > cluster_recovery.PRE_SPAWN_TIMEOUT:
+                raise RemoteActionRefusal('Host-command preparation timed out. Review again; nothing was run.', code='timeout')
+
+        final_check()
+        if event.is_set():
+            raise RemoteActionRefusal('Cancelled before SSH started. Nothing was run.', code='cancelled')
+
+        run_host = cluster_recovery._transport_function(
+            galera_host, 'run', ('host_key_alias', 'on_spawn', 'remote_action'))
+
+        # Step 5: consume single-use token atomically and invoke runner with _SpawnGuard.
+        consume()
+        progress.set('sending', ['sent'])
+        boundary = cluster_recovery._SpawnGuard(event, final_check)
+
+        def on_spawn():
+            nonlocal spawned
+            spawned = True
+            _record_spawn(audit, OPERATION)
+
+        ssh_result = run_host(
+            pre['argv'], pre['ssh'], ssh_secret, ssh_timeout,
+            cancel=boundary, cap=OUTPUT_CAP,
+            host_key_alias=cluster_recovery._host_key_alias(pre['ssh']),
+            on_spawn=on_spawn,
+            remote_action=True,
+        )
+
+        if not spawned:
+            was_cancelled = event.is_set()
+            outcome = 'cancelled' if was_cancelled else 'refused'
+            msg = ('Cancelled before SSH started. Nothing was run.' if was_cancelled
+                   else _redact_text(ssh_result.get('reason') or 'SSH did not start. Nothing was run.',
+                                     ssh_secret, db_password, *peer_passwords))
+            audit.complete_unsent('refused', [command], outcome=outcome, message=msg)
+            progress.set('finished', ['not_sent'], 'refused')
+            return _refused_result(action, profile_id, unit, command, msg, outcome, audit.id, progress_id)
+
+        # Post-spawn: redact SSH secret AND DB passwords BEFORE slicing output or preview.
+        raw_truncated = bool(ssh_result.get('truncated'))
+        ssh_outcome = ssh_result.get('outcome') if ssh_result.get('outcome') in ('ok', 'error', 'unknown') else 'unknown'
+        all_secrets = (ssh_secret, db_password) + tuple(peer_passwords)
+        clean_output = _redact_text(ssh_result.get('output') or '', *all_secrets,
+                                    truncated=(raw_truncated or ssh_outcome == 'unknown'))
+        encoded_output = clean_output.encode('utf-8')
+        capped_output = encoded_output[:OUTPUT_CAP].decode('utf-8', 'ignore')
+        truncated = bool(raw_truncated or len(encoded_output) > OUTPUT_CAP)
+        output_sha256 = hashlib.sha256(encoded_output).hexdigest()
+        output_preview = encoded_output[:PREVIEW_CAP].decode('utf-8', 'ignore')
+        clean_reason = (_redact_text(ssh_result.get('reason'), *all_secrets)
+                        if ssh_result.get('reason') else None)
+        exit_code = ssh_result.get('exit_code')
+
+        if ssh_outcome == 'unknown':
+            msg = clean_reason or 'The SSH command outcome is unknown. It may have run.'
+            after = {
+                'exit_code': exit_code,
+                'output_sha256': output_sha256,
+                'output_preview': output_preview,
+                'verification': None,
+            }
+            audit.complete('unknown', outcome='unknown', message=msg, after=after)
+            progress.set('finished', ['unknown'], 'unknown')
+            return {
+                'schema': RESULT_SCHEMA,
+                'action': action,
+                'status': 'unknown',
+                'outcome': 'unknown',
+                'message': msg,
+                'audit_id': audit.id,
+                'progress_id': progress_id,
+                'steps': [{
+                    'profile_id': profile_id,
+                    'unit': unit,
+                    'command': command,
+                    'exit_code': exit_code,
+                    'outcome': 'unknown',
+                    'output': capped_output,
+                    'truncated': truncated,
+                    'reason': clean_reason,
+                    'verification': None,
+                }],
+                'after_report': None,
+            }
+
+        if ssh_outcome == 'error' or exit_code != 0:
+            msg = clean_reason or ('The host command exited with status %s.' % exit_code)
+            after = {
+                'exit_code': exit_code,
+                'output_sha256': output_sha256,
+                'output_preview': output_preview,
+                'verification': None,
+            }
+            audit.complete('error', outcome='error', message=msg, after=after)
+            progress.set('finished', ['failed'], 'failed')
+            return {
+                'schema': RESULT_SCHEMA,
+                'action': action,
+                'status': 'failed',
+                'outcome': 'error',
+                'message': msg,
+                'audit_id': audit.id,
+                'progress_id': progress_id,
+                'steps': [{
+                    'profile_id': profile_id,
+                    'unit': unit,
+                    'command': command,
+                    'exit_code': exit_code,
+                    'outcome': 'error',
+                    'output': capped_output,
+                    'truncated': truncated,
+                    'reason': clean_reason,
+                    'verification': None,
+                }],
+                'after_report': None,
+            }
+
+        # Command exited 0: run bounded cancellable verification.
+        progress.set('reading', ['done'])
+        verification, _proved = _verify_after(workspace, pre, event)
+        after_report = None if verification.get('state') == 'cancelled' else _read_after_report(workspace, pre)
+        msg = verification.get('detail') or ('%s completed.' % pre['label'])
+        after = {
+            'exit_code': exit_code,
+            'output_sha256': output_sha256,
+            'output_preview': output_preview,
+            'verification': verification,
+        }
+        response = {
+            'schema': RESULT_SCHEMA,
+            'action': action,
+            'status': 'done',
+            'outcome': 'ok',
+            'message': msg,
+            'audit_id': audit.id,
+            'progress_id': progress_id,
+            'steps': [{
+                'profile_id': profile_id,
+                'unit': unit,
+                'command': command,
+                'exit_code': exit_code,
+                'outcome': 'ok',
+                'output': capped_output,
+                'truncated': truncated,
+                'reason': clean_reason,
+                'verification': verification,
+            }],
+            'after_report': after_report,
+        }
+        progress.set('finished', ['done'], 'done')
+        audit.complete('ok', outcome='ok', message=msg, after=after)
+        return response
+
+    except BaseException as exc:
+        all_secrets = (ssh_secret, db_password) + tuple(peer_passwords)
+        clean_err = _redact_text(str(exc), *all_secrets)
+        if spawned:
+            msg = 'The host command outcome is unknown. It may have run. ' + clean_err
+            audit.complete('unknown', outcome='unknown', message=msg)
+            if progress is not None:
+                try:
+                    progress.set('finished', ['unknown'], 'unknown')
+                except Exception:
+                    pass
+            if isinstance(exc, Exception):
+                raise cluster_recovery.RunOutcomeUnknown(msg, audit_id=audit.id, progress_id=progress_id) from None
+            raise
+        outcome = getattr(exc, 'code', None) if isinstance(exc, RemoteActionRefusal) else 'refused'
+        if audit.pending:
+            audit.complete_unsent('refused', [command] if command else [], outcome=outcome, message=clean_err)
+        elif not audit.finished:
+            audit.outcome([], 'refused', outcome=outcome, message=clean_err,
+                          target={'action': action, 'profile_id': profile_id, 'unit': unit})
+        if progress is not None:
+            try:
+                progress.fail()
+            except Exception:
+                pass
+        if isinstance(exc, Exception):
+            return _refused_result(action, profile_id, unit, command, clean_err, outcome, audit.id, progress_id)
+        raise
+    finally:
+        with cluster_recovery._RUN_LOCK:
+            cluster_recovery._RUNS.pop(run_key, None)
+            if gcomm_run_key is not None:
+                cluster_recovery._RUNS.pop(gcomm_run_key, None)
+
+
+def cancel(payload, workspace):
+    """Cancel an in-flight Phase 2 service action, enforcing endpoint/topology ownership."""
+    _check_workspace(workspace)
+    _check_fields(payload, CANCEL_FIELDS)
+    connection = _check_connection_dict(payload['connection'])
+    profile_id = _check_profile_id(payload['profile_id'])
+    progress_id = payload['progress_id']
+    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.match(progress_id):
+        raise RemoteActionRefusal('Send a valid progress_id.', code='invalid_request')
+
+    caller_owner = _owner_key(connection, profile_id, connection.get('group_name'))
+    run_key = _run_key(workspace, profile_id)
+    with cluster_recovery._RUN_LOCK:
+        active = cluster_recovery._RUNS.get(run_key)
+        if active is None or active.get('kind') != OPERATION:
+            return {'cancelled': False}
+        if active.get('progress_id') != progress_id or active.get('owner') != caller_owner:
+            raise RemoteActionRefusal(
+                'This service action belongs to another connection or request.',
+                code='not_owner',
+            )
+        active['event'].set()
+    return {'cancelled': True}
+
+
+def acknowledge(payload, workspace):
+    """Resolve abandoned pending host-command audits after RUN_TIMEOUT + PENDING_MARGIN."""
+    _check_workspace(workspace)
+    _check_fields(payload, ACK_FIELDS)
+    connection = _check_connection_dict(payload['connection'])
+    profile_id = _check_profile_id(payload['profile_id'])
+
+    ctx = _resolve_target(workspace.store, connection, profile_id)
+    link = workspace.store.remote_access_get(profile_id)
+    ssh_id = link.get('ssh_connection_id') if isinstance(link, dict) else None
+    unit = link.get('unit') if isinstance(link, dict) else None
+    galera_node = workspace.store.galera_node_effective(profile_id)
+    gcomm_uuid = ((galera_node or {}).get('install_provenance') or {}).get('gcomm_uuid')
+
+    run_key = _run_key(workspace, profile_id)
+    with cluster_recovery._RUN_LOCK:
+        if run_key in cluster_recovery._RUNS:
+            raise RemoteActionRefusal(
+                'A service action is still running on this node. Cancel it and wait for its outcome.',
+                code='busy',
+            )
+        conn = workspace.store._transaction()
+        try:
+            _recheck_consent(workspace.store, connection, profile_id, ctx)
+            rows = list(_pending_rows(profile_id, ssh_id, unit, workspace, connection=conn, gcomm_uuid=gcomm_uuid))
+            if not rows:
+                raise RemoteActionRefusal(
+                    'This node has no pending host-command audit to acknowledge.',
+                    code='no_pending',
+                )
+            now = datetime.datetime.now(datetime.timezone.utc)
+            for row in rows:
+                spawned_at = (row.get('target') or {}).get('spawned_at')
+                wait = cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN
+                if spawned_at is None:
+                    wait += cluster_recovery.PRE_SPAWN_TIMEOUT
+                try:
+                    created = datetime.datetime.fromisoformat(row['attempted_at'].replace('Z', '+00:00'))
+                    started = (created if spawned_at is None
+                               else datetime.datetime.fromisoformat(spawned_at.replace('Z', '+00:00')))
+                    old_enough = (created.utcoffset() is not None and started.utcoffset() is not None
+                                  and created <= started
+                                  and (now - started).total_seconds() > wait)
+                except (TypeError, ValueError, AttributeError, OverflowError):
+                    old_enough = False
+                if not old_enough:
+                    origin = 'claim was created' if spawned_at is None else 'command started'
+                    raise RemoteActionRefusal(
+                        'Wait at least %s seconds after the %s before acknowledging an unknown outcome.'
+                        % (wait, origin),
+                        code='too_soon',
+                    )
+            fields = dbops._finish_fields(
+                'unknown',
+                outcome='unknown',
+                message='The operator acknowledged that this abandoned host command has an unknown outcome. It may have run.',
+                after={'acknowledged_outcome_unknown': True, 'profile_id': profile_id},
+            )
+            placeholders = ', '.join('%s = ?' % key for key in fields)
+            for row in rows:
+                conn.execute(
+                    'UPDATE audit SET %s WHERE id = ? AND status = ?' % placeholders,
+                    list(fields.values()) + [row['id'], 'pending'],
+                )
+            conn.execute('COMMIT')
+            acknowledged_id = rows[-1]['id']
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+    return {'acknowledged': True, 'audit_id': acknowledged_id}

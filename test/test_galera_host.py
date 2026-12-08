@@ -334,6 +334,8 @@ class HostRunnerTests(unittest.TestCase):
             with self.subTest(valid=argv):
                 self.assertEqual(galera_host._command(argv, remote_action=True), ' '.join(argv))
                 self.assertEqual(galera_host._command(argv), ' '.join(argv))
+                check_argv = ['sudo', '-n', '-l', '-l', '--'] + list(argv[3:])
+                self.assertEqual(galera_host._command(check_argv, read_only=True), ' '.join(check_argv))
 
         bad_units = (
             'foo;id.service',

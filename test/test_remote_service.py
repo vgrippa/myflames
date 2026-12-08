@@ -6,7 +6,7 @@ and garbage), unit choice, every proof matrix cell, revision 3 sudo checks
 across real sudo 1.8.31, 1.9.5p2 and 1.9.15p5 outputs and hostile/P12 shapes,
 sudoers quoting, PID source precedence, safe pid_file advice, selective secret
 redaction, request cancellation, read-only runner abuse refusals before ssh is
-resolved, and docs/schemas/remote-service-1.0.json.
+resolved, and docs/schemas/remote-service-1.1.json.
 """
 import copy
 import datetime
@@ -25,7 +25,7 @@ from myflames.workspace_store import WorkspaceStore
 from test_chart_data import validate as validate_schema
 
 REPO = Path(__file__).resolve().parent.parent
-SCHEMA = json.loads((REPO / 'docs' / 'schemas' / 'remote-service-1.0.json').read_text(encoding='utf-8'))
+SCHEMA = json.loads((REPO / 'docs' / 'schemas' / 'remote-service-1.1.json').read_text(encoding='utf-8'))
 
 # Ubuntu 24.04 systemd 255 prints properties in its own internal order, with
 # one blank line between units, @<epoch> timestamps, and empty fields on
@@ -92,6 +92,15 @@ SUDO_1915_OPS_MYSQL = (
     '    Matched: /usr/bin/systemctl restart mysql.service\n'
 )
 SUDO_1915_OPS_MARIADB = SUDO_1915_OPS_MYSQL.replace('mysql.service', 'mariadb.service')
+
+
+def _sudo_1915_replies(unit):
+    base = SUDO_1915_OPS_MYSQL.replace('mysql.service', unit)
+    return [
+        {'exit_code': 0, 'output': base.replace('systemctl restart ', 'systemctl %s ' % verb),
+         'truncated': False, 'outcome': 'ok', 'reason': None}
+        for verb in remote_service.SERVICE_VERBS
+    ]
 SUDO_1915_PW_MYSQL = (
     'Sudoers entry: /etc/sudoers.d/pw\n'
     '    RunAsUsers: ALL\n'
@@ -1004,9 +1013,23 @@ class RemoteServiceUnitTests(unittest.TestCase):
             'ops ALL=(root) NOPASSWD: /usr/bin/systemctl start mysql@bootstrap.service, '
             '/usr/bin/systemctl stop mysql@bootstrap.service',
         )
-        for bad_action in ('start', 'stop', 'reload', '', None):
+        for bad_action in ('reload', 'enable', 'status', '', None):
             with self.subTest(bad_action=bad_action), self.assertRaises(ValueError):
                 remote_service.sudo_check_argv(unit, action=bad_action)
+        for verb, expected_argv in (
+            ('start', ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', unit]),
+            ('stop', ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'stop', unit]),
+            ('galera_new_cluster', ['sudo', '-n', '-l', '-l', '--', 'galera_new_cluster']),
+        ):
+            with self.subTest(valid_verb=verb):
+                got = remote_service.sudo_check_argv(None if verb == 'galera_new_cluster' else unit, verb=verb)
+                self.assertEqual(got, expected_argv)
+                self.assertEqual(galera_host._command(got, read_only=True), ' '.join(got))
+        for verb in ('start', 'stop'):
+            with self.subTest(bootstrap_valid=verb):
+                got = remote_service.sudo_check_argv(galera_host.BOOTSTRAP_UNIT, verb=verb)
+                self.assertEqual(got, ['sudo', '-n', '-l', '-l', '--', 'systemctl', verb, galera_host.BOOTSTRAP_UNIT])
+                self.assertEqual(galera_host._command(got, read_only=True), ' '.join(got))
         for action in ('restart', 'restart_all'):
             with self.subTest(bootstrap_action=action), self.assertRaises(ValueError):
                 remote_service.sudo_check_argv(galera_host.BOOTSTRAP_UNIT, action=action)
@@ -1199,10 +1222,8 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
         )
         report, commands, reads = self._run_read(
             conn,
-            [
-                {'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None},
-                {'exit_code': 0, 'output': SUDO_1915_OPS_MYSQL, 'truncated': False, 'outcome': 'ok', 'reason': None},
-            ],
+            [{'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None}]
+            + _sudo_1915_replies('mysql.service'),
             {'/etc/hostname': b'db1\n'},
         )
         self.assertEqual(report['state'], 'ready')
@@ -1212,7 +1233,12 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
         self.assertIs(report['proof']['checks'][0]['ok'], True)
         self.assertIn('performance_schema', report['proof']['checks'][0]['detail'])
         self.assertEqual(reads, [('/etc/hostname', 255)])
-        self.assertEqual(commands[1], ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mysql.service'])
+        self.assertEqual(commands[1:], [
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', 'mysql.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'stop', 'mysql.service'],
+        ])
+        self.assertEqual(report['sudo']['status'], 'ok')
         self.assertNotIn('/etc/sudoers', json.dumps(report))
 
     def test_pid_source_performance_schema_miss_falls_back_to_pid_file(self):
@@ -1229,10 +1255,8 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
                 )
                 report, commands, reads = self._run_read(
                     conn,
-                    [
-                        {'exit_code': 0, 'output': MARIADB_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None},
-                        {'exit_code': 0, 'output': SUDO_1915_OPS_MARIADB, 'truncated': False, 'outcome': 'ok', 'reason': None},
-                    ],
+                    [{'exit_code': 0, 'output': MARIADB_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None}]
+                    + _sudo_1915_replies('mariadb.service'),
                     {'/run/mysqld/mysqld.pid': b'277\n', '/etc/hostname': b'DB1\n'},
                 )
                 self.assertEqual(report['state'], 'ready')
@@ -1243,7 +1267,11 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
                 self.assertIs(report['proof']['checks'][0]['ok'], True)
                 self.assertIn('pid_file', report['proof']['checks'][0]['detail'])
                 self.assertEqual(reads, [('/run/mysqld/mysqld.pid', 64), ('/etc/hostname', 255)])
-                self.assertEqual(commands[1], ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mariadb.service'])
+                self.assertEqual(commands[1:], [
+                    ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mariadb.service'],
+                    ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', 'mariadb.service'],
+                    ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'stop', 'mariadb.service'],
+                ])
 
     def test_pid_source_both_missing_yields_warning_with_howto_sentence(self):
         conn = FakeConn(
@@ -1255,6 +1283,8 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
             conn,
             [
                 {'exit_code': 0, 'output': MARIADB_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None},
+                {'exit_code': 1, 'output': 'sudo: a password is required\n', 'truncated': False, 'outcome': 'error', 'reason': None},
+                {'exit_code': 1, 'output': 'sudo: a password is required\n', 'truncated': False, 'outcome': 'error', 'reason': None},
                 {'exit_code': 1, 'output': 'sudo: a password is required\n', 'truncated': False, 'outcome': 'error', 'reason': None},
             ],
             {
@@ -1307,10 +1337,8 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
         )
         report, _commands, reads = self._run_read(
             conn,
-            [
-                {'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None},
-                {'exit_code': 0, 'output': SUDO_1915_OPS_MYSQL, 'truncated': False, 'outcome': 'ok', 'reason': None},
-            ],
+            [{'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None}]
+            + _sudo_1915_replies('mysql.service'),
             {'/etc/hostname': b'db1\n'},
         )
         self.assertEqual(report['state'], 'ready')
@@ -1398,30 +1426,39 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
             main_pid=[['104']],
         )
         # 1.9.5p2 two-step ok
-        out1, out2 = SUDO_PROBES_OLD['1.9.5p2']['ops']
+        _out1, out2 = SUDO_PROBES_OLD['1.9.5p2']['ops']
+        step1_old = [
+            {'exit_code': 0, 'output': '/usr/bin/systemctl %s mysql.service\n' % verb,
+             'truncated': False, 'outcome': 'ok', 'reason': None}
+            for verb in remote_service.SERVICE_VERBS
+        ]
         report, commands, _reads = self._run_read(
             conn,
-            [
-                {'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None},
-                {'exit_code': 0, 'output': out1, 'truncated': False, 'outcome': 'ok', 'reason': None},
-                {'exit_code': 0, 'output': out2, 'truncated': False, 'outcome': 'ok', 'reason': None},
-            ],
+            [{'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None}]
+            + step1_old
+            + [{'exit_code': 0, 'output': out2, 'truncated': False, 'outcome': 'ok', 'reason': None}],
             {'/etc/hostname': b'db1\n'},
         )
         self.assertEqual(report['state'], 'ready')
         self.assertEqual(report['sudo']['status'], 'ok')
-        self.assertEqual(commands[1], ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mysql.service'])
-        self.assertEqual(commands[2], ['sudo', '-n', '-l', '-l'])
+        self.assertEqual(commands[1:4], [
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', 'mysql.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'stop', 'mysql.service'],
+        ])
+        self.assertEqual(commands[4], ['sudo', '-n', '-l', '-l'])
 
         # Truncated step 1 or step 2 stays state='ready' with sudo.status='unknown', never ssh_error.
         for label, replies in (
                 ('step1_truncated', [
                     {'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None},
                     {'exit_code': None, 'output': 'Sudoers entry:', 'truncated': True, 'outcome': 'unknown', 'reason': 'cap'},
+                    {'exit_code': 1, 'output': 'sudo: a password is required\n', 'truncated': False, 'outcome': 'error', 'reason': None},
+                    {'exit_code': 1, 'output': 'sudo: a password is required\n', 'truncated': False, 'outcome': 'error', 'reason': None},
                 ]),
                 ('step2_truncated', [
                     {'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None},
-                    {'exit_code': 0, 'output': out1, 'truncated': False, 'outcome': 'ok', 'reason': None},
+                ] + step1_old + [
                     {'exit_code': None, 'output': out2[:80], 'truncated': True, 'outcome': 'unknown', 'reason': 'cap'},
                 ]),
         ):
@@ -1462,6 +1499,8 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
                     conn,
                     [
                         {'exit_code': 0, 'output': show_with_secret, 'truncated': False, 'outcome': 'ok', 'reason': None},
+                        {'exit_code': 1, 'output': 'sudo: a password is required\n', 'truncated': False, 'outcome': 'error', 'reason': None},
+                        {'exit_code': 1, 'output': 'sudo: a password is required\n', 'truncated': False, 'outcome': 'error', 'reason': None},
                         {'exit_code': 1, 'output': 'sudo: a password is required\n', 'truncated': False, 'outcome': 'error', 'reason': None},
                     ],
                     {'/etc/hostname': b'db1\n'},
@@ -1597,7 +1636,7 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
             if argv[0] == 'systemctl':
                 return {'exit_code': 0, 'output': MYSQL_LAB_SHOW, 'truncated': False, 'outcome': 'ok', 'reason': None}
             if len(argv) == 8:
-                return {'exit_code': 0, 'output': '/usr/bin/systemctl restart mysql.service\n',
+                return {'exit_code': 0, 'output': '/usr/bin/systemctl %s mysql.service\n' % argv[6],
                         'truncated': False, 'outcome': 'ok', 'reason': None}
             started4.set()
             self.assertTrue(kwargs['cancel'].wait(2.0))
@@ -1631,8 +1670,13 @@ class ReadOnlyRunnerAbuseTests(unittest.TestCase):
             ['systemctl', 'show', props, '--timestamp=unix', '--', *galera_host.SERVICE_CANDIDATES],
             ['systemctl', 'show', props, '--', *galera_host.SERVICE_CANDIDATES],
             ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mariadb.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', 'mariadb.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'stop', 'mariadb.service'],
             ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', 'mariadb.service'],
             ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', 'mysql@tenant.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', 'mysql@bootstrap.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'stop', 'mysql@bootstrap.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'galera_new_cluster'],
             ['sudo', '-n', '-l', '-l'],
         )
         for argv in valid:
@@ -1682,9 +1726,9 @@ class ReadOnlyRunnerAbuseTests(unittest.TestCase):
             ['sudo', '-n', '-l', '-l', '--'],
             ['sudo', '-n', '-l', '-l', 'extra'],
             ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mysql.service', 'extra'],
-            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'stop', 'mysql.service'],
-            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', 'mysql.service'],
             ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'status', 'mysql.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'galera_new_cluster', 'extra'],
+            ['sudo', '-n', '-l', '-l', '--', '/usr/bin/galera_new_cluster'],
             ['sudo', '-n', '-l', '-l', '--', '/usr/bin/systemctl', 'restart', 'mysql.service'],
             ['sudo', '-n', '-l', '-l', '--', '/bin/systemctl', 'restart', 'mysql.service'],
             ['systemctl', 'show', '--property=Id', '--', 'mysql.service'],
