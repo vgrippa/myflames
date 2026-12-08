@@ -42,6 +42,15 @@ TTL = 600
 ATTEMPT_TTL = 1800
 RUN_TIMEOUT = 900
 PENDING_MARGIN = 60
+SHUTDOWN_JOIN_SECONDS = 2.5
+SHUTDOWN_UNKNOWN_MESSAGE = (
+    'Outcome unknown: myflames quit while this host command was running over SSH. '
+    'It may have run. Check this node before running another command.'
+)
+SHUTDOWN_NODE_LIMIT = (
+    'Last host command outcome unknown: myflames quit while it was running over SSH. '
+    'Check this node before running another command.'
+)
 TRUST_COMMAND_TIMEOUT = 10
 MAX_TRUST_FILES = 32
 # After claiming, three final guards each prepare trust: at most four 10 s
@@ -148,6 +157,7 @@ class _Registry:
     def __init__(self):
         self.lock = threading.RLock()
         self.sessions = OrderedDict()
+        self.closed = False
 
     def prune(self):
         for key, session in list(self.sessions.items()):
@@ -975,6 +985,8 @@ def _restart_context(session, node, workspace):
 def _public(session, workspace):
     plan = _rank(session)
     verdicts = {row['name']: row for row in plan['nodes']}
+    shutdown_unknowns = [row for row in workspace.store.audit_records(status='unknown')
+                         if row.get('operation') == OPERATION and _is_unacknowledged_shutdown_unknown(row)]
     nodes = []
     for key, node in session['nodes'].items():
         verdict = verdicts[node['name']]
@@ -1008,6 +1020,8 @@ def _public(session, workspace):
             else:
                 source = 'from user-provided installation facts'
             row['limits'].append('Installation: %s, %s.' % (identity, source))
+        if any(_node_matches_audit_row(node, workspace, record) for record in shutdown_unknowns):
+            row['limits'].append(SHUTDOWN_NODE_LIMIT)
         row.update(node=key, evidence=evidence, install=dict(install,
                    provenance=provenance), verdict=verdict['verdict'],
                    why=verdict['why'], needs=verdict['needs'] + list(node.get('file_problems') or []))
@@ -1535,38 +1549,67 @@ def _authority(session, node, row_id, workspace):
     return row, ssh, trust, identity, details, audit
 
 
+def _is_unacknowledged_shutdown_unknown(row):
+    if row.get('status') != 'unknown':
+        return False
+    after = row.get('after')
+    if not isinstance(after, dict):
+        return False
+    return (after.get('interrupted_by_shutdown') is True
+            and after.get('acknowledged_outcome_unknown') is not True)
+
+
+def _node_matches_audit_row(node, workspace, row):
+    if row.get('operation') != OPERATION:
+        return False
+    target = row.get('target') or {}
+    claim = _hash(_run_key(workspace, node))
+    identity = recovery._uuid(node.get('last_proved_gcomm_uuid'))
+    recorded = recovery._uuid(target.get('gcomm_uuid'))
+    same_host = identity and recorded and recovery._fixed_uuid(identity) == recovery._fixed_uuid(recorded)
+    return bool(target.get('node') == node['node'] or same_host or target.get('host_claim') == claim)
+
+
 def _pending_rows(node, workspace, connection=None):
     if connection is None:
-        rows = workspace.store.audit_records(status='pending')
+        rows = (list(workspace.store.audit_records(status='pending')) +
+                list(workspace.store.audit_records(status='unknown')))
     else:
-        rows = ({'id': key, 'attempted_at': attempted_at, 'operation': operation,
-                 'target': json.loads(target or '{}')}
-                for key, attempted_at, operation, target in connection.execute(
-                    'SELECT id, attempted_at, operation, target FROM audit WHERE status = ? AND operation = ?',
-                    ('pending', OPERATION)))
-    claim = _hash(_run_key(workspace, node))
+        rows = ({'id': key, 'attempted_at': attempted_at, 'finished_at': finished_at, 'status': status,
+                 'operation': operation, 'target': json.loads(target or '{}'),
+                 'after': json.loads(after) if after else None}
+                for key, attempted_at, finished_at, status, operation, target, after in connection.execute(
+                    'SELECT id, attempted_at, finished_at, status, operation, target, after FROM audit '
+                    'WHERE status IN (?, ?) AND operation = ?',
+                    ('pending', 'unknown', OPERATION)))
     for row in rows:
-        target = row.get('target') or {}
-        identity = recovery._uuid(node.get('last_proved_gcomm_uuid'))
-        recorded = recovery._uuid(target.get('gcomm_uuid'))
-        same_host = identity and recorded and recovery._fixed_uuid(identity) == recovery._fixed_uuid(recorded)
-        if row.get('operation') == OPERATION and (target.get('node') == node['node'] or same_host
-                                                  or target.get('host_claim') == claim):
+        if row.get('status') != 'pending' and not _is_unacknowledged_shutdown_unknown(row):
+            continue
+        if _node_matches_audit_row(node, workspace, row):
             yield row
 
 
 def _pending(node, workspace, connection=None):
-    for row in _pending_rows(node, workspace, connection):
+    rows = list(_pending_rows(node, workspace, connection))
+    if not rows:
+        return
+    if any(row.get('status') == 'pending' for row in rows):
         raise ValueError('This node has a pending host-command audit. Check its outcome before another run. Nothing was run.')
+    raise ValueError(
+        'This node\'s last host command has an unknown outcome because myflames quit while it was running. '
+        'Check this node before another run. Nothing was run.'
+    )
 
 
 def _acknowledge_unknown(session, node, workspace):
-    """Explicitly resolve abandoned local claims without asserting remote success.
+    """Explicitly resolve abandoned or shutdown-interrupted claims without asserting remote success.
 
-    A live in-process run can never be released. Across processes, allow this
-    only after the recorded spawn plus the runner's ceiling and a margin,
-    under the same SQLite write lock used by claims. Without a spawn record,
-    wait from creation plus the enforced preparation ceiling as well.
+    A live in-process run can never be released. Across processes, a still-pending
+    claim allows acknowledgement only after the recorded spawn plus the runner's
+    ceiling and a margin, under the same SQLite write lock used by claims. Without
+    a spawn record, wait from creation plus the enforced preparation ceiling as well.
+    A run already marked unknown by a clean workspace quit needs no wait, but still
+    blocks new commands until the operator explicitly confirms checking the node.
     Preserve the command audit with an unknown outcome.
     """
     with _RUN_LOCK:
@@ -1581,29 +1624,45 @@ def _acknowledge_unknown(session, node, workspace):
                 raise ValueError('This node has no pending host-command audit to acknowledge.')
             now = datetime.datetime.now(datetime.timezone.utc)
             for row in rows:
-                spawned_at = row['target'].get('spawned_at')
-                wait = RUN_TIMEOUT + PENDING_MARGIN
-                if spawned_at is None:
-                    wait += PRE_SPAWN_TIMEOUT
-                try:
-                    created = datetime.datetime.fromisoformat(row['attempted_at'].replace('Z', '+00:00'))
-                    started = (created if spawned_at is None else
-                               datetime.datetime.fromisoformat(spawned_at.replace('Z', '+00:00')))
-                    old_enough = (created.utcoffset() is not None and started.utcoffset() is not None
-                                  and created <= started
-                                  and (now - started).total_seconds() > wait)
-                except (TypeError, ValueError, AttributeError, OverflowError):
-                    old_enough = False
-                if not old_enough:
-                    origin = 'claim was created' if spawned_at is None else 'command started'
-                    raise ValueError('Wait at least %s seconds after the %s before acknowledging an unknown outcome.'
-                                     % (wait, origin))
-            fields = dbops._finish_fields('unknown', outcome='unknown',
+                if row.get('status') == 'pending':
+                    spawned_at = row['target'].get('spawned_at')
+                    wait = RUN_TIMEOUT + PENDING_MARGIN
+                    if spawned_at is None:
+                        wait += PRE_SPAWN_TIMEOUT
+                    try:
+                        created = datetime.datetime.fromisoformat(row['attempted_at'].replace('Z', '+00:00'))
+                        started = (created if spawned_at is None else
+                                   datetime.datetime.fromisoformat(spawned_at.replace('Z', '+00:00')))
+                        old_enough = (created.utcoffset() is not None and started.utcoffset() is not None
+                                      and created <= started
+                                      and (now - started).total_seconds() > wait)
+                    except (TypeError, ValueError, AttributeError, OverflowError):
+                        old_enough = False
+                    if not old_enough:
+                        origin = 'claim was created' if spawned_at is None else 'command started'
+                        raise ValueError('Wait at least %s seconds after the %s before acknowledging an unknown outcome.'
+                                         % (wait, origin))
+                elif not _is_unacknowledged_shutdown_unknown(row):
+                    raise ValueError('This node has no pending host-command audit to acknowledge.')
+            pending_fields = dbops._finish_fields('unknown', outcome='unknown',
                 message='The operator acknowledged that this abandoned host command has an unknown outcome. It may have run.',
                 after={'acknowledged_outcome_unknown': True, 'session': session['id'], 'node': node['node']})
             for row in rows:
-                connection.execute('UPDATE audit SET %s WHERE id = ? AND status = ?' %
-                    ', '.join('%s = ?' % key for key in fields), list(fields.values()) + [row['id'], 'pending'])
+                if row.get('status') == 'pending':
+                    connection.execute('UPDATE audit SET %s WHERE id = ? AND status = ?' %
+                        ', '.join('%s = ?' % key for key in pending_fields),
+                        list(pending_fields.values()) + [row['id'], 'pending'])
+                else:
+                    merged_after = dict(row.get('after') or {})
+                    merged_after.update(acknowledged_outcome_unknown=True, acknowledged_at=_now(),
+                                        session=session['id'], node=node['node'])
+                    shutdown_fields = dbops._finish_fields('unknown', outcome='unknown',
+                        message=('The operator acknowledged that this host command interrupted when '
+                                 'myflames quit has an unknown outcome. It may have run.'),
+                        after=merged_after)
+                    connection.execute('UPDATE audit SET %s WHERE id = ? AND status = ?' %
+                        ', '.join('%s = ?' % key for key in shutdown_fields),
+                        list(shutdown_fields.values()) + [row['id'], 'unknown'])
             connection.execute('COMMIT')
         except BaseException:
             if connection.in_transaction:
@@ -1842,10 +1901,25 @@ def _run_locked(payload, workspace, session):
     node = _node(session, payload['node'])
     key = _run_key(workspace, node)
     event = threading.Event()
+    shutdown_event = threading.Event()
+    registry = _registry(workspace)
+    run_state = {
+        'session': session['id'],
+        'event': event,
+        'shutdown': shutdown_event,
+        'workspace': workspace,
+        'thread': threading.current_thread(),
+        'lock': threading.Lock(),
+        'audit': None,
+        'spawned': False,
+        'node': node['node'],
+    }
     with _RUN_LOCK:
+        if registry.closed:
+            raise ValueError('The workspace is closing. Nothing was run.')
         if key in _RUNS:
             raise ValueError('A command is already running on this node. Nothing was run.')
-        _RUNS[key] = {'session': session['id'], 'event': event}
+        _RUNS[key] = run_state
     audit, progress, spawned, boundary = None, None, False, None
     secret, database_password, reviewed_before = None, None, None
     try:
@@ -1899,6 +1973,8 @@ def _run_locked(payload, workspace, session):
             checked = _authority(session, node, row['id'], workspace)
             if checked[3] != identity or checked[4] != details:
                 raise ValueError('The connection, policy or host trust changed. Review again. Nothing was run.')
+            if registry.closed or shutdown_event.is_set():
+                raise ValueError('The workspace is closing. Nothing was run.')
             if event.is_set():
                 raise ValueError('Cancelled before SSH started. Nothing was run.')
             progress = ui._action_progress(workspace).start(review['progress_id'], 1, timeout=RUN_TIMEOUT)
@@ -1910,7 +1986,11 @@ def _run_locked(payload, workspace, session):
             preparation_started = time.monotonic()
             _claim_attempt(audit, session, node, workspace, row['command'], target,
                            {'host_proof': proof, 'evidence_hash': details['evidence_hash']})
+            with run_state['lock']:
+                run_state['audit'] = audit
             def final_check():
+                if registry.closed or shutdown_event.is_set():
+                    raise ValueError('The workspace is closing. Nothing was run.')
                 checked = _authority(session, node, row['id'], workspace)
                 if checked[3] != identity or checked[4] != details:
                     raise ValueError('The connection, policy or host trust changed. Review again. Nothing was run.')
@@ -1936,7 +2016,9 @@ def _run_locked(payload, workspace, session):
             _login_guard(session, workspace)
             def on_spawn():
                 nonlocal spawned
-                spawned = True
+                with run_state['lock']:
+                    spawned = True
+                    run_state['spawned'] = True
                 _record_spawn(audit)
 
             result = run_host(row['argv'], ssh, secret, RUN_TIMEOUT, cancel=boundary, cap=1 << 20,
@@ -1969,14 +2051,24 @@ def _run_locked(payload, workspace, session):
             # cannot escape either the audit or the HTTP response.
             output = terminal_text(_safe(result.get('output') or '', secret, database_password))
             encoded_output = output.encode('utf-8')
-            result = dict(result, outcome=outcome,
-                          reason=_safe(result.get('reason'), secret, database_password),
+            shutdown_interrupted = outcome == 'unknown' and shutdown_event.is_set()
+            reason = (SHUTDOWN_UNKNOWN_MESSAGE if shutdown_interrupted
+                      else _safe(result.get('reason'), secret, database_password))
+            result = dict(result, outcome=outcome, reason=reason,
                           output=encoded_output[:1 << 20].decode('utf-8', 'ignore'),
                           truncated=bool(result.get('truncated') or len(encoded_output) > 1 << 20))
             after = {'exit_code': result['exit_code'], 'output_sha256': hashlib.sha256(output.encode('utf-8')).hexdigest(),
                      'output_preview': output.encode('utf-8')[:4096].decode('utf-8', 'ignore'),
                      'parsed_position': dict(parsed, seqno=str(parsed['seqno']) if parsed['seqno'] is not None else None)
                      if parsed else None}
+            if shutdown_interrupted:
+                after.update(interrupted_by_shutdown=True, acknowledged_outcome_unknown=False,
+                             shutdown_at=_now(), node=node['node'])
+                # Persist immediately during quit so a restart reads the unknown state
+                # even if local report building is interrupted.
+                with run_state['lock']:
+                    if not audit.finished:
+                        audit.complete(outcome, outcome=outcome, message=reason, after=after)
             # Build the report before finishing the audit. If any local
             # result processing fails, the pending attempt is unknown.
             response = {'schema': SCHEMA, 'session': session['id'], 'node': node['node'], 'row_id': row['id'],
@@ -1984,7 +2076,9 @@ def _run_locked(payload, workspace, session):
                         'audit_id': audit.id, 'progress_id': review['progress_id'],
                         'result': result, 'report': _public(session, workspace)}
             progress.set('finished', [{'ok': 'done', 'error': 'failed', 'unknown': 'unknown'}[outcome]], outcome)
-            audit.complete(outcome, outcome=outcome, message=result.get('reason'), after=after)
+            with run_state['lock']:
+                if not audit.finished:
+                    audit.complete(outcome, outcome=outcome, message=result.get('reason'), after=after)
             return response
         except BaseException:
             if spawned:
@@ -2006,12 +2100,20 @@ def _run_locked(payload, workspace, session):
         if uncertain:
             message = 'The host command outcome is unknown. It may have run. ' + message
         if audit is not None:
-            if uncertain:
-                audit.complete('unknown', outcome='unknown', message=message)
-            elif audit.pending:
-                audit.complete_unsent('refused', [row['command']], outcome='refused', message=message)
-            else:
-                audit.outcome([], 'refused', outcome='refused', message=message, target={'node': node['node']})
+            with run_state['lock']:
+                if not audit.finished:
+                    if uncertain:
+                        if shutdown_event.is_set():
+                            audit.complete('unknown', outcome='unknown', message=SHUTDOWN_UNKNOWN_MESSAGE,
+                                           after={'interrupted_by_shutdown': True,
+                                                  'acknowledged_outcome_unknown': False,
+                                                  'shutdown_at': _now(), 'node': node['node']})
+                        else:
+                            audit.complete('unknown', outcome='unknown', message=message)
+                    elif audit.pending:
+                        audit.complete_unsent('refused', [row['command']], outcome='refused', message=message)
+                    else:
+                        audit.outcome([], 'refused', outcome='refused', message=message, target={'node': node['node']})
         if progress is not None:
             try:
                 if uncertain:
@@ -2028,6 +2130,57 @@ def _run_locked(payload, workspace, session):
     finally:
         with _RUN_LOCK:
             _RUNS.pop(key, None)
+
+
+def shutdown(workspace=None, join_wait=SHUTDOWN_JOIN_SECONDS):
+    """Stop running SSH recovery commands on clean quit and mark spawned runs unknown.
+
+    Refuses new runs on *workspace*, cancels every active recovery runner, waits
+    boundedly for SSH process cleanup and audit completion, and falls back to
+    completing any still-pending spawned audit as unknown with
+    ``interrupted_by_shutdown=True`` so a restart sees it immediately while
+    still blocking another command on that node until the operator checks.
+    """
+    if workspace is not None:
+        registry = _registry(workspace)
+        with _RUN_LOCK:
+            registry.closed = True
+            runs = [run for run in _RUNS.values() if run.get('workspace') is workspace]
+    else:
+        with _RUN_LOCK:
+            runs = list(_RUNS.values())
+    for run in runs:
+        run['shutdown'].set()
+        run['event'].set()
+    deadline = time.monotonic() + max(0.0, float(join_wait))
+    current = threading.current_thread()
+    for run in runs:
+        thread = run.get('thread')
+        if thread is not None and thread is not current and thread.is_alive():
+            thread.join(max(0.0, deadline - time.monotonic()))
+    for run in runs:
+        with run['lock']:
+            audit = run.get('audit')
+            if not run.get('spawned') or audit is None or audit.id is None or audit.finished:
+                continue
+            fields = dbops._finish_fields(
+                'unknown', outcome='unknown', message=SHUTDOWN_UNKNOWN_MESSAGE,
+                after={'interrupted_by_shutdown': True, 'acknowledged_outcome_unknown': False,
+                       'shutdown_at': _now(), 'node': run.get('node')})
+            connection = audit.store._transaction()
+            try:
+                connection.execute(
+                    'UPDATE audit SET %s WHERE id = ? AND status = ? AND operation = ?' %
+                    ', '.join('%s = ?' % key for key in fields),
+                    list(fields.values()) + [audit.id, 'pending', OPERATION])
+                connection.execute('COMMIT')
+                audit.finished = True
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute('ROLLBACK')
+                raise
+            finally:
+                connection.close()
 
 
 def _cancel(payload, workspace):

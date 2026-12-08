@@ -8447,7 +8447,22 @@ sanitized retained output. One command per session/node may run, with a
 cross-process pending audit claim before spawn. Audit records the reviewed
 command, target and outcome. Timeout, cancellation, disconnect, truncated
 output or any post-spawn failure leaves outcome unknown and invalidates
-stale recovery authority. A post-spawn local exception returns HTTP 500 with
+stale recovery authority. On a clean workspace quit, `WorkspaceServer.server_close`
+calls `cluster_recovery.shutdown(self)`: it refuses new runs on that workspace,
+signals cancellation to every active SSH recovery run, waits boundedly for SSH
+cleanup (`SHUTDOWN_JOIN_SECONDS`, 2.5 s), and marks any spawned interrupted run
+`status: unknown` (`outcome: unknown`) immediately with
+`after.interrupted_by_shutdown: true` and `after.acknowledged_outcome_unknown: false`
+(falling back to a direct SQLite update if the runner does not exit in time;
+a pre-spawn quit finishes as `refused` with nothing run). On restart, `_public`
+reports that unknown state in the node's `limits`, and `_pending` still blocks
+new reviews and runs on that node (matching by node key, proved `gcomm_uuid`
+or `host_claim`) until the operator checks the node and sends `evidence`
+`kind: outcome_unknown`; acknowledging a clean-quit unknown record requires no
+time-limit wait, clears stale session evidence and keeps the audit `unknown`
+with `acknowledged_outcome_unknown: true`, while still-`pending` records from
+an abrupt crash or another live process retain the full time-limit wait
+(checked atomically across all matching records). A post-spawn local exception returns HTTP 500 with
 `status: unknown`, audit id and progress id. Only a proven pre-spawn refusal
 can say nothing ran. Run mode still needs live proof on systemd hosts.
 
@@ -9054,17 +9069,27 @@ Plans keep the existing server UUID and AdminAPI group-UUID bindings, and add
 route server UUID and view_id), metadata source, normalized parameters and
 any required reachability evidence. Creation binds its preflight identity;
 switchover, failover, both removal choices and routing changes bind
-`expect.routing_configuration` (stored global and per-Router options, which can
-change without advancing `view_id`, compared with type-strict canonical JSON at
-pre-send in `execute_action`). Known limits on routing binding: a replicated
-metadata copy read can lag behind the primary, the in-session Shell guard does
-not recheck routing options after the fresh pre-send SQL read, and a Routing
-Guideline's document content can change without its stored guideline ID
-changing. `review_details` binds all of this, the exact call, warnings, effects
-and typed guard in the existing token. A fresh plan with a changed view, route
-or routing configuration differs in `expect` and is refused before send. The
-legacy bare `force_primary_cluster` remains a plan-only alias for the local
-named target; the catalog lists each candidate by name.
+`expect.routing_configuration` (stored global and per-Router options plus
+canonical SHA-256 content hashes of active Routing Guideline documents from
+`mysql_innodb_cluster_metadata.routing_guidelines`, metadata 2.3.0+,
+`mysql-server/router/src/metadata_cache/src/cluster_metadata.h:178–191`, read
+in the same `REPEATABLE READ` consistent snapshot whenever any global or
+per-Router `guideline` ID is non-null, compared with type-strict canonical JSON
+at pre-send in `execute_action`) and bind the same routing defaults, per-Router
+overrides and active guideline content hashes into
+`expect.server_identity.adminapi.routing` so MySQL Shell's line-1 guard rechecks
+them inside one `REPEATABLE READ` read-only snapshot transaction immediately
+before the AdminAPI call. Missing, duplicate, non-object or unreadable active
+guideline documents fail closed (disabling the catalog entries and refusing
+execution). Remaining inherent limit on routing binding: a replicated metadata
+copy read can still lag behind the primary cluster, and Shell opens its own
+internal metadata session separate from the guarded global session (connect
+ClusterSet members directly). `review_details` binds all of this, the exact
+call, warnings, effects and typed guard in the existing token. A fresh plan
+with a changed view, route, routing option or Routing Guideline body differs in
+`expect` and is refused before send. The legacy bare `force_primary_cluster`
+remains a plan-only alias for the local named target; the catalog lists each
+candidate by name.
 
 The review names Routers with explicit or inherited pins before removal.
 Default removal dissolves the cluster; keeping it running creates divergent
@@ -9202,9 +9227,17 @@ profile aliases. The same first line then selects `domain_name` and
 `CAST(view_id AS CHAR)` from `mysql_innodb_cluster_metadata.v2_cs_clustersets`
 on the global session. Python requires exactly one matching domain and
 the exact reviewed decimal view string, preserving unsigned 64-bit values.
-The SQL contains no name interpolation or parameters, so Shell's SQL string
-escaping cannot depend on `NO_BACKSLASH_ESCAPES` here. A missing or changed
-identity raises the same mismatch marker before any action. The reviewed action calls
+When `adminapi.routing` is present (switchover, failover, removal and routing
+changes), line 1 also runs a static `REPEATABLE READ` read-only snapshot
+transaction (`_ROUTING_GUARD_CODE`, always `COMMIT`ted in `finally`) on the
+global session that rechecks `clusterset_id`, `domain_name`, `view_id`,
+`v2_cs_clustersets.router_options`, `v2_routers` options for this ClusterSet
+and, when any active `guideline` ID is present, canonical SHA-256 hashes of the
+matching `mysql_innodb_cluster_metadata.routing_guidelines` documents using
+type-strict canonical JSON. The SQL contains no name interpolation or
+parameters, so Shell's SQL string escaping cannot depend on
+`NO_BACKSLASH_ESCAPES` here. A missing or changed identity, routing option or
+Routing Guideline body raises the same mismatch marker before any action. The reviewed action calls
 `myflames_cluster` or `myflames_cluster_set`, reusing the checked object instead
 of obtaining another object with new unchecked connections. Shell's
 `mysqlshdk/shellcore/shell_core.cc:140–177` and

@@ -3327,6 +3327,217 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertEqual(self.store.remote_access_get(victim), access)
         self.assertEqual(remote_service.base_report(self.store, victim)['state'], 'invalid_link')
 
+    def test_clean_quit_marks_running_ssh_command_unknown_and_restart_reads_and_blocks_until_checked(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        started = threading.Event()
+        finished = threading.Event()
+        errors = []
+        results = []
+
+        def runner(*args, **kwargs):
+            kwargs['on_spawn']()
+            started.set()
+            cancel = kwargs['cancel']
+            deadline = time.monotonic() + 5.0
+            while not cancel.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return dict(exit_code=None, outcome='unknown', output='', truncated=False,
+                        reason='SSH was cancelled; it may have run.')
+
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with self.host_run(side_effect=runner, spawned=False):
+                def worker():
+                    try:
+                        results.append(self.run_review(report, self.names[0], review))
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        finished.set()
+                thread = threading.Thread(target=worker)
+                thread.start()
+                self.assertTrue(started.wait(5.0))
+                cluster_recovery.shutdown(self.workspace)
+                self.assertTrue(finished.wait(5.0))
+                thread.join(5.0)
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]['outcome'], 'unknown')
+        self.assertFalse(self.store.audit_records(status='pending'))
+        rows = [row for row in self.store.audit_records() if row['operation'] == cluster_recovery.OPERATION]
+        self.assertEqual(len(rows), 1)
+        record = rows[0]
+        self.assertEqual(record['status'], 'unknown')
+        self.assertEqual(record['outcome'], 'unknown')
+        self.assertIs(record['outcome_unknown'], True)
+        self.assertIs(record['after']['interrupted_by_shutdown'], True)
+        self.assertIs(record['after']['acknowledged_outcome_unknown'], False)
+        self.assertIn('quit', record['message'].lower())
+        self.assertIn('may have run', record['message'].lower())
+
+        # Simulate a restart with a fresh workspace reading the same SQLite store.
+        self.workspace = types.SimpleNamespace(store=self.store, token='restarted-token')
+        with self.transport():
+            restarted = self.collect()
+        restarted_node = next(item for item in restarted['nodes'] if item['node'] == self.names[0])
+        self.assertTrue(any('unknown' in text.lower() and 'quit' in text.lower()
+                            for text in restarted_node['limits']), restarted_node['limits'])
+        restarted = self.evidence(restarted, self.names[0], 'stopped')
+        restarted = self.evidence(restarted, self.names[0], 'still_off')
+        restarted = self.evidence(restarted, self.names[1], 'stopped')
+        restarted = self.evidence(restarted, self.names[1], 'still_off')
+        with self.transport(), self.host_run() as host_mock:
+            # The unknown outcome blocks a new command on this node until the operator checks.
+            with self.assertRaisesRegex(ValueError, 'unknown outcome'):
+                self.review(restarted, self.names[0])
+            # Other nodes are not blocked by this node's interrupted command.
+            other_review = self.review(restarted, self.names[1])
+            self.assertEqual(other_review['node'], self.names[1])
+            # Operator confirms the check at once (no 960 s time limit wait).
+            cleared = self.evidence(restarted, self.names[0], 'outcome_unknown')
+            host_mock.assert_not_called()
+        updated = self.store.audit_records(record_id=record['id'])[0]
+        self.assertEqual(updated['status'], 'unknown')
+        self.assertEqual(updated['outcome'], 'unknown')
+        self.assertIs(updated['after']['interrupted_by_shutdown'], True)
+        self.assertIs(updated['after']['acknowledged_outcome_unknown'], True)
+        cleared_node = next(item for item in cleared['nodes'] if item['node'] == self.names[0])
+        self.assertIsNone(cleared_node['running'])
+        self.assertFalse(any('quit' in text.lower() for text in cleared_node['limits']))
+        cleared = self.evidence(cleared, self.names[0], 'stopped')
+        cleared = self.evidence(cleared, self.names[0], 'still_off')
+        with self.transport():
+            next_review = self.review(cleared, self.names[0])
+        self.assertEqual(next_review['node'], self.names[0])
+
+    def test_clean_quit_before_spawn_refuses_cleanly_and_blocks_later_runs_on_closing_workspace(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        with self.transport():
+            review = self.review(report, self.names[0])
+            def pre_spawn_runner(*args, **kwargs):
+                cluster_recovery.shutdown(self.workspace, join_wait=0.05)
+                self.assertTrue(kwargs['cancel'].is_set())
+                return dict(exit_code=None, outcome='error', output='', truncated=False,
+                            reason='Cancelled before SSH started; nothing was run.')
+            with self.host_run(side_effect=pre_spawn_runner, spawned=False), \
+                    self.assertRaisesRegex(ValueError, 'Nothing was run'):
+                self.run_review(report, self.names[0], review)
+        rows = [row for row in self.store.audit_records() if row['operation'] == cluster_recovery.OPERATION]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['status'], 'refused')
+        self.assertFalse(self.store.audit_records(status='pending'))
+        # A closed workspace refuses any subsequent run before spawning.
+        with self.transport():
+            fresh_review = self.review(report, self.names[0])
+            with self.host_run() as host_mock, self.assertRaisesRegex(ValueError, 'closing'):
+                self.run_review(report, self.names[0], fresh_review)
+            host_mock.assert_not_called()
+
+    def test_clean_quit_fallback_marks_stuck_spawned_runner_unknown(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        started = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+
+        def stuck_runner(*args, **kwargs):
+            kwargs['on_spawn']()
+            started.set()
+            release.wait(5.0)
+            return dict(exit_code=None, outcome='unknown', output='', truncated=False,
+                        reason='SSH was cancelled; it may have run.')
+
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with self.host_run(side_effect=stuck_runner, spawned=False):
+                def worker():
+                    try:
+                        self.run_review(report, self.names[0], review)
+                    except BaseException:
+                        pass
+                    finally:
+                        done.set()
+                thread = threading.Thread(target=worker)
+                thread.start()
+                self.assertTrue(started.wait(5.0))
+                cluster_recovery.shutdown(self.workspace, join_wait=0.05)
+                try:
+                    self.assertFalse(self.store.audit_records(status='pending'))
+                    unknowns = [row for row in self.store.audit_records(status='unknown')
+                                if row['operation'] == cluster_recovery.OPERATION]
+                    self.assertEqual(len(unknowns), 1)
+                    self.assertIs(unknowns[0]['after']['interrupted_by_shutdown'], True)
+                    self.assertIs(unknowns[0]['after']['acknowledged_outcome_unknown'], False)
+                finally:
+                    release.set()
+                    self.assertTrue(done.wait(5.0))
+                    thread.join(5.0)
+        # Even after the lingering thread finishes, the unknown shutdown state stays intact.
+        persisted = self.store.audit_records(record_id=unknowns[0]['id'])[0]
+        self.assertEqual(persisted['status'], 'unknown')
+        self.assertIs(persisted['after']['interrupted_by_shutdown'], True)
+        self.assertIs(persisted['after']['acknowledged_outcome_unknown'], False)
+
+    def test_clean_quit_unknown_matches_node_across_restart_by_gcomm_uuid(self):
+        report = self.prepare_stopped()
+        node = cluster_recovery._registry(self.workspace).sessions[report['session']]['nodes'][self.names[0]]
+        audit = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui',
+                                 connection=self.request(self.active))
+        audit.attempt(['mariadbd --wsrep-recover'], target={
+            'node': 'renamed-profile-before-quit', 'gcomm_uuid': node['last_proved_gcomm_uuid'],
+            'spawned_at': cluster_recovery._now()})
+        audit.complete('unknown', outcome='unknown',
+                       message=cluster_recovery.SHUTDOWN_UNKNOWN_MESSAGE,
+                       after={'interrupted_by_shutdown': True, 'acknowledged_outcome_unknown': False,
+                              'shutdown_at': cluster_recovery._now(), 'node': 'renamed-profile-before-quit'})
+        self.workspace = types.SimpleNamespace(store=self.store, token='restarted-uuid-token')
+        with self.transport():
+            restarted = self.collect()
+        restarted_node = next(item for item in restarted['nodes'] if item['node'] == self.names[0])
+        self.assertTrue(any('unknown' in text.lower() and 'quit' in text.lower()
+                            for text in restarted_node['limits']), restarted_node['limits'])
+        restarted = self.evidence(restarted, self.names[0], 'stopped')
+        restarted = self.evidence(restarted, self.names[0], 'still_off')
+        with self.transport():
+            with self.assertRaisesRegex(ValueError, 'unknown outcome'):
+                self.review(restarted, self.names[0])
+        self.evidence(restarted, self.names[0], 'outcome_unknown')
+        updated = self.store.audit_records(record_id=audit.id)[0]
+        self.assertEqual(updated['status'], 'unknown')
+        self.assertIs(updated['after']['acknowledged_outcome_unknown'], True)
+        self.assertEqual(updated['target']['node'], 'renamed-profile-before-quit')
+        self.assertEqual(updated['after']['node'], self.names[0])
+
+    def test_shutdown_unknown_cannot_bypass_young_pending_claim_or_forged_pending_after(self):
+        report = self.prepare_stopped()
+        # Abuse case A: forging interrupted_by_shutdown in a still-pending row's after must never bypass wait.
+        young = self.pending_host_claim(self.names[0], 10)
+        self.assertTrue(self.store.audit_complete(young, {
+            'after': json.dumps({'interrupted_by_shutdown': True, 'acknowledged_outcome_unknown': False})}))
+        with self.assertRaisesRegex(ValueError, 'Wait'):
+            self.evidence(report, self.names[0], 'outcome_unknown')
+        self.assertEqual(self.store.audit_records(record_id=young)[0]['status'], 'pending')
+
+        # Abuse case B: a legitimate shutdown-unknown row alongside a young pending row stays atomic.
+        audit = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui',
+                                 connection=self.request(self.active))
+        audit.attempt(['mariadbd --wsrep-recover'], target={'node': self.names[0]})
+        audit.complete('unknown', outcome='unknown',
+                       message='Outcome unknown: myflames quit while this host command was running over SSH.',
+                       after={'interrupted_by_shutdown': True, 'acknowledged_outcome_unknown': False,
+                              'shutdown_at': cluster_recovery._now()})
+        before = copy.deepcopy(self.store.audit_records())
+        with self.assertRaisesRegex(ValueError, 'Wait'):
+            self.evidence(report, self.names[0], 'outcome_unknown')
+        self.assertEqual(self.store.audit_records(), before)
+
+    def test_workspace_server_close_shuts_down_cluster_recovery(self):
+        import inspect
+        source = inspect.getsource(ui.WorkspaceServer.server_close)
+        self.assertIn('cluster_recovery.shutdown(self)', source)
+
 
 class OverrideCheckContractTest(unittest.TestCase):
     """The recovery transport calls sftp's real helper signature and shape."""

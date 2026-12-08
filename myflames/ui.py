@@ -4010,6 +4010,10 @@ class WorkspaceServer(ThreadingHTTPServer):
             lifecycle = getattr(self, "lifecycle", None)
             if lifecycle is not None:
                 lifecycle.shutdown()
+            # Stop running Galera SSH recovery commands and mark spawned runs
+            # Outcome unknown before the backend exits.
+            from . import cluster_recovery
+            cluster_recovery.shutdown(self)
             # Stop tool process groups before giving the optional downloader
             # a bounded cleanup window within the desktop supervisor's grace.
             from . import managed_shell

@@ -24,6 +24,7 @@ from myflames.workspace_store import WorkspaceStore
 SHELL = dict(fixtures.SHELL, version="9.7.1", version_tuple=[9, 7, 1])
 SPARE_UUID = "bbbbbbbb-cccc-dddd-eeee-000000000001"
 _REAL_SHELL_RUN_WRITE = cluster_shell.ShellWriter.run_write
+_REAL_READ_STATUS = cluster.read_status
 
 
 def topology():
@@ -552,6 +553,93 @@ class EndpointExecutionTests(EndpointHarness):
         changed = copy.deepcopy(plan)
         changed["expect"]["routing_configuration"]["defaults"]["options"]["target_cluster"] = "drcluster"
         result = self.apply(changed)
+        self.assertEqual(result["status"], "refused", result)
+        self.assertEqual(self.sent, [])
+
+    def test_changed_guideline_body_with_same_id_is_refused_across_routing_bound_actions(self):
+        doc_v1 = '{"version":"1.0","name":"app-rg","destinations":[{"name":"p","match":"true"}],"routes":[{"name":"rw","match":"true","enabled":true,"destinations":[{"classes":["p"],"strategy":"first-available","priority":0}]}]}'
+        doc_v1_reordered = '{"routes":[{"destinations":[{"priority":0,"strategy":"first-available","classes":["p"]}],"enabled":true,"match":"true","name":"rw"}],"destinations":[{"match":"true","name":"p"}],"name":"app-rg","version":"1.0"}'
+        doc_v2 = doc_v1.replace('"match":"true"', '"match":"false"', 1)
+        hash_v1 = cluster._guideline_content_hash(doc_v1)
+        hash_v1_reordered = cluster._guideline_content_hash(doc_v1_reordered)
+        hash_v2 = cluster._guideline_content_hash(doc_v2)
+        self.assertEqual(hash_v1, hash_v1_reordered)
+        self.assertNotEqual(hash_v1, hash_v2)
+        actions = ("set_primary_cluster:drcluster", "remove_cluster:drcluster",
+                   "remove_cluster_keep:drcluster", "set_routing_option", "set_routing_option:router::rw")
+        for location in ("defaults", "router"):
+            for action in actions:
+                with self.subTest(location=location, action=action):
+                    self.report = copy.deepcopy(self.baseline)
+                    self.sent.clear()
+                    cs = self.report["clusterset"]
+                    if location == "defaults":
+                        cs["routing_options"]["options"] = {"guideline": "guid-same-id"}
+                    else:
+                        cs["routers"][0]["options"] = {"guideline": "guid-same-id"}
+                    self.report._clusterset_guideline_hashes = {"guid-same-id": hash_v1}
+                    plan = self.plan(action)
+                    self.assertEqual(plan["expect"]["routing_configuration"]["guidelines"], {"guid-same-id": hash_v1})
+                    self.assertEqual(plan["expect"]["server_identity"]["adminapi"]["routing"]["guidelines"],
+                                     {"guid-same-id": hash_v1})
+                    # Abuse case: body changes while stored guideline ID and view_id stay identical.
+                    view_id = cs["view_id"]
+                    self.report._clusterset_guideline_hashes = {"guid-same-id": hash_v2}
+                    result = self.apply(plan)
+                    self.assertEqual(cs["view_id"], view_id)
+                    self.assertEqual(result["status"], "refused", result)
+                    self.assertIn("Router routing changed after review", result["message"])
+                    self.assertEqual(result["sent"], [])
+                    self.assertEqual(self.sent, [])
+
+    def test_missing_or_unreadable_guideline_after_review_refuses_and_sql_snapshot_reads_guidelines(self):
+        # 1. Verify SQL metadata snapshot reads routing_guidelines when active and fails closed when denied.
+        doc = '{"version":"1.0","destinations":[{"name":"p","match":"true"}],"routes":[{"name":"rw","match":"true","destinations":[{"classes":["p"],"strategy":"first-available","priority":0}]}]}'
+        expected_hash = cluster._guideline_content_hash(doc)
+        conn = F.conn("ic-8.4-clusterset-primary")
+        conn.scenario["tables"]["mysql_innodb_cluster_metadata.schema_version"] = [[2, 4, 0]]
+        conn.scenario["tables"]["mysql_innodb_cluster_metadata.v2_cs_members"] = [
+            [row[0], row[1], row[2], row[3], row[4], row[5], row[6], '{"guideline":"guid-live"}']
+            for row in conn.scenario["tables"]["mysql_innodb_cluster_metadata.v2_cs_members"]
+        ]
+        conn.scenario["tables"]["mysql_innodb_cluster_metadata.routing_guidelines"] = [["guid-live", doc]]
+        conn.scenario["tables"]["performance_schema.replication_group_member_actions"] = [[0]]
+        report = _REAL_READ_STATUS(conn)
+        self.assertEqual(report._clusterset_guideline_hashes, {"guid-live": expected_hash})
+        self.assertEqual(cluster._clusterset_routing_configuration(report["clusterset"], report)["guidelines"],
+                         {"guid-live": expected_hash})
+
+        # Denied routing_guidelines read preserves topology discovery but fails closed for routing configuration.
+        denied_conn = F.conn("ic-8.4-clusterset-primary")
+        denied_conn.scenario["tables"]["mysql_innodb_cluster_metadata.schema_version"] = [[2, 4, 0]]
+        denied_conn.scenario["tables"]["mysql_innodb_cluster_metadata.v2_cs_members"] = [
+            [row[0], row[1], row[2], row[3], row[4], row[5], row[6], '{"guideline":"guid-live"}']
+            for row in denied_conn.scenario["tables"]["mysql_innodb_cluster_metadata.v2_cs_members"]
+        ]
+        denied_conn.scenario["tables"]["performance_schema.replication_group_member_actions"] = [[0]]
+        denied_conn.scenario.setdefault("query_errors", {})["routing_guidelines"] = ConnectorError(
+            "ERROR 1142 (42000): SELECT command denied to user for table 'routing_guidelines'")
+        denied_report = _REAL_READ_STATUS(denied_conn)
+        self.assertIsNone(denied_report._clusterset_guideline_hashes)
+        self.assertIsNone(cluster._clusterset_routing_configuration(denied_report["clusterset"], denied_report))
+        self.assertTrue(any("Routing Guidelines could not be read" in note for note in denied_report["notes"]))
+
+        # 2. Guideline hash becoming unreadable after review refuses before send.
+        self.report = copy.deepcopy(self.baseline)
+        self.report["clusterset"]["routing_options"]["options"] = {"guideline": "guid-live"}
+        self.report._clusterset_guideline_hashes = {"guid-live": expected_hash}
+        plan = self.plan("set_primary_cluster:drcluster")
+        self.report._clusterset_guideline_hashes = None
+        result = self.apply(plan)
+        self.assertEqual(result["status"], "refused", result)
+        self.assertIn("Router routing could not be read after review", result["message"])
+        self.assertEqual(self.sent, [])
+
+        # 3. Tampering with bound guideline hash under the review token refuses before send.
+        self.report._clusterset_guideline_hashes = {"guid-live": expected_hash}
+        tampered = copy.deepcopy(plan)
+        tampered["expect"]["server_identity"]["adminapi"]["routing"]["guidelines"]["guid-live"] = "0" * 64
+        result = self.apply(tampered)
         self.assertEqual(result["status"], "refused", result)
         self.assertEqual(self.sent, [])
 

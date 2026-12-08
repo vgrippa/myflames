@@ -30,3 +30,12 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Security fixes
 
 - Every MySQL and MariaDB request carrying non-ASCII SQL now rechecks `@@SESSION.character_set_client` inside the same server packet as the statement, closing the 3.7.0 character-set recheck gap for lone Query editor reads, session helpers (ALTER preflight, table viewer and CSV import), one-shot reads and scripts, reviewed SQL writes, and live plan capture. If a server or proxy switches a session to a non-UTF-8 multibyte character set such as `gbk`, `sjis` or `big5`, the server stops the packet before parsing the statement. Query editor tabs connected through a statement-routing proxy (such as ProxySQL or Readyset) now refuse non-ASCII SQL before sending while continuing to allow ASCII reads; Readyset cache commands rely on Readyset's UTF-8 parser and the client's `utf8mb4` connection options.
+- Fixed an issue where quitting myflames cleanly while a Galera **Recovery advisor** command ran over SSH left the node refusing new commands until the run's time limit passed. A clean quit now stops the SSH client and marks the run **Outcome unknown** at once; on restart, the node still shows the unknown outcome and blocks new commands until you check the node and confirm, without waiting for the time limit (an abrupt crash or another live process still keeps the time-limit wait).
+
+### Security fixes
+
+- **InnoDB ClusterSet** switchover, failover, removal and routing-option reviews now recheck stored global and per-Router routing options inside the MySQL Shell identity check immediately before the AdminAPI call, and bind canonical SHA-256 content hashes of active Routing Guideline documents (`mysql_innodb_cluster_metadata.routing_guidelines`) instead of only their stored IDs. A changed Routing Guideline body with the same ID, a routing-option change or an unreadable guideline refuses the action with nothing sent.
+
+### Known issues
+
+- In **InnoDB ClusterSet** switchover, failover, removal and routing reviews, a replicated metadata copy can still lag behind the primary cluster, and MySQL Shell opens its own internal metadata session separate from the guarded global session; connect ClusterSet members with direct host and port addresses.

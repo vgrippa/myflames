@@ -853,7 +853,7 @@ def install_clusterset_batch_replay():
     def answer(conn, body):
         markers = ('__myflames_clusterset_version__', '__myflames_clusterset_membership__',
                    '__myflames_clusterset_instances__', '__myflames_clusterset_groups__',
-                   '__myflames_clusterset_routers__')
+                   '__myflames_clusterset_routers__', '__myflames_clusterset_guidelines__')
         for marker in markers:
             if body.strip() == "SELECT '%s'" % marker:
                 return batch([[marker]])
@@ -892,7 +892,9 @@ def install_clusterset_batch_replay():
                 try:
                     output.append(answer(conn, statement))
                 except ConnectorError as exc:
-                    if statement == m._CS_ROUTERS_SQL and 'ERROR 1142' in str(exc) and 'at line' not in str(exc):
+                    if (statement in (m._CS_ROUTERS_SQL, m._CS_ROUTING_GUIDELINES_SQL)
+                            and ('ERROR 1142' in str(exc) or 'ERROR 1146' in str(exc))
+                            and 'at line' not in str(exc)):
                         raise ConnectorError('%s at line %d' % (exc, index + 1))
                     raise
             return ''.join(output)

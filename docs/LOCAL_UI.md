@@ -986,10 +986,11 @@ locking-service UDFs without binary logging before failing). Connect ClusterSet
 members directly by host and port (no load balancer or statement-routing proxy
 such as ProxySQL or Readyset), because AdminAPI opens internal member sessions,
 SQL reads check the UUID and facts in separate packets, and Shell opens its own
-target connection after the replica-creation or member-rejoin UUID probe; note
-also that replicated metadata copies can lag, the in-session Shell guard does
-not recheck routing options after the fresh read, and a Routing Guideline's
-document content can change without its stored guideline ID changing.
+target connection after the replica-creation or member-rejoin UUID probe. For
+switchover, failover, removal and routing reviews, the in-session Shell guard
+rechecks stored global and per-Router routing options plus active Routing
+Guideline content hashes, but a replicated metadata copy can still lag behind
+the primary cluster.
 
 **ProxySQL** (a place of its own, right after Cluster) reads the ProxySQL
 Admin interface the connection in use reaches (port 6032 by default; save a
