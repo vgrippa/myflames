@@ -191,6 +191,8 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   // ---- Scope and search: the Map and the List show what passes both ----------
   const scope = defaultScope(data, view, stored[view], host.activeTopology);
   const shown = useMemo(() => filterConnections(data, scope, query), [data, scope.kind, (scope as { name?: string }).name, query]);
+  // The "N of M" totals count inside the scope, before the search.
+  const inScope = useMemo(() => filterConnections(data, scope, ""), [data, scope.kind, (scope as { name?: string }).name]);
   const options = useMemo(() => scopeOptions(data, view), [data, view]);
   const applyScope = (next: ConnScope) => {
     setStored((prev) => ({ ...prev, [view]: next }));
@@ -220,8 +222,8 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     scope, query,
     topologies: new Set(shown.topologies.map((t) => t.name)),
     databases: new Set(shown.databases.map((d) => d.id)),
-    totalTopologies: data.topologies.length,
-    totalDatabases: data.databases.length,
+    totalTopologies: inScope.topologies.length,
+    totalDatabases: inScope.databases.length,
     count: (n, total, noun) => (n < total ? `${n} of ${total}` : noun ? `${total} ${total === 1 ? noun : `${noun}s`}` : total),
     unsaved: (name, target) => unsavedShown(scope, query, name, target),
     rowProps: (name) => ({
@@ -301,12 +303,10 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const viewProps: ConnViewProps = {
     ...shown,
     lookup,
-    totals: {
-      topologies: data.topologies.length,
-      servers: data.servers.length,
-      databases: data.databases.length,
-      ssh: data.ssh.length,
-    },
+    // An empty scope keeps the full totals so the Map says "No connections match", not "No connections yet".
+    totals: inScope.topologies.length + inScope.servers.length + inScope.databases.length + inScope.ssh.length === 0
+      ? { topologies: data.topologies.length, servers: data.servers.length, databases: data.databases.length, ssh: data.ssh.length }
+      : { topologies: inScope.topologies.length, servers: inScope.servers.length, databases: inScope.databases.length, ssh: inScope.ssh.length },
     filter: {
       scoped: scope.kind !== "all",
       query,

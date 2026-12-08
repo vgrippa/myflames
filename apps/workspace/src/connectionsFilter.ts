@@ -105,7 +105,8 @@ export function filterConnections(data: ConnectionsData, scope: ConnScope, query
   const sshSet = new Set(sshShown.map((c) => c.id));
   const serversShown = scoped.servers.filter((s) => dbSet.has(s.profile_id) || sshSet.has(s.ssh_connection_id)
     || has(dbName.get(s.profile_id) || "", q) || has(sshName.get(s.ssh_connection_id) || "", q) || has(s.unit || "", q));
-  const topologiesShown = scoped.topologies.filter((t) => has(t.name, q)
+  // A topology scope always keeps its own card: it is what the user picked.
+  const topologiesShown = scoped.topologies.filter((t) => scope.kind === "topology" || has(t.name, q)
     || dbShown.some((d) => d.topology === t.name || t.profile_ids.includes(d.id))
     || sshShown.some((c) => c.topology === t.name || t.ssh_ids.includes(c.id)));
   scoped = { databases: dbShown, ssh: sshShown, servers: serversShown, topologies: topologiesShown };

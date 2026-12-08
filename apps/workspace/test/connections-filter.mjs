@@ -49,8 +49,27 @@ assert.deepEqual(ids(filterConnections(data, { kind: "all" }, "mysql-b")), { t: 
 // A topology name matches its card; a member match keeps the card.
 assert.deepEqual(ids(filterConnections(data, { kind: "all" }, "lab")), { t: ["Lab"], d: [], s: [], h: ["s2"] });
 // Search stays inside the scope.
-assert.deepEqual(ids(filterConnections(data, { kind: "topology", name: "Prod" }, "gamma")), { t: [], d: [], s: [], h: [] });
+assert.deepEqual(ids(filterConnections(data, { kind: "topology", name: "Prod" }, "gamma")), { t: ["Prod"], d: [], s: [], h: [] });
 assert.deepEqual(ids(filterConnections(data, { kind: "none" }, "spare")), { t: [], d: [], s: ["d4"], h: ["s3"] });
+
+// Z5: the scope's own topology always shows, even when the search matches none of its fields.
+assert.deepEqual(ids(filterConnections(data, { kind: "topology", name: "Lab" }, "zzz")).t, ["Lab"]);
+assert.deepEqual(ids(filterConnections(data, { kind: "topology", name: "Prod" }, "delta")).t, ["Prod"]);
+// Outside a topology scope the search rule for topology cards stays.
+assert.deepEqual(ids(filterConnections(data, { kind: "all" }, "zzz")).t, []);
+assert.deepEqual(ids(filterConnections(data, { kind: "none" }, "zzz")).t, []);
+// Z5: totals are the scope's data before the search ("N of M": M from the empty query, N after the search).
+{
+  const scope = { kind: "topology", name: "Prod" };
+  const total = filterConnections(data, scope, "");
+  const found = filterConnections(data, scope, "nomatch");
+  assert.equal(total.topologies.length, 1);
+  assert.equal(total.databases.length, 2);
+  assert.equal(found.topologies.length, 1);
+  assert.equal(found.databases.length, 0);
+  assert.equal(filterConnections(data, scope, "alpha").databases.length, 1);
+  assert.equal(filterConnections(data, { kind: "all" }, "").databases.length, data.databases.length);
+}
 
 // Default scope.
 assert.deepEqual(defaultScope(data, "list", null, "Prod"), { kind: "all" });

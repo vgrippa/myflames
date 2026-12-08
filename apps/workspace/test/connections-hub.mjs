@@ -83,7 +83,11 @@ try {
   assert.equal(await page.$eval(".connections .cmap [data-ckey^='server:']", (e) => /deleted/i.test(e.textContent)), false);
   await page.click('.connections-filter input[type="search"]', { count: 3 });
   await page.keyboard.type("zzz-no-match");
-  await page.waitForFunction(() => !document.querySelector(".connections .cmap [data-ckey]"));
+  // Z5: a search that matches nothing keeps the scope's topology card; "N of M" counts inside the scope.
+  await page.waitForFunction(() => !document.querySelector(".connections .cmap [data-ckey^='database:']") && !document.querySelector(".connections .cmap [data-ckey^='ssh:']"));
+  assert.deepEqual(await kinds("topology"), ["Prod"], "the scope's topology card stays when the search matches nothing");
+  assert.equal(await page.$eval(".connections .cmap [data-ckey^='topology:']", (e) => e.closest("section").querySelector(".cmap-count").textContent.trim()), "1");
+  assert.equal(await page.$$eval(".connections .cmap section", (els) => els.find((e) => e.querySelector("h3")?.textContent.trim() === "Database connections").querySelector(".cmap-count").textContent.trim()), "0 of 2", "M is the Prod scope's 2 database connections, not every saved one");
 
   // 4. Selecting a card shows the inspector beside the Map, which stays.
   await page.click('.connections-filter input[type="search"]', { count: 3 });
