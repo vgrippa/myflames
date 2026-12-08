@@ -1950,6 +1950,173 @@ def _password_outside_literals(sql, password, *scans, touching_quote=False, ever
     return False
 
 
+def _password_in_quoted_identifier(sql, password, *scans):
+    """True when an occurrence of *password* sits inside an identifier token,
+    in any reading, whose text also holds a quote or SQL comment marker: stray
+    backticks moved a literal or comment into an identifier (3.7.1, K5). An
+    identifier that only equals or contains the password stays as written."""
+    for scan in scans:
+        for kind, start, end in scan.get("tokens") or ():
+            if kind != "identifier":
+                continue
+            body = sql[start + 1:end - 1] if end - start >= 2 else ""
+            if password not in body:
+                continue
+            # Quotes or comment markers that belong to the password itself are not stray.
+            rest = body.replace(password, " ")
+            if any(marker in rest for marker in ("'", '"', "/*", "*/", "--", "#")):
+                return True
+    return False
+
+
+#: Words that can validly start a code token immediately after a string literal.
+_EXPORT_AFTER_STRING_WORDS = frozenset((
+    "AND", "OR", "XOR", "AS", "IS", "IN", "NOT", "LIKE", "RLIKE", "REGEXP",
+    "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END", "FROM", "WHERE", "GROUP",
+    "ORDER", "HAVING", "LIMIT", "UNION", "COLLATE", "ESCAPE", "SOUNDS", "DIV",
+    "MOD", "FOR", "INTO", "SET", "ON", "USING", "EXCEPT", "INTERSECT", "WINDOW",
+    "OFFSET", "FETCH",
+))
+#: Words that can validly end a code token immediately before a string literal.
+_EXPORT_BEFORE_STRING_WORDS = frozenset((
+    "SELECT", "WHERE", "AND", "OR", "XOR", "NOT", "LIKE", "RLIKE", "REGEXP",
+    "IN", "BETWEEN", "IS", "AS", "BY", "THEN", "ELSE", "WHEN", "CASE", "RETURN",
+    "SET", "DEFAULT", "VALUES", "ESCAPE", "COLLATE", "BINARY", "USING",
+    "PASSWORD", "IDENTIFIED", "COMMENT", "INTO", "OUTFILE", "DUMPFILE",
+    "TERMINATED", "ENCLOSED", "ESCAPED", "STARTING", "UNION", "ALL", "DISTINCT",
+    "HAVING", "ON", "SOUNDS", "DIV", "MOD", "MATCH", "AGAINST", "X", "B", "N",
+))
+_EXPORT_LEADING_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_EXPORT_TRAILING_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _code_between_strings_runnable(code_text, next_kind, next_text):
+    """False when *code_text* (between a string token and a string or comment
+    token) cannot be runnable SQL around an identifier, indicating stray quotes
+    shifted a literal into code (3.7.1, K5 / R115a-F4)."""
+    if not code_text:
+        return False
+    if next_kind == "comment":
+        if "'" in next_text or '"' in next_text:
+            return False
+    if not code_text[0].isspace() and code_text[0] not in ",)=!<>+-*/%|&^;:":
+        return False
+    stripped = code_text.strip()
+    if not stripped:
+        return False
+    head = _EXPORT_LEADING_WORD.match(stripped)
+    if head is not None and head.group(0).upper() not in _EXPORT_AFTER_STRING_WORDS:
+        return False
+    if next_kind == "string":
+        if not code_text[-1].isspace() and code_text[-1] not in ",(=!<>+-*/%|&^;:":
+            tail = _EXPORT_TRAILING_WORD.search(code_text)
+            if tail is None:
+                return False
+            word = tail.group(0)
+            if not (word.lower() in _EXPORT_INTRODUCERS or word.startswith("_")):
+                return False
+        else:
+            tail = _EXPORT_TRAILING_WORD.search(stripped)
+            if tail is not None:
+                word = tail.group(0)
+                if word.upper() not in _EXPORT_BEFORE_STRING_WORDS and not word.startswith("_"):
+                    return False
+    return True
+
+
+def _password_between_strings(sql, password, *scans):
+    """True when, in every reading, an occurrence of *password* lies in a
+    non-runnable code token between a string token and a string or comment
+    token: a literal that stray quotes shifted into code ('x' ' AND b =
+    'my-pw-key' AND c = ' 'y'; 3.7.1, K5). Each token is checked once."""
+    readings = []
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        readings.append(([token[1] for token in tokens], tokens, {}))
+    start = sql.find(password)
+    while start >= 0:
+        end = start + len(password)
+        hit = True
+        for lefts, tokens, checked in readings:
+            index = bisect.bisect_right(lefts, start) - 1
+            if index <= 0 or index + 1 >= len(tokens):
+                hit = False
+                break
+            known = checked.get(index)
+            if known is None:
+                kind, left, right = tokens[index]
+                next_kind, next_left, next_right = tokens[index + 1]
+                known = checked[index] = (
+                    kind == "code" and tokens[index - 1][0] == "string"
+                    and next_kind in ("string", "comment")
+                    and not _code_between_strings_runnable(
+                        sql[left:right], next_kind, sql[next_left:next_right]))
+            if not known or end > tokens[index][2]:
+                hit = False
+                break
+        if hit:
+            return True
+        start = sql.find(password, start + 1)
+    return False
+
+
+#: Words that open a literal glued to its quote (x'41', b'01', N'a', _utf8mb4'a').
+_EXPORT_INTRODUCERS = frozenset(("x", "b", "n"))
+
+
+def _has_stray_apostrophe(sql, in_password, *scans):
+    """True when, in any reading, a single or double quote sits between two
+    word characters and is neither an opposite quote inside a closed string
+    token, inside an identifier or comment, part of *password*, nor a literal
+    introducer directly opening a string token after code (it's, 'n'a';
+    3.7.1, K5 / R115a-F4 / R115a-F7)."""
+    matches = [found.start() for found in re.finditer(r"(?<=\w)['\"](?=\w)", sql)]
+    if not matches:
+        return False
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        lefts = [token[1] for token in tokens]
+        for at in matches:
+            index = bisect.bisect_right(lefts, at) - 1
+            if index >= 0 and at < tokens[index][2]:
+                kind, start, end = tokens[index]
+                if kind in ("identifier", "comment"):
+                    continue
+                if (kind == "string" and start < at < end - 1 and end - start >= 2
+                        and sql[start] != sql[at] and sql[end - 1] == sql[start]):
+                    continue
+            if in_password(at):
+                continue
+            if (index > 0 and tokens[index][0] == "string" and at == tokens[index][1]
+                    and tokens[index - 1][0] == "code" and tokens[index - 1][2] == at):
+                word_start = at
+                code_left = tokens[index - 1][1]
+                while word_start > code_left and (sql[word_start - 1].isalnum() or sql[word_start - 1] == "_"):
+                    word_start -= 1
+                word = sql[word_start:at]
+                if word.lower() in _EXPORT_INTRODUCERS or word.startswith("_"):
+                    continue
+            return True
+    return False
+
+
+def _has_adjacent_strings(sql, *scans):
+    """True when any reading has two string tokens separated only by whitespace
+    (e.g. 'x' ' AND b = '), which can shift a later literal into code."""
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        for i in range(len(tokens) - 1):
+            if tokens[i][0] != "string":
+                continue
+            nxt = tokens[i + 1]
+            if nxt[0] == "string":
+                return True
+            if (nxt[0] == "code" and i + 2 < len(tokens) and tokens[i + 2][0] == "string"
+                    and not sql[nxt[1]:nxt[2]].strip()):
+                return True
+    return False
+
+
 def _redact_export_sql(sql, password=None):
     """Redact credential syntax and password-bearing literals or comments.
 
@@ -1977,7 +2144,8 @@ def _redact_export_sql(sql, password=None):
     # of its escaped spellings) in the text and an unclosed quote or backtick
     # in either reading, hide the definition (B18). Two stray quotes leave
     # nothing unclosed, so a password in code that touches a quote or
-    # backtick also hides it.
+    # backtick, sits in non-runnable code between strings, or appears after
+    # stray apostrophes or adjacent strings also hides it (K5).
     if password:
         spellings = [spelling for spelling in _password_spellings(password) if spelling in raw_sql]
 
@@ -1988,11 +2156,24 @@ def _redact_export_sql(sql, password=None):
                 if found >= 0 and position < found + len(spelling):
                     return True
             return False
+        active_scans = (scan1, scan2) if second_reading else (scan1,)
         stray_quote = any(raw_sql[at[0]:at[0] + 1] in ("'", '"', "`") and not in_password(at[0])
-                          for scan in (scan1, scan2) for at in scan.get("unclosed") or ())
+                          for scan in active_scans for at in scan.get("unclosed") or ())
+        stray_shift = bool(spellings) and (
+            _has_stray_apostrophe(raw_sql, in_password, *active_scans)
+            or _has_adjacent_strings(raw_sql, *active_scans))
         for spelling in spellings:
             if _password_outside_literals(raw_sql, spelling, scan1, scan2, touching_quote=not stray_quote,
                                           every_reading=spelling != password):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            # 3.7.1 (K5 / R115a-F4): stray backticks around a literal or
+            # comment, or two stray quotes that shift a literal into code
+            # without a quote next to the password.
+            if _password_in_quoted_identifier(raw_sql, spelling, *active_scans):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            if stray_shift and _password_outside_literals(raw_sql, spelling, scan1, scan2, every_reading=True):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            if _password_between_strings(raw_sql, spelling, scan1, scan2):
                 return _EXPORT_AMBIGUOUS_COMMENT, True
 
     lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2,
