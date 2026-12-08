@@ -1,1 +1,131 @@
-/* Connections area: Server connections and SSH connections sections (ConnectionsSections.tsx). */
+/* Connections area: Server connections and SSH connections sections (ConnectionsSections.tsx).
+   Theme tokens only; imported once from styles.ts. */
+
+.connections-section {
+  display: flex;
+  flex-direction: column;
+  margin: var(--space-4) 0;
+  min-width: 0;
+}
+
+.connections-section:first-child {
+  margin-top: 0;
+}
+
+.connections-section:last-child {
+  margin-bottom: 0;
+}
+
+.connections-section-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  min-height: var(--control-h);
+  min-width: 0;
+}
+
+.connections-section-title {
+  margin: 0;
+  flex: none;
+  white-space: nowrap;
+}
+
+.connections-section-count {
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.connections-section-head .connections-section-add {
+  margin-left: auto;
+  flex: none;
+  white-space: nowrap;
+}
+
+.connections-section-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.connections-section-empty p {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.connections-section-empty .connections-section-add {
+  flex: none;
+}
+
+.connections-section-table {
+  min-width: 0;
+}
+
+.connections-section-table:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.connections-section .data-table-wrap {
+  max-height: var(--home-table-max-h, 420px);
+}
+
+.connections-section .cell-empty {
+  color: var(--ink-muted);
+}
+
+.connections-section .connection-row.is-active td:first-child {
+  box-shadow: inset var(--radius-xs) 0 var(--accent);
+}
+
+.connections-section .data-table tbody tr:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.connections-section .conn-server-pair {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connections-section .conn-server-db {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.connections-section .conn-server-with {
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+.connections-section .conn-server-ssh {
+  color: var(--ink);
+  font-weight: 400;
+}
+
+.connections-section .conn-unit {
+  font-family: var(--font-mono);
+  font-size: var(--text-code-sm);
+}
+
+.connections-section .conn-topology-tag {
+  max-width: 100%;
+}
+
+@media (max-width: 650px) {
+  .connections-section-head {
+    flex-wrap: wrap;
+  }
+}
