@@ -3,7 +3,7 @@
 // create a group, rename one, add and remove members, or delete the group
 // (its saved connections stay). Edits go through
 // /api/profiles/groups/save and /api/profiles/groups/delete and apply at once.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   deleteConnectionGroup,
   saveConnectionGroup,
@@ -11,13 +11,17 @@ import {
   type Profile,
 } from "./api";
 import { connectionTarget, SafetyTags } from "./Connections";
-import { ActionStatus, Checkbox, ConfirmSheet, useAction } from "./kit";
+import { ActionStatus, Checkbox, ConfirmSheet, errorText, useAction } from "./kit";
+import { sshConnections, type SshConnection } from "./filesApi";
+import { targetLabel } from "./SshConnections";
 import { refreshSavedConnections } from "./savedConnections";
 import "./group-connections.css";
 
 export function GroupEditorSheet({
   group,
   initialMembers,
+  initialSshMembers,
+  startDeleting = false,
   profiles,
   onSaved,
   onDeleted,
@@ -27,6 +31,10 @@ export function GroupEditorSheet({
   group: string | null;
   /** Create mode: the saved connections ticked when the sheet opens. */
   initialMembers?: string[];
+  /** Create mode: the SSH connections ticked when the sheet opens. */
+  initialSshMembers?: string[];
+  /** Open on the delete confirmation (Delete topology… elsewhere). */
+  startDeleting?: boolean;
   /** Every saved connection (the checklist, with type and address). */
   profiles: Profile[];
   /** After a save: the backend's answer and the name the group had ("" for a create). */
@@ -42,7 +50,27 @@ export function GroupEditorSheet({
       ? (initialMembers || []).filter((id) => profiles.some((p) => p.id === id))
       : profiles.filter((p) => (p.group || "").trim() === group).map((p) => p.id)),
   );
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(!!startDeleting && group !== null);
+  // SSH connections are their own list (saved metadata only: the list reads
+  // the saved records, never an SSH server). Until it is read, or when the
+  // read fails, ssh_ids is not sent and SSH membership stays as it is.
+  const [sshList, setSshList] = useState<SshConnection[] | null>(null);
+  const [sshError, setSshError] = useState("");
+  const [sshMembers, setSshMembers] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    const controller = new AbortController();
+    sshConnections(controller.signal).then(
+      (answer) => {
+        const list = Array.isArray(answer.connections) ? answer.connections : [];
+        setSshList(list);
+        setSshMembers(new Set(group === null
+          ? (initialSshMembers || []).filter((id) => list.some((c) => c.id === id))
+          : list.filter((c) => (c.group || "").trim() === group).map((c) => c.id)));
+      },
+      (e) => { if (!controller.signal.aborted) setSshError(errorText(e)); },
+    );
+    return () => controller.abort();
+  }, []);
   const action = useAction(`group-editor:${group || "new"}`);
   const remove = useAction(`group-editor-delete:${group || "new"}`);
 
@@ -52,10 +80,23 @@ export function GroupEditorSheet({
   // trim the save applies; the server refuses it too.
   const existingGroups = new Set(profiles.map((p) => (p.group || "").trim()).filter(Boolean));
   const duplicate = creating && trimmed && existingGroups.has(trimmed) ? trimmed : "";
-  const saveDisabled = !trimmed || ticked.length === 0 || ticked.length > 16 || !!duplicate;
+  const sshTicked = (sshList || []).filter((c) => sshMembers.has(c.id));
+  const saveDisabled = !trimmed || ticked.length === 0 || ticked.length > 16 || !!duplicate || sshTicked.length > 16
+    // Without the SSH list read, ssh_ids is not sent and SSH membership stays; a create that
+    // starts with SSH members waits for the list so they are not dropped.
+    || (sshList === null && !sshError && (initialSshMembers || []).length > 0);
 
   function toggle(id: string, checked: boolean) {
     setMembers((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  function toggleSsh(id: string, checked: boolean) {
+    setSshMembers((prev) => {
       const next = new Set(prev);
       if (checked) next.add(id);
       else next.delete(id);
@@ -68,7 +109,8 @@ export function GroupEditorSheet({
     void action
       .run(
         async (signal) => {
-          const result = await saveConnectionGroup(trimmed, ticked.map((p) => p.id), group || undefined, signal);
+          const result = await saveConnectionGroup(trimmed, ticked.map((p) => p.id), group || undefined, signal,
+            sshList ? sshTicked.map((c) => c.id) : undefined);
           await refreshSavedConnections().catch(() => {});
           await onSaved?.(result, group || "");
           return result;
@@ -153,7 +195,8 @@ export function GroupEditorSheet({
           onChange={(e) => setName(e.target.value)}
         />
       </label>
-      <ul className="group-editor-list" aria-label="Saved connections in this topology">
+      <h4 className="group-editor-heading">Database connections</h4>
+      <ul className="group-editor-list" aria-label="Database connections in this topology">
         {profiles.map((p) => {
           const other = (p.group || "").trim();
           return (
@@ -174,11 +217,40 @@ export function GroupEditorSheet({
           );
         })}
       </ul>
+      <h4 className="group-editor-heading">SSH connections</h4>
+      {sshList === null && !sshError && <p className="hint" role="status">Reading the saved SSH connections…</p>}
+      {sshError && <p className="hint" role="note">The saved SSH connections could not be read ({sshError}). Their membership stays as it is.</p>}
+      {sshList && sshList.length === 0 && <p className="hint">No SSH connections are saved. Add one in Connections or File transfer.</p>}
+      {sshList && sshList.length > 0 && (
+        <ul className="group-editor-list" aria-label="SSH connections in this topology">
+          {sshList.map((c) => {
+            const other = (c.group || "").trim();
+            return (
+              <li key={c.id} className="group-editor-ssh-item" data-ssh-id={c.id}>
+                <Checkbox
+                  checked={sshMembers.has(c.id)}
+                  busy={action.pending}
+                  onChange={(checked) => toggleSsh(c.id, checked)}
+                >
+                  <span className="group-editor-item-name">{c.name || targetLabel(c)}</span>
+                </Checkbox>
+                <code className="group-editor-addr">{targetLabel(c)}</code>
+                {other && other !== group && (
+                  <span className="group-editor-move">Moves it from topology {other}</span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {sshTicked.length > 16 && (
+        <p className="hint" role="alert">A topology can contain at most 16 SSH connections. Uncheck {sshTicked.length - 16} to save.</p>
+      )}
       {duplicate && (
         <p className="hint" role="alert">A topology named {duplicate} already exists. Choose another name, or edit {duplicate}.</p>
       )}
       {ticked.length === 0 && (
-        <p className="hint" role="note">A topology needs at least one saved connection.</p>
+        <p className="hint" role="note">A topology needs at least one database connection.</p>
       )}
       {ticked.length > 16 && (
         <p className="hint" role="alert">A topology can contain at most 16 saved connections. Uncheck {ticked.length - 16} to save.</p>

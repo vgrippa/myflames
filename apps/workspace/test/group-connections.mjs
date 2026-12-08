@@ -734,16 +734,16 @@ try {
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("#connection-form-title"));
 
-  // --- Home makes groups first-class: the Saved connections heading sits
+  // --- Home makes groups first-class: the Database connections heading sits
   // between the group cards and the table, and each card opens its group.
   const stacked = await page.evaluate(() => {
     const top = (el) => (el ? el.getBoundingClientRect().top : -1);
     const section = document.querySelector('[data-testid="home-group-connections"]');
-    const heading = [...document.querySelectorAll(".connections h3")].find((e) => e.textContent.trim() === "Saved connections");
+    const heading = [...document.querySelectorAll(".connections h3")].find((e) => e.textContent.trim() === "Database connections");
     return { section: top(section), heading: top(heading), table: top(document.querySelector("#connections-table")) };
   });
   assert.ok(stacked.section >= 0 && stacked.heading > stacked.section && stacked.table > stacked.heading,
-    `the Saved connections heading sits between the group cards and the table: ${JSON.stringify(stacked)}`);
+    `the Database connections heading sits between the group cards and the table: ${JSON.stringify(stacked)}`);
   const mfIcxRow = '[data-testid="home-group-connections"] .group-connection-row[data-group="mf-icx"]';
   assert.equal(await page.$eval(`${mfIcxRow} .group-connection-members`, (e) => e.textContent), "cluster-ic-1, cluster-ic-3, solo-db",
     "the card lists its member names after the count");
@@ -890,8 +890,8 @@ try {
       countRight: Math.abs(rect(count).right - rect(bar).right) < 2 };
   });
   const lineCheck = (line, where) => {
-    assert.equal(line.tag, "H3", `${where}: Saved connections stays an h3`);
-    assert.equal(line.text, "Saved connections", `${where}: the heading keeps its text`);
+    assert.equal(line.tag, "H3", `${where}: Database connections stays an h3`);
+    assert.equal(line.text, "Database connections", `${where}: the heading keeps its text`);
     assert.ok(line.sameLine && line.oneLine, `${where}: the heading and the count share one toolbar line`);
     assert.ok(line.countRight, `${where}: the count stays right-aligned`);
   };

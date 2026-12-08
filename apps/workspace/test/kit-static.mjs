@@ -79,6 +79,8 @@ try {
     loader: { '.css': 'empty' }, external: ['react', 'react-dom'], jsx: 'automatic' });
   const appOutput = path.join(directory, 'home.cjs');
   await writeFile(appOutput, appBundle.outputFiles[0].text);
+  // The Connections pane opens on its Map; the static markup below is the List view.
+  globalThis.localStorage.setItem('myflames.connections.view', 'list');
   const home = require(appOutput);
   const connectionFields = { name: 'Local MySQL', host: '127.0.0.1', port: 3306, user: '', database: '', ssl_mode: 'PREFERRED', ssl_ca: '', read_only: false };
   const connectionProps = { profiles: [], active: { id: '', fields: connectionFields, password: '' }, secretStore: null, busy: false,

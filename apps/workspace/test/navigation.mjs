@@ -1,4 +1,4 @@
-import { connectionAction, connectionRow } from "./connection-helpers.mjs";
+import { connectionAction, connectionRow, listView } from "./connection-helpers.mjs";
 import { chooseView, openConnectionPicker, openViewList } from "./chrome-helpers.mjs";
 // Workspace navigation: places and their active state, the open-plans list,
 // the single status indicator and the Settings page with the Audit log
@@ -125,6 +125,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: "shell", args: (process.env.MYFLAMES_BROWSER_ARGS || "").split(" ").filter(Boolean) });
   const page = await browser.newPage();
+  await listView(page);
   const downloads = await page.createCDPSession();
   await downloads.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: directory });
   const errors = [];

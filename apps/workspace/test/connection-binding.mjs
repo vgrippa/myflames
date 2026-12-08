@@ -1,4 +1,4 @@
-import { connectionAction } from "./connection-helpers.mjs";
+import { connectionAction, listView } from "./connection-helpers.mjs";
 import { chooseConnection, killReviewed } from "./chrome-helpers.mjs";
 // Reports, selections, requests and actions bound to the connection they
 // belong to (binding.ts). Two saved connections, Prod (p1) and Staging (p2):
@@ -156,6 +156,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: "shell" });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   page.on("dialog", (d) => d.accept());

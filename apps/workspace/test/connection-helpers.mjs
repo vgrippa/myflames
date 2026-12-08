@@ -6,3 +6,5 @@ export async function connectionAction(page, name, action) {
     : action === 'Delete' ? `Delete ${name}…` : `${action} ${name}`;
   await page.locator(`[role="menu"] button[aria-label=${JSON.stringify(label)}]`).click();
 }
+// The Connections pane opens on its Map; these suites test the List view.
+export const listView = page => page.evaluateOnNewDocument(() => { try { localStorage.setItem('myflames.connections.view', 'list'); } catch {} });
