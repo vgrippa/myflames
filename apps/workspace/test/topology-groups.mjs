@@ -1062,8 +1062,8 @@ try {
   for (const name of ["solo-db", "unsaved endpoint twin"]) {
     await page.click('.main-nav button[data-place="home"]');
     // Home's Connections editor: no sub-section buttons exist.
-    await page.waitForSelector('.server-view[data-view="connections"] .connections-header-actions .pane-action', { visible: true });
-    await page.click('.connections-header-actions .pane-action');
+    await page.waitForSelector('.server-view[data-view="connections"] .connections-table-toolbar .button.small', { visible: true });
+    await page.click('.connections-table-toolbar .button.small');
     await page.waitForSelector('.connection-panel', { visible: true });
     // Both cases share the saved endpoint; one also shares its exact name.
     for (const [label, value] of [["Host", "10.0.0.99"], ["Port", "3306"], ["User", "dba"], ["Connection name", name]]) {

@@ -426,7 +426,7 @@ try {
   state.failAssets = /\/readiness-[^/]+\.js$/;
   await page.setCacheEnabled(false);
   await page.reload({ waitUntil: 'networkidle0' });
-  await page.locator('.connections .view-toolbar button ::-p-text(Add connection)').click();
+  await page.locator('.connections .connections-table-toolbar button ::-p-text(Add connection)').click();
   await page.waitForSelector('#connection-form-title');
   const name = await page.evaluateHandle(() => [...document.querySelectorAll('.connection-panel label.field')]
     .find(label => label.firstChild?.textContent?.trim() === 'Connection name').querySelector('input'));
@@ -490,7 +490,7 @@ const retry = await open('/api/unused-connection-chunk', 'connections-retry-pass
 });
 try {
   const { page } = retry;
-  await page.locator('.connections .view-toolbar button ::-p-text(Add connection)').click();
+  await page.locator('.connections .connections-table-toolbar button ::-p-text(Add connection)').click();
   await page.waitForSelector('#connection-form-title');
   const name = await page.evaluateHandle(() => [...document.querySelectorAll('.connection-panel label.field')]
     .find(label => label.firstChild?.textContent?.trim() === 'Connection name').querySelector('input'));

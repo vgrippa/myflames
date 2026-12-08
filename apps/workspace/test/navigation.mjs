@@ -199,6 +199,7 @@ try {
   // primary action (Add connection); the empty state offers the sample.
   assert.equal(await page.$$eval('button', (els) => els.filter((el) => el.textContent.trim() === 'Import plan' && el.getClientRects().length).length), 1, "one Import plan on Home");
   assert.equal(await page.$('.topbar [aria-label="Import plan"].primary'), null, "Import plan is secondary on Home");
+  await page.waitForSelector('.home button.primary', { visible: true });
   assert.deepEqual(await page.$$eval('.home button.primary, .topbar button.primary', (els) => els.filter((el) => el.getClientRects().length).map((el) => el.textContent.trim())), ["Add connection"], "one primary action on Home");
   assert.equal((await page.$$('.home-start button ::-p-text(Explore sample plan)')).length, 1, "empty state offers the sample");
   assert.equal(await page.$('.topbar [aria-label="New query tab"]'), null, "New query tab belongs to the editor");

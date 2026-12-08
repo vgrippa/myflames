@@ -807,9 +807,9 @@ try {
   await page.waitForFunction(() => ![...document.querySelectorAll(".connections-table-toolbar button")]
     .some((b) => /^Topology \(/.test(b.textContent.trim())));
 
-  // --- New topology… from the header: create mode ticks the saved connection in
+  // --- New topology… from the Topologies area: create mode ticks the saved connection in
   // use, refuses a duplicate name before sending, and sends no previous_name.
-  await page.evaluate(() => [...document.querySelectorAll(".connections-header-actions button")]
+  await page.evaluate(() => [...document.querySelectorAll('[data-testid="home-group-connections"] .connections-area-head button')]
     .find((b) => b.textContent.includes("New topology…")).click());
   await page.waitForSelector(sheet, { visible: true });
   assert.equal(await page.$eval(`${sheet} h2`, (e) => e.textContent), "New topology");
@@ -984,8 +984,8 @@ try {
   await page.waitForSelector('[data-testid="home-group-connections"] .group-connections-empty', { visible: true });
   assert.match(await page.$eval('[data-testid="home-group-connections"]', (e) => e.textContent.replace(/\s+/g, " ")),
     /No topologies yet\. A topology opens a cluster or replication environment as one connection\./);
-  assert.equal(await page.$eval('[data-testid="home-group-connections"] .group-connections-empty', (e) =>
-    [...e.querySelectorAll("button")].some((b) => b.textContent.trim() === "New topology…")), true, "the empty state offers New topology…");
+  assert.equal(await page.$eval('[data-testid="home-group-connections"]', (e) =>
+    [...e.querySelectorAll(".connections-area-head button")].some((b) => b.textContent.trim() === "New topology…")), true, "the empty state offers New topology…");
   for (const id of ["p-ic-1", "p-ic-2", "p-ic-3", "p-solo"]) {
     await page.waitForSelector(`.connection-row[data-row-key="${id}"]`, { visible: true });
   }
