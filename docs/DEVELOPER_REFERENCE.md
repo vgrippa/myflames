@@ -8386,7 +8386,10 @@ extra bare recovery invocation. Every host write still requires typed review.
 Unknown installation facts withhold commands. Direct recovery needs the exact
 defaults selection, account, datadir, provider directory and native stderr
 capture. Service starts require the exact normal unit and non-bootstrap
-configuration on every node. PXC systemd starts also need independently
+configuration on every node; `restart_all` normal starts on systemd use
+`systemctl start --no-block -- <unit>` so a `Type=notify` service waiting on
+`pc.recovery` peers does not stall the session before the remaining nodes can
+start. PXC systemd starts also need independently
 checked pre-start/recovery helper targets. Packaged bootstrap requires verified
 matching bootstrap helpers; PXC requires a disabled `mysql@bootstrap.service`
 and its conditional transition back to the normal unit. Foreground starts,
@@ -8416,7 +8419,11 @@ command, target and outcome. Timeout, cancellation, disconnect, truncated
 output or any post-spawn failure leaves outcome unknown and invalidates
 stale recovery authority. A post-spawn local exception returns HTTP 500 with
 `status: unknown`, audit id and progress id. Only a proven pre-spawn refusal
-can say nothing ran. Run mode still needs live proof on systemd hosts.
+can say nothing ran. Run mode is proved live on MariaDB 10.11 systemd hosts
+(`mariadbd --wsrep-recover`, `systemctl start --no-block -- mariadb.service`,
+and `galera_new_cluster` via `scripts/galera-systemd-lab.sh` and
+`test/live/live_galera_systemd_recovery.py`); PXC systemd hosts remain
+unproved.
 
 Galera JSON schemas:
 
@@ -12445,12 +12452,18 @@ restored transition settings; `live_galera_recovery` checks runtime Bootstrap
 after isolation and full-outage position recovery with `--ssh --ssh-exec`.
 That recovery suite skips when SSH profiles are absent. It recovers positions
 over SSH and checks advice; it does not run Bootstrap/start host commands.
-Normal and bootstrap service starts on systemd hosts remain unproved.
-The `galera` and `pxc` lanes of `scripts/live-tests.sh` select these modules.
+MariaDB 10.11 systemd normal (`systemctl start --no-block -- mariadb.service`)
+and bootstrap (`galera_new_cluster`) service starts are proved live by
+`live_galera_systemd_recovery` against `scripts/galera-systemd-lab.sh`
+(reusing `scripts/lab/remote/Dockerfile` with `DB=mariadb-server`); PXC
+systemd starts remain unproved.
+The `galera` and `pxc` lanes of `scripts/live-tests.sh` select `live_galera_*`
+and `live_pxc_*`; the `galera-systemd` selection runs
+`live_galera_systemd_recovery`.
 
 **Live lab suites** (`test/live/`, run by `scripts/live-tests.sh`). The
 cluster lab checks are repeatable unittest suites in the spirit of mtr:
-`scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|all] [--record]` brings up
+`scripts/live-tests.sh [ic|galera|galera-systemd|pxc|proxysql|shell|writes|topology|ga|kill|remote|all] [--record]` brings up
 only the labs the chosen suites need (idempotent `cluster-matrix.sh up`, then
 `check`; `topology`, `kill` and `all` include `pxc`), leaves them running for the next run, runs different clusters in
 parallel lanes with the scenarios on one cluster in order, prints one line per

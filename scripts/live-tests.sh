@@ -6,12 +6,13 @@
 # durations, non-zero on any failure.
 #
 # Usage:
-#   scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|remote-galera|remote-ic|remote-clusters|all] [--record]
+#   scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|galera-systemd|remote-galera|remote-ic|remote-clusters|all] [--record]
 #
 # Brings up only the labs the chosen suites need (idempotent
 # cluster-matrix.sh up, then check, remote-lab.sh up for remote, or
-# remote-cluster-lab.sh up for remote-galera/remote-ic/remote-clusters) and
-# leaves them running for the next run.
+# remote-cluster-lab.sh up for remote-galera/remote-ic/remote-clusters, or
+# galera-systemd-lab.sh up for galera-systemd) and leaves them running for
+# the next run.
 # The ga selection brings up nothing: it checks scripts/ga-matrix.sh status
 # and runs live_writes_ga (reviewed writes on every GA server) against the GA
 # matrix servers that are already running, in its own lane with its own
@@ -60,7 +61,7 @@ selection="all"
 record=0
 for arg in "$@"; do
   case "$arg" in
-    ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|remote-galera|remote-ic|remote-clusters|all) selection="$arg" ;;
+    ic|galera|galera-systemd|pxc|proxysql|shell|writes|topology|ga|kill|remote|remote-galera|remote-ic|remote-clusters|all) selection="$arg" ;;
     --record) record=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 2 ;;
@@ -77,6 +78,8 @@ export REMOTE_LAB="${REMOTE_LAB:-$REPO/local/remote-lab}"
 export REMOTE_CREDS_FILE="${REMOTE_CREDS_FILE:-$REMOTE_LAB/credentials.env}"
 export REMOTE_CLUSTER_LAB="${REMOTE_CLUSTER_LAB:-$REPO/local/remote-cluster-lab}"
 export REMOTE_CLUSTER_CREDS_FILE="${REMOTE_CLUSTER_CREDS_FILE:-$REMOTE_CLUSTER_LAB/credentials.env}"
+export GALERA_SYSTEMD_LAB="${GALERA_SYSTEMD_LAB:-$REPO/local/galera-systemd-lab}"
+export GALERA_SYSTEMD_CREDS_FILE="${GALERA_SYSTEMD_CREDS_FILE:-$GALERA_SYSTEMD_LAB/credentials.env}"
 export MYFLAMES_LIVE_LABS=1
 
 # The GA matrix check for the ga lane: any live_writes_ga server running.
@@ -114,6 +117,8 @@ remote_lane=""
 remote_need=0
 remote_cluster_labs=""
 remote_cluster_lane=""
+galera_systemd_lane=""
+galera_systemd_need=0
 proxysql_lane=""
 proxysql_labs=""
 ic_labs=""
@@ -124,6 +129,7 @@ kill_labs=""
 case "$selection" in
   ic)       labs="ic";                  ic_lane="live_ic_group_routing live_topology_ic"; ic_labs="ic" ;;
   galera)   labs="galera";              galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera"; galera_labs="galera" ;;
+  galera-systemd) labs="";              galera_systemd_need=1; galera_systemd_lane="live_galera_systemd_recovery" ;;
   pxc)      labs="pxc";                 pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc" ;;
   proxysql) labs="ic galera proxysql";  ic_lane="live_editor_proxysql"; ic_labs="ic proxysql" ;;
   shell)    labs="ic";                  ic_lane="live_shell"; ic_labs="ic" ;;
@@ -181,6 +187,10 @@ if [ -n "$remote_cluster_labs" ]; then
     bash scripts/remote-cluster-lab.sh check "$rlab" > /dev/null 2>&1 || bash scripts/remote-cluster-lab.sh up "$rlab"
     bash scripts/remote-cluster-lab.sh check "$rlab"
   done
+fi
+if [ "$galera_systemd_need" = 1 ]; then
+  bash scripts/galera-systemd-lab.sh check > /dev/null 2>&1 || bash scripts/galera-systemd-lab.sh up
+  bash scripts/galera-systemd-lab.sh check
 fi
 
 tmp=$(mktemp -d)
@@ -249,6 +259,8 @@ pids=""
 [ -n "$remote_lane" ] && { run_lane remote "" $remote_lane &          pids="$pids $!"; }
 # The remote_cluster lane talks only to mf-rgal-1..3 and/or mf-ric-1..3.
 [ -n "$remote_cluster_lane" ] && { MYFLAMES_REMOTE_CLUSTER_ONLY="$remote_cluster_labs" run_lane remote_cluster "" $remote_cluster_lane & pids="$pids $!"; }
+# The galera-systemd lane talks only to mf-galera-sd-1..3.
+[ -n "$galera_systemd_lane" ] && { run_lane galera_systemd "" $galera_systemd_lane & pids="$pids $!"; }
 rc=0
 for pid in $pids; do wait "$pid" || rc=1; done
 
@@ -264,7 +276,7 @@ for pid in $pids; do wait "$pid" || rc=1; done
 # and its lock-wait tests hold locks, so it never overlaps another suite.
 [ -n "$kill_lane" ] && run_lane kill "$kill_labs" $kill_lane
 
-for lane in ic galera pxc proxysql writes kill ga remote remote_cluster; do
+for lane in ic galera pxc proxysql writes kill ga remote remote_cluster galera_systemd; do
   [ -f "$tmp/$lane.log" ] || continue
   grep -E '^(PASS|FAIL|ERROR|SKIP) ' "$tmp/$lane.log" || true
   [ "$(cat "$tmp/$lane.rc" 2>/dev/null || echo 1)" = "0" ] || {

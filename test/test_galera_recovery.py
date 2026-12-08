@@ -1237,7 +1237,9 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(report["decision"], "restart_all")
             for row in report["nodes"]:
                 commands = self.commands(row, engine, product)
-                self.assertIn("systemctl start -- " + unit, command_strings(commands))
+                self.assertIn("systemctl start --no-block -- " + unit, command_strings(commands))
+                start = next(item for item in commands if item["id"] == "start")
+                self.assertIn("--no-block", start["purpose"])
                 self.assertEqual(bootstrap_commands(commands), [])
                 self.assertNotIn("interactive editor", needs_text(commands))
 
@@ -1315,7 +1317,7 @@ class CommandTests(unittest.TestCase):
         for item in nodes:
             item["install"]["unit"] = r"mariadb@tenant\x2d1.service"
         commands = self.commands(recovery.rank(nodes)["nodes"][0])
-        self.assertIn("systemctl start -- 'mariadb@tenant\\x2d1.service'", command_strings(commands))
+        self.assertIn("systemctl start --no-block -- 'mariadb@tenant\\x2d1.service'", command_strings(commands))
 
     def test_node_name_is_metadata_never_shell_text(self):
         name = "db-1; $(id)"
@@ -1422,13 +1424,14 @@ class CommandRowTests(unittest.TestCase):
         self.assertEqual(self.row(found["helper"], "bootstrap")["argv"], ["galera_new_cluster"])
         self.assertTrue(self.row(found["helper"], "bootstrap")["runnable"])
         start = self.row(found["restart"], "start")
-        self.assertEqual(start["argv"], ["systemctl", "start", "--", "mariadb.service"])
+        self.assertEqual(start["argv"], ["systemctl", "start", "--no-block", "--", "mariadb.service"])
         self.assertTrue(start["runnable"])
+        self.assertIsNone(recovery.argv_problem(["sudo", "-n", "--"] + start["argv"]))
 
     def test_escaped_unit_is_quoted_for_display_and_never_runnable(self):
         start = self.row(self.scenarios()["escaped"], "start")
         self.assertEqual(start["argv"][-1], r"mariadb@tenant\x2d1.service")
-        self.assertEqual(start["command"], "systemctl start -- 'mariadb@tenant\\x2d1.service'")
+        self.assertEqual(start["command"], "systemctl start --no-block -- 'mariadb@tenant\\x2d1.service'")
         self.assertFalse(start["runnable"])
         self.assertIn("quoting", start["runnable_reason"])
 

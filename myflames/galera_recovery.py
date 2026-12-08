@@ -1197,10 +1197,15 @@ def commands(node, engine, product, install, ssh_user=None, sudo=False, provider
             return output
     if plan["decision"] == "restart_all":
         foreground = install["kind"] == "mysqld"
+        # Systemd services using Type=notify block `systemctl start` until
+        # pc.recovery reconnects all saved-view peers. Queue the start with
+        # --no-block so the first node does not stall before the remaining
+        # nodes can be started in the same recovery session.
         argv = (_direct_command(current, install, engine) if foreground
-                else ["systemctl", "start", "--", install["unit"]])
+                else ["systemctl", "start", "--no-block", "--", install["unit"]])
         add("Start this node normally with pc.recovery enabled, and do the same on every saved-view member. "
-            + ("This foreground daemon blocks until it exits; use a separate terminal for other nodes." if foreground else ""),
+            + ("This foreground daemon blocks until it exits; use a separate terminal for other nodes." if foreground
+               else "Uses --no-block so starting one node does not wait for the other stopped nodes; check each unit and SQL status after starting every member."),
             "start", argv, writes=True, privileged=True, foreground=foreground)
         return output
     if plan["recommended"] != name:

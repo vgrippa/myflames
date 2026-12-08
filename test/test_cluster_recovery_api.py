@@ -1925,6 +1925,8 @@ class ClusterRecoveryAPITests(GroupCase):
         report = self.prepare_start_plan(restart_all=True)
         with self.transport():
             reviews = {name: self.review(report, name, 'start') for name in self.names}
+            for review in reviews.values():
+                self.assertEqual(review['argv'], ['systemctl', 'start', '--no-block', '--', 'mariadb.service'])
             for index, name in enumerate(self.names):
                 with self.host_run(return_value=dict(
                         exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
