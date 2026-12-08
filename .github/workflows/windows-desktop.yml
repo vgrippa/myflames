@@ -309,6 +309,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: windows-latest
     timeout-minutes: 30
+    # Advisory in CI: the run must stay green for the GitHub release; store_submit.py gates on the report.
+    continue-on-error: true
     defaults:
       run:
         shell: powershell
@@ -508,10 +510,11 @@ jobs:
             exit 1
           }
 
-          $overall = if ($report.REPORT) { $report.REPORT.GetAttribute("OVERALL_RESULT") } else { "" }
-          if ([string]::IsNullOrWhiteSpace($overall)) { $overall = "UNKNOWN" }
-          Write-Host "WACK OVERALL_RESULT: $overall"
-          $summary.Add(('- Overall result: **{0}**' -f $overall))
+          $overallRaw = if ($report.REPORT) { $report.REPORT.GetAttribute("OVERALL_RESULT") } else { "" }
+          $overall = if ($null -eq $overallRaw) { "" } else { $overallRaw.Trim() }
+          $overallDisplay = if ([string]::IsNullOrWhiteSpace($overall)) { "MISSING" } else { $overall }
+          Write-Host "WACK OVERALL_RESULT: $overallDisplay"
+          $summary.Add(('- Overall result: **{0}**' -f $overallDisplay))
 
           $failedTests = @()
           foreach ($test in $report.SelectNodes("//TEST")) {
@@ -549,8 +552,8 @@ jobs:
           $summary.Add("")
           [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summary -join "`n") + "`n", $utf8NoBom)
 
-          if ($overall.Trim() -eq "FAIL" -or $overall.Trim() -eq "UNKNOWN") {
-            Write-Host "::error::WACK validation failed (OVERALL_RESULT=$overall, failed tests=$($failedTests.Count))."
+          if ($overall -cne "PASS" -and $overall -cne "WARNING") {
+            Write-Host "::error::WACK validation failed (OVERALL_RESULT=$overallDisplay, failed tests=$($failedTests.Count); expected PASS or WARNING)."
             exit 1
           }
       - name: Upload WACK report

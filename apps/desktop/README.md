@@ -429,9 +429,14 @@ uploads `myflames-<version>-windows-x64-store.appx` with its `.sha256` as the
 `workflow_dispatch` (never on `pull_request`), a separate `store-wack` job
 downloads that artifact, signs a copy with a throwaway self-signed code-signing
 EKU certificate matching the Publisher CN, installs it, runs `appcert.exe`,
-uploads `windows-store-wack-report`, removes the package, and fails on `FAIL`
-(without uploading the signed copy; if the hosted runner cannot run
-`appcert.exe`, the job prints one clear line). The package needs `makeappx.exe`,
+passes only when `OVERALL_RESULT` is `PASS` or `WARNING` (failing the job on
+`FAIL`, missing, `UNKNOWN` or any other value), uploads
+`windows-store-wack-report` with `if: always()` (without uploading the signed
+copy), and removes the package (if the hosted runner cannot run `appcert.exe`,
+the job prints one clear line). The job sets `continue-on-error: true`, so WACK
+is advisory in CI (keeping the `Windows desktop` run green for GitHub releases
+and `fetch_store_package.py`) and instead gates Store submission through
+`scripts/store_submit.py`. The package needs `makeappx.exe`,
 so it builds only on Windows, after the same steps as the installer. It is for
 Store submission and lab sideloading only: releases never attach it
 (`check_release_assets.py` refuses `.appx` and `.msix`).
@@ -486,7 +491,10 @@ Store` workflow (`.github/workflows/store-submit.yml` via `workflow_dispatch`;
 `dry_run: false` requires `vgrippa` approval in the `microsoft-store`
 environment on `master`). The workflow invokes `scripts/store_submit.py`, which
 reuses `scripts/fetch_store_package.py` to download and verify the package from
-the release commit's successful `master` push run of `Windows desktop`, builds
+the release commit's successful `master` push run of `Windows desktop`,
+downloads `windows-store-wack-report` from that same run and refuses to submit
+unless `wack-report.xml` reports `PASS` or `WARNING` (so WACK is advisory in CI
+and gates submission through `store_submit.py`), builds
 release notes from `docs/release-notes/<version>.md` and certification notes
 from `apps/desktop/store/notes-for-certification.txt`, uploads the `.appx`
 inside a zip via Azure Blob REST, commits the submission with `Manual` or
