@@ -5,12 +5,16 @@ workspace, with Python providing the same engine. Download size is
 secondary to consistent rendering and reliable native integration.
 
 The workspace ships as this macOS app (Apple Silicon, signed with a
-Developer ID and notarized by Apple), with a Windows x64 installer as an
-unsigned preview. There is
-no browser version; the app starts the backend (`myflames/backend.py`, its
-`ui` mode) internally. Linux distribution is deferred. The Windows
-installer is built and smoke-tested in CI and attached to releases unsigned
-([Windows build](../apps/desktop/README.md#build-the-windows-installer-preview)).
+Developer ID and notarized by Apple), plus a Windows x64 preview in the
+[Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID
+`9NS0NZGL63LF`, Windows 10 version 1809 / build 17763 or later, signed by
+Microsoft) and as an unsigned GitHub installer for PCs without the Store. There
+is no browser version; the app starts the backend (`myflames/backend.py`, its
+`ui` mode) internally. Linux distribution is deferred. The Windows installer is
+built and smoke-tested in CI and attached to releases unsigned
+([Windows build](../apps/desktop/README.md#build-the-windows-installer-preview)),
+and the Store `.appx` package is built beside it for Store submission
+([Microsoft Store package](../apps/desktop/README.md#build-the-microsoft-store-package)).
 
 ## Install and first launch
 
@@ -45,7 +49,8 @@ and names the state; screen readers announce a new update and when it is ready.
 **Update** downloads the release's update file, verifies it
 against the release's SHA-256 and stages it, and **Restart to update** installs
 it in place (on macOS only while the app sits in an Applications folder; on
-Windows the installer runs silently after the app quits). **Download…** still
+Windows, Microsoft Store copies update through the Store with the in-app updater
+off, while the GitHub installer runs silently after the app quits). **Download…** still
 saves the release file in your Downloads folder for you to install by hand. SQL editing and plan analysis share
 the **SQL workspace** navigation group. Home also opens Server and the diagram
 canvas, including Mermaid ER imports. The app mark uses saturated flame colors
@@ -113,7 +118,7 @@ are not defined by this development foundation. No payment or entitlement
 checks have been added.
 
 Bundle the Python engine with PyInstaller on the target operating system (macOS,
-and Windows x64 for the preview installer).
+and Windows x64 for the Store package and preview installer).
 The Apple Silicon `.app` bundles Python and opens directly from Finder.
 Releases are signed with a Developer ID under the hardened runtime, notarized
 and stapled, and ship in a DMG that is signed, notarized and stapled too (see
@@ -143,8 +148,8 @@ connects to MySQL servers and to MariaDB accounts that use
 Kerberos, LDAP SASL, OCI or WebAuthn authentication: those need an installed
 client. MariaDB dumps keep using `mariadb-dump`, which is not bundled. On
 Windows, the client's Visual C++ runtime DLLs ship beside it, so it runs without
-the Visual C++ Redistributable. The DMG and the installer grow by the client's
-size; see the [developer reference](DEVELOPER_REFERENCE.md#local-ui) for the
+the Visual C++ Redistributable. The DMG, the installer and the Store package
+grow by the client's size; see the [developer reference](DEVELOPER_REFERENCE.md#local-ui) for the
 build, verification and update steps.
 
 Electron renderer code must stay sandboxed, with context isolation and no Node

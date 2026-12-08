@@ -7,6 +7,7 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
 - [Feature contracts](#feature-contracts)
   - [Local UI](#local-ui)
   - [Release sync](#release-sync)
+  - [Microsoft Store submission](#microsoft-store-submission)
   - [Release notes](#release-notes)
   - [Shared view presentation](#shared-view-presentation)
   - [Chart runtime](#chart-runtime)
@@ -669,8 +670,10 @@ cross-compile, so `.github/workflows/windows-desktop.yml` builds the backend on 
 Windows runner, packages the installer, runs the packaged smoke on
 `dist/win-unpacked` and uploads the installer with its SHA-256; releases attach
 that artifact (`myflames-<version>-windows-x64-setup.exe` and its `.sha256`,
-from the workflow run of the release commit) as an unsigned preview until
-Windows crash supervision and signing land. Windows quits with
+from the workflow run of the release commit) as an unsigned preview (the
+Microsoft Store copy from the same workflow run is signed by Microsoft; see
+[Microsoft Store submission](#microsoft-store-submission)) until Windows crash
+supervision and installer signing land. Windows quits with
 `taskkill /PID backend /T /F`, run by absolute path from `%SystemRoot%\System32`,
 and is unsigned. Crash supervision is partial
 there: an SSH tunnel's ssh.exe ends with the backend however the backend ends
@@ -914,9 +917,12 @@ folders under `%APPDATA%` and `%LOCALAPPDATA%` in the package's LocalCache, so
 `main.cjs` creates the data and machine-local folders with `createDataFolder`,
 which returns the real path after creating the folder and checks it again;
 the backend HOME and store are checked against that path. A release submits
-the Store package from the release commit's push run on master
-(`scripts/fetch_store_package.py`). Packaging and the Store identity: `apps/desktop/README.md`,
-"Build the Microsoft Store package". When a dump, restore or clone is running, **Restart to
+the Store package from the release commit's push run on master through
+`scripts/store_submit.py` and `.github/workflows/store-submit.yml` (reusing
+`scripts/fetch_store_package.py`; see
+[Microsoft Store submission](#microsoft-store-submission)). Packaging and the
+Store identity: `apps/desktop/README.md`, "Build the Microsoft Store package".
+When a dump, restore or clone is running, **Restart to
 update** first says "A dump is running. Restarting stops it before it
 finishes." and offers **Restart anyway**; other work in progress (an open
 editor transaction, an import, a file transfer, a skip loop) stops as it does
@@ -1404,6 +1410,10 @@ are the contracts of the tools that check them.
   the id order, that the first macOS
   file in GitHub's list, by the 3.3.3 rule (`legacy_macos_choice`), is the DMG,
   and that the evidence binds the attached installer to the tag commit's CI run.
+Microsoft Store releases do not attach `.appx` or `.msix` packages to GitHub
+releases; `scripts/check_release_assets.py` refuses them, and Store submission
+runs after the GitHub release is published
+([Microsoft Store submission](#microsoft-store-submission)).
 - **`.github/workflows/docs-sync.yml`** (`contents: read`; `contents: write`
   only in the release job). On a pull request to master (also when its labels
   change): a change under `apps/workspace/src/`, `apps/desktop/` (not
@@ -1498,6 +1508,157 @@ and exits 1 on any, 0 otherwise; stdlib only. The Docs and release sync
 pull-request check runs it next to `check_release_sync.py` when the version
 changes. `test/test_release_verification.py` covers each rule against a
 fixture git repository.
+
+### Microsoft Store submission
+
+Store ID `9NS0NZGL63LF` (live since 2026-12-02 with package `3.7.0.0`,
+submission 1 made in Partner Center; Windows 10 version 1809 / build 17763
+or later, x64) uses Identity Name `ViniciusGrippa.myflames`, Publisher
+`CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E` and Package Family Name
+`ViniciusGrippa.myflames_y4hxs55rx2ny4`. An API-created submission must be
+changed and committed only through the API, and each update requires a higher
+package version with the fourth version part kept `0` (`<version>.0`).
+`scripts/store_submit.py` (stdlib only) calls the Microsoft Store v1.0
+submission API directly instead of the third-party `msstore` .NET preview CLI
+so the client secret stays in reviewed stdlib code.
+
+- **CLI (`scripts/store_submit.py`).**
+  `python3 scripts/store_submit.py submit --commit <40 hex> --version X.Y.Z --out <new folder> [--publish-mode manual|immediate] [--replace-pending] [--dry-run]`
+  (`--publish-mode` defaults to `manual`) and
+  `python3 scripts/store_submit.py status --out <new folder>`.
+  Exit codes: `0` success, `1` refused or failed (one line saying why, then any
+  Store error codes), `2` usage error.
+- **Submission steps and refusals (`submit`, stopping at the first failure).**
+  1. *Inputs*: `--commit` must be 40 lowercase hex characters, `--version` must
+     match `^\d+\.\d+\.\d+$`, and `--out` must not already exist (created new);
+     validated by the script because workflow inputs arrive through `env`.
+  2. *Release* (`gh api` with `GH_TOKEN` from env, repository
+     `vgrippa/myflames` hard-coded): release `v<version>` exists, is not a draft
+     and not a prerelease; tag `v<version>` resolves to `<commit>`
+     (dereferencing an annotated tag); `apps/desktop/package.json` at
+     `<commit>` has `"version": "<version>"`.
+  3. *Package*: imports and runs `scripts/fetch_store_package.py` (never copying
+     its logic) to download the `myflames-windows-x64-store` artifact from
+     `<commit>`'s successful push run of `Windows desktop` on `master` into
+     `<out>/package` and check its `.sha256`, identity and `<version>.0`
+     version; records file name and SHA-256.
+  4. *Release notes*: reads `docs/release-notes/<version>.md` at `<commit>` via
+     `gh api repos/vgrippa/myflames/contents/...?ref=<commit>`, converts
+     Markdown to plain text (drops heading markers and emphasis, keeps link text
+     and `- ` bullets), appends
+     `Full release notes: https://github.com/vgrippa/myflames/releases/tag/v<version>`,
+     and fits within the Store limit (1,500 characters expected, verified
+     against Microsoft's docs), cutting at a bullet boundary when longer.
+  5. *Certification notes*: reads
+     `apps/desktop/store/notes-for-certification.txt` at `<commit>` (if present
+     there) into `notesForCertification`, telling Microsoft's testers what
+     myflames is, that most views require a MySQL or MariaDB server while Learn
+     lessons and opening a saved plan file work with no server, why
+     `runFullTrust` is required (Electron desktop app with a bundled Python
+     backend on loopback running user-chosen database client tools), and that
+     there is no account, sign-in or purchases.
+  6. *Dry run (`--dry-run`)*: stops here, writes `<out>/plan.json` (release,
+     package, release notes text, certification notes, publish mode and the
+     submission fields that would change), needs no Store secrets and makes zero
+     Store requests.
+  7. *Store API* (constants: token host `login.microsoftonline.com`, API host
+     `manage.devcenter.microsoft.com`, base
+     `https://manage.devcenter.microsoft.com/v1.0/my/`, application
+     `9NS0NZGL63LF`):
+     - *Token*: OAuth2 client credentials
+       (`resource=https://manage.devcenter.microsoft.com`) at
+       `https://login.microsoftonline.com/<tenant>/oauth2/token`; tenant ID must
+       be a GUID. Credentials come only from the three environment variables
+       (never on `argv`, never printed, never written to `--out`), and token
+       endpoint error text is shown with the secret and client ID redacted.
+     - *Application and version check*: `GET` the application. A
+       `pendingApplicationSubmission` refuses (`"a pending submission <id> exists in Partner Center; finish or delete it there, or run again with --replace-pending"`)
+       unless `--replace-pending` is set, which `DELETE`s it first. `GET` the
+       last published submission: its packages' highest version must be strictly
+       lower than `<version>.0`, otherwise refuse.
+     - *Create and edit*: `POST` a new submission (copy of the last published
+       one). Mark every existing `applicationPackages` entry
+       `fileStatus: PendingDelete`, append
+       `{fileName: <package file name>, fileStatus: PendingUpload, minimumDirectXVersion: None, minimumSystemRam: None}`,
+       set `listings["en-us"].baseListing.releaseNotes` (refuse if the copied
+       submission has no `en-us` listing), set `notesForCertification`, set
+       `targetPublishMode` to `Manual` or `Immediate`, keep everything else as
+       copied, and `PUT`.
+     - *Upload*: create a zip containing only the `.appx` at the zip root and
+       upload it to `fileUploadUrl`, which must use `https` on a host ending in
+       `.blob.core.windows.net` (refused otherwise), via Azure Blob REST
+       (`Put Block` plus `Put Block List`, or single `Put Blob` with an
+       `x-ms-version` supporting packages over 256 MiB). The SAS URL is a
+       credential: never print or write it, and never send `Authorization` to
+       the blob host.
+     - *Commit and poll*: `POST .../commit` and poll `.../status` every 30 s for
+       up to 20 minutes while status is `CommitStarted`, printing each new
+       status. Any `*Failed` status exits 1 with `statusDetails` error codes and
+       details; `PreProcessing`, `Certification` or later exits 0
+       (`"in certification; Microsoft emails the result"`).
+  8. *Output*: writes `<out>/store-submission-<version>.json` (`version`,
+     `commit`, `package` `{file, sha256}`, `store_id`, `submission_id`,
+     `publish_mode`, `status`, `status_details` with codes and details only,
+     `release_notes_chars`, `created_at`, `finished_at`).
+- **`status` subcommand.** Obtains a token, `GET`s the application and the
+  pending submission's status (or last published submission when none is
+  pending), prints status, status details and certification report links, and
+  writes `<out>/store-status.json` under the same redaction rules.
+- **HTTP and output redaction.** Every HTTP call uses `urllib` with an opener
+  that refuses 3xx redirects as errors, a 60 s timeout, `https` only, and up to
+  3 retries with backoff on 429, 5xx and connection errors; `Authorization` goes
+  only to `manage.devcenter.microsoft.com`, token requests go only to
+  `login.microsoftonline.com`, and a transport seam lets tests replace the
+  network. No token, `MYFLAMES_STORE_CLIENT_SECRET`,
+  `MYFLAMES_STORE_CLIENT_ID` or SAS URL ever appears in stdout, stderr, `--out`
+  files or workflow artifacts.
+- **Workflow (`.github/workflows/store-submit.yml`) and `microsoft-store`
+  environment.** `name: Microsoft Store`, `on: workflow_dispatch` only, with
+  inputs `action` (`submit` | `status`, default `submit`), `version` (string,
+  required), `commit` (string, required for `submit`), `publish_mode` (`manual`
+  | `immediate`, default `manual`), `replace_pending` (boolean, default
+  `false`) and `dry_run` (boolean, default `false`). Uses
+  `permissions: {contents: read, actions: read}`,
+  `concurrency: {group: microsoft-store, cancel-in-progress: false}`,
+  `actions/checkout` with `persist-credentials: false`, Python 3.14 via
+  `actions/setup-python`, and passes inputs to scripts only through `env`
+  (never `${{ inputs.* }}` inside `run:`). Job `rehearse` (when `dry_run`) uses
+  no environment and no Store secrets, runs `submit --dry-run` and uploads
+  `<out>` as `store-plan-<version>`. Job `store` (when not `dry_run`) checks
+  `github.repository == 'vgrippa/myflames' && github.ref == 'refs/heads/master'`,
+  uses GitHub environment `microsoft-store` (required reviewer `vgrippa`,
+  admins cannot bypass, deployments only from branch `master`, holding secrets
+  `MYFLAMES_STORE_TENANT_ID`, `MYFLAMES_STORE_CLIENT_ID` and
+  `MYFLAMES_STORE_CLIENT_SECRET`), sets `timeout-minutes: 45`, passes the three
+  secrets and `GH_TOKEN: ${{ github.token }}` in `env`, and uploads `<out>` JSON
+  as `store-<action>-<version>` with `if: always()` (never the `.appx` or upload
+  `.zip`).
+- **WACK job (`store-wack` in `.github/workflows/windows-desktop.yml`).** Runs
+  after the job that uploads `myflames-windows-x64-store`, on `push` to
+  `master` and `workflow_dispatch` only (never on `pull_request`). Downloads
+  `myflames-windows-x64-store`, signs a copy with a throwaway self-signed
+  code-signing EKU certificate whose subject is the Publisher CN
+  (`CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E`), trusts it in
+  `LocalMachine\TrustedPeople`, installs the signed copy, runs `appcert.exe reset`
+  and `appcert.exe test -packagefullname <full name> -reportoutputpath <abs path>`,
+  parses `OVERALL_RESULT` and failed tests from the report, uploads the report
+  as `windows-store-wack-report`, removes the installed package, and fails on
+  `FAIL` (never uploading the signed copy). If `appcert.exe` cannot run on the
+  hosted runner (needing an admin, interactive session), the job states that in
+  one clear line.
+- **Tests (`test/test_store_submit.py`).** Stdlib `unittest` using a fake
+  GitHub (`gh` seam) and fake Store transport, covering: happy path (request
+  order, PUT edits, upload chunks, commit, status poll, output JSON); tag/commit
+  mismatch, draft release, prerelease, and `package.json` version mismatch
+  refused before any Store request; pending submission refused without
+  `--replace-pending` (no `POST`) and deleted then posted with
+  `--replace-pending`; last published version equal or higher refused; `http` or
+  non-`.blob.core.windows.net` upload URL refused; redirects refused; secret,
+  client ID and SAS URL absent from stdout, stderr and `--out` files (including
+  echoed token error text); `Authorization` never sent to the blob host; release
+  notes within limit and ending with the release link; `--dry-run` makes zero
+  Store requests and runs without secrets; `CommitFailed` exits 1 with codes;
+  existing `--out` refused; bad commit or version exits 2.
 
 ### Release notes
 
@@ -12698,7 +12859,14 @@ evaluates each completed desktop run separately.
   install folder and the shortcut are gone. `windows-install-evidence.json`
   records the commit, the installer name and SHA-256 and each step's outcome,
   failing the job when any step did not pass; the installer, its `.sha256`
-  and the evidence upload as the `myflames-windows-x64` artifact.
+  and the evidence upload as the `myflames-windows-x64` artifact. It also
+  builds the unsigned Store `.appx` (`package:win:store`), checks it and
+  uploads `myflames-windows-x64-store`, and runs `store-wack` on `push` to
+  `master` and `workflow_dispatch` ([Microsoft Store submission](#microsoft-store-submission)).
+- `store-submit.yml` (Microsoft Store): manual `workflow_dispatch` only. Runs
+  `rehearse` (`--dry-run`, no secrets) or `store` in the `microsoft-store`
+  environment on `master` with required approval from `vgrippa`
+  ([Microsoft Store submission](#microsoft-store-submission)).
 - `macos-desktop.yml` (macOS desktop): pull requests to master that touch
   `apps/desktop`, `myflames`, `apps/workspace/package-lock.json`,
   `apps/workspace/test/editor-helpers.mjs` or the workflow, nightly on master

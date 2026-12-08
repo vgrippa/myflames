@@ -22,3 +22,8 @@ This file lists the changes merged since the last release. Add an entry under [U
 - Fixed an issue where a **Replication** skip could name a different transaction than the error it showed, when several workers failed on a replica that mixes anonymous and GTID transactions. The skip review now takes the failing transaction from the same worker as the error it shows and checks it against the server's `APPLYING_TRANSACTION` and the relay log; when they disagree, nothing is planned and the sheet says why.
 - Fixed an issue where **Replication** could show the wrong table and reason for a row-event error when a database or table name contained a semicolon followed by a space (the relay log settles the name when it names the table), ordered binary logs wrongly past number 999,999, and showed error times in two formats. Error text that the server may have cut now says so.
 - Server text now keeps carriage returns instead of turning them into line breaks, so names and statements read exactly as the server stores them.
+
+### Packaging notes
+
+- myflames is now available as a Windows x64 preview in the [Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID `9NS0NZGL63LF`, Windows 10 version 1809 or later). Microsoft signs the Store copy, so SmartScreen does not prompt, and delivers its updates through the Store while keeping its data in `myflames-desktop-store` separate from the unsigned GitHub installer (which stays available for PCs without the Store).
+- Releases now submit the verified Microsoft Store package from the release commit through a reviewed Store submission workflow, keeping credentials out of logs and outputs and checking Store package certification readiness in the Windows build.
