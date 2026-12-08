@@ -46,9 +46,6 @@ export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState(storedSelection);
-  // Set by an explicit delete or when a stored/open connection disappeared elsewhere:
-  // nothing else opens until a row is clicked.
-  const [cleared, setCleared] = useState(false);
   // Non-null when a stored or open connection disappeared from the list; name is "" if unknown.
   const [deletedNotice, setDeletedNotice] = useState<null | { name: string }>(null);
   // The sheet: null closed, "new", a copy draft, or the connection being edited.
@@ -65,9 +62,6 @@ export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; 
   errorRef.current = error;
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
-  const clearedRef = useRef(cleared);
-  clearedRef.current = cleared;
-  const openIdRef = useRef("");
   const rowAction = useAction();
   const [rowActionId, setRowActionId] = useState("");
   const del = useAction();
@@ -106,29 +100,20 @@ export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; 
         // A stored or open connection was deleted elsewhere (on re-read or first load):
         // clear selection so nothing else mounts and opens an SSH session without a click.
         const prev = prevConnections.find((c) => c.id === missingId);
-        setCleared(true);
         select("");
         setDeletedNotice(answer.connections.length > 0 ? { name: prev?.name || "" } : null);
       };
       setConnections(answer.connections);
       if (selectionSeq.current === selSeq) {
         const stored = storedSelection();
-        const targetId = stored || openIdRef.current || selectedIdRef.current;
+        const targetId = stored || selectedIdRef.current;
         if (stored && answer.connections.some((c) => c.id === stored)) {
-          setCleared(false);
           setDeletedNotice(null);
           setSelectedId(stored);
         } else if (targetId && !answer.connections.some((c) => c.id === targetId)) {
           clearMissing(targetId);
-        } else {
-          if (answer.connections.length === 0) setDeletedNotice(null);
-          if (!initial && !clearedRef.current) {
-            const currentOpen = openIdRef.current;
-            if (currentOpen && answer.connections.some((c) => c.id === currentOpen) && selectedIdRef.current !== currentOpen) {
-              // Keep a fallback-opened connection open when new connections sort ahead of it.
-              setSelectedId(currentOpen);
-            }
-          }
+        } else if (answer.connections.length === 0) {
+          setDeletedNotice(null);
         }
       } else {
         const activeId = selectedIdRef.current;
@@ -162,23 +147,18 @@ export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; 
   // Opening is the only selection: a click, Enter, or the row menu's Open.
   const openConnection = (id: string) => {
     selectionSeq.current += 1;
-    setCleared(false);
     setDeletedNotice(null);
     select(id);
   };
-  // An unremembered first visit falls back to the first connection;
-  // an explicit delete or missing remembered/open id never opens another server by itself.
-  const selected = connections.find((c) => c.id === selectedId) || (loading || cleared || selectedId ? undefined : connections[0]);
-  openIdRef.current = selected?.id || "";
+  // Never select a saved connection by itself; only a remembered or explicitly chosen id opens.
+  const selected = connections.find((c) => c.id === selectedId);
 
   const removeConnection = (id: string) => {
     invalidatePendingLoad();
     selectionSeq.current += 1;
     const remainingEmpty = connections.filter((c) => c.id !== id).length === 0;
     setConnections((list) => list.filter((c) => c.id !== id));
-    // The open one may have come from the fallback, not from selectedId.
-    if (id === selectedId || id === selected?.id) {
-      setCleared(true);
+    if (id === selectedId) {
       setDeletedNotice(null);
       select("");
     } else if (remainingEmpty) {
@@ -310,7 +290,7 @@ export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; 
                 "The SSH connection that was open was deleted. Choose a connection."
               )
             ) : (
-              "Open a saved SSH connection from the list to move files between this computer and the server."
+              "Choose an SSH connection to browse its files."
             )}
           </EmptyState>
         )}
