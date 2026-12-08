@@ -3174,9 +3174,10 @@ class TestActionsAndAbuseCases(ReadysetBase):
     def test_k15_readyset_send_is_the_reviewed_statements_only_and_the_swap_after_the_reread_is_the_stated_limit(self):
         # Readyset has no conditional statement that could carry an identity
         # check (SHOW READYSET ... only prints rows; a proxied @@server_uuid
-        # names the upstream), and the batch client cannot read an answer before
-        # it sends the next statement. So the send adds no guard, and a swap
-        # after the status re-read is not detected: this test pins that limit.
+        # names the upstream), and the batch client reads each reply but cannot
+        # branch on a result (it can only stop on an error). So the send adds
+        # no guard, and a swap after the status re-read is not detected: this
+        # test pins that limit.
         conn = FakeReadyset()
         plan = self.api_plan(conn, "enter_maintenance_mode")
         self.assertFalse(plan.get("session_guard"), "no unconditional guard may pretend to check identity")

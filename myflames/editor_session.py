@@ -2023,7 +2023,8 @@ class EditorSession(EditorInsights):
                 result_end = _frame_end(buf, self._opos, RESULT_CLOSE)
                 if row_end is not None and row_end >= 0:
                     entry = self._entry
-                    if entry["truncated"] or (step.limit is not None and len(entry["rows"]) >= step.limit):
+                    if entry is not step.guard_entry and (
+                            entry["truncated"] or (step.limit is not None and len(entry["rows"]) >= step.limit)):
                         if not entry["truncated"]:
                             entry["truncated"] = True
                             killed = self._request_kill(step, "row_limit")
@@ -2997,10 +2998,15 @@ class EditorSession(EditorInsights):
                 guarded = _unit_guarded(unit, run.charset_guard)
                 # Until refresh_state reads it again, the client character
                 # set may differ from the one last read: a read can change it
-                # through a view that calls a function. The end-of-run
-                # readback clears this, so a lone read stays killable.
+                # through a view that calls a function.
                 self.client_charset_stale = True
-                kill_ok = run.kind == "run" and not guarded and unit.get("single", True)
+                # A plain non-ASCII read is wrapped only for its in-packet
+                # guard (one statement sequence); KILL QUERY still stops it at
+                # the row limit without undoing any write. Writes, CALLs,
+                # session/transaction units, setup pairs and multi-statement
+                # units stay non-killable.
+                kill_ok = (run.kind == "run" and not _needs_session_guard(unit) and
+                           setup is None and unit.get("single", True))
                 step = self._send(run.kind == "run" and "user" or "action", unit["send"], unit=unit["index"],
                                   limit=run.limit, kill_ok=kill_ok,
                                   guard=run.target_guard if guarded else None,

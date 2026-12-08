@@ -1785,6 +1785,16 @@ def with_charset_guard(guard):
     return [guard[0][:-2] + " OR %s);" % CHARSET_CLIENT_CLAUSE]
 
 
+def session_guard_for_statements(guard, statements):
+    """Return *guard* with :data:`CHARSET_CLIENT_CLAUSE` when any statement
+    carries non-ASCII text, matching what :func:`target_guarded_script` sends."""
+    if not guard:
+        return list(guard or ())
+    if any(isinstance(s, str) and s and not s.isascii() for s in (statements or ())):
+        return with_charset_guard(guard)
+    return list(guard)
+
+
 def choose_packet_delimiter(texts):
     """Pick a client DELIMITER (at most 15 bytes) absent from all *texts*."""
     items = [t for t in texts if t]
@@ -2388,6 +2398,10 @@ _TARGET_ERROR = re.compile(r"^(?:(?:mysql client|mysqlsh) exited \d+:\s*)?ERROR\
                            r"(?:\s+\([^\r\n)]*\))?\s+at line (\d+):", re.M)
 TARGET_IDENTITY_MISMATCH = ("The server answering this connection is not the one you reviewed. Nothing was sent. "
                             "Refresh and review again.")
+TARGET_IDENTITY_OR_CHARSET_MISMATCH = (
+    "The server answering this connection is not the one you reviewed, or its client character set is not UTF-8. "
+    "Nothing was sent. Refresh and review again."
+)
 # Both clients keep their delimiter in a 16-byte buffer. None of these
 # candidates contains whitespace, quoting or a client backslash command.
 _TARGET_DELIMITERS = ("$$", "//", "__mf_end_1__", "__mf_end_2__")
@@ -2877,10 +2891,11 @@ class TargetPacketLines(tuple):
     intact. A tuple of statements explicitly groups trusted, session-dependent
     units into one packet; a plain string must always be exactly one unit.
     """
-    def __new__(cls, lines, markers, indices, sizes, sync_before=()):
+    def __new__(cls, lines, markers, indices, sizes, sync_before=(), charset_guarded=()):
         out = tuple.__new__(cls, lines)
         out.markers, out.indices, out.sizes = tuple(markers), tuple(indices), tuple(sizes)
         out.sync_before = tuple(sync_before)
+        out.charset_guarded = tuple(charset_guarded)
         return out
 
 
@@ -3000,7 +3015,8 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
     if delimiter is None:
         raise ValueError("No safe SQL packet delimiter is available for these statements. Nothing was sent. "
                          "Review statements without all of the reserved delimiters.")
-    parts, starts, markers, indices, sizes, line, index = ["DELIMITER " + delimiter + "\n"], [], [], [], [], 2, 0
+    parts, starts, markers, indices, sizes, charset_flags, line, index = (
+        ["DELIMITER " + delimiter + "\n"], [], [], [], [], [], 2, 0)
     nonce = uuid.uuid4().hex
     for k, group in enumerate(wire_groups):
         group_guard = guard[0]
@@ -3027,6 +3043,7 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
             markers.append("myflames_guard_ok_%s_%d" % (nonce, len(markers)))
             indices.append(index)
             sizes.append(0)
+            charset_flags.append(CHARSET_CLIENT_CLAUSE in group_guard)
             helper = (group_guard + " SELECT '" + markers[-1] + "'; " + CLIENT_STATUS_SYNC +
                       "\n" + delimiter + "\n")
             parts.append(helper)
@@ -3037,6 +3054,7 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
         markers.append("myflames_guard_ok_%s_%d" % (nonce, len(markers)))
         indices.append(index)
         sizes.append(len(group))
+        charset_flags.append(CHARSET_CLIENT_CLAUSE in group_guard)
         index += len(group)
         # A newline before separators also closes trailing line comments.
         statement = "\n;\n".join(group) if len(group) > 1 else group[0]
@@ -3045,7 +3063,7 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
         packet = group_guard + " SELECT '" + markers[-1] + "'; " + statement + "\n" + delimiter + "\n"
         parts.append(packet)
         line += packet.count("\n")
-    return "".join(parts), TargetPacketLines(starts, markers, indices, sizes, sync_before)
+    return "".join(parts), TargetPacketLines(starts, markers, indices, sizes, sync_before, charset_flags)
 
 
 def target_guard_failed(exc, packet_lines=None):
@@ -3076,6 +3094,16 @@ def target_guard_failed(exc, packet_lines=None):
             return {"outcome": "identity_unavailable", "statement_index": index,
                     "message": "The identity check could not run: %s. %s Refresh and review again." %
                     (reason, "Nothing was sent." if not index else "Earlier statements ran; this statement and the remaining statements were not sent.")}
+        charset_guarded_flags = getattr(packet_lines, "charset_guarded", ())
+        is_charset_guarded = packet < len(charset_guarded_flags) and bool(charset_guarded_flags[packet])
+        if is_charset_guarded:
+            message = TARGET_IDENTITY_OR_CHARSET_MISMATCH if index == 0 else (
+                "The server answering this connection is not the one you reviewed, or its client character set "
+                "is not UTF-8. %s ran; this statement and the remaining statements were not sent. "
+                "Refresh and review again."
+                % ("The first statement" if index == 1 else "The first %d statements" % index))
+            return {"outcome": "identity_mismatch", "message": message,
+                    "statement_index": index, "charset_guarded": True}
         message = TARGET_IDENTITY_MISMATCH if index == 0 else (
             "The server answering this connection is not the one you reviewed. %s ran; "
             "this statement and the remaining statements were not sent. Refresh and review again."

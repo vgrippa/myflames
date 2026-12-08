@@ -43,6 +43,9 @@ ATTEMPT_TTL = 1800
 RUN_TIMEOUT = 900
 PENDING_MARGIN = 60
 SHUTDOWN_JOIN_SECONDS = 2.5
+# Stay comfortably inside the desktop supervisor's 5 s quit grace (alongside
+# SHUTDOWN_JOIN_SECONDS) instead of waiting on SQLite's default 10 s busy timeout.
+SHUTDOWN_SQLITE_TIMEOUT = 1.0
 SHUTDOWN_UNKNOWN_MESSAGE = (
     'Outcome unknown: myflames quit while this host command was running over SSH. '
     'It may have run. Check this node before running another command.'
@@ -1922,6 +1925,7 @@ def _run_locked(payload, workspace, session):
         'command': None,
         'may_spawn': False,
         'spawned': False,
+        'ssh_exited': False,
         'shutdown_outcome': None,
         'node': node['node'],
     }
@@ -2046,6 +2050,12 @@ def _run_locked(payload, workspace, session):
                 run_state['may_spawn'] = True
             result = run_host(row['argv'], ssh, secret, RUN_TIMEOUT, cancel=boundary, cap=1 << 20,
                               host_key_alias=_host_key_alias(ssh), on_spawn=on_spawn)
+            ssh_cleanup_unconfirmed = (
+                result.get('outcome') == 'unknown' and
+                'cleanup could not be confirmed' in (result.get('reason') or '').lower()
+            )
+            with run_state['lock']:
+                run_state['ssh_exited'] = not ssh_cleanup_unconfirmed
             if not spawned:
                 raise ValueError(result.get('reason') or 'SSH did not start. Nothing was run.')
             if row['id'] == 'recover':
@@ -2074,7 +2084,9 @@ def _run_locked(payload, workspace, session):
             # cannot escape either the audit or the HTTP response.
             output = terminal_text(_safe(result.get('output') or '', secret, database_password))
             encoded_output = output.encode('utf-8')
-            shutdown_interrupted = outcome == 'unknown' and shutdown_event.is_set()
+            shutdown_interrupted = (
+                outcome == 'unknown' and shutdown_event.is_set() and not ssh_cleanup_unconfirmed
+            )
             reason = (SHUTDOWN_UNKNOWN_MESSAGE if shutdown_interrupted
                       else _safe(result.get('reason'), secret, database_password))
             result = dict(result, outcome=outcome, reason=reason,
@@ -2105,7 +2117,7 @@ def _run_locked(payload, workspace, session):
                     # report was being built. Never return HTTP 200 ok/error
                     # that disagrees with the persisted unknown audit.
                     raise RuntimeError(SHUTDOWN_UNKNOWN_MESSAGE)
-                if not audit.finished:
+                if not audit.finished and not (shutdown_event.is_set() and ssh_cleanup_unconfirmed):
                     audit.complete(outcome, outcome=outcome, message=result.get('reason'), after=after)
             return response
         except BaseException:
@@ -2133,12 +2145,12 @@ def _run_locked(payload, workspace, session):
             with run_state['lock']:
                 if not audit.finished:
                     if uncertain:
-                        if shutdown_event.is_set():
+                        if shutdown_event.is_set() and run_state.get('ssh_exited'):
                             audit.complete('unknown', outcome='unknown', message=SHUTDOWN_UNKNOWN_MESSAGE,
                                            after={'interrupted_by_shutdown': True,
                                                   'acknowledged_outcome_unknown': False,
                                                   'shutdown_at': _now(), 'node': node['node']})
-                        else:
+                        elif not shutdown_event.is_set():
                             audit.complete('unknown', outcome='unknown', message=message)
                     elif audit.pending:
                         audit.complete_unsent('refused', [row['command']], outcome='refused', message=message)
@@ -2197,6 +2209,11 @@ def shutdown(workspace=None, join_wait=SHUTDOWN_JOIN_SECONDS):
             if thread is current and not run.get('spawned'):
                 continue
             may_have_run = bool(run.get('spawned') or run.get('may_spawn'))
+            if may_have_run and not run.get('ssh_exited'):
+                # The SSH client runs in its own session (sftp._ssh_process_options)
+                # and may still be alive if its exit has not been confirmed. Leave
+                # the audit row pending so a restart keeps the time-limit wait.
+                continue
             connection = None
             try:
                 if may_have_run:
@@ -2215,7 +2232,10 @@ def shutdown(workspace=None, join_wait=SHUTDOWN_JOIN_SECONDS):
                         fields['statements'] = dbops._row(
                             audit.operation, [run['command']], audit.surface,
                             'pending', password=audit.password)['statements']
-                connection = audit.store._transaction()
+                try:
+                    connection = audit.store._transaction(timeout=SHUTDOWN_SQLITE_TIMEOUT)
+                except TypeError:
+                    connection = audit.store._transaction()
                 connection.execute(
                     'UPDATE audit SET %s WHERE id = ? AND status = ? AND operation = ?' %
                     ', '.join('%s = ?' % key for key in fields),

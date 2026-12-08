@@ -702,7 +702,8 @@ class _SendingConnection(object):
             # This read failed before the write transport was invoked. Do not
             # let variables.apply_change treat its error as the SET's reply.
             raise reviewed_writes.Refusal(_message('refused', 'recheck_failed'), 'recheck_failed') from exc
-        guard = _session_guard(self.engine, self.identity)[0]
+        guard_list = _session_guard(self.engine, self.identity)
+        guard = dbops.with_charset_guard(guard_list)[0] if not sql.isascii() else guard_list[0]
         if sql.count(guard) != 1:
             raise reviewed_writes.Refusal('The reviewed identity packet changed.', 'identity_mismatch')
         self.states[self.index] = 'sent'

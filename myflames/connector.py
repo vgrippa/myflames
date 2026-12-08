@@ -1064,9 +1064,8 @@ def _parse_delimiter_script(sql):
     if not sql:
         return []
     from . import dbops
-    text = sql.replace("\r\n", "\n")
-    lines = text.split("\n")
-    if text.endswith("\n"):
+    lines = sql.split("\n")
+    if sql.endswith("\n"):
         lines = lines[:-1]
     delim = ";"
     segments = []
@@ -1089,22 +1088,23 @@ def _parse_delimiter_script(sql):
         return True
 
     for line in lines:
+        line_no_cr = line[:-1] if line.endswith("\r") else line
         if not buf:
             stripped = line.strip()
             if not stripped:
                 if semi_buf:
                     semi_buf.append(line)
                 else:
-                    segments.append(("raw", line))
+                    segments.append(("raw", line_no_cr))
                 continue
-            if re.match(r"^[ \t]*DELIMITER\b", line, re.I):
-                match = re.match(r"^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*$", line, re.I)
+            if re.match(r"^[ \t]*DELIMITER\b", line_no_cr, re.I):
+                match = re.match(r"^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*$", line_no_cr, re.I)
                 if not match:
                     return None
                 if not flush_semi():
                     return None
                 delim = match.group(1)
-                segments.append(("raw", line))
+                segments.append(("raw", line_no_cr))
                 continue
             if delim == ";":
                 semi_buf.append(line)
@@ -1115,8 +1115,8 @@ def _parse_delimiter_script(sql):
                 return None
             segments.append(("packet", body, delim, True))
             buf = []
-        elif line.endswith(delim):
-            prefix = line[:-len(delim)]
+        elif line_no_cr.endswith(delim):
+            prefix = line_no_cr[:-len(delim)]
             if prefix:
                 buf.append(prefix)
             body = "\n".join(buf)
@@ -1201,10 +1201,9 @@ def _wrap_non_ascii_packets(sql, emit_marker=True):
         elif kind == "semi":
             unit_text = seg[1]
             if unit_text.isascii():
-                stmt = unit_text.rstrip()
-                if stmt and not stmt.endswith(";"):
-                    stmt += ";"
-                block = stmt + "\n"
+                # Put the terminator on its own line so a trailing -- or #
+                # comment cannot swallow ';' and break a following DELIMITER.
+                block = unit_text + "\n;\n"
                 parts.append(block)
                 wire_line += block.count("\n")
             else:
@@ -1286,12 +1285,11 @@ def _wrap_non_ascii_script(sql):
     if not sql or sql.isascii():
         return sql, None
     from . import dbops
-    normalized = sql.replace("\r\n", "\n")
-    units = dbops.split_statements(normalized)
+    units = dbops.split_statements(sql)
     if any(u.get("unclosed") or u.get("issues") or u.get("delimiter") != ";" for u in units):
         raise ConnectorError("Refused non-ASCII script with uncertain statement boundaries.")
     guard = dbops.charset_session_guard()[0]
-    delimiter = dbops.choose_packet_delimiter((guard, normalized))
+    delimiter = dbops.choose_packet_delimiter((guard, sql))
     nonce = uuid.uuid4().hex
     parts = []
     line_map = {}
@@ -1299,17 +1297,17 @@ def _wrap_non_ascii_script(sql):
     wire_line = 1
     for idx, unit in enumerate(units):
         text = unit["text"]
-        orig_line = normalized.count("\n", 0, unit["start"]) + 1
+        orig_line = sql.count("\n", 0, unit["start"]) + 1
         if text.isascii():
-            stmt = text.rstrip()
-            if not stmt.endswith(";"):
-                stmt += ";"
-            block = stmt + "\n"
-            span = block.count("\n")
-            for offset in range(span):
+            # Put the terminator on its own line so a trailing -- or # comment
+            # cannot swallow ';' and break the following DELIMITER directive.
+            block = text + "\n;\n"
+            text_lines = text.count("\n") + 1
+            for offset in range(text_lines):
                 line_map[wire_line + offset] = orig_line + offset
+            line_map[wire_line + text_lines] = orig_line + text_lines - 1
             parts.append(block)
-            wire_line += span
+            wire_line += text_lines + 1
         else:
             marker = "myflames_guard_ok_%s_%d" % (nonce, idx)
             packet_start = wire_line + 1
@@ -1335,10 +1333,15 @@ def _finish_non_ascii_script(stdout_text, stderr_text, meta):
     for match in re.finditer(r"^ERROR (\d+)(?: \([^)]*\))? at line (\d+):", stderr_text, re.M):
         errors_by_line.setdefault(int(match.group(2)), int(match.group(1)))
     for packet_start, marker, _orig in meta["guarded"]:
-        if marker not in acked and packet_start in errors_by_line:
-            code = errors_by_line[packet_start]
-            if not (2000 <= code <= 2999):
-                raise ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
+        if marker in acked:
+            continue
+        if packet_start not in errors_by_line:
+            raise ConnectorError(
+                "Could not confirm the server's client character set check for a non-ASCII script statement."
+            )
+        code = errors_by_line[packet_start]
+        if not (2000 <= code <= 2999):
+            raise ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
     cleaned_stdout = dbops.strip_target_guard_markers(stdout_text, markers)
     line_map = meta["line_map"]
     def _remap(match):

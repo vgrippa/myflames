@@ -3435,7 +3435,7 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.run_review(report, self.names[0], fresh_review)
             host_mock.assert_not_called()
 
-    def test_clean_quit_fallback_marks_stuck_spawned_runner_unknown(self):
+    def test_clean_quit_fallback_leaves_stuck_spawned_runner_pending_until_ssh_exit_confirmed(self):
         report = self.prepare_stopped()
         self.enable_runs()
         started = threading.Event()
@@ -3464,18 +3464,19 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.assertTrue(started.wait(5.0))
                 cluster_recovery.shutdown(self.workspace, join_wait=0.05)
                 try:
-                    self.assertFalse(self.store.audit_records(status='pending'))
-                    unknowns = [row for row in self.store.audit_records(status='unknown')
-                                if row['operation'] == cluster_recovery.OPERATION]
-                    self.assertEqual(len(unknowns), 1)
-                    self.assertIs(unknowns[0]['after']['interrupted_by_shutdown'], True)
-                    self.assertIs(unknowns[0]['after']['acknowledged_outcome_unknown'], False)
+                    # While the SSH client's exit has not been confirmed, the row
+                    # MUST remain pending so a restart enforces the full time-limit wait.
+                    pending = [row for row in self.store.audit_records(status='pending')
+                               if row['operation'] == cluster_recovery.OPERATION]
+                    self.assertEqual(len(pending), 1)
+                    self.assertFalse([row for row in self.store.audit_records(status='unknown')
+                                      if row['operation'] == cluster_recovery.OPERATION])
                 finally:
                     release.set()
                     self.assertTrue(done.wait(5.0))
                     thread.join(5.0)
-        # Even after the lingering thread finishes, the unknown shutdown state stays intact.
-        persisted = self.store.audit_records(record_id=unknowns[0]['id'])[0]
+        # Once the runner finally exits cleanly, the worker records shutdown-unknown.
+        persisted = self.store.audit_records(record_id=pending[0]['id'])[0]
         self.assertEqual(persisted['status'], 'unknown')
         self.assertIs(persisted['after']['interrupted_by_shutdown'], True)
         self.assertIs(persisted['after']['acknowledged_outcome_unknown'], False)
@@ -3588,7 +3589,7 @@ class ClusterRecoveryAPITests(GroupCase):
         rows = [r for r in self.store.audit_records() if r['operation'] == cluster_recovery.OPERATION]
         self.assertEqual(rows[0]['status'], 'refused')
 
-    def test_clean_quit_between_popen_and_on_spawn_marks_unknown_not_pending(self):
+    def test_clean_quit_between_popen_and_on_spawn_leaves_pending_until_ssh_exit_confirmed(self):
         report = self.prepare_stopped()
         self.enable_runs()
         in_host_before_on_spawn = threading.Event()
@@ -3603,7 +3604,7 @@ class ClusterRecoveryAPITests(GroupCase):
             release.wait(5.0)
             kwargs['on_spawn']()
             return dict(exit_code=None, outcome='unknown', output='', truncated=False,
-                        reason='SSH was cancelled; it may have run.')
+                        reason='SSH cleanup could not be confirmed; it may have run.')
 
         with self.transport():
             review = self.review(report, self.names[0])
@@ -3620,21 +3621,19 @@ class ClusterRecoveryAPITests(GroupCase):
                 self.assertTrue(in_host_before_on_spawn.wait(5.0))
                 cluster_recovery.shutdown(self.workspace, join_wait=0.05)
                 try:
-                    self.assertFalse(self.store.audit_records(status='pending'))
-                    unknowns = [r for r in self.store.audit_records(status='unknown')
-                                if r['operation'] == cluster_recovery.OPERATION]
-                    self.assertEqual(len(unknowns), 1)
-                    self.assertIs(unknowns[0]['after']['interrupted_by_shutdown'], True)
-                    self.assertIs(unknowns[0]['after']['acknowledged_outcome_unknown'], False)
+                    # SSH exit is unconfirmed, so fallback leaves the audit row pending
+                    # (never falsely marking it refused or shutdown-unknown).
+                    pending = [r for r in self.store.audit_records(status='pending')
+                               if r['operation'] == cluster_recovery.OPERATION]
+                    self.assertEqual(len(pending), 1)
                 finally:
                     release.set()
                     self.assertTrue(done.wait(5.0))
                     thread.join(5.0)
-        self.assertEqual(len(errors), 1)
-        self.assertIsInstance(errors[0], cluster_recovery.RunOutcomeUnknown)
-        persisted = self.store.audit_records(record_id=unknowns[0]['id'])[0]
-        self.assertEqual(persisted['status'], 'unknown')
-        self.assertIs(persisted['after']['interrupted_by_shutdown'], True)
+        # Because cleanup remained unconfirmed even on return, the row stays pending
+        # so a restart enforces the full time-limit wait.
+        persisted = self.store.audit_records(record_id=pending[0]['id'])[0]
+        self.assertEqual(persisted['status'], 'pending')
 
     def test_clean_quit_racing_claim_attempt_leaves_no_pending_row(self):
         report = self.prepare_stopped()
@@ -3745,11 +3744,11 @@ class ClusterRecoveryAPITests(GroupCase):
         run1 = {'session': 's1', 'event': threading.Event(), 'shutdown': threading.Event(),
                 'workspace': self.workspace, 'thread': t1, 'lock': threading.Lock(),
                 'audit': audit1, 'command': 'mariadbd --wsrep-recover',
-                'may_spawn': True, 'spawned': True, 'shutdown_outcome': None, 'node': self.names[0]}
+                'may_spawn': True, 'spawned': True, 'ssh_exited': True, 'shutdown_outcome': None, 'node': self.names[0]}
         run2 = {'session': 's2', 'event': threading.Event(), 'shutdown': threading.Event(),
                 'workspace': self.workspace, 'thread': t2, 'lock': threading.Lock(),
                 'audit': audit2, 'command': 'mariadbd --wsrep-recover',
-                'may_spawn': True, 'spawned': True, 'shutdown_outcome': None, 'node': self.names[1]}
+                'may_spawn': True, 'spawned': True, 'ssh_exited': True, 'shutdown_outcome': None, 'node': self.names[1]}
         key1 = ('test-isolation-1', self.names[0])
         key2 = ('test-isolation-2', self.names[1])
         with cluster_recovery._RUN_LOCK:
@@ -3770,6 +3769,42 @@ class ClusterRecoveryAPITests(GroupCase):
             with cluster_recovery._RUN_LOCK:
                 cluster_recovery._RUNS.pop(key1, None)
                 cluster_recovery._RUNS.pop(key2, None)
+
+    def test_shutdown_fallback_bounds_sqlite_busy_wait(self):
+        import sqlite3
+        audit = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui',
+                                 connection=self.request(self.active))
+        audit.attempt(['mariadbd --wsrep-recover'], target={'node': self.names[0]})
+        blocker = threading.Event()
+        thread = threading.Thread(target=lambda: blocker.wait(5.0), daemon=True)
+        thread.start()
+        run = {'session': 's-lock', 'event': threading.Event(), 'shutdown': threading.Event(),
+               'workspace': self.workspace, 'thread': thread, 'lock': threading.Lock(),
+               'audit': audit, 'command': 'mariadbd --wsrep-recover',
+               'may_spawn': True, 'spawned': True, 'ssh_exited': True,
+               'shutdown_outcome': None, 'node': self.names[0]}
+        key = ('test-sqlite-bound', self.names[0])
+        locker = sqlite3.connect(str(self.store.path), isolation_level=None)
+        try:
+            locker.execute('BEGIN EXCLUSIVE')
+            with cluster_recovery._RUN_LOCK:
+                cluster_recovery._RUNS[key] = run
+            started = time.monotonic()
+            with mock.patch.object(cluster_recovery, 'SHUTDOWN_SQLITE_TIMEOUT', 0.15):
+                cluster_recovery.shutdown(self.workspace, join_wait=0.01)
+            elapsed = time.monotonic() - started
+            # Must fail fast under the bounded shutdown timeout, well under the 10 s default.
+            self.assertLess(elapsed, 2.0)
+            self.assertFalse(audit.finished)
+        finally:
+            try:
+                locker.execute('ROLLBACK')
+            finally:
+                locker.close()
+            blocker.set()
+            thread.join(5.0)
+            with cluster_recovery._RUN_LOCK:
+                cluster_recovery._RUNS.pop(key, None)
 
 
 class OverrideCheckContractTest(unittest.TestCase):

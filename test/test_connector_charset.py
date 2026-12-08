@@ -6,13 +6,17 @@ where a UTF-8 trailing byte can consume a following backslash or backtick).
 """
 import os
 import re
+import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
-from myflames import connector, dbops, lifecycle, live, proxysql, readyset
+from myflames import connector, dbops, lifecycle, live, proxysql, readyset, schema_ddl
 from myflames.connector import ConnectorError, MySQLConnection
 
 # Under gbk and big5, UTF-8 '中' (E4 B8 AD) leaves trailing byte 0xAD, which
@@ -504,6 +508,323 @@ class OneShotCharsetGuardTests(unittest.TestCase):
                 mock.patch.object(ok_job, "_run_script", side_effect=fake_run_script_ok):
             ok_job.run()
         self.assertEqual(ok_job.state, "complete", ok_job.error)
+
+    def test_f1_trailing_line_comment_wire_shape_and_unacked_fail_closed(self):
+        abuse = "SELECT 1 AS `中``; DROP TABLE important; -- `"
+        for comment_sql in (
+            "SELECT 1 -- note\n;\n" + abuse + ";\nSELECT 3;\n",
+            "SELECT 1 # note\n;\n" + abuse + ";\nSELECT 3;\n",
+        ):
+            with self.subTest(comment_sql=comment_sql[:25]):
+                wire, meta = connector._wrap_non_ascii_script(comment_sql)
+                self.assertNotIn("-- note;", wire)
+                self.assertNotIn("# note;", wire)
+                self.assertIn("\n;\nDELIMITER ", wire)
+                # Line map preserves original lines for both ASCII and guarded statements.
+                self.assertEqual(meta["line_map"][1], 1)
+                packet_start, marker, orig_line = meta["guarded"][0]
+                self.assertEqual(orig_line, 3)
+                self.assertEqual(meta["line_map"][packet_start], 3)
+                # Fail closed when guarded packet has neither ack nor error at packet_start.
+                with self.assertRaises(ConnectorError) as caught:
+                    connector._finish_non_ascii_script("ok\nok\n", "", meta)
+                self.assertIn("character set", str(caught.exception).lower())
+                # Also fail closed if an error landed on a different line without ack.
+                with self.assertRaises(ConnectorError):
+                    connector._finish_non_ascii_script(
+                        "ok\nok\n",
+                        "ERROR 1064 (42000) at line 1: syntax error\n",
+                        meta,
+                    )
+                # Also verify DELIMITER-script path (_wrap_non_ascii_packets) emits terminator on its own line.
+                mixed = "DELIMITER //\nSELECT 1\n//\nDELIMITER ;\n" + comment_sql
+                wrapped_mixed, _ = connector._wrap_non_ascii_run(mixed)
+                self.assertNotIn("-- note;", wrapped_mixed)
+                self.assertNotIn("# note;", wrapped_mixed)
+                self.assertIn("\n;\nDELIMITER ", wrapped_mixed)
+
+    def test_f1_crlf_name_preserved_in_wrapped_script_wire_bytes(self):
+        name = "a\r\nb"
+        script = (
+            "/*t*/ SHOW CREATE TABLE `db`.%s;\n"
+            "/*t*/ SHOW CREATE TABLE `db`.`é`;\n" % schema_ddl.quote(name)
+        )
+        wire, _ = connector._wrap_non_ascii_script(script)
+        self.assertIn("`a\r\nb`", wire)
+        self.assertNotIn("`a\nb`", wire)
+        # Also verify a non-ASCII statement containing CR LF keeps it intact.
+        both = "SELECT 1;\nSHOW CREATE TABLE `db`.%s; /* é */\n" % schema_ddl.quote(name)
+        wire_both, _ = connector._wrap_non_ascii_script(both)
+        self.assertIn("`a\r\nb`", wire_both)
+
+    def test_f1_installed_client_loopback_trailing_comment_and_crlf(self):
+        client_bin = shutil.which("mysql") or shutil.which("mariadb")
+        if not client_bin:
+            self.skipTest("No installed mysql/mariadb client binary available.")
+
+        class _LoopbackMySQL(object):
+            """Minimal MySQL protocol responder on loopback logging COM_QUERY payloads."""
+
+            _CAPS = (0x1 | 0x4 | 0x8 | 0x200 | 0x2000 | 0x8000 | 0x10000 | 0x20000 | 0x80000)
+            _GUARD_RE = re.compile(rb"^(?:/\*myflames:[^*]*\*/\s*)?SET\s+@myflames_target\s*=\s*\(", re.S)
+            _MARKER_RE = re.compile(rb"SELECT '(myflames_guard_ok_[0-9a-f_]+)'")
+
+            def __init__(self, charset="utf8mb4"):
+                self.charset = charset
+                self.queries = []
+                self._lock = threading.Lock()
+                self._sock = socket.socket()
+                self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self._sock.bind(("127.0.0.1", 0))
+                self._sock.listen(8)
+                self.port = self._sock.getsockname()[1]
+                self._cid = 100
+                self._thread = threading.Thread(target=self._accept, daemon=True)
+                self._thread.start()
+
+            def close(self):
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+
+            @staticmethod
+            def _lenenc(n):
+                if n < 251:
+                    return bytes([n])
+                if n < 1 << 16:
+                    return b"\xfc" + struct.pack("<H", n)
+                return b"\xfd" + struct.pack("<I", n)[:3]
+
+            @classmethod
+            def _lstr(cls, b):
+                return cls._lenenc(len(b)) + b
+
+            def _accept(self):
+                while True:
+                    try:
+                        conn, _ = self._sock.accept()
+                    except OSError:
+                        return
+                    self._cid += 1
+                    threading.Thread(target=self._serve, args=(conn, self._cid), daemon=True).start()
+
+            def _serve(self, sock, cid):
+                seq = [0]
+
+                def send(payload):
+                    sock.sendall(struct.pack("<I", len(payload))[:3] + bytes([seq[0] & 255]) + payload)
+                    seq[0] += 1
+
+                def recv_exact(n):
+                    buf = b""
+                    while len(buf) < n:
+                        chunk = sock.recv(n - len(buf))
+                        if not chunk:
+                            raise EOFError
+                        buf += chunk
+                    return buf
+
+                def recv():
+                    payload = b""
+                    while True:
+                        head = recv_exact(4)
+                        n = head[0] | head[1] << 8 | head[2] << 16
+                        seq[0] = head[3] + 1
+                        payload += recv_exact(n)
+                        if n < 0xFFFFFF:
+                            return payload
+
+                def send_ok(more=False):
+                    send(b"\x00\x00\x00" + struct.pack("<H", 0x0002 | (0x0008 if more else 0)) + b"\x00\x00")
+
+                def send_err(code, state, msg):
+                    send(b"\xff" + struct.pack("<H", code) + b"#" + state + msg)
+
+                def send_eof(more=False):
+                    send(b"\xfe\x00\x00" + struct.pack("<H", 0x0002 | (0x0008 if more else 0)))
+
+                def send_rows(name, values, more=False):
+                    send(self._lenenc(1))
+                    send(
+                        self._lstr(b"def") + self._lstr(b"") + self._lstr(b"") + self._lstr(b"")
+                        + self._lstr(name) + self._lstr(name) + b"\x0c"
+                        + struct.pack("<HIBHB", 45, 1024, 253, 0, 0) + b"\x00\x00"
+                    )
+                    send_eof()
+                    for v in values:
+                        send(self._lstr(v))
+                    send_eof(more)
+
+                try:
+                    send(
+                        b"\x0a" + b"8.0.45-fake\x00" + struct.pack("<I", cid) + b"abcdefgh\x00"
+                        + struct.pack("<H", self._CAPS & 0xFFFF) + bytes([45]) + struct.pack("<H", 2)
+                        + struct.pack("<H", self._CAPS >> 16) + bytes([21]) + b"\x00" * 10
+                        + b"ijklmnopqrst\x00" + b"mysql_native_password\x00"
+                    )
+                    recv()
+                    send_ok()
+                    while True:
+                        seq[0] = 0
+                        pkt = recv()
+                        cmd, body = pkt[0], pkt[1:]
+                        if cmd == 1:
+                            return
+                        if cmd != 3:
+                            send_ok()
+                            continue
+                        query = body.decode("utf-8", "replace")
+                        with self._lock:
+                            self.queries.append(query)
+                        text = body.lstrip()
+                        if (self._GUARD_RE.match(text) and b"character_set_client" in text.split(b";", 1)[0]
+                                and self.charset not in ("utf8", "utf8mb3", "utf8mb4")):
+                            send_err(1242, b"21000", b"Subquery returns more than 1 row")
+                            continue
+                        marker = self._MARKER_RE.search(text)
+                        if self._GUARD_RE.match(text) and marker:
+                            send_ok(more=True)
+                            send_rows(b"m", [marker.group(1)], more=True)
+                            send_ok()
+                        elif marker and text.startswith(b"SELECT '" + marker.group(1)):
+                            send_rows(b"m", [marker.group(1)])
+                        elif re.match(rb"(?:/\*[^*]*\*/\s*)?SELECT\b", text, re.I):
+                            send_rows(b"v", [b"ok"])
+                        else:
+                            send_ok()
+                except (EOFError, OSError):
+                    pass
+                finally:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+        abuse = "SELECT 1 AS `中``; DROP TABLE important; -- `"
+        gbk_srv = _LoopbackMySQL(charset="gbk")
+        self.addCleanup(gbk_srv.close)
+        with MySQLConnection("127.0.0.1", port=gbk_srv.port, user="u", password="p",
+                             ssl_mode="DISABLED", binary=client_bin) as conn:
+            with self.assertRaises(ConnectorError) as caught:
+                conn.run_script("SELECT 1 -- note\n;\n" + abuse + ";\nSELECT 3;\n")
+        self.assertIn("character set", str(caught.exception).lower())
+        abuse_packets = [q for q in gbk_srv.queries if "DROP TABLE important" in q]
+        self.assertTrue(abuse_packets, gbk_srv.queries)
+        for pkt in abuse_packets:
+            self.assertTrue(
+                pkt.lstrip().startswith("SET @myflames_target = (") and dbops.CHARSET_CLIENT_CLAUSE in pkt.split(";", 1)[0],
+                "Abuse statement reached wire without leading charset guard: %r" % (pkt,),
+            )
+
+        utf8_srv = _LoopbackMySQL(charset="utf8mb4")
+        self.addCleanup(utf8_srv.close)
+        name = "a\r\nb"
+        with MySQLConnection("127.0.0.1", port=utf8_srv.port, user="u", password="p",
+                             ssl_mode="DISABLED", binary=client_bin) as conn:
+            conn.run_script(
+                "/*t*/ SHOW CREATE TABLE `db`.%s;\n"
+                "/*t*/ SHOW CREATE TABLE `db`.`é`;\n" % schema_ddl.quote(name)
+            )
+        self.assertTrue(
+            any("`a\r\nb`" in q for q in utf8_srv.queries),
+            "CR LF object name was altered on the wire: %r" % (utf8_srv.queries,),
+        )
+
+    def test_h4_review_sheet_and_audit_show_charset_guard_clause_for_non_ascii_writes(self):
+        from myflames import reviewed_writes, workspace_store
+        tmp = tempfile.TemporaryDirectory(prefix="mf-h4-test-")
+        self.addCleanup(tmp.cleanup)
+        store = workspace_store.WorkspaceStore(os.path.join(tmp.name, "ws.sqlite3"))
+        expect = {
+            "engine": "mysql",
+            "server_identity": {"server_uuid": "11111111-2222-3333-4444-555555555555"},
+        }
+        ascii_plan = {"action": "set_ascii", "statements": ["SET GLOBAL max_connections = 200"], "expect": expect}
+        non_ascii_plan = {
+            "action": "set_non_ascii",
+            "statements": ["SET GLOBAL max_connections = 200", "SET GLOBAL init_connect = '中'"],
+            "expect": expect,
+        }
+        reviewed_writes.review_details(ascii_plan)
+        reviewed_writes.review_details(non_ascii_plan)
+        self.assertEqual(len(ascii_plan["session_guard"]), 1)
+        self.assertNotIn(dbops.CHARSET_CLIENT_CLAUSE, ascii_plan["session_guard"][0])
+        self.assertEqual(len(non_ascii_plan["session_guard"]), 1)
+        self.assertIn(dbops.CHARSET_CLIENT_CLAUSE, non_ascii_plan["session_guard"][0])
+
+        patcher, _ = self._run_with_fake_client("utf8mb4")
+        audit = dbops.AuditTrail(store, "reviewed_test", "ui", connection={"host": "h"})
+        with patcher, MySQLConnection("h", binary="mysql") as conn:
+            res = reviewed_writes.execute(
+                conn,
+                non_ascii_plan,
+                lambda: dict(non_ascii_plan),
+                "test-1.0",
+                audit=audit,
+            )
+        self.assertEqual(res["status"], "done", res)
+        self.assertIn(dbops.CHARSET_CLIENT_CLAUSE, res["session_guard"][0])
+        record = store.audit_records(record_id=res["audit_id"])[0]
+        self.assertTrue(
+            any(dbops.CHARSET_CLIENT_CLAUSE in stmt for stmt in record["statements"]),
+            record["statements"],
+        )
+
+    def test_h5_charset_refusal_in_reviewed_multipacket_script_has_own_message(self):
+        from myflames import reviewed_writes, workspace_store
+        guard = dbops.target_session_guard("mysql", {"server_uuid": "11111111-2222-3333-4444-555555555555"})
+        # 1. Direct target_guarded_script: ASCII packet 0 keeps TARGET_IDENTITY_MISMATCH,
+        # non-ASCII packet 1 carries charset_guarded=True and its own charset-aware message.
+        script, packet_lines = dbops.target_guarded_script(
+            guard,
+            ["SET GLOBAL max_connections = 200", "CREATE USER '中'@'%' IDENTIFIED BY 'pw'"],
+        )
+        self.assertEqual(packet_lines.charset_guarded, (False, True))
+        err0 = ConnectorError("mysql client exited 1: ERROR 1242 (21000) at line %d: Subquery returns more than 1 row" % packet_lines[0])
+        err0.guard_markers = ()
+        fail0 = dbops.target_guard_failed(err0, packet_lines)
+        self.assertEqual(fail0["message"], dbops.TARGET_IDENTITY_MISMATCH)
+        self.assertFalse(fail0.get("charset_guarded"))
+
+        err1 = ConnectorError("mysql client exited 1: ERROR 1242 (21000) at line %d: Subquery returns more than 1 row" % packet_lines[1])
+        err1.guard_markers = (packet_lines.markers[0],)
+        fail1 = dbops.target_guard_failed(err1, packet_lines)
+        self.assertTrue(fail1.get("charset_guarded"))
+        self.assertIn("client character set is not UTF-8", fail1["message"])
+        self.assertIn("The first statement ran", fail1["message"])
+        self.assertNotEqual(fail1["message"], dbops.TARGET_IDENTITY_MISMATCH)
+
+        # 2. End-to-end reviewed_writes.execute under utf8mb4 -> gbk switch between packets.
+        tmp = tempfile.TemporaryDirectory(prefix="mf-h5-test-")
+        self.addCleanup(tmp.cleanup)
+        store = workspace_store.WorkspaceStore(os.path.join(tmp.name, "ws.sqlite3"))
+        expect = {
+            "engine": "mysql",
+            "server_identity": {"server_uuid": "11111111-2222-3333-4444-555555555555"},
+        }
+        plan = {
+            "action": "multi_non_ascii",
+            "statements": ["SET GLOBAL max_connections = 200", "SET GLOBAL init_connect = '中'"],
+            "expect": expect,
+        }
+        reviewed_writes.review_details(plan)
+        patcher, log_path = self._run_with_fake_client("utf8mb4,gbk")
+        audit = dbops.AuditTrail(store, "reviewed_test", "ui", connection={"host": "h"})
+        with patcher, MySQLConnection("h", binary="mysql") as conn:
+            res = reviewed_writes.execute(
+                conn,
+                plan,
+                lambda: dict(plan),
+                "test-1.0",
+                audit=audit,
+            )
+        self.assertEqual(res["status"], "partial", res)
+        self.assertIn("client character set is not UTF-8", res["message"])
+        self.assertIn("The first statement ran", res["message"])
+        self.assertEqual(res["sent"], ["SET GLOBAL max_connections = 200"])
+        self.assertEqual(res["not_sent"], ["SET GLOBAL init_connect = '中'"])
+        self.assertFalse(any("init_connect" in s for s in self._executed(log_path)))
 
 
 if __name__ == "__main__":

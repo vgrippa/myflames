@@ -318,7 +318,7 @@ def session_guard(plan):
 
     ProxySQL Admin and Readyset do not expose these server identity variables.
     """
-    from .dbops import target_session_guard
+    from .dbops import session_guard_for_statements, target_session_guard
     expect = plan.get("expect") or {}
     identity = expect.get("server_identity") or expect.get("server")
     if plan.get("via") == "mysqlsh":
@@ -330,7 +330,8 @@ def session_guard(plan):
     if expect.get("kind") in ("galera", "pxc"):
         identity = dict(identity or {})
         identity.setdefault("wsrep_gcomm_uuid", None)
-    return target_session_guard(expect["engine"], identity)
+    return session_guard_for_statements(
+        target_session_guard(expect["engine"], identity), plan.get("statements") or ())
 
 
 def check_reviewed(plan, single_line=False):

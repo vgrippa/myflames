@@ -2675,10 +2675,13 @@ sys.exit(exit_code)
 
         # Every drift and abuse case must refuse on line 1 with nothing sent and COMMIT the read-only tx.
         mismatches = (
-            'default_option_changed', 'default_bool_vs_int', 'router_option_changed',
-            'router_bool_vs_int', 'router_added', 'router_removed',
+            'default_option_changed', 'default_bool_vs_int', 'default_unreachable_quorum_added',
+            'router_option_changed', 'router_bool_vs_int', 'router_unreachable_quorum_added',
+            'router_added', 'router_removed',
             'router_cluster_id_changed', 'router_clusterset_id_changed',
+            'member_router_moved_between_clusters', 'member_router_moved_to_clusterset',
             'cluster_option_changed', 'cluster_unreachable_quorum_changed',
+            'member_cluster_router_options_changed',
             'cluster_row_missing', 'cluster_row_duplicate',
             'guideline_body_changed_same_id', 'guideline_type_drift_same_id',
             'guideline_missing_row', 'guideline_duplicate_row', 'guideline_null_body',
@@ -2698,10 +2701,16 @@ sys.exit(exit_code)
                 elif kind == 'default_bool_vs_int':
                     cs_rows[0][3] = json.dumps({'guideline': 'guid-1', 'tags': {'active': 0},
                                                 'target_cluster': 'primary'})
+                elif kind == 'default_unreachable_quorum_added':
+                    cs_rows[0][3] = json.dumps({'guideline': 'guid-1', 'tags': {'active': False},
+                                                'target_cluster': 'primary',
+                                                'unreachable_quorum_allowed_traffic': 'all'})
                 elif kind == 'router_option_changed':
                     router_rows[1][5] = json.dumps({'tags': {'x': True}, 'read_only_targets': 'secondaries'})
                 elif kind == 'router_bool_vs_int':
                     router_rows[1][5] = json.dumps({'tags': {'x': 1}, 'read_only_targets': 'all'})
+                elif kind == 'router_unreachable_quorum_added':
+                    router_rows[0][5] = json.dumps({'unreachable_quorum_allowed_traffic': 'all'})
                 elif kind == 'router_added':
                     router_rows.append([3, 'cs-1', None, 'ro', 'r3', '{}'])
                 elif kind == 'router_removed':
@@ -2710,10 +2719,29 @@ sys.exit(exit_code)
                     router_rows[1][2] = 'cid-2'
                 elif kind == 'router_clusterset_id_changed':
                     router_rows[1][1] = None
+                elif kind == 'member_router_moved_between_clusters':
+                    identity['adminapi']['routing']['routers'][1].update(clusterset_id=None, cluster_id='cid-2')
+                    identity['adminapi']['routing']['guideline_attributes']['routers'][1].update(
+                        clusterset_id=None, cluster_id='cid-2')
+                    gr_rows[0][1], gr_rows[0][2] = None, 'cid-2'
+                    router_rows[0] = [2, None, 'cid-1', '', 'r2', None]
+                elif kind == 'member_router_moved_to_clusterset':
+                    identity['adminapi']['routing']['routers'][1].update(clusterset_id=None, cluster_id='cid-2')
+                    identity['adminapi']['routing']['guideline_attributes']['routers'][1].update(
+                        clusterset_id=None, cluster_id='cid-2')
+                    gr_rows[0][1], gr_rows[0][2] = None, 'cid-2'
+                    router_rows[0] = [2, 'cs-1', None, '', 'r2', None]
                 elif kind == 'cluster_option_changed':
                     cluster_rows[1][1] = json.dumps({'read_only_targets': 'all'})
                 elif kind == 'cluster_unreachable_quorum_changed':
                     cluster_rows[0][1] = json.dumps({'unreachable_quorum_allowed_traffic': 'all'})
+                elif kind == 'member_cluster_router_options_changed':
+                    identity['adminapi']['routing']['routers'][1].update(clusterset_id=None, cluster_id='cid-2')
+                    identity['adminapi']['routing']['guideline_attributes']['routers'][1].update(
+                        clusterset_id=None, cluster_id='cid-2')
+                    router_rows[0] = [2, None, 'cid-2', '', 'r2', None]
+                    gr_rows[0][1], gr_rows[0][2] = None, 'cid-2'
+                    cluster_rows[1][1] = json.dumps({'guideline': 'guid-9', 'read_only_targets': 'all'})
                 elif kind == 'cluster_row_missing':
                     cluster_rows = [cluster_rows[0]]
                 elif kind == 'cluster_row_duplicate':

@@ -5039,8 +5039,8 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
     ASCII SQL reads identically across all legal client character sets (MySQL
     `sql/sys_vars.cc:1930-1939` forbids `mbminlen > 1`) and stays unguarded.
     This guard applies to: every non-ASCII unit on a bound Query editor tab
-    (including lone plain reads; pure ASCII lone reads stay unguarded and
-    killable), every non-ASCII `EditorSession._send` / `_helper` call (`_alter_review`,
+    (including lone plain reads, which keep row-limit `KILL QUERY` killability;
+    pure ASCII lone reads stay unguarded and killable), every non-ASCII `EditorSession._send` / `_helper` call (`_alter_review`,
     `table_data.query`, `csv_import_api._send`, `run_plan`, `_use_database`),
     all non-ASCII reviewed SQL writes via `dbops.target_guarded_script`,
     non-ASCII evidence packets in `dbops.TargetEvidenceConnection.run`, one-shot
@@ -5049,8 +5049,12 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
     / `run_stdin`, parsing every `DELIMITER` packet so multi-packet
     `target_guarded_script` scripts with ASCII staging packets are not double-wrapped
     while every unguarded non-ASCII packet is guarded or refused on ambiguous
-    boundaries) and `lifecycle.LifecycleConnection.run`, and non-ASCII
-    queries in `live.LiveJob`. Strip-safe batch `run` paths (`MySQLConnection.run`,
+    boundaries), `lifecycle.LifecycleConnection.run`, `lifecycle._invoke` (adds
+    `CLIENT_CHARSET_FLAGS` for `mysql` and `mariadb` clients only, never dump
+    tools or `mysqlsh`, and guards non-ASCII Maintenance `CREATE DATABASE` and
+    `CLONE INSTANCE` statements in one delimited packet while streamed
+    `dump.sql` restores rely on `CLIENT_CHARSET_FLAGS` and dump headers), and
+    non-ASCII queries in `live.LiveJob`. Strip-safe batch `run` paths (`MySQLConnection.run`,
     `LifecycleConnection.run`), `run_write` and `live.LiveJob` emit a private
     post-guard `SELECT '<marker>';` acknowledgement and strip it from stdout,
     mapping `ERROR 1242` at a guarded packet line to `CHARSET_GUARD_REFUSAL` only
@@ -8455,18 +8459,7 @@ sanitized retained output. One command per session/node may run, with a
 cross-process pending audit claim before spawn. Audit records the reviewed
 command, target and outcome. Timeout, cancellation, disconnect, truncated
 output or any post-spawn failure leaves outcome unknown and invalidates
-stale recovery authority. On a clean workspace quit, `WorkspaceServer.server_close`
-calls `cluster_recovery.shutdown(self)`: it refuses new runs on that workspace,
-signals cancellation to every active SSH recovery run, waits boundedly for SSH
-cleanup (`SHUTDOWN_JOIN_SECONDS`, 2.5 s), and resolves any still-pending claimed
-audit (`run_state['audit']` is bound before `_claim_attempt`, and `audit_insert`
-runs atomically under `run_state['lock']`): runs proven pre-spawn (before the
-locked `may_spawn` gate immediately ahead of `galera_host.run`) finish as
-`refused`, while runs that reached `may_spawn` or `spawned` are marked
-`status: unknown` (`outcome: unknown`) immediately with
-`after.interrupted_by_shutdown: true` and `after.acknowledged_outcome_unknown: false`
-(falling back to a direct SQLite update isolated per run so a database error on
-one run never aborts later runs or the rest of `server_close`). If shutdown
+stale recovery authority. On a clean workspace quit on macOS/POSIX (on Windows, `apps/desktop/backend.cjs` stops the backend tree with `taskkill /T /F` so `server_close` does not run and interrupted runs keep the full time-limit wait), `WorkspaceServer.server_close` wraps `cluster_recovery.shutdown(self)` so an error never aborts later cleanup: it refuses new runs on that workspace, signals cancellation to every active SSH recovery run, waits boundedly for SSH cleanup (`SHUTDOWN_JOIN_SECONDS`, 2.5 s), and resolves any still-pending claimed audit (`run_state['audit']` is bound before `_claim_attempt`, and `audit_insert` runs atomically under `run_state['lock']`): runs proven pre-spawn (before the locked `may_spawn` gate immediately ahead of `galera_host.run`) finish as `refused`; runs that reached `may_spawn` or `spawned` are marked `status: unknown` (`outcome: unknown`) immediately with `after.interrupted_by_shutdown: true` and `after.acknowledged_outcome_unknown: false` only once the SSH client's exit is confirmed (`run_state['ssh_exited']`, falling back to a direct SQLite update bounded by `SHUTDOWN_SQLITE_TIMEOUT`, 1.0 s, and isolated per run so a database error on one run never aborts later runs or the rest of `server_close`); if the SSH client's exit has not been confirmed (SSH runs in its own session, `sftp._ssh_process_options`), the row stays `pending` so a restart keeps the full time-limit wait. If shutdown
 finalized a run as `unknown` while its worker thread was building `_public`,
 the worker detects `shutdown_outcome` under `run_state['lock']` and raises
 `RunOutcomeUnknown` instead of returning HTTP 200 `ok`/`error`. On restart, `_public`
@@ -9553,8 +9546,9 @@ Keep the current re-read and review-token checks until that facility exists.
 K15 (re-checked for 3.7.1): the re-read stays in a separate login because no
 Readyset statement can make a send conditional (Readyset's `SHOW READYSET ...`
 commands print rows; a proxied `@@server_uuid` names the upstream), and the
-batch client of `MySQLConnection.run_write` cannot read an answer between two
-statements. Adding the same status read in front of the send in that login
+batch client of `MySQLConnection.run_write` reads each reply but cannot branch
+on a result (it can only stop on an error). Adding the same status read in front
+of the send in that login
 would only report a swap after the change ran, so it is not done. The send
 therefore carries no session guard (`plan["session_guard"]` is absent) and
 exactly the reviewed statements. Tests: `test_target_changed_between_review_and_send_is_refused_before_any_write`

@@ -1564,7 +1564,8 @@ def plan_change(conn, operation, name, host='%', role=False, actor=None, connect
               'policy': {k: decision.get(k) for k in ('action', 'tone', 'title', 'text', 'connection_type', 'read_only')},
               'status': 'blocked' if guards['blocked'] or hint['allowed'] is False else 'ready'}
     try:
-        public['session_guard'] = dbops.target_session_guard(engine, public['actor_server'])
+        public['session_guard'] = dbops.session_guard_for_statements(
+            dbops.target_session_guard(engine, public['actor_server']), statements)
     except ValueError as exc:
         public['session_guard'] = []
         public['guards']['blocked'].append(str(exc))
@@ -1729,7 +1730,9 @@ def _run_stdin(conn, sql, passwords=()):
             # account change. A guard refusal therefore sent no account SQL.
             guard_message = guard_failure['message'].replace(
                 'Earlier statements ran; this statement and the remaining statements were not sent.', 'Nothing was sent.')
-            refusal = ConnectorError(privileges.redact(dbops.TARGET_IDENTITY_MISMATCH if packet_lines is not None and
+            mismatch_message = (dbops.TARGET_IDENTITY_OR_CHARSET_MISMATCH
+                                if guard_failure.get('charset_guarded') else dbops.TARGET_IDENTITY_MISMATCH)
+            refusal = ConnectorError(privileges.redact(mismatch_message if packet_lines is not None and
                                                        guard_failure['outcome'] == 'identity_mismatch'
                                                        else guard_message, passwords))
             refusal.identity_outcome = guard_failure['outcome']
@@ -1811,7 +1814,8 @@ def apply(conn, plan, expect, confirmed=False, typed_name='', store=None, surfac
     if gated:
         return refuse(gated[0], gated[1])
     try:
-        session_guard = dbops.target_session_guard(plan['engine'], plan['actor_server'])
+        base_guard = dbops.target_session_guard(plan['engine'], plan['actor_server'])
+        out['session_guard'] = dbops.session_guard_for_statements(base_guard, plan._statements)
     except ValueError as exc:
         out['outcome'] = 'identity_unavailable'
         return refuse('refused', str(exc))
@@ -1877,12 +1881,13 @@ def apply(conn, plan, expect, confirmed=False, typed_name='', store=None, surfac
     readback_audit = None
     try:
         for i, (sql, display) in enumerate(zip(plan._statements, plan['statements'])):
+            stmt_guard = dbops.session_guard_for_statements(base_guard, [sql])
             audit = trail()
-            audit_id = audit.attempt(session_guard + [display], target=target,
+            audit_id = audit.attempt(stmt_guard + [display], target=target,
                                      verified=['policy', 'connection', 'server', 'actor', 'account', 'guards'])
             out['audit_ids'].append(audit_id)
             try:
-                result = _run_stdin(conn, '\n'.join(session_guard) + '\n' + sql, plan._passwords)
+                result = _run_stdin(conn, '\n'.join(stmt_guard) + '\n' + sql, plan._passwords)
             except ProfileReadError as exc:
                 # Group consent or the write policy ended after the review.
                 message = str(exc)

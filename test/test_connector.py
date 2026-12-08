@@ -1651,7 +1651,10 @@ class TestVersionAwareClients(unittest.TestCase):
                 def read(argv, **kwargs):
                     with open(argv[1].split('=', 1)[1], encoding='utf-8') as handle:
                         options.append(handle.read())
-                    return failure if len(options) == 1 else _fake_completed(b'1\n')
+                    if len(options) == 1:
+                        return failure
+                    markers = re.findall(rb"SELECT '(myflames_guard_ok_[0-9a-f_]+)';", kwargs.get('input') or b'')
+                    return _fake_completed(b''.join(m + b'\n' for m in markers) + b'1\n')
 
                 with mock.patch.object(connector, '_run_bounded', side_effect=read) as run:
                     if method == 'run_write':
@@ -1676,7 +1679,7 @@ class TestVersionAwareClients(unittest.TestCase):
                     else:
                         if method == 'run_script':
                             self.assertIn("SELECT 'snowman \u2603'".encode('utf-8'), kwargs['input'])
-                            self.assertIn(b'SELECT 2;', kwargs['input'])
+                            self.assertIn(b'SELECT 2\n;\n', kwargs['input'])
                         else:
                             self.assertIn(sql.encode('utf-8'), kwargs['input'])
                         self.assertIn(b'@@SESSION.character_set_client', kwargs['input'])

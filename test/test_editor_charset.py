@@ -166,6 +166,22 @@ class EditorK6AbuseTests(unittest.TestCase):
         self.assertTrue(sent and all("@@SESSION.character_set_client" in p for p in sent), sent)
         self.assertFalse(any("DROP TABLE important" in line for line in self.session_log_lines(session)))
 
+    def test_row_limit_kills_guarded_non_ascii_plain_read(self):
+        self.assertEqual(self.run_sql("SELECT 1")["status"], "complete")
+        before = len(self.packets())
+        result = self.run_sql("SELECT n FROM big_table AS `表`", limit=120)
+        self.assertEqual(result["status"], "complete", result)
+        big = result["run"]["results"][0]
+        self.assertEqual((big["row_count"], big["truncated"], big["stopped"]), (120, True, "row_limit"))
+        self.assertEqual(big["label"], "stopped after 120 rows")
+        self.assertLess(big["server_rows"], 200000)
+        session = self.registry.get("tab1")
+        kills = (self.state / "kills.log").read_text(encoding="utf-8")
+        self.assertIn("/*myflames:editor*/ KILL QUERY %d" % session.connection_id, kills)
+        self.assertNotIn("1317", json.dumps(result["run"]["error"]))
+        sent = [p[2] for p in self.packets()[before:] if "big_table" in p[2]]
+        self.assertTrue(sent and all("@@SESSION.character_set_client" in p for p in sent), sent)
+
 
 class MariaDBEditorK6AbuseTests(EditorK6AbuseTests):
     engine = "mariadb"
