@@ -1473,7 +1473,7 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
           ...(p.modifiable !== "none" ? [{
             label: "Edit parameter value…",
             icon: "edit",
-            onClick: () => openChange(p.name, p.modifiable === "now" ? "global" : p.modifiable === "restart" ? "persist_only" : null, document.body),
+            onClick: () => openChange(p.name, p.modifiable === "now" ? "global" : p.modifiable === "restart" ? "persist_only" : null, document.body, p.sensitive),
           }] : []),
           {
             label: "Inspect parameter",
