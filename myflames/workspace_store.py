@@ -193,7 +193,14 @@ def _galera_key(profile_id):
 
 
 REMOTE_ACCESS_KIND = 'remote_access'
-_REMOTE_ACCESS_FIELDS = {'profile_id', 'ssh_connection_id', 'unit', 'bound', 'revision'}
+_REMOTE_ACCESS_FIELDS = frozenset(('profile_id', 'ssh_connection_id', 'unit', 'bound', 'revision'))
+_REMOTE_STORED_FIELDS = _REMOTE_ACCESS_FIELDS | frozenset(('last_proved',))
+_REMOTE_LAST_PROVED_FIELDS = frozenset((
+    'endpoint_fingerprint', 'ssh_connection_id', 'unit',
+    'host_key_fingerprint', 'hostname', 'proved_at',
+))
+_REMOTE_PROOF_REQUIRED_FIELDS = frozenset(('ssh_connection_id', 'unit', 'host_key_fingerprint', 'hostname'))
+_HOST_KEY_FINGERPRINT = re.compile(r'SHA256:[A-Za-z0-9+/]+={0,2}(?:, SHA256:[A-Za-z0-9+/]+={0,2})*')
 REMOTE_UNIT = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\.service')
 
 
@@ -216,9 +223,53 @@ def remote_unit(value):
     return value
 
 
+def _remote_proof_time(value):
+    at = _galera_text(value, 'Proof time', 64)
+    try:
+        parsed = datetime.datetime.fromisoformat(at[:-1] + '+00:00' if at.endswith('Z') else at)
+        if parsed.tzinfo is None:
+            raise ValueError()
+    except ValueError:
+        raise ValueError('Proof time must be an ISO-8601 timestamp with a timezone.') from None
+    return at
+
+
+def _remote_last_proved(value):
+    from .ssh_connections import identifier
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != _REMOTE_LAST_PROVED_FIELDS:
+        raise ValueError('Remote management proof must contain exact proof fields.')
+    endpoint = value.get('endpoint_fingerprint')
+    if not isinstance(endpoint, str) or re.fullmatch(r'[0-9a-f]{24}', endpoint) is None:
+        raise ValueError('Remote management proof has an invalid endpoint fingerprint.')
+    ssh_id = identifier(value.get('ssh_connection_id'))
+    unit = value.get('unit')
+    if not isinstance(unit, str):
+        raise ValueError('Remote management proof requires a canonical service unit.')
+    remote_unit(unit)
+    host_key = value.get('host_key_fingerprint')
+    if (not isinstance(host_key, str) or not 1 <= len(host_key) <= 2048
+            or _HOST_KEY_FINGERPRINT.fullmatch(host_key) is None):
+        raise ValueError('Remote management proof requires a pinned SHA256 host-key fingerprint.')
+    hostname = _galera_text(value.get('hostname'), 'Hostname', 255)
+    if hostname != hostname.strip() or any(ch.isspace() for ch in hostname):
+        raise ValueError('Hostname must not contain whitespace.')
+    proved_at = _remote_proof_time(value.get('proved_at'))
+    return {
+        'endpoint_fingerprint': endpoint,
+        'ssh_connection_id': ssh_id,
+        'unit': unit,
+        'host_key_fingerprint': host_key,
+        'hostname': hostname,
+        'proved_at': proved_at,
+    }
+
+
 def _remote_value(profile_id, value, stored=False):
     from .ssh_connections import identifier
-    if not isinstance(value, dict) or set(value) - _REMOTE_ACCESS_FIELDS:
+    allowed = _REMOTE_STORED_FIELDS if stored else _REMOTE_ACCESS_FIELDS
+    if not isinstance(value, dict) or set(value) - allowed:
         raise ValueError('Remote management must contain only remote access fields.')
     if 'profile_id' in value and value['profile_id'] != profile_id:
         raise ValueError('Remote management belongs to a different saved profile.')
@@ -238,6 +289,14 @@ def _remote_value(profile_id, value, stored=False):
         if type(revision) is not int or revision < 1:
             raise ValueError('The saved remote access revision is invalid.')
         clean['revision'] = revision
+    if stored:
+        last_proved = _remote_last_proved(value.get('last_proved'))
+        if last_proved is not None:
+            if (clean['ssh_connection_id'] is None
+                    or last_proved['ssh_connection_id'] != clean['ssh_connection_id']
+                    or last_proved['endpoint_fingerprint'] != clean['bound']['endpoint_fingerprint']):
+                raise ValueError('The saved remote access proof does not match the link.')
+        clean['last_proved'] = last_proved
     return clean
 
 
@@ -1235,6 +1294,8 @@ class WorkspaceStore:
             updated = _now()
             conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
                          (key, 'ssh_connection', updated, json.dumps(value, allow_nan=False)))
+            if isinstance(existing, dict) and self._ssh_transport_tuple(existing) != self._ssh_transport_tuple(value):
+                self._clear_remote_proofs_for_ssh(conn, key)
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1385,6 +1446,9 @@ class WorkspaceStore:
                 updated = _now()
                 conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
                              (key, 'profile', updated, json.dumps(value, allow_nan=False)))
+                if existing and (not _same_endpoint(value, existing)
+                                 or _endpoint_fingerprint(value) != _endpoint_fingerprint(existing)):
+                    self._clear_remote_proof_for_profile(conn, key)
                 self._release_lone_ssh_members(conn)
                 conn.execute('COMMIT')
             except BaseException:
@@ -1955,6 +2019,44 @@ class WorkspaceStore:
                      (key, REMOTE_ACCESS_KIND, _now(), json.dumps(value, allow_nan=False)))
         conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(value['revision'])))
 
+    @staticmethod
+    def _ssh_transport_tuple(record):
+        return (record.get('host'), record.get('user'), record.get('port') or 0,
+                record.get('auth'), record.get('key_path'))
+
+    def _clear_remote_proof_for_profile(self, conn, profile_id):
+        try:
+            key = _remote_key(profile_id)
+        except ValueError:
+            return
+        previous = self._remote_access_read(conn, profile_id)
+        if previous is None or previous.get('last_proved') is None:
+            return
+        try:
+            revision = self._galera_revision(conn, key, previous) + 1
+        except (ValueError, TypeError):
+            return
+        previous.update(last_proved=None, revision=revision)
+        self._write_remote_access(conn, previous)
+
+    def _clear_remote_proofs_for_ssh(self, conn, ssh_connection_id):
+        for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (REMOTE_ACCESS_KIND,)).fetchall():
+            try:
+                value = json.loads(payload)
+                if not isinstance(value, dict) or value.get('ssh_connection_id') != ssh_connection_id:
+                    continue
+                profile_id = value['profile_id']
+                if key != _remote_key(profile_id):
+                    continue
+                value = _remote_value(profile_id, value, stored=True)
+                if value.get('last_proved') is None:
+                    continue
+                revision = self._galera_revision(conn, key, value) + 1
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                continue
+            value.update(last_proved=None, revision=revision)
+            self._write_remote_access(conn, value)
+
     def _remote_from_galera(self, conn, profile_id, profile, ssh_id):
         """The shared SSH field changes under the caller's existing write lock."""
         previous = self._remote_access_read(conn, profile_id)
@@ -1966,7 +2068,8 @@ class WorkspaceStore:
             return
         value = {'profile_id': profile_id, 'ssh_connection_id': ssh_id,
                  'unit': previous['unit'] if previous else None, 'bound': bound,
-                 'revision': self._galera_revision(conn, _remote_key(profile_id), previous) + 1}
+                 'revision': self._galera_revision(conn, _remote_key(profile_id), previous) + 1,
+                 'last_proved': None}
         self._write_remote_access(conn, value)
 
     def _migrate_remote_access(self, conn):
@@ -2052,7 +2155,16 @@ class WorkspaceStore:
             bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
             if 'bound' in clean and clean['bound'] != bound:
                 raise ValueError('This remote access belongs to an earlier endpoint; link it again.')
-            clean.update(bound=bound, revision=self._galera_revision(conn, key, previous) + 1)
+            last_proved = None
+            if (previous is not None and previous.get('last_proved') is not None
+                    and previous['bound'] == bound
+                    and ssh_id is not None and previous['ssh_connection_id'] == ssh_id
+                    and previous['unit'] == clean['unit']
+                    and previous['last_proved']['endpoint_fingerprint'] == bound['endpoint_fingerprint']
+                    and previous['last_proved']['ssh_connection_id'] == ssh_id):
+                last_proved = dict(previous['last_proved'])
+            clean.update(bound=bound, revision=self._galera_revision(conn, key, previous) + 1,
+                         last_proved=last_proved)
             self._write_remote_access(conn, clean)
             self._sync_galera_ssh(conn, profile_id, ssh_id)
             conn.execute('COMMIT')
@@ -2062,7 +2174,67 @@ class WorkspaceStore:
             raise
         finally:
             conn.close()
-        return clean
+        return dict(clean, bound=dict(clean['bound']),
+                    last_proved=dict(clean['last_proved']) if clean['last_proved'] is not None else None)
+
+    def remote_access_record_proof(self, profile_id, proof, expect_revision):
+        """Persist live same-server proof on an existing Remote management record.
+
+        Only live proof callers write ``last_proved``; ``remote_access_save``
+        refuses it. Any concurrent edit to the link, endpoint or SSH record
+        refuses atomically, and every write bumps ``revision``.
+        """
+        key = _remote_key(profile_id)
+        if type(expect_revision) is not int or expect_revision < 1:
+            raise ValueError('expect_revision must be a positive integer.')
+        if (not isinstance(proof, dict) or set(proof) - _REMOTE_LAST_PROVED_FIELDS
+                or _REMOTE_PROOF_REQUIRED_FIELDS - set(proof)):
+            raise ValueError('Remote management proof must contain ssh_connection_id, unit, '
+                             'host_key_fingerprint and hostname.')
+        placeholder_endpoint = proof.get('endpoint_fingerprint', '0' * 24)
+        checked = _remote_last_proved({
+            'endpoint_fingerprint': placeholder_endpoint,
+            'ssh_connection_id': proof.get('ssh_connection_id'),
+            'unit': proof.get('unit'),
+            'host_key_fingerprint': proof.get('host_key_fingerprint'),
+            'hostname': proof.get('hostname'),
+            'proved_at': proof['proved_at'] if 'proved_at' in proof else _now(),
+        })
+        conn = self._transaction()
+        try:
+            kind, profile = self._record(conn, profile_id)
+            if kind != 'profile':
+                raise ValueError('No saved database connection has that profile ID.')
+            if self._record(conn, key)[0] not in (None, REMOTE_ACCESS_KIND):
+                raise ValueError('Record type does not match.')
+            previous = self._remote_access_read(conn, profile_id)
+            self._remote_expect(previous, expect_revision)
+            bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+            if previous['bound'] != bound:
+                raise ValueError('This remote access belongs to an earlier endpoint; link it again.')
+            if 'endpoint_fingerprint' in proof and proof['endpoint_fingerprint'] != bound['endpoint_fingerprint']:
+                raise ValueError('The live proof belongs to a different database endpoint.')
+            ssh_id = checked['ssh_connection_id']
+            if previous['ssh_connection_id'] != ssh_id or self._record(conn, ssh_id)[0] != 'ssh_connection':
+                raise ValueError('The live proof does not match the saved SSH connection.')
+            last_proved = _remote_last_proved(dict(checked, endpoint_fingerprint=bound['endpoint_fingerprint']))
+            updated = {
+                'profile_id': profile_id,
+                'ssh_connection_id': ssh_id,
+                'unit': previous['unit'],
+                'bound': dict(bound),
+                'revision': self._galera_revision(conn, key, previous) + 1,
+                'last_proved': last_proved,
+            }
+            self._write_remote_access(conn, updated)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return dict(updated, bound=dict(updated['bound']), last_proved=dict(updated['last_proved']))
 
     def _remove_remote_access(self, conn, key):
         kind, previous = self._record(conn, key)
@@ -2298,7 +2470,7 @@ class WorkspaceStore:
                     revision = self._galera_revision(conn, key, value) + 1
                 except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                     continue
-                value.update(ssh_connection_id=None, revision=revision)
+                value.update(ssh_connection_id=None, last_proved=None, revision=revision)
                 self._write_remote_access(conn, value)
             for key, value in self._galera_nodes_for_ssh(conn, ssh_connection_id):
                 try:

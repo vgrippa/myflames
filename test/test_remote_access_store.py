@@ -70,7 +70,8 @@ class RemoteAccessStoreTests(unittest.TestCase):
             for seam in (files, login, sql, credentials):
                 seam.assert_not_called()
         self.assertEqual(value, original)
-        self.assertEqual(set(saved), {'profile_id', 'ssh_connection_id', 'unit', 'bound', 'revision'})
+        self.assertEqual(set(saved), {'profile_id', 'ssh_connection_id', 'unit', 'bound', 'revision', 'last_proved'})
+        self.assertIsNone(saved['last_proved'])
         self.assertEqual(saved['bound'], {'endpoint_fingerprint': workspace_store._endpoint_fingerprint(profile)})
         self.assertEqual(saved['revision'], 1)
         expected_key = 'remote_access.' + hashlib.sha256(b'p1').hexdigest()

@@ -102,7 +102,7 @@ class HostRunnerTests(unittest.TestCase):
             return process
 
         with mock.patch.object(subprocess, 'Popen', side_effect=spawn):
-            result = galera_host.run(argv or ['systemctl', 'start', '--', 'mariadb.service'],
+            result = galera_host.run(argv or ['systemctl', 'start', 'mariadb.service'],
                                      record or self.record, secret, timeout_s,
                                      cancel=cancel, cap=cap, host_key_alias=host_key_alias, on_spawn=on_spawn)
         self.assertEqual(set(result), {'exit_code', 'output', 'truncated', 'outcome', 'reason'})
@@ -296,13 +296,143 @@ class HostRunnerTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'posix', 'real process groups require POSIX')
     def test_each_allowed_program_and_exact_optional_sudo_prefix(self):
-        for program in galera_host.ALLOWED_PROGRAMS:
+        samples = (
+            ['mysqld', 'aZ09_./=:,@+-'],
+            ['mariadbd', 'aZ09_./=:,@+-'],
+            ['systemctl', 'start', 'mariadb.service'],
+            ['systemctl', 'stop', 'mariadb.service'],
+            ['systemctl', 'restart', 'mariadb.service'],
+            ['systemctl', 'start', 'mysql@bootstrap.service'],
+            ['systemctl', 'stop', 'mysql@bootstrap.service'],
+            ['galera_new_cluster'],
+        )
+        for sample in samples:
             for prefix in ([], ['sudo', '-n', '--']):
-                argv = prefix + [program, 'aZ09_./=:,@+-']
+                argv = prefix + sample
                 with self.subTest(argv=argv):
                     result = self.local_run('pass', argv=argv)
                     self.assertEqual(result['outcome'], 'ok')
                     self.assertEqual(self.spawns[-1][0][-1], ' '.join(argv))
+
+    def test_remote_action_write_allowlist_and_t2_abuse_cases(self):
+        valid = (
+            ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'stop', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql@main.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', 'a' * 200 + '.service'],
+            ['sudo', '-n', '--', 'galera_new_cluster'],
+            ['sudo', '-n', '--', 'systemctl', 'start', 'mysql@bootstrap.service'],
+            ['sudo', '-n', '--', 'systemctl', 'stop', 'mysql@bootstrap.service'],
+        )
+        for argv in valid:
+            with self.subTest(valid=argv):
+                self.assertEqual(galera_host._command(argv, remote_action=True), ' '.join(argv))
+                self.assertEqual(galera_host._command(argv), ' '.join(argv))
+
+        bad_units = (
+            'foo;id.service',
+            '-x.service',
+            '--now.service',
+            '=foo.service',
+            r'foo\x2d1.service',
+            'a' * 201 + '.service',
+            '',
+            '.service',
+            'mysql',
+            'foo bar.service',
+            'foo$(id).service',
+            'foo`id`.service',
+            'foo|id.service',
+            'foo\n.service',
+            'foo\x00.service',
+            'foo:bar.service',
+            'é.service',
+        )
+        # Rejected in BOTH strict remote_action mode and default mode.
+        bad_service_commands = [
+            ['sudo', '-n', '--', 'systemctl', 'restart', '--', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--', 'mariadb.service'],
+            ['sudo', '-n', '--', 'systemctl', 'stop', '--', 'mysql@bootstrap.service'],
+            ['systemctl', 'start', '--', 'mariadb.service'],
+            ['systemctl', 'restart', '--', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service', 'extra'],
+            ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service', '--now'],
+            ['sudo', '-n', '--', 'systemctl', 'start', 'mysql@bootstrap.service', 'extra'],
+            ['sudo', '-n', '--', 'galera_new_cluster', 'extra'],
+            ['sudo', '-n', '--', 'galera_new_cluster', '--'],
+            ['galera_new_cluster', 'extra'],
+            ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql@bootstrap.service'],
+            ['systemctl', 'restart', 'mysql@bootstrap.service'],
+            ['sudo', '-n', '--', 'systemctl', 'enable', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'disable', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'status', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'mask', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'show', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'is-enabled', 'mysql@bootstrap.service'],
+            ['sudo', '-n', '--', 'systemctl'],
+            ['sudo', '-n', '--', 'systemctl', 'restart'],
+            ['sudo', '-n', '--', '/usr/bin/systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-n', '--', '/usr/bin/galera_new_cluster'],
+        ]
+        for unit in bad_units:
+            for verb in ('restart', 'stop', 'start'):
+                bad_service_commands.append(['sudo', '-n', '--', 'systemctl', verb, unit])
+
+        # Rejected specifically by strict remote_action=True (no sudo or non-service programs).
+        remote_action_only_bad = [
+            ['systemctl', 'restart', 'mysql.service'],
+            ['systemctl', 'stop', 'mysql.service'],
+            ['systemctl', 'start', 'mariadb.service'],
+            ['systemctl', 'start', 'mysql@bootstrap.service'],
+            ['systemctl', 'stop', 'mysql@bootstrap.service'],
+            ['galera_new_cluster'],
+            ['sudo', 'systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-n', 'systemctl', 'restart', 'mysql.service'],
+            ['sudo', '--', 'systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-S', '--', 'systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-n', '-u', 'root', '--', 'systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-n', '--', 'mysqld', '--wsrep-recover'],
+            ['sudo', '-n', '--', 'mariadbd', '--wsrep-recover'],
+            ['mysqld', '--wsrep-recover'],
+            ['mariadbd', '--wsrep-recover'],
+            ['sudo', '-n', '--', 'sh', '-c', 'id'],
+        ]
+
+        with mock.patch.object(sftp, 'find_ssh') as find_ssh, \
+                mock.patch.object(sftp, 'ssh_options') as ssh_options, \
+                mock.patch.object(subprocess, 'Popen') as popen, \
+                mock.patch.object(subprocess, 'run') as run_cmd:
+            for argv in bad_service_commands:
+                for remote_action in (False, True):
+                    with self.subTest(argv=argv, remote_action=remote_action), self.assertRaises(ValueError):
+                        galera_host.run(argv, self.record, None, 1, host_key_alias=self.ALIAS,
+                                        remote_action=remote_action)
+            for argv in remote_action_only_bad:
+                with self.subTest(remote_only_bad=argv), self.assertRaises(ValueError):
+                    galera_host.run(argv, self.record, None, 1, host_key_alias=self.ALIAS, remote_action=True)
+            for bad_flag in (None, 1, 'yes', []):
+                with self.subTest(bad_flag=bad_flag), self.assertRaises(ValueError):
+                    galera_host.run(valid[0], self.record, None, 1, host_key_alias=self.ALIAS,
+                                    remote_action=bad_flag)
+            with self.assertRaises(ValueError):
+                galera_host.run(valid[0], self.record, None, 1, host_key_alias=self.ALIAS,
+                                read_only=True, remote_action=True)
+            for argv, secret in (
+                (['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service'], 'mysql.service'),
+                (['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service'], 'restart'),
+                (['sudo', '-n', '--', 'galera_new_cluster'], 'galera_new_cluster'),
+                (['sudo', '-n', '--', 'systemctl', 'start', 'mysql@bootstrap.service'], 'bootstrap'),
+            ):
+                for remote_action in (False, True):
+                    with self.subTest(argv=argv, secret=secret, remote_action=remote_action), \
+                            self.assertRaisesRegex(ValueError, 'secret'):
+                        galera_host.run(argv, dict(self.record, auth='password'), secret, 1,
+                                        host_key_alias=self.ALIAS, remote_action=remote_action)
+            find_ssh.assert_not_called()
+            ssh_options.assert_not_called()
+            popen.assert_not_called()
+            run_cmd.assert_not_called()
 
     @unittest.skipUnless(os.name == 'posix', 'real process groups require POSIX')
     def test_exit_statuses_are_distinct_without_retries(self):
@@ -332,7 +462,7 @@ class HostRunnerTests(unittest.TestCase):
         argv, kwargs = self.spawns[-1]
         self.assertEqual(argv[:2], ['/test/ssh', '-T'])
         self.assertNotIn('-s', argv)
-        self.assertEqual(argv[-3:], ['--', 'galera.test', 'systemctl start -- mariadb.service'])
+        self.assertEqual(argv[-3:], ['--', 'galera.test', 'systemctl start mariadb.service'])
         for option in ('StrictHostKeyChecking=yes', 'UpdateHostKeys=no', 'PermitLocalCommand=no',
                        'ControlMaster=no', 'ControlPath=none', 'ClearAllForwardings=yes',
                        'ForwardAgent=no', 'ForwardX11=no', 'ConnectTimeout=10',
@@ -513,7 +643,7 @@ class HostRunnerTests(unittest.TestCase):
                 mock.patch.object(ssh_tunnel, '_join_job') as join, \
                 mock.patch.object(subprocess, 'run', return_value=mock.Mock(returncode=0)), \
                 mock.patch.object(subprocess, 'Popen', return_value=process) as spawn:
-            result = galera_host.run(['systemctl', 'start', '--', 'mariadb.service'], self.record, None, 1,
+            result = galera_host.run(['systemctl', 'start', 'mariadb.service'], self.record, None, 1,
                                      host_key_alias=self.ALIAS)
         self.assertEqual(result['outcome'], 'ok')
         join.assert_called_once_with(process)

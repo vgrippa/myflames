@@ -35,9 +35,27 @@ _CLEANUP_SECONDS = 2.0
 SERVICE_PROPERTIES = ('Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,'
                       'FragmentPath,NRestarts,TimeoutStopUSec,TimeoutStartUSec')
 SERVICE_CANDIDATES = ('mysqld.service', 'mysql.service', 'mariadb.service')
+REMOTE_ACTION_VERBS = ('restart', 'stop', 'start')
+BOOTSTRAP_UNIT = 'mysql@bootstrap.service'
 
 
-def _command(argv, read_only=False):
+def _validate_service_action(tail):
+    from .workspace_store import remote_unit
+    if tail == ('galera_new_cluster',):
+        return
+    if len(tail) == 3 and tail[0] == 'systemctl':
+        verb, unit = tail[1], tail[2]
+        if not isinstance(unit, str):
+            raise ValueError('A systemd service unit is required.')
+        remote_unit(unit)
+        allowed = ('start', 'stop') if unit == BOOTSTRAP_UNIT else REMOTE_ACTION_VERBS
+        if verb in allowed:
+            return
+    raise ValueError('Only fixed systemctl restart/stop/start (or start/stop on '
+                     'mysql@bootstrap.service) and galera_new_cluster commands are allowed.')
+
+
+def _command(argv, read_only=False, remote_action=False):
     # Copy before validation: a caller mutating its list cannot change what
     # was validated while SSH options or credentials are being prepared.
     if not isinstance(argv, (list, tuple)) or not argv:
@@ -48,6 +66,10 @@ def _command(argv, read_only=False):
                          '(1 to 4096 characters), and must not start with =.')
     if type(read_only) is not bool:
         raise ValueError('The host read flag must be a boolean.')
+    if type(remote_action) is not bool:
+        raise ValueError('The remote action flag must be a boolean.')
+    if read_only and remote_action:
+        raise ValueError('A host command cannot be both read-only and a remote action.')
     if read_only:
         from .workspace_store import remote_unit
         if args[:3] == ('systemctl', 'show', '--property=' + SERVICE_PROPERTIES):
@@ -68,12 +90,21 @@ def _command(argv, read_only=False):
         else:
             raise ValueError('Only service status and sudo permission reads are allowed.')
         return ' '.join(args)
+    if remote_action:
+        if args[:3] != _SUDO or len(args) < 4:
+            raise ValueError('Remote management actions require the exact prefix sudo -n --.')
+        _validate_service_action(args[3:])
+        return ' '.join(args)
     at = 0
     if args[0] == 'sudo':
         if args[:3] != _SUDO or len(args) < 4:
             raise ValueError('Reviewed sudo commands require the exact prefix sudo -n --.')
         at = 3
-    if args[at] not in ALLOWED_PROGRAMS:
+    tail = args[at:]
+    if tail[0] in ('systemctl', 'galera_new_cluster'):
+        _validate_service_action(tail)
+        return ' '.join(args)
+    if tail[0] not in ALLOWED_PROGRAMS:
         raise ValueError('This program is not allowed for Galera host commands.')
     return ' '.join(args)
 
@@ -91,7 +122,8 @@ def _safe_output(data, secret, incomplete=False):
 
 
 def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
-        host_key_alias=None, on_spawn=None, read_only=False, before_login=None):
+        host_key_alias=None, on_spawn=None, read_only=False, before_login=None,
+        remote_action=False):
     """Run once and return exit_code, output, truncated, outcome and reason.
 
     ``ssh_record`` comes from ssh_connections.get and includes its private
@@ -107,7 +139,7 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
     is capped at the same budget in characters (each control character
     expands to its six-character escape), so the result never exceeds it.
     """
-    command = _command(argv, read_only=read_only)  # Before even a local ssh -G configuration read.
+    command = _command(argv, read_only=read_only, remote_action=remote_action)  # Before even a local ssh -G configuration read.
     if (type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0):
         raise ValueError('The SSH command timeout must be a finite positive number of seconds.')
     if type(cap) is not int or cap < 0:

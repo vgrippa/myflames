@@ -867,9 +867,12 @@ def _unit(value):
         return None
     # A service name or a concrete instance, never a template or a pattern.
     # Permit systemd's escaped bytes, then quote the complete unit for a shell.
+    # Require a leading letter or digit so omitting "--" after the systemctl
+    # verb can never turn a unit name into an option.
     atom = r"(?:[A-Za-z0-9:_.-]|\\x[0-9a-fA-F]{2})+"
+    head = r"[A-Za-z0-9](?:[A-Za-z0-9:_.-]|\\x[0-9a-fA-F]{2})*"
     if (not isinstance(value, str) or len(value) > 255
-            or re.fullmatch(atom + r"(?:@" + atom + r")?\.service", value) is None):
+            or re.fullmatch(head + r"(?:@" + atom + r")?\.service", value) is None):
         raise ValueError("unit must be one exact systemd service name, including its instance when applicable.")
     return value
 
@@ -1202,7 +1205,7 @@ def commands(node, engine, product, install, ssh_user=None, sudo=False, provider
         # --no-block so the first node does not stall before the remaining
         # nodes can be started in the same recovery session.
         argv = (_direct_command(current, install, engine) if foreground
-                else ["systemctl", "start", "--no-block", "--", install["unit"]])
+                else ["systemctl", "start", "--no-block", install["unit"]])
         add("Start this node normally with pc.recovery enabled, and do the same on every saved-view member. "
             + ("This foreground daemon blocks until it exits; use a separate terminal for other nodes." if foreground
                else "Uses --no-block so starting one node does not wait for the other stopped nodes; check each unit and SQL status after starting every member."),
@@ -1254,17 +1257,17 @@ def commands(node, engine, product, install, ssh_user=None, sudo=False, provider
     # must wait for other synced members and sufficient Primary quorum.
     add("Bootstrap this selected node using the verified bootstrap unit. Its automatic restart keeps bootstrap enabled "
         "until the conditional transition below is completed.",
-        "bootstrap", ["systemctl", "start", "--", bootstrap_unit], writes=True, privileged=True, **acknowledgement)
+        "bootstrap", ["systemctl", "start", bootstrap_unit], writes=True, privileged=True, **acknowledgement)
     condition = ("First verify other nodes are Synced in the same Primary component and that the component can retain "
                  "quorum and all committed data while this node is stopped; refresh every node's startup configuration. "
                  "Re-read mysql@bootstrap.service with systemctl is-enabled and require disabled. If enabled, run "
                  "systemctl disable -- mysql@bootstrap.service and check again before the transition.")
     # Two rows, never a shell list: the start waits for the stop row.
     add("After this condition is verified, stop the bootstrap unit; keep the bootstrap unit disabled at reboot.",
-        "stop_bootstrap_unit", ["systemctl", "stop", "--", bootstrap_unit],
+        "stop_bootstrap_unit", ["systemctl", "stop", bootstrap_unit],
         writes=True, privileged=True, requires="cluster_can_stop_bootstrap_node", needs=condition)
     add("After the bootstrap unit has stopped, start the verified normal unit.",
-        "start_normal_unit", ["systemctl", "start", "--", install["unit"]],
+        "start_normal_unit", ["systemctl", "start", install["unit"]],
         writes=True, privileged=True, requires="cluster_can_stop_bootstrap_node", after="stop_bootstrap_unit")
     return output
 
