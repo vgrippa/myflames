@@ -2,7 +2,7 @@
 // and line geometry (src/connectionsMapLayout.ts). Run: node test/connections-map-layout.mjs
 import assert from "node:assert/strict";
 import {
-  LINK_ALL_MAX, buildGraph, linkPath, orderData, refKey, relatedKeys, topologyMembers, visibleLinks,
+  LINK_ALL_MAX, NARROW_PX, buildGraph, orderData, refKey, relatedKeys, roundedPath, routeLink, routePoints, topologyMembers, visibleLinks,
 } from "../src/connectionsMapLayout.ts";
 
 const db = (id, name, topology = "") => ({ id, name, target: `u@${name}:3306`, type: "production", read_only: false, topology });
@@ -90,11 +90,63 @@ const none = buildGraph({ databases: [], ssh: [], servers: [server("x", "y")], t
 assert.equal(none.links.length, 0);
 assert.equal(orderData({ databases: [], ssh: [], servers: [], topologies: [] }).servers.length, 0);
 
+// Narrow map: only the focused card's links, none without a focus.
+assert.equal(NARROW_PX, 600);
+assert.equal(visibleLinks(graph, null, true).length, 0);
+const narrowDrawn = visibleLinks(graph, "topology:B", true);
+assert.ok(narrowDrawn.length > 0 && narrowDrawn.length < graph.links.length && narrowDrawn.every((l) => l.emphasized));
+assert.equal(visibleLinks(graph, null, false).length, graph.links.length);
+
 // Geometry: bottom centre of the upper box to top centre of the lower one, either argument order.
-const upper = { left: 0, top: 0, width: 100, height: 40 };
-const lower = { left: 200, top: 100, width: 100, height: 40 };
-assert.equal(linkPath(upper, lower), "M50 40C50 70 250 70 250 100");
-assert.equal(linkPath(lower, upper), linkPath(upper, lower));
-assert.match(linkPath(upper, { ...lower, top: 41 }), /^M50 40C50 52 /);
+const box = (left, top, width = 100, height = 40) => ({ left, top, width, height });
+const upper = box(0, 0);
+const lower = box(200, 100);
+assert.deepEqual(routePoints(upper, lower), [{ x: 50, y: 40 }, { x: 50, y: 96 }, { x: 250, y: 96 }, { x: 250, y: 100 }]);
+assert.equal(routeLink(lower, upper), routeLink(upper, lower));
+// Straight when nothing is in the way.
+assert.deepEqual(routePoints(box(0, 0), box(0, 100)), [{ x: 50, y: 40 }, { x: 50, y: 100 }]);
+assert.equal(routeLink(box(0, 0), box(0, 100)), "M50 40L50 100");
+// Too close to route: no stub, no crash.
+assert.deepEqual(routePoints(box(0, 0), box(0, 44)), [{ x: 50, y: 40 }, { x: 50, y: 44 }]);
+
+// Routing never crosses an obstacle: a card in the straight path pushes the line into a lane beside it.
+const crossesBox = (p, q, o) => {
+  const x0 = Math.min(p.x, q.x), x1 = Math.max(p.x, q.x), y0 = Math.min(p.y, q.y), y1 = Math.max(p.y, q.y);
+  return x0 < o.left + o.width && x1 > o.left && y0 < o.top + o.height && y1 > o.top;
+};
+const crossesAny = (pts, obstacles) => pts.slice(1).some((p, i) => obstacles.some((o) => crossesBox(pts[i], p, o)));
+const top = box(100, 0, 100, 40);
+const bottom = box(100, 300, 100, 40);
+const mid = box(100, 120, 100, 40); // a card straight between them
+const head = box(0, 80, 60, 20); // a heading in the way of the far-left lane
+const blocked = [top, bottom, mid, head];
+const detour = routePoints(top, bottom, blocked);
+assert.ok(detour.length > 2, "the straight line is blocked");
+assert.ok(!crossesAny(detour, blocked), "the detour crosses nothing");
+assert.deepEqual(detour[0], { x: 150, y: 40 });
+assert.deepEqual(detour.at(-1), { x: 150, y: 300 });
+// Every segment is axis-aligned.
+assert.ok(detour.slice(1).every((p, i) => p.x === detour[i].x || p.y === detour[i].y));
+// A full-width obstacle row: the outer lane is always free.
+const wall = [top, bottom, box(0, 100, 300, 60)];
+const around = routePoints(top, bottom, wall);
+assert.ok(!crossesAny(around, wall), "a full-width card row is routed around");
+assert.ok(around.some((p) => p.x < 0 || p.x > 300), "through the outer lane");
+// A grid: lines pass through the gutters, never over a card in the rows between.
+const grid = [];
+for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) grid.push(box(c * 112, 60 + r * 52, 100, 40));
+const g1 = box(56, 0, 100, 40);
+const g2 = box(280, 300, 100, 40);
+const gridObs = [g1, g2, ...grid];
+for (const [a, b] of [[g1, g2], [g1, box(0, 300)], [box(112, 0), box(112, 300)]]) {
+  const pts = routePoints(a, b, gridObs);
+  assert.ok(!crossesAny(pts, gridObs), "no line over a grid card");
+}
+// Rounded corners keep the end points and stay a single path.
+const rounded = roundedPath(detour);
+assert.match(rounded, /^M150 40L/);
+assert.match(rounded, /L150 300$/);
+assert.ok(rounded.includes("Q"));
+assert.equal(roundedPath([{ x: 0, y: 0 }, { x: 0, y: 10 }]), "M0 0L0 10");
 
 console.log("connections-map-layout: ok");

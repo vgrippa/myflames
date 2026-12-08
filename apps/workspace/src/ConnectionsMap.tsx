@@ -12,12 +12,9 @@ import type { IconName } from "./components";
 import { SafetyTags } from "./Connections";
 import { sameRef } from "./connectionsModel";
 import type { ConnDatabase, ConnKind, ConnRef, ConnServer, ConnSsh, ConnTopology, ConnViewProps } from "./connectionsModel";
-import { buildGraph, linkPath, orderData, refKey, relatedKeys, topologyMembers, visibleLinks } from "./connectionsMapLayout";
+import { NARROW_PX, buildGraph, orderData, refKey, relatedKeys, routeLink, topologyMembers, visibleLinks } from "./connectionsMapLayout";
 import type { Box } from "./connectionsMapLayout";
 import { ServerGlyph } from "./TopologyPresentation";
-
-/** Below this width of the map itself (not the window) the two base areas stack. */
-const NARROW_PX = 600;
 
 const KIND_WORD: Record<ConnKind, string> = {
   topology: "Topology",
@@ -100,13 +97,13 @@ function Tier({
   return (
     <section className={`cmap-tier${className ? ` ${className}` : ""}`} aria-labelledby={`cmap-${id}`}>
       <header className="cmap-tier-head">
-        <h3 id={`cmap-${id}`} className="cluster-row-label cmap-tier-title">{title}</h3>
-        <span className="cmap-count" aria-label={`${count} ${title.toLowerCase()}`}>{count}</span>
-        <button type="button" className="button small cmap-add" disabled={busy} onClick={() => onAdd(kind)}>
+        <h3 id={`cmap-${id}`} className="cluster-row-label cmap-tier-title" data-cobs="">{title}</h3>
+        <span className="cmap-count" data-cobs="" aria-label={`${count} ${title.toLowerCase()}`}>{count}</span>
+        <button type="button" className="button small cmap-add" data-cobs="" disabled={busy} onClick={() => onAdd(kind)}>
           <Icon name="plus" size={14} /> {addLabel}
         </button>
       </header>
-      {count === 0 ? <p className="cmap-hint">{empty}</p> : <ul className="cmap-cards">{children}</ul>}
+      {count === 0 ? <p className="cmap-hint" data-cobs="">{empty}</p> : <ul className="cmap-cards">{children}</ul>}
     </section>
   );
 }
@@ -138,7 +135,7 @@ export default function ConnectionsMap(props: ConnViewProps) {
   const selectedKey = selected ? refKey(selected) : null;
   const focus = hover ?? selectedKey;
   const related = useMemo(() => relatedKeys(graph, focus), [graph, focus]);
-  const drawn = useMemo(() => visibleLinks(graph, focus), [graph, focus]);
+  const drawn = useMemo(() => visibleLinks(graph, focus, narrow), [graph, focus, narrow]);
 
   // Read every box first, then draw: one pass, no layout thrash.
   const measure = useCallback(() => {
@@ -150,11 +147,17 @@ export default function ConnectionsMap(props: ConnViewProps) {
       const r = el.getBoundingClientRect();
       boxes.set(el.dataset.ckey || "", { left: r.left - origin.left, top: r.top - origin.top, width: r.width, height: r.height });
     });
+    // Everything a line must not cross: every card, heading, count, Add button, hint and the legend.
+    const obstacles = [...boxes.values()];
+    root.querySelectorAll<HTMLElement>("[data-cobs]").forEach((el) => {
+      const r = el.getBoundingClientRect();
+      obstacles.push({ left: r.left - origin.left, top: r.top - origin.top, width: r.width, height: r.height });
+    });
     const next: Line[] = [];
     for (const l of drawn) {
       const a = boxes.get(l.a);
       const b = boxes.get(l.b);
-      if (a && b) next.push({ id: l.id, d: linkPath(a, b), state: l.state, emphasized: l.emphasized });
+      if (a && b) next.push({ id: l.id, d: routeLink(a, b, obstacles), state: l.state, emphasized: l.emphasized });
     }
     setLines((prev) => (prev.length === next.length && prev.every((p, i) => p.id === next[i].id && p.d === next[i].d && p.state === next[i].state && p.emphasized === next[i].emphasized) ? prev : next));
     setNarrow(origin.width < NARROW_PX);
@@ -212,7 +215,9 @@ export default function ConnectionsMap(props: ConnViewProps) {
     const link: ConnSsh | undefined = sshById.get(s.ssh_connection_id);
     const dbName = db?.name ?? s.profile_id;
     const sshName = link?.name ?? null;
-    const metas = [`Database: ${dbName}`, sshName ? `SSH: ${sshName}` : "SSH: deleted"];
+    const title = `${dbName} · ${sshName ?? "SSH connection deleted"}`;
+    const metas: string[] = [];
+    if (db?.target) metas.push(db.target);
     if (s.unit) metas.push(`Unit: ${s.unit}`);
     const warn = s.state === "stale" ? "Address changed" : s.state === "missing" ? "SSH connection deleted" : null;
     const inUse = db !== undefined && db.id === activeProfileId;
@@ -220,7 +225,7 @@ export default function ConnectionsMap(props: ConnViewProps) {
       <Card
         key={`server:${s.profile_id}`}
         {...cardBase({ kind: "server", profile_id: s.profile_id })}
-        name={dbName}
+        name={title}
         metas={metas}
         label={`${KIND_WORD.server} ${dbName} with ${sshName ?? "a deleted SSH connection"}${warn ? `, ${warn.toLowerCase()}` : ""}${inUse ? ", in use" : ""}`}
       >
@@ -287,7 +292,7 @@ export default function ConnectionsMap(props: ConnViewProps) {
 
   return (
     <div className={`cmap${narrow ? " is-narrow" : ""}${focus ? " has-focus" : ""}`} role="region" aria-label="Connections map" ref={mapRef}>
-      <ul className="cmap-legend" aria-label="Legend">
+      <ul className="cmap-legend" aria-label="Legend" data-cobs="">
         {(["topology", "server", "database", "ssh"] as ConnKind[]).map((kind) => (
           <li key={kind} className="cmap-legend-item"><Glyph kind={kind} /> {KIND_WORD[kind]}</li>
         ))}

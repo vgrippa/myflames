@@ -159,26 +159,124 @@ export function relatedKeys(graph: MapGraph, focus: string | null): Set<string> 
 
 export type DrawnLink = MapLink & { emphasized: boolean };
 
+/** Below this width of the map itself (not the window) the two base areas stack and only the
+ * focused card's lines are drawn. */
+export const NARROW_PX = 600;
+
 /** The links to draw: all of them when there are at most LINK_ALL_MAX (those between the focused
- * card and its related cards emphasized), otherwise only the emphasized ones. */
-export function visibleLinks(graph: MapGraph, focus: string | null): DrawnLink[] {
+ * card and its related cards emphasized), otherwise only the emphasized ones. A narrow map
+ * (`narrow`) always draws only the emphasized ones (none without a focus). */
+export function visibleLinks(graph: MapGraph, focus: string | null, narrow = false): DrawnLink[] {
   const related = relatedKeys(graph, focus);
   const all = graph.links.map((l) => ({ ...l, emphasized: focus !== null && related.has(l.a) && related.has(l.b) }));
-  if (graph.links.length <= LINK_ALL_MAX) return all;
-  return all.filter((l) => l.emphasized);
+  if (narrow || graph.links.length > LINK_ALL_MAX) return all.filter((l) => l.emphasized);
+  return all;
 }
 
 export type Box = { left: number; top: number; width: number; height: number };
+export type Point = { x: number; y: number };
 
-/** A vertical curve from the bottom centre of the upper box to the top centre of the lower one;
- * the boxes are swapped when `from` is the lower one. */
-export function linkPath(from: Box, to: Box): string {
+/** How far a line runs in the gap under or over a card before it turns; every gap in the map is
+ * at least twice this wide. */
+export const LINK_STUB = 4;
+/** How far from a card's side a vertical lane runs. */
+const LANE_OFFSET = 6;
+
+const overlaps = (lo: number, hi: number, a: number, b: number) => lo < b && hi > a;
+
+/** True when the segment (axis-aligned) passes through the inside of the box (touching is fine). */
+function crosses(p: Point, q: Point, o: Box): boolean {
+  const x0 = Math.min(p.x, q.x);
+  const x1 = Math.max(p.x, q.x);
+  const y0 = Math.min(p.y, q.y);
+  const y1 = Math.max(p.y, q.y);
+  const right = o.left + o.width;
+  const bottom = o.top + o.height;
+  if (x0 === x1) return x0 > o.left && x0 < right && overlaps(y0, y1, o.top, bottom);
+  if (y0 === y1) return y0 > o.top && y0 < bottom && overlaps(x0, x1, o.left, right);
+  return overlaps(x0, x1, o.left, right) && overlaps(y0, y1, o.top, bottom);
+}
+
+const clear = (points: Point[], obstacles: Box[]) => {
+  for (let i = 1; i < points.length; i++) {
+    for (const o of obstacles) if (crosses(points[i - 1], points[i], o)) return false;
+  }
+  return true;
+};
+
+/** The corner points of an orthogonal route from the bottom centre of the upper box to the top
+ * centre of the lower one (the boxes are swapped when `from` is the lower one). It leaves and
+ * enters in the gaps next to the cards and runs its vertical part along a lane that no obstacle
+ * (any card, heading, count, button or hint, `obstacles`) crosses: straight when that is free,
+ * else the free lane nearest to both ends; the outer lane left or right of every obstacle is
+ * always free. */
+export function routePoints(from: Box, to: Box, obstacles: Box[] = []): Point[] {
   const [up, down] = from.top <= to.top ? [from, to] : [to, from];
   const x1 = up.left + up.width / 2;
   const y1 = up.top + up.height;
   const x2 = down.left + down.width / 2;
   const y2 = down.top;
-  const mid = y1 + Math.max(12, (y2 - y1) / 2);
-  const r = (n: number) => Math.round(n * 10) / 10;
-  return `M${r(x1)} ${r(y1)}C${r(x1)} ${r(mid)} ${r(x2)} ${r(y2 - (mid - y1))} ${r(x2)} ${r(y2)}`;
+  const start = { x: x1, y: y1 };
+  const end = { x: x2, y: y2 };
+  if (y2 - y1 < 2 * LINK_STUB) return x1 === x2 ? [start, end] : [start, { x: x1, y: (y1 + y2) / 2 }, { x: x2, y: (y1 + y2) / 2 }, end];
+  const ya = y1 + LINK_STUB;
+  const yb = y2 - LINK_STUB;
+  const lanes = new Set<number>([x1, x2]);
+  let minLeft = Math.min(up.left, down.left);
+  let maxRight = Math.max(up.left + up.width, down.left + down.width);
+  for (const o of obstacles) {
+    lanes.add(o.left - LANE_OFFSET);
+    lanes.add(o.left + o.width + LANE_OFFSET);
+    minLeft = Math.min(minLeft, o.left);
+    maxRight = Math.max(maxRight, o.left + o.width);
+  }
+  lanes.add(minLeft - LANE_OFFSET);
+  lanes.add(maxRight + LANE_OFFSET);
+  const ranked = [...lanes].sort((a, b) => (Math.abs(a - x1) + Math.abs(a - x2)) - (Math.abs(b - x1) + Math.abs(b - x2)) || Math.abs(a - x1) - Math.abs(b - x1) || a - b);
+  const route = (x: number): Point[] => (x === x1 && x === x2 ? [start, end] : [start, { x: x1, y: ya }, { x, y: ya }, { x, y: yb }, { x: x2, y: yb }, end]);
+  // Drop repeated points and the middle point of a straight run.
+  const simple = (pts: Point[]) => {
+    const out: Point[] = [];
+    for (const p of pts) {
+      const last = out[out.length - 1];
+      if (last && last.x === p.x && last.y === p.y) continue;
+      const prev = out[out.length - 2];
+      if (prev && last && ((prev.x === last.x && last.x === p.x) || (prev.y === last.y && last.y === p.y))) out.pop();
+      out.push(p);
+    }
+    return out;
+  };
+  for (const x of ranked) {
+    const pts = simple(route(x));
+    if (clear(pts, obstacles)) return pts;
+  }
+  return simple(route(minLeft - LANE_OFFSET));
+}
+
+const r1 = (n: number) => Math.round(n * 10) / 10;
+
+/** An SVG path through the corner points with rounded corners of at most `radius`. */
+export function roundedPath(points: Point[], radius = 5): string {
+  if (points.length === 0) return "";
+  let d = `M${r1(points[0].x)} ${r1(points[0].y)}`;
+  for (let i = 1; i < points.length; i++) {
+    const cur = points[i];
+    const prev = points[i - 1];
+    const next = points[i + 1];
+    if (!next) { d += `L${r1(cur.x)} ${r1(cur.y)}`; continue; }
+    const inLen = Math.abs(cur.x - prev.x) + Math.abs(cur.y - prev.y);
+    const outLen = Math.abs(next.x - cur.x) + Math.abs(next.y - cur.y);
+    const r = Math.min(radius, inLen / 2, outLen / 2);
+    const sgn = (n: number) => Math.sign(n);
+    const a = { x: cur.x - sgn(cur.x - prev.x) * r, y: cur.y - sgn(cur.y - prev.y) * r };
+    const b = { x: cur.x + sgn(next.x - cur.x) * r, y: cur.y + sgn(next.y - cur.y) * r };
+    d += `L${r1(a.x)} ${r1(a.y)}Q${r1(cur.x)} ${r1(cur.y)} ${r1(b.x)} ${r1(b.y)}`;
+  }
+  return d;
+}
+
+/** The line between two cards: bottom centre of the upper one to top centre of the lower one,
+ * routed around `obstacles` (see routePoints). */
+export function routeLink(from: Box, to: Box, obstacles: Box[] = []): string {
+  return roundedPath(routePoints(from, to, obstacles));
 }
