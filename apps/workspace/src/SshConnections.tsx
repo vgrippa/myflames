@@ -115,6 +115,9 @@ export function SshConnectionList(props: {
   }
 
   const empty = !loading && !error && connections.length === 0;
+  // Keep one tab stop in the list: the selected row, or the first row when nothing is selected.
+  const selectedIndex = selectedId ? connections.findIndex((c) => c.id === selectedId) : -1;
+  const focusIndex = selectedIndex >= 0 ? selectedIndex : 0;
   return (
     <nav className="ssh-connections" aria-label="SSH connections">
       <div className="ssh-connections-head">
@@ -125,7 +128,7 @@ export function SshConnectionList(props: {
       {empty && <p className="ssh-connections-empty">None saved yet.</p>}
       {!loading && !error && connections.length > 0 && (
         <ul className="ssh-connection-rows" data-rows>
-          {connections.map((c) => {
+          {connections.map((c, index) => {
             const selected = c.id === selectedId;
             return (
               <li key={c.id}>
@@ -134,7 +137,7 @@ export function SshConnectionList(props: {
                     type="button"
                     className="ssh-connection-main"
                     data-row-key={c.id}
-                    tabIndex={selected ? 0 : -1}
+                    tabIndex={index === focusIndex ? 0 : -1}
                     aria-current={selected ? "page" : undefined}
                     onClick={() => onSelect(c.id)}
                     onContextMenu={(e) => {

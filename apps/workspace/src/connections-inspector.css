@@ -1,0 +1,200 @@
+/* Connections area: inspector and Link SSH connection sheet
+   (ConnectionsInspector.tsx, ServerLinkSheet.tsx). Design tokens only. */
+
+.connections-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  max-width: 560px;
+  min-width: 0;
+}
+
+.conn-inspector-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.conn-inspector-eyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.conn-inspector-kind {
+  font-size: var(--section-size);
+  line-height: var(--section-leading);
+  font-weight: var(--section-weight);
+  color: var(--section-ink);
+}
+
+.conn-inspector-name {
+  margin: 0;
+  font-size: var(--text-lg);
+  line-height: var(--leading-lg);
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.conn-inspector-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.conn-inspector-warning > svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.conn-inspector-warning.is-missing {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.connections-inspector .inspector-block {
+  min-width: 0;
+}
+
+.connections-inspector .inspector-block + .inspector-block {
+  margin-top: 0;
+}
+
+.conn-inspector-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-code-sm);
+  line-height: var(--leading-code-sm);
+  overflow-wrap: anywhere;
+}
+
+.conn-inspector-muted {
+  color: var(--ink-muted);
+}
+
+.conn-inspector-none {
+  margin: 0;
+}
+
+.connections-inspector .conn-inspector-rel-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.conn-inspector-rel-button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background var(--motion-hover), border-color var(--motion-hover);
+}
+
+.conn-inspector-rel-button:hover {
+  background: var(--surface-hover);
+  border-color: var(--control-line-hover);
+}
+
+.conn-inspector-rel-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.conn-inspector-rel-icon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--ink-muted);
+}
+
+.conn-inspector-rel-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.conn-inspector-rel-title {
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.conn-inspector-rel-detail {
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.conn-inspector-rel-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.conn-inspector-rel-chevron {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--ink-muted);
+}
+
+.conn-inspector-actions {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line);
+}
+
+/* Link SSH connection sheet (ServerLinkSheet.tsx). */
+.server-link-sheet {
+  width: min(520px, calc(100vw - 32px));
+}
+
+.server-link-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.server-link-fields .field {
+  margin: 0;
+}
+
+.server-link-fields .server-link-replace-note {
+  margin: var(--space-1) 0 0;
+  color: var(--warn-text);
+}
+
+.server-link-fields .server-link-error {
+  margin: 0;
+}

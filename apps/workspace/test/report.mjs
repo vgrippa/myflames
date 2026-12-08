@@ -47,18 +47,24 @@ if (process.argv.includes("--unit")) {
   new Function("module", viewsCode)(viewModule);
   const { ALL_SERVER_VIEWS } = viewModule.exports;
   const taskCode = (await transform(tasks, { loader: "ts" })).code;
-  for (const diagram of documents) {
-    const scope = { latestConnection: { current: {} }, connectionKey: () => "current", lastViewRead: () => null,
-      readRunning: () => false, ALL_SERVER_VIEWS, READ_LABELS: {}, healthInterval: 5, memoryInterval: 5, waitsInterval: 10,
-      ioInterval: 10, schema: "", order: "total", topStatements: { table: null },
-      topRead: () => ({ params: "top", body: () => ({}) }), sessionsScope: "active", minSeconds: 0,
-      locks: null, tables: null, indexesSchemas: [], tablesSchemas: [], ERROR_LOG_READ: "error-log",
-      errorLogBody: () => ({}), diagram, diagramDatabase: "selected", refreshDiagramDatabase: database,
-      WINDOWED: ["health", "memory", "waits", "io"] };
-    const actual = new Function("scope", `with (scope) { ${taskCode}; return refreshTasks(); }`)(scope);
-    assert.equal(actual.length, ALL_SERVER_VIEWS.length + 3 + (database(diagram, "selected", "current") ? 1 : 0));
-    assert.deepEqual(actual.slice(0, 5).map(t => t.view), ["health", "memory", "waits", "io", "innodb"],
-      "four sampling views precede the first non-sampling read");
+  for (const villagesql of [false, true]) {
+    for (const diagram of documents) {
+      const scope = { latestConnection: { current: {} },
+        latestPlaceConnections: { current: { cluster: {}, replication: {} } },
+        villagesql, connectionKey: () => "current", lastViewRead: () => null,
+        readRunning: () => false, ALL_SERVER_VIEWS, READ_LABELS: {}, healthInterval: 5, memoryInterval: 5, waitsInterval: 10,
+        ioInterval: 10, schema: "", order: "total", topStatements: { table: null },
+        topRead: () => ({ params: "top", body: () => ({}) }), sessionsScope: "active", minSeconds: 0,
+        locks: null, tables: null, indexesSchemas: [], tablesSchemas: [], ERROR_LOG_READ: "error-log",
+        errorLogBody: () => ({}), diagram, diagramDatabase: "selected", refreshDiagramDatabase: database,
+        WINDOWED: ["health", "memory", "waits", "io"] };
+      const actual = new Function("scope", `with (scope) { ${taskCode}; return refreshTasks(); }`)(scope);
+      // Service reads over SSH only on open, Refresh or Check, never in Refresh all.
+      assert.equal(actual.some(t => t.view === "service"), false, "Service is excluded from Refresh all");
+      assert.equal(actual.length, ALL_SERVER_VIEWS.length - 1 - (villagesql ? 0 : 1) + 3 + (database(diagram, "selected", "current") ? 1 : 0));
+      assert.deepEqual(actual.slice(0, 5).map(t => t.view), ["health", "memory", "waits", "io", "innodb"],
+        "four sampling views precede the first non-sampling read");
+    }
   }
   assert.doesNotMatch(source, /badges\.(replication|report|tuning)/);
   assert.doesNotMatch(source, /click Load or Refresh|Top statements, Sessions|Kill in Sessions/);
@@ -159,7 +165,7 @@ if (process.argv.includes("--unit")) {
       // no UI timer, but provides the merged action-feedback dependencies.
       stopArmedAt: { current: 0 }, setStopArmed() {}, STOP_ARM_MS: 600, window: { setTimeout() {} },
       connectionKey: c => c.key, connectionLabel: c => c.key, refreshSeq: { current: 0 },
-      refreshTasks: () => [{ view: "report", label: "Full analysis", params: "report", request() {}, accept() {} }],
+      refreshTasks: () => [{ connection: refreshScope.latestConnection.current, view: "report", label: "Full analysis", params: "report", request() {}, accept() {} }],
       setRefresh: value => { refresh = typeof value === "function" ? value(refresh) : value; },
       analysisStarted: null, readRunning: () => false, nextGeneration: () => ++generation, latestGeneration: () => generation,
       sharedRead: () => new Promise(resolve => globalPending.push(resolve)), reportOfRef: { current: () => null }, REFRESH_CONCURRENCY: 3,

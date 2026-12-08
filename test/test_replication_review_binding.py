@@ -506,7 +506,9 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
         report, body = self.reviewed(original, codes=[1062, 1032])
         plan = rp.plan_skip(report, body['channel'])
         worker = plan['identity']['worker_error']
-        self.assertEqual(worker, dict((key, plan['error'][key]) for key in ('errno', 'message', 'timestamp', 'table')))
+        self.assertEqual(worker, {
+            'errno': plan['error']['errno'], 'message': plan['error']['message'],
+            'timestamp': report['channels'][0]['worker']['error']['timestamp'], 'table': plan['error']['table']})
         self.assertEqual(rp.check_expect(plan['identity']), plan['identity'])
         for field in (None, 'errno', 'message', 'timestamp', 'table'):
             with self.subTest(missing=field):

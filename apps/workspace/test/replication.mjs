@@ -561,8 +561,8 @@ try {
   await page.waitForFunction(() => /archive\.test/.test(document.querySelector(".window-toolbar .picker-target")?.textContent || ""));
   await page.waitForSelector(`${view} .ops-note`, { visible: true });
   const unsavedNote = (await text(`${view} .ops-note`)).trim();
-  assert.match(unsavedNote, /which is not in a connection group\. Switch back to .* to check or stop it\./,
-    "unsaved out-of-scope loop shows 'not in a connection group' note");
+  assert.match(unsavedNote, /which is not in a topology\. Switch back to .* to check or stop it\./,
+    "unsaved out-of-scope loop shows 'not in a topology' note");
   assert.doesNotMatch(unsavedNote, /no longer/, "unsaved connection never says 'no longer'");
   assert.equal(await page.$$eval(`${view} .ops-note button, ${view} .ops-note a`, (els) => els.length), 0,
     "unsaved out-of-scope note has no buttons or links");
@@ -1140,10 +1140,10 @@ try {
   await h.refresh();
   await waitRow("");
   await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
-    .some((e) => e.getClientRects().length > 0 && /The server cut this text at 1,024 bytes\./.test(e.querySelector(".replication-failure-block .hint")?.textContent || "")));
-  assert.equal((await liveInspectorState()).hint, "The server cut this text at 1,024 bytes.");
+    .some((e) => e.getClientRects().length > 0 && /The server may have cut the end of this text\./.test(e.querySelector(".replication-failure-block .hint")?.textContent || "")));
+  assert.equal((await liveInspectorState()).hint, "The server may have cut the end of this text.");
   await openSheet("Skip this transaction");
-  assert.equal(await text(`${sheet} .replication-failure-block .hint`), "The server cut this text at 1,024 bytes.");
+  assert.equal(await text(`${sheet} .replication-failure-block .hint`), "The server may have cut the end of this text.");
   declines = calls(DECLINED).length;
   await page.keyboard.press("Escape");
   await closedSheet();

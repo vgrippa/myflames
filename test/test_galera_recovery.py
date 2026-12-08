@@ -1938,7 +1938,7 @@ class BootstrapGuardTests(unittest.TestCase):
                                                      member("galera-2", MEMBERS[1], "profile-galera-2"),
                                                      member("galera-3", MEMBERS[2])])
         self.assertEqual(result["refuse"], [])
-        self.assertEqual(result["warn"], ["galera-3 was not compared: no saved connection in this group."])
+        self.assertEqual(result["warn"], ["galera-3 was not compared: no saved connection in this topology."])
 
     def test_member_with_a_profile_but_no_row_and_unread_member_warn_once(self):
         result = self.guard([peer("galera-3", outcome="failed", profile="p3", message="Timed out")],

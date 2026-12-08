@@ -458,7 +458,7 @@ class GroupActionTests(unittest.TestCase):
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
                 self.assertEqual(action['why_not'], "prod-db-2 and prod-db-3 both use this member's address.")
                 self.assertEqual(action['fix'],
-                                 'Keep one saved connection for this member in the group, or correct their addresses.')
+                                 'Keep one saved connection for this member in the topology, or correct their addresses.')
                 self.assertIsNone(cluster._member_profile(report, next(m for m in report['members']
                                                     if m['key'] == self.member_key), checks))
                 with self.assertRaisesRegex(ValueError, "both use this member's address"):
@@ -503,7 +503,7 @@ class GroupActionTests(unittest.TestCase):
                 action = next(a for a in cluster.available_actions(report, member['key'], checks)
                               if a['id'] == 'stop_member')
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
-                self.assertEqual(action['why_not'], 'No saved connection in this group is confirmed as mf-ic-2 yet.')
+                self.assertEqual(action['why_not'], 'No saved connection in this topology is confirmed as mf-ic-2 yet.')
                 self.assertEqual(action['fix'], 'Open the one that reaches mf-ic-2 (cluster-ic-2 or cluster-ic-3) '
                                  'on its own and view Cluster once to confirm it.')
                 with self.assertRaises(cluster.ActionUnavailable) as caught:
@@ -526,7 +526,7 @@ class GroupActionTests(unittest.TestCase):
                 action = next(a for a in cluster.available_actions(report, self.member_key, checks)
                               if a['id'] == 'stop_member')
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
-                self.assertEqual(action['why_not'], 'No saved connection in this group is confirmed as db-2 yet.')
+                self.assertEqual(action['why_not'], 'No saved connection in this topology is confirmed as db-2 yet.')
                 self.assertEqual(action['fix'], 'Open the one that reaches db-2 (prof-db-2) on its own '
                                  'and view Cluster once to confirm it.')
 
@@ -559,7 +559,7 @@ class GroupActionTests(unittest.TestCase):
                 action = next(a for a in cluster.available_actions(report, self.member_key, checks)
                               if a['id'] == 'stop_member')
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
-                self.assertEqual(action['why_not'], 'Add a saved connection for db-2 to this group.')
+                self.assertEqual(action['why_not'], 'Add a saved connection for db-2 to this topology.')
                 self.assertEqual(action['fix'], action['why_not'])
 
     def test_duplicate_uuid_first_in_store_order_never_selects_a_route_or_plans(self):
@@ -568,7 +568,7 @@ class GroupActionTests(unittest.TestCase):
         profiles = [duplicate, self.target, self.active]
         reason = 'prod-db-2 and prod-db-3 both reach this member.'
         fix = ('A MySQL Router or ProxySQL connection reaches whichever server is primary. '
-               'Connect to prod-db-2 to act on this member, or keep only one of them in the group.')
+               'Connect to prod-db-2 to act on this member, or keep only one of them in the topology.')
         report = cluster.read_status(self.clients['db-1'])
         checks = dict(group_profiles=profiles, current_profile=self.active, group_name='G')
         member = next(m for m in report['members'] if m['key'] == self.member_key)
@@ -607,7 +607,7 @@ class GroupActionTests(unittest.TestCase):
                 self.assertEqual(action['why_not'], '%s %s reach this member.' % (names, quantifier))
                 self.assertEqual(action['fix'], 'A MySQL Router or ProxySQL connection reaches whichever server '
                                  'is primary. Connect to cluster-ic-1 to act on this member, or keep only one '
-                                 'of them in the group.')
+                                 'of them in the topology.')
                 with self.assertRaises(cluster.ActionUnavailable) as caught:
                     cluster.plan_action(report, 'stop_member', self.member_key, checks)
                 self.assertEqual(str(caught.exception), action['why_not'] + ' ' + action['fix'])
@@ -622,7 +622,7 @@ class GroupActionTests(unittest.TestCase):
             result = self.apply(plan)
         self.assertEqual((result['status'], result['sent']), ('refused', []))
         self.assertIn('prod-db-2 and prod-db-3 both reach this member.', result['message'])
-        self.assertIn('Connect to prod-db-2 to act on this member, or keep only one of them in the group.',
+        self.assertIn('Connect to prod-db-2 to act on this member, or keep only one of them in the topology.',
                       result['message'])
         lookup.assert_not_called()
         self.assertEqual(self.opened, [])
@@ -648,7 +648,7 @@ class GroupActionTests(unittest.TestCase):
         action = next(a for a in cluster.available_actions(report, member['key'], checks)
                       if a['id'] == 'desync_node')
         self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
-        self.assertEqual(action['why_not'], 'Add a saved connection for %s to this group.' % member['name'])
+        self.assertEqual(action['why_not'], 'Add a saved connection for %s to this topology.' % member['name'])
         self.assertEqual(action['fix'], action['why_not'])
 
     def test_catalog_cannot_use_another_group_or_an_unsaved_password(self):

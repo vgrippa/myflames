@@ -30,7 +30,14 @@ _SUDO = ('sudo', '-n', '--')
 _CLEANUP_SECONDS = 2.0
 
 
-def _command(argv):
+# These properties are also the complete read protocol. No caller can add a
+# shell fragment, another systemctl verb, or a sudo execution in read mode.
+SERVICE_PROPERTIES = ('Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,'
+                      'FragmentPath,NRestarts,TimeoutStopUSec,TimeoutStartUSec')
+SERVICE_CANDIDATES = ('mysqld.service', 'mysql.service', 'mariadb.service')
+
+
+def _command(argv, read_only=False):
     # Copy before validation: a caller mutating its list cannot change what
     # was validated while SSH options or credentials are being prepared.
     if not isinstance(argv, (list, tuple)) or not argv:
@@ -39,6 +46,28 @@ def _command(argv):
     if any(not isinstance(arg, str) or RUNNABLE.fullmatch(arg) is None for arg in args):
         raise ValueError('Command arguments must use only letters, digits, _ . / = : , @ + or - '
                          '(1 to 4096 characters), and must not start with =.')
+    if type(read_only) is not bool:
+        raise ValueError('The host read flag must be a boolean.')
+    if read_only:
+        from .workspace_store import remote_unit
+        if args[:3] == ('systemctl', 'show', '--property=' + SERVICE_PROPERTIES):
+            tail = args[3:]
+            if tail and tail[0] == '--timestamp=unix':
+                tail = tail[1:]
+            if not tail or tail[0] != '--' or not tail[1:]:
+                raise ValueError('Expected fixed service status arguments.')
+            units = tail[1:]
+            for unit in units:
+                remote_unit(unit)
+            if len(units) != 1 and units != SERVICE_CANDIDATES:
+                raise ValueError('Expected one saved service unit or the fixed candidates.')
+        elif args == ('sudo', '-n', '-l', '-l'):
+            pass
+        elif len(args) == 8 and args == ('sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', args[7]):
+            remote_unit(args[7])
+        else:
+            raise ValueError('Only service status and sudo permission reads are allowed.')
+        return ' '.join(args)
     at = 0
     if args[0] == 'sudo':
         if args[:3] != _SUDO or len(args) < 4:
@@ -62,7 +91,7 @@ def _safe_output(data, secret, incomplete=False):
 
 
 def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
-        host_key_alias=None, on_spawn=None):
+        host_key_alias=None, on_spawn=None, read_only=False, before_login=None):
     """Run once and return exit_code, output, truncated, outcome and reason.
 
     ``ssh_record`` comes from ssh_connections.get and includes its private
@@ -78,7 +107,7 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
     is capped at the same budget in characters (each control character
     expands to its six-character escape), so the result never exceeds it.
     """
-    command = _command(argv)  # Before even a local ssh -G configuration read.
+    command = _command(argv, read_only=read_only)  # Before even a local ssh -G configuration read.
     if (type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0):
         raise ValueError('The SSH command timeout must be a finite positive number of seconds.')
     if type(cap) is not int or cap < 0:
@@ -87,6 +116,8 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
         raise ValueError('The cancellation flag must provide is_set().')
     if on_spawn is not None and not callable(on_spawn):
         raise ValueError('The spawn callback must be callable.')
+    if before_login is not None and not callable(before_login):
+        raise ValueError('The login guard must be callable.')
     if not isinstance(ssh_record, dict):
         raise ValueError('Expected a saved SSH connection.')
     record = dict(ssh_record)
@@ -145,6 +176,8 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
         if cancel is not None and cancel.is_set():
             result['reason'] = 'Cancelled before SSH started; nothing was run.'
             return result
+        if before_login is not None:
+            before_login()
         deadline = time.monotonic() + timeout_s
         try:
             process = subprocess.Popen(ssh_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

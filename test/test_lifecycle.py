@@ -2233,7 +2233,7 @@ class LifecycleTests(unittest.TestCase):
     def _shell_consent_refused_before_reviewed_tool(self, operation, before_pending=False):
         from myflames.connection_groups import ProfileReadError
 
-        message = 'The connection group changed after the review; nothing was sent. Review the change again.'
+        message = 'The topology changed after the review; nothing was sent. Review the change again.'
         if operation == 'restore':
             self.make_dump(shell=True)
             conn = self.target()
@@ -2388,7 +2388,7 @@ class LifecycleTests(unittest.TestCase):
         """P4: production transport propagates the guard before resolving/spawning a client."""
         from myflames.connection_groups import ProfileReadError
 
-        error = ProfileReadError('The connection group changed after the review; nothing was sent.')
+        error = ProfileReadError('The topology changed after the review; nothing was sent.')
         conn = lc.LifecycleConnection(host='127.0.0.1', user='u', password='x', binary=str(self.bin / 'mysql'))
         conn._login_guard = mock.Mock(side_effect=error)
         conn._group_login_started = False
@@ -2410,7 +2410,7 @@ class LifecycleTests(unittest.TestCase):
         tools, target = self.native_tools(), self.target()
         plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
         audit = self.audit()
-        message = 'The connection group changed after the review; nothing was sent. Review the change again.'
+        message = 'The topology changed after the review; nothing was sent. Review the change again.'
 
         def guard():
             raise ProfileReadError(message)
@@ -3973,7 +3973,7 @@ class LifecycleTests(unittest.TestCase):
                         if not sent.wait(5):
                             raise AssertionError('Clone tool did not finish before the monitor login.')
                         refused.set()
-                        raise ProfileReadError('The connection group changed after the review; nothing was sent. '
+                        raise ProfileReadError('The topology changed after the review; nothing was sent. '
                                                'Review the change again.')
                     later_reads.append(True)
                     return original_progress(conn)
@@ -4003,7 +4003,7 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual((result['state'], result['result']['status']), ('failed', 'unknown'))
                 self.assertEqual(owner['message'], result['error'])
                 for message in (owner['message'], result['error']):
-                    self.assertIn('connection group changed after the review', message)
+                    self.assertIn('topology changed after the review', message)
                     self.assertNotIn('nothing was sent', message.lower())
                     self.assertIn(job.partial_state, message)
                     if mode == 'clone_error':

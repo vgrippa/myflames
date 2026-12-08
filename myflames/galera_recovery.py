@@ -1558,7 +1558,7 @@ def bootstrap_guard(local, peers, component_members):
                      or _fixed_uuid(node) in seen_nodes):
             continue
         if not isinstance(profile, str) or not profile:
-            warn.append("%s was not compared: no saved connection in this group." % name)
+            warn.append("%s was not compared: no saved connection in this topology." % name)
         elif profile not in seen_profiles:
             warn.append("%s was not compared: its saved connection was not read." % name)
         else:

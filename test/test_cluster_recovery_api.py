@@ -26,7 +26,7 @@ import unittest
 from unittest import mock
 
 from myflames import cluster, cluster_recovery, connector, dbops, galera_host, galera_peers, galera_recovery
-from myflames import read_cancel, sftp, ssh_connections, ui
+from myflames import read_cancel, remote_service, sftp, ssh_connections, ui
 from test_chart_data import validate
 from test_connection_groups import GroupCase
 from test_cluster_peers_api import ClusterPeerClients
@@ -1096,7 +1096,7 @@ class ClusterRecoveryAPITests(GroupCase):
         with self.transport(), mock.patch.object(ssh_connections, 'session_spec',
                 side_effect=prepare_then_revoke) as prepared, mock.patch.object(sftp, 'SftpSession') as login:
             with self.assertRaisesRegex(ValueError,
-                    '^This saved connection is outside the current connection group[.]$'):
+                    '^This saved connection is outside the current topology[.]$'):
                 self.collect()
         prepared.assert_called_once()
         login.assert_not_called()
@@ -1132,7 +1132,7 @@ class ClusterRecoveryAPITests(GroupCase):
             with mock.patch.object(cluster_recovery, '_transport_trust', side_effect=prepare_then_revoke), \
                     self.host_run() as login:
                 with self.assertRaisesRegex(ValueError,
-                        '^This saved connection is outside the current connection group[.]$'):
+                        '^This saved connection is outside the current topology[.]$'):
                     self.run_review(report, self.names[0], review)
                 login.assert_not_called()
         self.assertEqual(revoked, [True])
@@ -3276,6 +3276,56 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertFalse(any(row['id'] == 'recover' and row['runnable']
                              for row in self.command_rows(report, victim)))
         self.assertNotIn('/' + 'a' * 5000, json.dumps(report))
+
+    def test_collect_and_install_save_succeed_without_touching_stale_remote_link(self):
+        victim = self.names[1]
+        ssh = self.link(victim, sudo=True)
+        access = self.store.remote_access_get(victim)
+        access = self.store.remote_access_save(
+            victim, {'ssh_connection_id': ssh['id'], 'unit': 'mariadb.service'},
+            expect_revision=access['revision'])
+        # Edit the peer's endpoint so its shared remote_access link becomes stale.
+        edited_host = victim + '-moved.example'
+        self.answers[edited_host] = copy.deepcopy(self.answers[victim + '.example'])
+        profile = self.store.get('profile', victim)
+        self.store.save('profile', dict(profile, host=edited_host), victim,
+                        password='test-password', remember=True)
+        self.assertIsNone(self.store.remote_access_effective(victim))
+        self.assertEqual(remote_service.base_report(self.store, victim)['state'], 'invalid_link')
+        # First Collect: healthy edited node reads SQL (not invalid_identity),
+        # saves Galera node without SSH, and leaves stale remote_access untouched.
+        with self.transport():
+            first = self.collect()
+        row = next(item for item in first['nodes'] if item['node'] == victim)
+        self.assertEqual(row['sql'], 'read')
+        self.assertIsNone(row['ssh_connection_id'])
+        self.assertEqual(row['ssh'], 'none')
+        self.assertIs(row['sudo'], False)
+        saved = self.store.galera_node_effective(victim)
+        self.assertIsNotNone(saved)
+        self.assertIsNone(saved['ssh_connection_id'])
+        self.assertIs(saved['sudo'], False)
+        self.assertEqual(self.store.remote_access_get(victim), access)
+        self.assertIsNone(self.store.remote_access_effective(victim))
+        self.assertEqual(remote_service.base_report(self.store, victim)['state'], 'invalid_link')
+        # Second Collect copies ssh_connection_id=None from the effective node
+        # and still leaves the stale remote_access row untouched.
+        with self.transport():
+            second = self.collect(first['session'])
+        row2 = next(item for item in second['nodes'] if item['node'] == victim)
+        self.assertEqual(row2['sql'], 'read')
+        self.assertIsNone(row2['ssh_connection_id'])
+        self.assertEqual(self.store.remote_access_get(victim), access)
+        self.assertIsNone(self.store.remote_access_effective(victim))
+        self.assertEqual(remote_service.base_report(self.store, victim)['state'], 'invalid_link')
+        # Saving installation facts manually also succeeds without touching the stale link.
+        updated = self.evidence(second, victim, 'install',
+                                facts=recovery_fixtures.installation(os_user='otheruser'))
+        row3 = next(item for item in updated['nodes'] if item['node'] == victim)
+        self.assertEqual(row3['install']['os_user'], 'otheruser')
+        self.assertIsNone(self.store.galera_node_effective(victim)['ssh_connection_id'])
+        self.assertEqual(self.store.remote_access_get(victim), access)
+        self.assertEqual(remote_service.base_report(self.store, victim)['state'], 'invalid_link')
 
 
 class OverrideCheckContractTest(unittest.TestCase):

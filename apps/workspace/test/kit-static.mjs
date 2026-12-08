@@ -79,11 +79,16 @@ try {
     loader: { '.css': 'empty' }, external: ['react', 'react-dom'], jsx: 'automatic' });
   const appOutput = path.join(directory, 'home.cjs');
   await writeFile(appOutput, appBundle.outputFiles[0].text);
+  // The Connections pane opens on its Map; the static markup below is the List view.
+  globalThis.localStorage.setItem('myflames.connections.view', 'list');
   const home = require(appOutput);
   const connectionFields = { name: 'Local MySQL', host: '127.0.0.1', port: 3306, user: '', database: '', ssl_mode: 'PREFERRED', ssl_ca: '', read_only: false };
   const connectionProps = { profiles: [], active: { id: '', fields: connectionFields, password: '' }, secretStore: null, busy: false,
     refresh: async () => [], onUse() {}, onActiveDeleted() {} };
   const renderConnections = props => renderToStaticMarkup(React.createElement(home.Connections, { ...connectionProps, ...props }));
+  // The List lives in a lazily loaded chunk: the first render starts the load, the second draws it.
+  renderConnections({});
+  await new Promise(resolve => setTimeout(resolve, 100));
   const local = renderConnections({});
   assert.match(local, /id="connections-table" tabindex="-1"/);
   assert.match(local, /aria-label="Select Local MySQL"|Select Local MySQL/);

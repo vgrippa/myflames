@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
-import { connectionAction, connectionRow } from './connection-helpers.mjs';
+import { connectionAction, connectionRow, listView } from './connection-helpers.mjs';
 import { openConnectionPicker } from './chrome-helpers.mjs';
 import { open } from './perf-harness.mjs';
 
@@ -48,6 +48,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: 'shell', args: (process.env.MYFLAMES_BROWSER_ARGS || '').split(' ').filter(Boolean) });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.setRequestInterception(true);
@@ -425,7 +426,7 @@ try {
   state.failAssets = /\/readiness-[^/]+\.js$/;
   await page.setCacheEnabled(false);
   await page.reload({ waitUntil: 'networkidle0' });
-  await page.locator('.connections .view-toolbar button ::-p-text(Add connection)').click();
+  await page.locator('.connections .connections-table-toolbar button ::-p-text(Add connection)').click();
   await page.waitForSelector('#connection-form-title');
   const name = await page.evaluateHandle(() => [...document.querySelectorAll('.connection-panel label.field')]
     .find(label => label.firstChild?.textContent?.trim() === 'Connection name').querySelector('input'));
@@ -489,7 +490,7 @@ const retry = await open('/api/unused-connection-chunk', 'connections-retry-pass
 });
 try {
   const { page } = retry;
-  await page.locator('.connections .view-toolbar button ::-p-text(Add connection)').click();
+  await page.locator('.connections .connections-table-toolbar button ::-p-text(Add connection)').click();
   await page.waitForSelector('#connection-form-title');
   const name = await page.evaluateHandle(() => [...document.querySelectorAll('.connection-panel label.field')]
     .find(label => label.firstChild?.textContent?.trim() === 'Connection name').querySelector('input'));

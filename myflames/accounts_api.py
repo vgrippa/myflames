@@ -313,7 +313,7 @@ def _build(conn, request, secrets, connection, profile, change_set_id=None, safe
 
 
 def _group_login_guard(store, connection, identity=None):
-    """Per-login consent for a Group connection, re-read from the store.
+    """Per-login consent for a topology, re-read from the store.
 
     The member and the request's active profile must still be current members
     of the group at every login, not just when the request was validated.
@@ -334,12 +334,12 @@ def _group_login_guard(store, connection, identity=None):
         _profiles, current = connection_groups.request_profiles(store, connection, strict=True)
         if current is None:
             raise connection_groups.ProfileReadError(
-                'This saved connection is outside the current connection group.')
+                'This saved connection is outside the current topology.')
         now = dbops.connection_safety(current, connection, store=store)
         current_identity = dbops.connection_identity(connection, now)
         if dbops.identity_group(current_identity) != consent:
             raise connection_groups.ProfileReadError(
-                'The connection group changed after the review; nothing was sent. Review the change again.')
+                'The topology changed after the review; nothing was sent. Review the change again.')
         if identity is not None and current_identity != identity:
             raise connection_groups.ProfileReadError(
                 "The connection's write policy changed after the review; nothing was sent. "
@@ -467,7 +467,7 @@ def _apply(payload, workspace, with_saved_password, request_profile):
         _profiles, current = connection_groups.request_profiles(store, connection)
         if current is None:
             raise connection_groups.ProfileReadError(
-                'This saved connection is outside the current connection group; nothing was sent.')
+                'This saved connection is outside the current topology; nothing was sent.')
         now = dbops.connection_safety(current, connection, store=store)
         if dbops.connection_identity(connection, now) != identity:
             raise connection_groups.ProfileReadError(
@@ -495,7 +495,7 @@ def _apply(payload, workspace, with_saved_password, request_profile):
     # Claim atomically before opening a connection: overlapping requests can
     # never send the same reviewed change twice. Policy refusals remain retryable.
     if dbops.identity_group(entry['identity']) != dbops.identity_group(identity):
-        return changed('The connection group changed after the review; nothing was sent. Review the change again.')
+        return changed('The topology changed after the review; nothing was sent. Review the change again.')
     entry = _recall(plan_id, identity, workspace, consume=True)
     try:
         current_consent()

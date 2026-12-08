@@ -126,6 +126,7 @@ it shows them.
 """
 import collections
 import contextlib
+import functools
 import hashlib
 import hmac
 import json
@@ -255,15 +256,21 @@ _WORKER_FAILURE = re.compile(
     r"Worker ([0-9]+) failed executing transaction '([^']+)'"
     r"(?: at (?:source|master) log ([^\s,]+), end_log_pos ([0-9]+))?"
     r"(?=; |\. See error log|\Z)")
-_ROW_TABLE_HEAD = re.compile(r"Could not execute \S+ event on table ([^\s;,]+);(?: |\Z)")
+_ROW_TABLE_HEAD = re.compile(r"Could not execute \S+ event on table ")
+_ROW_TABLE_END = re.compile(r";(?= |\Z)")
 _ROW_EVENT_TAIL = re.compile(r"; the event's (?:source|master) log ([^\s,]+), end_log_pos ([0-9]+)\Z")
 _QUERY_DB_MARKER = "' on query. Default database: '"
 _QUERY_SQL_MARKER = "'. Query: '"
 _ERROR_PARTS_MAX_CHARS = 4096
 _MAX_SERVER_ERRMSG_BYTES = 1023
+# MySQL byte-cuts at 1,024 bytes (sql/rpl_reporting.cc:174,
+# sql/rpl_reporting.h:42). Performance Schema keeps the well-formed prefix
+# (sql-common/sql_string.cc:860), which can be only 1,020 UTF-8 bytes.
+# Reaching this threshold warns of a possible cut, not a proven truncation.
+_POSSIBLY_CUT_ERRMSG_BYTES = 1020
 _QUERY_ERROR = re.compile(r"Error '(.*?)' on query\. Default database: '(.*?)'\. Query: '(.*)\Z", re.S)
 _ROW_ERROR = re.compile(
-    r"Could not execute \S+ event on table [^\s;,]+;(?: |\Z)(.*?)"
+    r"(.*?)"
     r"(?:, Error_code:|; the event's (?:source|master) log |\Z)", re.S)
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _MYSQL_GTID = re.compile(r"\A(%s)(?::([A-Za-z_][A-Za-z0-9_]{0,31}))?:([0-9]+)\Z" % _UUID)
@@ -307,16 +314,44 @@ def _ts(value):
     return None if text is None or text.startswith("0000-00-00") else text
 
 
+def _error_time(value):
+    """One display format for status and worker error times."""
+    text = _text(value)
+    if text is None:
+        return None
+    short = re.fullmatch(r"([0-9]{2})([0-9]{2})([0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2})", text)
+    if short:
+        return "20%s-%s-%s %s" % short.groups()
+    full = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]+)?", text)
+    return full.group(1) if full else text
+
+
+def _compare_log_files(left, right):
+    """Compare a shared log stem's numeric extensions, otherwise the text."""
+    left_stem, left_dot, left_ext = left.rpartition(".")
+    right_stem, right_dot, right_ext = right.rpartition(".")
+    if (left_dot and right_dot and left_stem == right_stem
+            and re.fullmatch(r"[0-9]+", left_ext) and re.fullmatch(r"[0-9]+", right_ext)):
+        left, right = int(left_ext), int(right_ext)
+    return (left > right) - (left < right)
+
+
+_log_file_order = functools.cmp_to_key(_compare_log_files)
+
+
 def _seconds(microseconds):
     number = _float(microseconds)
     return None if number is None else round(number / _MICRO, 3)
 
 
+_QTEXT_FORBIDDEN = re.compile(r"[\x00-\x1f\x7f\\]")
+
+
 def _qtext(value):
-    """Server-originated text (channel names, GTIDs) inside '...': quotes
-    doubled, backslashes doubled (both readings of NO_BACKSLASH_ESCAPES)."""
+    """Server-originated text (channel names, relay files, GTIDs) inside '...':
+    single quotes doubled; backslashes, C0 controls and DEL refused."""
     text = str(value)
-    if "\\" in text or "\x00" in text or "\n" in text:
+    if _QTEXT_FORBIDDEN.search(text):
         raise ValueError("This name or GTID contains characters myflames will not put in a statement.")
     return text.replace("'", "''")
 
@@ -505,7 +540,29 @@ def effective_error(channel):
     return status_error
 
 
-def _error_details(message):
+def _row_error_boundary(cause, relay_tables=()):
+    """Display-only table and reason boundary; Table_map names disambiguate '; '."""
+    head = _ROW_TABLE_HEAD.match(cause)
+    if head is None:
+        return None, None
+    start = head.end()
+    # The server prints unquoted db.table. Prefer the longest exact relay
+    # name, since a shorter table name can end at an internal '; ' too.
+    matches = [name for name in relay_tables if name and cause.startswith(name + ";", start)
+               and (start + len(name) + 1 == len(cause) or cause[start + len(name) + 1] == " ")]
+    if matches:
+        table = max(matches, key=len)
+        end = start + len(table) + 1
+    else:
+        boundary = _ROW_TABLE_END.search(cause, start)
+        if boundary is None or boundary.start() == start:
+            return None, None
+        table = cause[start:boundary.start()]
+        end = boundary.end()
+    return table, end + (1 if cause[end:end + 1] == " " else 0)
+
+
+def _error_details(message, relay_tables=()):
     """``(table, end_log_pos, log_file)`` from server-built parts of an applier error."""
     message = message or ""
     too_long = len(message) > _ERROR_PARTS_MAX_CHARS
@@ -529,9 +586,7 @@ def _error_details(message):
             return None, end_pos, log_file
     else:
         cause = head
-    row_head = _ROW_TABLE_HEAD.match(cause)
-    if row_head:
-        table = row_head.group(1)
+    table, _reason_start = _row_error_boundary(cause, relay_tables)
     if (not too_long and log_file is None and end_pos is None
             and cause.startswith("Could not execute ")
             and len(head.encode("utf-8")) < _MAX_SERVER_ERRMSG_BYTES):
@@ -542,14 +597,14 @@ def _error_details(message):
     return table, end_pos, log_file
 
 
-def error_parts(message):
+def error_parts(message, relay_tables=()):
     """Extract the cause and query from an applier message without parsing SQL."""
     message = message or ""
     too_long = len(message) > _ERROR_PARTS_MAX_CHARS
     head = message[:_ERROR_PARTS_MAX_CHARS] if too_long else message
-    table, end_pos, _log_file = _error_details(message)
+    table, end_pos, _log_file = _error_details(message, relay_tables)
     parts = {"reason": None, "database": None, "statement": None,
-             "statement_cut": too_long or len(head.encode("utf-8")) >= _MAX_SERVER_ERRMSG_BYTES,
+             "statement_cut": too_long or len(head.encode("utf-8")) >= _POSSIBLY_CUT_ERRMSG_BYTES,
              "table": table, "end_log_pos": end_pos}
     if head.startswith(_COORDINATOR_SUMMARY):
         return parts
@@ -571,7 +626,8 @@ def error_parts(message):
     elif ambiguous:
         parts["reason"] = cause or None
     else:
-        row = _ROW_ERROR.match(cause)
+        _table, reason_start = _row_error_boundary(cause, relay_tables)
+        row = _ROW_ERROR.match(cause, reason_start) if reason_start is not None else None
         parts["reason"] = (row.group(1) if row else cause) or None
     return parts
 
@@ -589,7 +645,8 @@ def _failure(channel):
         worker_id = (failed.get("worker_id") if "worker_id" in failed else
                      (channel.get("worker") or {}).get("failing_worker_id"))
     failure = {key: failed.get(key) for key in ("errno", "message", "timestamp")}
-    failure.update(error_parts(failed.get("message")))
+    failure["timestamp"] = _error_time(failure["timestamp"])
+    failure.update(error_parts(failed.get("message"), (channel.get("relay") or {}).get("tables") or ()))
     if from_worker and status_error.get("errno") == WORKER_STOPPED_BY_EARLIER:
         # These fields already identify the earlier failure in the status read.
         failure.update(table=status_error.get("table"), end_log_pos=status_error.get("end_log_pos"))
@@ -812,6 +869,14 @@ def _read_status(conn, source_versions=False, profiles=(), open_profile=None, re
                                    "whether a channel assigns GTIDs to anonymous transactions are not "
                                    "available.")
     for channel in report["channels"]:
+        if channel["judged"] and channel["sql"]["error"]["errno"] and channel["sql"]["running"] != "Yes":
+            channel["relay"] = _usable_relay(report, channel, _peek_relay(reader, server, channel, report["notes"]))
+            # Relay Table_map names refine display parsing without another read
+            # or changing the fields that decide the failing transaction.
+            failed = effective_error(channel) or channel["sql"]["error"]
+            table, _end_pos, _log_file = _error_details(
+                failed.get("message"), (channel.get("relay") or {}).get("tables") or ())
+            channel["sql"]["error"]["table"] = table
         channel["failure"] = _failure(channel)
         channel["failing_gtid"] = failing_gtid(channel) if channel["sql"]["error"]["errno"] else None
         _judge(channel, server.engine, "Seconds_Behind_Master" if server.engine == "mariadb"
@@ -828,7 +893,6 @@ def _read_status(conn, source_versions=False, profiles=(), open_profile=None, re
     report["summary"]["channels"] = len(report["channels"])
     for channel in report["channels"]:
         if channel["judged"] and channel["sql"]["error"]["errno"] and channel["sql"]["running"] != "Yes":
-            channel["relay"] = _usable_relay(report, channel, _peek_relay(reader, server, channel, report["notes"]))
             channel["failing_gtid"] = _channel_transaction(channel)[0]
             channel["skip_plan"] = plan_skip(report, channel["name"])
     if any(c["judged"] for c in report["channels"]):
@@ -907,12 +971,14 @@ def _channel_base(name, kind, row, source, io_running, io_state, sql_running, sq
     sql_error = _error(row, "Last_SQL")
     table, end_log_pos, _log_file = _error_details(sql_error["message"])
     sql_error["table"], sql_error["end_log_pos"] = table, end_log_pos
+    io_error = _error(row, "Last_IO")
+    io_error["timestamp"] = _error_time(io_error["timestamp"])
     return {
         "name": name,
         "kind": kind,
         "judged": kind != "group_replication",
         "source": source,
-        "io": {"running": _text(io_running), "state": _text(io_state), "error": _error(row, "Last_IO")},
+        "io": {"running": _text(io_running), "state": _text(io_state), "error": io_error},
         "sql": {"running": _text(sql_running), "state": _text(sql_state), "error": sql_error,
                 "delay_s": _int(row.get("SQL_Delay")), "remaining_delay_s": _int(row.get("SQL_Remaining_Delay"))},
         "lag_s": _int(lag),
@@ -1042,7 +1108,7 @@ def _read_ps(reader, report, server):
         match = _WORKER_FAILURE.match(row[3] or "")
         has_position = bool(match and match.group(3) and match.group(4))
         return (_int(row[2]) == WORKER_STOPPED_BY_EARLIER, not has_position,
-                match.group(3) if has_position else "",
+                _log_file_order(match.group(3) if has_position else ""),
                 int(match.group(4)) if has_position else 0, _text(row[4]) or "")
 
     for name, rows in by_channel.items():
@@ -1061,7 +1127,8 @@ def _read_ps(reader, report, server):
                   "last_applied_transaction": _text(last[8]), "last_applied_end_apply": _ts(last[9])}
         if failing:
             row = failing[0]
-            worker["error"] = {"errno": _int(row[2]) or 0, "message": _text(row[3]), "timestamp": _ts(row[4])}
+            worker["error"] = {"errno": _int(row[2]) or 0, "message": _text(row[3]),
+                               "timestamp": _ts(row[4])}
             worker["failing_worker_id"] = _int(row[1])
             # Live (8.4.11, 8.0.46, 4 workers): a worker stopped on an error keeps
             # the failing GTID in APPLYING_TRANSACTION.
@@ -1866,14 +1933,14 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
         prof, by_id = _as_profile(profile)
         target_id = prof.get('id')
         if not isinstance(target_id, str) or not (0 < len(target_id) <= 200):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         if not isinstance(current_profile_id, str) or not (0 < len(current_profile_id) <= 200):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         try:
             current = store.get('profile', current_profile_id)
             target = store.get('profile', target_id)
         except Exception:
-            raise ProfileReadError('Saved connection group consent could not be read; no saved connection was opened.') from None
+            raise ProfileReadError('Saved topology consent could not be read; no saved connection was opened.') from None
         if not target:
             raise ProfileReadError('The saved connection %s no longer exists, so it was not read.' % _profile_name(prof))
         want_group = None
@@ -1883,7 +1950,7 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
             except ValueError:
                 want_group = ''
             if not want_group:
-                raise ProfileReadError('This saved connection is outside the current connection group.')
+                raise ProfileReadError('This saved connection is outside the current topology.')
         profiles, req_current = request_profiles(store, req_conn) if req_conn is not None else ([], None)
         req_target = current_profile(profiles, target_id)
         active_group = want_group if want_group is not None else (selected.get('group') if isinstance(selected, dict) else None)
@@ -1893,7 +1960,7 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
                 target.get('id') == current_profile_id or
                 target.get('group') != active_group or req_target.get('group') != active_group or
                 (not by_id and 'group' in prof and prof.get('group') != active_group)):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         if (want_group is not None or by_id) and (not target.get('remember_password') or not req_target.get('remember_password')):
             raise ProfileReadError('The saved connection %s has no saved password, so it was not read.' % _profile_name(prof))
 
@@ -2203,10 +2270,15 @@ def plan_skip(report, channel):
             plan["notes"].append(
                 "Workers %s failed; myflames skips the one earliest in the source's binary log "
                 "(worker %s, %s). %s" % (workers, plan["error"]["worker_id"], gtid or "transaction unknown", remaining))
-    if effective_error(found) is not error:
+    failed = effective_error(found)
+    if failed is not None and failed is not error:
         # Bind the worker's own failure as well as the coordinator's status.
         plan["identity"]["worker_error"] = {
-            key: plan["error"][key] for key in ("errno", "message", "timestamp", "table")}
+            "errno": plan["error"]["errno"],
+            "message": plan["error"]["message"],
+            "timestamp": failed.get("timestamp"),
+            "table": plan["error"]["table"],
+        }
         if error["errno"] != WORKER_STOPPED_BY_EARLIER and (error.get("message") or "").startswith(_COORDINATOR_SUMMARY):
             plan["notes"].append("The status shows the coordinator's summary; the error above is worker %s's own, "
                                  "from performance_schema.replication_applier_status_by_worker."
@@ -2243,7 +2315,7 @@ def _check_counter_target(plan, channel, report):
     error_end = skip.get("error_end_log_pos")
     chosen = effective_error(channel)
     error_text = (chosen.get("message") if chosen is not None else channel["sql"]["error"].get("message")) or ""
-    _table, _end, error_file = _error_details(error_text)
+    _table, _end, error_file = _error_details(error_text, relay.get("tables") or ())
     relay_file = relay.get("source_log_file") or (channel.get("position") or {}).get("exec_file")
     problem = None
     if not relay or not relay.get("complete"):
@@ -2483,11 +2555,13 @@ def verify_identity(channel, plan, expect):
     compare("the skip method", current["method"], expect.get("method"))
     compare("the error number", current["last_sql_errno"], expect["last_sql_errno"])
     compare("the error message", current["last_sql_error"], expect.get("last_sql_error"))
-    compare("the error time", current["last_sql_error_timestamp"], expect.get("last_sql_error_timestamp"))
+    compare("the error time", current["last_sql_error_timestamp"],
+            expect.get("last_sql_error_timestamp"))
     if "worker_error" in current or "worker_error" in expect:
         for key, label in (("errno", "the worker error number"), ("message", "the worker error message"),
                            ("timestamp", "the worker error time"), ("table", "the worker error table")):
-            compare(label, (current.get("worker_error") or {}).get(key), (expect.get("worker_error") or {}).get(key))
+            compare(label, (current.get("worker_error") or {}).get(key),
+                    (expect.get("worker_error") or {}).get(key))
     compare("the failing GTID", current["gtid"], expect.get("gtid"))
     for key, label in (("relay_log_file", "the relay log file"), ("relay_log_pos", "the relay log position"),
                        ("exec_file", "the applied source log file"), ("exec_pos", "the applied source position")):
@@ -2870,7 +2944,7 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
         result["after"] = _read_after(conn, channel, plan, settle_s, sleep)
     except ProfileReadError:
         result["after"] = {"present": None, "passed": None,
-                           "diagnostic": "Connection group consent changed after the script succeeded."}
+                           "diagnostic": "Topology consent changed after the script succeeded."}
     except BaseException as exc:
         if audit is not None:
             audit.complete("unknown", outcome="unverified", message="Script succeeded; verification failed: " + str(exc))
@@ -3786,10 +3860,13 @@ def format_text(report):
             if failure["worker_id"] is not None:
                 out.append("  Worker %d" % failure["worker_id"])
             if failure["reason"]:
-                out.append("  Reason: " + failure["reason"])
+                out.append("  Reason: " + failure["reason"] +
+                           (" (The server may have cut the end of this text.)"
+                            if failure["statement"] is None and failure["statement_cut"] else ""))
             if failure["statement"] is not None:
                 out.append("  Statement: " + failure["statement"] +
-                           (" (cut by the server)" if failure["statement_cut"] else ""))
+                           (" (The server may have cut the end of this text.)"
+                            if failure["statement_cut"] else ""))
         for note in channel["lag_notes"]:
             out.append("  note: " + note)
         plan = channel.get("skip_plan")

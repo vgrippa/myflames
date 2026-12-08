@@ -270,7 +270,7 @@ class GuardTests(unittest.TestCase):
 
     def test_write_login_consent_refusal_completes_one_pending_audit(self):
         for error in (reviewed_writes.Refusal('Group consent changed. Nothing was sent.', 'changed'),
-                      ProfileReadError('This saved connection is outside the current connection group.')):
+                      ProfileReadError('This saved connection is outside the current topology.')):
             with self.subTest(refusal=type(error).__name__):
                 plan, writer, audit = self.plan(), Writer(), self.audit()
                 after = mock.Mock()

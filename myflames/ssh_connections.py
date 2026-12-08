@@ -99,7 +99,9 @@ def _bound(record):
 
 def _public(record):
     out = {key: record[key] for key in _FIELDS}
-    out.update(id=record['id'], updated=record['updated_at'], has_secret=bool(record.get('secret_ref')))
+    group = record.get('group')
+    out.update(id=record['id'], updated=record['updated_at'], has_secret=bool(record.get('secret_ref')),
+               group=group if isinstance(group, str) else '')
     return out
 
 
@@ -117,14 +119,23 @@ def get(store, key):
     record = store.get(KIND, identifier(key))
     if record is None:
         raise ValueError('No SSH connection has that ID.')
+    # Topology membership is drawn, never used to connect: leaving it out of
+    # the transport record keeps a topology edit from looking like a changed
+    # SSH connection to a running host read or file transfer.
+    record.pop('group', None)
     record['_known_hosts'] = known_hosts_file(store)
     return record
 
 
+def public_list(store):
+    """Every saved SSH connection as list_connections returns it, by name."""
+    records = sorted(store.list(KIND), key=lambda row: (row['name'].casefold(), row['id']))
+    return [_public(row) for row in records]
+
+
 def list_connections(store):
     with _LOCK:
-        records = sorted(store.list(KIND), key=lambda row: (row['name'].casefold(), row['id']))
-        return {'connections': [_public(row) for row in records], 'known_hosts_file': known_hosts_file(store)}
+        return {'connections': public_list(store), 'known_hosts_file': known_hosts_file(store)}
 
 
 def _delete_secret(record):
@@ -169,6 +180,7 @@ def save(store, payload):
         try:
             # The generic writer accepts a kind in the existing records table;
             # public save() validates only database profiles and investigations.
+            # It keeps the stored topology (group): this request cannot set it.
             record = store._write(KIND, value, key)
         except BaseException:
             # The old record still points at the old secret, which is intact.

@@ -291,15 +291,19 @@ def named_rows(text):
     if "<!DOCTYPE" in text or "<!ENTITY" in text:
         raise ValueError("Unexpected XML from the client.")
     # Both clients print C0 controls other than NUL verbatim, which XML 1.0
-    # forbids. Escape them (and the escape mark itself) reversibly before
-    # parsing and restore them after, so one object cannot break the read and
-    # every name keeps its exact identity (a\x01b never becomes another name).
-    # Lone surrogates (bytes that were not UTF-8) cannot name an object: they
-    # become U+FFFD.
-    text = _XML_SURROGATE.sub('\ufffd', text)
+    # forbids, and XML 1.0 end-of-line handling folds CR LF and lone CR into LF
+    # (and attribute-value normalization folds literal LF/tab in <field name>
+    # into spaces). Escape forbidden controls, CR (\x0d) and the escape mark
+    # itself reversibly before parsing and restore them after, and protect
+    # literal LF/tab in <field name="...">, so one object cannot break the read
+    # and every name or text keeps its exact identity (a\x01b, a\r\nb, a\rb and
+    # a\nb never become another string or shrink). Lone surrogates (bytes that
+    # were not UTF-8) cannot name an object: they become U+FFFD.
+    text = _XML_SURROGATE.sub('\ufffd', text.strip())
     text = _XML_ESCAPE.sub(lambda m: '%s%x;' % (_XML_MARK, ord(m.group())), text)
+    text = _XML_FIELD_NAME.sub(_xml_escape_field_name, text)
     try:
-        root = ElementTree.fromstring(text.strip())
+        root = ElementTree.fromstring(text)
     except ElementTree.ParseError as exc:
         raise ValueError("Could not read the client's XML output: %s" % exc)
     return [{_xml_restore(field.get("name")): (None if field.get(_XML_NIL) == "true" else _xml_restore(field.text or ""))
@@ -309,8 +313,19 @@ def named_rows(text):
 #: A private-use character marks an escaped one: mark, hex code point, ";".
 _XML_MARK = '\U000f0000'
 _XML_SURROGATE = re.compile('[\ud800-\udfff]')
-_XML_ESCAPE = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\U000f0000]')
+_XML_ESCAPE = re.compile('[\x00-\x08\x0b-\x1f\ufffe\uffff\U000f0000]')
 _XML_RESTORE = re.compile('\U000f0000([0-9a-f]+);')
+_XML_FIELD_NAME = re.compile(
+    r'(<field\b(?:\s+[^\s=/>]+\s*=\s*(?:"[^"]*"|\'[^\']*\'))*?\s+name\s*=\s*)(?:"([^"]*)"|\'([^\']*)\')'
+)
+
+
+def _xml_escape_field_name(match):
+    prefix, double_quoted, single_quoted = match.groups()
+    quote, value = ('"', double_quoted) if double_quoted is not None else ("'", single_quoted)
+    if "\n" not in value and "\t" not in value:
+        return match.group(0)
+    return prefix + quote + value.replace("\n", "&#10;").replace("\t", "&#9;") + quote
 
 
 def _xml_restore(value):

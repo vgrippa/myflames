@@ -2818,7 +2818,7 @@ def _clusterset_status(cluster, primary_uuid=None):
     if cluster["invalidated"]:
         return "INVALIDATED", "The metadata marks this cluster invalidated; its live replication and writes may continue."
     if cluster["read"] == "metadata_only":
-        return "NOT_READ", "No saved connection in this group was verified as a route into this cluster."
+        return "NOT_READ", "No saved connection in this topology was verified as a route into this cluster."
     if cluster["read"] == "failed":
         return "NOT_READ", cluster["read_error"] or "The route could not read this cluster."
     if cluster["quorum"] is None:
@@ -4217,14 +4217,14 @@ def _member_route_issue(report, member, checks):
         return ("%s %s reach this member." %
                 (" and ".join(names), "both" if len(names) == 2 else "all"),
                 "A MySQL Router or ProxySQL connection reaches whichever server is primary. "
-                "Connect to %s to act on this member, or keep only one of them in the group." % names[0])
+                "Connect to %s to act on this member, or keep only one of them in the topology." % names[0])
     if not candidates:
         candidates = _member_address_profiles(report, member, checks)
         if len(candidates) > 1:
             names = sorted(p.get("name") or p["id"] for p in candidates)
             return ("%s %s use this member's address." %
                     (" and ".join(names), "both" if len(names) == 2 else "all"),
-                    "Keep one saved connection for this member in the group, or correct their addresses.")
+                    "Keep one saved connection for this member in the topology, or correct their addresses.")
     if candidates:
         return ("The saved connection %s has no saved password." % (candidates[0].get("name") or candidates[0]["id"]),
                 "Save its password before reviewing a cluster action.")
@@ -4241,9 +4241,9 @@ def _member_route_issue(report, member, checks):
         choices = " or ".join(names[:3])
         if len(names) > 3:
             choices += " and %d more" % (len(names) - 3)
-        return ("No saved connection in this group is confirmed as %s yet." % name,
+        return ("No saved connection in this topology is confirmed as %s yet." % name,
                 "Open the one that reaches %s (%s) on its own and view Cluster once to confirm it." % (name, choices))
-    fix = "Add a saved connection for %s to this group." % name
+    fix = "Add a saved connection for %s to this topology." % name
     return fix, fix
 
 
@@ -4653,7 +4653,7 @@ def _clusterset_actions(report, checks):
         out.append(_clusterset_entry(report, checks, "create_replica_cluster", pid,
                                      "Create replica cluster on %s…" % (profile.get("name") or pid) if profile else
                                      "Create replica cluster…",
-                                     "Creates a replica on a standalone server read in this Group connection.",
+                                     "Creates a replica on a standalone server read in this topology.",
                                      candidate=candidate, profile=profile))
     out.append(_clusterset_entry(report, checks, "dissolve_clusterset", None, "Dissolve ClusterSet…",
                                  "Removes ClusterSet metadata and dissolves its clusters, keeping user data."))
@@ -4918,8 +4918,8 @@ def _clusterset_route_issue(report, route, checks):
         return _shell_connection_issue(options)
     if checks.get("group_name"):
         if not profile or profile.get("group") != checks["group_name"]:
-            return ("The selected ClusterSet route has no saved connection in the active group.",
-                    "Add a direct saved connection for this route to the active group, then Refresh.")
+            return ("The selected ClusterSet route has no saved connection in the active topology.",
+                    "Add a direct saved connection for this route to the active topology, then Refresh.")
     # Report-only callers may have no saved-connection context. Actual
     # grouped catalogs and planning always supply the store's profile list.
     if profile:
@@ -4930,8 +4930,8 @@ def _clusterset_route_issue(report, route, checks):
 
 def _clusterset_candidate_issue(report, checks, candidate, profile):
     if not checks.get("group_name") or not profile:
-        return ("No standalone saved connection in the active group is available.",
-                "Add a standalone MySQL server to this Group connection and read it before review.")
+        return ("No standalone saved connection in the active topology is available.",
+                "Add a standalone MySQL server to this topology and read it before review.")
     if profile.get("read_only") or (candidate or {}).get("read_only"):
         return ("This standalone saved connection is Read-only in myflames.",
                 "Turn off Read-only for this saved connection or choose another standalone server.")
@@ -4948,7 +4948,7 @@ def _clusterset_candidate_issue(report, checks, candidate, profile):
     if (not candidate or candidate.get("read") not in ("route", "this_connection") or
             candidate.get("read_error")):
         return ("This saved connection was not read as a standalone server in this pass.",
-                "Read this saved connection in the active group before reviewing creation.")
+                "Read this saved connection in the active topology before reviewing creation.")
     route = candidate.get("route") or {}
     uuid = candidate.get("server_uuid")
     if (not isinstance(uuid, str) or not _UUID.fullmatch(uuid) or route.get("server_uuid") != uuid or
@@ -5015,10 +5015,10 @@ def _clusterset_issue(report, checks, base, cluster=None, router=None, candidate
             any(item.get("reachable") is True for item in (evidence or {}).get(primary["name"], ()))))
         if not primary or reachable or (not catalog_check and not _clusterset_unreachable(report, primary, checks)):
             return ("Every member of the primary cluster must be confirmed unreachable before failover.",
-                    "Check every primary-cluster member through this group; use switchover if one is reachable.")
+                    "Check every primary-cluster member through this topology; use switchover if one is reachable.")
     elif not _clusterset_ready(report, primary):
         return ("The primary cluster was not read with quorum and an ONLINE primary.",
-                "Read an available primary-cluster member through this Group connection, then Refresh.")
+                "Read an available primary-cluster member through this topology, then Refresh.")
     elif base != "dissolve_clusterset" and primary.get("fenced_writes") is not False:
         # The read model verifies both SRO and the member action, matching
         # Shell (modules/adminapi/cluster/cluster_impl.cc:2043-2067). Missing
@@ -5051,7 +5051,7 @@ def _clusterset_issue(report, checks, base, cluster=None, router=None, candidate
         if not _clusterset_ready(report, cluster):
             fix = ("Restore quorum and an ONLINE primary on %s, then Refresh." % cluster["name"]
                    if _clusterset_route(report, cluster) else
-                   "Add a saved connection for a %s member to this group and Refresh." % cluster["name"])
+                   "Add a saved connection for a %s member to this topology and Refresh." % cluster["name"])
             return "Cluster %s was not read with quorum and an ONLINE primary." % cluster["name"], fix
         if base == "set_primary_cluster" and cluster.get("status") != "OK":
             return ("Cluster %s was not read as OK." % cluster["name"],
@@ -5123,7 +5123,7 @@ def _clusterset_entry(report, checks, base, name, label, description, cluster=No
     elif base == "force_primary_cluster" and checks.get("clusterset_catalog"):
         action["label"] = "Fail over to %s: check reachability, then review…" % (name or "a replica cluster")
         action["description"] = ("Check reachability, then review. Every old-primary member is checked through "
-                                 "saved connections in this group before failover can be reviewed.")
+                                 "saved connections in this topology before failover can be reviewed.")
     return action
 
 
@@ -6461,7 +6461,7 @@ def _plan_galera(report, plan, action, member, expect, checks, server_name=None)
         comparison = checks.get("bootstrap_guard")
         if comparison is None:
             plan["warnings"].append("Other nodes were not compared%s Bootstrap only the most advanced node." %
-                                    ("." if checks.get("group_name") else ": this is not a Group connection."))
+                                    ("." if checks.get("group_name") else ": this is not a topology."))
         else:
             import copy
             # Preserve decimal text and detach the reviewed evidence from the
@@ -6472,7 +6472,7 @@ def _plan_galera(report, plan, action, member, expect, checks, server_name=None)
             plan["verified"].append("positions compared for %s of %s known nodes" % (compared, known)
                                     if compared is not None and known is not None else "peer positions compared")
         if checks.get("group_name") or comparison is not None:
-            plan["warnings"].append("Only this component and the saved connections in this group were compared. "
+            plan["warnings"].append("Only this component and the saved connections in this topology were compared. "
                                     "A node outside this component with no saved connection here was not checked.")
         plan["typed_guard"] = name
         plan["undo"] = "Cannot be undone."

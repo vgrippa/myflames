@@ -1,0 +1,40 @@
+{
+ "schema": "remote-service-1.0",
+ "profile_id": "p-db1",
+ "revision": 1,
+ "read_at": "2026-12-06T20:01:03+00:00",
+ "ssh": null,
+ "unit": "mysql.service",
+ "units": [],
+ "service": null,
+ "proof": {
+  "status": "unknown",
+  "detail": "The process ID and service start time could not identify this SQL server.",
+  "checks": [
+   {
+    "id": "pid",
+    "ok": null,
+    "detail": "PID unavailable (neither performance_schema nor pid_file provided a process ID); service MainPID unknown."
+   },
+   {
+    "id": "start_time",
+    "ok": null,
+    "detail": "The service start time or SQL time and Uptime are unknown."
+   },
+   {
+    "id": "hostname",
+    "ok": null,
+    "detail": "SSH /etc/hostname or SQL @@hostname is unavailable."
+   }
+  ]
+ },
+ "sudo": {
+  "status": "unknown",
+  "detail": "No service permission check has run.",
+  "sudoers_line": null
+ },
+ "systemd": null,
+ "state": "invalid_link",
+ "reason": "The saved database endpoint changed. Save the SSH link again.",
+ "notes": []
+}

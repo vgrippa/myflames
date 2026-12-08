@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { listView } from "./connection-helpers.mjs";
 import puppeteer from "puppeteer";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const directory = await fs.mkdtemp(
@@ -25,6 +26,7 @@ async function lazyPlanRegressions(browser, launchUrl) {
     .match(/^\/assets\/(PlanScreen|PlanChart|ContextPanel|ImportPlanDialog)-[^/]+\.js$/)?.[1];
   async function scenario({ plan = true, fail = [], hold = [], stripChartData = false, renderHtml = "" }, check) {
     const page = await browser.newPage();
+    await listView(page);
     const failed = new Set(fail), delayed = new Set(hold), requested = new Set();
     const held = [], errors = [], interceptionErrors = [];
     const state = {
@@ -388,6 +390,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: "shell", args: process.env.MYFLAMES_NO_SANDBOX ? ["--no-sandbox"] : [] });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.setViewport({ width: 1512, height: 1050 });

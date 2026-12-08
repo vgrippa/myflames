@@ -1,4 +1,4 @@
-import { connectionAction, connectionRow } from "./connection-helpers.mjs";
+import { connectionAction, connectionRow, listView } from "./connection-helpers.mjs";
 import { chooseView, killReviewed, openConnectionPicker } from "./chrome-helpers.mjs";
 // Remembered connection passwords, managed in Home's Connections section,
 // and each connection's write safety: Type (Production by default,
@@ -226,6 +226,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: "shell" });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.setRequestInterception(true);

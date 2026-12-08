@@ -130,11 +130,20 @@ def _option_value(value):
 
 
 def _client_text(data):
-    """Decode client stdout. On Windows the mysql/mariadb client writes in text
-    mode, so every newline arrives as CRLF; turn those back into LF there. On
-    other systems a CRLF can only come from the data itself, so it is kept."""
+    """Decode client stdout.
+
+    On Windows, MySQL's client writes stdout in text mode (every LF becomes
+    CRLF), while MariaDB 10.9.2+ sets stdout to binary mode (MDEV-27142, so
+    structural newlines are bare LF and any CRLF comes from the data). Undo
+    text-mode translation on Windows only when the text contains no bare LF
+    (a text-mode client never writes one; a binary-mode client's output has
+    bare LF line ends, such as after the XML declaration). On other systems
+    a CRLF can only come from the data itself, so it is kept.
+    """
     text = (data or b"").decode("utf-8", errors="replace")
-    return text.replace("\r\n", "\n") if os.name == "nt" else text
+    if os.name == "nt" and "\r\n" in text and text.count("\n") == text.count("\r\n"):
+        return text.replace("\r\n", "\n")
+    return text
 
 
 def _run_bounded(argv, timeout, input=None, env=None, tail_timeout=None, on_tail_start=None,

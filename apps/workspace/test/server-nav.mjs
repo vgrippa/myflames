@@ -115,8 +115,8 @@ try {
   assert.equal((await switcher("health")).expanded, "true");
   assert.equal(await page.$eval("#health-switcher", (e) => e.getAttribute("aria-controls")), await page.$eval(".view-switcher-popover", (e) => e.id));
   assert.deepEqual(await texts(".view-switcher-popover .source-group h3"), ["Overview", "Contention", "Schema", "Setup", "Security"]);
-  // Ten views: Database diagram is a place of its own (SQL workspace group).
-  assert.equal(await page.$$eval(".view-switcher-popover .source-item", (els) => els.length), 10);
+  // Eleven views: Database diagram is a place of its own (SQL workspace group).
+  assert.equal(await page.$$eval(".view-switcher-popover .source-item", (els) => els.length), 11);
   assert.equal(await page.$("#server-nav-diagram"), null, "no Database diagram in the Server list");
   assert.ok(await page.$('.view-switcher-popover .server-floating-header button[aria-label="Dock the list of views"]'), "the dock control in its header");
   // Anchored under the title, aligned to its left edge, never over it, within the window.
@@ -135,7 +135,7 @@ try {
   await page.keyboard.press("End");
   assert.equal(await active(), "server-nav-accounts");
   await page.keyboard.press("ArrowUp");
-  assert.equal(await active(), "server-nav-maintenance");
+  assert.equal(await active(), "server-nav-service");
   await page.keyboard.press("Home");
   assert.equal(await active(), "server-nav-health");
   await page.keyboard.press("Escape");
@@ -235,7 +235,7 @@ try {
   assert.deepEqual(await texts(".source-list .source-group h3"), ["Overview", "Contention", "Schema", "Setup", "Security"]);
   const items = await page.$$eval(".source-list .source-item", (els) => els.map((e) => [e.dataset.view, e.querySelector("svg path, svg rect, svg circle")?.outerHTML]));
   assert.deepEqual(items.map((i) => i[0]),
-    ["health", "innodb", "errorlog", "locks", "indexes", "tables", "config", "instruments", "maintenance", "accounts"]);
+    ["health", "innodb", "errorlog", "locks", "indexes", "tables", "config", "instruments", "maintenance", "service", "accounts"]);
   assert.equal(new Set(items.map((i) => i[1])).size, items.length, "one glyph per view");
   assert.equal((await page.$$(".source-list [aria-current=page]")).length, 1);
   assert.equal(await current(), "health");
@@ -254,7 +254,7 @@ try {
   assert.equal(await current(), "accounts");
   await page.waitForSelector("#server-nav-accounts .count-badge");
   await page.keyboard.press("ArrowUp");
-  assert.equal(await current(), "maintenance");
+  assert.equal(await current(), "service");
   await page.keyboard.press("Home");
   assert.equal(await current(), "health");
   // A view reads when it is opened on screen (Parameters, Instruments and
@@ -262,7 +262,7 @@ try {
   // was read before Server was opened (Server and Replication mount on their
   // first visit). No badge appears without data.
   const onOpen = ["/api/live/config", "/api/live/instruments", "/api/live/error-log"];
-  for (const view of ["innodb", "errorlog", "locks", "indexes", "tables", "config", "instruments", "maintenance", "accounts"]) await h.view(view);
+  for (const view of ["innodb", "errorlog", "locks", "indexes", "tables", "config", "instruments", "maintenance", "service", "accounts"]) await h.view(view);
   const opened = ["/api/live/health", "/api/live/innodb", "/api/live/error-log", "/api/live/locks", "/api/live/indexes", "/api/live/tables", ...onOpen];
   assert.deepEqual(live().filter((c) => c.path !== "/api/live/schemas" && c.path !== "/api/live/privileges" && !opened.includes(c.path)), [],
     "only views opened on screen read (never Top statements, Processlist, Waits, I/O, Replication or the Full analysis)");

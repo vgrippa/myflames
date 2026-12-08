@@ -3,7 +3,8 @@
 // transfer queue (FileBrowser.tsx). It does not use the workspace's database
 // connection: SSH connections are their own saved objects (filesApi.ts). The
 // open connection is remembered per viewer in localStorage; the list reads
-// once on the first visit and again after a save or delete. A row's menu
+// on the first visit, when the place becomes visible again, and updates after
+// a save or delete. A row's menu
 // actions (Edit…, Duplicate, Test connection, Copy address, Delete…) live
 // here, so they never select or connect by accident.
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -40,70 +41,128 @@ function storedSelection(): string {
   }
 }
 
-export function FilesPlace({ profiles }: { profiles: Profile[] }) {
+export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; visible?: boolean }) {
   const [connections, setConnections] = useState<SshConnection[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState(storedSelection);
-  // Set by an explicit delete: nothing else opens until a row is clicked.
-  const [cleared, setCleared] = useState(false);
+  // Non-null when a stored or open connection disappeared from the list; name is "" if unknown.
+  const [deletedNotice, setDeletedNotice] = useState<null | { name: string }>(null);
   // The sheet: null closed, "new", a copy draft, or the connection being edited.
   const [sheet, setSheet] = useState<null | "new" | { draft: SshConnectionDraft } | SshConnection>(null);
   const [hostKey, setHostKey] = useState<null | { id: string; retry: () => void }>(null);
   const [deleting, setDeleting] = useState<SshConnection | null>(null);
   const [deleteError, setDeleteError] = useState("");
   const request = useRef<AbortController | null>(null);
+  const requestSeq = useRef(0);
+  const selectionSeq = useRef(0);
+  const connectionsRef = useRef(connections);
+  connectionsRef.current = connections;
+  const errorRef = useRef(error);
+  errorRef.current = error;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
   const rowAction = useAction();
   const [rowActionId, setRowActionId] = useState("");
   const del = useAction();
 
-  const load = useCallback(async () => {
+  const invalidatePendingLoad = useCallback(() => {
+    requestSeq.current += 1;
     request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
-    setLoading(true);
-    setError("");
-    try {
-      const answer = await sshConnections(controller.signal);
-      if (controller.signal.aborted) return;
-      setConnections(answer.connections);
-    } catch (e) {
-      if (!controller.signal.aborted) setError(errorText(e));
-    } finally {
-      if (request.current === controller) {
-        request.current = null;
-        setLoading(false);
-      }
-    }
+    request.current = null;
+    setLoading(false);
   }, []);
-  useEffect(() => {
-    void load();
-    return () => request.current?.abort();
-  }, [load]);
 
-  const select = (id: string) => {
+  const select = useCallback((id: string) => {
     setSelectedId(id);
     try {
       localStorage.setItem(SELECTED_KEY, id);
     } catch {
       /* The selection is a convenience; the place works without storage. */
     }
-  };
+  }, []);
+
+  const load = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const seq = ++requestSeq.current;
+    const selSeq = selectionSeq.current;
+    const initial = connectionsRef.current.length === 0;
+    // Keep the list and open browser mounted during background refreshes.
+    if (initial || errorRef.current) setLoading(true);
+    setError("");
+    try {
+      const answer = await sshConnections(controller.signal);
+      if (controller.signal.aborted || requestSeq.current !== seq) return;
+      const prevConnections = connectionsRef.current;
+      const clearMissing = (missingId: string) => {
+        // A stored or open connection was deleted elsewhere (on re-read or first load):
+        // clear selection so nothing else mounts and opens an SSH session without a click.
+        const prev = prevConnections.find((c) => c.id === missingId);
+        select("");
+        setDeletedNotice(answer.connections.length > 0 ? { name: prev?.name || "" } : null);
+      };
+      setConnections(answer.connections);
+      if (selectionSeq.current === selSeq) {
+        const stored = storedSelection();
+        const targetId = stored || selectedIdRef.current;
+        if (stored && answer.connections.some((c) => c.id === stored)) {
+          setDeletedNotice(null);
+          setSelectedId(stored);
+        } else if (targetId && !answer.connections.some((c) => c.id === targetId)) {
+          clearMissing(targetId);
+        } else if (answer.connections.length === 0) {
+          setDeletedNotice(null);
+        }
+      } else {
+        const activeId = selectedIdRef.current;
+        if (activeId && !answer.connections.some((c) => c.id === activeId)) clearMissing(activeId);
+        else if (answer.connections.length === 0) setDeletedNotice(null);
+      }
+    } catch (e) {
+      if (!controller.signal.aborted && requestSeq.current === seq) setError(errorText(e));
+    } finally {
+      if (request.current === controller && requestSeq.current === seq) {
+        request.current = null;
+        setLoading(false);
+      }
+    }
+  }, [select]);
+  useEffect(() => {
+    if (!visible) {
+      requestSeq.current += 1;
+      request.current?.abort();
+      request.current = null;
+      return;
+    }
+    void load();
+    return () => {
+      requestSeq.current += 1;
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [visible, load]);
+
   // Opening is the only selection: a click, Enter, or the row menu's Open.
   const openConnection = (id: string) => {
-    setCleared(false);
+    selectionSeq.current += 1;
+    setDeletedNotice(null);
     select(id);
   };
-  // A remembered id that no longer exists falls back to the first connection;
-  // an explicit delete (cleared) never opens another server by itself.
-  const selected = connections.find((c) => c.id === selectedId) || (loading || cleared ? undefined : connections[0]);
+  // Never select a saved connection by itself; only a remembered or explicitly chosen id opens.
+  const selected = connections.find((c) => c.id === selectedId);
 
   const removeConnection = (id: string) => {
+    invalidatePendingLoad();
+    selectionSeq.current += 1;
+    const remainingEmpty = connections.filter((c) => c.id !== id).length === 0;
     setConnections((list) => list.filter((c) => c.id !== id));
-    // The open one may have come from the fallback, not from selectedId.
-    if (id === selectedId || id === selected?.id) {
-      setCleared(true);
+    if (id === selectedId) {
+      setDeletedNotice(null);
       select("");
+    } else if (remainingEmpty) {
+      setDeletedNotice(null);
     }
   };
 
@@ -222,7 +281,17 @@ export function FilesPlace({ profiles }: { profiles: Profile[] }) {
           />
         ) : (
           <EmptyState icon="files" title="Choose an SSH connection">
-            Open a saved SSH connection from the list to move files between this computer and the server.
+            {deletedNotice ? (
+              deletedNotice.name ? (
+                <>
+                  <bdi>{deletedNotice.name}</bdi> was deleted. Choose a connection.
+                </>
+              ) : (
+                "The SSH connection that was open was deleted. Choose a connection."
+              )
+            ) : (
+              "Choose an SSH connection to browse its files."
+            )}
           </EmptyState>
         )}
       </section>
@@ -234,6 +303,7 @@ export function FilesPlace({ profiles }: { profiles: Profile[] }) {
           existingNames={connections.map((c) => c.name)}
           onClose={() => setSheet(null)}
           onSaved={(saved) => {
+            invalidatePendingLoad();
             setSheet(null);
             setConnections((list) =>
               [...list.filter((c) => c.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name)),

@@ -1,0 +1,72 @@
+{
+ "schema": "remote-service-1.0",
+ "profile_id": "p-db1",
+ "revision": 1,
+ "read_at": "2026-12-06T20:01:03+00:00",
+ "ssh": {
+  "id": "11111111111111111111111111111111",
+  "name": "db1-host",
+  "target": "operator@db1.example",
+  "host_key": "trusted"
+ },
+ "unit": "mysql.service",
+ "units": [
+  {
+   "unit": "mysqld.service",
+   "load_state": "not-found",
+   "active_state": "inactive"
+  },
+  {
+   "unit": "mysql.service",
+   "load_state": "loaded",
+   "active_state": "active"
+  },
+  {
+   "unit": "mariadb.service",
+   "load_state": "not-found",
+   "active_state": "inactive"
+  }
+ ],
+ "service": {
+  "unit": "mysql.service",
+  "load_state": "loaded",
+  "active_state": "active",
+  "sub_state": "running",
+  "main_pid": 104,
+  "started_at": "2026-12-06T19:59:23+00:00",
+  "restarts": 2,
+  "fragment_path": "/usr/lib/systemd/system/mysql.service",
+  "timeout_stop_s": null,
+  "timeout_start_s": 600.0
+ },
+ "proof": {
+  "status": "warning",
+  "detail": "The process ID and service start time match, but SSH /etc/hostname differs from SQL @@hostname.",
+  "checks": [
+   {
+    "id": "pid",
+    "ok": true,
+    "detail": "PID 104 (performance_schema); service MainPID 104."
+   },
+   {
+    "id": "start_time",
+    "ok": true,
+    "detail": "Service start is within 10 seconds of SQL time minus Uptime."
+   },
+   {
+    "id": "hostname",
+    "ok": false,
+    "detail": "SSH /etc/hostname differs from SQL @@hostname."
+   }
+  ]
+ },
+ "sudo": {
+  "status": "ok",
+  "detail": "operator can run systemctl restart mysql.service through sudo without a password on this host.",
+  "sudoers_line": "operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mysql.service, /usr/bin/systemctl start mysql.service, /usr/bin/systemctl stop mysql.service"
+ },
+ "systemd": true,
+ "state": "ready",
+ "reason": null,
+ "notes": []
+}

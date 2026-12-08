@@ -8,7 +8,7 @@ For step-by-step walkthroughs, see the [Connections and files how-to guides](how
 
 ## Saved SSH connections
 
-The **SSH connection** bar at the top of **File transfer** lets you pick a saved SSH connection, click **Disconnect** when a session is open, or click **New** (or **New SSH connection** in the empty state) to add one. When no SSH connection is active, the saved SSH connections table lists each connection's **Name**, **Host**, **User**, **Authentication** and **Default remote folder**.
+The **SSH connections** list on the left of **File transfer** shows your saved SSH logins, with **New** (or **New SSH connection** when none are saved yet) to add one. **File transfer** never opens an SSH connection by itself: on a first visit with nothing remembered, or when the remembered connection was deleted (including from **Home**), the list stays on the left and the main pane says `Choose an SSH connection to browse its files.` (or `<name> was deleted. Choose a connection.` when the deleted connection's name is known). Click a connection, press `Enter` or choose **Open** from its row menu to open it; a remembered connection that still exists reopens when you return. When nothing is selected, the first row is the keyboard tab stop, and **File transfer** re-reads its list and remembered selection each time the place is shown.
 
 - **Starting from an existing host**: in the **New SSH connection** (or **Edit SSH connection**) dialog, **Start from** offers **Enter details** plus any SSH hosts already configured on your database connections on **Home** and literal host entries discovered from `~/.ssh/config` (wildcard patterns such as `*` or `?` are skipped). Choosing one pre-fills the host, port, user and key path so you do not have to retype them.
 - **Connection fields**:
@@ -20,7 +20,7 @@ The **SSH connection** bar at the top of **File transfer** lets you pick a saved
     - **Password**: uses an **SSH password** stored in your local vault.
   - **Default remote folder**: the initial path opened on the server (such as `/var/lib/mysql` or `/var/log/mysql`).
   - **Default local folder**: the initial path opened on **This computer** (with **Browse…** to pick a local directory).
-- **Testing and managing**: click **Test connection** in the dialog to verify the SSH handshake and remote home directory before clicking **Save**. In the saved connections table, each row's **Open** button connects immediately, and the `⋯` or right-click menu offers **Open**, **Edit…**, **Duplicate**, **Test connection**, **Copy address** (`user@host` or `user@host:port`) and **Delete…**.
+- **Testing and managing**: click **Test connection** in the dialog to verify the SSH handshake and remote home directory before clicking **Save**. In the **SSH connections** list, clicking a row or pressing `Enter` opens it, and the `⋯` or right-click menu offers **Open**, **Edit…**, **Duplicate**, **Test connection**, **Copy address** (`user@host` or `user@host:port`) and **Delete…**.
 
 ## Host-key trust review
 
@@ -32,7 +32,7 @@ myflames never disables SSH host-key verification and never uses `StrictHostKeyC
 
 ## Two-pane browser
 
-**File transfer** displays **This computer** on the left and the connected SSH server on the right. You can browse local folders on **This computer** even before opening an SSH connection.
+Once you open an SSH connection, **File transfer** displays **This computer** on the left and the connected SSH server on the right.
 
 - **Navigation controls**: each pane has **Back**, **Forward**, **Up one folder** (`Backspace` or `Alt+Up`), **Home folder**, and per-pane **Refresh** (`F5`). The path bar shows clickable breadcrumb segments; clicking the path background or **Edit path** switches to a text input where you can paste or type a directory path and press `Enter`. On **This computer**, **Browse…** opens the native OS folder picker.
 - **Toolbar controls**: **Show hidden files** toggles dotfiles (names starting with `.`), **Transfers** toggles the bottom transfer queue panel (showing an active count badge while transfers run), and **Refresh** reloads both panes. Each pane also has its own **Filter** field to narrow the visible entries by name and a table header to sort by **Name**, **Size** or **Modified** (folders stay grouped at the top).

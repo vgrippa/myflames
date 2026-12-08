@@ -6,10 +6,11 @@
 # durations, non-zero on any failure.
 #
 # Usage:
-#   scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|all] [--record]
+#   scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|all] [--record]
 #
 # Brings up only the labs the chosen suites need (idempotent
-# cluster-matrix.sh up, then check) and leaves them running for the next run.
+# cluster-matrix.sh up, then check, or remote-lab.sh up for remote) and leaves
+# them running for the next run.
 # The ga selection brings up nothing: it checks scripts/ga-matrix.sh status
 # and runs live_writes_ga (reviewed writes on every GA server) against the GA
 # matrix servers that are already running, in its own lane with its own
@@ -58,7 +59,7 @@ selection="all"
 record=0
 for arg in "$@"; do
   case "$arg" in
-    ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|all) selection="$arg" ;;
+    ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|all) selection="$arg" ;;
     --record) record=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 2 ;;
@@ -71,6 +72,8 @@ CREDS="$CLUSTER_LAB/credentials.env"
 # so a value exported for the ga lane never reaches cluster-matrix.sh.
 export GA_LAB="${GA_LAB:-$REPO/local/ga-matrix}"
 export GA_CREDS_FILE="${GA_CREDS_FILE:-$GA_LAB/credentials.env}"
+export REMOTE_LAB="${REMOTE_LAB:-$REPO/local/remote-lab}"
+export REMOTE_CREDS_FILE="${REMOTE_CREDS_FILE:-$REMOTE_LAB/credentials.env}"
 export MYFLAMES_LIVE_LABS=1
 
 # The GA matrix check for the ga lane: any live_writes_ga server running.
@@ -104,6 +107,8 @@ pxc_lane=""
 writes_lane=""
 ga_lane=""
 kill_lane=""
+remote_lane=""
+remote_need=0
 proxysql_lane=""
 proxysql_labs=""
 ic_labs=""
@@ -124,6 +129,7 @@ case "$selection" in
             pxc_lane="live_topology_pxc"; pxc_labs="pxc" ;;
   ga)       labs="";                    ga_lane="live_writes_ga" ;;
   kill)     labs="galera pxc";          kill_lane="live_kill"; kill_labs="galera pxc" ;;
+  remote)   labs="";                    remote_need=1; remote_lane="live_remote_service" ;;
   all)      labs="ic galera pxc proxysql"
             ic_lane="live_ic_group_routing live_topology_ic live_shell"
             ic_labs="ic proxysql"
@@ -134,6 +140,7 @@ case "$selection" in
             pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
             writes_lane="live_writes"; writes_labs="ic galera"
             kill_lane="live_kill"; kill_labs="galera pxc"
+            remote_need=1; remote_lane="live_remote_service"
             ga_up && ga_lane="live_writes_ga" ;;
 esac
 
@@ -156,6 +163,10 @@ for lab in $need_up; do
 done
 if [ -n "$labs" ]; then
   bash scripts/cluster-matrix.sh check $labs
+fi
+if [ "$remote_need" = 1 ]; then
+  bash scripts/remote-lab.sh check > /dev/null 2>&1 || bash scripts/remote-lab.sh up
+  bash scripts/remote-lab.sh check
 fi
 
 tmp=$(mktemp -d)
@@ -220,6 +231,8 @@ pids=""
 # The ga lane writes only to GA matrix servers, which no cluster suite
 # touches, so it can run in parallel with the cluster lanes.
 [ -n "$ga_lane" ]     && { run_lane ga "" $ga_lane &                  pids="$pids $!"; }
+# The remote lane talks only to mf-remote-mysql80 and mf-remote-mariadb1011.
+[ -n "$remote_lane" ] && { run_lane remote "" $remote_lane &          pids="$pids $!"; }
 rc=0
 for pid in $pids; do wait "$pid" || rc=1; done
 
@@ -235,7 +248,7 @@ for pid in $pids; do wait "$pid" || rc=1; done
 # and its lock-wait tests hold locks, so it never overlaps another suite.
 [ -n "$kill_lane" ] && run_lane kill "$kill_labs" $kill_lane
 
-for lane in ic galera pxc proxysql writes kill ga; do
+for lane in ic galera pxc proxysql writes kill ga remote; do
   [ -f "$tmp/$lane.log" ] || continue
   grep -E '^(PASS|FAIL|ERROR|SKIP) ' "$tmp/$lane.log" || true
   [ "$(cat "$tmp/$lane.rc" 2>/dev/null || echo 1)" = "0" ] || {

@@ -189,7 +189,7 @@ const topologyReports = {
         topoNode("proxy", { label: "ProxySQL", host: "10.0.0.16", port: 6032,
           role: "proxy", product: "ProxySQL", version: "3.0.2" }),
         { id: topoPeerId, kind: "peer", profile_id: null, label: "10.0.0.77:3306", host: "10.0.0.77", port: 3306,
-          server_uuid: null, seen_by: ["p-ic-2"], reason: "Not in this group" },
+          server_uuid: null, seen_by: ["p-ic-2"], reason: "Not in this topology" },
       ],
       edges: [
         { from: "p-ic-1", to: "p-ic-2", kind: "replication", evidence: "server_uuid", verified: true, state: "running", label: "Replication" },
@@ -266,7 +266,7 @@ const extra = {
   "/api/connect": (body) => {
     const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
     const members = profiles.filter((p) => (p.group || "") === name);
-    if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+    if (!members.length) return { status: 400, body: { error: "No saved connection belongs to this topology." } };
     const active = members.find((m) => m.id === primaryId) || members[0];
     const type = members.some((m) => m.type !== "development") ? "production" : "development";
     return ok({
@@ -421,7 +421,7 @@ const backToList = async () => {
 
 try {
   // home-groups: Home with two group cards (members listed, Open on each),
-  // the Saved connections heading and New group… beside Add connection.
+  // the Database connections heading and New group… beside Add connection.
   await view("home-groups", async () => {
     await page.click('.main-nav button[data-place="home"]');
     await page.waitForSelector('[data-testid="home-group-connections"]', { visible: true });
@@ -435,9 +435,9 @@ try {
       return true;
     });
     await until(() => [...document.querySelectorAll(".connections h3")]
-      .some((e) => e.textContent.trim() === "Saved connections"));
+      .some((e) => e.textContent.trim() === "Database connections"));
     await until(() => [...document.querySelectorAll(".connections-header-actions button")]
-      .some((b) => b.textContent.includes("New group…"))
+      .some((b) => b.textContent.includes("New topology…"))
       && [...document.querySelectorAll(".connections-header-actions button")]
         .some((b) => b.textContent.includes("Add connection")));
   });
@@ -454,15 +454,15 @@ try {
 
   // Open the Group connection for the next two views.
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection mf-ic"]');
-  await until(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection mf-ic"));
+  await page.click('button[aria-label="Open topology mf-ic"]');
+  await until(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic"));
 
   // group-editor-sheet: Edit group… from the picker.
   await view("group-editor-sheet", async () => {
     await openConnectionPicker(page);
-    await page.click('.picker-panel button[aria-label="Edit group mf-ic"]');
+    await page.click('.picker-panel button[aria-label="Edit topology mf-ic"]');
     await page.waitForSelector("dialog.group-editor-sheet[open]", { visible: true });
-    await until(() => document.querySelector('dialog.group-editor-sheet input[aria-label="Group name"]')?.value === "mf-ic");
+    await until(() => document.querySelector('dialog.group-editor-sheet input[aria-label="Topology name"]')?.value === "mf-ic");
   });
   await page.keyboard.press("Escape");
   await until(() => !document.querySelector("dialog.group-editor-sheet"));
@@ -567,7 +567,7 @@ try {
 
   // The cluster views run on a plain saved connection.
   await chooseConnection(page, "p-ic-1");
-  await until(() => !document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection"));
+  await until(() => !document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic"));
 
   // cluster-actions: the overview action band, a disabled action's message
   // with its reason and its GRANT to copy.
@@ -726,7 +726,7 @@ try {
       schema_version: "app-update-1.0", current_version: current,
       latest_version: latest, update_available: true,
       release_title: `myflames ${latest}`, published_at: "", checked_at: checked,
-      release_notes: "## Release highlights\n\n- **Group connections** open a group as one connection, with `sql_mode` inline code.\n- A second bullet with <img src=x onerror=alert(1)> inside.\n\nA closing paragraph.",
+      release_notes: "## Release highlights\n\n- **Topologies** open a topology as one connection, with `sql_mode` inline code.\n- A second bullet with <img src=x onerror=alert(1)> inside.\n\nA closing paragraph.",
       html_url: "https://github.com/vgrippa/myflames/releases",
       asset_name: null, asset_url: null, asset_size: null,
       last_check: { checked_at: checked, outcome: "available", current_version: current, latest_version: latest, reason: null },

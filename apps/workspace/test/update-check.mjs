@@ -46,7 +46,7 @@ const record = (outcome, extra = {}) => ({ checked_at: iso(), outcome, current_v
   latest_version: outcome === "failed" ? null : outcome === "available" ? "3.2.0" : "3.1.0", reason: null, ...extra });
 const info = (last, extra = {}) => ({ schema_version: "app-update-1.0", current_version: "3.1.0",
   latest_version: last.latest_version || "3.1.0", update_available: last.outcome === "available",
-  release_title: "myflames 3.2.0", release_notes: "## Release highlights\n\n- **Group connections** open a group as one connection, with `sql_mode` inline code.\n- A second bullet with <img src=x onerror=alert(1)> inside.\n\nA closing paragraph.", published_at: "", html_url: "https://github.com/vgrippa/myflames/releases",
+  release_title: "myflames 3.2.0", release_notes: "## Release highlights\n\n- **Topologies** open a topology as one connection, with `sql_mode` inline code.\n- A second bullet with <img src=x onerror=alert(1)> inside.\n\nA closing paragraph.", published_at: "", html_url: "https://github.com/vgrippa/myflames/releases",
   asset_name: null, asset_url: null, asset_size: null, checked_at: last.checked_at, last_check: last, ...extra });
 async function waitStatus(pattern, scope = updates) {
   await page.waitForFunction((s, p) => new RegExp(p).test([...(document.querySelector(`${s} .update-check`)?.children || [])]

@@ -1,4 +1,5 @@
 import type { ChartData } from "./charts/core/types";
+import type { SshConnection } from "./filesApi";
 
 export type View =
   | "flamegraph"
@@ -564,19 +565,23 @@ export type GroupSaveResult = {
   groups: ProfileGroup[];
   /** The whole saved-connections list after the edit (never a password). */
   profiles: Profile[];
+  /** The whole saved SSH connection list after the edit (never a secret); absent from an older backend. */
+  ssh_connections?: SshConnection[];
 };
 /** Create or edit one connection group (rename with previousName); the saved
- * connections of members that leave the group stay. */
-export function saveConnectionGroup(name: string, profileIds: string[], previousName?: string, signal?: AbortSignal) {
+ * connections of members that leave the group stay. sshIds, when given, are
+ * exactly the group's SSH members; without it SSH membership stays. */
+export function saveConnectionGroup(name: string, profileIds: string[], previousName?: string, signal?: AbortSignal, sshIds?: string[]) {
   return api<GroupSaveResult>("profiles/groups/save", {
     name,
     profile_ids: profileIds,
+    ...(sshIds ? { ssh_ids: sshIds } : {}),
     ...(previousName ? { previous_name: previousName } : {}),
   }, signal);
 }
 /** Delete one connection group; its saved connections stay. */
 export function deleteConnectionGroup(name: string) {
-  return api<{ deleted: boolean; group: string; name: string; updated: string[]; groups: ProfileGroup[]; profiles: Profile[] }>(
+  return api<{ deleted: boolean; group: string; name: string; updated: string[]; groups: ProfileGroup[]; profiles: Profile[]; ssh_connections?: SshConnection[] }>(
     "profiles/groups/delete", { name });
 }
 /** The groups of a saved-connections list, as connection_groups.list_groups

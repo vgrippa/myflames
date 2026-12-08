@@ -788,6 +788,9 @@
   min-height: 0;
   overflow: auto;
   padding: var(--space-3) var(--space-4) var(--space-4);
+  /* Match the bottom padding so scrollIntoView/focus clears the status bar
+     instead of stopping flush on a subpixel boundary. */
+  scroll-padding-bottom: var(--space-4);
   font-size: var(--text-md);
   line-height: var(--leading-md);
   /* Long identifiers (performance_schema.table_io_waits_summary_by_index_usage)
@@ -2807,10 +2810,13 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 }
 .action-status[data-phase="idle"] {
   position: absolute;
+  top: 0;
+  left: 0;
   width: 1px;
   height: 1px;
-  /* Without it the box hangs 1 px past its container: at the bottom of the
-     window that is a page scroll bar on Windows. */
+  /* Without a top-left anchor and -1px margin, an idle live region inside a
+     non-positioned scroll container can sit past the viewport and add a
+     phantom page scroll bar that collapses when the action starts. */
   margin: -1px;
   overflow: hidden;
   clip-path: inset(50%);
@@ -2831,6 +2837,8 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 /* An idle status that keeps its (empty) line: nothing moves when it starts. */
 .action-status.keeps-line[data-phase="idle"] {
   position: static;
+  top: auto;
+  left: auto;
   width: auto;
   height: auto;
   margin: 0;
