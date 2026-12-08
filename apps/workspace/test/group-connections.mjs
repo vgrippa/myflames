@@ -877,7 +877,7 @@ try {
     await page.screenshot({ path: new URL(`home-groups-${width}-${theme}.png`, topoShots).pathname });
   }
   // --- The Saved connections heading leads the toolbar line: an h3 at the
-  // left, the controls in the middle, the count right-aligned, on one line.
+  // left, the count beside it and the Add connection button at the right end, on one line.
   const toolbarLine = () => page.evaluate(() => {
     const bar = document.querySelector(".connections-table-toolbar");
     const heading = bar.querySelector("h3.saved-connections-title");
@@ -887,13 +887,15 @@ try {
     return { tag: heading.tagName, text: heading.textContent.trim(),
       sameLine: Math.abs(mid(heading) - mid(count)) < 2,
       oneLine: rect(bar).height < 48,
-      countRight: Math.abs(rect(count).right - rect(bar).right) < 2 };
+      countBesideHeading: rect(count).left - rect(heading).right < 24,
+      addRight: Math.abs(rect(bar.querySelector("button.primary")).right - rect(bar).right) < 2 };
   });
   const lineCheck = (line, where) => {
     assert.equal(line.tag, "H3", `${where}: Database connections stays an h3`);
     assert.equal(line.text, "Database connections", `${where}: the heading keeps its text`);
     assert.ok(line.sameLine && line.oneLine, `${where}: the heading and the count share one toolbar line`);
-    assert.ok(line.countRight, `${where}: the count stays right-aligned`);
+    assert.ok(line.countBesideHeading, `${where}: the count sits beside the heading`);
+    assert.ok(line.addRight, `${where}: Add connection sits at the right end`);
   };
   lineCheck(await toolbarLine(), "720 px");
   // 720 px with two rows selected: Topology (2)… and Delete (2) join the same line.

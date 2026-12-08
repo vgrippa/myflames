@@ -2,7 +2,7 @@
 // that the Query editor and Server use. The UI says "connection"; requests
 // keep the `profiles/*` endpoints and `profile_id`.
 import { villageSQLLabel } from "./serverIdentity";
-import { lazy, Suspense, createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, clientMissingCode, profileGroups, type Connection, type ConnectionType, type GroupSaveResult, type Profile, type SecretStore } from "./api";
 import type { ConnectionsHost, ListFilter } from "./ConnectionsHub";
 import type { ConnRef } from "./connectionsModel";
@@ -19,11 +19,11 @@ const GroupEditorSheet = lazy(() => import("./GroupEditorSheet").then(module => 
 const ReadinessFacts = lazyComponent(() => import("./readiness").then((m) => m.ReadinessFacts));
 void ReadinessFacts.preload().catch(() => {});
 import { connectionKey, connectionLabel, hostHasSpace, sshKey, trimPasted, trimPastedEnd } from "./binding";
-import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, InfoPopover, InspectorContext, Popover, closePopovers,
+import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, InspectorContext, Popover, closePopovers,
   Segmented, Select, ViewLayout, useFocusScope, type Column, type InspectorContent } from "./kit";
 import { usePrivileges } from "./privileges";
 import { lazyComponent } from "./lazy";
-import { defaultConnection, relativeTime, SSL_MODES, type SessionConnection } from "./session";
+import { defaultConnection, relativeTime, type SessionConnection } from "./session";
 
 // The Map and List views of the four kinds of connection (and their reads,
 // selection and sheets) load beside the first render, like the readiness strip.
@@ -32,7 +32,14 @@ const ConnectionsHub = lazy(loadHub);
 void loadHub().catch(() => {});
 const VIEW_KEY = "myflames.connections.view";
 const ImportConnections = lazy(() => import("./ImportConnections").then(module => ({ default: module.ImportConnections })));
-const RemoteSettingsBody = lazyComponent(() => import("./RemoteSettings").then((m) => m.RemoteSettingsBody));
+// The form's fields below the first ones and its SSH and Remote management
+// sections live in their own chunk, loaded beside the first render. The form
+// body mounts once it is here, so every field is present together (no field
+// appears a tick after the form opens).
+type FormSections = typeof import("./ConnectionFormSections");
+let formSections: FormSections | null = null;
+const loadFormSections = () => import("./ConnectionFormSections").then((m) => (formSections = m));
+void loadFormSections().catch(() => {});
 
 /** connection/test: the version, the product named in @@version_comment, and the bounded database list. */
 type ConnectionTestResult = {
@@ -49,10 +56,7 @@ type ConnectionTestResult = {
   through_ssh?: string;
 };
 const SYSTEM_DATABASES = ["mysql", "sys", "performance_schema", "information_schema", "villagesql"];
-const TYPE_DATABASE_OPTION = "__type_database__";
-const SHOW_SYSTEM_DATABASES_OPTION = "__show_system_databases__";
-const HIDE_SYSTEM_DATABASES_OPTION = "__hide_system_databases__";
-function isSystemDatabase(name: string, flavor?: string) {
+export function isSystemDatabase(name: string, flavor?: string) {
   const database = name.trim().toLowerCase();
   return SYSTEM_DATABASES.includes(database) && (database !== "villagesql" || flavor === "villagesql");
 }
@@ -201,16 +205,6 @@ export function connectionSafety(active: ActiveConnection, profiles: Profile[] |
   };
 }
 export const TYPE_LABEL: Record<ConnectionType, string> = { production: "Production", development: "Development" };
-/** What each type confirms, for the ⓘ next to Type. */
-function TypeInfo() {
-  return (
-    <InfoPopover label="About connection types">
-      <p>Production asks before every change myflames sends. Development asks only before risky ones: DDL, KILL, SET GLOBAL, and UPDATE or DELETE without a key.</p>
-      <p>Read-only refuses every change, whatever the type. A connection used without saving is Production.</p>
-    </InfoPopover>
-  );
-}
-/** The small dot that names a connection's type (purple for Production, teal for Development). */
 export function TypeDot({ type, readOnly }: { type: ConnectionType; readOnly?: boolean }) {
   const label = readOnly ? `${TYPE_LABEL[type]}, read-only` : TYPE_LABEL[type];
   return <span className={`type-dot is-${readOnly ? "read-only" : type}`} role="img" aria-label={label} title={label} />;
@@ -438,6 +432,8 @@ export function Connections({
 }) {
   // null: the form is closed. "": a new connection. Otherwise the id being edited.
   const [importingConnections, setImportingConnections] = useState(false);
+  const [, setSectionsLoaded] = useState(formSections !== null);
+  useEffect(() => { if (!formSections) void loadFormSections().then(() => setSectionsLoaded(true), () => {}); }, []);
   const [readinessNote, setReadinessNote] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Connection>(blank);
@@ -573,10 +569,6 @@ export function Connections({
   const nameProblem = duplicateProfile
     ? `A saved connection named ${(duplicateProfile.name || "").trim()} already exists.`
     : "";
-  const userSchemas = schemas.filter((s) => !isSystemDatabase(s, schemaFlavor));
-  const systemSchemas = schemas.filter((s) => isSystemDatabase(s, schemaFlavor));
-  const visibleSchemas = showSystemSchemas ? [...userSchemas, ...systemSchemas] : userSchemas;
-  const showSchemaSelect = schemas.length > 0 && !typingSchema && !schemasError;
   const canRemember = !!secretStore?.available;
   const movedFromDevelopment = !!devFor && devFor.key !== endpoint(draft);
   const shownType: ConnectionType = devFor && !movedFromDevelopment ? "development" : "production";
@@ -1033,7 +1025,8 @@ export function Connections({
       </div>
     </Popover>;
   }
-  const form = (
+  const FS = formSections;
+  const form = !FS ? <p role="status" className="hint">Loading the form…</p> : (
         <div
           className="connection-panel"
           ref={formRef}
@@ -1093,183 +1086,17 @@ export function Connections({
                 />
               </label>
             </div>
-            <div className="password-field">
-              <label className="field">
-                Password
-                <input
-                  type="password"
-                  autoComplete="current-password"
-                  value={draft.password || ""}
-                  placeholder={usingSaved ? "Saved password" : ""}
-                  aria-describedby={
-                    savedPassword
-                      ? "saved-password-hint"
-                      : editingId
-                        ? "no-saved-password-hint"
-                        : undefined
-                  }
-                  onChange={(e) => edit("password", e.target.value)}
-                />
-              </label>
-              {editingId && !savedPassword && (
-                <p className="hint" id="no-saved-password-hint">
-                  No password is saved for this connection. Enter it to connect
-                  {canRemember ? "; Save connection asks whether to keep it." : "."}
-                </p>
-              )}
-              {savedPassword && (
-                <div className="saved-password">
-                  <p className="hint" id="saved-password-hint">
-                    {usingSaved
-                      ? `Using the password ${storedIn(profile?.secret_backend, profile?.secret_backend_label)}. Type a password to use a different one for this session.`
-                      : "Using the typed password for this session. Clear the field to use the saved one."}
-                  </p>
-                  <button
-                    className="text-button"
-                    disabled={busy}
-                    aria-busy={forgetting || undefined}
-                    aria-disabled={forgetting || undefined}
-                    onClick={() => { if (editingId && !forgetting) void forget(editingId); }}
-                  >
-                    {forgetting ? "Forgetting…" : "Forget saved password"}
-                  </button>
-                </div>
-              )}
-            </div>
-            <label className="field">
-              Default database
-              {showSchemaSelect ? (
-                <Select
-                  label="Default database"
-                  value={draft.database}
-                  options={[
-                    ["", "None"],
-                    ...(draft.database && !visibleSchemas.includes(draft.database)
-                      ? [[draft.database, draft.database] as [string, string]]
-                      : []),
-                    ...visibleSchemas.map((s): [string, string] => [s, s]),
-                    ...(systemSchemas.length > 0
-                      ? [
-                          (showSystemSchemas
-                            ? [HIDE_SYSTEM_DATABASES_OPTION, "Hide system databases"]
-                            : [SHOW_SYSTEM_DATABASES_OPTION, "Show system databases"]) as [string, string],
-                        ]
-                      : []),
-                    [TYPE_DATABASE_OPTION, "Type a name…"],
-                  ]}
-                  onChange={(v) => {
-                    if (v === SHOW_SYSTEM_DATABASES_OPTION) {
-                      setShowSystemSchemas(true);
-                      return;
-                    }
-                    if (v === HIDE_SYSTEM_DATABASES_OPTION) {
-                      setShowSystemSchemas(false);
-                      return;
-                    }
-                    if (v === TYPE_DATABASE_OPTION) {
-                      setTypingSchema(true);
-                      window.setTimeout(() => schemaInputRef.current?.focus());
-                      return;
-                    }
-                    edit("database", v);
-                  }}
-                />
-              ) : (
-                <input
-                  ref={schemaInputRef}
-                  aria-label="Default database"
-                  list="schema-list"
-                  value={draft.database}
-                  aria-describedby={schemasError ? "connection-schema-hint" : undefined}
-                  onChange={(e) => edit("database", e.target.value)}
-                />
-              )}
-              <datalist id="schema-list">
-                {visibleSchemas.map((s) => (
-                  <option key={s} value={s} />
-                ))}
-              </datalist>
-              {schemasError && (
-                <span className="hint" id="connection-schema-hint">
-                  Could not read the database list ({schemasError}). Type a database name instead.
-                </span>
-              )}
-            </label>
-            <label className="field">
-              Topology
-              <input
-                list="connection-group-list"
-                maxLength={80}
-                value={draft.group || ""}
-                aria-describedby="connection-group-hint"
-                onChange={(e) => edit("group", e.target.value)}
-              />
-              <datalist id="connection-group-list">
-                {existingGroups.map((g) => (
-                  <option key={g} value={g} />
-                ))}
-              </datalist>
-              <span className="hint" id="connection-group-hint">
-                Connections in the same topology may be read together to draw a cluster or replication environment. myflames never reads a saved connection outside the topology of the connection in use.
-              </span>
-            </label>
+            <FS.PasswordField draft={draft} edit={edit} editingId={editingId} usingSaved={usingSaved} savedPassword={savedPassword}
+              canRemember={canRemember} backend={profile?.secret_backend} backendLabel={profile?.secret_backend_label} busy={busy}
+              forgetting={forgetting} forget={(id) => void forget(id)} />
+            <FS.SchemaAndTopologyFields draft={draft} edit={edit} schemas={schemas} schemasError={schemasError} flavor={schemaFlavor}
+              typing={typingSchema} setTyping={setTypingSchema} showSystem={showSystemSchemas} setShowSystem={setShowSystemSchemas}
+              schemaInputRef={schemaInputRef} existingGroups={existingGroups} />
           </div>
-          <div className="connection-safety" role="group" aria-labelledby="connection-type-label">
-            <div className="safety-field">
-              <span className="field-label" id="connection-type-label">
-                Type
-                <TypeInfo />
-              </span>
-              <Segmented<ConnectionType>
-                label="Connection type"
-                className="type-control"
-                value={shownType}
-                onChange={chooseType}
-                options={[
-                  { value: "production", label: "Production", title: "Asks before every change" },
-                  { value: "development", label: "Development", title: "Asks only before risky changes" },
-                ]}
-              />
-            </div>
-            <Checkbox className="read-only-field" checked={draft.read_only === true} onChange={(v) => edit("read_only", v)}>
-              Read-only
-            </Checkbox>
-          </div>
-          {movedFromDevelopment ? (
-            <p className="hint safety-hint is-warning" role="note">
-              Development covers {devFor!.label} only. Other host, port, user or TLS settings are Production until you
-              choose Development again.
-            </p>
-          ) : (
-            !editingId &&
-            shownType === "development" && (
-              <p className="hint safety-hint" role="note">
-                Development applies once saved. Used without saving, a connection is Production.
-              </p>
-            )
-          )}
-          <details>
-            <summary>TLS settings</summary>
-            <div className="connection-fields">
-              <label className="field">
-                TLS mode
-                <Select
-                  value={draft.ssl_mode}
-                  onChange={(v) => edit("ssl_mode", v)}
-                  options={SSL_MODES.map((m): [string, string] => [m, m])}
-                />
-              </label>
-              <label className="field">
-                CA file path
-                <input
-                  value={draft.ssl_ca || ""}
-                  onChange={(e) => edit("ssl_ca", e.target.value)}
-                />
-              </label>
-            </div>
-          </details>
-          <SshSettings draft={draft} edit={edit} formKey={formGen.current} />
-          <RemoteSettings
+          <FS.ConnectionSafetyAndTls draft={draft} edit={edit} editingId={editingId} shownType={shownType} chooseType={chooseType}
+            movedFromDevelopment={movedFromDevelopment} devForLabel={devFor?.label || ""} />
+          <FS.SshSettings draft={draft} edit={edit} formKey={formGen.current} />
+          <FS.RemoteSettings
             profileId={editingId || ""}
             formKey={formGen.current}
             saveRev={profileSaveRev}
@@ -1496,10 +1323,10 @@ export function Connections({
   <>
         <div className="connections-table-toolbar">
           {!loading && !loadError && <h3 className="group-connections-title saved-connections-title">Database connections</h3>}
+          <span className="connections-count">{f ? f.count(savedShown, savedTotal, "connection") : `${savedTotal} ${savedTotal === 1 ? "connection" : "connections"}`}</span>
           {editingId === null && selectedSaved.length > 0 && <button className="button" disabled={deleting || saving} onClick={() => openNewGroup(selectedSaved.map(row => row.key))}>Topology ({selectedSaved.length})…</button>}
           {editingId === null && !!selectedRows.length && <button className="button" disabled={deleting || saving} onClick={() => askDelete(selectedRows)}>Delete ({selectedRows.length})</button>}
           <button ref={addButtonRef} type="button" className="button small primary" disabled={deleting || saving} onClick={() => openForm()}><Icon name="plus" size={14} /> Add connection</button>
-          <span className="connections-count">{f ? f.count(savedShown, savedTotal, "connection") : `${savedTotal} ${savedTotal === 1 ? "connection" : "connections"}`}</span>
         </div>
         <div ref={tableRef} id="connections-table" tabIndex={-1} aria-label="Connections table" data-compact={phone || editingId !== null || !!hubInspector || undefined} onClick={e => {
           // A plain click on a saved connection's row shows it in the inspector (side panel only, never
@@ -1833,160 +1660,4 @@ export function sshProblem(c: Partial<Connection>): string {
     return "SSH user: letters, digits, dots, hyphens, underscores or @, not starting with a hyphen or @.";
   if (port && !(Number.isInteger(port) && port >= 1 && port <= 65535)) return "Enter an SSH port from 1 to 65535, or leave it empty.";
   return "";
-}
-/** ssh/hosts (ssh-hosts-1.0): Host aliases of ~/.ssh/config, and whether ssh is installed. */
-type SshHosts = { hosts: string[]; ssh_found: boolean; message: string };
-
-/** Connect through SSH: the SSH host (a pick list of the Host aliases in
- * ~/.ssh/config, or any host name), SSH user and SSH port. Open while the
- * form's connection goes through SSH. */
-function SshSettings({ draft, edit, formKey }: {
-  draft: Connection;
-  edit: <K extends keyof Connection>(key: K, value: Connection[K]) => void;
-  /** Changes when the form opens another connection. */
-  formKey: number;
-}) {
-  const through = trimPasted(draft.ssh_host || "");
-  const [open, setOpen] = useState(!!through);
-  const [hosts, setHosts] = useState<SshHosts | null>(null);
-  const asked = useRef(false);
-  const listId = useId(), problemId = useId(), hintId = useId();
-  const problem = sshProblem(draft);
-  // Another connection in the form: open only when it goes through SSH.
-  useEffect(() => setOpen(!!trimPasted(draft.ssh_host || "")), [formKey]);
-  // The aliases are read once, when the section is first opened.
-  useEffect(() => {
-    if (!open || asked.current) return;
-    asked.current = true;
-    api<SshHosts>("ssh/hosts", {}).then(setHosts, () => setHosts({ hosts: [], ssh_found: true, message: "" }));
-  }, [open]);
-  return (
-    // No class: a plain <details> gets the shared disclosure chevron (kit.css), like TLS settings.
-    <details data-section="ssh" open={open} onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
-      <summary>Connect through SSH{through ? ` · ${through}` : ""}</summary>
-      <div className="connection-fields">
-        <label className="field">
-          SSH host
-          <input
-            list={listId}
-            value={draft.ssh_host || ""}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            placeholder="Host alias or host name"
-            aria-invalid={problem ? true : undefined}
-            aria-describedby={problem ? `${problemId} ${hintId}` : hintId}
-            onChange={(e) => edit("ssh_host", e.target.value)}
-          />
-          <datalist id={listId}>
-            {(hosts?.hosts || []).map((h) => (
-              <option key={h} value={h} />
-            ))}
-          </datalist>
-        </label>
-        {/* Port before user, like the database's Port and User above. */}
-        <div className="field-pair">
-          <label className="field">
-            SSH port
-            <input
-              type="number"
-              min="1"
-              max="65535"
-              value={draft.ssh_port || ""}
-              placeholder="22"
-              onChange={(e) => edit("ssh_port", e.target.value === "" ? 0 : +e.target.value)}
-            />
-          </label>
-          <label className="field">
-            SSH user
-            <input
-              value={draft.ssh_user || ""}
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              placeholder="From ~/.ssh/config"
-              onChange={(e) => edit("ssh_user", e.target.value)}
-            />
-          </label>
-        </div>
-      </div>
-      {problem && <span className="form-error" id={problemId} role="alert">{problem}</span>}
-      <p className="hint" id={hintId}>
-        Uses your SSH keys or agent. Password sign-in to SSH is not supported.
-        {through ? " Host and Port above are the database as the SSH host reaches it, often 127.0.0.1." : ""}
-      </p>
-      {hosts && !hosts.ssh_found && <p className="hint safety-hint is-warning" role="note">{hosts.message}</p>}
-    </details>
-  );
-}
-
-/** Remote management section shell: keeps <details>, <summary> focus handling
- * and the unsaved hint eager; loads RemoteSettingsBody lazily on first open. */
-function RemoteSettings({
-  profileId,
-  formKey,
-  saveRev,
-  openRequest,
-  onOpenFiles,
-  onLinkChanged,
-}: {
-  profileId: string;
-  formKey: number;
-  saveRev: number;
-  openRequest: number;
-  onOpenFiles?: () => void;
-  /** The link to an SSH connection was saved or removed here: the Connections views read it again. */
-  onLinkChanged?: () => void;
-}) {
-  const lastSummary = useRef<string | null>(null);
-  const [state, setState] = useState(() => ({ formKey, open: openRequest > 0, req: openRequest }));
-  const [summary, setSummary] = useState<{ target: string; text: string }>({ target: "", text: "" });
-  const lastOpenRequest = useRef(0);
-  const openedFor = useRef("");
-  const detailsRef = useRef<HTMLDetailsElement>(null);
-  const summaryRef = useRef<HTMLElement>(null);
-  const isOpen = state.req !== openRequest ? true : state.formKey === formKey ? state.open : false;
-  const currentTarget = profileId ? `${formKey}:${profileId}` : "";
-
-  useEffect(() => {
-    if (openRequest === lastOpenRequest.current) return;
-    lastOpenRequest.current = openRequest;
-    setState({ formKey, open: true, req: openRequest });
-    window.setTimeout(() => {
-      detailsRef.current?.scrollIntoView({ block: "nearest" });
-      summaryRef.current?.focus();
-    });
-  }, [openRequest, formKey]);
-
-  if (isOpen && currentTarget) openedFor.current = currentTarget;
-  const showBody = !!currentTarget && (isOpen || openedFor.current === currentTarget);
-  const summarySuffix = summary.target === currentTarget ? summary.text : "";
-
-  return (
-    <details
-      ref={detailsRef}
-      data-section="remote"
-      open={isOpen}
-      onToggle={(e) => setState({ formKey, open: (e.currentTarget as HTMLDetailsElement).open, req: openRequest })}
-    >
-      <summary ref={summaryRef}>Remote management{summarySuffix}</summary>
-      {!profileId ? (
-        <p className="hint">Save the connection first.</p>
-      ) : showBody ? (
-        <RemoteSettingsBody
-          key={currentTarget}
-          profileId={profileId}
-          formKey={formKey}
-          saveRev={saveRev}
-          open={isOpen}
-          onOpenFiles={onOpenFiles}
-          onSummary={(text) => {
-            if (lastSummary.current !== null && lastSummary.current !== text) onLinkChanged?.();
-            lastSummary.current = text;
-            setSummary((prev) => (prev.target === currentTarget && prev.text === text ? prev : { target: currentTarget, text }));
-          }}
-        />
-      ) : null}
-    </details>
-  );
 }
