@@ -789,9 +789,9 @@ class LifecycleConnection(MySQLConnection):
     def _run_with_defaults(self, sql, extra_flags, timeout, defaults_path, retain_partial_stdout=False,
                            charset_guard=True):
         from .connector import _charset_guard_run_failed, _wrap_non_ascii_run
-        wire_sql, guarded = _wrap_non_ascii_run(sql) if charset_guard else (sql, False)
         flags = list(extra_flags or [])
-        if guarded and '--skip-reconnect' not in flags:
+        wire_sql, guard_meta = _wrap_non_ascii_run(sql, extra_flags=flags) if charset_guard else (sql, None)
+        if guard_meta and '--skip-reconnect' not in flags:
             flags.append('--skip-reconnect')
         argv = self._build_argv('', flags, defaults_path=defaults_path)[:-2]
         if self.socket:
@@ -815,19 +815,25 @@ class LifecycleConnection(MySQLConnection):
                 error = ConnectorError(EXPIRED_PASSWORD_MESSAGE)
                 error.server_error_code = 1862
                 raise error
-            if guarded and _charset_guard_run_failed(raw, proc.stdout):
+            if guard_meta and _charset_guard_run_failed(raw, proc.stdout, guard_meta):
                 error = ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
                 error.server_error_code = 1242
                 raise error
             message = dbops.redact(raw, self.password)
             code = dbops.error_code(raw)
-            error = (PartialReadError(message, _client_text(proc.stdout))
+            out_text = _client_text(proc.stdout)
+            if guard_meta and guard_meta['markers']:
+                out_text = dbops.strip_target_guard_markers(out_text, guard_meta['markers'])
+            error = (PartialReadError(message, out_text)
                      if retain_partial_stdout and _server_read_error(raw)
                      else ConnectorError(message))
             error.server_error_code = code
             raise error
         from .connector import _client_text
-        return _client_text(proc.stdout)
+        out_text = _client_text(proc.stdout)
+        if guard_meta and guard_meta['markers']:
+            out_text = dbops.strip_target_guard_markers(out_text, guard_meta['markers'])
+        return out_text
 
 
 def _verification(check, status, reason, **extra):

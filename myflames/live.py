@@ -728,9 +728,10 @@ class LiveJob:
                     if charset_guarded:
                         from . import dbops
                         guard = own + dbops.charset_session_guard()[0]
-                        delimiter = dbops.choose_packet_delimiter((guard, plan_sql))
+                        guard_ack = own + "SELECT '%s:guard_ok';" % marker
+                        delimiter = dbops.choose_packet_delimiter((guard, guard_ack, plan_sql))
                         script += (section('plan') + 'DELIMITER ' + delimiter + '\n' +
-                                   guard + ' ' + plan_sql + '\n' + delimiter + '\nDELIMITER ;\n')
+                                   guard + ' ' + guard_ack + ' ' + plan_sql + '\n' + delimiter + '\nDELIMITER ;\n')
                     else:
                         script += section('plan') + plan_sql + '\n;\n'
                     if self.trace: script += own + "SET SESSION optimizer_trace='enabled=off';\n"
@@ -741,10 +742,14 @@ class LiveJob:
                     script += section('done') + own + 'ROLLBACK;\n'
                     output, diagnostics = self._run_script(conn, script, marker)
                     sections = _sections(output, marker)
-                    raw = sections.get('plan', '')
-                    if charset_guarded and not raw and 'ERROR 1242' in (diagnostics or ''):
-                        from . import dbops
-                        raise ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
+                    if charset_guarded:
+                        guard_passed = 'guard_ok' in sections
+                        raw = sections.get('guard_ok', '') if guard_passed else sections.get('plan', '')
+                        if not guard_passed and 'ERROR 1242' in (diagnostics or ''):
+                            from . import dbops
+                            raise ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
+                    else:
+                        raw = sections.get('plan', '')
                     try:
                         from .plan_input import _plan
                         _, root, _, _ = _plan({'plan': raw})

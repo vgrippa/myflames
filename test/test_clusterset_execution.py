@@ -33,6 +33,7 @@ def topology():
     # whole batch and cannot supply a super_read_only observation.
     conn = F.conn("ic-8.4-clusterset-primary")
     conn.scenario["tables"]["performance_schema.replication_group_member_actions"] = [[0]]
+    conn.scenario["clusterset_routers"] = [[1, "cs-1", None, "rw", "router", "9.7.1", "{}"]]
     report = fixtures.clusterset_reads(cluster.read_status(conn))
     cs = report["clusterset"]
     primary = next(item for item in cs["clusters"] if item["role"] == "PRIMARY")
@@ -42,8 +43,6 @@ def topology():
         if item.get("role") == "REPLICA" and item.get("channel"):
             item["channel"]["source"] = address
             item["channel"]["source_uuid"] = primary_uuid
-    cs["routers"] = [{"id": 1, "name": "router::rw", "options": {}, "version": "9.7.1"}]
-    cs["routing_options"] = {"options": {}}
     return report
 
 
@@ -506,7 +505,8 @@ class EndpointExecutionTests(EndpointHarness):
                 elif change == "router_tag_type":
                     cs["routers"][0]["options"]["tags"]["active"] = 0
                 elif change == "added":
-                    cs["routers"].append({"id": 2, "name": "another::rw", "options": {}})
+                    cs["routers"].append(cluster._ClusterSetRouter(
+                        {"id": 2, "name": "another::rw", "options": {}}, clusterset_id="cs-1", cluster_id=None))
                 else:
                     cs["routers"].clear()
                 self.assertEqual(cs["view_id"], view_id)
@@ -540,8 +540,12 @@ class EndpointExecutionTests(EndpointHarness):
 
     def test_switchover_accepts_unchanged_routing_in_a_different_row_order(self):
         cs = self.report["clusterset"]
-        cs["routers"] = [{"id": 1, "name": "router::r01", "options": {"tags": {"a": False, "b": 1}}},
-                         {"id": 2, "name": "router::r1", "options": {}}]
+        cs["routers"] = [
+            cluster._ClusterSetRouter({"id": 1, "name": "router::r01", "options": {"tags": {"a": False, "b": 1}}},
+                                      clusterset_id="cs-1", cluster_id=None),
+            cluster._ClusterSetRouter({"id": 2, "name": "router::r1", "options": {}},
+                                      clusterset_id="cs-1", cluster_id=None),
+        ]
         plan = self.plan("set_primary_cluster:drcluster")
         cs["routers"].reverse()
         cs["routers"][1]["options"]["tags"] = {"b": 1, "a": False}
@@ -567,7 +571,7 @@ class EndpointExecutionTests(EndpointHarness):
         self.assertNotEqual(hash_v1, hash_v2)
         actions = ("set_primary_cluster:drcluster", "remove_cluster:drcluster",
                    "remove_cluster_keep:drcluster", "set_routing_option", "set_routing_option:router::rw")
-        for location in ("defaults", "router"):
+        for location in ("defaults", "cluster", "router"):
             for action in actions:
                 with self.subTest(location=location, action=action):
                     self.report = copy.deepcopy(self.baseline)
@@ -575,9 +579,12 @@ class EndpointExecutionTests(EndpointHarness):
                     cs = self.report["clusterset"]
                     if location == "defaults":
                         cs["routing_options"]["options"] = {"guideline": "guid-same-id"}
+                    elif location == "cluster":
+                        self.report._clusterset_cluster_options["cid-1"] = {"guideline": "guid-same-id"}
                     else:
                         cs["routers"][0]["options"] = {"guideline": "guid-same-id"}
                     self.report._clusterset_guideline_hashes = {"guid-same-id": hash_v1}
+                    self.report._clusterset_guideline_attributes = {"instances": [], "routers": []}
                     plan = self.plan(action)
                     self.assertEqual(plan["expect"]["routing_configuration"]["guidelines"], {"guid-same-id": hash_v1})
                     self.assertEqual(plan["expect"]["server_identity"]["adminapi"]["routing"]["guidelines"],
@@ -591,6 +598,98 @@ class EndpointExecutionTests(EndpointHarness):
                     self.assertIn("Router routing changed after review", result["message"])
                     self.assertEqual(result["sent"], [])
                     self.assertEqual(self.sent, [])
+
+    def test_cluster_options_router_scope_and_guideline_attributes_refuse_on_drift(self):
+        doc = '{"version":"1.0","destinations":[{"name":"p","match":"true"}],"routes":[{"name":"rw","match":"true","destinations":[{"classes":["p"],"strategy":"first-available","priority":0}]}]}'
+        expected_hash = cluster._guideline_content_hash(doc)
+        # 1. SQL snapshot reads v2_clusters.router_options (including unreachable_quorum_allowed_traffic
+        # and cluster-level guideline) plus guideline-evaluated instance and router attributes.
+        conn = F.conn("ic-8.4-clusterset-primary")
+        conn.scenario["tables"]["mysql_innodb_cluster_metadata.schema_version"] = [[2, 4, 0]]
+        conn.scenario["tables"]["mysql_innodb_cluster_metadata.v2_clusters"] = [
+            ["cid-1", '{"unreachable_quorum_allowed_traffic":"read","guideline":"guid-cluster"}'],
+            ["cid-2", None],
+        ]
+        conn.scenario["clusterset_routers"] = [[1, "cs-1", "cid-1", "rw", "router", "9.7.1", "{}"]]
+        conn.scenario["tables"]["mysql_innodb_cluster_metadata.routing_guidelines"] = [["guid-cluster", doc]]
+        conn.scenario["guideline_instances"] = [
+            [1, "cid-1", F.SERVER_UUIDS[0], "=mf-ic-1:3306", "mf-ic-1:3306", '{"_hidden":false}', '"group-member"'],
+        ]
+        conn.scenario["guideline_routers"] = [
+            [1, "cs-1", "cid-1", '"6447"', '"6446"', None, None, None, '"mfcluster"'],
+        ]
+        conn.scenario["tables"]["performance_schema.replication_group_member_actions"] = [[0]]
+        report = _REAL_READ_STATUS(conn)
+        cfg = cluster._clusterset_routing_configuration(report["clusterset"], report)
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg["clusters"]["cid-1"],
+                         {"unreachable_quorum_allowed_traffic": "read", "guideline": "guid-cluster"})
+        self.assertEqual(cfg["clusters"]["cid-2"], {})
+        self.assertEqual(cfg["routers"][0]["clusterset_id"], "cs-1")
+        self.assertEqual(cfg["routers"][0]["cluster_id"], "cid-1")
+        self.assertEqual(cfg["guidelines"], {"guid-cluster": expected_hash})
+        self.assertEqual(cfg["guideline_attributes"]["instances"][0]["tags"], '{"_hidden":false}')
+        self.assertEqual(cfg["guideline_attributes"]["routers"][0]["attributes"]["LocalCluster"], '"mfcluster"')
+
+        # Denied v2_clusters preserves topology discovery but fails closed for routing configuration.
+        denied_conn = F.conn("ic-8.4-clusterset-primary")
+        denied_conn.scenario["tables"]["mysql_innodb_cluster_metadata.v2_clusters"] = ConnectorError(
+            "ERROR 1142 (42000): SELECT command denied to user for table 'v2_clusters'")
+        denied_conn.scenario["tables"]["performance_schema.replication_group_member_actions"] = [[0]]
+        denied_report = _REAL_READ_STATUS(denied_conn)
+        self.assertEqual(denied_report["clusterset"]["name"], "mfcs")
+        self.assertIsNone(denied_report._clusterset_cluster_options)
+        self.assertIsNone(cluster._clusterset_routing_configuration(denied_report["clusterset"], denied_report))
+
+        # 2. Pre-send refuses on cluster option, unreachable_quorum, router scope, or guideline attribute drift.
+        for drift in ("cluster_option", "unreachable_quorum", "router_cluster_id", "router_clusterset_id",
+                      "instance_tags", "instance_type", "router_local_cluster", "router_endpoint"):
+            with self.subTest(drift=drift):
+                self.report = copy.deepcopy(self.baseline)
+                self.sent.clear()
+                cs = self.report["clusterset"]
+                cs["routers"][0]._cluster_id = "cid-1"
+                self.report._clusterset_cluster_options["cid-1"] = {
+                    "unreachable_quorum_allowed_traffic": "none",
+                    "guideline": "guid-live",
+                }
+                self.report._clusterset_guideline_hashes = {"guid-live": expected_hash}
+                self.report._clusterset_guideline_attributes = {
+                    "instances": [
+                        {"id": 1, "cluster_id": "cid-1", "server_uuid": F.SERVER_UUIDS[0],
+                         "label": "mf-ic-1:3306", "endpoint": "mf-ic-1:3306",
+                         "tags": '{"_hidden":false}', "instance_type": '"group-member"'},
+                    ],
+                    "routers": [
+                        {"id": 1, "clusterset_id": "cs-1", "cluster_id": "cid-1",
+                         "attributes": {"ROEndpoint": '"6447"', "RWEndpoint": '"6446"',
+                                        "RWSplitEndpoint": None, "ROXEndpoint": None,
+                                        "RWXEndpoint": None, "LocalCluster": '"mfcluster"'}},
+                    ],
+                }
+                plan = self.plan("set_primary_cluster:drcluster")
+                view_id = cs["view_id"]
+                if drift == "cluster_option":
+                    self.report._clusterset_cluster_options["cid-2"] = {"read_only_targets": "all"}
+                elif drift == "unreachable_quorum":
+                    self.report._clusterset_cluster_options["cid-1"]["unreachable_quorum_allowed_traffic"] = "all"
+                elif drift == "router_cluster_id":
+                    cs["routers"][0]._cluster_id = "cid-2"
+                elif drift == "router_clusterset_id":
+                    cs["routers"][0]._clusterset_id = None
+                elif drift == "instance_tags":
+                    self.report._clusterset_guideline_attributes["instances"][0]["tags"] = '{"_hidden":true}'
+                elif drift == "instance_type":
+                    self.report._clusterset_guideline_attributes["instances"][0]["instance_type"] = '"read-replica"'
+                elif drift == "router_local_cluster":
+                    self.report._clusterset_guideline_attributes["routers"][0]["attributes"]["LocalCluster"] = '"drcluster"'
+                elif drift == "router_endpoint":
+                    self.report._clusterset_guideline_attributes["routers"][0]["attributes"]["RWEndpoint"] = '"6450"'
+                result = self.apply(plan)
+                self.assertEqual(cs["view_id"], view_id)
+                self.assertEqual(result["status"], "refused", result)
+                self.assertIn("Router routing changed after review", result["message"])
+                self.assertEqual(self.sent, [])
 
     def test_missing_or_unreadable_guideline_after_review_refuses_and_sql_snapshot_reads_guidelines(self):
         # 1. Verify SQL metadata snapshot reads routing_guidelines when active and fails closed when denied.
@@ -628,6 +727,7 @@ class EndpointExecutionTests(EndpointHarness):
         self.report = copy.deepcopy(self.baseline)
         self.report["clusterset"]["routing_options"]["options"] = {"guideline": "guid-live"}
         self.report._clusterset_guideline_hashes = {"guid-live": expected_hash}
+        self.report._clusterset_guideline_attributes = {"instances": [], "routers": []}
         plan = self.plan("set_primary_cluster:drcluster")
         self.report._clusterset_guideline_hashes = None
         result = self.apply(plan)
@@ -637,6 +737,7 @@ class EndpointExecutionTests(EndpointHarness):
 
         # 3. Tampering with bound guideline hash under the review token refuses before send.
         self.report._clusterset_guideline_hashes = {"guid-live": expected_hash}
+        self.report._clusterset_guideline_attributes = {"instances": [], "routers": []}
         tampered = copy.deepcopy(plan)
         tampered["expect"]["server_identity"]["adminapi"]["routing"]["guidelines"]["guid-live"] = "0" * 64
         result = self.apply(tampered)

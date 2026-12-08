@@ -102,21 +102,36 @@ _INSTANCE_MARKER = "r'myflames:instance "
 _CLUSTERSET_MARKER = "r'myflames:clusterset "
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _ROUTING_KEYS = ("target_cluster", "invalidated_cluster_policy", "stats_updates_frequency",
-                 "use_replica_primary_as_rw", "read_only_targets", "tags", "guideline")
+                 "use_replica_primary_as_rw", "read_only_targets",
+                 "unreachable_quorum_allowed_traffic", "tags", "guideline")
+_ROUTER_GUIDELINE_ATTRS = ("ROEndpoint", "RWEndpoint", "RWSplitEndpoint",
+                           "ROXEndpoint", "RWXEndpoint", "LocalCluster")
 
 # Static Python routing check executed from line 1 before ClusterSet switchover,
 # failover, removal and routing-option changes. Re-reads v2_cs_clustersets,
-# v2_routers and any active mysql_innodb_cluster_metadata.routing_guidelines
-# inside one REPEATABLE READ consistent read-only snapshot on Shell's global
-# session, comparing canonical type-strict JSON and SHA-256 guideline hashes.
+# v2_routers, v2_clusters and (when a guideline is active) routing_guidelines
+# plus guideline-evaluated instance and Router attributes inside one
+# REPEATABLE READ consistent read-only snapshot on Shell's global session,
+# comparing canonical type-strict JSON and SHA-256 guideline hashes.
 _ROUTING_GUARD_CODE = (
     "import hashlib as _mf_hashlib, json as _mf_json\n"
     "_mf_keys = ('target_cluster', 'invalidated_cluster_policy', 'stats_updates_frequency',\n"
-    "            'use_replica_primary_as_rw', 'read_only_targets', 'tags', 'guideline')\n"
+    "            'use_replica_primary_as_rw', 'read_only_targets',\n"
+    "            'unreachable_quorum_allowed_traffic', 'tags', 'guideline')\n"
+    "_mf_rtr_attrs = ('ROEndpoint', 'RWEndpoint', 'RWSplitEndpoint',\n"
+    "                 'ROXEndpoint', 'RWXEndpoint', 'LocalCluster')\n"
     "def _mf_no_const(_v):\n"
     "    raise ValueError('non-JSON constant')\n"
     "def _mf_canon(_v):\n"
     "    return _mf_json.dumps(_v, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)\n"
+    "def _mf_json_opt(_raw):\n"
+    "    if _raw is None:\n"
+    "        return None\n"
+    "    if isinstance(_raw, (bytes, bytearray)):\n"
+    "        _raw = _raw.decode('utf-8')\n"
+    "    if type(_raw) is not str:\n"
+    "        raise ValueError('json value not string')\n"
+    "    return _mf_canon(_mf_json.loads(_raw, parse_constant=_mf_no_const))\n"
     "def _mf_opts(_raw):\n"
     "    if _raw is None:\n"
     "        return {}\n"
@@ -161,6 +176,8 @@ _ROUTING_GUARD_CODE = (
     "        if _r is None or len(_r) < 6:\n"
     "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
     "        _sid, _cid = _mf_txt(_r[1]), _mf_txt(_r[2])\n"
+    "        if (_sid is not None and type(_sid) is not str) or (_cid is not None and type(_cid) is not str):\n"
+    "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
     "        if _sid != myflames_routing['clusterset_id'] and not (_sid is None and _cid in _mf_cids):\n"
     "            continue\n"
     "        _rid = _r[0]\n"
@@ -173,14 +190,36 @@ _ROUTING_GUARD_CODE = (
     "        _mf_routers.append({\n"
     "            'id': _rid,\n"
     "            'name': ('%s::%s' % (_addr, _rname)) if _addr is not None else None,\n"
+    "            'clusterset_id': _sid,\n"
+    "            'cluster_id': _cid,\n"
     "            'options': _mf_opts(_r[5]),\n"
     "        })\n"
     "    _mf_routers.sort(key=_mf_canon)\n"
     "    _mf_expected_routers = sorted(myflames_routing['routers'], key=_mf_canon)\n"
     "    if _mf_canon(_mf_routers) != _mf_canon(_mf_expected_routers):\n"
     "        raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "    _mf_needed_cids = set(_mf_cids) | {_rt['cluster_id'] for _rt in _mf_routers if _rt['cluster_id'] is not None}\n"
+    "    _mf_cl_rows = session.run_sql(\n"
+    "        'SELECT cluster_id, router_options FROM mysql_innodb_cluster_metadata.v2_clusters'\n"
+    "    ).fetch_all()\n"
+    "    _mf_clusters = {}\n"
+    "    for _r in _mf_cl_rows:\n"
+    "        if _r is None or len(_r) < 2:\n"
+    "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "        _cid = _mf_txt(_r[0])\n"
+    "        if _cid is None:\n"
+    "            continue\n"
+    "        if type(_cid) is not str:\n"
+    "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "        if _cid not in _mf_needed_cids:\n"
+    "            continue\n"
+    "        if _cid in _mf_clusters:\n"
+    "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "        _mf_clusters[_cid] = _mf_opts(_r[1])\n"
+    "    if set(_mf_clusters) != _mf_needed_cids or _mf_canon(_mf_clusters) != _mf_canon(myflames_routing['clusters']):\n"
+    "        raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
     "    _mf_gids = set()\n"
-    "    for _opt in [_mf_defaults] + [_rt['options'] for _rt in _mf_routers]:\n"
+    "    for _opt in [_mf_defaults] + list(_mf_clusters.values()) + [_rt['options'] for _rt in _mf_routers]:\n"
     "        _gid = _opt.get('guideline')\n"
     "        if _gid is not None:\n"
     "            if type(_gid) is not str or not _gid:\n"
@@ -189,6 +228,8 @@ _ROUTING_GUARD_CODE = (
     "    if _mf_gids != set(myflames_routing['guidelines'].keys()):\n"
     "        raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
     "    if _mf_gids:\n"
+    "        if myflames_routing.get('guideline_attributes') is None:\n"
+    "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
     "        _mf_g_rows = session.run_sql(\n"
     "            'SELECT guideline_id, guideline FROM mysql_innodb_cluster_metadata.routing_guidelines'\n"
     "        ).fetch_all()\n"
@@ -211,6 +252,69 @@ _ROUTING_GUARD_CODE = (
     "                raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
     "            _mf_seen[_gid] = _mf_hashlib.sha256(_mf_canon(_doc).encode('ascii')).hexdigest()\n"
     "        if _mf_seen != myflames_routing['guidelines']:\n"
+    "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "        _mf_gi_rows = session.run_sql(\n"
+    "            \"SELECT instance_id, cluster_id, mysql_server_uuid, label, endpoint, \"\n"
+    "            \"attributes->'$.tags', attributes->'$.instance_type' \"\n"
+    "            \"FROM mysql_innodb_cluster_metadata.v2_instances\"\n"
+    "        ).fetch_all()\n"
+    "        _mf_g_insts = []\n"
+    "        for _r in _mf_gi_rows:\n"
+    "            if _r is None or len(_r) < 7:\n"
+    "                raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "            _cid = _mf_txt(_r[1])\n"
+    "            if _cid not in _mf_needed_cids:\n"
+    "                continue\n"
+    "            _iid = _r[0]\n"
+    "            if _iid is not None and type(_iid) is not int:\n"
+    "                raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "            _suuid = _mf_txt(_r[2])\n"
+    "            _lbl, _ep = _r[3], _r[4]\n"
+    "            if ((_suuid is not None and type(_suuid) is not str) or\n"
+    "                    (_lbl is not None and type(_lbl) is not str) or\n"
+    "                    (_ep is not None and type(_ep) is not str)):\n"
+    "                raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "            _mf_g_insts.append({\n"
+    "                'id': _iid,\n"
+    "                'cluster_id': _cid,\n"
+    "                'server_uuid': _suuid,\n"
+    "                'label': _lbl,\n"
+    "                'endpoint': _ep,\n"
+    "                'tags': _mf_json_opt(_r[5]),\n"
+    "                'instance_type': _mf_json_opt(_r[6]),\n"
+    "            })\n"
+    "        _mf_gr_rows = session.run_sql(\n"
+    "            \"SELECT r.router_id, r.clusterset_id, r.cluster_id, \"\n"
+    "            \"r.attributes->'$.ROEndpoint', r.attributes->'$.RWEndpoint', \"\n"
+    "            \"r.attributes->'$.RWSplitEndpoint', r.attributes->'$.ROXEndpoint', \"\n"
+    "            \"r.attributes->'$.RWXEndpoint', r.attributes->'$.LocalCluster' \"\n"
+    "            \"FROM mysql_innodb_cluster_metadata.v2_routers AS r\"\n"
+    "        ).fetch_all()\n"
+    "        _mf_g_routers = []\n"
+    "        for _r in _mf_gr_rows:\n"
+    "            if _r is None or len(_r) < 9:\n"
+    "                raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "            _sid, _cid = _mf_txt(_r[1]), _mf_txt(_r[2])\n"
+    "            if (_sid is not None and type(_sid) is not str) or (_cid is not None and type(_cid) is not str):\n"
+    "                raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "            if _sid != myflames_routing['clusterset_id'] and not (_sid is None and _cid in _mf_cids):\n"
+    "                continue\n"
+    "            _rid = _r[0]\n"
+    "            if _rid is not None and type(_rid) is not int:\n"
+    "                raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
+    "            _mf_g_routers.append({\n"
+    "                'id': _rid,\n"
+    "                'clusterset_id': _sid,\n"
+    "                'cluster_id': _cid,\n"
+    "                'attributes': {_k: _mf_json_opt(_r[_i]) for _i, _k in enumerate(_mf_rtr_attrs, start=3)},\n"
+    "            })\n"
+    "        _mf_g_insts.sort(key=_mf_canon)\n"
+    "        _mf_g_routers.sort(key=_mf_canon)\n"
+    "        _mf_expected_attrs = {\n"
+    "            'instances': sorted(myflames_routing['guideline_attributes']['instances'], key=_mf_canon),\n"
+    "            'routers': sorted(myflames_routing['guideline_attributes']['routers'], key=_mf_canon),\n"
+    "        }\n"
+    "        if _mf_canon({'instances': _mf_g_insts, 'routers': _mf_g_routers}) != _mf_canon(_mf_expected_attrs):\n"
     "            raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH')\n"
     "except Exception:\n"
     "    raise RuntimeError('MYFLAMES_IDENTITY_MISMATCH') from None\n"
@@ -631,19 +735,40 @@ def _probe_instance_target(conn, script):
         guard()
 
 
+def _canonical_json_optional(value, what):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("The reviewed %s is invalid. Nothing was sent." % what)
+    def _reject_constant(_):
+        raise ValueError("non-JSON constant")
+    try:
+        parsed = json.loads(value, parse_constant=_reject_constant)
+        return json.dumps(parsed, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("The reviewed %s is not valid JSON. Nothing was sent." % what) from None
+
+
 def _validate_clusterset_routing(routing):
-    """Validate and canonicalize ClusterSet routing options and guideline hashes."""
-    if not isinstance(routing, dict) or set(routing) != {"clusterset_id", "cluster_ids", "defaults", "routers", "guidelines"}:
+    """Validate and canonicalize ClusterSet routing options, cluster options,
+    guideline hashes and guideline-evaluated attributes."""
+    expected_keys = {"clusterset_id", "cluster_ids", "defaults", "clusters",
+                     "routers", "guidelines", "guideline_attributes"}
+    if not isinstance(routing, dict) or set(routing) != expected_keys:
         raise ValueError("The reviewed ClusterSet routing identity is missing or invalid. Nothing was sent.")
     cs_id = routing["clusterset_id"]
     cluster_ids = routing["cluster_ids"]
     defaults = routing["defaults"]
+    clusters = routing["clusters"]
     routers = routing["routers"]
     guidelines = routing["guidelines"]
+    guideline_attributes = routing["guideline_attributes"]
     if (not isinstance(cs_id, str) or not cs_id or
             not isinstance(cluster_ids, list) or not cluster_ids or
             any(not isinstance(cid, str) or not cid for cid in cluster_ids)):
         raise ValueError("The reviewed ClusterSet routing identifiers are missing or invalid. Nothing was sent.")
+    base_cids = set(cluster_ids)
     if not isinstance(defaults, dict) or set(defaults) - set(_ROUTING_KEYS):
         raise ValueError("The reviewed ClusterSet routing defaults are invalid. Nothing was sent.")
     try:
@@ -653,21 +778,48 @@ def _validate_clusterset_routing(routing):
     if not isinstance(routers, list):
         raise ValueError("The reviewed ClusterSet routers are invalid. Nothing was sent.")
     normalized_routers = []
+    needed_cids = set(base_cids)
     for router in routers:
-        if not isinstance(router, dict) or set(router) != {"id", "name", "options"}:
+        if not isinstance(router, dict) or set(router) != {"id", "name", "clusterset_id", "cluster_id", "options"}:
             raise ValueError("The reviewed ClusterSet router entry is invalid. Nothing was sent.")
-        rid, rname, ropts = router["id"], router["name"], router["options"]
-        if (rid is not None and type(rid) is not int) or (rname is not None and not isinstance(rname, str)):
+        rid, rname = router["id"], router["name"]
+        rcsid, rcid, ropts = router["clusterset_id"], router["cluster_id"], router["options"]
+        if ((rid is not None and type(rid) is not int) or
+                (rname is not None and not isinstance(rname, str)) or
+                (rcsid is not None and (not isinstance(rcsid, str) or not rcsid)) or
+                (rcid is not None and (not isinstance(rcid, str) or not rcid))):
             raise ValueError("The reviewed ClusterSet router identifier is invalid. Nothing was sent.")
+        if rcsid != cs_id and not (rcsid is None and rcid in base_cids):
+            raise ValueError("The reviewed ClusterSet router scope is invalid. Nothing was sent.")
+        if rcid is not None:
+            needed_cids.add(rcid)
         if not isinstance(ropts, dict) or set(ropts) - set(_ROUTING_KEYS):
             raise ValueError("The reviewed ClusterSet router options are invalid. Nothing was sent.")
         try:
             json.dumps(ropts, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
         except (TypeError, ValueError, RecursionError):
             raise ValueError("The reviewed ClusterSet router options are not valid JSON. Nothing was sent.") from None
-        normalized_routers.append({"id": rid, "name": rname, "options": ropts})
+        normalized_routers.append({
+            "id": rid,
+            "name": rname,
+            "clusterset_id": rcsid,
+            "cluster_id": rcid,
+            "options": ropts,
+        })
+    if not isinstance(clusters, dict) or set(clusters) != needed_cids:
+        raise ValueError("The reviewed ClusterSet per-cluster routing options are missing or invalid. Nothing was sent.")
+    normalized_clusters = {}
+    for cid in sorted(needed_cids):
+        copts = clusters[cid]
+        if not isinstance(copts, dict) or set(copts) - set(_ROUTING_KEYS):
+            raise ValueError("The reviewed ClusterSet per-cluster routing options are invalid. Nothing was sent.")
+        try:
+            json.dumps(copts, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError("The reviewed ClusterSet per-cluster routing options are not valid JSON. Nothing was sent.") from None
+        normalized_clusters[cid] = copts
     active_gids = set()
-    for opts in [defaults] + [rt["options"] for rt in normalized_routers]:
+    for opts in [defaults] + list(normalized_clusters.values()) + [rt["options"] for rt in normalized_routers]:
         gid = opts.get("guideline")
         if gid is None:
             continue
@@ -678,14 +830,70 @@ def _validate_clusterset_routing(routing):
             any(not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest)
                 for digest in guidelines.values())):
         raise ValueError("The reviewed ClusterSet Routing Guideline hashes are missing or invalid. Nothing was sent.")
+    normalized_attrs = None
+    if not active_gids:
+        if guideline_attributes is not None:
+            raise ValueError("The reviewed ClusterSet guideline attributes are unexpected. Nothing was sent.")
+    else:
+        if (not isinstance(guideline_attributes, dict) or
+                set(guideline_attributes) != {"instances", "routers"} or
+                not isinstance(guideline_attributes["instances"], list) or
+                not isinstance(guideline_attributes["routers"], list)):
+            raise ValueError("The reviewed ClusterSet guideline attributes are missing or invalid. Nothing was sent.")
+        norm_insts = []
+        for inst in guideline_attributes["instances"]:
+            if not isinstance(inst, dict) or set(inst) != {
+                    "id", "cluster_id", "server_uuid", "label", "endpoint", "tags", "instance_type"}:
+                raise ValueError("The reviewed ClusterSet guideline instance entry is invalid. Nothing was sent.")
+            iid, icid, suuid, lbl, ep = inst["id"], inst["cluster_id"], inst["server_uuid"], inst["label"], inst["endpoint"]
+            if ((iid is not None and type(iid) is not int) or
+                    not isinstance(icid, str) or icid not in needed_cids or
+                    (suuid is not None and (not isinstance(suuid, str) or not suuid)) or
+                    (lbl is not None and not isinstance(lbl, str)) or
+                    (ep is not None and not isinstance(ep, str))):
+                raise ValueError("The reviewed ClusterSet guideline instance fields are invalid. Nothing was sent.")
+            norm_insts.append({
+                "id": iid,
+                "cluster_id": icid,
+                "server_uuid": suuid,
+                "label": lbl,
+                "endpoint": ep,
+                "tags": _canonical_json_optional(inst["tags"], "instance tags"),
+                "instance_type": _canonical_json_optional(inst["instance_type"], "instance_type"),
+            })
+        norm_rtrs = []
+        for rtr in guideline_attributes["routers"]:
+            if not isinstance(rtr, dict) or set(rtr) != {"id", "clusterset_id", "cluster_id", "attributes"}:
+                raise ValueError("The reviewed ClusterSet guideline router entry is invalid. Nothing was sent.")
+            rid, rcsid, rcid, rattrs = rtr["id"], rtr["clusterset_id"], rtr["cluster_id"], rtr["attributes"]
+            if ((rid is not None and type(rid) is not int) or
+                    (rcsid is not None and (not isinstance(rcsid, str) or not rcsid)) or
+                    (rcid is not None and (not isinstance(rcid, str) or not rcid)) or
+                    (rcsid != cs_id and not (rcsid is None and rcid in base_cids)) or
+                    not isinstance(rattrs, dict) or set(rattrs) != set(_ROUTER_GUIDELINE_ATTRS)):
+                raise ValueError("The reviewed ClusterSet guideline router fields are invalid. Nothing was sent.")
+            norm_rtrs.append({
+                "id": rid,
+                "clusterset_id": rcsid,
+                "cluster_id": rcid,
+                "attributes": {k: _canonical_json_optional(rattrs[k], "router attribute %s" % k)
+                               for k in _ROUTER_GUIDELINE_ATTRS},
+            })
+        norm_insts.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                                    ensure_ascii=True, allow_nan=False))
+        norm_rtrs.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                                   ensure_ascii=True, allow_nan=False))
+        normalized_attrs = {"instances": norm_insts, "routers": norm_rtrs}
     normalized_routers.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
                                                         ensure_ascii=True, allow_nan=False))
     return {
         "clusterset_id": cs_id,
-        "cluster_ids": sorted(set(cluster_ids)),
+        "cluster_ids": sorted(base_cids),
         "defaults": defaults,
+        "clusters": normalized_clusters,
         "routers": normalized_routers,
         "guidelines": {gid: guidelines[gid] for gid in sorted(guidelines)},
+        "guideline_attributes": normalized_attrs,
     }
 
 

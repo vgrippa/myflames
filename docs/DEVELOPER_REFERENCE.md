@@ -5046,8 +5046,16 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
     non-ASCII evidence packets in `dbops.TargetEvidenceConnection.run`, one-shot
     non-ASCII calls in `connector.MySQLConnection` (`run`, `run_script` per
     non-ASCII statement with line remapping and marker verification, `run_write`
-    / `run_stdin`) and `lifecycle.LifecycleConnection.run`, and non-ASCII
-    queries in `live.LiveJob`.
+    / `run_stdin`, parsing every `DELIMITER` packet so multi-packet
+    `target_guarded_script` scripts with ASCII staging packets are not double-wrapped
+    while every unguarded non-ASCII packet is guarded or refused on ambiguous
+    boundaries) and `lifecycle.LifecycleConnection.run`, and non-ASCII
+    queries in `live.LiveJob`. Strip-safe batch `run` paths (`MySQLConnection.run`,
+    `LifecycleConnection.run`), `run_write` and `live.LiveJob` emit a private
+    post-guard `SELECT '<marker>';` acknowledgement and strip it from stdout,
+    mapping `ERROR 1242` at a guarded packet line to `CHARSET_GUARD_REFUSAL` only
+    when that packet's marker is absent (preserving real query `ERROR 1242` errors
+    under `utf8mb4`).
   - **Statement-routing proxies and non-MySQL protocols:** Query editor tabs
     behind a statement-routing proxy (`_routed_startup`) or without a session
     guard refuse non-ASCII SQL before sending (`ROUTED_CHARSET_PROBLEM`) while
@@ -8450,11 +8458,18 @@ output or any post-spawn failure leaves outcome unknown and invalidates
 stale recovery authority. On a clean workspace quit, `WorkspaceServer.server_close`
 calls `cluster_recovery.shutdown(self)`: it refuses new runs on that workspace,
 signals cancellation to every active SSH recovery run, waits boundedly for SSH
-cleanup (`SHUTDOWN_JOIN_SECONDS`, 2.5 s), and marks any spawned interrupted run
+cleanup (`SHUTDOWN_JOIN_SECONDS`, 2.5 s), and resolves any still-pending claimed
+audit (`run_state['audit']` is bound before `_claim_attempt`, and `audit_insert`
+runs atomically under `run_state['lock']`): runs proven pre-spawn (before the
+locked `may_spawn` gate immediately ahead of `galera_host.run`) finish as
+`refused`, while runs that reached `may_spawn` or `spawned` are marked
 `status: unknown` (`outcome: unknown`) immediately with
 `after.interrupted_by_shutdown: true` and `after.acknowledged_outcome_unknown: false`
-(falling back to a direct SQLite update if the runner does not exit in time;
-a pre-spawn quit finishes as `refused` with nothing run). On restart, `_public`
+(falling back to a direct SQLite update isolated per run so a database error on
+one run never aborts later runs or the rest of `server_close`). If shutdown
+finalized a run as `unknown` while its worker thread was building `_public`,
+the worker detects `shutdown_outcome` under `run_state['lock']` and raises
+`RunOutcomeUnknown` instead of returning HTTP 200 `ok`/`error`. On restart, `_public`
 reports that unknown state in the node's `limits`, and `_pending` still blocks
 new reviews and runs on that node (matching by node key, proved `gcomm_uuid`
 or `host_claim`) until the operator checks the node and sends `evidence`
@@ -9069,22 +9084,31 @@ Plans keep the existing server UUID and AdminAPI group-UUID bindings, and add
 route server UUID and view_id), metadata source, normalized parameters and
 any required reachability evidence. Creation binds its preflight identity;
 switchover, failover, both removal choices and routing changes bind
-`expect.routing_configuration` (stored global and per-Router options plus
+`expect.routing_configuration` (stored global ClusterSet options, per-cluster
+`v2_clusters.router_options` including `unreachable_quorum_allowed_traffic`
+from `mysql-shell/modules/adminapi/common/router.h:87-105` and
+`mysql-server/router/src/metadata_cache/src/router_options.cc:363-410`,
+per-Router options with each Router's `clusterset_id`/`cluster_id` scope, plus
 canonical SHA-256 content hashes of active Routing Guideline documents from
 `mysql_innodb_cluster_metadata.routing_guidelines`, metadata 2.3.0+,
-`mysql-server/router/src/metadata_cache/src/cluster_metadata.h:178–191`, read
-in the same `REPEATABLE READ` consistent snapshot whenever any global or
-per-Router `guideline` ID is non-null, compared with type-strict canonical JSON
-at pre-send in `execute_action`) and bind the same routing defaults, per-Router
-overrides and active guideline content hashes into
+`mysql-server/router/src/metadata_cache/src/cluster_metadata.h:178-191`, and
+guideline-evaluated `v2_instances.attributes` (`tags`, `instance_type`, `label`,
+`endpoint`) and `v2_routers.attributes` (`ROEndpoint`, `RWEndpoint`,
+`RWSplitEndpoint`, `ROXEndpoint`, `RWXEndpoint`, `LocalCluster`) from
+`rpn.cc:316-345,432-443` and `cluster_metadata.cc:567-609,647-722`, all read
+in the same `REPEATABLE READ` consistent snapshot whenever any ClusterSet,
+cluster or per-Router `guideline` ID is non-null, compared with type-strict
+canonical JSON at pre-send in `execute_action`) and bind the same routing
+defaults, per-cluster options, per-Router scope and overrides, active guideline
+content hashes and guideline-evaluated attributes into
 `expect.server_identity.adminapi.routing` so MySQL Shell's line-1 guard rechecks
 them inside one `REPEATABLE READ` read-only snapshot transaction immediately
-before the AdminAPI call. Missing, duplicate, non-object or unreadable active
-guideline documents fail closed (disabling the catalog entries and refusing
-execution). Remaining inherent limit on routing binding: a replicated metadata
-copy read can still lag behind the primary cluster, and Shell opens its own
-internal metadata session separate from the guarded global session (connect
-ClusterSet members directly). `review_details` binds all of this, the exact
+before the AdminAPI call. Missing, duplicate, non-object or unreadable cluster
+options, active guideline documents or guideline attributes fail closed
+(disabling the catalog entries and refusing execution). Remaining inherent
+limit on routing binding: a replicated metadata copy read can still lag behind
+the primary cluster, and Shell opens its own internal metadata session separate
+from the guarded global session (connect ClusterSet members directly). `review_details` binds all of this, the exact
 call, warnings, effects and typed guard in the existing token. A fresh plan
 with a changed view, route, routing option or Routing Guideline body differs in
 `expect` and is refused before send. The legacy bare `force_primary_cluster`
@@ -9231,13 +9255,18 @@ When `adminapi.routing` is present (switchover, failover, removal and routing
 changes), line 1 also runs a static `REPEATABLE READ` read-only snapshot
 transaction (`_ROUTING_GUARD_CODE`, always `COMMIT`ted in `finally`) on the
 global session that rechecks `clusterset_id`, `domain_name`, `view_id`,
-`v2_cs_clustersets.router_options`, `v2_routers` options for this ClusterSet
-and, when any active `guideline` ID is present, canonical SHA-256 hashes of the
-matching `mysql_innodb_cluster_metadata.routing_guidelines` documents using
-type-strict canonical JSON. The SQL contains no name interpolation or
-parameters, so Shell's SQL string escaping cannot depend on
-`NO_BACKSLASH_ESCAPES` here. A missing or changed identity, routing option or
-Routing Guideline body raises the same mismatch marker before any action. The reviewed action calls
+`v2_cs_clustersets.router_options`, `v2_clusters.router_options` (including
+`unreachable_quorum_allowed_traffic`), `v2_routers` options and
+`clusterset_id`/`cluster_id` scope for this ClusterSet and, when any ClusterSet,
+cluster or per-Router `guideline` ID is active, canonical SHA-256 hashes of the
+matching `mysql_innodb_cluster_metadata.routing_guidelines` documents plus the
+guideline-evaluated `v2_instances` (`tags`, `instance_type`, `label`, `endpoint`)
+and `v2_routers` (`ROEndpoint`, `RWEndpoint`, `RWSplitEndpoint`, `ROXEndpoint`,
+`RWXEndpoint`, `LocalCluster`) attributes using type-strict canonical JSON. The
+SQL contains no name interpolation or parameters, so Shell's SQL string escaping
+cannot depend on `NO_BACKSLASH_ESCAPES` here. A missing or changed identity,
+routing option, Router scope, Routing Guideline body or guideline-evaluated
+attribute raises the same mismatch marker before any action. The reviewed action calls
 `myflames_cluster` or `myflames_cluster_set`, reusing the checked object instead
 of obtaining another object with new unchecked connections. Shell's
 `mysqlshdk/shellcore/shell_core.cc:140–177` and

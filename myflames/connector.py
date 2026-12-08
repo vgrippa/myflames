@@ -1021,51 +1021,262 @@ class _InvocationDefaults(str):
         return value
 
 
-def _has_in_packet_charset_guard(sql):
-    """True when *sql* is already a DELIMITER-framed packet carrying our ASCII
-    @@SESSION.character_set_client guard before any non-ASCII body."""
-    if not sql or not sql.startswith("DELIMITER "):
-        return False
-    _, sep, rest = sql.partition("\n")
-    if not sep:
-        return False
-    from . import dbops
-    first_line = rest.split("\n", 1)[0]
-    if dbops.CHARSET_CLIENT_CLAUSE in first_line and re.match(
-            r"^(?:/\*myflames:[^*\r\n]*\*/ )?SET @myflames_target = \(SELECT 1 FROM ", first_line):
+_NON_BATCH_RUN_FLAGS = frozenset({
+    "--xml", "-X", "--html", "-H", "--table", "-t", "--vertical", "-E", "--column-names",
+})
+
+
+def _run_flags_strip_safe(extra_flags):
+    """True when mysql/mariadb stdout is plain batch lines safe for stripping a
+    private post-guard SELECT '<marker>' acknowledgement."""
+    for flag in extra_flags or ():
+        if flag in _NON_BATCH_RUN_FLAGS or flag.startswith(("--xml=", "--html=", "--table=", "--vertical=")):
+            return False
+    return True
+
+
+def _packet_has_charset_guard(body):
+    """True when a single COM_QUERY packet body is ASCII or already executes
+    our ASCII @@SESSION.character_set_client guard before any non-ASCII SQL."""
+    if not body or body.isascii():
         return True
+    from . import dbops
+    lines = body.replace("\r\n", "\n").split("\n")
+    idx = next((i for i, line in enumerate(lines) if line.strip()), None)
+    if idx is not None and all(line.isascii() for line in lines[:idx]):
+        first_line = lines[idx]
+        if dbops.CHARSET_CLIENT_CLAUSE in first_line and re.match(
+                r"^(?:/\*myflames:[^*\r\n]*\*/ )?SET @myflames_target = \(SELECT 1 FROM ", first_line):
+            clause_end = first_line.find(");", first_line.find(dbops.CHARSET_CLIENT_CLAUSE))
+            if clause_end != -1 and first_line[:clause_end + 2].isascii():
+                return True
     guard_stmt = dbops.charset_session_guard()[0]
-    guard_pos = rest.find(guard_stmt)
-    marker_pos = rest.find("SELECT 'myflames_evidence_")
-    if 0 <= guard_pos < marker_pos and rest[:marker_pos].isascii():
+    guard_pos = body.find(guard_stmt)
+    marker_pos = body.find("SELECT 'myflames_evidence_")
+    if 0 <= guard_pos < marker_pos and body[:marker_pos].isascii():
         return True
     return False
 
 
-def _wrap_non_ascii_run(sql):
-    """Wrap non-ASCII one-shot SQL in one DELIMITER-framed COM_QUERY packet
-    prefixed by the ASCII @@SESSION.character_set_client guard."""
+def _parse_delimiter_script(sql):
+    """Parse a DELIMITER script into directives and COM_QUERY packets, or
+    return None when packet boundaries are malformed or ambiguous."""
+    if not sql:
+        return []
+    from . import dbops
+    text = sql.replace("\r\n", "\n")
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines = lines[:-1]
+    delim = ";"
+    segments = []
+    buf = []
+    semi_buf = []
+
+    def flush_semi():
+        if not semi_buf:
+            return True
+        chunk = "\n".join(semi_buf)
+        semi_buf.clear()
+        units = dbops.split_statements(chunk)
+        if any(u.get("unclosed") or u.get("issues") or u.get("delimiter") != ";" for u in units):
+            return False
+        if chunk.isascii():
+            segments.append(("semi_ascii", chunk))
+            return True
+        for unit in units:
+            segments.append(("semi", unit["text"]))
+        return True
+
+    for line in lines:
+        if not buf:
+            stripped = line.strip()
+            if not stripped:
+                if semi_buf:
+                    semi_buf.append(line)
+                else:
+                    segments.append(("raw", line))
+                continue
+            if re.match(r"^[ \t]*DELIMITER\b", line, re.I):
+                match = re.match(r"^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*$", line, re.I)
+                if not match:
+                    return None
+                if not flush_semi():
+                    return None
+                delim = match.group(1)
+                segments.append(("raw", line))
+                continue
+            if delim == ";":
+                semi_buf.append(line)
+                continue
+        if line.strip() == delim:
+            body = "\n".join(buf)
+            if not body.isascii() and delim in body:
+                return None
+            segments.append(("packet", body, delim, True))
+            buf = []
+        elif line.endswith(delim):
+            prefix = line[:-len(delim)]
+            if prefix:
+                buf.append(prefix)
+            body = "\n".join(buf)
+            if not body.isascii() and delim in body:
+                return None
+            segments.append(("packet", body, delim, True))
+            buf = []
+        else:
+            buf.append(line)
+    if not flush_semi():
+        return None
+    if buf:
+        body = "\n".join(buf)
+        if not body.isascii() and delim in body:
+            return None
+        segments.append(("packet", body, delim, False))
+    return segments
+
+
+def _has_in_packet_charset_guard(sql):
+    """True when *sql* is a well-formed DELIMITER-framed script in which every
+    non-ASCII COM_QUERY packet carries our ASCII @@SESSION.character_set_client
+    guard before any non-ASCII body."""
+    if not sql or not re.match(r"^[ \t]*DELIMITER[ \t]+", sql, re.I):
+        return False
+    segments = _parse_delimiter_script(sql)
+    if not segments:
+        return False
+    saw_packet = False
+    for seg in segments:
+        kind = seg[0]
+        if kind == "packet":
+            saw_packet = True
+            if not _packet_has_charset_guard(seg[1]):
+                return False
+        elif kind == "semi_ascii":
+            saw_packet = True
+        elif kind == "semi":
+            saw_packet = True
+            if not seg[1].isascii():
+                return False
+    return saw_packet
+
+
+def _wrap_non_ascii_packets(sql, emit_marker=True):
+    """Guard every unguarded non-ASCII COM_QUERY packet in *sql* with our ASCII
+    @@SESSION.character_set_client assertion (and optional post-guard marker).
+
+    Returns ``(wire_sql, guard_meta)`` where ``guard_meta`` is ``None`` when no
+    packet needed wrapping, or ``{"lines": (...), "markers": (...)}``.
+    """
     if not sql or sql.isascii() or _has_in_packet_charset_guard(sql):
-        return sql, False
+        return sql, None
     from . import dbops
     guard = dbops.charset_session_guard()[0]
-    if sql.startswith("DELIMITER "):
-        head, sep, rest = sql.partition("\n")
-        if not sep:
-            raise ConnectorError("Refused non-ASCII SQL with an incomplete DELIMITER header.")
-        return head + "\n" + guard + " " + rest, True
-    delimiter = dbops.choose_packet_delimiter((guard, sql))
-    return "DELIMITER %s\n%s\n%s\n%s\n" % (delimiter, guard, sql, delimiter), True
+    nonce = uuid.uuid4().hex
+    if not re.match(r"^[ \t]*DELIMITER[ \t]+", sql, re.I):
+        delimiter = dbops.choose_packet_delimiter((guard, sql))
+        if emit_marker:
+            marker = "myflames_guard_ok_%s_0" % nonce
+            wrapped = "DELIMITER %s\n%s SELECT '%s'; %s\n%s\n" % (delimiter, guard, marker, sql, delimiter)
+            return wrapped, {"lines": (2,), "markers": (marker,)}
+        wrapped = "DELIMITER %s\n%s\n%s\n%s\n" % (delimiter, guard, sql, delimiter)
+        return wrapped, {"lines": (2,), "markers": ()}
+    segments = _parse_delimiter_script(sql)
+    if segments is None:
+        raise ConnectorError("Refused non-ASCII SQL with uncertain DELIMITER packet boundaries.")
+    parts = []
+    guarded_lines = []
+    guarded_markers = []
+    wire_line = 1
+    for seg in segments:
+        kind = seg[0]
+        if kind == "raw":
+            block = seg[1] + "\n"
+            parts.append(block)
+            wire_line += 1
+        elif kind == "semi_ascii":
+            block = seg[1] + "\n"
+            parts.append(block)
+            wire_line += block.count("\n")
+        elif kind == "semi":
+            unit_text = seg[1]
+            if unit_text.isascii():
+                stmt = unit_text.rstrip()
+                if stmt and not stmt.endswith(";"):
+                    stmt += ";"
+                block = stmt + "\n"
+                parts.append(block)
+                wire_line += block.count("\n")
+            else:
+                safe_delim = dbops.choose_packet_delimiter((guard, unit_text))
+                if emit_marker:
+                    marker = "myflames_guard_ok_%s_%d" % (nonce, len(guarded_lines))
+                    block = ("DELIMITER %s\n%s SELECT '%s'; %s\n%s\nDELIMITER ;\n"
+                             % (safe_delim, guard, marker, unit_text, safe_delim))
+                    guarded_markers.append(marker)
+                else:
+                    block = ("DELIMITER %s\n%s\n%s\n%s\nDELIMITER ;\n"
+                             % (safe_delim, guard, unit_text, safe_delim))
+                guarded_lines.append(wire_line + 1)
+                parts.append(block)
+                wire_line += block.count("\n")
+        elif kind == "packet":
+            body, delim, terminated = seg[1], seg[2], seg[3]
+            if _packet_has_charset_guard(body):
+                block = body + ("\n" + delim + "\n" if terminated else "\n")
+                parts.append(block)
+                wire_line += block.count("\n")
+            else:
+                if emit_marker:
+                    marker = "myflames_guard_ok_%s_%d" % (nonce, len(guarded_lines))
+                    prefix = "%s SELECT '%s'; " % (guard, marker)
+                else:
+                    marker = None
+                    prefix = guard + "\n"
+                if terminated and delim not in prefix:
+                    block = prefix + body + "\n" + delim + "\n"
+                    guarded_lines.append(wire_line)
+                else:
+                    safe_delim = dbops.choose_packet_delimiter((prefix, body))
+                    block = ("DELIMITER %s\n%s%s\n%s\nDELIMITER %s\n"
+                             % (safe_delim, prefix, body, safe_delim, delim))
+                    guarded_lines.append(wire_line + 1)
+                if marker is not None:
+                    guarded_markers.append(marker)
+                parts.append(block)
+                wire_line += block.count("\n")
+    if not guarded_lines:
+        raise ConnectorError("Refused non-ASCII SQL with uncertain DELIMITER packet boundaries.")
+    return "".join(parts), {"lines": tuple(guarded_lines), "markers": tuple(guarded_markers)}
 
 
-def _charset_guard_run_failed(stderr, stdout_bytes):
-    """True when a guarded one-shot run failed at line 2 with ERROR 1242 before
-    producing any stdout."""
-    if stdout_bytes:
-        return False
+def _wrap_non_ascii_run(sql, extra_flags=None):
+    """Wrap unguarded non-ASCII one-shot SQL packets in DELIMITER-framed
+    COM_QUERY packets prefixed by @@SESSION.character_set_client (plus a
+    private post-guard marker on strip-safe batch output formats)."""
+    return _wrap_non_ascii_packets(sql, emit_marker=_run_flags_strip_safe(extra_flags))
+
+
+def _charset_guard_run_failed(stderr, stdout_bytes, guard_meta=None):
+    """True when an auto-guarded one-shot run failed at a guarded packet line
+    with ERROR 1242 before its post-guard acknowledgement marker (or, when no
+    marker was emitted, before producing any stdout)."""
     from . import dbops
     match = dbops._target_error_match(stderr or "")
-    return bool(match and int(match.group(1)) == 1242 and int(match.group(2)) == 2)
+    if not match or int(match.group(1)) != 1242:
+        return False
+    err_line = int(match.group(2))
+    if guard_meta is None:
+        return not stdout_bytes and err_line == 2
+    lines = guard_meta.get("lines") or ()
+    if err_line not in lines:
+        return False
+    markers = guard_meta.get("markers") or ()
+    if markers:
+        idx = lines.index(err_line)
+        acked = set(dbops.target_guard_markers(_client_text(stdout_bytes or b"")))
+        return markers[idx] not in acked
+    return not stdout_bytes
 
 
 def _wrap_non_ascii_script(sql):
@@ -1139,21 +1350,16 @@ def _finish_non_ascii_script(stdout_text, stderr_text, meta):
 
 
 def _wrap_non_ascii_write(sql):
-    """Wrap unguarded non-ASCII write SQL in a DELIMITER-framed packet with
-    @@SESSION.character_set_client check and private acknowledgement marker."""
-    if not sql or sql.isascii() or _has_in_packet_charset_guard(sql):
-        return sql, None
+    """Wrap every unguarded non-ASCII write packet in a DELIMITER-framed packet
+    with @@SESSION.character_set_client check and private acknowledgement marker."""
+    wrapped, guard_meta = _wrap_non_ascii_packets(sql, emit_marker=True)
+    if guard_meta is None:
+        return wrapped, None
     from . import dbops
-    guard = dbops.charset_session_guard()[0]
-    if sql.startswith("DELIMITER "):
-        head, sep, rest = sql.partition("\n")
-        if not sep:
-            raise ConnectorError("Refused non-ASCII write with an incomplete DELIMITER header.")
-        return head + "\n" + guard + " " + rest, None
-    delimiter = dbops.choose_packet_delimiter((guard, sql))
-    marker = "myflames_guard_ok_%s_0" % uuid.uuid4().hex
-    wrapped = "DELIMITER %s\n%s SELECT '%s'; %s\n%s\n" % (delimiter, guard, marker, sql, delimiter)
-    packet_lines = dbops.TargetPacketLines((2,), (marker,), (0,), (1,))
+    lines = guard_meta["lines"]
+    markers = guard_meta["markers"]
+    count = len(lines)
+    packet_lines = dbops.TargetPacketLines(lines, markers, tuple(range(count)), (1,) * count)
     return wrapped, packet_lines
 
 
@@ -1935,12 +2141,12 @@ class MySQLConnection:
         """
         automatic = binary is None and not self._binary_override
         started = time.monotonic()
-        wire_sql, guarded = _wrap_non_ascii_run(sql) if charset_guard else (sql, False)
+        wire_sql, guard_meta = _wrap_non_ascii_run(sql, extra_flags=extra_flags) if charset_guard else (sql, None)
         try:
             binary = binary or self._resolve_binary()
             with self._invocation_defaults(binary, used) as defaults_path, client_environment() as env:
                 flags = list(extra_flags or [])
-                if guarded and '--skip-reconnect' not in flags:
+                if guard_meta and '--skip-reconnect' not in flags:
                     flags.append('--skip-reconnect')
                 options = {}
                 if tail_timeout is not None:
@@ -1951,14 +2157,17 @@ class MySQLConnection:
                 argv = self._build_argv(wire_sql, extra_flags=flags, defaults_path=defaults_path, binary=binary)
                 proc = self._run_client(argv, timeout=timeout or self.query_timeout, env=env, **options)
         except subprocess.TimeoutExpired as exc:
-            from .dbops import redact
+            from .dbops import redact, strip_target_guard_markers
             message = (
                 "Query timed out after {}s: {}".format(
                     exc.timeout, redact(sql or "", self.password)[:120]
                 )
             )
             if tail_timeout is not None:
-                raise PartialReadError(message, _client_text(exc.output)) from None
+                out_text = _client_text(exc.output)
+                if guard_meta and guard_meta["markers"]:
+                    out_text = strip_target_guard_markers(out_text, guard_meta["markers"])
+                raise PartialReadError(message, out_text) from None
             raise ConnectorError(message) from None
         except FileNotFoundError as e:
             raise ConnectorError(
@@ -1982,7 +2191,7 @@ class MySQLConnection:
                 raise auth
             if not stderr and _EXPIRED_PASSWORD_HINT in _client_text(proc.stdout):
                 raise ConnectorError(EXPIRED_PASSWORD_MESSAGE + self._tunnel_note(started))
-            if guarded and _charset_guard_run_failed(stderr, proc.stdout):
+            if guard_meta and _charset_guard_run_failed(stderr, proc.stdout, guard_meta):
                 from .dbops import CHARSET_GUARD_REFUSAL
                 raise ConnectorError(CHARSET_GUARD_REFUSAL + self._tunnel_note(started))
             message = (
@@ -1994,9 +2203,17 @@ class MySQLConnection:
             # keeps it only for a server diagnostic, so a client or transport
             # error never authorizes a read fallback.
             if tail_timeout is not None or (retain_partial_stdout and _server_read_error(stderr)):
-                raise PartialReadError(message, _client_text(proc.stdout))
+                out_text = _client_text(proc.stdout)
+                if guard_meta and guard_meta["markers"]:
+                    from .dbops import strip_target_guard_markers
+                    out_text = strip_target_guard_markers(out_text, guard_meta["markers"])
+                raise PartialReadError(message, out_text)
             raise ConnectorError(message)
-        return _client_text(proc.stdout)
+        out_text = _client_text(proc.stdout)
+        if guard_meta and guard_meta["markers"]:
+            from .dbops import strip_target_guard_markers
+            out_text = strip_target_guard_markers(out_text, guard_meta["markers"])
+        return out_text
 
     def run_script(self, sql, extra_flags=None, timeout=None, charset_guard=True):
         """Run read-only *sql* sent on standard input with ``--force`` and

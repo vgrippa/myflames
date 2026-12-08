@@ -1677,7 +1677,8 @@ def _acknowledge_unknown(session, node, workspace):
     _discard_position(session, node)
 
 
-def _claim_attempt(audit, session, node, workspace, statement, target, verified):
+def _claim_attempt(audit, session, node, workspace, statement, target, verified,
+                   run_state=None, registry=None):
     """Claim the node and insert its pending audit under one SQLite write lock."""
     store = audit.store
     writer = copy.copy(store)
@@ -1700,7 +1701,14 @@ def _claim_attempt(audit, session, node, workspace, statement, target, verified)
         clean_target = json.loads(row['target'])
         clean_target['host_claim'] = _hash(_run_key(workspace, node))
         row['target'] = json.dumps(clean_target)
-        return type(store).audit_insert(writer, row)
+        if run_state is None:
+            return type(store).audit_insert(writer, row)
+        with run_state['lock']:
+            if (registry is not None and registry.closed) or run_state['shutdown'].is_set():
+                raise ValueError('The workspace is closing. Nothing was run.')
+            row_id = type(store).audit_insert(writer, row)
+            audit.id = row_id
+            return row_id
 
     writer._transaction, writer.audit_insert = transaction, insert
     audit.store = writer
@@ -1911,7 +1919,10 @@ def _run_locked(payload, workspace, session):
         'thread': threading.current_thread(),
         'lock': threading.Lock(),
         'audit': None,
+        'command': None,
+        'may_spawn': False,
         'spawned': False,
+        'shutdown_outcome': None,
         'node': node['node'],
     }
     with _RUN_LOCK:
@@ -1983,11 +1994,15 @@ def _run_locked(payload, workspace, session):
             progress.cancel = event
             progress.set('checking')
             target = {'node': node['node'], 'gcomm_uuid': node.get('last_proved_gcomm_uuid'), 'ssh_id': ssh['id']}
+            with run_state['lock']:
+                if registry.closed or shutdown_event.is_set():
+                    raise ValueError('The workspace is closing. Nothing was run.')
+                run_state['audit'] = audit
+                run_state['command'] = row['command']
             preparation_started = time.monotonic()
             _claim_attempt(audit, session, node, workspace, row['command'], target,
-                           {'host_proof': proof, 'evidence_hash': details['evidence_hash']})
-            with run_state['lock']:
-                run_state['audit'] = audit
+                           {'host_proof': proof, 'evidence_hash': details['evidence_hash']},
+                           run_state=run_state, registry=registry)
             def final_check():
                 if registry.closed or shutdown_event.is_set():
                     raise ValueError('The workspace is closing. Nothing was run.')
@@ -2008,6 +2023,8 @@ def _run_locked(payload, workspace, session):
                 reviewed_before = {key: _reviewed_install(workspace, value)
                                    for key, value in session['nodes'].items()}
             run_host = _transport_function(galera_host, 'run', ('host_key_alias', 'on_spawn'))
+            if registry.closed or shutdown_event.is_set():
+                raise ValueError('The workspace is closing. Nothing was run.')
             # The only remote-command sink. The pending audit and one-use
             # token consumption must both succeed before this call.
             consume()
@@ -2021,6 +2038,12 @@ def _run_locked(payload, workspace, session):
                     run_state['spawned'] = True
                 _record_spawn(audit)
 
+            with run_state['lock']:
+                if registry.closed or shutdown_event.is_set() or event.is_set() or audit.finished:
+                    raise ValueError('The workspace is closing. Nothing was run.'
+                                     if (registry.closed or shutdown_event.is_set())
+                                     else 'Cancelled before SSH started. Nothing was run.')
+                run_state['may_spawn'] = True
             result = run_host(row['argv'], ssh, secret, RUN_TIMEOUT, cancel=boundary, cap=1 << 20,
                               host_key_alias=_host_key_alias(ssh), on_spawn=on_spawn)
             if not spawned:
@@ -2077,6 +2100,11 @@ def _run_locked(payload, workspace, session):
                         'result': result, 'report': _public(session, workspace)}
             progress.set('finished', [{'ok': 'done', 'error': 'failed', 'unknown': 'unknown'}[outcome]], outcome)
             with run_state['lock']:
+                if run_state.get('shutdown_outcome') == 'unknown':
+                    # Shutdown already finalized this run as unknown while the
+                    # report was being built. Never return HTTP 200 ok/error
+                    # that disagrees with the persisted unknown audit.
+                    raise RuntimeError(SHUTDOWN_UNKNOWN_MESSAGE)
                 if not audit.finished:
                     audit.complete(outcome, outcome=outcome, message=result.get('reason'), after=after)
             return response
@@ -2095,7 +2123,9 @@ def _run_locked(payload, workspace, session):
         finally:
             session['busy'] = False
     except BaseException as exc:
-        uncertain = spawned
+        with run_state['lock']:
+            shutdown_unknown = run_state.get('shutdown_outcome') == 'unknown'
+        uncertain = spawned or shutdown_unknown
         message = _safe(str(exc), secret, database_password)
         if uncertain:
             message = 'The host command outcome is unknown. It may have run. ' + message
@@ -2161,26 +2191,51 @@ def shutdown(workspace=None, join_wait=SHUTDOWN_JOIN_SECONDS):
     for run in runs:
         with run['lock']:
             audit = run.get('audit')
-            if not run.get('spawned') or audit is None or audit.id is None or audit.finished:
+            if audit is None or audit.id is None or audit.finished:
                 continue
-            fields = dbops._finish_fields(
-                'unknown', outcome='unknown', message=SHUTDOWN_UNKNOWN_MESSAGE,
-                after={'interrupted_by_shutdown': True, 'acknowledged_outcome_unknown': False,
-                       'shutdown_at': _now(), 'node': run.get('node')})
-            connection = audit.store._transaction()
+            thread = run.get('thread')
+            if thread is current and not run.get('spawned'):
+                continue
+            may_have_run = bool(run.get('spawned') or run.get('may_spawn'))
+            connection = None
             try:
+                if may_have_run:
+                    target_status = 'unknown'
+                    fields = dbops._finish_fields(
+                        'unknown', outcome='unknown', message=SHUTDOWN_UNKNOWN_MESSAGE,
+                        after={'interrupted_by_shutdown': True, 'acknowledged_outcome_unknown': False,
+                               'shutdown_at': _now(), 'node': run.get('node')})
+                else:
+                    target_status = 'refused'
+                    fields = dbops._finish_fields(
+                        'refused', outcome='refused',
+                        message='The workspace is closing. Nothing was run.',
+                        password=audit.password)
+                    if run.get('command'):
+                        fields['statements'] = dbops._row(
+                            audit.operation, [run['command']], audit.surface,
+                            'pending', password=audit.password)['statements']
+                connection = audit.store._transaction()
                 connection.execute(
                     'UPDATE audit SET %s WHERE id = ? AND status = ? AND operation = ?' %
                     ', '.join('%s = ?' % key for key in fields),
                     list(fields.values()) + [audit.id, 'pending', OPERATION])
                 connection.execute('COMMIT')
                 audit.finished = True
-            except BaseException:
-                if connection.in_transaction:
-                    connection.execute('ROLLBACK')
-                raise
+                run['shutdown_outcome'] = target_status
+            except Exception:
+                if connection is not None:
+                    try:
+                        if connection.in_transaction:
+                            connection.execute('ROLLBACK')
+                    except Exception:
+                        pass
             finally:
-                connection.close()
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
 
 
 def _cancel(payload, workspace):

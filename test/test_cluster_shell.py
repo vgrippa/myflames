@@ -203,7 +203,8 @@ class TestClusterSetRead(unittest.TestCase):
                           'metadata_addresses': ['mf-dr-1:3306', 'mf-dr-2:3306', 'mf-dr-3:3306',
                                                  'mf-ic-1:3306', 'mf-ic-2:3306', 'mf-ic-3:3306'],
                           'routing': {'clusterset_id': 'cs-1', 'cluster_ids': ['cid-1', 'cid-2'],
-                                      'defaults': {}, 'routers': [], 'guidelines': {}}})
+                                      'defaults': {}, 'clusters': {'cid-1': {}, 'cid-2': {}},
+                                      'routers': [], 'guidelines': {}, 'guideline_attributes': None}})
 
     def test_replica_cluster_reads_its_channel_on_its_primary(self):
         report = F.report('ic-8.4-clusterset-replica')
@@ -2454,7 +2455,8 @@ sys.exit(exit_code)
                 self.assertFalse(os.path.exists(self.out))
 
     def _execute_clusterset_routing_guard(self, identity, status, statement, cs_rows, router_rows,
-                                          guideline_rows=(), guideline_error=None):
+                                          cluster_rows=(), guideline_rows=(), guideline_error=None,
+                                          guideline_instance_rows=(), guideline_router_rows=()):
         from myflames import reviewed_writes
         config = {
             'uuid': identity['server_uuid'],
@@ -2462,8 +2464,11 @@ sys.exit(exit_code)
             'view_rows': [[identity['adminapi']['name'], identity['adminapi']['view_id']]],
             'cs_rows': cs_rows,
             'router_rows': router_rows,
+            'cluster_rows': list(cluster_rows),
             'guideline_rows': list(guideline_rows),
             'guideline_error': guideline_error,
+            'guideline_instance_rows': list(guideline_instance_rows),
+            'guideline_router_rows': list(guideline_router_rows),
         }
         harness = r"""
 import json, sys, traceback
@@ -2509,11 +2514,26 @@ class Session(object):
                    "FROM mysql_innodb_cluster_metadata.v2_routers AS r"):
             events.append("routers")
             return Result(rows=fixture["router_rows"])
+        if sql == "SELECT cluster_id, router_options FROM mysql_innodb_cluster_metadata.v2_clusters":
+            events.append("clusters")
+            return Result(rows=fixture["cluster_rows"])
         if sql == "SELECT guideline_id, guideline FROM mysql_innodb_cluster_metadata.routing_guidelines":
             events.append("guidelines")
             if fixture["guideline_error"]:
                 raise RuntimeError(fixture["guideline_error"])
             return Result(rows=fixture["guideline_rows"])
+        if sql == ("SELECT instance_id, cluster_id, mysql_server_uuid, label, endpoint, "
+                   "attributes->'$.tags', attributes->'$.instance_type' "
+                   "FROM mysql_innodb_cluster_metadata.v2_instances"):
+            events.append("guideline_instances")
+            return Result(rows=fixture["guideline_instance_rows"])
+        if sql == ("SELECT r.router_id, r.clusterset_id, r.cluster_id, "
+                   "r.attributes->'$.ROEndpoint', r.attributes->'$.RWEndpoint', "
+                   "r.attributes->'$.RWSplitEndpoint', r.attributes->'$.ROXEndpoint', "
+                   "r.attributes->'$.RWXEndpoint', r.attributes->'$.LocalCluster' "
+                   "FROM mysql_innodb_cluster_metadata.v2_routers AS r"):
+            events.append("guideline_routers")
+            return Result(rows=fixture["guideline_router_rows"])
         raise RuntimeError("unexpected SQL: " + sql)
 class ClusterSetObj(object):
     def status(self, options=None):
@@ -2569,46 +2589,108 @@ sys.exit(exit_code)
                 'clusterset_id': 'cs-1',
                 'cluster_ids': ['cid-1', 'cid-2'],
                 'defaults': {'target_cluster': 'primary', 'tags': {'active': False}, 'guideline': 'guid-1'},
+                'clusters': {
+                    'cid-1': {'unreachable_quorum_allowed_traffic': 'none'},
+                    'cid-2': {},
+                },
                 'routers': [
-                    {'id': 1, 'name': 'r1::rw', 'options': {'read_only_targets': 'all', 'tags': {'x': True}}},
-                    {'id': 2, 'name': 'r2::', 'options': {}},
+                    {'id': 1, 'name': 'r1::rw', 'clusterset_id': 'cs-1', 'cluster_id': 'cid-1',
+                     'options': {'read_only_targets': 'all', 'tags': {'x': True}}},
+                    {'id': 2, 'name': 'r2::', 'clusterset_id': 'cs-1', 'cluster_id': None, 'options': {}},
                 ],
                 'guidelines': {'guid-1': hash_a},
+                'guideline_attributes': {
+                    'instances': [
+                        {'id': 10, 'cluster_id': 'cid-1', 'server_uuid': '11111111-1111-4111-8111-111111111111',
+                         'label': 'n1:3306', 'endpoint': 'n1:3306',
+                         'tags': '{"_hidden":false,"region":"us"}', 'instance_type': '"group-member"'},
+                    ],
+                    'routers': [
+                        {'id': 1, 'clusterset_id': 'cs-1', 'cluster_id': 'cid-1',
+                         'attributes': {'ROEndpoint': '"6447"', 'RWEndpoint': '"6446"', 'RWSplitEndpoint': None,
+                                        'ROXEndpoint': None, 'RWXEndpoint': None, 'LocalCluster': '"main"'}},
+                        {'id': 2, 'clusterset_id': 'cs-1', 'cluster_id': None,
+                         'attributes': {'ROEndpoint': None, 'RWEndpoint': None, 'RWSplitEndpoint': None,
+                                        'ROXEndpoint': None, 'RWXEndpoint': None, 'LocalCluster': None}},
+                    ],
+                },
             }
             cs_rows = [['cs-1', identity['adminapi']['name'], identity['adminapi']['view_id'],
                         json.dumps({'guideline': 'guid-1', 'tags': {'active': False},
                                     'target_cluster': 'primary', 'Configuration': {'ignored': True}})]]
+            cluster_rows = [
+                ['cid-1', json.dumps({'unreachable_quorum_allowed_traffic': 'none'})],
+                ['cid-2', None],
+                ['other-cid', json.dumps({'guideline': 'other-guid'})],
+            ]
             router_rows = [
                 [2, 'cs-1', None, '', 'r2', None],
-                [1, 'cs-1', None, 'rw', 'r1', json.dumps({'tags': {'x': True}, 'read_only_targets': 'all'})],
+                [1, 'cs-1', 'cid-1', 'rw', 'r1', json.dumps({'tags': {'x': True}, 'read_only_targets': 'all'})],
                 [99, 'other-cs', 'other-cid', 'ignored', 'other', '{"target_cluster":"other"}'],
             ]
             guideline_rows = [['guid-1', doc_a_reordered], ['other-guid', '{}']]
-            return identity, status, cs_rows, router_rows, guideline_rows
+            guideline_instance_rows = [
+                [10, 'cid-1', '11111111-1111-4111-8111-111111111111', 'n1:3306', 'n1:3306',
+                 '{"region": "us", "_hidden": false}', '"group-member"'],
+                [99, 'other-cid', '99999999-9999-4999-8999-999999999999', 'x:3306', 'x:3306', '{}', '"group-member"'],
+            ]
+            guideline_router_rows = [
+                [2, 'cs-1', None, None, None, None, None, None, None],
+                [1, 'cs-1', 'cid-1', '"6447"', '"6446"', None, None, None, '"main"'],
+                [99, 'other-cs', 'other-cid', '"9999"', None, None, None, None, '"other"'],
+            ]
+            return identity, status, cs_rows, router_rows, cluster_rows, guideline_rows, guideline_instance_rows, guideline_router_rows
 
         statement = m._shell_set_primary_cluster('replica', {}, [9, 7, 1]) + SHELL_TAG
-        # Matching routing options and equivalent reordered guideline JSON pass and COMMIT before action.
-        identity, status, cs_rows, router_rows, guideline_rows = base_case()
+        # Matching routing options, cluster options, guideline JSON and attributes pass and COMMIT before action.
+        identity, status, cs_rows, router_rows, cluster_rows, guideline_rows, gi_rows, gr_rows = base_case()
         result, trace, after = self._execute_clusterset_routing_guard(
-            identity, status, statement, cs_rows, router_rows, guideline_rows)
+            identity, status, statement, cs_rows, router_rows, cluster_rows, guideline_rows,
+            guideline_instance_rows=gi_rows, guideline_router_rows=gr_rows)
         self.assertEqual(result['status'], 'done', result)
         self.assertEqual(trace['calls'], [['set_primary_cluster', ['replica']]])
+        self.assertIn('clusters', trace['events'])
         self.assertIn('guidelines', trace['events'])
+        self.assertIn('guideline_instances', trace['events'])
+        self.assertIn('guideline_routers', trace['events'])
         self.assertLess(trace['events'].index('commit'), trace['events'].index('action'))
         after.assert_called_once()
+
+        # Cluster-level guideline only (no ClusterSet/Router guideline) also hashes and checks attributes.
+        identity, status, cs_rows, router_rows, cluster_rows, guideline_rows, gi_rows, gr_rows = base_case()
+        identity['adminapi']['routing']['defaults'].pop('guideline')
+        identity['adminapi']['routing']['clusters']['cid-1']['guideline'] = 'guid-1'
+        cs_rows[0][3] = json.dumps({'tags': {'active': False}, 'target_cluster': 'primary'})
+        cluster_rows[0][1] = json.dumps({'unreachable_quorum_allowed_traffic': 'none', 'guideline': 'guid-1'})
+        result, trace, after = self._execute_clusterset_routing_guard(
+            identity, status, statement, cs_rows, router_rows, cluster_rows, guideline_rows,
+            guideline_instance_rows=gi_rows, guideline_router_rows=gr_rows)
+        self.assertEqual(result['status'], 'done', result)
+        guideline_rows_changed = [['guid-1', doc_b]]
+        result, trace, after = self._execute_clusterset_routing_guard(
+            identity, status, statement, cs_rows, router_rows, cluster_rows, guideline_rows_changed,
+            guideline_instance_rows=gi_rows, guideline_router_rows=gr_rows)
+        self.assertEqual((result['status'], result['outcome']), ('refused', 'identity_mismatch'), result)
+        self.assertEqual(trace['calls'], [])
 
         # Every drift and abuse case must refuse on line 1 with nothing sent and COMMIT the read-only tx.
         mismatches = (
             'default_option_changed', 'default_bool_vs_int', 'router_option_changed',
             'router_bool_vs_int', 'router_added', 'router_removed',
+            'router_cluster_id_changed', 'router_clusterset_id_changed',
+            'cluster_option_changed', 'cluster_unreachable_quorum_changed',
+            'cluster_row_missing', 'cluster_row_duplicate',
             'guideline_body_changed_same_id', 'guideline_type_drift_same_id',
             'guideline_missing_row', 'guideline_duplicate_row', 'guideline_null_body',
             'guideline_invalid_json', 'guideline_non_object_json', 'guideline_sql_error',
             'unexpected_new_guideline_id', 'clusterset_id_changed',
+            'guideline_instance_tags_changed', 'guideline_instance_hidden_type_drift',
+            'guideline_instance_type_changed', 'guideline_router_local_cluster_changed',
+            'guideline_router_endpoint_changed',
         )
         for kind in mismatches:
             with self.subTest(mismatch=kind):
-                identity, status, cs_rows, router_rows, guideline_rows = base_case()
+                identity, status, cs_rows, router_rows, cluster_rows, guideline_rows, gi_rows, gr_rows = base_case()
                 g_err = None
                 if kind == 'default_option_changed':
                     cs_rows[0][3] = json.dumps({'guideline': 'guid-1', 'tags': {'active': False},
@@ -2624,6 +2706,18 @@ sys.exit(exit_code)
                     router_rows.append([3, 'cs-1', None, 'ro', 'r3', '{}'])
                 elif kind == 'router_removed':
                     router_rows = [router_rows[1]]
+                elif kind == 'router_cluster_id_changed':
+                    router_rows[1][2] = 'cid-2'
+                elif kind == 'router_clusterset_id_changed':
+                    router_rows[1][1] = None
+                elif kind == 'cluster_option_changed':
+                    cluster_rows[1][1] = json.dumps({'read_only_targets': 'all'})
+                elif kind == 'cluster_unreachable_quorum_changed':
+                    cluster_rows[0][1] = json.dumps({'unreachable_quorum_allowed_traffic': 'all'})
+                elif kind == 'cluster_row_missing':
+                    cluster_rows = [cluster_rows[0]]
+                elif kind == 'cluster_row_duplicate':
+                    cluster_rows.append(['cid-1', json.dumps({'unreachable_quorum_allowed_traffic': 'none'})])
                 elif kind == 'guideline_body_changed_same_id':
                     guideline_rows = [['guid-1', doc_b]]
                 elif kind == 'guideline_type_drift_same_id':
@@ -2645,8 +2739,19 @@ sys.exit(exit_code)
                     guideline_rows.append(['guid-2', doc_a])
                 elif kind == 'clusterset_id_changed':
                     cs_rows[0][0] = 'cs-other'
+                elif kind == 'guideline_instance_tags_changed':
+                    gi_rows[0][5] = '{"_hidden": true, "region": "us"}'
+                elif kind == 'guideline_instance_hidden_type_drift':
+                    gi_rows[0][5] = '{"_hidden": 0, "region": "us"}'
+                elif kind == 'guideline_instance_type_changed':
+                    gi_rows[0][6] = '"read-replica"'
+                elif kind == 'guideline_router_local_cluster_changed':
+                    gr_rows[1][8] = '"dr"'
+                elif kind == 'guideline_router_endpoint_changed':
+                    gr_rows[1][4] = '"6450"'
                 result, trace, after = self._execute_clusterset_routing_guard(
-                    identity, status, statement, cs_rows, router_rows, guideline_rows, guideline_error=g_err)
+                    identity, status, statement, cs_rows, router_rows, cluster_rows, guideline_rows,
+                    guideline_error=g_err, guideline_instance_rows=gi_rows, guideline_router_rows=gr_rows)
                 self.assertEqual((result['status'], result['outcome']), ('refused', 'identity_mismatch'), result)
                 self.assertEqual((result['sent'], result['not_sent']), ([], [statement]))
                 self.assertEqual(trace['calls'], [])
@@ -2657,7 +2762,9 @@ sys.exit(exit_code)
         from myflames import lifecycle, reviewed_writes
         valid_hash = m._guideline_content_hash('{"version":"1.0","destinations":[],"routes":[]}')
         variants = ('missing_guideline_hash', 'extra_guideline_hash', 'bad_guideline_hash',
-                    'empty_clusterset_id', 'empty_cluster_ids', 'unknown_default_key', 'bool_router_id')
+                    'empty_clusterset_id', 'empty_cluster_ids', 'unknown_default_key', 'bool_router_id',
+                    'missing_clusters', 'unknown_cluster_key', 'bad_router_scope',
+                    'missing_guideline_attributes', 'unexpected_guideline_attributes', 'bad_guideline_attr_json')
         for variant in variants:
             with self.subTest(variant=variant):
                 identity, _ = self._clusterset_guard_fixture()
@@ -2665,8 +2772,10 @@ sys.exit(exit_code)
                     'clusterset_id': 'cs-1',
                     'cluster_ids': ['cid-1'],
                     'defaults': {'guideline': 'guid-1'},
-                    'routers': [{'id': 1, 'name': 'r1::rw', 'options': {}}],
+                    'clusters': {'cid-1': {}},
+                    'routers': [{'id': 1, 'name': 'r1::rw', 'clusterset_id': 'cs-1', 'cluster_id': None, 'options': {}}],
                     'guidelines': {'guid-1': valid_hash},
+                    'guideline_attributes': {'instances': [], 'routers': []},
                 }
                 if variant == 'missing_guideline_hash':
                     routing['guidelines'] = {}
@@ -2682,6 +2791,22 @@ sys.exit(exit_code)
                     routing['defaults']['Configuration'] = {}
                 elif variant == 'bool_router_id':
                     routing['routers'][0]['id'] = True
+                elif variant == 'missing_clusters':
+                    routing['clusters'] = {}
+                elif variant == 'unknown_cluster_key':
+                    routing['clusters']['cid-1']['Configuration'] = {}
+                elif variant == 'bad_router_scope':
+                    routing['routers'][0]['clusterset_id'] = 'other-cs'
+                elif variant == 'missing_guideline_attributes':
+                    routing['guideline_attributes'] = None
+                elif variant == 'unexpected_guideline_attributes':
+                    routing['defaults'] = {}
+                    routing['guidelines'] = {}
+                elif variant == 'bad_guideline_attr_json':
+                    routing['guideline_attributes']['instances'] = [{
+                        'id': 1, 'cluster_id': 'cid-1', 'server_uuid': None, 'label': None,
+                        'endpoint': None, 'tags': '{bad', 'instance_type': None,
+                    }]
                 identity['adminapi']['routing'] = routing
                 statement = m._shell_set_primary_cluster('replica', {}, [9, 7, 1]) + SHELL_TAG
                 plan = {'action': 'set_primary_cluster:replica', 'via': 'mysqlsh', 'statements': [statement],

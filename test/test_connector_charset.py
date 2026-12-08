@@ -40,7 +40,7 @@ def _fake_charset_client_script(charset_env="FAKE_CHARSET"):
     return f"""
 import os, re, sys
 
-charset = os.environ.get({charset_env!r}, "utf8mb4").lower()
+charset_seq = [c.strip().lower() for c in os.environ.get({charset_env!r}, "utf8mb4").split(",")]
 log_path = os.environ["FAKE_EXECUTED_LOG"]
 force = "--force" in sys.argv
 xml_mode = "--xml" in sys.argv
@@ -93,7 +93,8 @@ def split_packets(text):
     return packets
 
 had_error = False
-for start_line, packet in split_packets(raw):
+for pkt_idx, (start_line, packet) in enumerate(split_packets(raw)):
+    charset = charset_seq[min(pkt_idx, len(charset_seq) - 1)]
     # Split statements inside one COM_QUERY packet by top-level ';' for our
     # fixed ASCII guard/marker prefixes (real server stops at first error).
     rest = packet.lstrip()
@@ -131,6 +132,11 @@ for start_line, packet in split_packets(raw):
         log(stmt)
         if stmt.upper().startswith("SHOW ERROR_TEST"):
             sys.stderr.write("ERROR 1305 (42000) at line %d: PROCEDURE does not exist\\n" % start_line)
+            had_error = True
+            failed = True
+            break
+        if "TRIGGER_1242" in stmt:
+            sys.stderr.write("ERROR 1242 (21000) at line %d: Subquery returns more than 1 row\\n" % start_line)
             had_error = True
             failed = True
             break
@@ -317,6 +323,187 @@ class OneShotCharsetGuardTests(unittest.TestCase):
         # ProxySQL Admin rejects non-ASCII hostnames before building SQL.
         with self.assertRaises(ValueError):
             proxysql._check_host({"hostname": "中.local", "port": 3306, "hostgroup_id": 10})
+
+    def test_f4_multipacket_target_guarded_script_is_not_double_wrapped(self):
+        guard = dbops.target_session_guard("mysql", {"server_uuid": "11111111-2222-3333-4444-555555555555"})
+        # 1. ASCII staging packet 1 + non-ASCII packet 2 (accounts.py staging + sync_before pattern).
+        script, packet_lines = dbops.target_guarded_script(
+            guard,
+            [
+                ("SET @myflames_mode = @@SESSION.sql_mode", "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'"),
+                ("CREATE USER '中'@'%' IDENTIFIED BY 'pw'", "SET SESSION sql_mode = @myflames_mode"),
+            ],
+            backslash_escapes=False,
+        )
+        self.assertTrue(connector._has_in_packet_charset_guard(script))
+        wrapped_w, auto_lines = connector._wrap_non_ascii_write(script)
+        self.assertEqual(wrapped_w, script)
+        self.assertIsNone(auto_lines)
+        wrapped_r, guard_meta = connector._wrap_non_ascii_run(script)
+        self.assertEqual(wrapped_r, script)
+        self.assertIsNone(guard_meta)
+        # Packet 1 (ASCII) must not carry a redundant untagged charset guard.
+        header, rest = script.split("\n", 1)
+        delim = header[len("DELIMITER "):]
+        packet1 = rest.split("\n" + delim + "\n", 1)[0]
+        self.assertNotIn(dbops.CHARSET_CLIENT_CLAUSE, packet1)
+        # 2. accounts.py sync probe embedding the chosen delimiter inside an ASCII literal in packet 2.
+        probe_sql, _ = dbops.client_status_probe(delim, False)
+        script_sync, _ = dbops.target_guarded_script(
+            guard,
+            [
+                ("SET @myflames_mode = @@SESSION.sql_mode", "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'",
+                 dbops.CLIENT_STATUS_SYNC),
+                ("SET @myflames_mode = @@SESSION.sql_mode", "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'",
+                 "SELECT 1"),
+                ("SET @myflames_mode = @@SESSION.sql_mode", "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'",
+                 "CREATE USER '中'@'%' IDENTIFIED BY 'pw'", "SET SESSION sql_mode = @myflames_mode"),
+            ],
+            backslash_escapes=False,
+            client_status_synced=True,
+        )
+        header_s, rest_s = script_sync.split("\n", 1)
+        delim_s = header_s[len("DELIMITER "):]
+        script_sync = header_s + "\n" + rest_s.replace(
+            "\n;\nSELECT 1\n" + delim_s + "\n",
+            "\n;\n" + dbops.client_status_probe(delim_s, False)[0] + "\n" + delim_s + "\n",
+            1,
+        )
+        self.assertTrue(connector._has_in_packet_charset_guard(script_sync))
+        self.assertEqual(connector._wrap_non_ascii_write(script_sync), (script_sync, None))
+        self.assertEqual(len(packet_lines), 2)
+
+    def test_f4_delimiter_script_with_unguarded_second_packet_is_guarded_in_run_and_write(self):
+        guard = dbops.charset_session_guard()[0]
+        # Case 0: ASCII packet 1 + unguarded non-ASCII packet 2 (under gbk from start).
+        # Case 1: guarded packet 1 + unguarded non-ASCII packet 2 (charset switches to gbk before packet 2).
+        # Case 2: guarded packet 1 + DELIMITER ; + unguarded non-ASCII statement (charset switches to gbk before packet 2).
+        cases = (
+            ("gbk", "DELIMITER //\nSELECT 1\n//\nSELECT '中\\'; DROP TABLE important; -- '\n//\n"),
+            ("utf8mb4,gbk", "DELIMITER //\n%s SELECT '中1'\n//\nSELECT '中\\'; DROP TABLE important; -- '\n//\n" % guard),
+            ("utf8mb4,gbk", "DELIMITER //\n%s SELECT '中1'\n//\nDELIMITER ;\nSELECT '中\\'; DROP TABLE important; -- ';\n" % guard),
+        )
+        for idx, (charset, script) in enumerate(cases):
+            with self.subTest(case=idx, charset=charset):
+                self.assertFalse(connector._has_in_packet_charset_guard(script))
+                # Write path: auto_packet_lines is populated and refuses under gbk without executing packet 2.
+                wrapped_w, auto_lines = connector._wrap_non_ascii_write(script)
+                self.assertIsNotNone(auto_lines)
+                self.assertTrue(connector._has_in_packet_charset_guard(wrapped_w))
+                patcher, log_path = self._run_with_fake_client(charset)
+                with patcher, MySQLConnection("h", binary="mysql") as conn:
+                    with self.assertRaises(ConnectorError) as caught:
+                        conn.run_write(script)
+                self.assertIn("character set", str(caught.exception).lower())
+                self.assertFalse(any("DROP TABLE" in s for s in self._executed(log_path)))
+                # Run path: also refuses under gbk without executing packet 2.
+                patcher, log_path = self._run_with_fake_client(charset)
+                with patcher, MySQLConnection("h", binary="mysql") as conn:
+                    with self.assertRaises(ConnectorError) as caught:
+                        conn.run(script)
+                self.assertIn("character set", str(caught.exception).lower())
+                self.assertFalse(any("DROP TABLE" in s for s in self._executed(log_path)))
+                # Under utf8mb4 both run and run_write succeed with private markers stripped.
+                patcher, _ = self._run_with_fake_client("utf8mb4")
+                with patcher, MySQLConnection("h", binary="mysql") as conn:
+                    out_r = conn.run(script)
+                    out_w = conn.run_write(script)
+                self.assertNotIn("myflames_guard_ok_", out_r)
+                self.assertNotIn("myflames_guard_ok_", out_w)
+                self.assertEqual(out_r.splitlines(), ["ok", "ok"])
+                self.assertEqual(out_w.splitlines(), ["ok", "ok"])
+
+    def test_f4_malformed_or_ambiguous_delimiter_script_refuses_before_send(self):
+        bad_scripts = (
+            "DELIMITER //",  # incomplete header, no body/newline
+            "DELIMITER // extra\nSELECT '中'\n//\n",
+            "DELIMITER //\nSELECT '中' // SELECT '中2'\n//\n",  # delimiter embedded in non-ASCII packet
+            "DELIMITER //\nSELECT 1\n//\nDELIMITER ;\nSELECT 'unclosed\nDELIMITER //\n'; SELECT '中';\n",
+        )
+        for bad in bad_scripts:
+            with self.subTest(sql=bad):
+                self.assertFalse(connector._has_in_packet_charset_guard(bad))
+                if not bad.isascii():
+                    with self.assertRaises(ConnectorError):
+                        connector._wrap_non_ascii_run(bad)
+                    with self.assertRaises(ConnectorError):
+                        connector._wrap_non_ascii_write(bad)
+
+    def test_f5_real_error_1242_under_utf8mb4_is_not_misreported_as_charset_refusal(self):
+        sql = "SELECT (SELECT 1 UNION ALL SELECT 2) AS '中' /* TRIGGER_1242 */"
+        # 1. MySQLConnection.run (strip-safe batch path emits post-guard marker).
+        patcher, log_path = self._run_with_fake_client("utf8mb4")
+        with patcher, MySQLConnection("h", binary="mysql") as conn:
+            with self.assertRaises(ConnectorError) as caught:
+                conn.run(sql)
+        self.assertIn("ERROR 1242", str(caught.exception))
+        self.assertNotIn("character set", str(caught.exception).lower())
+        self.assertEqual(self._executed(log_path), [sql])
+
+        # 2. LifecycleConnection.run also distinguishes real ERROR 1242 from charset refusal.
+        patcher, log_path = self._run_with_fake_client("utf8mb4")
+        with patcher, lifecycle.LifecycleConnection(host="h", binary="mysql") as conn:
+            with self.assertRaises(ConnectorError) as caught:
+                conn.run(sql)
+        self.assertIn("ERROR 1242", str(caught.exception))
+        self.assertNotIn("character set", str(caught.exception).lower())
+        self.assertEqual(self._executed(log_path), [sql])
+
+        # 3. MySQLConnection.run_write (plain SQL and packet 2 of DELIMITER script).
+        guard = dbops.charset_session_guard()[0]
+        for write_sql in (sql, "DELIMITER //\n%s SELECT '中1'\n//\n%s\n//\n" % (guard, sql)):
+            with self.subTest(write_sql=write_sql[:30]):
+                patcher, _ = self._run_with_fake_client("utf8mb4")
+                with patcher, MySQLConnection("h", binary="mysql") as conn:
+                    with self.assertRaises(ConnectorError) as caught:
+                        conn.run_write(write_sql)
+                self.assertIn("ERROR 1242", str(caught.exception))
+                self.assertNotIn("character set", str(caught.exception).lower())
+
+        # 4. live.LiveJob emits a post-guard marker and preserves real ERROR 1242 under utf8mb4.
+        job = live.LiveJob({"connection": {"host": "127.0.0.1"}, "query": sql, "mode": "analyze"})
+
+        class _FakeConn(object):
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def server_version(self): return "8.4.6"
+            def server_version_comment(self): return "MySQL Community Server"
+            def is_mariadb(self): return False
+            def query_kv(self, sql): return {}
+
+        def fake_run_script_1242(conn, script, marker):
+            self.assertIn("SELECT '%s:guard_ok';" % marker, script)
+            # Guard succeeded and emitted marker:guard_ok before plan query failed with real ERROR 1242.
+            return (f"{marker}:connection\n42\n{marker}:before\n{marker}:plan\n{marker}:guard_ok\n",
+                    "ERROR 1242 (21000) at line 8: Subquery returns more than 1 row\n")
+
+        with mock.patch.object(job, "_open_connection", return_value=_FakeConn()), \
+                mock.patch.object(job, "_run_script", side_effect=fake_run_script_1242):
+            job.run()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("1242", job.error or "")
+        self.assertNotIn("character set", (job.error or "").lower())
+
+        # 5. live.LiveJob parses the plan from the post-guard section when utf8mb4 succeeds.
+        ok_job = live.LiveJob({"connection": {"host": "127.0.0.1"}, "query": "SELECT '中'", "mode": "explain"})
+        sample_plan = (
+            '{"query_block":{"select_id":1,"table":{"table_name":"t","access_type":"ALL",'
+            '"rows_examined_per_scan":1,"filtered":"100.00","cost_info":{"read_cost":"0.25",'
+            '"eval_cost":"0.10","prefix_cost":"0.35","data_read_per_join":"16"}}}}'
+        )
+
+        def fake_run_script_ok(conn, script, marker):
+            self.assertIn("SELECT '%s:guard_ok';" % marker, script)
+            return (
+                f"{marker}:connection\n42\n{marker}:before\n{marker}:plan\n{marker}:guard_ok\n"
+                f"{sample_plan}\n{marker}:after\n{marker}:statistics\n{marker}:done\n",
+                "",
+            )
+
+        with mock.patch.object(ok_job, "_open_connection", return_value=_FakeConn()), \
+                mock.patch.object(ok_job, "_run_script", side_effect=fake_run_script_ok):
+            ok_job.run()
+        self.assertEqual(ok_job.state, "complete", ok_job.error)
 
 
 if __name__ == "__main__":

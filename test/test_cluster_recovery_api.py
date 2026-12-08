@@ -3538,6 +3538,239 @@ class ClusterRecoveryAPITests(GroupCase):
         source = inspect.getsource(ui.WorkspaceServer.server_close)
         self.assertIn('cluster_recovery.shutdown(self)', source)
 
+    def test_clean_quit_during_final_check_after_claim_marks_proven_pre_spawn_refused(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        in_final_check = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+        errors = []
+        real_authority = cluster_recovery._authority
+        calls = {'count': 0}
+
+        def gated_authority(*args, **kwargs):
+            calls['count'] += 1
+            # Calls 1 and 2 precede _claim_attempt; call 3 is inside final_check() after _claim_attempt.
+            if calls['count'] == 3:
+                in_final_check.set()
+                release.wait(5.0)
+            return real_authority(*args, **kwargs)
+
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with mock.patch.object(cluster_recovery, '_authority', side_effect=gated_authority), \
+                    self.host_run() as host_mock:
+                def worker():
+                    try:
+                        self.run_review(report, self.names[0], review)
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        done.set()
+                thread = threading.Thread(target=worker)
+                thread.start()
+                self.assertTrue(in_final_check.wait(5.0))
+                cluster_recovery.shutdown(self.workspace, join_wait=0.05)
+                try:
+                    # Before releasing the blocked thread, no pending row remains; proven pre-spawn is refused.
+                    self.assertFalse(self.store.audit_records(status='pending'))
+                    rows = [r for r in self.store.audit_records() if r['operation'] == cluster_recovery.OPERATION]
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]['status'], 'refused')
+                finally:
+                    release.set()
+                    self.assertTrue(done.wait(5.0))
+                    thread.join(5.0)
+            host_mock.assert_not_called()
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], ValueError)
+        self.assertFalse(self.store.audit_records(status='pending'))
+        rows = [r for r in self.store.audit_records() if r['operation'] == cluster_recovery.OPERATION]
+        self.assertEqual(rows[0]['status'], 'refused')
+
+    def test_clean_quit_between_popen_and_on_spawn_marks_unknown_not_pending(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        in_host_before_on_spawn = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+        errors = []
+
+        def post_popen_pre_callback_runner(*args, **kwargs):
+            # Simulates galera_host.run after Popen succeeded (galera_host.py:183)
+            # and before on_spawn() ran (galera_host.py:191).
+            in_host_before_on_spawn.set()
+            release.wait(5.0)
+            kwargs['on_spawn']()
+            return dict(exit_code=None, outcome='unknown', output='', truncated=False,
+                        reason='SSH was cancelled; it may have run.')
+
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with self.host_run(side_effect=post_popen_pre_callback_runner, spawned=False):
+                def worker():
+                    try:
+                        self.run_review(report, self.names[0], review)
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        done.set()
+                thread = threading.Thread(target=worker)
+                thread.start()
+                self.assertTrue(in_host_before_on_spawn.wait(5.0))
+                cluster_recovery.shutdown(self.workspace, join_wait=0.05)
+                try:
+                    self.assertFalse(self.store.audit_records(status='pending'))
+                    unknowns = [r for r in self.store.audit_records(status='unknown')
+                                if r['operation'] == cluster_recovery.OPERATION]
+                    self.assertEqual(len(unknowns), 1)
+                    self.assertIs(unknowns[0]['after']['interrupted_by_shutdown'], True)
+                    self.assertIs(unknowns[0]['after']['acknowledged_outcome_unknown'], False)
+                finally:
+                    release.set()
+                    self.assertTrue(done.wait(5.0))
+                    thread.join(5.0)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], cluster_recovery.RunOutcomeUnknown)
+        persisted = self.store.audit_records(record_id=unknowns[0]['id'])[0]
+        self.assertEqual(persisted['status'], 'unknown')
+        self.assertIs(persisted['after']['interrupted_by_shutdown'], True)
+
+    def test_clean_quit_racing_claim_attempt_leaves_no_pending_row(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        at_pending_check = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+        errors = []
+        real_pending = cluster_recovery._pending
+        pending_calls = {'count': 0}
+
+        def gated_pending(node, workspace, connection=None):
+            pending_calls['count'] += 1
+            # Call 2 is inside _claim_attempt's SQLite transaction, right before audit_insert.
+            if connection is not None:
+                at_pending_check.set()
+                release.wait(5.0)
+            return real_pending(node, workspace, connection)
+
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with mock.patch.object(cluster_recovery, '_pending', side_effect=gated_pending), \
+                    self.host_run() as host_mock:
+                def worker():
+                    try:
+                        self.run_review(report, self.names[0], review)
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        done.set()
+                thread = threading.Thread(target=worker)
+                thread.start()
+                self.assertTrue(at_pending_check.wait(5.0))
+                cluster_recovery.shutdown(self.workspace, join_wait=0.05)
+                release.set()
+                self.assertTrue(done.wait(5.0))
+                thread.join(5.0)
+            host_mock.assert_not_called()
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], ValueError)
+        self.assertFalse(self.store.audit_records(status='pending'))
+
+    def test_clean_quit_during_public_after_ssh_ok_never_returns_http_200_ok(self):
+        report = self.prepare_stopped()
+        self.enable_runs()
+        in_public = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+        results = []
+        errors = []
+        real_public = cluster_recovery._public
+
+        def gated_public(*args, **kwargs):
+            in_public.set()
+            release.wait(5.0)
+            return real_public(*args, **kwargs)
+
+        with self.transport():
+            review = self.review(report, self.names[0])
+            with self.host_run(return_value=dict(
+                    exit_code=0, outcome='ok', output='', truncated=False, reason=None)), \
+                    mock.patch.object(cluster_recovery, '_public', side_effect=gated_public):
+                def worker():
+                    try:
+                        results.append(self.run_review(report, self.names[0], review))
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        done.set()
+                thread = threading.Thread(target=worker)
+                thread.start()
+                self.assertTrue(in_public.wait(5.0))
+                cluster_recovery.shutdown(self.workspace, join_wait=0.05)
+                try:
+                    self.assertFalse(self.store.audit_records(status='pending'))
+                    unknowns = [r for r in self.store.audit_records(status='unknown')
+                                if r['operation'] == cluster_recovery.OPERATION]
+                    self.assertEqual(len(unknowns), 1)
+                    self.assertIs(unknowns[0]['after']['interrupted_by_shutdown'], True)
+                finally:
+                    release.set()
+                    self.assertTrue(done.wait(5.0))
+                    thread.join(5.0)
+        # Worker must disagree neither with DB nor return 200 ok after shutdown marked it unknown.
+        self.assertEqual(results, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], cluster_recovery.RunOutcomeUnknown)
+        persisted = self.store.audit_records(record_id=unknowns[0]['id'])[0]
+        self.assertEqual(persisted['status'], 'unknown')
+        self.assertIs(persisted['after']['interrupted_by_shutdown'], True)
+
+    def test_shutdown_isolates_per_run_sqlite_error_so_later_runs_and_server_close_continue(self):
+        import sqlite3
+        audit1 = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui',
+                                  connection=self.request(self.active))
+        audit1.attempt(['mariadbd --wsrep-recover'], target={'node': self.names[0]})
+        audit2 = dbops.AuditTrail(self.store, cluster_recovery.OPERATION, 'ui',
+                                  connection=self.request(self.active))
+        audit2.attempt(['mariadbd --wsrep-recover'], target={'node': self.names[1]})
+        bad_store = mock.Mock()
+        bad_store._transaction.side_effect = sqlite3.OperationalError('database is locked')
+        audit1.store = bad_store
+        blocker = threading.Event()
+        t1 = threading.Thread(target=lambda: blocker.wait(5.0), daemon=True)
+        t2 = threading.Thread(target=lambda: blocker.wait(5.0), daemon=True)
+        t1.start()
+        t2.start()
+        run1 = {'session': 's1', 'event': threading.Event(), 'shutdown': threading.Event(),
+                'workspace': self.workspace, 'thread': t1, 'lock': threading.Lock(),
+                'audit': audit1, 'command': 'mariadbd --wsrep-recover',
+                'may_spawn': True, 'spawned': True, 'shutdown_outcome': None, 'node': self.names[0]}
+        run2 = {'session': 's2', 'event': threading.Event(), 'shutdown': threading.Event(),
+                'workspace': self.workspace, 'thread': t2, 'lock': threading.Lock(),
+                'audit': audit2, 'command': 'mariadbd --wsrep-recover',
+                'may_spawn': True, 'spawned': True, 'shutdown_outcome': None, 'node': self.names[1]}
+        key1 = ('test-isolation-1', self.names[0])
+        key2 = ('test-isolation-2', self.names[1])
+        with cluster_recovery._RUN_LOCK:
+            cluster_recovery._RUNS[key1] = run1
+            cluster_recovery._RUNS[key2] = run2
+        try:
+            # Must not raise despite run1's SQLite error, and must still finalize run2.
+            cluster_recovery.shutdown(self.workspace, join_wait=0.01)
+            self.assertFalse(audit1.finished)
+            self.assertTrue(audit2.finished)
+            rec2 = self.store.audit_records(record_id=audit2.id)[0]
+            self.assertEqual(rec2['status'], 'unknown')
+            self.assertIs(rec2['after']['interrupted_by_shutdown'], True)
+        finally:
+            blocker.set()
+            t1.join(5.0)
+            t2.join(5.0)
+            with cluster_recovery._RUN_LOCK:
+                cluster_recovery._RUNS.pop(key1, None)
+                cluster_recovery._RUNS.pop(key2, None)
+
 
 class OverrideCheckContractTest(unittest.TestCase):
     """The recovery transport calls sftp's real helper signature and shape."""
