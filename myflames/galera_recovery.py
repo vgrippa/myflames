@@ -1206,9 +1206,15 @@ def commands(node, engine, product, install, ssh_user=None, sudo=False, provider
         # nodes can be started in the same recovery session.
         argv = (_direct_command(current, install, engine) if foreground
                 else ["systemctl", "start", "--no-block", install["unit"]])
-        add("Start this node normally with pc.recovery enabled, and do the same on every saved-view member. "
-            + ("This foreground daemon blocks until it exits; use a separate terminal for other nodes." if foreground
-               else "Uses --no-block so starting one node does not wait for the other stopped nodes; check each unit and SQL status after starting every member."),
+        if foreground:
+            note = "This foreground daemon blocks until it exits; use a separate terminal for other nodes."
+        else:
+            note = ("Uses --no-block so starting one node does not wait for the other stopped nodes; "
+                    "check each unit and SQL status after starting every member.")
+            if sudo:
+                note += (" With sudo -n, sudoers must list systemctl start --no-block %s explicitly."
+                         % shlex.quote(install["unit"]))
+        add("Start this node normally with pc.recovery enabled, and do the same on every saved-view member. " + note,
             "start", argv, writes=True, privileged=True, foreground=foreground)
         return output
     if plan["recommended"] != name:

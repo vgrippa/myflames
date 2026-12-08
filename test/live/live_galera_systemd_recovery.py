@@ -15,7 +15,7 @@ containers running MariaDB 10.11 Galera (scripts/galera-systemd-lab.sh,
   nodes (SIGKILL, preserving gvwstate.dat and grastate.dat seqno -1), collects
   over SFTP as ops (group mysql), recovers all three positions via
   `sudo -n -- mariadbd --wsrep-recover ...`, pre-reviews all three normal
-  starts (`sudo -n -- systemctl start --no-block -- mariadb.service`), runs
+  starts (`sudo -n -- systemctl start --no-block mariadb.service`), runs
   them sequentially without blocking, and waits for pc.recovery to bring all
   three nodes back to Primary/Synced.
 - test_03_clean_shutdown_bootstrap_over_ssh: stops nodes 3, 2, then 1 cleanly
@@ -607,7 +607,7 @@ class GaleraSystemdRecoveryLiveTest(unittest.TestCase):
                 rev = self.recovery("review", {"session": session, "node": p["id"], "row_id": "start"})
                 self.assertEqual(
                     rev["argv"],
-                    ["sudo", "-n", "--", "systemctl", "start", "--no-block", "--", "mariadb.service"],
+                    ["sudo", "-n", "--", "systemctl", "start", "--no-block", "mariadb.service"],
                 )
                 reviews[p["id"]] = rev
 

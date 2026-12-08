@@ -300,6 +300,7 @@ class HostRunnerTests(unittest.TestCase):
             ['mysqld', 'aZ09_./=:,@+-'],
             ['mariadbd', 'aZ09_./=:,@+-'],
             ['systemctl', 'start', 'mariadb.service'],
+            ['systemctl', 'start', '--no-block', 'mariadb.service'],
             ['systemctl', 'stop', 'mariadb.service'],
             ['systemctl', 'restart', 'mariadb.service'],
             ['systemctl', 'start', 'mysql@bootstrap.service'],
@@ -319,8 +320,12 @@ class HostRunnerTests(unittest.TestCase):
             ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service'],
             ['sudo', '-n', '--', 'systemctl', 'stop', 'mysql.service'],
             ['sudo', '-n', '--', 'systemctl', 'start', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'mysql.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'mariadb.service'],
             ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql@main.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'mysql@main.service'],
             ['sudo', '-n', '--', 'systemctl', 'start', 'a' * 200 + '.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'a' * 200 + '.service'],
             ['sudo', '-n', '--', 'galera_new_cluster'],
             ['sudo', '-n', '--', 'systemctl', 'start', 'mysql@bootstrap.service'],
             ['sudo', '-n', '--', 'systemctl', 'stop', 'mysql@bootstrap.service'],
@@ -353,12 +358,22 @@ class HostRunnerTests(unittest.TestCase):
         bad_service_commands = [
             ['sudo', '-n', '--', 'systemctl', 'restart', '--', 'mysql.service'],
             ['sudo', '-n', '--', 'systemctl', 'start', '--', 'mariadb.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', '--', 'mariadb.service'],
             ['sudo', '-n', '--', 'systemctl', 'stop', '--', 'mysql@bootstrap.service'],
             ['systemctl', 'start', '--', 'mariadb.service'],
+            ['systemctl', 'start', '--no-block', '--', 'mariadb.service'],
             ['systemctl', 'restart', '--', 'mysql.service'],
             ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service', 'extra'],
             ['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service', '--now'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'mariadb.service', 'extra'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--now', 'mariadb.service'],
+            ['sudo', '-n', '--', 'systemctl', 'stop', '--no-block', 'mariadb.service'],
+            ['sudo', '-n', '--', 'systemctl', 'restart', '--no-block', 'mariadb.service'],
+            ['sudo', '-n', '--', 'systemctl', '--no-block', 'start', 'mariadb.service'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--no-block'],
             ['sudo', '-n', '--', 'systemctl', 'start', 'mysql@bootstrap.service', 'extra'],
+            ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'mysql@bootstrap.service'],
+            ['systemctl', 'start', '--no-block', 'mysql@bootstrap.service'],
             ['sudo', '-n', '--', 'galera_new_cluster', 'extra'],
             ['sudo', '-n', '--', 'galera_new_cluster', '--'],
             ['galera_new_cluster', 'extra'],
@@ -373,17 +388,20 @@ class HostRunnerTests(unittest.TestCase):
             ['sudo', '-n', '--', 'systemctl'],
             ['sudo', '-n', '--', 'systemctl', 'restart'],
             ['sudo', '-n', '--', '/usr/bin/systemctl', 'restart', 'mysql.service'],
+            ['sudo', '-n', '--', '/usr/bin/systemctl', 'start', '--no-block', 'mariadb.service'],
             ['sudo', '-n', '--', '/usr/bin/galera_new_cluster'],
         ]
         for unit in bad_units:
             for verb in ('restart', 'stop', 'start'):
                 bad_service_commands.append(['sudo', '-n', '--', 'systemctl', verb, unit])
+            bad_service_commands.append(['sudo', '-n', '--', 'systemctl', 'start', '--no-block', unit])
 
         # Rejected specifically by strict remote_action=True (no sudo or non-service programs).
         remote_action_only_bad = [
             ['systemctl', 'restart', 'mysql.service'],
             ['systemctl', 'stop', 'mysql.service'],
             ['systemctl', 'start', 'mariadb.service'],
+            ['systemctl', 'start', '--no-block', 'mariadb.service'],
             ['systemctl', 'start', 'mysql@bootstrap.service'],
             ['systemctl', 'stop', 'mysql@bootstrap.service'],
             ['galera_new_cluster'],
@@ -421,6 +439,7 @@ class HostRunnerTests(unittest.TestCase):
             for argv, secret in (
                 (['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service'], 'mysql.service'),
                 (['sudo', '-n', '--', 'systemctl', 'restart', 'mysql.service'], 'restart'),
+                (['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'mariadb.service'], '--no-block'),
                 (['sudo', '-n', '--', 'galera_new_cluster'], 'galera_new_cluster'),
                 (['sudo', '-n', '--', 'systemctl', 'start', 'mysql@bootstrap.service'], 'bootstrap'),
             ):

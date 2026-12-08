@@ -256,10 +256,10 @@ What you see: each node has its own evidence, position and reason. The advisor c
 Good to know:
 
 - **Show commands** is the default. Recovery requires a topology; a single connection cannot compare the full inventory.
-- To run recovery over SSH, use the server account or opt into **Use sudo -n** for that node. The opt-in uses non-interactive sudo and never asks for a sudo password.
+- To run recovery over SSH, use the server account or opt into **Use sudo -n** for that node. The opt-in uses non-interactive sudo and never asks for a sudo password; on `systemd` hosts, `sudoers` must list `/usr/bin/systemctl start --no-block <unit>` explicitly (without `--`) for normal `restart_all` starts.
 - If a provider file reports permission denied, add the SSH user to the group that owns the data directory, often `mysql`, then read again. The sudo opt-in applies to host commands, not SFTP reads.
 - A clean shutdown can remove the saved Primary view. The review then warns that host identity is proved only by the saved history and still asks for the node name.
-- Foreground server starts and manual file edits remain steps to do yourself. Run mode is verified on MariaDB 10.11 systemd hosts (normal starts use `systemctl start --no-block` so starting one node does not wait on the other stopped nodes); PXC systemd hosts remain unproved.
+- Foreground server starts and manual file edits remain steps to do yourself. Run mode is verified on MariaDB 10.11 systemd hosts (normal starts use `systemctl start --no-block <unit>` so starting one node does not wait on the other stopped nodes); PXC systemd hosts remain unproved.
 - PXC 5.7 (Galera 3) actions are checked against the server side only. Galera Cluster for MySQL actions are not offered.
 
 Related: [Cluster](server.md#cluster), [File transfer](files.md) and [Reviewed changes](safety.md#reviewed-changes).

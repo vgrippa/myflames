@@ -1700,6 +1700,13 @@ def _review(payload, workspace):
         if node.get('sftp_state_dir') and node['sftp_state_dir'] != node['install'].get('state_dir'):
             warnings.append('Read over SSH at %s (this node\'s files are at %s).' %
                             (node['sftp_state_dir'], node['install'].get('state_dir') or 'an unknown directory'))
+        if (details['sudo'] and row['id'] == 'start' and len(row['argv']) == 7
+                and row['argv'][:6] == ['sudo', '-n', '--', 'systemctl', 'start', '--no-block']):
+            from . import remote_service
+            sudoers = remote_service._sudoers_line(trust['transport']['user'], row['argv'][6])
+            if sudoers:
+                warnings.append('Requires passwordless sudo for systemctl start --no-block %s '
+                                '(suggested sudoers: %s).' % (row['argv'][6], sudoers))
         return {'schema': SCHEMA, 'session': session['id'], 'node': node['node'], 'row_id': row['id'],
                 'token': token, 'command': row['command'], 'argv': row['argv'],
                 'ssh_target': '%s@%s:%s' % (trust['transport']['user'], ssh['host'], ssh.get('port') or 22),

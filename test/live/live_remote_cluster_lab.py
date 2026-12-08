@@ -299,7 +299,7 @@ class _RemoteClusterSmokeBase(unittest.TestCase):
         self.assertEqual(props.get("SubState"), "running", props)
         self.assertTrue(props.get("MainPID", "").isdigit() and int(props["MainPID"]) > 0, props)
 
-        for verb in ("restart", "start", "stop"):
+        for verb in ("restart", "start", "stop", "start --no-block"):
             res = _ssh_exec(
                 self.key_path,
                 port,

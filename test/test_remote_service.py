@@ -516,7 +516,8 @@ class RemoteServiceUnitTests(unittest.TestCase):
         unit = 'mysql.service'
         expected_line = (
             'ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart mysql.service, '
-            '/usr/bin/systemctl start mysql.service, /usr/bin/systemctl stop mysql.service'
+            '/usr/bin/systemctl start mysql.service, /usr/bin/systemctl stop mysql.service, '
+            '/usr/bin/systemctl start --no-block mysql.service'
         )
         # 1.9.15p5 single-step probes (ops ok, pw denied, al ok, wc ok, mixed ok).
         for name, output, expected in (
@@ -538,7 +539,8 @@ class RemoteServiceUnitTests(unittest.TestCase):
         # 1.8.31 and 1.9.5p2 two-step probes (ops ok, pw denied, al ok, wc unknown, mixed ok).
         expected_bin_line = (
             'ops ALL=(root) NOPASSWD: /bin/systemctl restart mysql.service, '
-            '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service'
+            '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service, '
+            '/bin/systemctl start --no-block mysql.service'
         )
         for version, users in SUDO_PROBES_OLD.items():
             for name, expected in (('ops', 'ok'), ('pw', 'denied'), ('al', 'ok'), ('wc', 'unknown'), ('mixed', 'ok')):
@@ -795,7 +797,8 @@ class RemoteServiceUnitTests(unittest.TestCase):
         self.assertEqual(
             nm_res['sudoers_line'],
             'nm ALL=(root) NOPASSWD: /bin/systemctl restart mysql.service, '
-            '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service')
+            '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service, '
+            '/bin/systemctl start --no-block mysql.service')
         self.assertNotIn('b62ebe7c216a', nm_res['detail'])
 
         nmrev_step2 = {'exit_code': 0, 'outcome': 'ok', 'output': (
@@ -847,7 +850,8 @@ class RemoteServiceUnitTests(unittest.TestCase):
         self.assertEqual(
             nmright_res['sudoers_line'],
             'nmright ALL=(root) NOPASSWD: /bin/systemctl restart mysql.service, '
-            '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service')
+            '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service, '
+            '/bin/systemctl start --no-block mysql.service')
 
         # P16b mirror on merged /usr (Debian 12, sudo 1.9.13p3): possible /bin/systemctl PASSWD
         # after definite NOPASSWD ALL must NOT give ok (truth requires a password).
@@ -959,7 +963,8 @@ class RemoteServiceUnitTests(unittest.TestCase):
         self.assertEqual(
             nm_1915_res['sudoers_line'],
             'nm ALL=(root) NOPASSWD: /bin/systemctl restart mysql.service, '
-            '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service')
+            '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service, '
+            '/bin/systemctl start --no-block mysql.service')
 
         # Hardening: failed step 2 after successful step 1 gives unknown, never denied (e.g. dc).
         for step2_output in (
@@ -976,8 +981,177 @@ class RemoteServiceUnitTests(unittest.TestCase):
                 self.assertEqual(
                     res['sudoers_line'],
                     'ops ALL=(root) NOPASSWD: /bin/systemctl restart mysql.service, '
-                    '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service')
+                    '/bin/systemctl start mysql.service, /bin/systemctl stop mysql.service, '
+                    '/bin/systemctl start --no-block mysql.service')
                 self.assertNotIn('/etc/sudoers', res['detail'])
+
+    def test_sudo_restart_all_checks_exact_no_block_command(self):
+        unit = 'mariadb.service'
+        expected_line = (
+            'ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, '
+            '/usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service, '
+            '/usr/bin/systemctl start --no-block mariadb.service'
+        )
+        expected_bin_line = expected_line.replace('/usr/bin/systemctl', '/bin/systemctl')
+
+        self.assertEqual(
+            remote_service.sudo_check_argv(unit, action='restart_all'),
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', unit],
+        )
+        # Bootstrap unit sudoers lists start/stop only (never restart or start --no-block).
+        self.assertEqual(
+            remote_service._sudoers_line('ops', galera_host.BOOTSTRAP_UNIT),
+            'ops ALL=(root) NOPASSWD: /usr/bin/systemctl start mysql@bootstrap.service, '
+            '/usr/bin/systemctl stop mysql@bootstrap.service',
+        )
+        for bad_action in ('start', 'stop', 'reload', '', None):
+            with self.subTest(bad_action=bad_action), self.assertRaises(ValueError):
+                remote_service.sudo_check_argv(unit, action=bad_action)
+        for action in ('restart', 'restart_all'):
+            with self.subTest(bootstrap_action=action), self.assertRaises(ValueError):
+                remote_service.sudo_check_argv(galera_host.BOOTSTRAP_UNIT, action=action)
+            with self.subTest(bootstrap_result=action), self.assertRaises(ValueError):
+                remote_service.sudo_result({'exit_code': 0, 'output': '', 'outcome': 'ok'},
+                                           'ops', galera_host.BOOTSTRAP_UNIT, action=action)
+
+        # 1.9.15+ single-step: exact --no-block match succeeds; plain start match fails closed.
+        ok_1915 = (
+            'Sudoers entry: /etc/sudoers.d/ops\n'
+            '    RunAsUsers: root\n'
+            '    Options: !authenticate\n'
+            '    Commands:\n'
+            '\t/usr/bin/systemctl start --no-block mariadb.service\n'
+            '    Matched: /usr/bin/systemctl start --no-block mariadb.service\n'
+        )
+        res_ok = remote_service.sudo_result({'exit_code': 0, 'output': ok_1915, 'outcome': 'ok'},
+                                            'ops', unit, action='restart_all')
+        self.assertEqual(res_ok['status'], 'ok')
+        self.assertEqual(
+            res_ok['detail'],
+            'ops can run systemctl start --no-block mariadb.service through sudo without a password on this host.',
+        )
+        self.assertEqual(res_ok['sudoers_line'], expected_line)
+
+        wrong_cmd_1915 = (
+            'Sudoers entry: /etc/sudoers.d/ops\n'
+            '    RunAsUsers: root\n'
+            '    Options: !authenticate\n'
+            '    Commands:\n'
+            '\t/usr/bin/systemctl start mariadb.service\n'
+            '    Matched: /usr/bin/systemctl start mariadb.service\n'
+        )
+        res_wrong = remote_service.sudo_result({'exit_code': 0, 'output': wrong_cmd_1915, 'outcome': 'ok'},
+                                               'ops', unit, action='restart_all')
+        self.assertEqual(res_wrong['status'], 'unknown')
+
+        bin_pw_1915 = (
+            'Sudoers entry: /etc/sudoers.d/ops\n'
+            '    RunAsUsers: root\n'
+            '    Commands:\n'
+            '\t/bin/systemctl start --no-block mariadb.service\n'
+            '    Matched: /bin/systemctl start --no-block mariadb.service\n'
+        )
+        res_bin_denied = remote_service.sudo_result({'exit_code': 0, 'output': bin_pw_1915, 'outcome': 'ok'},
+                                                    'ops', unit, action='restart_all')
+        self.assertEqual(res_bin_denied['status'], 'denied')
+        self.assertEqual(res_bin_denied['sudoers_line'], expected_bin_line)
+        self.assertIn('systemctl start --no-block mariadb.service', res_bin_denied['detail'])
+
+        # Non-zero denied reply names systemctl start --no-block <unit> and suggests it in sudoers_line.
+        denied_rc = remote_service.sudo_result(
+            {'exit_code': 1, 'output': 'sudo: a password is required\n', 'outcome': 'error'},
+            'ops', unit, action='restart_all',
+        )
+        self.assertEqual(denied_rc['status'], 'denied')
+        self.assertEqual(
+            denied_rc['detail'],
+            'ops cannot run systemctl start --no-block mariadb.service through sudo without a password on this host.',
+        )
+        self.assertEqual(denied_rc['sudoers_line'], expected_line)
+
+        # Older sudo two-step: full suggested sudoers works for BOTH restart and restart_all;
+        # missing --no-block gives ok for restart and denied for restart_all; stale "--" gives unknown.
+        step1_nb = {'exit_code': 0, 'output': '/usr/bin/systemctl start --no-block mariadb.service\n', 'outcome': 'ok'}
+        step1_plain_start = {'exit_code': 0, 'output': '/usr/bin/systemctl start mariadb.service\n', 'outcome': 'ok'}
+        step1_restart = {'exit_code': 0, 'output': '/usr/bin/systemctl restart mariadb.service\n', 'outcome': 'ok'}
+        self.assertTrue(remote_service.sudo_needs_listing(step1_nb, unit, action='restart_all'))
+        self.assertFalse(remote_service.sudo_needs_listing(step1_plain_start, unit, action='restart_all'))
+        self.assertFalse(remote_service.sudo_needs_listing(step1_nb, unit, action='restart'))
+
+        full_listing = _listing(
+            'ops', 'h', _U20_DEFAULTS,
+            'Sudoers entry:\n    RunAsUsers: root\n    Options: !authenticate\n    Commands:\n'
+            '\t/usr/bin/systemctl restart mariadb.service\n'
+            '\t/usr/bin/systemctl start mariadb.service\n'
+            '\t/usr/bin/systemctl stop mariadb.service\n'
+            '\t/usr/bin/systemctl start --no-block mariadb.service\n',
+        )
+        self.assertEqual(
+            remote_service.sudo_result(step1_restart, 'ops', unit,
+                                       listing={'exit_code': 0, 'output': full_listing, 'outcome': 'ok'},
+                                       action='restart')['status'],
+            'ok',
+        )
+        self.assertEqual(
+            remote_service.sudo_result(step1_nb, 'ops', unit,
+                                       listing={'exit_code': 0, 'output': full_listing, 'outcome': 'ok'},
+                                       action='restart_all')['status'],
+            'ok',
+        )
+
+        without_nb_listing = _listing(
+            'ops', 'h', _U20_DEFAULTS,
+            'Sudoers entry:\n    RunAsUsers: root\n    Options: !authenticate\n    Commands:\n'
+            '\t/usr/bin/systemctl restart mariadb.service\n'
+            '\t/usr/bin/systemctl start mariadb.service\n'
+            '\t/usr/bin/systemctl stop mariadb.service\n',
+        )
+        self.assertEqual(
+            remote_service.sudo_result(step1_restart, 'ops', unit,
+                                       listing={'exit_code': 0, 'output': without_nb_listing, 'outcome': 'ok'},
+                                       action='restart')['status'],
+            'ok',
+        )
+        self.assertEqual(
+            remote_service.sudo_result(step1_nb, 'ops', unit,
+                                       listing={'exit_code': 0, 'output': without_nb_listing, 'outcome': 'ok'},
+                                       action='restart_all')['status'],
+            'denied',
+        )
+
+        stale_dash_listing = _listing(
+            'ops', 'h', _U20_DEFAULTS,
+            'Sudoers entry:\n    RunAsUsers: root\n    Options: !authenticate\n    Commands:\n'
+            '\t/usr/bin/systemctl start --no-block -- mariadb.service\n',
+        )
+        self.assertEqual(
+            remote_service.sudo_result(step1_nb, 'ops', unit,
+                                       listing={'exit_code': 0, 'output': stale_dash_listing, 'outcome': 'ok'},
+                                       action='restart_all')['status'],
+            'unknown',
+        )
+
+        # check_sudo runs exact argv through read_only allowlist and handles two-step older sudo.
+        seen = []
+        replies = [step1_nb, {'exit_code': 0, 'output': full_listing, 'outcome': 'ok'}]
+
+        def fake_run(argv, allow_truncated=False):
+            self.assertTrue(allow_truncated)
+            galera_host._command(argv, read_only=True)
+            seen.append(list(argv))
+            return replies.pop(0)
+
+        checked = remote_service.check_sudo(fake_run, 'ops', unit, action='restart_all')
+        self.assertEqual(checked['status'], 'ok')
+        self.assertEqual(seen, [
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', unit],
+            ['sudo', '-n', '-l', '-l'],
+        ])
+        all_seen = []
+        all_checked = remote_service.check_sudo(lambda argv, **kw: all_seen.append(argv), 'ALL', unit, action='restart_all')
+        self.assertEqual(all_checked['status'], 'unknown')
+        self.assertIsNone(all_checked['sudoers_line'])
+        self.assertEqual(all_seen, [])
 
 
 class RemoteServiceReadAndSchemaTests(unittest.TestCase):
@@ -1262,7 +1436,8 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
     def test_redaction_keeps_app_built_sudoers_line_exact_while_redacting_untrusted_text(self):
         expected_line = (
             'ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart mysql.service, '
-            '/usr/bin/systemctl start mysql.service, /usr/bin/systemctl stop mysql.service'
+            '/usr/bin/systemctl start mysql.service, /usr/bin/systemctl stop mysql.service, '
+            '/usr/bin/systemctl start --no-block mysql.service'
         )
         for secret_word in ('mysql', 'ops', 'restart'):
             with self.subTest(secret=secret_word):
@@ -1456,6 +1631,8 @@ class ReadOnlyRunnerAbuseTests(unittest.TestCase):
             ['systemctl', 'show', props, '--timestamp=unix', '--', *galera_host.SERVICE_CANDIDATES],
             ['systemctl', 'show', props, '--', *galera_host.SERVICE_CANDIDATES],
             ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mariadb.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', 'mariadb.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', 'mysql@tenant.service'],
             ['sudo', '-n', '-l', '-l'],
         )
         for argv in valid:
@@ -1521,14 +1698,23 @@ class ReadOnlyRunnerAbuseTests(unittest.TestCase):
             ['systemctl', 'show', props, '--', 'a.service', 'b.service', 'c.service'],
             ['systemctl', 'show', props, '--', 'mariadb.service', 'mysql.service', 'mysqld.service'],
             ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mysql.service', 'mariadb.service'],
-            # restart -- <unit> must never be accepted.
+            # restart -- <unit>, start --no-block -- <unit>, bootstrap unit and option variants must never be accepted.
             ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', '--', 'mysql.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', 'mysql@bootstrap.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', '--', 'mariadb.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', 'mysql@bootstrap.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'stop', '--no-block', 'mariadb.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', '--no-block', 'mariadb.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', '--no-block', 'start', 'mariadb.service'],
+            ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', 'mariadb.service', 'extra'],
+            ['sudo', '-n', '-l', '-l', '--', '/usr/bin/systemctl', 'start', '--no-block', 'mariadb.service'],
             ['systemctl', 'restart', '--', 'mysql.service'],
             ['sudo', '-n', '--', 'systemctl', 'restart', '--', 'mysql.service'],
         ]
         for unit in bad_units:
             abuses.append(['systemctl', 'show', props, '--timestamp=unix', '--', unit])
             abuses.append(['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', unit])
+            abuses.append(['sudo', '-n', '-l', '-l', '--', 'systemctl', 'start', '--no-block', unit])
 
         with mock.patch.object(sftp, 'find_ssh') as find_ssh, \
                 mock.patch.object(sftp, 'ssh_options') as ssh_options, \

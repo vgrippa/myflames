@@ -224,7 +224,7 @@ install_ssh_keys() {
 
 install_sudoers() {
   local cn="$1" unit="$2" extra="${3:-}" line
-  line="ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart $unit, /usr/bin/systemctl start $unit, /usr/bin/systemctl stop $unit"
+  line="ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart $unit, /usr/bin/systemctl start $unit, /usr/bin/systemctl stop $unit, /usr/bin/systemctl start --no-block $unit"
   if [ -n "$extra" ]; then
     line="$line, $extra"
   fi
@@ -238,7 +238,7 @@ install_sudoers() {
     visudo -c > /dev/null
   '
   local verb
-  for verb in restart start stop; do
+  for verb in restart start stop "start --no-block"; do
     docker exec "$cn" su -s /bin/sh -c "sudo -n -l -l -- systemctl $verb $unit" ops < /dev/null > /dev/null \
       || die "$cn: ops sudo check failed for systemctl $verb $unit"
   done

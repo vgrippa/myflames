@@ -440,8 +440,9 @@ class RemoteServiceLiveTest(unittest.TestCase):
         sudo = report.get("sudo") or {}
         expected_sudoers_ops = (
             "ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart %s, "
-            "/usr/bin/systemctl start %s, /usr/bin/systemctl stop %s"
-            % (canonical, canonical, canonical)
+            "/usr/bin/systemctl start %s, /usr/bin/systemctl stop %s, "
+            "/usr/bin/systemctl start --no-block %s"
+            % (canonical, canonical, canonical, canonical)
         )
         self.assertEqual(sudo.get("status"), "ok", self._redact(sudo))
         self.assertEqual(sudo.get("sudoers_line"), expected_sudoers_ops)
@@ -492,8 +493,9 @@ class RemoteServiceLiveTest(unittest.TestCase):
         self.assertEqual(
             nosudo_sudo.get("sudoers_line"),
             "nosudo ALL=(root) NOPASSWD: /usr/bin/systemctl restart %s, "
-            "/usr/bin/systemctl start %s, /usr/bin/systemctl stop %s"
-            % (canonical, canonical, canonical),
+            "/usr/bin/systemctl start %s, /usr/bin/systemctl stop %s, "
+            "/usr/bin/systemctl start --no-block %s"
+            % (canonical, canonical, canonical, canonical),
         )
         self.assertNotIn(" -- ", nosudo_sudo.get("sudoers_line") or "")
 

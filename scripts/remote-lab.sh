@@ -196,8 +196,8 @@ install_ssh_keys() {
 
 install_sudoers() {
   local cn="$1" unit="$2"
-  printf 'ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart %s, /usr/bin/systemctl start %s, /usr/bin/systemctl stop %s\n' \
-    "$unit" "$unit" "$unit" | docker exec -i "$cn" sh -c '
+  printf 'ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart %s, /usr/bin/systemctl start %s, /usr/bin/systemctl stop %s, /usr/bin/systemctl start --no-block %s\n' \
+    "$unit" "$unit" "$unit" "$unit" | docker exec -i "$cn" sh -c '
       set -e
       umask 022
       cat > /etc/sudoers.d/ops
@@ -208,6 +208,8 @@ install_sudoers() {
     '
   docker exec "$cn" su -s /bin/sh -c "sudo -n -l -l -- systemctl restart $unit" ops < /dev/null > /dev/null \
     || die "$cn: ops sudo check failed after visudo"
+  docker exec "$cn" su -s /bin/sh -c "sudo -n -l -l -- systemctl start --no-block $unit" ops < /dev/null > /dev/null \
+    || die "$cn: ops sudo check failed for start --no-block after visudo"
   if docker exec "$cn" su -s /bin/sh -c "sudo -n -l -l -- systemctl restart $unit" nosudo < /dev/null > /dev/null 2>&1; then
     die "$cn: nosudo unexpectedly has sudo access"
   fi

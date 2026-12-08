@@ -210,7 +210,7 @@ install_sudoers() {
     visudo -cf /etc/sudoers.d/ops > /dev/null
     visudo -c > /dev/null
   '
-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, /usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service, /usr/bin/systemctl restart -- mariadb.service, /usr/bin/systemctl start -- mariadb.service, /usr/bin/systemctl stop -- mariadb.service, /usr/bin/systemctl start --no-block -- mariadb.service, /usr/bin/galera_new_cluster, /usr/sbin/mariadbd --wsrep-recover --user=mysql --datadir=/var/lib/mysql --wsrep-data-home-dir=/var/lib/mysql --disable-log-error
+ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, /usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service, /usr/bin/systemctl start --no-block mariadb.service, /usr/bin/galera_new_cluster, /usr/sbin/mariadbd --wsrep-recover --user=mysql --datadir=/var/lib/mysql --wsrep-data-home-dir=/var/lib/mysql --disable-log-error
 EOF
 }
 

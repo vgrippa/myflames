@@ -421,7 +421,8 @@ class RemoteAPITests(unittest.TestCase):
         self.assertEqual(
             report['sudo']['sudoers_line'],
             'operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, '
-            '/usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service')
+            '/usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service, '
+            '/usr/bin/systemctl start --no-block mariadb.service')
 
     def test_not_systemd_is_a_report_and_runs_no_sudo_or_file_reads(self):
         self.link()

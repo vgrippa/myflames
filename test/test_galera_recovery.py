@@ -1437,9 +1437,11 @@ class CommandRowTests(unittest.TestCase):
         self.assertIn("quoting", start["runnable_reason"])
 
     def test_sudo_systemctl_commands_match_remote_service_sudoers_line(self):
-        # Contract fix (b): omit "--" after the systemctl verb so sudo -n --
-        # systemctl <verb> <unit> matches the verbatim sudoers rules suggested
-        # by remote_service and accepted by galera_host's write allowlist.
+        # Contract fix (b) + K9 addendum: omit "--" after the systemctl verb
+        # and options so sudo -n -- systemctl start --no-block <unit> (for
+        # restart_all) and sudo -n -- systemctl <verb> <unit> (for all other
+        # commands) match the verbatim sudoers rules suggested by
+        # remote_service and accepted by galera_host's write allowlist.
         for engine, product, unit in (("mariadb", "galera", "mariadb.service"),
                                       ("mysql", "pxc", "mysql@tenant.service")):
             nodes = outage_with_views()
@@ -1448,13 +1450,17 @@ class CommandRowTests(unittest.TestCase):
             row = recovery.rank(nodes)["nodes"][0]
             rows = recovery.commands(row, engine, product, nodes[0]["install"], sudo=True)
             start = self.row(rows, "start")
-            self.assertEqual(start["argv"], ["sudo", "-n", "--", "systemctl", "start", unit])
-            self.assertEqual(start["command"], "sudo -n -- systemctl start " + unit)
+            self.assertEqual(start["argv"], ["sudo", "-n", "--", "systemctl", "start", "--no-block", unit])
+            self.assertEqual(start["command"], "sudo -n -- systemctl start --no-block " + unit)
+            self.assertIn("systemctl start --no-block " + unit, start["purpose"])
             self.assertEqual(galera_host._command(start["argv"], remote_action=True), start["command"])
+            check_argv = remote_service.sudo_check_argv(unit, action="restart_all")
+            self.assertEqual(check_argv, ["sudo", "-n", "-l", "-l", "--", "systemctl", "start", "--no-block", unit])
+            self.assertEqual(galera_host._command(check_argv, read_only=True), " ".join(check_argv))
             for ctl in ("/usr/bin/systemctl", "/bin/systemctl"):
                 sudoers = remote_service._sudoers_line("ops", unit, systemctl_path=ctl)
                 allowed_cmds = [part.strip() for part in sudoers.split("NOPASSWD:", 1)[1].split(",")]
-                self.assertIn("%s %s %s" % (ctl, start["argv"][4], start["argv"][5]), allowed_cmds)
+                self.assertIn("%s %s" % (ctl, " ".join(start["argv"][4:])), allowed_cmds)
 
         pxc_install = installation("mysql", unit="mysql@tenant.service")
         target = self.selected([node("pxc-1", safe_to_bootstrap=True)], pxc_install)
@@ -1473,6 +1479,9 @@ class CommandRowTests(unittest.TestCase):
                 sudoers = remote_service._sudoers_line("ops", unit)
                 allowed_cmds = [part.strip() for part in sudoers.split("NOPASSWD:", 1)[1].split(",")]
                 self.assertIn("/usr/bin/systemctl %s %s" % (verb, unit), allowed_cmds)
+                if unit == galera_host.BOOTSTRAP_UNIT:
+                    self.assertNotIn("/usr/bin/systemctl restart " + unit, allowed_cmds)
+                    self.assertNotIn("/usr/bin/systemctl start --no-block " + unit, allowed_cmds)
 
     def test_foreground_daemon_starts_are_never_runnable(self):
         found = self.scenarios()

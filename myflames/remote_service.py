@@ -3,7 +3,8 @@
 """On-demand, read-only service evidence for one saved database connection.
 
 The only host commands are a fixed systemctl show and a sudo permission
-listing. The latter names restart for sudoers matching but never executes it.
+listing. The latter names restart or start --no-block (for Galera restart_all)
+for sudoers matching but never executes them.
 All files are read through the bounded regular-file SFTP reader. Nothing in
 this module starts, stops, restarts, probes in the background or trusts a key.
 """
@@ -277,6 +278,35 @@ _SUDO_DEFAULTS_HDR = re.compile(r'Matching Defaults entries for \S+ on \S+:\Z')
 _SUDO_USER_HDR = re.compile(r'User \S+ may run the following commands on \S+:\Z')
 
 
+_SUDO_ACTION_ARGS = {
+    'restart': ('restart',),
+    'restart_all': ('start', '--no-block'),
+}
+_SUDO_COMPANION_ARGS = (
+    ('restart',),
+    ('start',),
+    ('stop',),
+    ('start', '--no-block'),
+)
+
+
+def _sudo_action_args(unit, action='restart'):
+    if action not in _SUDO_ACTION_ARGS:
+        raise ValueError('Unsupported sudo check action.')
+    if not isinstance(unit, str):
+        raise ValueError('A systemd service unit is required.')
+    remote_unit(unit)
+    if unit == galera_host.BOOTSTRAP_UNIT:
+        raise ValueError('Restart and restart_all sudo checks do not apply to the bootstrap unit.')
+    return _SUDO_ACTION_ARGS[action]
+
+
+def sudo_check_argv(unit, action='restart'):
+    """Return the exact read-only sudo -l -l argv for one systemd action."""
+    args = _sudo_action_args(unit, action)
+    return ['sudo', '-n', '-l', '-l', '--', 'systemctl'] + list(args) + [unit]
+
+
 def _is_all_user(user):
     return isinstance(user, str) and user.casefold() == 'all'
 
@@ -294,16 +324,24 @@ def _sudoers_line(user, unit, systemctl_path='/usr/bin/systemctl'):
         subject = '"%s"' % user
     if systemctl_path not in ('/usr/bin/systemctl', '/bin/systemctl'):
         systemctl_path = '/usr/bin/systemctl'
-    return '%s ALL=(root) NOPASSWD: %s restart %s, %s start %s, %s stop %s' % (
-        subject, systemctl_path, unit, systemctl_path, unit, systemctl_path, unit)
+    if unit == galera_host.BOOTSTRAP_UNIT:
+        return '%s ALL=(root) NOPASSWD: %s start %s, %s stop %s' % (
+            subject, systemctl_path, unit, systemctl_path, unit)
+    return '%s ALL=(root) NOPASSWD: %s restart %s, %s start %s, %s stop %s, %s start --no-block %s' % (
+        subject, systemctl_path, unit, systemctl_path, unit, systemctl_path, unit, systemctl_path, unit)
 
 
-def _expected_sudo_commands(unit):
-    return ('/usr/bin/systemctl restart ' + unit, '/bin/systemctl restart ' + unit)
+def _sudo_command_suffix(unit, action='restart'):
+    return ' '.join(_sudo_action_args(unit, action)) + ' ' + unit
 
 
-def _systemctl_path(command, unit):
-    if command == '/bin/systemctl restart ' + unit:
+def _expected_sudo_commands(unit, action='restart'):
+    suffix = _sudo_command_suffix(unit, action)
+    return ('/usr/bin/systemctl ' + suffix, '/bin/systemctl ' + suffix)
+
+
+def _systemctl_path(command, unit, action='restart'):
+    if command == '/bin/systemctl ' + _sudo_command_suffix(unit, action):
         return '/bin/systemctl'
     return '/usr/bin/systemctl'
 
@@ -314,7 +352,7 @@ def _clean_sudo_lines(output):
     return output.split('\n')
 
 
-def _sudo_printed_command(result, unit):
+def _sudo_printed_command(result, unit, action='restart'):
     """Return the single resolved command line older sudo printed, or None."""
     if not isinstance(result, dict):
         return None
@@ -327,14 +365,14 @@ def _sudo_printed_command(result, unit):
     while index < len(lines) and (lines[index] == '' or lines[index].startswith('sudo: ')):
         index += 1
     remaining = [line for line in lines[index:] if line != '']
-    if len(remaining) == 1 and remaining[0] in _expected_sudo_commands(unit):
+    if len(remaining) == 1 and remaining[0] in _expected_sudo_commands(unit, action):
         return remaining[0]
     return None
 
 
-def sudo_needs_listing(result, unit):
+def sudo_needs_listing(result, unit, action='restart'):
     """True when older sudo exited 0 printing only the resolved command path."""
-    return _sudo_printed_command(result, unit) is not None
+    return _sudo_printed_command(result, unit, action=action) is not None
 
 
 def _parse_sudo_options(raw):
@@ -348,7 +386,7 @@ def _parse_sudo_options(raw):
     return set(tokens)
 
 
-def _parse_matched_entry(lines, unit):
+def _parse_matched_entry(lines, unit, action='restart'):
     """Parse sudo 1.9.15+ single Sudoers entry output from -l -l -- <cmd>."""
     index = 0
     while index < len(lines) and (lines[index] == '' or lines[index].startswith('sudo: ')):
@@ -397,7 +435,7 @@ def _parse_matched_entry(lines, unit):
             matched = line[len('    Matched: '):]
             continue
         return 'unknown', 'The sudo permission listing used a format myflames does not evaluate.', None
-    if matched not in _expected_sudo_commands(unit):
+    if matched not in _expected_sudo_commands(unit, action):
         return 'unknown', 'This sudo version did not show which rule matched.', None
     if _eval_runas_users(run_as_users) != 'applies':
         return 'unknown', 'The sudo rules use run-as specifications myflames does not evaluate.', matched
@@ -456,16 +494,21 @@ def _eval_runas_users(raw):
     return 'unknown'
 
 
-def _classify_sudo_command(cmd, unit, printed=None):
+def _classify_sudo_command(cmd, unit, printed=None, action='restart'):
     """Return 'exact', 'possible', 'irrelevant', or 'unknown' for one Commands entry line."""
+    target_args = _sudo_action_args(unit, action)
     if not cmd or cmd[0].isspace() or cmd[-1].isspace():
         return 'unknown'
     if cmd == 'ALL' or (printed is not None and cmd == printed):
         return 'exact'
-    if cmd in _expected_sudo_commands(unit):
+    if cmd in _expected_sudo_commands(unit, action):
         return 'possible'
-    if cmd in ('/usr/bin/systemctl start ' + unit, '/bin/systemctl start ' + unit,
-               '/usr/bin/systemctl stop ' + unit, '/bin/systemctl stop ' + unit):
+    companions = tuple(
+        path + ' ' + ' '.join(parts) + ' ' + unit
+        for parts in _SUDO_COMPANION_ARGS if parts != target_args
+        for path in ('/usr/bin/systemctl', '/bin/systemctl')
+    )
+    if cmd in companions:
         return 'irrelevant'
     if not cmd.startswith('/') or any(ch in cmd for ch in '*?[\\^$!\t'):
         return 'unknown'
@@ -478,7 +521,7 @@ def _classify_sudo_command(cmd, unit, printed=None):
     return 'irrelevant'
 
 
-def _parse_sudo_listing(lines, unit, printed=None):
+def _parse_sudo_listing(lines, unit, printed=None, action='restart'):
     """Allowlist parser for older sudo `sudo -n -l -l` output (fail closed)."""
     state = 'header'
     seen_defaults = False
@@ -578,7 +621,7 @@ def _parse_sudo_listing(lines, unit, printed=None):
         runas = _eval_runas_users(entry['run_as_users'])
         if runas == 'irrelevant':
             continue
-        kinds = [_classify_sudo_command(cmd, unit, printed) for cmd in entry['commands']]
+        kinds = [_classify_sudo_command(cmd, unit, printed, action=action) for cmd in entry['commands']]
         if all(kind == 'irrelevant' for kind in kinds):
             continue
         if runas == 'unknown':
@@ -618,7 +661,8 @@ def _parse_sudo_listing(lines, unit, printed=None):
     return 'denied', None
 
 
-def sudo_result(result, user, unit, listing=None):
+def sudo_result(result, user, unit, listing=None, action='restart'):
+    suffix = _sudo_command_suffix(unit, action)
     if _is_all_user(user):
         return {
             'status': 'unknown',
@@ -633,8 +677,8 @@ def sudo_result(result, user, unit, listing=None):
             'detail': 'The SSH user name cannot be used in a sudoers rule.',
             'sudoers_line': None,
         }
-    denied_detail = '%s cannot run systemctl restart %s through sudo without a password on this host.' % (user_text, unit)
-    ok_detail = '%s can run systemctl restart %s through sudo without a password on this host.' % (user_text, unit)
+    denied_detail = '%s cannot run systemctl %s through sudo without a password on this host.' % (user_text, suffix)
+    ok_detail = '%s can run systemctl %s through sudo without a password on this host.' % (user_text, suffix)
     if not isinstance(result, dict):
         return {'status': 'unknown', 'detail': 'The sudo permission check did not finish.', 'sudoers_line': line}
     if result.get('truncated'):
@@ -667,9 +711,9 @@ def sudo_result(result, user, unit, listing=None):
         return {'status': 'unknown',
                 'detail': 'The sudo permission listing used a format myflames does not evaluate.',
                 'sudoers_line': line}
-    printed = _sudo_printed_command(result, unit)
+    printed = _sudo_printed_command(result, unit, action=action)
     if printed is not None:
-        line = _sudoers_line(user, unit, _systemctl_path(printed, unit))
+        line = _sudoers_line(user, unit, _systemctl_path(printed, unit, action=action))
         if not isinstance(listing, dict):
             return {'status': 'unknown',
                     'detail': 'This sudo version did not show which rule matched.',
@@ -695,16 +739,28 @@ def sudo_result(result, user, unit, listing=None):
             return {'status': 'unknown',
                     'detail': 'The sudo permission listing used a format myflames does not evaluate.',
                     'sudoers_line': line}
-        status, detail = _parse_sudo_listing(listing_lines, unit, printed=printed)
+        status, detail = _parse_sudo_listing(listing_lines, unit, printed=printed, action=action)
     else:
-        status, detail, matched = _parse_matched_entry(lines, unit)
+        status, detail, matched = _parse_matched_entry(lines, unit, action=action)
         if matched is not None:
-            line = _sudoers_line(user, unit, _systemctl_path(matched, unit))
+            line = _sudoers_line(user, unit, _systemctl_path(matched, unit, action=action))
     if status == 'ok':
         return {'status': 'ok', 'detail': ok_detail, 'sudoers_line': line}
     if status == 'denied':
         return {'status': 'denied', 'detail': denied_detail, 'sudoers_line': line}
     return {'status': 'unknown', 'detail': detail, 'sudoers_line': line}
+
+
+def check_sudo(run, user, unit, action='restart'):
+    """Run the read-only one- or two-step sudo check for one systemd action."""
+    _sudo_action_args(unit, action)
+    if _is_all_user(user):
+        return sudo_result(None, user, unit, action=action)
+    result = run(sudo_check_argv(unit, action=action), allow_truncated=True)
+    listing = None
+    if sudo_needs_listing(result, unit, action=action):
+        listing = run(['sudo', '-n', '-l', '-l'], allow_truncated=True)
+    return sudo_result(result, user, unit, listing=listing, action=action)
 
 
 def access(store, profile_id):
@@ -914,15 +970,7 @@ def read_service(store, profile_id, conn, guard=None, database_password=None):
         report['unit'] = chosen['unit'] if chosen else None
         report['proof'] = prove(sql, chosen, pid, hostname, pid_source=pid_source, ssh_user=ssh['user'])
         if chosen:
-            if _is_all_user(ssh['user']):
-                report['sudo'] = sudo_result(None, ssh['user'], chosen['unit'])
-            else:
-                result = run(['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', chosen['unit']],
-                             allow_truncated=True)
-                listing = None
-                if sudo_needs_listing(result, chosen['unit']):
-                    listing = run(['sudo', '-n', '-l', '-l'], allow_truncated=True)
-                report['sudo'] = sudo_result(result, ssh['user'], chosen['unit'], listing=listing)
+            report['sudo'] = check_sudo(run, ssh['user'], chosen['unit'])
         else:
             report['notes'].append('No single service unit could be selected. Save the service unit in Remote management.')
         current()
