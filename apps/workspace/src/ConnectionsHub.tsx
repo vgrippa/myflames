@@ -12,12 +12,12 @@ import { connectionTarget } from "./Connections";
 import { ActionStatus, ConfirmSheet, errorText, SearchField, Select, useAction, type InspectorContent } from "./kit";
 import { sshConnectionDelete, sshConnections, type SshConnection } from "./filesApi";
 import { remoteAccessDelete, remoteAccessGet, remoteAccessList, type GaleraNodeLink, type RemoteLink } from "./remoteApi";
-import { cleanIdentity, clusterSuggestions } from "./connectionsIdentity";
+import { cleanIdentity, clusterSuggestions, serversOf } from "./connectionsIdentity";
+export { serversOf };
 import { targetLabel } from "./SshConnections";
 import { ServerConnectionsSection, SshConnectionsSection } from "./ConnectionsSections";
 import {
   type ConnectionsData,
-  type ConnServer,
   type ConnKind,
   type ConnRef,
   type ConnViewProps,
@@ -89,25 +89,6 @@ export type ConnectionsHost = {
 
 type Read<T> = { items: T; error: string };
 
-/** Server connections: every Remote management link, with the Galera node SSH
- * settings of the same database connection attached, plus a server connection
- * for Galera node SSH settings that have an SSH connection but no Remote
- * management link. Saved metadata only. */
-export function serversOf(profiles: Profile[], links: RemoteLink[], nodes: GaleraNodeLink[]): ConnServer[] {
-  const known = new Set(profiles.map((p) => p.id));
-  const galera = new Map(nodes.filter((n) => known.has(n.profile_id)).map((n) => [n.profile_id, n]));
-  const out: ConnServer[] = links.filter((l) => known.has(l.profile_id)).map((l) => {
-    const node = galera.get(l.profile_id);
-    return { ...l, source: "remote", galera: node ? { ssh_connection_id: node.ssh_connection_id, state: node.state } : null };
-  });
-  for (const node of galera.values()) {
-    if (!node.ssh_connection_id || out.some((s) => s.profile_id === node.profile_id)) continue;
-    out.push({ profile_id: node.profile_id, ssh_connection_id: node.ssh_connection_id, unit: null, state: node.state,
-      source: "galera", galera: { ssh_connection_id: node.ssh_connection_id, state: node.state } });
-  }
-  return out.sort((a, b) => a.profile_id.localeCompare(b.profile_id));
-}
-
 export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const { profiles, view, setInspector, register } = host;
   const [sshRead, setSshRead] = useState<Read<SshConnection[]>>({ items: [], error: "" });
@@ -126,6 +107,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const delLinkRef = useRef(delLink);
   delLinkRef.current = delLink;
   const readSeq = useRef(0);
+  const readAbort = useRef<AbortController | null>(null);
   const [query, setQuery] = useState("");
   const [reveal, setReveal] = useState<ConnRef | null>(null);
   const [scopeNote, setScopeNote] = useState("");
@@ -159,10 +141,16 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   hostRef.current = host;
   const choose = useCallback((ref: ConnRef) => { hostRef.current.chosen(); setSelected(ref); setReveal(ref); }, []);
   const reload = useCallback(async () => {
+    readAbort.current?.abort();
+    const controller = new AbortController();
+    readAbort.current = controller;
     const seq = ++readSeq.current;
     setReading(true);
-    const [ssh, links] = await Promise.allSettled([sshConnections(), remoteAccessList()]);
-    if (seq !== readSeq.current) return;
+    const [ssh, links] = await Promise.allSettled([
+      sshConnections(controller.signal),
+      remoteAccessList(controller.signal),
+    ]);
+    if (seq !== readSeq.current || controller.signal.aborted) return;
     setSshRead((prev) => ssh.status === "fulfilled"
       ? { items: Array.isArray(ssh.value.connections) ? ssh.value.connections : [], error: "" }
       : { items: prev.items, error: errorText(ssh.reason) });
@@ -174,6 +162,11 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   }, []);
   // A new list of saved connections (any save, delete or topology change) reads the rest again.
   useEffect(() => { void reload(); }, [profiles, reload]);
+  useEffect(() => () => {
+    readSeq.current += 1;
+    readAbort.current?.abort();
+    readAbort.current = null;
+  }, []);
   useEffect(() => {
     register({ reload: () => void reload(), clear: () => { returnFocus(selectedRef.current); setSelected(null); }, select: choose, reveal: (ref) => setReveal(ref) });
     return () => register(null);

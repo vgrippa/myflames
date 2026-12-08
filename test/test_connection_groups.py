@@ -890,8 +890,19 @@ class TestReviewRegressions(GroupCase):
         self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
         stored = self.finish(current, dict(clustered, routers=[]))
         self.assertEqual(stored['router_hosts'], [])
-        # Only InnoDB Cluster reports name routers; Galera and Group Replication never do.
-        self.assertNotIn('router_hosts', cg.identity_from_report(dict(clustered, kind='group_replication')))
+        # Only InnoDB Cluster reports populate routers; non-IC cluster reads explicitly clear them.
+        self.assertIsNone(cg.identity_from_report(dict(clustered, kind='group_replication'))['router_hosts'])
+        # A dissolved standalone or non-IC cluster read on the same server_uuid clears recorded routers.
+        stored = self.finish(current, clustered)
+        self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
+        standalone = CF.report('mysql-8.4-standalone')
+        standalone['server']['server_uuid'] = stored['server_uuid']
+        stored = self.finish(current, standalone)
+        self.assertNotIn('router_hosts', stored)
+        stored = self.finish(current, clustered)
+        self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
+        stored = self.finish(current, dict(clustered, kind='group_replication'))
+        self.assertNotIn('router_hosts', stored)
         # Oversized or malformed lists are refused, never truncated.
         self.store.record_topology_identity('current', {'router_hosts': ['h' * 256]})
         self.assertNotIn('router_hosts', self.store._profile('current')['topology_identity'])

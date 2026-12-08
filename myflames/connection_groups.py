@@ -343,7 +343,7 @@ def identity_from_report(report, extra=None):
         identity.update(cluster_kind=kind if kind and kind != 'none' else None,
                         cluster_name=cluster.get('name'), cluster_id=metadata.get('cluster_id'),
                         clusterset_id=cs.get('id'), clusterset_name=cs.get('name'),
-                        member_role=None)
+                        member_role=None, router_hosts=None)
     if kind in ('group_replication', 'innodb_cluster') and metadata.get('local_copy') != 'read_replica':
         identity['gr_group_name'] = cluster.get('uuid')
         group_members = [m for m in report.get('members') or () if isinstance(m, dict)]

@@ -2787,7 +2787,8 @@ Saved connections and their saved passwords are managed in the Connections UI
   (or an entry over 255 characters), and `member_role` values outside
   `("primary", "secondary")` are refused (clearing that inspected field), never
   truncated, and an identity write error never fails the status read. InnoDB
-  Cluster reads record `router_hosts` from `v2_routers.address`, and Group
+  Cluster reads record `router_hosts` from `v2_routers.address` (other Cluster
+  reads clear `router_hosts` while Replication reads preserve it), and Group
   Replication / InnoDB Cluster reads (excluding read replicas) record the local
   member's `member_role` (`"primary"` or `"secondary"`).
   Existing consenting topology probes run standard database queries inside
@@ -11819,12 +11820,17 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     connections (several `mysqld` instances on one host). In
     `POST /api/remote/access/list`, a link that is both stale and missing reads
     `"stale"`; deleting an SSH connection clears its links (phase 1), so
-    `"missing"` only appears for older records. When a node's Galera node SSH
-    settings and Remote management link differ (Galera-only link, stale Galera
-    node binding after a topology or address change, different SSH IDs, or stale
-    Remote management link), `ServerInspector` explains which one applies and
-    provides a direct link to fix it (`Link SSH connection again…` or
-    `Open <topology>…`).
+    `"missing"` only appears for older records. Both Map cards and List rows
+    surface Galera-only server connections (`Galera node SSH`, with `"Needs
+    review"` when stale) and linked Remote management rows whose Galera node
+    settings differ (`Node access differs`). When a node's Galera node SSH
+    settings and Remote management link differ (Galera-only link, stale or
+    missing Galera node binding, different SSH IDs, or stale/missing Remote
+    management link), `ServerInspector` checks the Remote management state
+    before claiming Remote management applies, notes when a stale node is
+    outside a topology, and offers the matching fix (`Link SSH connection
+    again…` or `Open <topology>…`, keeping `Link SSH connection…` whenever no
+    link-fix button renders).
   - **Topology** (`ConnTopology`: `{name, type, read_only, profile_ids,
     ssh_ids}`): a named set of members (formerly "group connection"), with
     `type` the strictest member type and `read_only` true only when every
@@ -11984,8 +11990,9 @@ Contract for the Home > Connections pane (`Connections.tsx`,
   - **Cluster kind and name**: topology cards and `TopologyInspector` show the
     cluster kind and recorded name when every database member's saved identity
     agrees (`Galera`, `Percona XtraDB Cluster`, `InnoDB Cluster`, `Group
-    Replication`, `InnoDB ClusterSet`, or `Replication` when every member is a
-    recorded source or replica of another member). When members disagree or
+    Replication`, `InnoDB ClusterSet`, or `Replication` when all members form
+    one connected replication component through saved `server_uuid`/`source_uuids`
+    links or shared recorded `source_uuids`). When members disagree or
     nothing has been recorded, they display `"Kind not read yet"`.
   - **Member roles and read time**: database member cards and the inspector show
     the member's last known role (`primary`, `secondary`, `source`, `replica`,

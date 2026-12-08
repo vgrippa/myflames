@@ -5,7 +5,7 @@ import {
   buildLookup, defaultScope, drawsRef, filterConnections, parseScope, scopeContaining, scopeOptions, sshTopologyName, unsavedShown,
 } from "../src/connectionsFilter.ts";
 import {
-  cleanIdentity, clusterSuggestions, clusterText, KIND_NOT_READ, lastRead, memberCluster, memberRole, membersOf, sshHostOf, sshMemberLabel, topologyCluster,
+  cleanIdentity, clusterSuggestions, clusterText, galeraDiffers, galeraNote, KIND_NOT_READ, lastRead, memberCluster, memberRole, membersOf, serversOf, sshHostOf, sshMemberLabel, topologyCluster,
 } from "../src/connectionsIdentity.ts";
 
 const db = (id, name, topology = "") => ({ id, name, target: `dba@${id}.example:3306`, type: null, read_only: false, topology });
@@ -217,6 +217,30 @@ const replMembers = [
   idDb("m3", "chain-box", "R", { server_uuid: "uuid-chain", source_uuids: ["uuid-rep"], recorded_at: T }),
 ];
 assert.deepEqual(topologyCluster(replMembers), { kind: "replication", label: "Replication", name: "" });
+// Sibling replicas sharing a recorded external source form one connected replication component.
+assert.deepEqual(
+  topologyCluster([
+    idDb("s1", "rep-a", "R", { server_uuid: "u-ra", source_uuids: ["ext-A"], recorded_at: T }),
+    idDb("s2", "rep-b", "R", { server_uuid: "u-rb", source_uuids: ["ext-A"], recorded_at: T }),
+  ]),
+  { kind: "replication", label: "Replication", name: "" },
+);
+// Unrelated replicas or a source/replica pair plus an unrelated external replica are not one replication topology.
+assert.equal(
+  topologyCluster([
+    idDb("u1", "rep-a", "R", { server_uuid: "u-ra", source_uuids: ["ext-A"], recorded_at: T }),
+    idDb("u2", "rep-b", "R", { server_uuid: "u-rb", source_uuids: ["ext-B"], recorded_at: T }),
+  ]),
+  null,
+);
+assert.equal(
+  topologyCluster([
+    idDb("m1", "src", "R", { server_uuid: "uuid-src", recorded_at: T }),
+    idDb("m2", "rep", "R", { server_uuid: "uuid-rep", source_uuids: ["uuid-src"], recorded_at: T }),
+    idDb("m3", "other-rep", "R", { server_uuid: "uuid-ext", source_uuids: ["ext-B"], recorded_at: T }),
+  ]),
+  null,
+);
 
 // Disagreement, unread members, and no guessing from names/ports.
 assert.equal(topologyCluster([]), null);
@@ -296,5 +320,103 @@ assert.equal(sshMemberLabel({ ...sh("s1", "R", ""), host: "router1.example" }, n
     ],
   );
   assert.deepEqual(membersOf(topos[1], dbs).map((d) => d.id), ["c1", "c2"]);
+}
+
+// serversOf(), galeraDiffers() and galeraNote() across Remote management and Galera node SSH states.
+{
+  const profiles = [{ id: "g1" }, { id: "g2" }, { id: "g3" }, { id: "g4" }, { id: "g5" }];
+  const links = [
+    { profile_id: "g2", ssh_connection_id: "s2", unit: "mariadb.service", state: "stale" },
+    { profile_id: "g3", ssh_connection_id: "s3", unit: null, state: "linked" },
+    { profile_id: "g4", ssh_connection_id: "s4", unit: null, state: "missing" },
+    { profile_id: "orphan", ssh_connection_id: "s1", unit: null, state: "linked" },
+  ];
+  const nodes = [
+    { profile_id: "g1", ssh_connection_id: "s1", state: "stale" },
+    { profile_id: "g2", ssh_connection_id: "s2", state: "stale" },
+    { profile_id: "g3", ssh_connection_id: "s3", state: "stale" },
+    { profile_id: "g4", ssh_connection_id: null, state: "linked" },
+    { profile_id: "g5", ssh_connection_id: null, state: "linked" },
+    { profile_id: "orphan", ssh_connection_id: "s1", state: "linked" },
+  ];
+  const merged = serversOf(profiles, links, nodes);
+  assert.deepEqual(merged.map((s) => [s.profile_id, s.source, s.state, s.galera?.state ?? null]), [
+    ["g1", "galera", "stale", "stale"],
+    ["g2", "remote", "stale", "stale"],
+    ["g3", "remote", "linked", "stale"],
+    ["g4", "remote", "missing", "linked"],
+  ]);
+  const byId = new Map(merged.map((s) => [s.profile_id, s]));
+  assert.equal(galeraDiffers(byId.get("g1")), false);
+  assert.equal(galeraDiffers(byId.get("g2")), true);
+  assert.equal(galeraDiffers(byId.get("g3")), true);
+  assert.equal(galeraDiffers({ profile_id: "g3", ssh_connection_id: "s3", unit: null, state: "linked", source: "remote", galera: { ssh_connection_id: "s3", state: "linked" } }), false);
+  assert.equal(galeraDiffers({ profile_id: "g3", ssh_connection_id: "s3", unit: null, state: "linked", source: "remote", galera: { ssh_connection_id: "s3", state: "missing" } }), true);
+
+  const gData = {
+    databases: [
+      db("g1", "Galera 1", "Shop"),
+      db("g2", "Galera 2", "Shop"),
+      db("g3", "Galera 3", ""),
+      db("g4", "Galera 4", "Shop"),
+      db("g6", "Galera 6", "Shop"),
+    ],
+    ssh: [sh("s1", "Host 1", "Shop"), sh("s2", "Host 2", "Shop"), sh("s3", "Host 3")],
+    servers: merged,
+    topologies: [{ name: "Shop", type: null, read_only: false, profile_ids: ["g1", "g2", "g4", "g6"], ssh_ids: ["s1", "s2"] }],
+  };
+
+  // Both stale (DB endpoint edited): must NOT claim Remote management uses an SSH connection, and must offer fix: "link".
+  const bothStale = galeraNote(byId.get("g2"), gData);
+  assert.equal(bothStale?.fix, "link");
+  assert.doesNotMatch(bothStale.text, /Remote management uses/);
+  assert.match(bothStale.text, /Remote management does not apply/);
+  assert.match(bothStale.text, /Cluster node operations do not use them/);
+
+  // Stale Galera node access on a profile removed from a topology (Remote linked): notes outside a topology, no cluster fix.
+  const removedTopo = galeraNote(byId.get("g3"), gData);
+  assert.equal(removedTopo?.fix, null);
+  assert.match(removedTopo.text, /outside a topology/);
+  assert.match(removedTopo.text, /Remote management uses Host 3/);
+
+  // Missing Remote SSH with linked Galera node access without SSH: does NOT claim Remote management uses anything.
+  const missingRemote = galeraNote(byId.get("g4"), gData);
+  assert.equal(missingRemote?.fix, "link");
+  assert.doesNotMatch(missingRemote.text, /Remote management uses/);
+  assert.match(missingRemote.text, /have no SSH connection/);
+  assert.match(missingRemote.text, /Remote management does not apply/);
+
+  // Stale Remote link with linked Galera node access (ssh_connection_id: null): must NOT say Remote management uses an SSH connection.
+  const staleRemoteNoGaleraSsh = galeraNote(
+    { profile_id: "g6", ssh_connection_id: "s2", unit: null, state: "stale", source: "remote", galera: { ssh_connection_id: null, state: "linked" } },
+    gData,
+  );
+  assert.equal(staleRemoteNoGaleraSsh?.fix, "link");
+  assert.doesNotMatch(staleRemoteNoGaleraSsh.text, /Remote management uses/);
+  assert.match(staleRemoteNoGaleraSsh.text, /have no SSH connection/);
+  assert.match(staleRemoteNoGaleraSsh.text, /Remote management does not apply/);
+
+  // Galera-only stale node: fix: "link", explains neither applies.
+  const galeraOnlyStale = galeraNote(byId.get("g1"), gData);
+  assert.equal(galeraOnlyStale?.fix, "link");
+  assert.match(galeraOnlyStale.text, /no Remote management link/);
+  assert.match(galeraOnlyStale.text, /Cluster node operations do not use them/);
+
+  // Linked Remote + stale Galera inside a topology: offers fix: "cluster".
+  const linkedRemoteStaleGalera = galeraNote(
+    { profile_id: "g6", ssh_connection_id: "s2", unit: null, state: "linked", source: "remote", galera: { ssh_connection_id: "s2", state: "stale" } },
+    gData,
+  );
+  assert.equal(linkedRemoteStaleGalera?.fix, "cluster");
+  assert.match(linkedRemoteStaleGalera.text, /Remote management uses Host 2/);
+
+  // Matching linked Remote and Galera: no note.
+  assert.equal(
+    galeraNote(
+      { profile_id: "g6", ssh_connection_id: "s2", unit: null, state: "linked", source: "remote", galera: { ssh_connection_id: "s2", state: "linked" } },
+      gData,
+    ),
+    null,
+  );
 }
 console.log("Connections filter and identity checks passed.");

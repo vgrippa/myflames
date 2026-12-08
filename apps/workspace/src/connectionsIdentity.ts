@@ -3,7 +3,7 @@
 // (myflames/connection_groups.py identity_from_report, stored by
 // workspace_store.record_topology_identity): nothing here guesses from names,
 // hosts or ports, and nothing opens a session.
-import type { ConnDatabase, ConnSsh, ConnTopology } from "./connectionsModel";
+import type { ConnDatabase, ConnectionsData, ConnServer, ConnSsh, ConnTopology, LinkState } from "./connectionsModel";
 
 /** The saved `topology_identity` of a profile; absent fields were never recorded. */
 export type TopologyIdentity = {
@@ -86,6 +86,50 @@ function isSourceOf(db: ConnDatabase, members: ConnDatabase[]): boolean {
 
 const isReplica = (db: ConnDatabase) => (db.identity?.source_uuids ?? []).length > 0;
 
+/** True when all members form one connected replication component through saved
+ * server_uuid/source_uuids links or shared recorded source_uuids. */
+function isConnectedReplication(members: ConnDatabase[]): boolean {
+  if (members.length < 2) return false;
+  const byUuid = new Map<string, number[]>();
+  const link = (uuid: string, index: number) => {
+    const group = byUuid.get(uuid);
+    if (group) group.push(index);
+    else byUuid.set(uuid, [index]);
+  };
+  const activeSources = new Set<string>();
+  members.forEach((m, i) => {
+    for (const src of m.identity?.source_uuids ?? []) {
+      activeSources.add(src);
+      link(src, i);
+    }
+  });
+  if (activeSources.size === 0) return false;
+  members.forEach((m, i) => {
+    const uuid = m.identity?.server_uuid;
+    if (uuid && activeSources.has(uuid)) link(uuid, i);
+  });
+  const memberUuids = members.map((m) => {
+    const uuids = new Set(m.identity?.source_uuids ?? []);
+    const uuid = m.identity?.server_uuid;
+    if (uuid && activeSources.has(uuid)) uuids.add(uuid);
+    return uuids;
+  });
+  const visited = new Set<number>([0]);
+  const queue = [0];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const uuid of memberUuids[cur]) {
+      for (const next of byUuid.get(uuid) ?? []) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+  }
+  return visited.size === members.length;
+}
+
 export type TopologyCluster = { kind: ClusterKind; label: string; name: string };
 
 /** The kind and name the members' saved identities agree on, or null ("Kind not read yet"). */
@@ -97,10 +141,9 @@ export function topologyCluster(members: ConnDatabase[]): TopologyCluster | null
     const names = new Set(facts.map((f) => f!.name));
     return { kind: first.kind, label: CLUSTER_LABEL[first.kind], name: names.size === 1 ? first.name : "" };
   }
-  // Replication: no member names a cluster, and every member is a replica or a
-  // source of another member, as their saved source lists say.
-  if (members.length > 1 && facts.every((f) => f === null)
-    && members.every((m) => isReplica(m) || isSourceOf(m, members))) {
+  // Replication: no member names a cluster, and all members form one connected
+  // replication component through their saved server_uuid/source_uuids.
+  if (members.length > 1 && facts.every((f) => f === null) && isConnectedReplication(members)) {
     return { kind: "replication", label: CLUSTER_LABEL.replication, name: "" };
   }
   return null;
@@ -204,4 +247,125 @@ export function clusterText(c: { label: string; name: string } | null): string {
 export function membersOf(topology: ConnTopology, databases: ConnDatabase[]): ConnDatabase[] {
   const byId = new Map(databases.map((d) => [d.id, d]));
   return topology.profile_ids.map((id) => byId.get(id)).filter((d): d is ConnDatabase => d !== undefined);
+}
+
+/** Server connections: every Remote management link, with the Galera node SSH
+ * settings of the same database connection attached, plus a server connection
+ * for Galera node SSH settings that have an SSH connection but no Remote
+ * management link. Saved metadata only. */
+export function serversOf(
+  profiles: ReadonlyArray<{ id: string }>,
+  links: ReadonlyArray<{ profile_id: string; ssh_connection_id: string; unit: string | null; state: LinkState }>,
+  nodes: ReadonlyArray<{ profile_id: string; ssh_connection_id: string | null; state: LinkState }>,
+): ConnServer[] {
+  const known = new Set(profiles.map((p) => p.id));
+  const galera = new Map(nodes.filter((n) => known.has(n.profile_id)).map((n) => [n.profile_id, n]));
+  const out: ConnServer[] = links.filter((l) => known.has(l.profile_id)).map((l) => {
+    const node = galera.get(l.profile_id);
+    return { ...l, source: "remote", galera: node ? { ssh_connection_id: node.ssh_connection_id, state: node.state } : null };
+  });
+  for (const node of galera.values()) {
+    if (!node.ssh_connection_id || out.some((s) => s.profile_id === node.profile_id)) continue;
+    out.push({
+      profile_id: node.profile_id,
+      ssh_connection_id: node.ssh_connection_id,
+      unit: null,
+      state: node.state,
+      source: "galera",
+      galera: { ssh_connection_id: node.ssh_connection_id, state: node.state },
+    });
+  }
+  return out.sort((a, b) => a.profile_id.localeCompare(b.profile_id));
+}
+
+/** True when a Remote management server connection also has Galera node SSH
+ * settings that are stale, missing, or point to a different SSH connection. */
+export function galeraDiffers(server: ConnServer): boolean {
+  return server.source !== "galera" && Boolean(
+    server.galera && (server.galera.state !== "linked" || server.galera.ssh_connection_id !== server.ssh_connection_id),
+  );
+}
+
+/** When the Cluster place's Galera node SSH settings and the Remote management
+ * link of one database connection differ, which one applies and how to fix it. */
+export function galeraNote(
+  server: ConnServer,
+  data: ConnectionsData,
+): { text: string; fix: "link" | "cluster" | null } | null {
+  const g = server.galera;
+  if (!g) return null;
+  const db = data.databases.find((d) => d.id === server.profile_id);
+  const topologyName = db?.topology.trim() || "";
+  const name = (id: string | null) => {
+    const ssh = id ? data.ssh.find((s) => s.id === id) : undefined;
+    return ssh ? (ssh.name || ssh.target || ssh.id) : id ? "a deleted SSH connection" : "no SSH connection";
+  };
+  if (server.source === "galera") {
+    const extra = g.state === "stale"
+      ? topologyName
+        ? " The node settings also belong to an earlier address or topology, so Cluster node operations do not use them."
+        : " This database connection is outside a topology and the node settings belong to an earlier address or topology, so Cluster node operations do not use them."
+      : g.state === "missing"
+        ? " The SSH connection was deleted, so Cluster node operations do not use it."
+        : "";
+    return {
+      text: `These are the Cluster place's Galera node SSH settings (${name(g.ssh_connection_id)}); this database connection has no Remote management link, so service control and host reads have no SSH connection.${extra}`,
+      fix: "link",
+    };
+  }
+  if (server.state !== "linked") {
+    const remoteReason = server.state === "stale"
+      ? "the Remote management link is stale because the database connection's address changed, so Remote management does not apply"
+      : "the Remote management SSH connection was deleted, so Remote management does not apply";
+    if (g.state === "stale") {
+      const galeraPart = topologyName
+        ? "The Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them"
+        : "This database connection is outside a topology and its Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them";
+      return {
+        text: `${galeraPart}; ${remoteReason}. Link the SSH connection again.`,
+        fix: "link",
+      };
+    }
+    if (g.state === "missing") {
+      return {
+        text: `The Galera node SSH connection was deleted, so Cluster node operations do not use it; ${remoteReason}. Link the SSH connection again.`,
+        fix: "link",
+      };
+    }
+    const galeraPart = g.ssh_connection_id === null
+      ? "Cluster node operations have no SSH connection (Galera node SSH settings)"
+      : `Cluster node operations use ${name(g.ssh_connection_id)} (Galera node SSH settings)`;
+    return {
+      text: `${galeraPart}; ${remoteReason}. Link the SSH connection again.`,
+      fix: "link",
+    };
+  }
+  if (g.state === "stale") {
+    if (!topologyName) {
+      return {
+        text: `This database connection is outside a topology and its Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them; Remote management uses ${name(server.ssh_connection_id)}.`,
+        fix: null,
+      };
+    }
+    return {
+      text: `The Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them; Remote management uses ${name(server.ssh_connection_id)}. Save Node access again in the Cluster place.`,
+      fix: "cluster",
+    };
+  }
+  if (g.state === "missing") {
+    return {
+      text: `The Galera node SSH connection was deleted, so Cluster node operations do not use it; Remote management uses ${name(server.ssh_connection_id)}. Link the SSH connection again so both use one.`,
+      fix: "link",
+    };
+  }
+  if (g.ssh_connection_id !== server.ssh_connection_id) {
+    const galeraPart = g.ssh_connection_id === null
+      ? "Cluster node operations have no SSH connection (Galera node SSH settings)"
+      : `Cluster node operations use ${name(g.ssh_connection_id)} (Galera node SSH settings)`;
+    return {
+      text: `${galeraPart}; Remote management uses ${name(server.ssh_connection_id)}. Link the SSH connection again so both use one.`,
+      fix: "link",
+    };
+  }
+  return null;
 }

@@ -490,16 +490,34 @@ class RemoteAccessListTests(ConnectionsAreaBase):
         # Listing changes nothing: the store's sync rules stay as they were.
         self.assertEqual(self.store.galera_node_get('g2')['ssh_connection_id'], host['id'])
         self.assertIsNone(self.store.galera_node_effective('g2'))
+        # Editing the DB endpoint makes both Remote management and Galera node access stale.
+        self.profile('g_edit', group='galera')
+        self.store.galera_node_save('g_edit', {'ssh_connection_id': other['id']})
+        self.profile('g_edit', group='galera', host='g-edit-new.example')
+        listed_after_edit = self.call(LINKS, {})
+        link_states = {l['profile_id']: l['state'] for l in listed_after_edit['links']}
+        node_states = {n['profile_id']: n['state'] for n in listed_after_edit['galera_nodes']}
+        self.assertEqual(link_states['g_edit'], 'stale')
+        self.assertEqual(node_states['g_edit'], 'stale')
+        self.assertIsNone(self.store.remote_access_effective('g_edit'))
+        self.assertIsNone(self.store.galera_node_effective('g_edit'))
+        # Removing a node from its topology makes Galera node access stale while Remote stays linked.
+        self.profile('g_out', group='galera')
+        self.store.galera_node_save('g_out', {'ssh_connection_id': other['id']})
+        self.call('/api/profiles/group', {'profile_ids': ['g_out'], 'group': ''})
+        listed_after_remove = self.call(LINKS, {})
+        self.assertEqual({l['profile_id']: l['state'] for l in listed_after_remove['links']}['g_out'], 'linked')
+        self.assertEqual({n['profile_id']: n['state'] for n in listed_after_remove['galera_nodes']}['g_out'], 'stale')
         # A missing SSH connection, as an older version could leave it.
         with closing(sqlite3.connect(str(self.store.path))) as conn, conn:
             conn.execute("DELETE FROM records WHERE id=? AND kind='ssh_connection'", (host['id'],))
         states = {n['profile_id']: n['state'] for n in self.call(LINKS, {})['galera_nodes']}
-        self.assertEqual(states, {'g1': 'missing', 'g2': 'stale', 'g3': 'linked'})
+        self.assertEqual(states, {'g1': 'missing', 'g2': 'stale', 'g3': 'linked', 'g_edit': 'stale', 'g_out': 'stale'})
         # A damaged or orphan node record is skipped, never an error.
         with closing(sqlite3.connect(str(self.store.path))) as conn, conn:
             conn.execute("INSERT INTO records VALUES ('galera_node.broken', 'galera_node', '2026-01-01', 'nope')")
             conn.execute("DELETE FROM records WHERE id='g3' AND kind='profile'")
-        self.assertEqual([n['profile_id'] for n in self.call(LINKS, {})['galera_nodes']], ['g1', 'g2'])
+        self.assertEqual([n['profile_id'] for n in self.call(LINKS, {})['galera_nodes']], ['g1', 'g2', 'g_edit', 'g_out'])
 
     def test_abuse_fields_authentication_and_content_type(self):
         self.profile('p1')

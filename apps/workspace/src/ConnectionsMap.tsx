@@ -12,7 +12,7 @@ import type { IconName } from "./components";
 import { SafetyTags } from "./Connections";
 import { sameRef } from "./connectionsModel";
 import type { ConnDatabase, ConnKind, ConnRef, ConnServer, ConnSsh, ConnTopology, ConnViewProps } from "./connectionsModel";
-import { clusterText, lastRead, memberRole, membersOf, sshMemberLabel, topologyCluster } from "./connectionsIdentity";
+import { clusterText, galeraDiffers, lastRead, memberRole, membersOf, sshMemberLabel, topologyCluster } from "./connectionsIdentity";
 import { NARROW_PX, buildGraph, orderData, refKey, relatedKeys, routeLink, topologyMembers, visibleLinks } from "./connectionsMapLayout";
 import type { Box } from "./connectionsMapLayout";
 import { ServerGlyph } from "./TopologyPresentation";
@@ -272,9 +272,7 @@ export default function ConnectionsMap(props: ConnViewProps) {
     const warn = s.state === "stale"
       ? (s.source === "galera" ? "Needs review" : "Address changed")
       : s.state === "missing" ? "SSH connection deleted" : null;
-    const galeraDiffers = s.source !== "galera" && Boolean(
-      s.galera && (s.galera.state === "stale" || s.galera.ssh_connection_id !== s.ssh_connection_id),
-    );
+    const nodeDiffers = galeraDiffers(s);
     const inUse = db !== undefined && db.id === activeProfileId;
     return (
       <Card
@@ -282,10 +280,10 @@ export default function ConnectionsMap(props: ConnViewProps) {
         {...cardBase({ kind: "server", profile_id: s.profile_id })}
         name={title}
         metas={metas}
-        label={`${KIND_WORD.server} ${dbName} with ${sshName ?? "a deleted SSH connection"}${warn ? `, ${warn.toLowerCase()}` : ""}${galeraDiffers ? ", Galera node settings differ" : ""}${s.source === "galera" ? ", from Galera node SSH settings" : ""}${inUse ? ", in use" : ""}`}
+        label={`${KIND_WORD.server} ${dbName} with ${sshName ?? "a deleted SSH connection"}${warn ? `, ${warn.toLowerCase()}` : ""}${nodeDiffers ? ", Galera node settings differ" : ""}${s.source === "galera" ? ", from Galera node SSH settings" : ""}${inUse ? ", in use" : ""}`}
       >
         {warn && <Chip tone="warn">{warn}</Chip>}
-        {!warn && galeraDiffers && <Chip tone="warn">Node access differs</Chip>}
+        {!warn && nodeDiffers && <Chip tone="warn">Node access differs</Chip>}
         {s.source === "galera" && <Chip title="From Cluster place Galera node SSH settings">Galera node SSH</Chip>}
         {db?.type && <SafetyTags type={db.type} readOnly={db.read_only} />}
         {inUse && <Chip tone="use">In use</Chip>}
@@ -388,13 +386,15 @@ export default function ConnectionsMap(props: ConnViewProps) {
               <p key={`${s.field}:${s.value}`} className="cmap-suggestion" data-testid="cmap-cluster-suggestion">
                 <Icon name="topology" size={14} />
                 <span className="cmap-suggestion-text">
-                  <bdi>{names.join(", ")}</bdi> were read in the same {title}, but are not in one topology together.
+                  <bdi>{names.join(", ")}</bdi> were read in the same{" "}
+                  {s.name ? <>{s.label} (<bdi>{s.name}</bdi>)</> : s.label}, but are not in one topology together.
                 </span>
                 {onCreateTopologyFrom && (
                   <button
                     type="button"
                     className="button small"
                     data-action="create-topology-from-cluster"
+                    aria-label={`Create topology from this cluster: ${title}`}
                     disabled={busy}
                     onClick={() => onCreateTopologyFrom(s)}
                   >

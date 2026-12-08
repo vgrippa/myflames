@@ -18,9 +18,10 @@ import type {
 import type { SshAuth } from "./filesApi";
 import { Fields, InspectorSection, StatusPill, type Tone } from "./kit";
 import {
-  CLUSTER_LABEL, clusterText, lastRead, memberCluster, memberRole, membersOf, sshMemberLabel, topologyCluster,
+  CLUSTER_LABEL, clusterText, galeraNote, lastRead, memberCluster, memberRole, membersOf, sshMemberLabel, topologyCluster,
   type ClusterSuggestion,
 } from "./connectionsIdentity";
+export { galeraNote };
 
 export type InspectorActions = {
   onUse(profileId: string): void;
@@ -85,40 +86,9 @@ function linkStateExplanation(state: LinkState): string {
   return "";
 }
 
-/** When the Cluster place's Galera node SSH settings and the Remote management
- * link of one database connection differ, which one applies and how to fix it. */
-export function galeraNote(server: ConnServer, data: ConnectionsData): { text: string; fix: "link" | "cluster" } | null {
-  const g = server.galera;
-  if (!g) return null;
-  const name = (id: string | null) => {
-    const ssh = id ? data.ssh.find((s) => s.id === id) : undefined;
-    return ssh ? sshDisplayName(ssh) : id ? "a deleted SSH connection" : "no SSH connection";
-  };
-  if (server.source === "galera") {
-    return {
-      text: `These are the Cluster place's Galera node SSH settings (${name(g.ssh_connection_id)}); this database connection has no Remote management link, so service control and host reads have no SSH connection.${g.state === "stale" ? " The node settings also belong to an earlier address or topology, so Cluster node operations do not use them." : ""}`,
-      fix: "link",
-    };
-  }
-  if (g.state === "stale") {
-    return {
-      text: `The Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them; Remote management uses ${name(server.ssh_connection_id)}. Save Node access again in the Cluster place.`,
-      fix: "cluster",
-    };
-  }
-  if (g.ssh_connection_id !== server.ssh_connection_id) {
-    return {
-      text: `Cluster node operations use ${name(g.ssh_connection_id)} (Galera node SSH settings); Remote management uses ${name(server.ssh_connection_id)}${server.state === "stale" ? ", whose link is stale" : ""}. Link the SSH connection again so both use one.`,
-      fix: "link",
-    };
-  }
-  if (server.state === "stale") {
-    return {
-      text: `Cluster node operations use ${name(g.ssh_connection_id)} (Galera node SSH settings); the Remote management link is stale because the database connection's address changed.`,
-      fix: "link",
-    };
-  }
-  return null;
+function renderClusterText(cluster: { label: string; name: string } | null): ReactNode {
+  if (!cluster) return clusterText(null);
+  return cluster.name ? <>{cluster.label} · <bdi>{cluster.name}</bdi></> : cluster.label;
 }
 
 function dbDisplayName(db: ConnDatabase): string {
@@ -202,7 +172,7 @@ function ClusterSuggestionSection({
     <InspectorSection title="Same cluster">
       <p className="hint" data-testid="conn-inspector-suggestion">
         {suggestion.profile_ids.length} saved database connections were read in the same {suggestion.label}
-        {suggestion.name ? ` (${suggestion.name})` : ""} but are not in one topology together.
+        {suggestion.name ? <> (<bdi>{suggestion.name}</bdi>)</> : ""} but are not in one topology together.
       </p>
       <div className="button-row">
         <button
@@ -261,7 +231,7 @@ function DatabaseInspector({
             ["Target", <code className="conn-inspector-code">{db.target || "No host set"}</code>],
             ["Type", <SafetyTags type={resolvedType} readOnly={db.read_only} />],
             ["Read-only", db.read_only ? "Yes (changes refused)" : "No"],
-            ["Cluster", <span data-testid="conn-inspector-cluster">{clusterText(cluster)}</span>],
+            ["Cluster", <span data-testid="conn-inspector-cluster">{renderClusterText(cluster)}</span>],
             role.role && ["Last known role", <span data-testid="conn-inspector-role">{role.role}</span>],
             readAt && ["Last read", readAt.replace(/^Last read /, "")],
           ]}
@@ -650,7 +620,7 @@ function ServerInspector({
         >
           Edit SSH connection…
         </button>
-        {server.state !== "linked" && db && !galera?.fix && (
+        {server.state !== "linked" && db && galera?.fix !== "link" && (
           <button
             type="button"
             className="button"
@@ -707,7 +677,7 @@ function TopologyInspector({
         <Fields
           label="Topology details"
           rows={[
-            ["Kind", <span data-testid="conn-inspector-topology-kind">{clusterText(cluster)}</span>],
+            ["Kind", <span data-testid="conn-inspector-topology-kind">{renderClusterText(cluster)}</span>],
             topology.profile_ids.length > 0 && [
               "Type",
               <SafetyTags type={resolvedType} readOnly={topology.read_only} />,
