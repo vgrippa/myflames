@@ -101,7 +101,7 @@ class TestRecords(Isolated):
         answer = ssh.list_connections(reopened)
         self.assertEqual([item['id'] for item in answer['connections']], [second['id'], first['id']])
         expected = {'id', 'name', 'host', 'port', 'user', 'auth', 'key_path', 'has_secret',
-                    'remote_dir', 'local_dir', 'updated'}
+                    'remote_dir', 'local_dir', 'updated', 'group'}
         self.assertEqual(set(answer), {'connections', 'known_hosts_file'})
         for item in answer['connections']:
             self.assertEqual(set(item), expected)
