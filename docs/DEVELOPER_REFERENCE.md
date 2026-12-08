@@ -13611,6 +13611,52 @@ backward-compatible with `docs/schemas/remote-service-1.0.json`).
     that saved profile's SQL once, only on this click) -> `remote-service-1.1`
     report (adding `sudo.verbs` for `restart`, `start` and `stop`,
     `last_proved` summary, and `actions[]`).
+  - **Action endpoints** (`/api/remote/action/plan`, `run`, `cancel`,
+    `acknowledge`; `_remote_action_response` in `ui.py`; schema
+    `docs/schemas/remote-action-1.0.json`, validated in
+    `test/test_ui_remote_actions.py`). Same local auth, `Host`/`Origin`
+    checks, `application/json` requirement and 12 MiB body limit as every
+    `POST` route; none is in `_CONNECTION_PATHS` because the handlers fill
+    credentials themselves after the saved link, topology consent and endpoint
+    checks. The outer keys are exact (`remote_actions.PLAN_FIELDS`,
+    `RUN_FIELDS`, `CANCEL_FIELDS`, `ACK_FIELDS`): an extra key (`argv`,
+    `command`, `unit`, `module`) or a missing one is HTTP 400
+    `invalid_request` before any module, store or secret is touched.
+    - `plan` `{connection, profile_id, action, options}` is in
+      `_CANCELLABLE_READ_PATHS` (not `_WRITE_PATHS`) and issues the one-use
+      review token; `run`
+      `{connection, profile_id, action, options, review_token, typed, progress_id}`
+      is in `_WRITE_PATHS` (so also `_SQL_OUTCOME_PATHS`). The client never
+      sends a command: the server builds every argv at plan, the token binds
+      it, and `run` re-validates and never re-plans or changes a command.
+    - Routing is by a fixed id set, never by client text: `service_restart`,
+      `service_stop` and `service_start` go to `remote_actions`;
+      `galera_bootstrap`, `galera_rejoin`, `galera_rolling_restart` and
+      `ic_restart_member` go to `remote_cluster_actions`, imported on first
+      use (a missing module is HTTP 400 `unavailable`). Any other id is HTTP
+      400 `invalid_action` with the module not imported.
+    - Errors: a refusal (`RemoteActionRefusal`) is HTTP 400
+      `{error, code, fix, sudoers_line}` with no token and nothing sent to the
+      host; a refusal found at `run` after the claim is a 200 result with
+      `status: "refused"` and every step `not_sent`. A host command that was
+      spawned and then lost to a local error is HTTP 500
+      `{error, status: "unknown", outcome: "unknown", audit_id, progress_id}`
+      (`cluster_recovery.RunOutcomeUnknown`, the same shape as
+      `/api/live/cluster/recovery/run`), never a refusal.
+    - `cancel` `{connection, profile_id, progress_id}` -> `{cancelled}`
+      (`/api/remote/action/cancel` is in `_SQL_OUTCOME_PATHS`: interrupting a
+      host command cannot prove it did not run). A Phase 2 run is stopped by
+      `remote_actions.cancel`; when none matches, a run of kind
+      `remote_cluster_action` is stopped by progress id and owner from the
+      shared `cluster_recovery._RUNS` registry. A progress id or endpoint that
+      is not the run's is HTTP 400 `not_owner`; a cancel before the host
+      command was spawned finishes the run as `refused` with outcome
+      `cancelled` and nothing run.
+    - `acknowledge` `{connection, profile_id}` -> `{acknowledged: true,
+      audit_id}` resolves an abandoned `pending` host-command claim for the
+      node (any `remote_service_action`, `remote_cluster_action` or recovery
+      claim) only after `RUN_TIMEOUT + PENDING_MARGIN`; sooner is
+      `too_soon`, none is `no_pending`, an in-flight run is `busy`.
 - **Host reads, cancellation and exact argv**: classified `read` (no review
   token, no audit; run only on view open, Refresh or Check, never polled).
   Every command runs through
