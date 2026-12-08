@@ -303,3 +303,291 @@ jobs:
             apps/desktop/dist/*-store.appx
             apps/desktop/dist/*-store.appx.sha256
           if-no-files-found: error
+
+  store-wack:
+    needs: installer
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Download Store package artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: myflames-windows-x64-store
+          path: wack/artifact
+      - name: Find Windows SDK tools
+        run: |
+          $ErrorActionPreference = "Stop"
+          $programRoots = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) | Where-Object { $_ } | Select-Object -Unique
+          $kitsRoots = @($programRoots | ForEach-Object { Join-Path $_ "Windows Kits" } | Where-Object { Test-Path -LiteralPath $_ })
+
+          $allSignTools = @(
+            foreach ($root in $kitsRoots) {
+              Get-ChildItem -Path $root -Filter "signtool.exe" -Recurse -File -ErrorAction SilentlyContinue
+            }
+          )
+          $x64SignTools = @($allSignTools | Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' })
+          $signToolCandidates = if ($x64SignTools.Count -gt 0) { $x64SignTools } else { $allSignTools }
+          $signtool = $signToolCandidates |
+            Sort-Object -Property @(
+              @{ Expression = { [version]::new($_.VersionInfo.FileMajorPart, $_.VersionInfo.FileMinorPart, $_.VersionInfo.FileBuildPart, $_.VersionInfo.FilePrivatePart) }; Descending = $true },
+              @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true }
+            ) |
+            Select-Object -First 1
+
+          $appCertDirs = @($programRoots | ForEach-Object { Join-Path $_ "Windows Kits\10\App Certification Kit" } | Where-Object { Test-Path -LiteralPath $_ })
+          $appcert = @(
+            foreach ($dir in $appCertDirs) {
+              Get-ChildItem -Path $dir -Filter "appcert.exe" -Recurse -File -ErrorAction SilentlyContinue
+            }
+          ) | Select-Object -First 1
+
+          Write-Host "signtool.exe: $(if ($signtool) { $signtool.FullName } else { '<not found>' })"
+          Write-Host "appcert.exe: $(if ($appcert) { $appcert.FullName } else { '<not found>' })"
+
+          if (-not $appcert) {
+            Write-Host "::error::appcert.exe not found under Windows Kits\10\App Certification Kit on this runner."
+            exit 1
+          }
+          if (-not $signtool) {
+            Write-Host "::error::signtool.exe not found under Windows Kits on this runner."
+            exit 1
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SIGNTOOL_PATH=$($signtool.FullName)`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "APPCERT_PATH=$($appcert.FullName)`n", $utf8NoBom)
+      - name: Sign, trust, and install a copy of the Store package
+        run: |
+          $ErrorActionPreference = "Stop"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $packages = @(Get-ChildItem -Path "wack\artifact" -Filter "*-store.appx" -File)
+          if ($packages.Count -ne 1) {
+            Write-Host "::error::Expected 1 *-store.appx in wack\artifact, found $($packages.Count)."
+            exit 1
+          }
+          $origAppx = $packages[0].FullName
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($origAppx)
+          try {
+            $entry = $zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq 'AppxManifest.xml' } | Select-Object -First 1
+            if (-not $entry) {
+              Write-Host "::error::AppxManifest.xml not found in $origAppx."
+              exit 1
+            }
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            try {
+              [xml]$manifest = $reader.ReadToEnd()
+            } finally {
+              $reader.Dispose()
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+          $nsmgr = New-Object System.Xml.XmlNamespaceManager($manifest.NameTable)
+          $nsmgr.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
+          $identity = $manifest.SelectSingleNode("/m:Package/m:Identity", $nsmgr)
+          $publisher = if ($identity) { $identity.GetAttribute("Publisher") } else { "" }
+          if ([string]::IsNullOrWhiteSpace($publisher)) {
+            Write-Host "::error::Identity Publisher attribute missing in AppxManifest.xml."
+            exit 1
+          }
+          Write-Host "Package Publisher: $publisher"
+
+          $signedDir = Join-Path (Get-Location) "wack\signed"
+          New-Item -ItemType Directory -Path $signedDir -Force | Out-Null
+          $signedAppx = Join-Path $signedDir $packages[0].Name
+          Copy-Item -LiteralPath $origAppx -Destination $signedAppx -Force
+
+          $cert = New-SelfSignedCertificate `
+            -Type Custom `
+            -Subject $publisher `
+            -KeyUsage DigitalSignature `
+            -FriendlyName "myflames-wack-throwaway" `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          $thumbprint = $cert.Thumbprint
+          Write-Host "Created throwaway certificate: $thumbprint"
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "WACK_CERT_THUMBPRINT=$thumbprint`n", $utf8NoBom)
+
+          & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $thumbprint $signedAppx
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::signtool sign failed with exit code $LASTEXITCODE."
+            exit 1
+          }
+
+          $cerPath = Join-Path $signedDir "wack-cert.cer"
+          Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
+          Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\TrustedPeople" | Out-Null
+
+          Add-AppxPackage -Path $signedAppx
+          $pkg = Get-AppxPackage -Name "ViniciusGrippa.myflames" | Select-Object -First 1
+          if (-not $pkg -or [string]::IsNullOrWhiteSpace($pkg.PackageFullName)) {
+            Write-Host "::error::ViniciusGrippa.myflames not found after Add-AppxPackage."
+            exit 1
+          }
+          Write-Host "Installed PackageFullName: $($pkg.PackageFullName)"
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "WACK_PACKAGE_FULL_NAME=$($pkg.PackageFullName)`n", $utf8NoBom)
+      - name: Run Windows App Certification Kit
+        run: |
+          $ErrorActionPreference = "Continue"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $reportDir = Join-Path (Get-Location) "wack\report"
+          New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+          $reportPath = Join-Path $reportDir "wack-report.xml"
+          $consoleLogPath = Join-Path $reportDir "appcert-output.log"
+
+          Write-Host "Running appcert.exe reset"
+          $resetOutput = & $env:APPCERT_PATH reset 2>&1
+          $resetExit = $LASTEXITCODE
+          Write-Host "appcert reset exit code: $resetExit"
+          $resetOutput | ForEach-Object { Write-Host $_ }
+
+          Write-Host "Running appcert.exe test -packagefullname $env:WACK_PACKAGE_FULL_NAME -reportoutputpath $reportPath"
+          $testOutput = & $env:APPCERT_PATH test -packagefullname $env:WACK_PACKAGE_FULL_NAME -reportoutputpath $reportPath 2>&1
+          $testExit = $LASTEXITCODE
+          Write-Host "appcert test exit code: $testExit"
+          $testOutput | ForEach-Object { Write-Host $_ }
+
+          $combinedLines = @(
+            "=== appcert reset (exit $resetExit) ==="
+            ($resetOutput | ForEach-Object { "$_" })
+            ""
+            "=== appcert test (exit $testExit) ==="
+            ($testOutput | ForEach-Object { "$_" })
+          )
+          $combinedText = ($combinedLines -join "`r`n") + "`r`n"
+          [System.IO.File]::WriteAllText($consoleLogPath, $combinedText, $utf8NoBom)
+
+          $kitLogDir = Join-Path $env:LOCALAPPDATA "Microsoft\AppCertKit"
+          if (Test-Path -LiteralPath $kitLogDir) {
+            $kitLogs = @(Get-ChildItem -Path $kitLogDir -Recurse -File -Include "*.log", "*.txt", "*.htm", "*.html" -ErrorAction SilentlyContinue)
+            if ($kitLogs.Count -gt 0) {
+              $destLogDir = Join-Path $reportDir "appcert-logs"
+              New-Item -ItemType Directory -Path $destLogDir -Force | Out-Null
+              foreach ($f in $kitLogs) {
+                $rel = $f.FullName.Substring($kitLogDir.Length).TrimStart('\') -replace '[\\/]', '_'
+                Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $destLogDir $rel) -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+          $summary = New-Object System.Collections.Generic.List[string]
+          $summary.Add("## Windows App Certification Kit (WACK)")
+          $summary.Add("")
+          $summary.Add(('- Package: `{0}`' -f $env:WACK_PACKAGE_FULL_NAME))
+          $summary.Add(('- `appcert reset` exit code: `{0}`' -f $resetExit))
+          $summary.Add(('- `appcert test` exit code: `{0}`' -f $testExit))
+
+          if (-not (Test-Path -LiteralPath $reportPath)) {
+            $summary.Add('- Report: missing (`wack-report.xml` was not created)')
+            $summary.Add("")
+            [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summary -join "`n") + "`n", $utf8NoBom)
+            if ($combinedText -match 'session\s*0|interactive|administrator|elevat|desktop') {
+              Write-Host "::error::appcert.exe cannot run on this hosted runner (requires an elevated interactive session; exit code $testExit, wack-report.xml missing)."
+            } else {
+              Write-Host "::error::appcert.exe did not produce wack-report.xml (exit code $testExit; WACK requires an elevated interactive session and may not run on a hosted runner)."
+            }
+            exit 1
+          }
+
+          try {
+            [xml]$report = Get-Content -LiteralPath $reportPath -Raw
+          } catch {
+            $summary.Add('- Report: unreadable XML (`wack-report.xml`)')
+            $summary.Add("")
+            [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summary -join "`n") + "`n", $utf8NoBom)
+            Write-Host "::error::Failed to parse wack-report.xml: $_"
+            exit 1
+          }
+
+          $overall = if ($report.REPORT) { $report.REPORT.GetAttribute("OVERALL_RESULT") } else { "" }
+          if ([string]::IsNullOrWhiteSpace($overall)) { $overall = "UNKNOWN" }
+          Write-Host "WACK OVERALL_RESULT: $overall"
+          $summary.Add(('- Overall result: **{0}**' -f $overall))
+
+          $failedTests = @()
+          foreach ($test in $report.SelectNodes("//TEST")) {
+            $resNode = $test.SelectSingleNode("RESULT")
+            $resVal = if ($resNode) { $resNode.InnerText } else { $test.GetAttribute("RESULT") }
+            if ($null -ne $resVal -and $resVal.Trim() -eq "FAIL") {
+              $msgs = @()
+              foreach ($m in $test.SelectNodes(".//MESSAGE")) {
+                $t = $m.GetAttribute("TEXT")
+                if ([string]::IsNullOrWhiteSpace($t)) { $t = $m.InnerText }
+                if (-not [string]::IsNullOrWhiteSpace($t)) { $msgs += $t.Trim() }
+              }
+              $failedTests += [pscustomobject]@{
+                Name = $test.GetAttribute("NAME")
+                Index = $test.GetAttribute("INDEX")
+                Messages = $msgs
+              }
+            }
+          }
+
+          if ($failedTests.Count -gt 0) {
+            $summary.Add("")
+            $summary.Add("### Failed tests ($($failedTests.Count))")
+            foreach ($ft in $failedTests) {
+              Write-Host "FAIL: [$($ft.Index)] $($ft.Name)"
+              $summary.Add(('- **{0}** (index {1})' -f $ft.Name, $ft.Index))
+              foreach ($msg in $ft.Messages) {
+                Write-Host "  $msg"
+                $summary.Add(('  - {0}' -f $msg))
+              }
+            }
+          } else {
+            $summary.Add("- Failed tests: 0")
+          }
+          $summary.Add("")
+          [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summary -join "`n") + "`n", $utf8NoBom)
+
+          if ($overall.Trim() -eq "FAIL" -or $overall.Trim() -eq "UNKNOWN") {
+            Write-Host "::error::WACK validation failed (OVERALL_RESULT=$overall, failed tests=$($failedTests.Count))."
+            exit 1
+          }
+      - name: Upload WACK report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-store-wack-report
+          path: wack/report
+          if-no-files-found: ignore
+      - name: Remove test package and certificate
+        if: always()
+        run: |
+          $ErrorActionPreference = "Continue"
+          $removed = @()
+          foreach ($p in @(Get-AppxPackage -Name "ViniciusGrippa.myflames" -ErrorAction SilentlyContinue)) {
+            Write-Host "Removing package: $($p.PackageFullName)"
+            Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue
+            $removed += $p.PackageFullName
+          }
+          if ($env:WACK_PACKAGE_FULL_NAME -and ($removed -notcontains $env:WACK_PACKAGE_FULL_NAME)) {
+            Write-Host "Removing package: $env:WACK_PACKAGE_FULL_NAME"
+            Remove-AppxPackage -Package $env:WACK_PACKAGE_FULL_NAME -ErrorAction SilentlyContinue
+          }
+          $thumbprints = @()
+          if ($env:WACK_CERT_THUMBPRINT) { $thumbprints += $env:WACK_CERT_THUMBPRINT }
+          foreach ($store in @("Cert:\LocalMachine\TrustedPeople", "Cert:\CurrentUser\My")) {
+            foreach ($tp in ($thumbprints | Select-Object -Unique)) {
+              $certPath = Join-Path $store $tp
+              if (Test-Path -LiteralPath $certPath) {
+                Write-Host "Removing certificate $tp from $store"
+                Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
+              }
+            }
+            Get-ChildItem -Path $store -ErrorAction SilentlyContinue |
+              Where-Object { $_.FriendlyName -eq "myflames-wack-throwaway" } |
+              ForEach-Object {
+                Write-Host "Removing certificate $($_.Thumbprint) from $store"
+                Remove-Item -LiteralPath $_.PSPath -Force -ErrorAction SilentlyContinue
+              }
+          }
