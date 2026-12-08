@@ -1,7 +1,8 @@
 // Sheet for linking a saved database connection with an SSH connection on the
-// same host (creating or replacing a server connection). Saves through
-// remote/access/get and remote/access/save using the same fields, revision
-// conflict handling, busy state and validation as RemoteSettings.tsx.
+// same host (creating or replacing a server connection). Reads the current
+// access revision when a database connection is chosen and saves through
+// remote/access/save using the same fields, revision conflict handling, busy
+// state and validation as RemoteSettings.tsx.
 import { useEffect, useId, useRef, useState } from "react";
 import type { ConnDatabase, ConnServer, ConnSsh } from "./connectionsModel";
 import { ConfirmSheet, Select } from "./kit";
@@ -10,6 +11,7 @@ import {
   remoteAccessGet,
   remoteAccessSave,
   remoteUnitProblem,
+  type RemoteAccess,
 } from "./remoteApi";
 
 export type ServerLinkSheetProps = {
@@ -37,6 +39,11 @@ function formatSshOption(conn: ConnSsh): string {
   return conn.name || conn.target || conn.id;
 }
 
+function errorMessage(err: unknown, fallback: string): string {
+  const message = (err as { message?: unknown } | null)?.message;
+  return typeof message === "string" && message ? message : fallback;
+}
+
 export function ServerLinkSheet({
   databases,
   ssh,
@@ -61,15 +68,22 @@ export function ServerLinkSheet({
   const [selectedProfileId, setSelectedProfileId] = useState(validInitialProfile);
   const [selectedSshId, setSelectedSshId] = useState(validInitialSsh);
   const [unit, setUnit] = useState(initialExisting?.unit || "");
+  const [loading, setLoading] = useState(Boolean(validInitialProfile));
+  const [loadError, setLoadError] = useState("");
+  const [loadedProfileId, setLoadedProfileId] = useState("");
+  const [loadedAccess, setLoadedAccess] = useState<RemoteAccess | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
-  const sshTouched = useRef(!!initialSshId);
+  const sshTouched = useRef(Boolean(initialSshId));
   const unitTouched = useRef(false);
   const actionSeq = useRef(0);
-  const reloadSeq = useRef(0);
+  const loadSeq = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
   const selectedProfileRef = useRef(selectedProfileId);
   selectedProfileRef.current = selectedProfileId;
+  const sshRef = useRef(ssh);
+  sshRef.current = ssh;
 
   const dbSelectId = useId();
   const sshSelectId = useId();
@@ -81,22 +95,115 @@ export function ServerLinkSheet({
   useEffect(
     () => () => {
       actionSeq.current++;
-      reloadSeq.current++;
+      loadSeq.current++;
+      loadAbort.current?.abort();
     },
     [],
   );
 
+  async function loadAccess(targetProfileId: string, options?: { afterConflict?: boolean }) {
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
+    const seq = ++loadSeq.current;
+    setLoading(true);
+    setLoadError("");
+    setLoadedProfileId("");
+    setLoadedAccess(null);
+    if (!options?.afterConflict) setError("");
+    try {
+      const result = await remoteAccessGet(targetProfileId, controller.signal);
+      if (
+        loadSeq.current !== seq ||
+        controller.signal.aborted ||
+        selectedProfileRef.current !== targetProfileId
+      ) {
+        return;
+      }
+      setLoadedProfileId(targetProfileId);
+      setLoadedAccess(result.access);
+      if (!unitTouched.current) {
+        setUnit(result.access?.unit || "");
+      }
+      if (!sshTouched.current) {
+        const nextSsh = result.access?.ssh_connection_id || "";
+        setSelectedSshId(
+          nextSsh && sshRef.current.some((conn) => conn.id === nextSsh) ? nextSsh : "",
+        );
+      }
+      if (options?.afterConflict) {
+        setError("The link changed elsewhere. The latest settings are loaded; review and save again.");
+      }
+    } catch (err) {
+      if (
+        loadSeq.current !== seq ||
+        controller.signal.aborted ||
+        selectedProfileRef.current !== targetProfileId
+      ) {
+        return;
+      }
+      setError("");
+      setLoadError(errorMessage(err, "Could not read the current link."));
+    } finally {
+      if (loadSeq.current === seq) {
+        setLoading(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!selectedProfileId) {
+      loadAbort.current?.abort();
+      loadSeq.current++;
+      setLoading(false);
+      setLoadError("");
+      setLoadedProfileId("");
+      setLoadedAccess(null);
+      return;
+    }
+    void loadAccess(selectedProfileId);
+    return () => {
+      loadAbort.current?.abort();
+      loadSeq.current++;
+    };
+  }, [selectedProfileId]);
+
   const serverByProfileId = new Map(servers.map((s) => [s.profile_id, s]));
   const sshById = new Map(ssh.map((s) => [s.id, s]));
   const existingLink = selectedProfileId ? serverByProfileId.get(selectedProfileId) : undefined;
-  const existingSsh = existingLink ? sshById.get(existingLink.ssh_connection_id) : undefined;
-  const existingSshLabel = existingSsh
-    ? existingSsh.name || existingSsh.target || existingSsh.id
-    : existingLink?.ssh_connection_id || "";
+  const hasLoadedCurrent = Boolean(selectedProfileId) && loadedProfileId === selectedProfileId;
+  const activeLink = hasLoadedCurrent
+    ? loadedAccess
+      ? {
+          sshId: loadedAccess.ssh_connection_id || "",
+          sshName: loadedAccess.ssh_name || "",
+          stale: !loadedAccess.valid,
+          missing:
+            !loadedAccess.ssh_connection_id || !sshById.has(loadedAccess.ssh_connection_id),
+        }
+      : null
+    : existingLink
+      ? {
+          sshId: existingLink.ssh_connection_id,
+          sshName: "",
+          stale: existingLink.state === "stale",
+          missing:
+            existingLink.state === "missing" || !sshById.has(existingLink.ssh_connection_id),
+        }
+      : null;
+  const activeSsh = activeLink?.sshId ? sshById.get(activeLink.sshId) : undefined;
+  const activeSshLabel = activeSsh
+    ? activeSsh.name || activeSsh.target || activeSsh.id
+    : activeLink?.sshName || activeLink?.sshId || "";
 
   const trimmedUnit = unit.trim();
   const unitProblem = remoteUnitProblem(unit);
-  const saveDisabled = !selectedProfileId || !selectedSshId || !!unitProblem;
+  const linkReady =
+    Boolean(selectedProfileId) &&
+    !loading &&
+    !loadError &&
+    loadedProfileId === selectedProfileId;
+  const saveDisabled = !linkReady || !selectedSshId || !!unitProblem;
 
   const databaseOptions: [string, string][] = [
     ["", databases.length > 0 ? "Choose a database connection…" : "No saved database connections"],
@@ -111,50 +218,34 @@ export function ServerLinkSheet({
     ...ssh.map((conn): [string, string] => [conn.id, formatSshOption(conn)]),
   ];
 
-  async function reloadLatest(targetProfileId: string) {
-    const seq = ++reloadSeq.current;
-    try {
-      const latest = await remoteAccessGet(targetProfileId);
-      if (reloadSeq.current !== seq || selectedProfileRef.current !== targetProfileId) return;
-      if (latest.access) {
-        const nextSsh = latest.access.ssh_connection_id || "";
-        if (!nextSsh || ssh.some((s) => s.id === nextSsh)) {
-          setSelectedSshId(nextSsh);
-        }
-        setUnit(latest.access.unit || "");
-      } else {
-        setUnit("");
-      }
-    } catch {
-      // Keep the conflict message already shown if reloading fails.
-    }
-  }
-
   async function handleSave() {
-    if (!selectedProfileId || !selectedSshId || unitProblem || saving) return;
+    if (!linkReady || !selectedSshId || unitProblem || saving) return;
+    const targetProfileId = selectedProfileId;
+    const expectRevision = loadedAccess ? loadedAccess.revision : null;
     const seq = ++actionSeq.current;
-    reloadSeq.current++;
     setSaving(true);
     setError("");
     try {
-      const current = await remoteAccessGet(selectedProfileId);
-      if (actionSeq.current !== seq) return;
       await remoteAccessSave({
-        profile_id: selectedProfileId,
+        profile_id: targetProfileId,
         ssh_connection_id: selectedSshId,
         unit: trimmedUnit || null,
-        expect_revision: current.access ? current.access.revision : null,
+        expect_revision: expectRevision,
       });
       if (actionSeq.current !== seq) return;
       onSaved();
     } catch (err) {
       if (actionSeq.current !== seq) return;
       if (isRevisionConflict(err)) {
-        setError("The link changed elsewhere. Reloaded the latest settings.");
-        void reloadLatest(selectedProfileId);
+        sshTouched.current = false;
+        unitTouched.current = false;
+        if (selectedProfileRef.current === targetProfileId) {
+          void loadAccess(targetProfileId, { afterConflict: true });
+        } else {
+          setError("The link changed elsewhere. The latest settings are loaded; review and save again.");
+        }
       } else {
-        const message = (err as { message?: unknown } | null)?.message;
-        setError(typeof message === "string" && message ? message : "Could not save the remote management link.");
+        setError(errorMessage(err, "Could not save the remote management link."));
       }
     } finally {
       if (actionSeq.current === seq) setSaving(false);
@@ -162,9 +253,12 @@ export function ServerLinkSheet({
   }
 
   function handleDatabaseChange(nextProfileId: string) {
-    reloadSeq.current++;
     setSelectedProfileId(nextProfileId);
     setError("");
+    setLoadError("");
+    setLoadedProfileId("");
+    setLoadedAccess(null);
+    setLoading(Boolean(nextProfileId));
     const nextExisting = nextProfileId ? serverByProfileId.get(nextProfileId) : undefined;
     if (!unitTouched.current) {
       setUnit(nextExisting?.unit || "");
@@ -206,26 +300,46 @@ export function ServerLinkSheet({
             value={selectedProfileId}
             options={databaseOptions}
             disabled={saving || databases.length === 0}
-            describedBy={existingLink ? replaceNoteId : undefined}
+            describedBy={activeLink ? replaceNoteId : undefined}
             onChange={handleDatabaseChange}
           />
           {databases.length === 0 && (
             <span className="hint">Add a database connection first.</span>
           )}
-          {existingLink && (
+          {activeLink && (
             <span
               id={replaceNoteId}
               className="hint safety-hint is-warning server-link-replace-note"
               role="note"
             >
-              {existingLink.state === "missing"
+              {activeLink.missing
                 ? "This database connection has a link to a deleted SSH connection. Saving replaces it."
-                : existingLink.state === "stale"
-                  ? `Already linked to ${existingSshLabel} (address changed). Saving replaces this link.`
-                  : `Already linked to ${existingSshLabel}. Saving replaces this link.`}
+                : activeLink.stale
+                  ? `Already linked to ${activeSshLabel} (address changed). Saving replaces this link.`
+                  : `Already linked to ${activeSshLabel}. Saving replaces this link.`}
             </span>
           )}
         </div>
+
+        {loading && (
+          <p className="hint" role="status">
+            Reading the current link…
+          </p>
+        )}
+
+        {loadError && (
+          <p className="form-error server-link-error" role="alert">
+            {loadError}{" "}
+            <button
+              type="button"
+              className="text-button"
+              disabled={loading || saving}
+              onClick={() => void loadAccess(selectedProfileId)}
+            >
+              Retry
+            </button>
+          </p>
+        )}
 
         <div className="field">
           <label htmlFor={sshSelectId}>SSH connection</label>
@@ -235,7 +349,6 @@ export function ServerLinkSheet({
             options={sshOptions}
             disabled={saving || ssh.length === 0}
             onChange={(value) => {
-              reloadSeq.current++;
               sshTouched.current = true;
               setSelectedSshId(value);
               setError("");
@@ -260,7 +373,6 @@ export function ServerLinkSheet({
             aria-invalid={unitProblem ? true : undefined}
             aria-describedby={unitProblem ? unitProblemId : unitHintId}
             onChange={(e) => {
-              reloadSeq.current++;
               unitTouched.current = true;
               setUnit(e.target.value);
               setError("");
