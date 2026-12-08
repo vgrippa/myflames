@@ -38,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 from .server_info import detect_flavor, product_identity
 
@@ -1020,6 +1021,142 @@ class _InvocationDefaults(str):
         return value
 
 
+def _has_in_packet_charset_guard(sql):
+    """True when *sql* is already a DELIMITER-framed packet carrying our ASCII
+    @@SESSION.character_set_client guard before any non-ASCII body."""
+    if not sql or not sql.startswith("DELIMITER "):
+        return False
+    _, sep, rest = sql.partition("\n")
+    if not sep:
+        return False
+    from . import dbops
+    first_line = rest.split("\n", 1)[0]
+    if dbops.CHARSET_CLIENT_CLAUSE in first_line and re.match(
+            r"^(?:/\*myflames:[^*\r\n]*\*/ )?SET @myflames_target = \(SELECT 1 FROM ", first_line):
+        return True
+    guard_stmt = dbops.charset_session_guard()[0]
+    guard_pos = rest.find(guard_stmt)
+    marker_pos = rest.find("SELECT 'myflames_evidence_")
+    if 0 <= guard_pos < marker_pos and rest[:marker_pos].isascii():
+        return True
+    return False
+
+
+def _wrap_non_ascii_run(sql):
+    """Wrap non-ASCII one-shot SQL in one DELIMITER-framed COM_QUERY packet
+    prefixed by the ASCII @@SESSION.character_set_client guard."""
+    if not sql or sql.isascii() or _has_in_packet_charset_guard(sql):
+        return sql, False
+    from . import dbops
+    guard = dbops.charset_session_guard()[0]
+    if sql.startswith("DELIMITER "):
+        head, sep, rest = sql.partition("\n")
+        if not sep:
+            raise ConnectorError("Refused non-ASCII SQL with an incomplete DELIMITER header.")
+        return head + "\n" + guard + " " + rest, True
+    delimiter = dbops.choose_packet_delimiter((guard, sql))
+    return "DELIMITER %s\n%s\n%s\n%s\n" % (delimiter, guard, sql, delimiter), True
+
+
+def _charset_guard_run_failed(stderr, stdout_bytes):
+    """True when a guarded one-shot run failed at line 2 with ERROR 1242 before
+    producing any stdout."""
+    if stdout_bytes:
+        return False
+    from . import dbops
+    match = dbops._target_error_match(stderr or "")
+    return bool(match and int(match.group(1)) == 1242 and int(match.group(2)) == 2)
+
+
+def _wrap_non_ascii_script(sql):
+    """Wrap every non-ASCII statement in a --force stdin script in its own
+    single-packet DELIMITER block with @@SESSION.character_set_client check and
+    private acknowledgement marker."""
+    if not sql or sql.isascii():
+        return sql, None
+    from . import dbops
+    normalized = sql.replace("\r\n", "\n")
+    units = dbops.split_statements(normalized)
+    if any(u.get("unclosed") or u.get("issues") or u.get("delimiter") != ";" for u in units):
+        raise ConnectorError("Refused non-ASCII script with uncertain statement boundaries.")
+    guard = dbops.charset_session_guard()[0]
+    delimiter = dbops.choose_packet_delimiter((guard, normalized))
+    nonce = uuid.uuid4().hex
+    parts = []
+    line_map = {}
+    guarded = []
+    wire_line = 1
+    for idx, unit in enumerate(units):
+        text = unit["text"]
+        orig_line = normalized.count("\n", 0, unit["start"]) + 1
+        if text.isascii():
+            stmt = text.rstrip()
+            if not stmt.endswith(";"):
+                stmt += ";"
+            block = stmt + "\n"
+            span = block.count("\n")
+            for offset in range(span):
+                line_map[wire_line + offset] = orig_line + offset
+            parts.append(block)
+            wire_line += span
+        else:
+            marker = "myflames_guard_ok_%s_%d" % (nonce, idx)
+            packet_start = wire_line + 1
+            block = ("DELIMITER %s\n%s SELECT '%s'; %s\n%s\nDELIMITER ;\n"
+                     % (delimiter, guard, marker, text, delimiter))
+            guarded.append((packet_start, marker, orig_line))
+            span = block.count("\n")
+            for offset in range(span):
+                line_map[wire_line + offset] = orig_line
+            parts.append(block)
+            wire_line += span
+    return "".join(parts), {"line_map": line_map, "guarded": guarded}
+
+
+def _finish_non_ascii_script(stdout_text, stderr_text, meta):
+    """Verify every guarded non-ASCII script packet acknowledged its charset
+    guard, strip private markers, and remap error line numbers back to the
+    caller's original script lines."""
+    from . import dbops
+    markers = tuple(marker for _line, marker, _orig in meta["guarded"])
+    acked = set(m for m in dbops.target_guard_markers(stdout_text) if m in markers)
+    errors_by_line = {}
+    for match in re.finditer(r"^ERROR (\d+)(?: \([^)]*\))? at line (\d+):", stderr_text, re.M):
+        errors_by_line.setdefault(int(match.group(2)), int(match.group(1)))
+    for packet_start, marker, _orig in meta["guarded"]:
+        if marker not in acked and packet_start in errors_by_line:
+            code = errors_by_line[packet_start]
+            if not (2000 <= code <= 2999):
+                raise ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
+    cleaned_stdout = dbops.strip_target_guard_markers(stdout_text, markers)
+    line_map = meta["line_map"]
+    def _remap(match):
+        wire = int(match.group(2))
+        orig = line_map.get(wire, wire)
+        return "%s%d:" % (match.group(1), orig)
+    cleaned_stderr = re.sub(r"^(ERROR \d+(?: \([^)]*\))? at line )(\d+):", _remap, stderr_text, flags=re.M)
+    return cleaned_stdout, cleaned_stderr
+
+
+def _wrap_non_ascii_write(sql):
+    """Wrap unguarded non-ASCII write SQL in a DELIMITER-framed packet with
+    @@SESSION.character_set_client check and private acknowledgement marker."""
+    if not sql or sql.isascii() or _has_in_packet_charset_guard(sql):
+        return sql, None
+    from . import dbops
+    guard = dbops.charset_session_guard()[0]
+    if sql.startswith("DELIMITER "):
+        head, sep, rest = sql.partition("\n")
+        if not sep:
+            raise ConnectorError("Refused non-ASCII write with an incomplete DELIMITER header.")
+        return head + "\n" + guard + " " + rest, None
+    delimiter = dbops.choose_packet_delimiter((guard, sql))
+    marker = "myflames_guard_ok_%s_0" % uuid.uuid4().hex
+    wrapped = "DELIMITER %s\n%s SELECT '%s'; %s\n%s\n" % (delimiter, guard, marker, sql, delimiter)
+    packet_lines = dbops.TargetPacketLines((2,), (marker,), (0,), (1,))
+    return wrapped, packet_lines
+
+
 class MySQLConnection:
     """A thin wrapper around the ``mysql`` / ``mariadb`` CLI binary.
 
@@ -1774,13 +1911,15 @@ class MySQLConnection:
         return _run_bounded(argv, **options)
 
     def run(self, sql, extra_flags=None, timeout=None, tail_timeout=None, on_tail_start=None,
-            retain_partial_stdout=False):
+            retain_partial_stdout=False, charset_guard=True):
         """Run SQL through the resolved client and return its decoded stdout."""
         return self._run_with_binary(sql, None, extra_flags, timeout, tail_timeout, on_tail_start,
-                                     retain_partial_stdout=retain_partial_stdout)
+                                     retain_partial_stdout=retain_partial_stdout,
+                                     charset_guard=charset_guard)
 
     def _run_with_binary(self, sql, binary, extra_flags=None, timeout=None, tail_timeout=None,
-                         on_tail_start=None, used=None, retain_partial_stdout=False):
+                         on_tail_start=None, used=None, retain_partial_stdout=False,
+                         charset_guard=True):
         """Run *sql* and return the raw stdout as a ``str``.
 
         Raises :class:`ConnectorError` with stderr attached on failure.
@@ -1796,17 +1935,20 @@ class MySQLConnection:
         """
         automatic = binary is None and not self._binary_override
         started = time.monotonic()
+        wire_sql, guarded = _wrap_non_ascii_run(sql) if charset_guard else (sql, False)
         try:
             binary = binary or self._resolve_binary()
             with self._invocation_defaults(binary, used) as defaults_path, client_environment() as env:
                 flags = list(extra_flags or [])
+                if guarded and '--skip-reconnect' not in flags:
+                    flags.append('--skip-reconnect')
                 options = {}
                 if tail_timeout is not None:
                     flags.append('--unbuffered')
                     options['tail_timeout'] = tail_timeout
                     if on_tail_start is not None:
                         options['on_tail_start'] = on_tail_start
-                argv = self._build_argv(sql, extra_flags=flags, defaults_path=defaults_path, binary=binary)
+                argv = self._build_argv(wire_sql, extra_flags=flags, defaults_path=defaults_path, binary=binary)
                 proc = self._run_client(argv, timeout=timeout or self.query_timeout, env=env, **options)
         except subprocess.TimeoutExpired as exc:
             from .dbops import redact
@@ -1835,10 +1977,14 @@ class MySQLConnection:
                 if retry is not None:
                     return self._run_with_binary(
                         sql, retry[0], extra_flags, timeout, tail_timeout, on_tail_start,
-                        used=retry[1], retain_partial_stdout=retain_partial_stdout)
+                        used=retry[1], retain_partial_stdout=retain_partial_stdout,
+                        charset_guard=charset_guard)
                 raise auth
             if not stderr and _EXPIRED_PASSWORD_HINT in _client_text(proc.stdout):
                 raise ConnectorError(EXPIRED_PASSWORD_MESSAGE + self._tunnel_note(started))
+            if guarded and _charset_guard_run_failed(stderr, proc.stdout):
+                from .dbops import CHARSET_GUARD_REFUSAL
+                raise ConnectorError(CHARSET_GUARD_REFUSAL + self._tunnel_note(started))
             message = (
                 "mysql client exited {}: {}".format(proc.returncode, stderr or "no stderr")
                 + self._tunnel_note(started)
@@ -1852,7 +1998,7 @@ class MySQLConnection:
             raise ConnectorError(message)
         return _client_text(proc.stdout)
 
-    def run_script(self, sql, extra_flags=None, timeout=None):
+    def run_script(self, sql, extra_flags=None, timeout=None, charset_guard=True):
         """Run read-only *sql* sent on standard input with ``--force`` and
         return ``(stdout, stderr)`` as text.
 
@@ -1864,9 +2010,11 @@ class MySQLConnection:
         such a line (a refused login) raises. ``--skip-reconnect`` keeps the
         session settings made at the start of the script from vanishing.
         """
-        return self._run_script_with_binary(sql, extra_flags, timeout)
+        return self._run_script_with_binary(sql, extra_flags, timeout, charset_guard=charset_guard)
 
-    def _run_script_with_binary(self, sql, extra_flags, timeout, binary=None, used=None):
+    def _run_script_with_binary(self, sql, extra_flags, timeout, binary=None, used=None,
+                                charset_guard=True):
+        wire_sql, guard_meta = _wrap_non_ascii_script(sql) if charset_guard else (sql, None)
         try:
             with self._invocation_defaults(binary, used) as defaults_path:
                 argv = [getattr(defaults_path, "binary", None) or self._resolve_binary(), "--defaults-file=" + defaults_path,
@@ -1879,7 +2027,7 @@ class MySQLConnection:
                 if extra_flags:
                     argv += list(extra_flags)
                 with client_environment() as env:
-                    proc = self._run_client(argv, input=(sql or "").encode("utf-8"),
+                    proc = self._run_client(argv, input=(wire_sql or "").encode("utf-8"),
                                         timeout=timeout or self.query_timeout, env=env)
         except subprocess.TimeoutExpired:
             raise ConnectorError("Query timed out after {}s.".format(timeout or self.query_timeout)) from None
@@ -1893,21 +2041,25 @@ class MySQLConnection:
                 retry = (self._unidentified_auth_retry(getattr(defaults_path, 'client_engine', None))
                          if binary is None else None)
                 if retry is not None:
-                    return self._run_script_with_binary(sql, extra_flags, timeout, retry[0], retry[1])
+                    return self._run_script_with_binary(sql, extra_flags, timeout, retry[0], retry[1],
+                                                        charset_guard=charset_guard)
                 raise auth
         if proc.returncode != 0 and not _STATEMENT_ERROR.search(stderr):
             if not stderr.strip() and _EXPIRED_PASSWORD_HINT in _client_text(proc.stdout):
                 raise ConnectorError(EXPIRED_PASSWORD_MESSAGE)
             raise ConnectorError(
                 "mysql client exited {}: {}".format(proc.returncode, stderr.strip() or "no stderr"))
-        return _client_text(proc.stdout), stderr
+        stdout_text = _client_text(proc.stdout)
+        if guard_meta is not None:
+            return _finish_non_ascii_script(stdout_text, stderr, guard_meta)
+        return stdout_text, stderr
 
     # Compatibility for callers that inspect the write environment allowlist.
     _STDIN_ENV = _CLIENT_ENV
 
-    def run_stdin(self, sql, extra_flags=None, timeout=None):
+    def run_stdin(self, sql, extra_flags=None, timeout=None, charset_guard=True):
         """Compatibility name for :meth:`run_write` (SQL never on argv)."""
-        return self.run_write(sql, extra_flags=extra_flags, timeout=timeout)
+        return self.run_write(sql, extra_flags=extra_flags, timeout=timeout, charset_guard=charset_guard)
 
     @staticmethod
     def _write_guard_markers(sql):
@@ -1921,7 +2073,7 @@ class MySQLConnection:
         untagged = re.sub(r"^/\*myflames:editor:[0-9a-f]{32}\*/ ", "", sql or "", flags=re.M)
         return target_script_markers(untagged)
 
-    def run_write(self, sql, extra_flags=None, timeout=None):
+    def run_write(self, sql, extra_flags=None, timeout=None, charset_guard=True):
         """Run *sql* sent on the client's standard input and return stdout.
 
         For any statement that carries a secret (a password in CREATE USER,
@@ -1935,20 +2087,27 @@ class MySQLConnection:
         error. Errors redact the connection password and SQL credential
         clauses before they leave the connector.
         """
-        from .dbops import redact, strip_target_guard_markers, target_error_text
+        from .dbops import (CHARSET_GUARD_REFUSAL, redact, strip_target_guard_markers,
+                            target_error_text, target_guard_failed)
+        wire_sql, auto_packet_lines = _wrap_non_ascii_write(sql) if charset_guard else (sql, None)
         try:
-            return strip_target_guard_markers(self._run_write(sql, extra_flags, timeout), self._write_guard_markers(sql))
+            return strip_target_guard_markers(self._run_write(wire_sql, extra_flags, timeout),
+                                              self._write_guard_markers(wire_sql))
         except subprocess.TimeoutExpired as exc:
             from .dbops import target_guard_markers
             error = ConnectorError("Query timed out after {}s; the outcome is unknown.".format(
                 timeout or self.query_timeout))
-            private = set(self._write_guard_markers(sql))
+            private = set(self._write_guard_markers(wire_sql))
             error.guard_markers = tuple(m for m in target_guard_markers(_client_text(exc.output)) if m in private)
             raise error from None
         except ClientAuthPluginError:
             raise
         except (ConnectorError, OSError) as exc:
-            text = target_error_text(exc) if (sql or "").startswith("DELIMITER ") else str(exc)
+            if auto_packet_lines is not None and isinstance(exc, ConnectorError):
+                failure = target_guard_failed(exc, auto_packet_lines)
+                if failure is not None and failure.get("outcome") == "identity_mismatch":
+                    raise ConnectorError(CHARSET_GUARD_REFUSAL) from None
+            text = target_error_text(exc) if (wire_sql or "").startswith("DELIMITER ") else str(exc)
             error = ConnectorError(redact(text, self.password))
             # Preserve only private guard acknowledgements, never arbitrary
             # result rows (CREATE USER can return a generated password).

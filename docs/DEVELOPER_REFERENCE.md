@@ -5009,25 +5009,56 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
 
 ### Query editor sessions
 
-- **Client character set (3.7.0).** The editor classifies statements as UTF-8
-  and sends UTF-8. Only the UTF-8 family (`dbops.UTF8_CLIENT_CHARSETS`:
-  `utf8mb4`, `utf8mb3`, `utf8`, unquoted or as a quoted name the lexer's string
-  facts prove, with a matching `COLLATE`) keeps a client character set change
-  a read. `SET NAMES`, `SET CHARACTER SET` / `CHARSET` or `SET
-  character_set_client` to anything else is a session write
+- **Client character set (3.7.0, hardened in 3.7.1 / K6).** myflames classifies
+  and builds SQL as UTF-8 and sends UTF-8. Only the UTF-8 family
+  (`dbops.UTF8_CLIENT_CHARSETS`: `utf8mb4`, `utf8mb3`, `utf8`, unquoted or as a
+  quoted name the lexer's string facts prove, with a matching `COLLATE`) keeps a
+  client character set change a read. `SET NAMES`, `SET CHARACTER SET` /
+  `CHARSET` or `SET character_set_client` to anything else is a session write
   (`CLIENT_CHARSET_REASON`): it confirms like other session changes and a
-  Read-only connection refuses it. Each session reads `@@character_set_client`
-  with its state (`client_charset`) and marks it stale after every sent unit.
-  Before sending, `_client_charset_problem` refuses a run with non-ASCII text
-  while that character set is outside the family or unknown, and
-  `_multi_statement_text_problem` refuses a unit the server runs as several
+  Read-only connection refuses it. Each editor session reads
+  `@@character_set_client` with its state (`client_charset`) and marks it stale
+  after every sent unit. Before sending, `_client_charset_problem` refuses a run
+  with non-ASCII text while that character set is outside the family or unknown,
+  and `_multi_statement_text_problem` refuses a unit the server runs as several
   statements with non-ASCII text, except one standalone procedure, function,
-  trigger, event or package definition. The session guard of a unit with
-  non-ASCII text also asserts `LOWER(@@SESSION.character_set_client)` is in the
-  family, so a change earlier in the same run stops it at the server. Known
-  limit: reads sent without a session guard, and tabs routed through a
-  statement-routing proxy, carry no in-run assertion; the check before sending
-  still applies.
+  trigger, event or package definition.
+  - **In-packet server assertion across MySQL and MariaDB paths (3.7.1):**
+    `dbops.CHARSET_CLIENT_CLAUSE` asserts
+    `LOWER(@@SESSION.character_set_client) IN ('utf8', 'utf8mb3', 'utf8mb4')`
+    through a `SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT
+    1) AS g WHERE ...)` guard (`DO` cannot be used because MariaDB clears errors
+    in `sql/sql_do.cc:42-54`). Because MySQL (`sql/sql_parse.cc:2152,2167-2243`,
+    `sql/sql_class.h:3431`, `sql/sql_lex.cc:1037-1056,1176-1183,1782-1806`) and
+    MariaDB (`sql/sql_parse.cc:1900-1906`, `sql/sql_lex.cc:1577,1655`) stop a
+    multi-statement `COM_QUERY` at its first error before lexing later
+    statements, placing this ASCII guard first in the same `DELIMITER`-framed
+    packet stops multibyte tail-byte escapes (`gbk` `strings/ctype-gbk.cc:50-53`,
+    `sjis` `strings/ctype-sjis.cc:245-256`, `big5`
+    `strings/ctype-big5.cc:42-45`) before the server lexes non-ASCII SQL. Pure
+    ASCII SQL reads identically across all legal client character sets (MySQL
+    `sql/sys_vars.cc:1930-1939` forbids `mbminlen > 1`) and stays unguarded.
+    This guard applies to: every non-ASCII unit on a bound Query editor tab
+    (including lone plain reads; pure ASCII lone reads stay unguarded and
+    killable), every non-ASCII `EditorSession._send` / `_helper` call (`_alter_review`,
+    `table_data.query`, `csv_import_api._send`, `run_plan`, `_use_database`),
+    all non-ASCII reviewed SQL writes via `dbops.target_guarded_script`,
+    non-ASCII evidence packets in `dbops.TargetEvidenceConnection.run`, one-shot
+    non-ASCII calls in `connector.MySQLConnection` (`run`, `run_script` per
+    non-ASCII statement with line remapping and marker verification, `run_write`
+    / `run_stdin`) and `lifecycle.LifecycleConnection.run`, and non-ASCII
+    queries in `live.LiveJob`.
+  - **Statement-routing proxies and non-MySQL protocols:** Query editor tabs
+    behind a statement-routing proxy (`_routed_startup`) or without a session
+    guard refuse non-ASCII SQL before sending (`ROUTED_CHARSET_PROBLEM`) while
+    still allowing ASCII reads without `SET @myflames_target`. ProxySQL Admin
+    (`proxysql.py`) sends ASCII-only SQLite queries. Readyset (`readyset.py`)
+    parses cache DDL and `EXPLAIN CREATE CACHE` in Rust UTF-8 and does not
+    accept MySQL multi-statement `SET @myflames_target` packets, so `readyset.py`
+    opts out (`charset_guard=False`) and relies on `CLIENT_CHARSET_FLAGS`
+    (`--default-character-set=utf8mb4` and `--init-command=SET NAMES utf8mb4`)
+    after verifying the endpoint is Readyset. Tests: `test/test_charset_guard.py`,
+    `test/test_connector_charset.py`, `test/test_editor_charset.py`.
 
 
 For topology member DDL and table-data requests, consent is checked before transport setup and again immediately before the persistent client or any helper client spawns; an already open session keeps its existing per-write policy checks.

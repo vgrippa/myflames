@@ -781,17 +781,24 @@ class LifecycleConnection(MySQLConnection):
         self.socket = socket
         super(LifecycleConnection, self).__init__(**options)
 
-    def run(self, sql, extra_flags=None, timeout=None, retain_partial_stdout=False):
+    def run(self, sql, extra_flags=None, timeout=None, retain_partial_stdout=False, charset_guard=True):
         with self._invocation_defaults() as defaults_path:
-            return self._run_with_defaults(sql, extra_flags, timeout, defaults_path, retain_partial_stdout)
+            return self._run_with_defaults(sql, extra_flags, timeout, defaults_path, retain_partial_stdout,
+                                           charset_guard=charset_guard)
 
-    def _run_with_defaults(self, sql, extra_flags, timeout, defaults_path, retain_partial_stdout=False):
-        argv = self._build_argv('', extra_flags, defaults_path=defaults_path)[:-2]
+    def _run_with_defaults(self, sql, extra_flags, timeout, defaults_path, retain_partial_stdout=False,
+                           charset_guard=True):
+        from .connector import _charset_guard_run_failed, _wrap_non_ascii_run
+        wire_sql, guarded = _wrap_non_ascii_run(sql) if charset_guard else (sql, False)
+        flags = list(extra_flags or [])
+        if guarded and '--skip-reconnect' not in flags:
+            flags.append('--skip-reconnect')
+        argv = self._build_argv('', flags, defaults_path=defaults_path)[:-2]
         if self.socket:
             argv += ['--protocol=SOCKET', '--socket=' + self.socket]
         with tempfile.TemporaryDirectory(prefix='myflames-control-') as home:
             try:
-                proc = self._run_client(argv, input=sql.encode('utf-8'),
+                proc = self._run_client(argv, input=wire_sql.encode('utf-8'),
                                     timeout=timeout or self.query_timeout, env=_clean_env(home))
             except subprocess.TimeoutExpired:
                 raise ConnectorError('Lifecycle control query timed out.')
@@ -807,6 +814,10 @@ class LifecycleConnection(MySQLConnection):
                 # Expired password: the batch client reports it only on stdout.
                 error = ConnectorError(EXPIRED_PASSWORD_MESSAGE)
                 error.server_error_code = 1862
+                raise error
+            if guarded and _charset_guard_run_failed(raw, proc.stdout):
+                error = ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
+                error.server_error_code = 1242
                 raise error
             message = dbops.redact(raw, self.password)
             code = dbops.error_code(raw)

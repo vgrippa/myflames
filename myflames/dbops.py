@@ -1758,6 +1758,45 @@ def _set_value_writes(value, idents):
 UTF8_CLIENT_CHARSETS = frozenset(("utf8mb4", "utf8mb3", "utf8"))
 CLIENT_CHARSET_REASON = ("Changes the client character set. myflames sends UTF-8, and another character set "
                          "changes how the server reads the statements that follow.")
+CHARSET_CLIENT_CLAUSE = ("NOT (LOWER(@@SESSION.character_set_client) IN (%s))"
+                         % ", ".join("'%s'" % name for name in sorted(UTF8_CLIENT_CHARSETS)))
+CHARSET_GUARD_REFUSAL = "The server's client character set is not UTF-8; non-ASCII SQL was not executed."
+
+
+def charset_session_guard():
+    """One ASCII SQL statement that raises ERROR 1242 when the executing
+    session's ``character_set_client`` is outside :data:`UTF8_CLIENT_CHARSETS`.
+
+    Send it in the same ``COM_QUERY`` packet as the non-ASCII SQL (framed with
+    ``DELIMITER``): MySQL (``sql/sql_parse.cc:2167-2243``) and MariaDB
+    (``sql/sql_parse.cc:1900-1906``) stop the packet at the first error before
+    lexing later statements.
+    """
+    return ["SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE %s);"
+            % CHARSET_CLIENT_CLAUSE]
+
+
+def with_charset_guard(guard):
+    """Append :data:`CHARSET_CLIENT_CLAUSE` to a single-line target guard."""
+    if len(guard) != 1 or not isinstance(guard[0], str) or not guard[0].endswith(");"):
+        raise ValueError("Invalid target guard")
+    if "@@SESSION.character_set_client" in guard[0]:
+        return list(guard)
+    return [guard[0][:-2] + " OR %s);" % CHARSET_CLIENT_CLAUSE]
+
+
+def choose_packet_delimiter(texts):
+    """Pick a client DELIMITER (at most 15 bytes) absent from all *texts*."""
+    items = [t for t in texts if t]
+    chosen = next((value for value in _TARGET_DELIMITERS if all(value not in text for text in items)), None)
+    if chosen is not None:
+        return chosen
+    import secrets
+    # Both clients store at most 15 delimiter bytes: mysql-8.4.7
+    # client/mysql.cc:226,4415 and mariadb-11.4.9:281,4597.
+    while chosen is None or any(chosen in text for text in items):
+        chosen = "__mf_" + secrets.token_hex(4) + "__"
+    return chosen
 
 
 def _utf8_client_charset(value, idents, collate=False):
@@ -2568,18 +2607,11 @@ class TargetEvidenceConnection(object):
             tag = (leading.group(1) if leading else "/*myflames:target-evidence*/") + " "
             body = tag + "SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s);\n" % ", ".join("'%s'" % key for key in _EVIDENCE_VARIABLES)
             body += tag + "SHOW GLOBAL STATUS WHERE Variable_name IN (%s);\n" % ", ".join("'%s'" % key for key in _EVIDENCE_STATUS)
+            if any(b and not b.isascii() for b in bodies):
+                body += tag + charset_session_guard()[0] + "\n"
             body += tag + "SELECT '%s';\n" % marker
             body += "\n;\n".join(bodies) + "\n"
-            delimiter = next((value for value in _TARGET_DELIMITERS if value not in body), None)
-            if delimiter is None:
-                # Account names and other server data may contain every fixed
-                # candidate. Keep framing independent of that data, checking
-                # random candidates against the complete packet as well.
-                # Both clients store at most 15 delimiter bytes: mysql-8.4.7
-                # client/mysql.cc:226,4415 and mariadb-11.4.9:281,4597.
-                import secrets
-                while delimiter is None or delimiter in body:
-                    delimiter = "__mf_" + secrets.token_hex(4) + "__"
+            delimiter = choose_packet_delimiter((body,))
             flags = list(extra_flags or [])
             if "--skip-reconnect" not in flags:
                 flags.append("--skip-reconnect")
@@ -2999,6 +3031,8 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
                       "\n" + delimiter + "\n")
             parts.append(helper)
             line += helper.count("\n")
+        if any(s and not s.isascii() for s in group):
+            group_guard = with_charset_guard([group_guard])[0]
         starts.append(line)
         markers.append("myflames_guard_ok_%s_%d" % (nonce, len(markers)))
         indices.append(index)
