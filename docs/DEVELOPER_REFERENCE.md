@@ -905,13 +905,18 @@ so the new version opens. The Windows installer is unsigned: the update is
 trusted through HTTPS from GitHub's release hosts and the SHA-256 published in
 the same release, and an Authenticode publisher check is to be added when
 Windows signing lands. A copy installed from the Microsoft Store (Electron sets
-`process.windowsStore` only for an MSIX/AppX package) never updates in place:
+`process.windowsStore` only for an MSIX/AppX package) never updates in place
+and never checks GitHub for updates automatically:
 `myflames:update-support` answers `supported: false`, `store: true` and the
 reason "The Microsoft Store installs updates for this copy of myflames.",
-`myflames:update-prepare` refuses, and the Software update dialog shows that
-reason without **Update** or **Download update** (the GitHub installer would
-add a second, separate copy); the Store delivers its updates. macOS never
-reads the flag. A Store copy's data folder is `myflames-desktop-store`, never
+`myflames:update-prepare` refuses, the automatic check in `updateStatus.ts`
+waits for `myflames:update-support` to settle before its first tick and skips
+whenever `store === true`, **Settings > Updates and news** shows **Check for
+updates automatically** disabled with that reason without changing its stored
+value, and the Software update dialog (still reachable via a manual **Check
+for updates** click) shows that reason without **Update** or **Download
+update** (the GitHub installer would add a second, separate copy); the Store
+delivers its updates. macOS never reads the flag. A Store copy's data folder is `myflames-desktop-store`, never
 an NSIS install's `myflames-desktop`. Windows creates a Store copy's new
 folders under `%APPDATA%` and `%LOCALAPPDATA%` in the package's LocalCache, so
 `main.cjs` creates the data and machine-local folders with `createDataFolder`,

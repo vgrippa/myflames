@@ -22,6 +22,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 - Fixed an issue where a **Replication** skip could name a different transaction than the error it showed, when several workers failed on a replica that mixes anonymous and GTID transactions. The skip review now takes the failing transaction from the same worker as the error it shows and checks it against the server's `APPLYING_TRANSACTION` and the relay log; when they disagree, nothing is planned and the sheet says why.
 - Fixed an issue where **Replication** could show the wrong table and reason for a row-event error when a database or table name contained a semicolon followed by a space (the relay log settles the name when it names the table), ordered binary logs wrongly past number 999,999, and showed error times in two formats. Error text that the server may have cut now says so.
 - Server text now keeps carriage returns instead of turning them into line breaks, so names and statements read exactly as the server stores them.
+- Fixed an issue where a Microsoft Store copy of myflames checked GitHub for updates in the background; Store copies no longer check GitHub automatically and show **Check for updates automatically** disabled in **Settings > Updates and news** with the Microsoft Store reason, while manual **Check for updates** clicks keep working.
 
 ### Packaging notes
 
