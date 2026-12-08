@@ -3764,14 +3764,29 @@ _STRING_NO_BACKSLASH = r"""(?:'[^']*(?:''[^']*)*(?:'|\Z)|"[^"]*(?:""[^"]*)*(?:"|
 # Stored text includes rejected SQL too. Hide introduced/encoded literals
 # even where that credential clause would reject their spelling on a server.
 # Escaped openers belong to dynamic SQL and need its enclosing-string end.
-_SECRET_VALUE = (
-    r"(?:" + _STRING + r"|\\['\"]"
-    r"|(?:(?<![\w])_[\w]+\s+)?(?:0x[0-9a-fA-F]+|0b[01]+)\b"
-    r"|(?:(?<![\w])_[\w]+(?:\s+[XBN])?\s*|[XBN]\s*)(?:" + _STRING + r"|\\['\"]))"
-    r"(?:\s+COLLATE\s+(?:`[^`]*`|[\w]+))?")
+_GAP = r"\s+"
+_OPT_GAP = r"\s*"
+_GAP_ESC = r"(?:\s|(?-i:\\[ntr]))+"
+_OPT_GAP_ESC = r"(?:\s|(?-i:\\[ntr]))*"
+
+
+def _make_secret_value(string_pat, gap, opt_gap, escaped_opener=True):
+    opener = string_pat + (r"|\\['\"]" if escaped_opener else "")
+    return (
+        r"(?:" + opener
+        + r"|(?:(?<![\w])_[\w]+" + gap + r")?(?:0x[0-9a-fA-F]+|0b[01]+)\b"
+        + r"|(?:(?<![\w])_[\w]+(?:" + gap + r"[XBN])?" + opt_gap
+        + r"|[XBN]" + opt_gap + r")(?:" + opener + r"))"
+        + r"(?:" + gap + r"COLLATE" + gap + r"(?:`[^`]*`|[\w]+))?")
+
+
+_SECRET_VALUE = _make_secret_value(_STRING, _GAP, _OPT_GAP, True)
+_SECRET_VALUE_ESC = _make_secret_value(_STRING, _GAP_ESC, _OPT_GAP_ESC, True)
+_SECRET_VALUE_ESC_NO_BACKSLASH = _make_secret_value(_STRING_NO_BACKSLASH, _GAP_ESC, _OPT_GAP_ESC, False)
 _SECRET_VALUE_FIRST_CHARS = frozenset("'\"\\0_xbnXBN")
 _SECRET_VALUE_OPENER = re.compile(
-    r"(?:(?<![\w])_[\w]+(?:\s+[XBN])?\s*|[XBN]\s*)?(\\?)(['\"])", re.I)
+    r"(?:(?<![\w])_[\w]+(?:" + _GAP_ESC + r"[XBN])?" + _OPT_GAP_ESC
+    + r"|[XBN]" + _OPT_GAP_ESC + r")?(\\?)(['\"])", re.I)
 # The credential patterns separate their tokens with plain white space. SQL
 # comments between a credential keyword and its value are covered by a second
 # run of the same patterns over _comment_blanked_view(text) (see redact's
@@ -3947,13 +3962,46 @@ def _comment_blanked_view(text, backslash_escapes=True, top_level=None):
 # A bounded inventory also protects quoted SQL and server echoes, where a
 # whole-statement lexer cannot know which quote belongs to the surrounding text.
 # Recognize each quoted component as well as a quoted dotted inventory name.
-_SECRET_VARIABLE_NAME = r"(?:" + "|".join(
-    r"(?:`" + re.escape(name) + r"`|\"" + re.escape(name) + r"\"|" +
-    r"\s*\.\s*".join(r"(?:" + re.escape(part) + r"|`" + re.escape(part) +
-                      r"`|\"" + re.escape(part) + r"\")" for part in name.split('.')) + r")"
-    for name in sorted(_SECRET_VARIABLES)) + r")"
+# A two-character escaped line break or tab (\n, \t, \r) in JSON or Python
+# repr text directly before a keyword acts as a leading word boundary.
+_KW_BOUNDARY = r"(?:\b|(?<=(?-i:\\[ntr])))"
+_KW_IDENT_BOUNDARY = r"(?:(?<![\w$])|(?<=(?-i:\\[ntr])))"
+# Plugin name in IDENTIFIED VIA|WITH <plugin>: backtick-quoted (with doubled
+# backticks), doubled-quote dynamic SQL, single/double-quoted (with doubled or
+# backslash-escaped quotes), backslash-escaped repr/JSON quotes, or identifier.
+_PLUGIN_NAME = (
+    r"(?:`[^`]*(?:``[^`]*)*`"
+    r"|''[^'\s]+''"
+    r"|'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'"
+    r"|\"\"[^\"\s]+\"\""
+    r"|\"[^\"\\]*(?:(?:\"\"|\\[\s\S])[^\"\\]*)*\""
+    r"|\\'[^'\\\n]{0,256}\\'"
+    r"|\\\"[^\"\\\n]{0,256}\\\""
+    r"|[\w$]+)"
+)
+_PLUGIN_NAME_NO_BACKSLASH = (
+    r"(?:`[^`]*(?:``[^`]*)*`"
+    r"|''[^'\s]+''"
+    r"|'[^']*(?:''[^']*)*'"
+    r"|\"\"[^\"\s]+\"\""
+    r"|\"[^\"]*(?:\"\"[^\"]*)*\""
+    r"|[\w$]+)"
+)
+
+
+def _make_secret_variable_name(opt_gap):
+    return r"(?:" + "|".join(
+        r"(?:`" + re.escape(name) + r"`|\"" + re.escape(name) + r"\"|" +
+        (opt_gap + r"\." + opt_gap).join(
+            r"(?:" + re.escape(part) + r"|`" + re.escape(part) + r"`|\"" + re.escape(part) + r"\")"
+            for part in name.split('.')) + r")"
+        for name in sorted(_SECRET_VARIABLES)) + r")"
+
+
+_SECRET_VARIABLE_NAME = _make_secret_variable_name(_OPT_GAP)
+_SECRET_VARIABLE_NAME_ESC = _make_secret_variable_name(_OPT_GAP_ESC)
 _SECRET_VARIABLE_LITERAL = re.compile(
-    r"((?<![\w$])(?:@@\s*)?(?:(?:GLOBAL|SESSION|PERSIST_ONLY|PERSIST|LOCAL)\s*\.\s*)?" +
+    r"(" + _KW_IDENT_BOUNDARY + r"(?:@@\s*)?(?:(?:GLOBAL|SESSION|PERSIST_ONLY|PERSIST|LOCAL)\s*\.\s*)?" +
     _SECRET_VARIABLE_NAME + r"\s*(?::=|=)\s*)(?P<secret>" + _SECRET_VALUE + r")", re.I | re.S)
 def _common_prefix(values):
     if not values:
@@ -4027,14 +4075,16 @@ _SECRET_LITERAL_CONTEXT_NO_BACKSLASH = re.compile(
     _SECRET_LITERAL_CONTEXT_STRING_NO_BACKSLASH + _SECRET_LITERAL_CONTEXT_SKIP)
 _REPLACE_FOLLOW = re.compile(
     r"(\s+REPLACE\s+)(?P<secret>" + _SECRET_VALUE + r")", re.I | re.S)
+_REPLACE_FOLLOW_ESC = re.compile(
+    r"(" + _GAP_ESC + r"REPLACE" + _GAP_ESC + r")(?P<secret>" + _SECRET_VALUE_ESC + r")", re.I | re.S)
 _REPLACE_FOLLOW_NO_BACKSLASH = re.compile(
-    _REPLACE_FOLLOW.pattern.replace(_STRING, _STRING_NO_BACKSLASH)
-    .replace(r"|\\['\"]", ''), _REPLACE_FOLLOW.flags)
+    r"(" + _GAP_ESC + r"REPLACE" + _GAP_ESC + r")(?P<secret>" + _SECRET_VALUE_ESC_NO_BACKSLASH + r")", re.I | re.S)
 _SECRET_CONCAT_PREFIX = re.compile(
     r"(?:\A|;)\s*SET\s+@[\w$]+\s*(?::=|=)\s*CONCAT\s*\(\s*\Z", re.I)
 _SECRET_CONCAT_QUOTE = re.compile(
     r"\s*,\s*QUOTE\s*\(\s*@[\w$]+\s*\)\s*\)(?=\s*(?:;|\Z))", re.I)
-_SET_PASSWORD_KEYWORD = re.compile(r"\bSET\s+PASSWORD\b", re.I)
+_SET_PASSWORD_KEYWORD = re.compile(_KW_BOUNDARY + r"SET\s+PASSWORD\b", re.I)
+_SET_PASSWORD_KEYWORD_ESC = re.compile(_KW_BOUNDARY + r"SET" + _GAP_ESC + r"PASSWORD\b", re.I)
 
 
 class _SetPasswordMatch:
@@ -4066,31 +4116,34 @@ class _BoundedSetPasswordPattern:
     backslash before a quote in backslash-escape mode so repeated malformed
     prefixes stay strictly linear.
     """
-    __slots__ = ('pattern', 'flags', '_account', '_tail')
+    __slots__ = ('pattern', 'flags', '_kw', '_account', '_tail')
 
-    def __init__(self, backslash_escapes=True):
+    def __init__(self, backslash_escapes=True, esc_gaps=False):
+        gap = _GAP_ESC if esc_gaps else _GAP
+        opt_gap = _OPT_GAP_ESC if esc_gaps else _OPT_GAP
+        self._kw = _SET_PASSWORD_KEYWORD_ESC if esc_gaps else _SET_PASSWORD_KEYWORD
         if backslash_escapes:
             account_quoted = (
                 r"'(?:''|\\[\s\S]|[^'\\])*'|\"(?:\"\"|\\[\s\S]|[^\"\\])*\"|`(?:``|[^`])*`")
             unquoted = r"\\(?!['\"])|[^=;'\"`\\]"
-            secret_value = _SECRET_VALUE
+            secret_value = _SECRET_VALUE_ESC if esc_gaps else _SECRET_VALUE
         else:
             account_quoted = r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`"
             unquoted = r"[^=;'\"`]"
-            secret_value = (_SECRET_VALUE.replace(_STRING, _STRING_NO_BACKSLASH)
-                            .replace(r"|\\['\"]", ''))
+            secret_value = _make_secret_value(_STRING_NO_BACKSLASH, gap, opt_gap, False)
         account_expr = (
             r"(?:(?=(?P<account>" + account_quoted + r"))(?P=account)|" + unquoted + r")*=")
         self.flags = re.I | re.S
-        self.pattern = r"(\bSET\s+PASSWORD\b" + account_expr + r"\s*)(?P<secret>" + secret_value + r")"
+        self.pattern = (r"(" + _KW_BOUNDARY + r"SET" + gap + r"PASSWORD\b" + account_expr +
+                        opt_gap + r")(?P<secret>" + secret_value + r")")
         self._account = re.compile(account_expr, re.S)
-        self._tail = re.compile(r"\s*(?P<secret>" + secret_value + r")", re.I | re.S)
+        self._tail = re.compile(opt_gap + r"(?P<secret>" + secret_value + r")", re.I | re.S)
 
     def search(self, text, pos=0):
         text_len = len(text)
         account_match = self._account.match
         tail_match = self._tail.match
-        kw_search = _SET_PASSWORD_KEYWORD.search
+        kw_search = self._kw.search
         while pos < text_len:
             cmd = kw_search(text, pos)
             if cmd is None:
@@ -4107,46 +4160,84 @@ class _BoundedSetPasswordPattern:
         return None
 
 
-_SET_PASSWORD_BOUNDED = _BoundedSetPasswordPattern(True)
-_SET_PASSWORD_BOUNDED_NO_BACKSLASH = _BoundedSetPasswordPattern(False)
-_SECRET_PATTERNS = tuple(
-    p if isinstance(p, _BoundedSetPasswordPattern)
-    else re.compile(p + "(?P<secret>" + _SECRET_VALUE + ")", re.I | re.S)
-    for p in (
-        # IDENTIFIED BY 'x', IDENTIFIED WITH plugin BY|AS 'x', MariaDB IDENTIFIED BY PASSWORD 'hash';
-        # CLONE INSTANCE FROM ... IDENTIFIED BY 'x'.
-        r"(\bIDENTIFIED\s+(?:WITH\s+(?:`[^`]*`|'[^']*'|\"[^\"]*\"|\w+)\s+)?(?:BY|AS)\s+(?:PASSWORD\s+)?)",
-        # MariaDB IDENTIFIED VIA plugin USING 'x' or USING PASSWORD('x').
-        r"(\b(?:VIA|WITH)\s+(?:`[^`]*`|\w+)\s+USING\s+(?:PASSWORD\s*\(\s*)?)",
-        # PASSWORD('x'), OLD_PASSWORD('x'), VALIDATE_PASSWORD_STRENGTH('x').
-        r"(\b(?:VALIDATE_PASSWORD_STRENGTH|(?:OLD_)?PASSWORD)\s*\(\s*)",
-        # Character-bounded account walk before recognizing an assignment.
-        _SET_PASSWORD_BOUNDED,
-        # SOURCE_PASSWORD = 'x', MASTER_PASSWORD = 'x', PASSWORD = 'x', OPTIONS (PASSWORD 'x'). Not a
-        # word inside quotes ('caching_sha2_password' is followed by its own closing quote); a
-        # keyword directly after a quote counts only in a server syntax-error echo
-        # (near 'MASTER_PASSWORD='x'' at line 1), where an assignment or a value follows.
-        r"((?:(?<![\w'\"`])\w*PASSWORD|(?<=near ['\"])\w*PASSWORD(?=[\s=]))(?:\s*=\s*|\s*))",
+def _build_secret_patterns(gap, opt_gap, plugin_name, secret_value, set_password_bounded,
+                           var_literal, esc_gaps=False):
+    near_ahead = r"(?=\s|(?-i:\\[ntr])|:?=)" if esc_gaps else r"(?=\s|:?=)"
+    return tuple(
+        p if isinstance(p, _BoundedSetPasswordPattern)
+        else re.compile(p + "(?P<secret>" + secret_value + ")", re.I | re.S)
+        for p in (
+            # IDENTIFIED BY 'x', IDENTIFIED VIA|WITH plugin BY|AS 'x', MariaDB IDENTIFIED BY PASSWORD 'hash';
+            # CLONE INSTANCE FROM ... IDENTIFIED BY 'x'.
+            r"(" + _KW_BOUNDARY + r"IDENTIFIED" + gap + r"(?:(?:VIA|WITH)" + gap + plugin_name + gap
+            + r")?(?:BY|AS)" + gap + r"(?:PASSWORD" + gap + r")?)",
+            # MariaDB IDENTIFIED VIA plugin USING 'x' or USING PASSWORD('x').
+            r"(" + _KW_BOUNDARY + r"(?:VIA|WITH)" + gap + plugin_name + gap + r"USING" + gap
+            + r"(?:PASSWORD" + opt_gap + r"\(" + opt_gap + r")?)",
+            # PASSWORD('x'), OLD_PASSWORD('x'), VALIDATE_PASSWORD_STRENGTH('x').
+            r"(" + _KW_BOUNDARY + r"(?:VALIDATE_PASSWORD_STRENGTH|(?:OLD_)?PASSWORD)"
+            + opt_gap + r"\(" + opt_gap + r")",
+            # Character-bounded account walk before recognizing an assignment.
+            set_password_bounded,
+            # SOURCE_PASSWORD = 'x', MASTER_PASSWORD = 'x', PASSWORD = 'x', OPTIONS (PASSWORD 'x'). Not a
+            # word inside quotes ('caching_sha2_password' is followed by its own closing quote); a
+            # keyword directly after a quote counts only in a server syntax-error echo
+            # (near 'MASTER_PASSWORD='x'' at line 1), where an assignment or a value follows.
+            r"((?:(?:(?<![\w'\"`])|(?<=(?-i:\\[ntr])))\w*PASSWORD|(?<=near ['\"])\w*PASSWORD"
+            + near_ahead + r")" + opt_gap + r"(?::?=" + opt_gap + r")?)",
+        )
+    ) + (
+        var_literal,
+        # ALTER USER ... RANDOM PASSWORD or SET PASSWORD ... TO RANDOM REPLACE 'current'.
+        re.compile(r"((?:" + _KW_BOUNDARY + r"RANDOM(?:" + gap + r"PASSWORD)?|\[redacted\]['\"])"
+                   + gap + r"REPLACE" + gap + r")(?P<secret>" + secret_value + r")", re.I | re.S),
     )
-) + (
-    _SECRET_VARIABLE_LITERAL,
-    # ALTER USER ... RANDOM PASSWORD or SET PASSWORD ... TO RANDOM REPLACE 'current'.
-    re.compile(r"((?:\bRANDOM(?:\s+PASSWORD)?|\[redacted\]['\"])\s+REPLACE\s+)(?P<secret>" +
-               _SECRET_VALUE + r")", re.I | re.S),
-)
+
+
+_SET_PASSWORD_BOUNDED = _BoundedSetPasswordPattern(True, False)
+_SET_PASSWORD_BOUNDED_ESC = _BoundedSetPasswordPattern(True, True)
+_SET_PASSWORD_BOUNDED_NO_BACKSLASH = _BoundedSetPasswordPattern(False, True)
+_SECRET_VARIABLE_LITERAL_ESC = re.compile(
+    r"(" + _KW_IDENT_BOUNDARY + r"(?:@@" + _OPT_GAP_ESC + r")?"
+    r"(?:(?:GLOBAL|SESSION|PERSIST_ONLY|PERSIST|LOCAL)" + _OPT_GAP_ESC + r"\." + _OPT_GAP_ESC + r")?"
+    + _SECRET_VARIABLE_NAME_ESC + _OPT_GAP_ESC + r"(?::=|=)" + _OPT_GAP_ESC
+    + r")(?P<secret>" + _SECRET_VALUE_ESC + r")", re.I | re.S)
+_SECRET_VARIABLE_LITERAL_NO_BACKSLASH = re.compile(
+    r"(" + _KW_IDENT_BOUNDARY + r"(?:@@" + _OPT_GAP_ESC + r")?"
+    r"(?:(?:GLOBAL|SESSION|PERSIST_ONLY|PERSIST|LOCAL)" + _OPT_GAP_ESC + r"\." + _OPT_GAP_ESC + r")?"
+    + _SECRET_VARIABLE_NAME_ESC + _OPT_GAP_ESC + r"(?::=|=)" + _OPT_GAP_ESC
+    + r")(?P<secret>" + _SECRET_VALUE_ESC_NO_BACKSLASH + r")", re.I | re.S)
+_SECRET_PATTERNS = _build_secret_patterns(
+    _GAP, _OPT_GAP, _PLUGIN_NAME, _SECRET_VALUE, _SET_PASSWORD_BOUNDED, _SECRET_VARIABLE_LITERAL, False)
+_SECRET_PATTERNS_ESC_LIST = _build_secret_patterns(
+    _GAP_ESC, _OPT_GAP_ESC, _PLUGIN_NAME, _SECRET_VALUE_ESC, _SET_PASSWORD_BOUNDED_ESC,
+    _SECRET_VARIABLE_LITERAL_ESC, True)
+_SECRET_PATTERNS_NO_BACKSLASH_LIST = _build_secret_patterns(
+    _GAP_ESC, _OPT_GAP_ESC, _PLUGIN_NAME_NO_BACKSLASH, _SECRET_VALUE_ESC_NO_BACKSLASH,
+    _SET_PASSWORD_BOUNDED_NO_BACKSLASH, _SECRET_VARIABLE_LITERAL_NO_BACKSLASH, True)
 # Retain every old diagnostic match, including malformed quoted accounts.
 # Only the new introduced-literal alternative needs the stricter account walk.
 _SET_PASSWORD_LEGACY_LITERAL = re.compile(
-    r"(\bSET\s+PASSWORD\b[^=;]{0,512}=\s*)(?P<secret>" + _STRING + r")", re.I | re.S)
-_SECRET_PATTERNS_NO_BACKSLASH = {
-    # A backslash before an opener is only an escaped dynamic quote in the
-    # escaping reading; treating it as an opener in the other mode invents a
-    # value with no end and can consume subsequent, independent statements.
-    pattern: (_SET_PASSWORD_BOUNDED_NO_BACKSLASH
-              if pattern is _SET_PASSWORD_BOUNDED
-              else re.compile(pattern.pattern.replace(_STRING, _STRING_NO_BACKSLASH)
-                              .replace(r"|\\['\"]", ''), pattern.flags))
-    for pattern in _SECRET_PATTERNS + (_SET_PASSWORD_LEGACY_LITERAL,)}
+    r"(" + _KW_BOUNDARY + r"SET\s+PASSWORD\b[^=;]{0,512}=\s*)(?P<secret>" + _STRING + r")", re.I | re.S)
+_SET_PASSWORD_LEGACY_LITERAL_ESC = re.compile(
+    r"(" + _KW_BOUNDARY + r"SET" + _GAP_ESC + r"PASSWORD\b[^=;]{0,512}=" + _OPT_GAP_ESC
+    + r")(?P<secret>" + _STRING + r")", re.I | re.S)
+_SET_PASSWORD_LEGACY_LITERAL_NO_BACKSLASH = re.compile(
+    r"(" + _KW_BOUNDARY + r"SET" + _GAP_ESC + r"PASSWORD\b[^=;]{0,512}=" + _OPT_GAP_ESC
+    + r")(?P<secret>" + _STRING_NO_BACKSLASH + r")", re.I | re.S)
+_SECRET_PATTERNS_ESC = dict(zip(
+    _SECRET_PATTERNS + (_SET_PASSWORD_LEGACY_LITERAL,),
+    _SECRET_PATTERNS_ESC_LIST + (_SET_PASSWORD_LEGACY_LITERAL_ESC,)))
+# A backslash before an opener is only an escaped dynamic quote in the
+# escaping reading; treating it as an opener in the other mode invents a
+# value with no end and can consume subsequent, independent statements.
+# Both backslash-escape and NO_BACKSLASH_ESCAPES readings accept escaped
+# \n/\t/\r gaps when text contains backslashes.
+_SECRET_PATTERNS_NO_BACKSLASH = dict(zip(
+    _SECRET_PATTERNS + (_SET_PASSWORD_LEGACY_LITERAL,),
+    _SECRET_PATTERNS_NO_BACKSLASH_LIST + (_SET_PASSWORD_LEGACY_LITERAL_NO_BACKSLASH,)))
+_SECRET_VARIABLE_LITERAL_PATTERNS = (
+    _SECRET_VARIABLE_LITERAL, _SECRET_VARIABLE_LITERAL_ESC, _SECRET_VARIABLE_LITERAL_NO_BACKSLASH)
 # Each keyword is required by its corresponding pattern, independent of SQL
 # context. REPLACE must not require RANDOM: earlier substitutions supply the
 # alternative [redacted] prefix. Unicode inputs always take the full path.
@@ -4164,19 +4255,19 @@ _ARGUMENT_WS = re.compile(r"\s*")
 # _with_gtid form (AWS and Microsoft manuals): hide every string argument
 # after the first (user, password, log coordinates).
 _SECRET_ARGUMENT_CALL = re.compile(
-    r"\bCALL\s+(?:mysql\s*\.\s*)?(?:rds_set_external_master(?:_source|_with_auto_position|_with_delay)?"
+    _KW_BOUNDARY + r"CALL\s+(?:mysql\s*\.\s*)?(?:rds_set_external_master(?:_source|_with_auto_position|_with_delay)?"
     r"|az_replication_change_master(?:_with_gtid)?)\s*\(", re.I)
 # A MariaDB CONNECT option list is one quoted literal of comma-separated
 # key=value pairs (storage/connect mysql-test jdbc_oracle.result): hide the
 # Password value up to the next comma or the closing quote.
-_SECRET_ARGUMENT_OPTION_LIST = re.compile(r"\bOPTION_LIST\s*=\s*(" + _STRING + r")", re.I)
+_SECRET_ARGUMENT_OPTION_LIST = re.compile(_KW_BOUNDARY + r"OPTION_LIST\s*=\s*(" + _STRING + r")", re.I)
 _SECRET_ARGUMENT_OPTION_LIST_NO_BACKSLASH = re.compile(
     _SECRET_ARGUMENT_OPTION_LIST.pattern.replace(_STRING, _STRING_NO_BACKSLASH), re.I)
-_SECRET_CONNECT_PASSWORD = re.compile(r"\bpassword\s*=\s*", re.I)
+_SECRET_CONNECT_PASSWORD = re.compile(_KW_BOUNDARY + r"password\s*=\s*", re.I)
 # ProxySQL INSERT/REPLACE INTO mysql_users (...) VALUES (...): hide every
 # string in the VALUES tuples (user names, passwords, hostnames).
 _SECRET_ARGUMENT_MYSQL_USERS = re.compile(
-    r"\b(?:INSERT|REPLACE)\s+INTO\s+(?:(?:`[^`]*`|[\w$]+)\s*\.\s*)?"
+    _KW_BOUNDARY + r"(?:INSERT|REPLACE)\s+INTO\s+(?:(?:`[^`]*`|[\w$]+)\s*\.\s*)?"
     r"(?:`mysql_users`|mysql_users)(?![\w$])", re.I)
 _SECRET_ARGUMENT_VALUES = re.compile(r"\bVALUES\b", re.I)
 # Anchors guaranteed to appear (lowercased) in any ASCII text these rules match.
@@ -4275,7 +4366,7 @@ def _secret_argument_spans(text, backslash_escapes=True):
 # SET PASSWORD inside a literal cannot shift the quote boundaries.
 _SET_PASSWORD_PART = re.compile(
     _STRING + r"|`(?:``|[^`])*(?:`|\Z)|/\*[\s\S]*?(?:\*/|\Z)"
-    r"|--(?=\s|\Z)[^\r\n]*|\#[^\r\n]*|(?P<command>\bSET\s+PASSWORD\b)|[=;]", re.I)
+    r"|--(?=\s|\Z)[^\r\n]*|\#[^\r\n]*|(?P<command>" + _KW_BOUNDARY + r"SET\s+PASSWORD\b)|[=;]", re.I)
 _SET_PASSWORD_LITERAL = re.compile(r"(\s*)(" + _STRING + ")", re.S)
 _SET_PASSWORD_VALUE = re.compile(
     r"(\s*)(" + _SECRET_VALUE.replace(r"|\\['\"]", '') + ")", re.I | re.S)
@@ -4289,7 +4380,7 @@ _SET_PASSWORD_ACCOUNT_TOKEN_NO_BACKSLASH = re.compile(
     r"|(?P<quoted>'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`)"
     r"|(?P<at>@)|(?P<lp>\()|(?P<rp>\))"
     r"|(?P<word>[\w$.-]+)|(?P<bad>[\s\S])")
-_SET_PASSWORD_SEPARATOR = re.compile(r"\bSET\s+PASSWORD\b|[=;]", re.I)
+_SET_PASSWORD_SEPARATOR = re.compile(_KW_BOUNDARY + r"SET\s+PASSWORD\b|[=;]", re.I)
 _SET_PASSWORD_FROM_KEYWORD = re.compile(
     _STRING + r"|`(?:``|[^`])*(?:`|\Z)|/\*[\s\S]*?(?:\*/|\Z)"
     r"|--(?=\s|\Z)[^\r\n]*|\#[^\r\n]*|[=;]")
@@ -4340,7 +4431,7 @@ _SET_SCAN_OUTSIDE_PATTERN = (
     _STRING + r"|`[^`]*(?:``[^`]*)*(?:`|\Z)"
     r"|/\*(?:(?P<executable>(?:!|M!)(?:!(?:[0-9]{5})?|-?\d{0,5}))|[\s\S]*?(?:\*/|\Z))"
     r"|--(?=\s|\Z)[^\r\n]*|\#[^\r\n]*"
-    r"|(?P<word>(?<![\w$])(?:SET|INSERT)(?![\w$]))"
+    r"|(?P<word>" + _KW_IDENT_BOUNDARY + r"(?:SET|INSERT)(?![\w$]))"
     r"|(?P<sym>[();])"
     r"|:=|(?P<punct>[^\w\s'\"`@=.,;()/*$][^\w\s'\"`@=.,;()/*]*)")
 _SET_SCAN_OUTSIDE = re.compile(_SET_SCAN_OUTSIDE_PATTERN, re.I)
@@ -4397,7 +4488,9 @@ _DELIMITER_TAIL_CREDENTIAL = re.compile(
 
 #: MySQL SHOW CREATE USER prints a hash with non-printable bytes as a hex
 #: literal when print_identified_with_as_hex is ON: ``AS 0x2441...``.
-_HEX_SECRET = re.compile(r"(\b(?:AS|BY|USING)\s+(?:PASSWORD\s+)?)0x[0-9A-F]+\b", re.I)
+_HEX_SECRET = re.compile(r"(" + _KW_BOUNDARY + r"(?:AS|BY|USING)\s+(?:PASSWORD\s+)?)0x[0-9A-F]+\b", re.I)
+_HEX_SECRET_ESC = re.compile(
+    r"(" + _KW_BOUNDARY + r"(?:AS|BY|USING)" + _GAP_ESC + r"(?:PASSWORD" + _GAP_ESC + r")?)0x[0-9A-F]+\b", re.I)
 def _URL_SECRET(text, quoted=True):
     """Yield password spans in URL authorities, with no credential length limit.
 
@@ -5499,6 +5592,27 @@ def _make_inventory_literal_search(pattern, text, folded):
     first_chars = _SECRET_VALUE_FIRST_CHARS
     scope_suffixes = _INVENTORY_SCOPE_SUFFIXES
     folded_find = folded.find
+    has_backslash = '\\' in text
+
+    def skip_ws_fwd(p):
+        while p < text_len:
+            if text[p].isspace():
+                p += 1
+            elif has_backslash and text[p] == '\\' and p + 1 < text_len and text[p + 1] in 'ntr':
+                p += 2
+            else:
+                break
+        return p
+
+    def skip_ws_back(p, low):
+        while p > low:
+            if text[p - 1].isspace():
+                p -= 1
+            elif has_backslash and p - 2 >= low and text[p - 2] == '\\' and text[p - 1] in 'ntr':
+                p -= 2
+            else:
+                break
+        return p
 
     def search(_text, pos):
         while anchors:
@@ -5535,35 +5649,26 @@ def _make_inventory_literal_search(pattern, text, folded):
                     p += 3
                 if p < text_len and text[p] in ('`', '"'):
                     p += 1
-                while p < text_len and text[p].isspace():
-                    p += 1
+                p = skip_ws_fwd(p)
                 if p < text_len and text[p] == ':':
                     p += 1
                 if p >= text_len or text[p] != '=':
                     continue
-                p += 1
-                while p < text_len and text[p].isspace():
-                    p += 1
+                p = skip_ws_fwd(p + 1)
                 if p >= text_len or text[p] not in first_chars:
                     continue
             # Collect all valid prefix start offsets >= pos in ascending order.
             q_start = idx - 1 if idx > pos and text[idx - 1] in ('`', '"') else idx
             cands = []
-            w1 = q_start
-            while w1 > pos and text[w1 - 1].isspace():
-                w1 -= 1
+            w1 = skip_ws_back(q_start, pos)
             if w1 >= pos + 2 and text[w1 - 2:w1] == '@@':
                 cands.append(w1 - 2)
             elif w1 > pos and text[w1 - 1] == '.':
-                w2 = w1 - 1
-                while w2 > pos and text[w2 - 1].isspace():
-                    w2 -= 1
+                w2 = skip_ws_back(w1 - 1, pos)
                 for scope, slen in scope_suffixes:
                     s_start = w2 - slen
                     if s_start >= pos and folded[s_start:w2] == scope:
-                        w3 = s_start
-                        while w3 > pos and text[w3 - 1].isspace():
-                            w3 -= 1
+                        w3 = skip_ws_back(s_start, pos)
                         if w3 >= pos + 2 and text[w3 - 2:w3] == '@@':
                             cands.append(w3 - 2)
                         cands.append(s_start)
@@ -5588,9 +5693,11 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
     QUOTE(@value)) statement: its closing quote is not a value opener. An
     arbitrary diagnostic must still take the conservative fallback.
     """
-    follow_pattern = _REPLACE_FOLLOW if backslash_escapes else _REPLACE_FOLLOW_NO_BACKSLASH
-    inventory_pattern = (pattern is _SECRET_VARIABLE_LITERAL or pattern is
-                         _SECRET_PATTERNS_NO_BACKSLASH.get(_SECRET_VARIABLE_LITERAL))
+    has_backslash = '\\' in text
+    follow_pattern = ((_REPLACE_FOLLOW_ESC if has_backslash else _REPLACE_FOLLOW)
+                      if backslash_escapes else _REPLACE_FOLLOW_NO_BACKSLASH)
+    inventory_pattern = (pattern is _SECRET_VARIABLE_LITERAL
+                         or pattern in _SECRET_VARIABLE_LITERAL_PATTERNS)
     if inventory_pattern and folded is not None:
         pattern_search = _make_inventory_literal_search(pattern, text, folded)
         if pattern_search is None:
@@ -5703,10 +5810,14 @@ def _secret_literal_readings(text, pattern, stage=None, folded=None):
     This also applies to account/replication patterns, preserving the enclosing
     literal boundary for doubled and backslash-escaped dynamic SQL values.
     """
-    spans = _secret_literal_spans(text, pattern, True, stage, folded=folded)
-    if '\\' in text:
-        spans = heapq.merge(spans, _secret_literal_spans(
-            text, _SECRET_PATTERNS_NO_BACKSLASH[pattern], False, stage, folded=folded))
+    has_backslash = '\\' in text
+    bs_pattern = _SECRET_PATTERNS_ESC.get(pattern, pattern) if has_backslash else pattern
+    spans = _secret_literal_spans(text, bs_pattern, True, stage, folded=folded)
+    if has_backslash:
+        nobs_pattern = _SECRET_PATTERNS_NO_BACKSLASH.get(pattern)
+        if nobs_pattern is not None:
+            spans = heapq.merge(spans, _secret_literal_spans(
+                text, nobs_pattern, False, stage, folded=folded))
     return spans
 
 
@@ -6085,14 +6196,17 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
         allow_custom_boundaries=allow_custom_boundaries)
 
 
-def redact(text, password=None, quoted=True):
+def redact(text, password=None, quoted=True, *, prose=False):
     """*text* with secrets replaced by ``[redacted]``: the literals after
     IDENTIFIED BY / AS / USING, PASSWORD('...'), SET PASSWORD, SOURCE_PASSWORD,
     MASTER_PASSWORD and other ``*PASSWORD = '...'`` options, SET assignments
     to secret variables and their rejected values in server errors, database
     URL credentials, and the connection's own
     *password* anywhere (also with doubled or backslash-escaped SQL quotes).
-    Set *quoted* to False for URL passwords in non-SQL server values."""
+    Set *quoted* to False for URL passwords in non-SQL server values.
+    Set *prose* to True only for prose-only callers (the upgrade-check report)
+    to keep quoted values after a bare USING outside auth chains, EXECUTE/OPEN
+    USING lists, USING PASSWORD(...), and server syntax-error echoes."""
     if text is None:
         return None
     text = str(text)
@@ -6149,38 +6263,251 @@ def redact(text, password=None, quoted=True):
     if parts:
         text = "".join(parts) + text[kept:]
     if folded is None or '0x' in folded:
-        text = _HEX_SECRET.sub(lambda m: m.group(1) + "'" + REDACTED + "'", text)
+        hex_pat = _HEX_SECRET_ESC if '\\' in text else _HEX_SECRET
+        text = hex_pat.sub(lambda m: m.group(1) + "'" + REDACTED + "'", text)
     if (folded is None or 'identified' in folded or 'using' in folded or 'password' in folded
             or any(name in folded for name in _SECRET_VARIABLES)):
-        text = _redact_clause_fallback(text)
+        text = _redact_clause_fallback(text, prose=prose)
     return text
 
 
 #: The keywords whose next quoted value (after whitespace and comments) is a
-#: credential in the fail-closed last pass: IDENTIFIED [WITH plugin] BY|AS;
-#: USING (IDENTIFIED VIA|WITH plugin [OR plugin] USING; an ordinary USING is
-#: followed by a name or a parenthesis, never a quoted value); REPLACE (the
-#: current password in ALTER USER and SET PASSWORD; the REPLACE function and
-#: REPLACE INTO are never followed by a quote); and any
-#: ...PASSWORD name followed by = or :=, PASSWORD( and SET PASSWORD FOR
-#: account = (SOURCE_PASSWORD, MASTER_PASSWORD, the main pass's shapes).
-_CLAUSE_KEYWORD = re.compile(r"\b(?:IDENTIFIED|USING|REPLACE|[A-Z0-9_]*PASSWORD)\b", re.I)
+#: credential in the fail-closed last pass: IDENTIFIED [VIA|WITH plugin] BY|AS,
+#: IDENTIFIED VIA|WITH plugin [USING|AS ...] [OR plugin [USING|AS ...]]*;
+#: VIA|WITH plugin USING ... (continuing across OR links once a value is
+#: accepted, or in a server syntax-error echo); any quoted value after USING
+#: (unless prose=True is passed by a prose-only caller, in which case only
+#: IDENTIFIED VIA|WITH chains, EXECUTE/OPEN USING, USING PASSWORD(...) and
+#: server echoes hide USING values); EXECUTE [IMMEDIATE expr | stmt] USING and
+#: MariaDB 12.3 OPEN cursor [FOR expr] USING literal parameter lists (quoted
+#: strings and hex/bit literals; user variables such as @pw stay intact);
+#: REPLACE (the current password in ALTER USER and SET PASSWORD; the REPLACE
+#: function and REPLACE INTO are never followed by a quote); and any
+#: ...PASSWORD name followed by =, :=, (, or SET PASSWORD FOR account =
+#: (SOURCE_PASSWORD, MASTER_PASSWORD, routines named *_password, and the main
+#: pass's shapes).
+_CLAUSE_KEYWORD = re.compile(
+    r"\b(?:IDENTIFIED|VIA|WITH|USING|REPLACE|EXECUTE|OPEN|[A-Z0-9_]*PASSWORD)\b", re.I)
+_CLAUSE_KEYWORD_ESC = re.compile(
+    _KW_BOUNDARY + r"(?:IDENTIFIED|VIA|WITH|USING|REPLACE|EXECUTE|OPEN|[A-Z0-9_]*PASSWORD)\b", re.I)
 #: Secret variables (the inventory) in an assignment: NAME = [FUNC(] 'value'.
 _CLAUSE_SECRET_VARIABLE = None
+_CLAUSE_SECRET_VARIABLE_ESC = None
 
 
-def _clause_secret_variable():
-    global _CLAUSE_SECRET_VARIABLE
+def _clause_secret_variable(has_backslash=True):
+    global _CLAUSE_SECRET_VARIABLE, _CLAUSE_SECRET_VARIABLE_ESC
     if _CLAUSE_SECRET_VARIABLE is None:
         names = "|".join(sorted((re.escape(name) for name in _SECRET_VARIABLES), key=len, reverse=True))
         _CLAUSE_SECRET_VARIABLE = re.compile(r"(?<![A-Za-z0-9_$])(?:" + names + r")(?![A-Za-z0-9_$])", re.I)
-    return _CLAUSE_SECRET_VARIABLE
+        _CLAUSE_SECRET_VARIABLE_ESC = re.compile(
+            r"(?:(?<![A-Za-z0-9_$])|(?<=(?-i:\\[ntr])))(?:" + names + r")(?![A-Za-z0-9_$])", re.I)
+    return _CLAUSE_SECRET_VARIABLE_ESC if has_backslash else _CLAUSE_SECRET_VARIABLE
 _CLAUSE_SPACE = re.compile(r"\s+")
-_CLAUSE_NAME_AT = re.compile(r"`[^`\n]{0,256}`|'[^'\n]{0,256}'|\"[^\"\n]{0,256}\"|[A-Za-z0-9_$]{1,256}")
+_CLAUSE_SPACE_ESC = re.compile(r"(?:\s|\\[ntr])+")
+_CLAUSE_IDENT_AT = re.compile(r"[A-Za-z0-9_$]{1,256}")
+# Fast C-level match for common plugin/identifier names without embedded quotes or backslashes.
+_CLAUSE_NAME_FAST = re.compile(
+    r"[A-Za-z0-9_$]{1,256}|`[^`\n]{0,256}`(?!`)|''[^'\s\n]{1,256}''(?!')|'[^'\\\n]{0,256}'(?!')"
+    r"|\"\"[^\"\s\n]{1,256}\"\"(?!\")|\"[^\"\\\n]{0,256}\"(?!\")")
+#: A non-quoted token after USING or AS in an auth chain (for example @hash).
+_CLAUSE_USING_ATOM = re.compile(r"(?:@@?|[A-Za-z0-9_$])[A-Za-z0-9_$.]{0,255}")
+#: Unquoted hex or bit literal (0x... or 0b...) in EXECUTE/OPEN ... USING lists.
+_CLAUSE_HEX_BIT = re.compile(r"(?:0x[0-9a-fA-F]+|0b[01]+)(?![A-Za-z0-9_$])", re.I)
+#: Character-set introducer before an unquoted hex/bit literal (_binary 0x...).
+_CLAUSE_CHARSET = re.compile(r"_[A-Za-z0-9]{1,64}(?![A-Za-z0-9_$])")
+#: Unsigned numeric literal in EXECUTE/OPEN ... USING lists.
+_CLAUSE_NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_$])")
+#: The start of an English or TiDB server syntax-error echo: near '...' or near "...".
+_CLAUSE_NEAR_OPEN = re.compile(_KW_BOUNDARY + r"near\s+['\"]", re.I)
+_CLAUSE_NEAR_OPEN_ESC = re.compile(_KW_BOUNDARY + r"near" + _GAP_ESC + r"['\"]", re.I)
 #: A character-set introducer or national-string prefix before a value.
-_CLAUSE_INTRODUCER = re.compile(r"(?:[Nn]|_[A-Za-z0-9]{1,64})(?=['\"])")
+_CLAUSE_INTRODUCER = re.compile(r"(_[A-Za-z0-9]{1,64})|[Nn](?=['\"]|\\['\"])")
+#: Hex or bit string prefix (X'...' / B'...') accepted in EXECUTE ... USING lists.
+_CLAUSE_HEX_BIT_PREFIX = re.compile(r"[XxBb](?=['\"]|\\['\"])")
 #: What may follow a literal's closing quote when that quote ends the literal.
 _CLAUSE_VALUE_SEPARATORS = ",);"
+
+
+def _clause_match_name(text, at, limit=256):
+    """End index of a plugin or identifier token at *at* (unquoted,
+    backtick-quoted with doubled backticks, single/double-quoted with doubled
+    or backslash-escaped quotes, doubled-quote dynamic SQL, or repr/JSON
+    backslash-escaped quotes), bounded to *limit* chars; else None."""
+    size = len(text)
+    if at >= size:
+        return None
+    fast = _CLAUSE_NAME_FAST.match(text, at)
+    if fast is not None:
+        return fast.end()
+    ch = text[at]
+    max_end = min(size, at + limit + 4)
+    if ch == "`":
+        pos = at + 1
+        while pos < max_end:
+            c = text[pos]
+            if c == "\n":
+                return None
+            if c == "`":
+                if pos + 1 < size and text[pos + 1] == "`":
+                    pos += 2
+                    continue
+                return pos + 1
+            pos += 1
+        return None
+    if ch in "'\"":
+        # Doubled-quote dynamic SQL plugin name: ''ed25519'' or ""ed25519"".
+        if at + 2 < size and text[at + 1] == ch and text[at + 2] != ch and not text[at + 2].isspace():
+            pos = at + 2
+            while pos < max_end:
+                c = text[pos]
+                if c == "\n" or c.isspace():
+                    break
+                if c == ch and pos + 1 < size and text[pos + 1] == ch:
+                    if pos + 3 < size and text[pos + 2] == ch and text[pos + 3] == ch:
+                        pos += 4
+                        continue
+                    return pos + 2
+                pos += 1
+        # Regular single- or double-quoted plugin name (doubled or backslash-escaped quotes).
+        nl = text.find("\n", at + 1, max_end)
+        end_limit = max_end if nl < 0 else nl
+        pos = at + 1
+        if "\\" not in text[pos:end_limit]:
+            while pos < end_limit:
+                found = text.find(ch, pos, end_limit)
+                if found < 0:
+                    return None
+                if found + 1 < size and text[found + 1] == ch:
+                    pos = found + 2
+                    continue
+                return found + 1
+            return None
+        while pos < end_limit:
+            found = text.find(ch, pos, end_limit)
+            if found < 0:
+                return None
+            run = 0
+            while found - 1 - run >= at + 1 and text[found - 1 - run] == "\\":
+                run += 1
+            if run % 2:
+                pos = found + 1
+                continue
+            if found + 1 < size and text[found + 1] == ch:
+                pos = found + 2
+                continue
+            return found + 1
+        return None
+    if ch == "\\" and at + 1 < size and text[at + 1] in "'\"":
+        # Backslash-escaped quoted plugin name in Python repr / JSON:
+        # \'ed25519\', \"ed25519\", \'p\'\'q\', \'p\\\'q\'.
+        q = text[at + 1]
+        pos = at + 2
+        while pos < max_end:
+            c = text[pos]
+            if c == "\n":
+                return None
+            if c == "\\":
+                bs_end = pos
+                while bs_end < max_end and text[bs_end] == "\\":
+                    bs_end += 1
+                if bs_end >= max_end:
+                    return None
+                run = bs_end - pos
+                if bs_end < size and text[bs_end] == q:
+                    if run % 2 == 0:
+                        return None
+                    if run % 4 == 1:
+                        if run == 1 and bs_end + 2 < size and text[bs_end + 1] == "\\" and text[bs_end + 2] == q:
+                            pos = bs_end + 3
+                            continue
+                        return bs_end + 1
+                    pos = bs_end + 1
+                    continue
+                pos = bs_end + (1 if bs_end < size and run % 2 == 1 else 0)
+                continue
+            if c == q:
+                return None
+            pos += 1
+        return None
+    ident = _CLAUSE_IDENT_AT.match(text, at)
+    return None if ident is None else ident.end()
+
+
+def _clause_match_name_ends(text, at, limit=256):
+    """Tuple of candidate end indices (0, 1 or 2) for a plugin or identifier
+    token at *at*. Single- and double-quoted names holding a backslash return
+    both NO_BACKSLASH_ESCAPES and backslash-escaping ends so trailing-backslash
+    names (``'p\\' BY 'x'``) and escaped quotes (``'p\\'q' BY 'x'``) match."""
+    size = len(text)
+    if at >= size:
+        return ()
+    fast = _CLAUSE_NAME_FAST.match(text, at)
+    if fast is not None:
+        return (fast.end(),)
+    ch = text[at]
+    if ch not in "'\"":
+        end = _clause_match_name(text, at, limit)
+        return () if end is None else (end,)
+    max_end = min(size, at + limit + 4)
+    if at + 2 < size and text[at + 1] == ch and text[at + 2] != ch and not text[at + 2].isspace():
+        pos = at + 2
+        while pos < max_end:
+            c = text[pos]
+            if c == "\n" or c.isspace():
+                break
+            if c == ch and pos + 1 < size and text[pos + 1] == ch:
+                if pos + 3 < size and text[pos + 2] == ch and text[pos + 3] == ch:
+                    pos += 4
+                    continue
+                return (pos + 2,)
+            pos += 1
+    end_nobs = None
+    pos = at + 1
+    while pos < max_end:
+        c = text[pos]
+        if c == "\n":
+            break
+        if c == ch:
+            if pos + 1 < size and text[pos + 1] == ch:
+                pos += 2
+                continue
+            end_nobs = pos + 1
+            break
+        pos += 1
+    end_bs = None
+    pos = at + 1
+    while pos < max_end:
+        c = text[pos]
+        if c == "\n":
+            break
+        if c == "\\":
+            pos += 2
+            continue
+        if c == ch:
+            if pos + 1 < size and text[pos + 1] == ch:
+                pos += 2
+                continue
+            end_bs = pos + 1
+            break
+        pos += 1
+    if end_nobs is not None and end_bs is not None:
+        return (end_nobs,) if end_nobs == end_bs else (end_nobs, end_bs)
+    if end_nobs is not None:
+        return (end_nobs,)
+    if end_bs is not None:
+        return (end_bs,)
+    return ()
+
+
+def _clause_after_value(text, end, quote):
+    """Index directly after the closing delimiter of a value ending at *end*."""
+    size = len(text)
+    if end >= size:
+        return size
+    if len(quote) == 2 and quote[0] == "\\" and not text.startswith(quote, end):
+        return end + 1
+    return min(size, end + len(quote))
 
 
 class _ClauseGaps(object):
@@ -6189,22 +6516,24 @@ class _ClauseGaps(object):
     remembers where the skip ended, so keywords that share a gap (a long
     whitespace run or comment chain) scan it once in total."""
 
-    def __init__(self, text):
+    def __init__(self, text, has_backslash=None):
         self.text, self.size = text, len(text)
+        self.has_backslash = ("\\" in text) if has_backslash is None else has_backslash
+        self.space = _CLAUSE_SPACE_ESC if self.has_backslash else _CLAUSE_SPACE
         self.closes = array.array("q", (m.start() for m in re.finditer(r"\*/", text)))
         self.newlines = array.array("q", (m.start() for m in re.finditer(r"\n", text)))
         self.quotes = {}
         self.ends = {}
 
     def skip(self, at):
-        text, ends, passed = self.text, self.ends, []
+        text, ends, passed, space_match = self.text, self.ends, [], self.space.match
         while at < self.size:
             known = ends.get(at)
             if known is not None:
                 at = known
                 break
             passed.append(at)
-            space = _CLAUSE_SPACE.match(text, at)
+            space = space_match(text, at)
             if space:
                 at = space.end()
             elif text.startswith("/*", at):
@@ -6239,7 +6568,9 @@ class _ClauseGaps(object):
 
     def separator_after(self, at):
         """True when the character after *at* ends a literal: none, white
-        space, a comma, a closing parenthesis or a semicolon."""
+        space, a comma, a closing parenthesis or a semicolon. An escaped
+        \\n/\\t/\\r in repr or JSON text is not a separator here: reading it
+        as one would end a value early (3.7.1: N9), so it reads as more value."""
         after = at + 1
         return after >= self.size or self.text[after].isspace() or self.text[after] in _CLAUSE_VALUE_SEPARATORS
 
@@ -6251,6 +6582,17 @@ def _phantom_value(gaps, keyword_start, value_at):
     'identified by'), and the quote is that literal's end, not a value
     opener. Text glued after the quote (PASSWORD followed by 'x) is a value."""
     text = gaps.text
+    if text[value_at] == "\\" and value_at + 1 < gaps.size and text[value_at + 1] in "'\"":
+        quote = text[value_at + 1]
+        if not gaps.separator_after(value_at + 1) or gaps.has_quote(quote, keyword_start, value_at):
+            return False
+        before = keyword_start - 1
+        while before >= 0 and keyword_start - before < 256 and (text[before].isalnum() or text[before] in "_ $@.="):
+            before -= 1
+        if before < 1 or text[before] != quote or text[before - 1] != "\\":
+            return False
+        return (before - 1 == 0 or text[before - 2] in " \t\r\n(,="
+                or (gaps.has_backslash and before - 1 >= 2 and text[before - 3:before - 1] in ("\\n", "\\t", "\\r")))
     quote = text[value_at]
     if not gaps.separator_after(value_at) or gaps.has_quote(quote, keyword_start, value_at):
         return False
@@ -6261,29 +6603,906 @@ def _phantom_value(gaps, keyword_start, value_at):
         return False
     # An opening quote follows a separator or the start; a quote right after
     # a value's last character closes that value instead ('[redacted]'SET).
-    return before == 0 or text[before - 1] in " \t\r\n(,="
+    return (before == 0 or text[before - 1] in " \t\r\n(,="
+            or (gaps.has_backslash and before >= 2 and text[before - 2:before] in ("\\n", "\\t", "\\r")))
 
 
-def _clause_quote(gaps, at):
+def _clause_quote(gaps, at, allow_hex_bit=False):
     """(quote, quote position, value start) when a quoted value opens at
-    *at*, else None. An introducer (N or _utf8mb4 before the quote) is
-    skipped. Two quotes followed by more text are a doubled quote inside
-    dynamic SQL, as in a PREPARE of ALTER USER u IDENTIFIED BY with the
-    value written between doubled quotes: that value ends at the next
-    doubled quote."""
+    *at*, else None. An introducer (N or _charset, plus X/B when
+    *allow_hex_bit* is True) before the quote is skipped. Two quotes followed
+    by more text are a doubled quote inside dynamic SQL, whatever follows
+    them (a value may start with #, -- or /*: 3.7.1, N9); walkers that
+    continue past a value also try the empty-literal reading through
+    _clause_empty_resume. A backslash-escaped quote (\' or \") opens an
+    escaped literal in repr/JSON text."""
     text = gaps.text
-    introducer = _CLAUSE_INTRODUCER.match(text, at)
-    if introducer:
-        at = introducer.end()
-    if at >= gaps.size or text[at] not in "'\"":
+    if at >= gaps.size:
         return None
-    quote = text[at]
+    ch = text[at]
+    if ch not in "'\"\\":
+        if ch in "_Nn" or (allow_hex_bit and ch in "XxBb"):
+            introducer = _CLAUSE_INTRODUCER.match(text, at)
+            if introducer:
+                cand = gaps.skip(introducer.end()) if introducer.group(1) else introducer.end()
+                if introducer.group(1) and cand < gaps.size and text[cand] in ("XxBbNn" if allow_hex_bit else "Nn"):
+                    if cand + 1 < gaps.size and (
+                            text[cand + 1] in "'\"" or text[cand + 1:cand + 3] in ("\\'", '\\"')):
+                        cand += 1
+                if cand < gaps.size and (text[cand] in "'\"" or text[cand:cand + 2] in ("\\'", '\\"')):
+                    at = cand
+                    ch = text[at]
+                else:
+                    return None
+            elif allow_hex_bit:
+                hb = _CLAUSE_HEX_BIT_PREFIX.match(text, at)
+                if hb is not None:
+                    at = hb.end()
+                    ch = text[at]
+                else:
+                    return None
+            else:
+                return None
+        else:
+            return None
+    if ch == "\\":
+        if at + 1 < gaps.size and text[at + 1] in "'\"":
+            return text[at:at + 2], at, at + 2
+        return None
+    quote = ch
     if text.startswith(quote, at + 1) and not gaps.separator_after(at + 1) and not text.startswith(quote, at + 2):
         return quote * 2, at, at + 2
     return quote, at, at + 1
 
 
-def _clause_value_start(gaps, keyword):
+def _clause_empty_resume(quote, quote_at):
+    """The second reading of a doubled-quote opener: an empty literal ('')
+    glued to what follows (USING''/**/OR ...). Walkers hide the doubled
+    reading's value and also continue from here, so both readings are
+    covered (hide more when the boundary is ambiguous). None for other quotes."""
+    if len(quote) == 2 and quote[0] == quote[1]:
+        return quote_at + 2
+    return None
+
+
+def _is_phantom_after_keyword(gaps, keyword_start, quote_at):
+    """True when *quote_at* ends a string literal that opened before
+    *keyword_start*, rather than opening a credential value."""
+    if not _phantom_value(gaps, keyword_start, quote_at):
+        return False
+    # After white space or a comment the quote is usually a value (a
+    # server echo near 'IDENTIFIED BY 'x''); it ends the literal only when
+    # a comma, parenthesis, semicolon or the end follows it, as in
+    # CONCAT('ALTER USER u IDENTIFIED BY ', QUOTE(@pw)).
+    spaced = (gaps.text[quote_at - 1:quote_at] in (" ", "\t", "\n", "\r", "/")
+              or (gaps.has_backslash and quote_at >= 2
+                  and gaps.text[quote_at - 2:quote_at] in ("\\n", "\\t", "\\r")))
+    step = 2 if gaps.text[quote_at] == "\\" else 1
+    after = quote_at + step
+    return not spaced or after >= gaps.size or gaps.text[after] in _CLAUSE_VALUE_SEPARATORS
+
+
+def _clause_echo_quote_opener(text, at):
+    """True when text[at] is a single quote that opens a server syntax-error
+    echo in any MySQL or MariaDB lc_messages locale: preceded by start of text,
+    white space, '(' (Korean) or a non-ASCII character (Chinese)."""
+    if at < 0 or text[at] != "'":
+        return False
+    if at == 0:
+        return True
+    prev = text[at - 1]
+    return prev.isspace() or prev == "(" or not prev.isascii()
+
+
+def _clause_skip_using_value(gaps, val_at, limit):
+    """Skip one USING or AS value (optional PASSWORD[(], quoted string or
+    unquoted atom) within text[:limit]; returns the index after it or None."""
+    if val_at >= limit or val_at >= gaps.size:
+        return None
+    text = gaps.text
+    after_pw = gaps.word(val_at, ("PASSWORD",))
+    has_paren = False
+    if after_pw is not None and after_pw <= limit:
+        val_at = gaps.skip(after_pw)
+        if text.startswith("(", val_at):
+            has_paren = True
+            val_at = gaps.skip(val_at + 1)
+    opened = _clause_quote(gaps, val_at)
+    if opened is not None and opened[1] < limit:
+        quote, _, val_start = opened
+        # Slice only the bounded window [val_start:limit] so an unclosed quote
+        # cannot scan past *limit*.
+        sub = text[val_start:limit]
+        rel_end = _clause_value_end(sub, 0, quote)
+        at = val_start + _clause_after_value(sub, rel_end, quote)
+        if rel_end >= len(sub) or at > limit:
+            return None
+        if has_paren:
+            at = gaps.skip(at)
+            if text.startswith(")", at):
+                at += 1
+        return at
+    if has_paren:
+        close = text.find(")", val_at, min(limit, val_at + 256))
+        return None if close < 0 else close + 1
+    if gaps.word(val_at, ("OR",)) is None:
+        token = _CLAUSE_USING_ATOM.match(text, val_at)
+        return None if (token is None or token.end() > limit) else token.end()
+    return val_at
+
+
+def _clause_echo_walk_to(gaps, pos, target, allow_leading_clause=False):
+    """(matched, used_or) when text[pos:target] is a server-echo prefix right
+    before USING at *target*: empty, [OR|VIA|WITH] plugin, IMMEDIATE|FOR expr,
+    or a chain of plugin [USING|AS value] OR ... links. Bounded to *target* (O(target-pos))."""
+    if pos == target:
+        return True, False
+    if pos > target or pos >= gaps.size:
+        return False, False
+    text = gaps.text
+    used_or = False
+    if allow_leading_clause:
+        after_kw = gaps.word(pos, ("USING", "AS"))
+        if after_kw is not None and after_kw <= target:
+            next_pos = _clause_skip_using_value(gaps, gaps.skip(after_kw), target)
+            if next_pos is None:
+                return False, False
+            next_pos = gaps.skip(next_pos)
+            after_or = gaps.word(next_pos, ("OR",))
+            if after_or is None or after_or > target:
+                return False, False
+            used_or = True
+            pos = gaps.skip(after_or)
+        elif text.startswith("(", pos):
+            inner = gaps.skip(pos + 1)
+            next_pos = _clause_skip_using_value(gaps, inner, target)
+            if next_pos is None:
+                return False, False
+            after_val = gaps.skip(next_pos)
+            if not text.startswith(")", after_val):
+                return False, False
+            after_or = gaps.word(gaps.skip(after_val + 1), ("OR",))
+            if after_or is None or after_or > target:
+                return False, False
+            used_or = True
+            pos = gaps.skip(after_or)
+        elif text.startswith(")", pos):
+            next_pos = gaps.skip(pos + 1)
+            after_or = gaps.word(next_pos, ("OR",))
+            if after_or is None or after_or > target:
+                return False, False
+            used_or = True
+            pos = gaps.skip(after_or)
+        elif text[pos] in "'\"@" or text[pos:pos + 2] in ("\\'", '\\"'):
+            next_pos = _clause_skip_using_value(gaps, pos, target)
+            if next_pos is not None:
+                after_val = gaps.skip(next_pos)
+                if text.startswith(")", after_val):
+                    after_val = gaps.skip(after_val + 1)
+                after_or = gaps.word(after_val, ("OR",))
+                if after_or is not None and after_or <= target:
+                    used_or = True
+                    pos = gaps.skip(after_or)
+        if pos >= target or pos >= gaps.size:
+            return pos == target, used_or
+    after_imm = gaps.word(pos, ("IMMEDIATE", "FOR"))
+    if after_imm is not None and after_imm <= target:
+        pos = gaps.skip(after_imm)
+        if pos < target:
+            next_pos = _clause_skip_using_value(gaps, pos, target)
+            if next_pos is not None and next_pos > pos:
+                pos = gaps.skip(next_pos)
+                while pos < target and pos < gaps.size:
+                    if text.startswith("||", pos):
+                        pos = gaps.skip(pos + 2)
+                    elif text.startswith("+", pos):
+                        pos = gaps.skip(pos + 1)
+                    elif _clause_quote(gaps, pos) is None:
+                        break
+                    next_pos = _clause_skip_using_value(gaps, pos, target)
+                    if next_pos is None or next_pos <= pos:
+                        return False, False
+                    pos = gaps.skip(next_pos)
+                if pos == target:
+                    return True, "IMMEDIATE"
+        return False, False
+    after_lead = gaps.word(pos, ("OR", "VIA", "WITH"))
+    if after_lead is not None and after_lead <= target:
+        if text[pos:after_lead].upper() == "OR":
+            used_or = True
+        pos = gaps.skip(after_lead)
+    while pos < target and pos < gaps.size:
+        name_end = _clause_match_name(text, pos, limit=min(256, target - pos))
+        if name_end is None or name_end > target or name_end <= pos:
+            return False, False
+        pos = gaps.skip(name_end)
+        if pos == target:
+            return True, used_or
+        if pos > target or pos >= gaps.size:
+            return False, False
+        after_clause = gaps.word(pos, ("USING", "AS"))
+        if after_clause is not None and after_clause <= target:
+            next_pos = _clause_skip_using_value(gaps, gaps.skip(after_clause), target)
+            if next_pos is None or next_pos <= pos:
+                return False, False
+            pos = gaps.skip(next_pos)
+            if pos > target or pos >= gaps.size:
+                return False, False
+        after_or = gaps.word(pos, ("OR",))
+        if after_or is None or after_or > target:
+            return False, False
+        used_or = True
+        pos = gaps.skip(after_or)
+    return pos == target, used_or
+
+
+def _clause_echo_using_ok(gaps, kw_start, val_quote, comma=False):
+    """0 when USING at *kw_start* is not in a server syntax-error echo; 1 when
+    it is anchored inside an auth-chain or bare echo (English/TiDB near '...',
+    or any localized echo such as German bei '...' or Chinese 附近'...'), and
+    2 when it follows IMMEDIATE/FOR expr inside an echo (so comma-separated
+    EXECUTE IMMEDIATE / OPEN FOR parameter literals are also hidden). With
+    *comma* (the caller only acts on 2) the walk runs only when the window
+    holds IMMEDIATE or FOR, which 2 requires (3.7.1: N12)."""
+    text = gaps.text
+    win_start = max(0, kw_start - 300)
+    window = text[win_start:kw_start]
+    window_lower = window.lower()
+    if comma and "immediate" not in window_lower and "for" not in window_lower:
+        return 0
+    if _clause_echo_quote_opener(text, kw_start - 1):
+        return 1
+    if "near" in window_lower:
+        near_pat = _CLAUSE_NEAR_OPEN_ESC if gaps.has_backslash else _CLAUSE_NEAR_OPEN
+        last_near = None
+        for match in near_pat.finditer(window):
+            last_near = match
+        if last_near is not None:
+            pos = gaps.skip(win_start + last_near.end())
+            ok, used_or = _clause_echo_walk_to(gaps, pos, kw_start, allow_leading_clause=True)
+            if ok:
+                return 2 if used_or == "IMMEDIATE" else 1
+    has_error_hint = "1064" in window or "error" in window_lower
+    search_end = kw_start
+    checked = 0
+    while checked < 4:
+        q = text.rfind("'", win_start, search_end)
+        if q < 0:
+            break
+        search_end = q
+        if not _clause_echo_quote_opener(text, q):
+            continue
+        if q + 1 >= kw_start or text[q + 1].isspace():
+            continue
+        checked += 1
+        if text[q + 1] == "'" and gaps.separator_after(q + 1):
+            continue
+        ok, used_or = _clause_echo_walk_to(gaps, q + 1, kw_start, allow_leading_clause=True)
+        if ok and (used_or or val_quote == "'" or has_error_hint):
+            return 2 if used_or == "IMMEDIATE" else 1
+    return 0
+
+
+def _clause_echo_keyword_open(gaps, kw_start):
+    """True when VIA or WITH at *kw_start* directly opens a server syntax-error
+    echo (after near '...' / near "..." or after an opening single quote inside
+    an error message)."""
+    if kw_start <= 0:
+        return False
+    text = gaps.text
+    win_start = max(0, kw_start - 300)
+    window = text[win_start:kw_start]
+    window_lower = window.lower()
+    if _clause_echo_quote_opener(text, kw_start - 1) and ("1064" in window or "error" in window_lower):
+        return True
+    if "near" in window_lower:
+        near_pat = _CLAUSE_NEAR_OPEN_ESC if gaps.has_backslash else _CLAUSE_NEAR_OPEN
+        last_near = None
+        for match in near_pat.finditer(window):
+            last_near = match
+        if last_near is not None and gaps.skip(win_start + last_near.end()) == kw_start:
+            return True
+    return False
+
+
+def _clause_via_values(gaps, keyword, value_ends, visited_or, start=None, allow_or=None,
+                       words=("USING",), first_words=None, continue_or_words=None, keyword_start=None,
+                       adj_ends=None):
+    """All (quote, value_start) credentials in an authentication chain:
+    IDENTIFIED VIA|WITH plugin [USING|AS|BY ...] [OR plugin [USING|AS ...]]*,
+    or standalone VIA|WITH plugin USING ... (continuing across OR once a value
+    is accepted). Each OR position is walked at most once across the input so
+    chained clauses stay linear."""
+    text = gaps.text
+    kw_start = keyword.start() if keyword_start is None else keyword_start
+    if allow_or is None:
+        allow_or = keyword.group(0).upper() == "VIA"
+    start_at = gaps.skip(keyword.end() if start is None else start)
+    found = []
+    work = [(start_at, True, allow_or, words)]
+    while work:
+        link_at, is_first, can_or, cur_words = work.pop()
+        name_ends = _clause_match_name_ends(text, link_at)
+        if not name_ends:
+            continue
+        branch_words = first_words if (is_first and first_words is not None) else cur_words
+        for name_end in name_ends:
+            at = gaps.skip(name_end)
+            after_using = gaps.word(at, branch_words)
+            matched_value = False
+            branch_can_or = can_or
+            branch_next_words = cur_words
+            resumes = []
+            if after_using is not None:
+                val_at = gaps.skip(after_using)
+                after_pw = gaps.word(val_at, ("PASSWORD",))
+                has_paren = False
+                if after_pw is not None:
+                    val_at = gaps.skip(after_pw)
+                    if text.startswith("(", val_at):
+                        has_paren = True
+                        val_at = gaps.skip(val_at + 1)
+                opened = _clause_quote(gaps, val_at)
+                if opened is not None:
+                    quote, quote_at, val_start = opened
+                    if _is_phantom_after_keyword(gaps, kw_start, quote_at):
+                        continue
+                    found.append((quote, val_start))
+                    matched_value = True
+                    end = value_ends.get((val_start, quote))
+                    if end is None:
+                        end = value_ends[(val_start, quote)] = _clause_value_end(text, val_start, quote, value_ends)
+                    at = _clause_after_value(text, end, quote)
+                    adj_passed = []
+                    while at < gaps.size:
+                        adj_at = gaps.skip(at)
+                        if adj_at <= at or adj_at >= gaps.size or text[adj_at] not in "'\"\\":
+                            break
+                        if adj_ends is not None and adj_at in adj_ends:
+                            at = adj_ends[adj_at]
+                            break
+                        adj = _clause_quote(gaps, adj_at, allow_hex_bit=False)
+                        if adj is None or adj[1] != adj_at:
+                            break
+                        q2, _, val_start2 = adj
+                        found.append((q2, val_start2))
+                        end2 = value_ends.get((val_start2, q2))
+                        if end2 is None:
+                            end2 = value_ends[(val_start2, q2)] = _clause_value_end(text, val_start2, q2, value_ends)
+                        adj_passed.append(adj_at)
+                        at = _clause_after_value(text, end2, q2)
+                    if adj_ends is not None and adj_passed:
+                        for p in adj_passed:
+                            adj_ends[p] = at
+                    if has_paren:
+                        at = gaps.skip(at)
+                        if text.startswith(")", at):
+                            at += 1
+                    empty_at = _clause_empty_resume(quote, quote_at)
+                    if empty_at is not None:
+                        resumes.append(gaps.skip(empty_at))
+                else:
+                    # Non-quoted USING/AS value (for example @hash, PASSWORD(@pw),
+                    # or a [redacted] marker left by an earlier pass): step past it
+                    # so a following OR plugin USING|AS '...' is still seen.
+                    if text.startswith(REDACTED, val_at):
+                        at = val_at + len(REDACTED)
+                        if at < gaps.size and text[at] in "'\"":
+                            q_char = text[at]
+                            end = value_ends.get((at + 1, q_char))
+                            if end is None:
+                                end = value_ends[(at + 1, q_char)] = _clause_value_end(text, at + 1, q_char, value_ends)
+                            at = end + 1 if end < gaps.size else gaps.size
+                        at = gaps.skip(at)
+                        if text.startswith(")", at):
+                            at += 1
+                    elif has_paren:
+                        close = text.find(")", val_at, min(gaps.size, val_at + 256))
+                        if close < 0:
+                            continue
+                        at = close + 1
+                    elif gaps.word(val_at, ("OR",)) is None:
+                        token = _CLAUSE_USING_ATOM.match(text, val_at)
+                        if token is None:
+                            continue
+                        at = token.end()
+                    else:
+                        at = val_at
+                at = gaps.skip(at)
+            if not branch_can_or:
+                if matched_value and continue_or_words is not None:
+                    branch_can_or = True
+                    branch_next_words = continue_or_words
+                else:
+                    continue
+            for resume_at in [at] + resumes:
+                after_or = gaps.word(resume_at, ("OR",))
+                if after_or is None or after_or in visited_or:
+                    continue
+                visited_or.add(after_or)
+                work.append((gaps.skip(after_or), False, True, branch_next_words))
+    return found
+
+
+def _clause_skip_collate(gaps, at):
+    """Skip an optional ``COLLATE name`` clause after a literal."""
+    after = gaps.skip(at)
+    after_col = gaps.word(after, ("COLLATE",))
+    if after_col is None:
+        return at
+    name_end = _clause_match_name(gaps.text, gaps.skip(after_col))
+    return at if name_end is None else name_end
+
+
+def _clause_skip_parens(gaps, open_at, paren_cache, value_ends):
+    """Index directly after the ')' matching '(' at *open_at*, or None.
+    Respects comments and quotes and caches every visited interior position
+    with its next unmatched ')' so repeated or staggered parens stay O(N)."""
+    first = gaps.skip(open_at + 1)
+    if first >= gaps.size:
+        return None
+    if first in paren_cache:
+        return paren_cache[first]
+    text = gaps.text
+    levels = [[]]
+    pos = first
+    while pos < gaps.size and levels:
+        pos = gaps.skip(pos)
+        if pos >= gaps.size:
+            break
+        if pos in paren_cache:
+            nxt = paren_cache[pos]
+            if nxt is None:
+                break
+            popped = levels.pop()
+            for p in popped:
+                paren_cache[p] = nxt
+            pos = nxt
+            continue
+        ch = text[pos]
+        if ch == ";":
+            levels[-1].append(pos)
+            break
+        levels[-1].append(pos)
+        if ch == "(":
+            levels.append([])
+            pos += 1
+        elif ch == ")":
+            popped = levels.pop()
+            nxt = pos + 1
+            for p in popped:
+                paren_cache[p] = nxt
+            pos = nxt
+        elif ch == "`":
+            end = _clause_match_name(text, pos)
+            pos = gaps.size if end is None else end
+        elif ch in "'\"" or (ch == "\\" and pos + 1 < gaps.size and text[pos + 1] in "'\""):
+            opened = _clause_quote(gaps, pos)
+            if opened is not None:
+                quote, _, val_start = opened
+                end = value_ends.get((val_start, quote))
+                if end is None:
+                    end = value_ends[(val_start, quote)] = _clause_value_end(text, val_start, quote, value_ends)
+                pos = _clause_after_value(text, end, quote)
+            else:
+                pos += 1
+        else:
+            pos += 1
+    for level in levels:
+        for p in level:
+            paren_cache[p] = None
+    if levels and first not in paren_cache:
+        paren_cache[first] = None
+    return paren_cache.get(first)
+
+
+def _clause_execute_parens(gaps, kw_start, open_at, value_ends, visited_parens, found):
+    """Scan a parenthesized expression inside EXECUTE/OPEN ... USING, hiding
+    every quoted string and hex/bit literal inside and leaving user variables
+    intact. Every interior position is visited at most once across the pass."""
+    if open_at in visited_parens:
+        return None
+    visited_parens.add(open_at)
+    text = gaps.text
+    depth = 1
+    at = gaps.skip(open_at + 1)
+    while at < gaps.size and depth > 0:
+        if at in visited_parens:
+            return None
+        ch = text[at]
+        if ch == ")":
+            visited_parens.add(at)
+            depth -= 1
+            at += 1
+            if depth == 0:
+                return at
+            at = gaps.skip(at)
+            continue
+        if ch == "(":
+            visited_parens.add(at)
+            depth += 1
+            at = gaps.skip(at + 1)
+            continue
+        if ch == ";":
+            visited_parens.add(at)
+            return None
+        opened = _clause_quote(gaps, at, allow_hex_bit=True)
+        if opened is not None:
+            quote, quote_at, val_start = opened
+            if _is_phantom_after_keyword(gaps, kw_start, quote_at):
+                return None
+            visited_parens.add(at)
+            end = value_ends.get((val_start, quote))
+            if end is None:
+                end = value_ends[(val_start, quote)] = _clause_value_end(text, val_start, quote, value_ends)
+            found.append((val_start, end))
+            at = gaps.skip(_clause_after_value(text, end, quote))
+            continue
+        visited_parens.add(at)
+        hex_m = _CLAUSE_HEX_BIT.match(text, at)
+        if hex_m is not None:
+            found.append((hex_m.start(), hex_m.end()))
+            at = gaps.skip(hex_m.end())
+            continue
+        if ch == "@":
+            p = at + (2 if text.startswith("@@", at) else 1)
+            atom = _CLAUSE_USING_ATOM.match(text, p)
+            if atom is not None:
+                at = gaps.skip(atom.end())
+            else:
+                name_end = _clause_match_name(text, p)
+                at = gaps.skip(name_end if name_end is not None else p)
+            continue
+        if ch == "`":
+            name_end = _clause_match_name(text, at)
+            at = gaps.skip(name_end if name_end is not None else at + 1)
+            continue
+        atom = _CLAUSE_USING_ATOM.match(text, at)
+        if atom is not None:
+            at = gaps.skip(atom.end())
+            continue
+        at = gaps.skip(at + 1)
+    return at if depth == 0 else None
+
+
+def _clause_execute_param(gaps, kw_start, at, value_ends, visited_params, visited_parens, found, resumes=None):
+    """Consume one EXECUTE/OPEN ... USING parameter expression starting at *at*,
+    appending (start, end) spans for quoted strings and hex/bit literals while
+    keeping user variables (@pw), numbers and identifiers intact. Every
+    operand position is visited at most once across the pass. A doubled-quote
+    value also appends its empty-literal end to *resumes* (3.7.1: N9)."""
+    text = gaps.text
+    consumed = False
+    while at < gaps.size:
+        if at in visited_params:
+            return None
+        last_was_string = False
+        if text[at] in "+-~!":
+            visited_params.add(at)
+            at = gaps.skip(at + 1)
+            if at >= gaps.size or at in visited_params:
+                return None
+        opened = _clause_quote(gaps, at, allow_hex_bit=True)
+        if opened is not None:
+            quote, quote_at, val_start = opened
+            if _is_phantom_after_keyword(gaps, kw_start, quote_at):
+                return None
+            visited_params.add(at)
+            end = value_ends.get((val_start, quote))
+            if end is None:
+                end = value_ends[(val_start, quote)] = _clause_value_end(text, val_start, quote, value_ends)
+            found.append((val_start, end))
+            at = _clause_skip_collate(gaps, _clause_after_value(text, end, quote))
+            consumed = True
+            last_was_string = True
+            empty_at = _clause_empty_resume(quote, quote_at)
+            if empty_at is not None and resumes is not None:
+                resumes.append(empty_at)
+        else:
+            visited_params.add(at)
+            hex_m = _CLAUSE_HEX_BIT.match(text, at)
+            if hex_m is None and text[at] == "_":
+                cs = _CLAUSE_CHARSET.match(text, at)
+                if cs is not None:
+                    hex_m = _CLAUSE_HEX_BIT.match(text, gaps.skip(cs.end()))
+            if hex_m is not None:
+                found.append((hex_m.start(), hex_m.end()))
+                at = _clause_skip_collate(gaps, hex_m.end())
+                consumed = True
+            elif text.startswith(REDACTED, at):
+                at += len(REDACTED)
+                consumed = True
+            elif text[at] == "@":
+                p = at + (2 if text.startswith("@@", at) else 1)
+                atom = _CLAUSE_USING_ATOM.match(text, p)
+                if atom is not None:
+                    at = atom.end()
+                else:
+                    name_end = _clause_match_name(text, p)
+                    if name_end is None:
+                        break
+                    at = name_end
+                consumed = True
+            elif text[at] == "(":
+                at = _clause_execute_parens(gaps, kw_start, at, value_ends, visited_parens, found)
+                if at is None:
+                    return None
+                consumed = True
+            elif text[at] == "`":
+                name_end = _clause_match_name(text, at)
+                if name_end is None:
+                    break
+                at = name_end
+                consumed = True
+            else:
+                num = _CLAUSE_NUMBER.match(text, at)
+                if num is not None:
+                    at = num.end()
+                    consumed = True
+                else:
+                    atom = _CLAUSE_USING_ATOM.match(text, at)
+                    if atom is None:
+                        break
+                    at = atom.end()
+                    after_atom = gaps.skip(at)
+                    if text.startswith("(", after_atom):
+                        at = _clause_execute_parens(
+                            gaps, kw_start, after_atom, value_ends, visited_parens, found)
+                        if at is None:
+                            return None
+                    consumed = True
+        after = gaps.skip(at)
+        if after < gaps.size and text[after] in "+-*/|&^":
+            op_step = 2 if text[after:after + 2] in ("||", "&&") else 1
+            at = gaps.skip(after + op_step)
+            continue
+        if last_was_string and after > at and after < gaps.size and text[after] in "'\"\\":
+            adj = _clause_quote(gaps, after, allow_hex_bit=False)
+            if adj is not None and adj[1] == after:
+                at = after
+                continue
+        return at
+    return at if consumed else None
+
+
+def _clause_param_list_spans(gaps, kw_start, at, value_ends, visited_params, visited_parens):
+    """(start, end) spans for every literal parameter in a comma-separated
+    USING parameter list starting at *at*. Every visited parameter position is
+    memoized in pass-wide *visited_params* so overlapping walks stay O(N).
+    The empty-literal reading of a doubled quote is walked too, from a work
+    list (no recursion): an operator, an adjacent literal or a comma there
+    continues the list."""
+    text = gaps.text
+    found, resumes = [], []
+    starts = [gaps.skip(at)]
+    while starts or resumes:
+        if starts:
+            at = starts.pop()
+        else:
+            after = gaps.skip(resumes.pop())
+            if after >= gaps.size:
+                continue
+            if text[after] in "+-*/|&^":
+                at = gaps.skip(after + (2 if text[after:after + 2] in ("||", "&&") else 1))
+            elif text[after] in "'\"":
+                at = after
+            elif text[after] == ",":
+                at = gaps.skip(after + 1)
+            else:
+                continue
+        while at < gaps.size:
+            if at in visited_params:
+                break
+            next_at = _clause_execute_param(
+                gaps, kw_start, at, value_ends, visited_params, visited_parens, found, resumes)
+            if next_at is None or next_at <= at:
+                break
+            at = gaps.skip(next_at)
+            if at < gaps.size and text[at] == ",":
+                at = gaps.skip(at + 1)
+            else:
+                break
+    return found
+
+
+def _clause_skip_dynamic_expr(gaps, kw_start, expr_at, value_ends, paren_cache, expr_ends):
+    """Skip the SQL expression in ``EXECUTE IMMEDIATE expr USING ...`` or
+    ``OPEN cursor FOR expr USING ...``: quoted strings (including adjacent
+    strings and ``||`` / ``+`` concatenation), parenthesized expressions,
+    user/system variables, and identifiers or schema-qualified calls such as
+    ``sys.format_statement('SELECT ?')``. Path-compressed in *expr_ends* so
+    repeated or staggered keywords stay O(N) total."""
+    text = gaps.text
+    pos = gaps.skip(expr_at)
+    if pos >= gaps.size:
+        return None
+    passed = []
+    expect_atom = True
+    last_was_string = False
+    while pos < gaps.size:
+        if expect_atom and pos in expr_ends:
+            cached = expr_ends[pos]
+            if cached < 0:
+                for p in passed:
+                    expr_ends[p] = -1
+                return None
+            pos = cached
+            expect_atom = False
+            break
+        if not expect_atom:
+            if gaps.word(pos, ("USING",)) is not None:
+                break
+            if last_was_string and _clause_quote(gaps, pos) is not None:
+                expect_atom = True
+                continue
+            if text.startswith("||", pos):
+                pos = gaps.skip(pos + 2)
+                expect_atom = True
+                last_was_string = False
+                continue
+            if text[pos] == "+":
+                pos = gaps.skip(pos + 1)
+                expect_atom = True
+                last_was_string = False
+                continue
+            break
+        if gaps.word(pos, ("USING",)) is not None:
+            for p in passed:
+                expr_ends[p] = -1
+            return None
+        opened = _clause_quote(gaps, pos)
+        if opened is not None:
+            quote, quote_at, val_start = opened
+            if _is_phantom_after_keyword(gaps, kw_start, quote_at):
+                return None
+            end = value_ends.get((val_start, quote))
+            if end is None:
+                end = value_ends[(val_start, quote)] = _clause_value_end(text, val_start, quote, value_ends)
+            nxt = gaps.skip(_clause_skip_collate(gaps, _clause_after_value(text, end, quote)))
+            passed.append(pos)
+            pos = nxt
+            expect_atom = False
+            last_was_string = True
+            continue
+        ch = text[pos]
+        if ch == "(":
+            nxt = _clause_skip_parens(gaps, pos, paren_cache, value_ends)
+            if nxt is None:
+                passed.append(pos)
+                for p in passed:
+                    expr_ends[p] = -1
+                return None
+            passed.append(pos)
+            pos = gaps.skip(nxt)
+            expect_atom = False
+            last_was_string = False
+            continue
+        if ch == "@":
+            p = pos + (2 if text.startswith("@@", pos) else 1)
+            atom = _CLAUSE_USING_ATOM.match(text, p)
+            if atom is not None:
+                nxt = atom.end()
+            else:
+                name_end = _clause_match_name(text, p)
+                if name_end is None:
+                    passed.append(pos)
+                    for p0 in passed:
+                        expr_ends[p0] = -1
+                    return None
+                nxt = name_end
+            passed.append(pos)
+            pos = gaps.skip(nxt)
+            expect_atom = False
+            last_was_string = False
+            continue
+        if ch == "`":
+            name_end = _clause_match_name(text, pos)
+        else:
+            ident = _CLAUSE_IDENT_AT.match(text, pos)
+            name_end = None if ident is None else ident.end()
+        if name_end is None:
+            passed.append(pos)
+            for p in passed:
+                expr_ends[p] = -1
+            return None
+        after_name = gaps.skip(name_end)
+        if after_name < gaps.size and text[after_name] == ".":
+            part_at = gaps.skip(after_name + 1)
+            if part_at < gaps.size and text[part_at] == "`":
+                part_end = _clause_match_name(text, part_at)
+            else:
+                ident2 = _CLAUSE_IDENT_AT.match(text, part_at)
+                part_end = None if ident2 is None else ident2.end()
+            if part_end is None:
+                passed.append(pos)
+                for p in passed:
+                    expr_ends[p] = -1
+                return None
+            after_name = gaps.skip(part_end)
+        if after_name < gaps.size and text[after_name] == "(":
+            after_call = _clause_skip_parens(gaps, after_name, paren_cache, value_ends)
+            if after_call is None:
+                passed.append(pos)
+                for p in passed:
+                    expr_ends[p] = -1
+                return None
+            after_name = gaps.skip(after_call)
+        passed.append(pos)
+        pos = after_name
+        expect_atom = False
+        last_was_string = False
+    if expect_atom:
+        for p in passed:
+            expr_ends[p] = -1
+        return None
+    for p in passed:
+        expr_ends[p] = pos
+    return pos
+
+
+def _clause_execute_spans(gaps, keyword, value_ends, visited_params, visited_parens, paren_cache, expr_ends):
+    """(start, end) spans for every literal parameter (quoted strings and
+    hex/bit literals) after MariaDB ``EXECUTE stmt USING ...`` or
+    ``EXECUTE IMMEDIATE expr USING ...``. Rejects prose such as
+    ``EXECUTE the plan using 'x'``."""
+    text = gaps.text
+    at = gaps.skip(keyword.end())
+    if at >= gaps.size:
+        return ()
+    after_imm = gaps.word(at, ("IMMEDIATE",))
+    if after_imm is not None:
+        expr_end = _clause_skip_dynamic_expr(
+            gaps, keyword.start(), after_imm, value_ends, paren_cache, expr_ends)
+        if expr_end is None:
+            return ()
+        after_using = gaps.word(expr_end, ("USING",))
+    else:
+        if text[at] == "`":
+            name_end = _clause_match_name(text, at)
+        else:
+            ident = _CLAUSE_IDENT_AT.match(text, at)
+            name_end = None if ident is None else ident.end()
+        if name_end is None:
+            return ()
+        after_using = gaps.word(gaps.skip(name_end), ("USING",))
+    if after_using is None:
+        return ()
+    return _clause_param_list_spans(
+        gaps, keyword.start(), after_using, value_ends, visited_params, visited_parens)
+
+
+def _clause_open_spans(gaps, keyword, value_ends, visited_params, visited_parens, paren_cache, expr_ends):
+    """(start, end) spans for every literal parameter after MariaDB 12.3
+    ``OPEN cursor USING ...`` or ``OPEN cursor FOR expr USING ...``."""
+    text = gaps.text
+    at = gaps.skip(keyword.end())
+    if at >= gaps.size:
+        return ()
+    if text[at] == "`":
+        name_end = _clause_match_name(text, at)
+    else:
+        ident = _CLAUSE_IDENT_AT.match(text, at)
+        name_end = None if ident is None else ident.end()
+    if name_end is None:
+        return ()
+    after_name = gaps.skip(name_end)
+    after_using = gaps.word(after_name, ("USING",))
+    if after_using is None:
+        after_for = gaps.word(after_name, ("FOR",))
+        if after_for is None:
+            return ()
+        expr_end = _clause_skip_dynamic_expr(
+            gaps, keyword.start(), after_for, value_ends, paren_cache, expr_ends)
+        if expr_end is None:
+            return ()
+        after_using = gaps.word(expr_end, ("USING",))
+        if after_using is None:
+            return ()
+    return _clause_param_list_spans(
+        gaps, keyword.start(), after_using, value_ends, visited_params, visited_parens)
+
+
+def _clause_value_start(gaps, keyword, prose=False):
     """The quote and the index after it that open *keyword*'s value, or None."""
     text = gaps.text
     at = gaps.skip(keyword.end())
@@ -6323,14 +7542,34 @@ def _clause_value_start(gaps, keyword):
         if opened[1] == operator_end and _phantom_value(gaps, keyword.start(), opened[1]):
             return None
         return opened[0], opened[2]
-    if word == "IDENTIFIED":
-        after_with = gaps.word(at, ("WITH",))
-        if after_with is not None:
-            name = _CLAUSE_NAME_AT.match(text, gaps.skip(after_with))
-            if name is None:
+    if word == "USING":
+        after_password = gaps.word(at, ("PASSWORD",))
+        if after_password is not None:
+            at = gaps.skip(after_password)
+            if text.startswith("(", at):
+                at = gaps.skip(at + 1)
+            opened = _clause_quote(gaps, at)
+        else:
+            opened = _clause_quote(gaps, at)
+            if prose and opened is not None and not _clause_echo_using_ok(gaps, keyword.start(), opened[0]):
                 return None
-            at = gaps.skip(name.end())
-        after_by = gaps.word(at, ("BY", "AS"))
+        if opened is None or _is_phantom_after_keyword(gaps, keyword.start(), opened[1]):
+            return None
+        return opened[0], opened[2]
+    if word == "IDENTIFIED":
+        after_with = gaps.word(at, ("VIA", "WITH"))
+        if after_with is not None:
+            name_ends = _clause_match_name_ends(text, gaps.skip(after_with))
+            if not name_ends:
+                return None
+            after_by = None
+            for name_end in name_ends:
+                cand = gaps.word(gaps.skip(name_end), ("BY", "AS"))
+                if cand is not None:
+                    after_by = cand
+                    break
+        else:
+            after_by = gaps.word(at, ("BY", "AS"))
         if after_by is None:
             return None
         at = gaps.skip(after_by)
@@ -6340,92 +7579,287 @@ def _clause_value_start(gaps, keyword):
         if text.startswith("(", at):
             at = gaps.skip(at + 1)
     opened = _clause_quote(gaps, at)
-    if opened is None:
+    if opened is None or _is_phantom_after_keyword(gaps, keyword.start(), opened[1]):
         return None
-    quote_at = opened[1]
-    if _phantom_value(gaps, keyword.start(), quote_at):
-        # After white space or a comment the quote is usually a value (a
-        # server echo near 'IDENTIFIED BY 'x''); it ends the literal only when
-        # a comma, parenthesis, semicolon or the end follows it, as in
-        # CONCAT('ALTER USER u IDENTIFIED BY ', QUOTE(@pw)).
-        spaced = text[quote_at - 1:quote_at] in (" ", "\t", "\n", "\r", "/")
-        after = quote_at + 1
-        if not spaced or after >= gaps.size or text[after] in _CLAUSE_VALUE_SEPARATORS:
-            return None
     return opened[0], opened[2]
 
 
-def _clause_value_end(text, start, quote):
+def _clause_value_end(text, start, quote, memo=None):
     """Where a quoted value opened just before *start* ends: the later of its
     ends under the two backslash readings (fail closed), or the text's end. A
-    doubled-quote opener ends at the next doubled quote."""
+    doubled-quote opener ends at the next doubled quote (skipping quadrupled
+    quotes inside dynamic SQL); a backslash-escaped opener (\\' or \\") ends at
+    its matching escaped quote or an unescaped outer quote. *memo* (the pass's
+    value_ends) remembers, per reading and quote position, where a scan that
+    reaches that quote ends, so scans from many starts share one walk and the
+    pass stays linear (3.7.1: N10)."""
+    if memo is None:
+        memo = {}
+    if len(quote) == 2 and quote[0] == "\\":
+        return _clause_scan_end(text, start, quote, "escaped", memo)
     if len(quote) == 2:
-        found = text.find(quote, start)
-        return len(text) if found < 0 else found
-    ends = []
-    for escapes in (False, True):
-        at = start
-        while True:
-            found = text.find(quote, at)
-            if found < 0:
-                return len(text)
-            if escapes:
-                run = 0
-                while found - 1 - run >= start and text[found - 1 - run] == "\\":
-                    run += 1
-                if run % 2:
-                    at = found + 1
-                    continue
-            if text.startswith(quote, found + 1):
-                at = found + 2
-                continue
-            ends.append(found)
+        return _clause_scan_end(text, start, quote, "doubled", memo)
+    return max(_clause_scan_end(text, start, quote, "plain", memo),
+               _clause_scan_end(text, start, quote, "backslash", memo))
+
+
+def _clause_scan_end(text, start, quote, reading, memo):
+    """One reading of _clause_value_end. Every value opener sits right after a
+    quote character, so a backslash run before a later quote never reaches
+    back past *start*: the end found from a quote position is the same for
+    every scan that reaches it, and it is memoized under (reading, quote,
+    position) for every position this scan passed."""
+    size = len(text)
+    target = quote[1] if reading == "escaped" else quote
+    passed = []
+    at = start
+    while True:
+        found = text.find(target, at)
+        if found < 0:
+            result = size
             break
-    return max(ends)
+        key = (reading, quote, found)
+        known = memo.get(key)
+        if known is not None:
+            result = known
+            break
+        passed.append(key)
+        if reading == "doubled":
+            if text.startswith(quote, found + 2):
+                at = found + 4
+                continue
+            result = found
+            break
+        run = 0
+        if reading != "plain":
+            while found - 1 - run >= start and text[found - 1 - run] == "\\":
+                run += 1
+        if reading == "escaped":
+            if run == 0 or run % 2 == 0:
+                result = found
+                break
+            if run % 4 == 3:
+                at = found + 1
+                continue
+            if run == 1 and text.startswith(quote, found + 1):
+                at = found + 3
+                continue
+            result = found - 1
+            break
+        if run % 2:
+            at = found + 1
+            continue
+        if text.startswith(quote, found + 1):
+            at = found + 2
+            continue
+        result = found
+        break
+    for key in passed:
+        memo[key] = result
+    return result
 
 
-def _redact_clause_fallback(text):
+def _clause_adjacent_literals(gaps, after_at, value_ends, visited_adj, spans):
+    """Hide adjacent string literals separated by white space or comments
+    (text_literal TEXT_STRING_literal in MySQL sql_yacc.yy:15324 and MariaDB
+    sql_yacc.yy:15898). Memoized in *visited_adj* so repeated markers stay O(N).
+    Returns the index after the last consumed adjacent literal."""
+    text = gaps.text
+    size = gaps.size
+    pos = after_at
+    while pos < size:
+        nxt = gaps.skip(pos)
+        if nxt <= pos or nxt >= size or nxt in visited_adj:
+            break
+        if text[nxt] not in "'\"\\":
+            break
+        opened = _clause_quote(gaps, nxt, allow_hex_bit=False)
+        if opened is None or opened[1] != nxt:
+            break
+        visited_adj.add(nxt)
+        q2, _, val_start2 = opened
+        tail = value_ends.get((val_start2, q2))
+        if tail is None:
+            tail = value_ends[(val_start2, q2)] = _clause_value_end(text, val_start2, q2, value_ends)
+        if not (tail - val_start2 == len(REDACTED) and text.startswith(REDACTED, val_start2)):
+            spans.append((val_start2, tail))
+        pos = _clause_after_value(text, tail, q2)
+    return pos
+
+
+def _redact_clause_fallback(text, prose=False):
     """Last, lexer-independent pass (3.7.0: B11, B12, B13, B15): after a
     credential keyword and any whitespace or comments, hide the next quoted
-    value whatever the lexer state around it: glued to its keyword, inside a
-    commented-out clause, after an unmatched quote, or after VIA ... OR
-    plugin USING. Every keyword's value is found on the same text and the
-    hidden ranges are merged, so a value inside a comment that another
-    keyword's gap skips is hidden too. Linear: comment ends and quotes are
-    looked up, gaps are scanned once. A value already [redacted] stays."""
-    spans, size, value_ends = [], len(text), {}
-    keywords = sorted(list(_CLAUSE_KEYWORD.finditer(text)) + list(_clause_secret_variable().finditer(text)),
-                      key=lambda match: match.start())
-    gaps = _ClauseGaps(text) if keywords else None
+    value even when glued to its keyword, inside a commented-out clause, after
+    an unmatched quote, in VIA/WITH ... OR chains, or in EXECUTE/OPEN ... USING
+    parameter lists. When *prose* is True (upgrade-check report only), a quoted
+    value after a bare USING outside auth chains, EXECUTE/OPEN USING, USING
+    PASSWORD(...), and server syntax-error echoes stays intact. Every keyword's
+    value is found on the same text and the hidden ranges are merged. Linear:
+    gaps, quotes, value ends, OR links, dynamic expressions, parameter
+    positions and parenthesized scans are memoized pass-wide."""
+    spans, size, value_ends, visited_or, visited_chains = [], len(text), {}, set(), set()
+    visited_params, visited_parens, visited_adj, adj_ends = set(), set(), set(), {}
+    paren_cache, expr_ends, has_echo_comma_kw = {}, {}, None
+    has_backslash = "\\" in text
+    kw_pat = _CLAUSE_KEYWORD_ESC if has_backslash else _CLAUSE_KEYWORD
+    keywords = sorted(
+        list(kw_pat.finditer(text)) + list(_clause_secret_variable(has_backslash).finditer(text)),
+        key=lambda match: match.start())
+    has_redacted = REDACTED in text
+    if not keywords and not has_redacted:
+        return text
+    gaps = _ClauseGaps(text, has_backslash=has_backslash)
     for keyword in keywords:
-        opened = _clause_value_start(gaps, keyword)
-        if opened is None:
+        word = keyword.group(0).upper()
+        if word == "EXECUTE":
+            for start, end in _clause_execute_spans(
+                    gaps, keyword, value_ends, visited_params, visited_parens, paren_cache, expr_ends):
+                if end - start == len(REDACTED) and text.startswith(REDACTED, start):
+                    continue
+                spans.append((start, end))
             continue
-        quote, start = opened
-        # Keywords whose gaps lead to the same quote share one value: find
-        # its end once (a long run of quotes is walked once in total).
-        end = value_ends.get((start, quote))
-        if end is None:
-            end = value_ends[(start, quote)] = _clause_value_end(text, start, quote)
-        if end - start == len(REDACTED) and text.startswith(REDACTED, start):
+        if word == "OPEN":
+            for start, end in _clause_open_spans(
+                    gaps, keyword, value_ends, visited_params, visited_parens, paren_cache, expr_ends):
+                if end - start == len(REDACTED) and text.startswith(REDACTED, start):
+                    continue
+                spans.append((start, end))
             continue
-        spans.append((start, end))
-    # A hidden value whose closing quote is glued to more text (a letter,
-    # digit or underscore, not a separator) means an earlier pass merged a
-    # cut literal with what follows: hide that run to its quote too. This is
-    # checked at every marker, because the cut may have removed the keyword.
-    # Other letters (a localized server message: '[redacted]' followed by
-    # Chinese text) count only when a closing quote follows them.
-    at = text.find(REDACTED)
+        if word == "IDENTIFIED":
+            chain_at = gaps.word(gaps.skip(keyword.end()), ("VIA", "WITH"))
+            if chain_at is not None:
+                visited_chains.add(chain_at)
+                opened_list = _clause_via_values(
+                    gaps, keyword, value_ends, visited_or, start=chain_at, allow_or=True,
+                    words=("USING", "AS"), first_words=("USING", "AS", "BY"), adj_ends=adj_ends)
+            else:
+                opened = _clause_value_start(gaps, keyword, prose=prose)
+                opened_list = () if opened is None else (opened,)
+        elif word in ("VIA", "WITH"):
+            if keyword.end() in visited_chains:
+                continue
+            in_echo = _clause_echo_keyword_open(gaps, keyword.start())
+            opened_list = _clause_via_values(
+                gaps, keyword, value_ends, visited_or,
+                allow_or=(word == "VIA" or in_echo),
+                words=("USING", "AS") if in_echo else ("USING",),
+                continue_or_words=("USING", "AS"), adj_ends=adj_ends)
+        else:
+            opened = _clause_value_start(gaps, keyword, prose=prose)
+            opened_list = () if opened is None else (opened,)
+            if word == "USING" and opened_list:
+                quote, start = opened_list[0]
+                end = value_ends.get((start, quote))
+                if end is None:
+                    end = value_ends[(start, quote)] = _clause_value_end(text, start, quote, value_ends)
+                after_val = gaps.skip(_clause_after_value(text, end, quote))
+                if gaps.word(gaps.skip(keyword.end()), ("PASSWORD",)) is not None and text.startswith(")", after_val):
+                    after_val = gaps.skip(after_val + 1)
+                resume_points = [after_val]
+                empty_at = _clause_empty_resume(quote, start - 2)
+                if empty_at is not None:
+                    resume_points.append(gaps.skip(empty_at))
+                chained = []
+                for after_val in resume_points:
+                    after_or = gaps.word(after_val, ("OR",))
+                    if after_or is not None and after_or not in visited_or:
+                        visited_or.add(after_or)
+                        chained += _clause_via_values(
+                            gaps, keyword, value_ends, visited_or, start=after_or, allow_or=True,
+                            words=("USING", "AS"), adj_ends=adj_ends)
+                    elif after_val < size and text[after_val] == ",":
+                        param_at = gaps.skip(after_val + 1)
+                        if param_at not in visited_params:
+                            if has_echo_comma_kw is None:
+                                has_echo_comma_kw = bool(re.search(r"immediate|for", text, re.I))
+                            if has_echo_comma_kw and _clause_echo_using_ok(
+                                    gaps, keyword.start(), quote, comma=True) == 2:
+                                for e_start, e_end in _clause_param_list_spans(
+                                        gaps, keyword.start(), param_at, value_ends, visited_params, visited_parens):
+                                    if e_end - e_start == len(REDACTED) and text.startswith(REDACTED, e_start):
+                                        continue
+                                    spans.append((e_start, e_end))
+                opened_list = list(opened_list) + chained
+        for quote, start in opened_list:
+            # Keywords whose gaps lead to the same quote share one value: find
+            # its end once (a long run of quotes is walked once in total).
+            end = value_ends.get((start, quote))
+            if end is None:
+                end = value_ends[(start, quote)] = _clause_value_end(text, start, quote, value_ends)
+            if not (end - start == len(REDACTED) and text.startswith(REDACTED, start)):
+                spans.append((start, end))
+            if end < size:
+                _clause_adjacent_literals(
+                    gaps, _clause_after_value(text, end, quote), value_ends, visited_adj, spans)
+    # A hidden value whose closing quote is glued to more text means an earlier
+    # pass merged a cut literal with what follows, as when ''$pw'' reads as an
+    # empty literal and $pw'' (3.7.1: N9): hide that run to its quote too.
+    # Punctuation glued after '[redacted]' (such as ''$pw'' or '*HASH...') is
+    # hidden only when a matching quote follows on the same line, so custom
+    # delimiters ('[redacted]'$$\n) and closing backticks ('[redacted]'`;) keep
+    # following statements intact. Non-ASCII letters (a localized server
+    # message: '[redacted]' followed by Chinese text) also require a closing
+    # quote on the same line. Cursors advance monotonically (O(N) total).
+    next_nl = next_cr = -1
+    next_quote = {"'": -1, '"': -1}
+    at = text.find(REDACTED) if has_redacted else -1
     while at >= 0:
         close = at + len(REDACTED)
         after = close + 1
-        if after < size and text[close] in "'\"" and (text[after].isalnum() or text[after] == "_"):
-            # The run ends where a value opened by that quote would end
-            # (doubled quotes and both backslash readings, as for a value).
-            tail = _clause_value_end(text, after, text[close])
-            if tail < size or text[after].isascii():
-                spans.append((after, tail))
+        cont_at = after
+        if (after < size and text[close] in "'\"" and not text[after].isspace()
+                and text[after] not in "'\"\\" and text[after] not in _CLAUSE_VALUE_SEPARATORS):
+            q = text[close]
+            if text[after].isalnum() or text[after] == "_":
+                tail = _clause_value_end(text, after, q, value_ends)
+                if tail < size or text[after].isascii():
+                    spans.append((after, tail))
+                    cont_at = tail + 1
+                else:
+                    if next_nl < after:
+                        nl = text.find("\n", after)
+                        next_nl = size if nl < 0 else nl
+                    if next_cr < after:
+                        cr = text.find("\r", after)
+                        next_cr = size if cr < 0 else cr
+                    if next_quote[q] < after:
+                        qp = text.find(q, after)
+                        next_quote[q] = size if qp < 0 else qp
+                    if next_quote[q] < min(next_nl, next_cr):
+                        spans.append((after, tail))
+                        cont_at = tail + 1
+            else:
+                if next_nl < after:
+                    nl = text.find("\n", after)
+                    next_nl = size if nl < 0 else nl
+                if next_cr < after:
+                    cr = text.find("\r", after)
+                    next_cr = size if cr < 0 else cr
+                if next_quote[q] < after:
+                    qp = text.find(q, after)
+                    next_quote[q] = size if qp < 0 else qp
+                if next_quote[q] < min(next_nl, next_cr):
+                    tail = _clause_value_end(text, after, q, value_ends)
+                    spans.append((after, tail))
+                    cont_at = tail + 1
+        if close < size and text[close] in "'\"":
+            cont_at = _clause_adjacent_literals(gaps, cont_at, value_ends, visited_adj, spans)
+            cont = gaps.skip(cont_at)
+            if text.startswith(")", cont):
+                cont = gaps.skip(cont + 1)
+            after_or = gaps.word(cont, ("OR",))
+            if after_or is not None and after_or not in visited_or:
+                visited_or.add(after_or)
+                for quote, start in _clause_via_values(
+                        gaps, None, value_ends, visited_or, start=after_or, allow_or=True,
+                        words=("USING", "AS"), keyword_start=at):
+                    end = value_ends.get((start, quote))
+                    if end is None:
+                        end = value_ends[(start, quote)] = _clause_value_end(text, start, quote, value_ends)
+                    if end - start == len(REDACTED) and text.startswith(REDACTED, start):
+                        continue
+                    spans.append((start, end))
         at = text.find(REDACTED, close)
     if not spans:
         return text
@@ -6442,14 +7876,14 @@ def _redact_clause_fallback(text):
     return "".join(parts) + text[kept:]
 
 
-def redact_value(value, password=None):
+def redact_value(value, password=None, *, prose=False):
     """Redact every string inside a JSON-like value."""
     if isinstance(value, str):
-        return redact(value, password)
+        return redact(value, password, prose=prose)
     if isinstance(value, dict):
-        return {k: redact_value(v, password) for k, v in value.items() if str(k).lower() != "password"}
+        return {k: redact_value(v, password, prose=prose) for k, v in value.items() if str(k).lower() != "password"}
     if isinstance(value, (list, tuple)):
-        return [redact_value(v, password) for v in value]
+        return [redact_value(v, password, prose=prose) for v in value]
     return value
 
 

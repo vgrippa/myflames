@@ -25,7 +25,7 @@ DETAILS = ('statements', 'target', 'verified', 'policy', 'message', 'after')
 def _legacy_json(value):
     # This is the actual truncation writer, with the old release's lack of
     # inventory redaction simulated only while constructing the legacy row.
-    with mock.patch.object(dbops, 'redact', side_effect=lambda text, password=None: text):
+    with mock.patch.object(dbops, 'redact', side_effect=lambda text, password=None, **kwargs: text):
         return dbops._json(value, None)
 
 

@@ -140,6 +140,20 @@ class ToolLimit(LifecycleError):
 _ANSI = re.compile(r'(?:\x1b|\\u001[bB]|\\x1[bB])\[[0-9;?]*[ -/]*[@-~]')
 _ERROR_WORDS = re.compile(r'error|unsupported|not found|not exist|denied|cannot|can\'t|unknown|failed|refused',
                           re.I)
+# MariaDB client print_query() (client/mysql.cc:4762-4769) frames an echoed
+# failing statement on stderr with exact 14-dash separator lines followed by
+# put_error()/put_info() (client/mysql.cc:3399,5455-5467): ERROR <n>...:
+_ECHO_BORDER = '-' * 14
+_ECHO_MAX_LINES = 200
+_ECHO_MAX_BYTES = 64 * 1024
+_ECHO_TRUNCATED_LINE = '[failing statement echo truncated]'
+_SQL_ECHO_CLIENTS = frozenset(('mysql', 'mysql.exe', 'mariadb', 'mariadb.exe'))
+_ECHO_ERROR_LINE = re.compile(
+    r'^ERROR[ \t]+[0-9]{3,5}'
+    r'(?:[ \t]+\([0-9A-Za-z]{5}\)(?:[ \t]+at[ \t]+line[ \t]+[0-9]+'
+    r'(?:[ \t]+in[ \t]+file:[ \t]*\'[^\'\r\n]*\')?)?(?:[ \t]*:|$|[ \t])'
+    r'|(?:[ \t]+at[ \t]+line[ \t]+[0-9]+(?:[ \t]+in[ \t]+file:[ \t]*\'[^\'\r\n]*\')?)?[ \t]*:)'
+)
 
 
 _TRACEBACK_HEADER = re.compile(r'^Traceback \(most recent call last\):')
@@ -365,7 +379,7 @@ def _password_variants(password):
     }
 
 
-def _safe(value, passwords=()):
+def _safe(value, passwords=(), *, prose=False):
     # Replace the known passwords first, in every form a tool may echo (raw,
     # with ANSI codes removed, JSON, Python repr()/ascii() or option-file
     # escaped, SQL-quoted), longest first; generic patterns run afterwards so
@@ -390,21 +404,24 @@ def _safe(value, passwords=()):
     if isinstance(value, str):
         for variant in ordered:
             value = value.replace(variant, dbops.REDACTED)
-        return dbops.redact_value(value)
+        return dbops.redact_value(value, prose=prose)
     for variant in ordered:
-        value = dbops.redact_value(value, variant)
-    return dbops.redact_value(value)
+        value = dbops.redact_value(value, variant, prose=prose)
+    return dbops.redact_value(value, prose=prose)
 
 
-def _report_safe(value, passwords=(), field=''):
+def _report_safe(value, passwords=(), field='', *, prose=False):
     """Redact free text, preserving schema IDs, filenames and checksum bytes.
 
     Blind substring replacement over a manifest corrupts hashes when, for
     example, a password is a single hex character. Structured records never
     contain credentials in the first place; only free text needs scrubbing.
+    Set *prose* to True only for upgrade-check reports so check and problem
+    descriptions keep bare-USING prose (such as variable recommendations)
+    readable without relaxing SQL statement or job-output redaction.
     """
     if isinstance(value, dict):
-        return {key: _report_safe(item, passwords, key) for key, item in value.items()
+        return {key: _report_safe(item, passwords, key, prose=prose) for key, item in value.items()
                 if str(key).lower() not in ('password', 'source_password', 'master_password')}
     if isinstance(value, (list, tuple)):
         # These are raw server rows, including clone_status.ERROR_MESSAGE,
@@ -412,11 +429,13 @@ def _report_safe(value, passwords=(), field=''):
         # scalar status codes and manifest identifiers stay unchanged below.
         if field in ('status', 'progress'):
             return _safe(value, passwords)
-        return [_report_safe(item, passwords, field) for item in value]
+        return [_report_safe(item, passwords, field, prose=prose) for item in value]
     if isinstance(value, str) and field in ('text', 'error', 'message', 'reason', 'description',
                                            'warnings', 'limitations', 'partial_state', 'cancel_error',
                                            'commands', 'tool_options', 'statement', 'notes', 'manual_checks'):
-        return _safe(value, passwords)
+        return _safe(
+            value, passwords,
+            prose=prose and field in ('description', 'text', 'manual_checks', 'limitations', 'notes'))
     return value
 
 
@@ -1156,10 +1175,33 @@ class LifecycleJob(object):
         self.audit_statements = []
         #: ToolGroups that records this job's tool process groups (LifecycleJobs sets it).
         self.groups = None
+        self._echo_buf = None
+        self._echo_stderr = None
 
     def _clean(self, text):
         # Tools such as mysqlsh color their output even without a terminal.
         return terminal_text(_safe(_ANSI.sub('', str(text)), self.passwords))[:8192]
+
+    def _record_event(self, text, stream):
+        match = re.search(r'(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*%', text)
+        if match and 0 <= float(match.group(1)) <= 100:
+            self.progress = float(match.group(1))
+        self.events.append({'at': now(), 'stream': stream, 'text': text})
+        self.emitted += 1
+
+    def _emit_echo_block(self, lines, stream):
+        redacted = _safe('\n'.join(lines), self.passwords)
+        for line in redacted.split('\n'):
+            self._record_event(terminal_text(line)[:8192], stream)
+
+    def _flush_echo(self, stream=None):
+        if stream is not None and stream != 'stderr':
+            return
+        with self.lock:
+            buf = self._echo_buf
+            self._echo_buf = None
+            if buf and buf['lines']:
+                self._emit_echo_block(buf['lines'], 'stderr')
 
     def emit(self, text, stream='status'):
         # Control data must be consumed before any password replacement. Even
@@ -1174,13 +1216,46 @@ class LifecycleJob(object):
             if self.cancelled.is_set():
                 self._kill_query()
             return
-        text = self._clean(text)
+        use_echo = stream == 'stderr' and (self._echo_stderr is None or self._echo_stderr)
+        if use_echo:
+            cleaned = _ANSI.sub('', raw)
+            line_bytes = len(cleaned.encode('utf-8', 'replace'))
+            with self.lock:
+                buf = self._echo_buf
+                if buf is not None:
+                    if buf['saw_border'] and _ECHO_ERROR_LINE.match(cleaned):
+                        self._echo_buf = None
+                        if buf['lines']:
+                            self._emit_echo_block(buf['lines'], 'stderr')
+                        self._record_event(self._clean(raw), 'stderr')
+                        return
+                    if buf['truncated']:
+                        buf['saw_border'] = (cleaned == _ECHO_BORDER)
+                        return
+                    if (len(buf['lines']) >= _ECHO_MAX_LINES
+                            or buf['bytes'] + 1 + line_bytes > _ECHO_MAX_BYTES):
+                        self._emit_echo_block(buf['lines'], 'stderr')
+                        self._record_event(_ECHO_TRUNCATED_LINE, 'stderr')
+                        buf['lines'] = []
+                        buf['bytes'] = 0
+                        buf['truncated'] = True
+                        buf['saw_border'] = (cleaned == _ECHO_BORDER)
+                        return
+                    buf['lines'].append(cleaned)
+                    buf['bytes'] += 1 + line_bytes
+                    buf['saw_border'] = (cleaned == _ECHO_BORDER)
+                    return
+                if cleaned == _ECHO_BORDER:
+                    self._echo_buf = {
+                        'lines': [cleaned],
+                        'bytes': line_bytes,
+                        'truncated': False,
+                        'saw_border': False,
+                    }
+                    return
+        text = self._clean(raw)
         with self.lock:
-            match = re.search(r'(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*%', text)
-            if match and 0 <= float(match.group(1)) <= 100:
-                self.progress = float(match.group(1))
-            self.events.append({'at': now(), 'stream': stream, 'text': text})
-            self.emitted += 1
+            self._record_event(text, stream)
 
     def step(self, text):
         """Name the step the job is on: its phase, and a line in the log."""
@@ -1259,6 +1334,7 @@ class LifecycleJob(object):
                 'connection' if code in (1045, 2002, 2003, 2005, 2006, 2013, 2026) else
                 'input' if isinstance(exc, (ValueError, TypeError, OSError)) else 'operation')
         finally:
+            self._flush_echo()
             if self.audit is not None:
                 if not self.audit.finished:
                     self.audit.outcome(_safe(self.audit_statements, self.passwords), 'declined',
@@ -1359,7 +1435,7 @@ class LifecycleJob(object):
         return self.snapshot()
 
     def process_tool(self, argv, env, input_data=None, input_file=None, output_file=None, timeout=None,
-                     login_guard=None):
+                     login_guard=None, echo_stderr=None):
         """Stream both pipes without deadlock; bound captured text to 16 MiB.
 
         SQL dump stdout goes directly to its binary file, never a log. SQL and
@@ -1369,6 +1445,7 @@ class LifecycleJob(object):
         with self.lock:
             self._run_marker_seen = False
         marker_seen = False
+        resolved_echo = [False]
         def spawn():
             from .connector import checked_program, checked_shell_program, bundled_client_dir, _same_dir
             bundle = bundled_client_dir()
@@ -1384,6 +1461,12 @@ class LifecycleJob(object):
                     is_shell = True
                     binary = checked_shell_program(argv[0])
                     child_env = dict(env, OPENSSL_CONF=os.devnull, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
+            resolved_echo[0] = (
+                bool(echo_stderr) if echo_stderr is not None else (
+                    os.path.basename(argv[0]).lower() in _SQL_ECHO_CLIENTS
+                    or os.path.basename(binary).lower() in _SQL_ECHO_CLIENTS
+                )
+            )
             command = [binary] + list(argv[1:])
             _check_profile_policy(self)
             guard = login_guard or self.connection.get('_login_guard')
@@ -1417,10 +1500,13 @@ class LifecycleJob(object):
             raise LifecycleError('Could not record the tool process for a safe shutdown, so it was stopped right '
                                  'after it started. Partial files or server changes may remain; check the target '
                                  'before retrying.')
+        with self.lock:
+            self._echo_stderr = resolved_echo[0]
         captured = {'stdout': bytearray(), 'stderr': bytearray()}
         overflow = threading.Event()
         def drain(pipe, stream):
             pending, omitted = bytearray(), False
+            echo_block = (stream == 'stderr' and resolved_echo[0])
             try:
                 while True:
                     data = pipe.read1(4096)
@@ -1449,7 +1535,11 @@ class LifecycleJob(object):
                 elif pending:
                     self.emit(strip_ansi(pending.decode('utf-8', 'replace')), stream)
             finally:
-                pipe.close()
+                try:
+                    if echo_block:
+                        self._flush_echo(stream)
+                finally:
+                    pipe.close()
         readers = []
         for stream in ('stdout', 'stderr'):
             pipe = getattr(proc, stream)
@@ -1508,6 +1598,7 @@ class LifecycleJob(object):
             with self.lock:
                 marker_seen = self._run_marker_seen
                 self.process, self.connection_id = None, None
+                self._echo_stderr = None
             if groups is not None:
                 groups.settle(proc.pid)
             if output_file is not None:
@@ -1544,6 +1635,11 @@ def _invoke(job, tool, connection, args, script=None, **kwargs):
                 bundle and _same_dir(os.path.dirname(os.path.realpath(tool['path'])), bundle)))
         if connection.get('_login_guard') is not None:
             kwargs['login_guard'] = connection['_login_guard']
+        if 'echo_stderr' not in kwargs:
+            kwargs['echo_stderr'] = (
+                tool.get('name') in ('mysql', 'mariadb')
+                or os.path.basename(argv[0]).lower() in _SQL_ECHO_CLIENTS
+            )
         return job.process_tool(argv + args, env, input_data=script, **kwargs)
 
 
@@ -1818,7 +1914,7 @@ def upgrade_check(conn, target_version, connection=None, tools=None, config_path
             'routine, view and trigger bodies, row data, old temporal storage, foreign keys, removed functions, '
             'and variables or keywords outside the short lists in myflames/lifecycle.py.',
             'Global sql_mode: ' + server['variables'].get('sql_mode', '(not read)')])
-    return _report_safe(report, ((connection or {}).get('password'),))
+    return _report_safe(report, ((connection or {}).get('password'),), prose=True)
 
 
 def _absolute(path):

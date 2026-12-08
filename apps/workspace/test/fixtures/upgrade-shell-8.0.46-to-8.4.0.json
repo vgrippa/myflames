@@ -4,7 +4,7 @@
   "engine": "mysql",
   "version": "8.0.46",
   "identity": {
-   "server_uuid": "donor",
+   "server_uuid": "9cddbfbc-9158-56d8-a2c5-b3eaa8d0d642",
    "server_id": "1",
    "hostname": "donor",
    "port": "3306",
@@ -646,6 +646,12 @@
  "tool": {
   "available": true,
   "deprecated": false,
+  "realpath": "/Users/dba/maintenance/bin/mysqlsh",
+  "installation": null,
+  "origin": "path",
+  "origin_label": "On PATH",
+  "reason": null,
+  "warning": null,
   "path": "/Users/dba/maintenance/bin/mysqlsh",
   "version": "mysqlsh Ver 9.6.0",
   "version_tuple": [
