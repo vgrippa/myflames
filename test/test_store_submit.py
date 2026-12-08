@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -9,9 +10,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -42,6 +46,24 @@ MANIFEST = (
     'Publisher="CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E" Version="{version}" />'
     "</Package>"
 )
+
+
+MASTER_SHA = "e" * 40
+
+
+def wack_report_xml(overall="PASS", fail_names=(), doctype=False):
+    """A wack-report.xml shaped like appcert.exe output."""
+    tests = ['<TEST INDEX="1" NAME="Clean reversible install"><RESULT><![CDATA[PASS]]></RESULT></TEST>']
+    for index, name in enumerate(fail_names, start=2):
+        tests.append('<TEST INDEX="%d" NAME="%s"><RESULT><![CDATA[FAIL]]></RESULT></TEST>' % (index, name))
+    overall_attr = "" if overall is None else ' OVERALL_RESULT="%s"' % overall
+    head = '<?xml version="1.0" encoding="utf-8"?>'
+    if doctype:
+        head += '<!DOCTYPE REPORT [<!ENTITY x "PASS">]>'
+    return (
+        head + "<REPORT%s VERSION=\"10.0\"><REQUIREMENTS><REQUIREMENT NUMBER=\"1\">%s</REQUIREMENT>"
+        "</REQUIREMENTS></REPORT>" % (overall_attr, "".join(tests))
+    )
 
 
 def _b64_content(text):
@@ -123,6 +145,11 @@ class FakeGitHub:
         appx_version=None,
         appx_name="ViniciusGrippa.myflames",
         bad_checksum=False,
+        compare_status="ahead",
+        merge_base=None,
+        wack_xml=None,
+        wack_artifact=True,
+        wack_report=True,
     ):
         self.version = version
         self.commit = commit
@@ -138,6 +165,12 @@ class FakeGitHub:
             name=appx_name,
         )
         self.bad_checksum = bad_checksum
+        self.compare_status = compare_status
+        self.merge_base = commit if merge_base is None else merge_base
+        self.wack_xml = wack_report_xml() if wack_xml is None else wack_xml
+        self.wack_artifact = wack_artifact
+        self.wack_report = wack_report
+        self.downloads = []
         self.calls = []
 
     def __call__(self, args):
@@ -165,6 +198,12 @@ class FakeGitHub:
             if endpoint == "repos/vgrippa/myflames/contents/apps/desktop/package.json?ref=%s" % self.commit:
                 content = _b64_content(json.dumps({"version": self.pkg_json_version}))
                 return subprocess.CompletedProcess(["gh", *args], 0, stdout=json.dumps(content), stderr="")
+            if endpoint == "repos/vgrippa/myflames/git/ref/heads/master":
+                body = {"ref": "refs/heads/master", "object": {"type": "commit", "sha": MASTER_SHA}}
+                return subprocess.CompletedProcess(["gh", *args], 0, stdout=json.dumps(body), stderr="")
+            if endpoint == "repos/vgrippa/myflames/compare/%s...%s" % (self.commit, MASTER_SHA):
+                body = {"status": self.compare_status, "merge_base_commit": {"sha": self.merge_base}}
+                return subprocess.CompletedProcess(["gh", *args], 0, stdout=json.dumps(body), stderr="")
             if endpoint.startswith("repos/vgrippa/myflames/actions/workflows/windows-desktop.yml/runs?"):
                 runs = [
                     {
@@ -198,6 +237,19 @@ class FakeGitHub:
 
         if args[:2] == ["run", "download"]:
             folder = args[args.index("-D") + 1]
+            artifact = args[args.index("-n") + 1]
+            self.downloads.append((args[2], artifact))
+            if artifact == submit.WACK_ARTIFACT:
+                if not self.wack_artifact:
+                    return subprocess.CompletedProcess(
+                        ["gh", *args], 1, stdout="", stderr="no artifact matches any of the names or patterns provided"
+                    )
+                if self.wack_report:
+                    with open(os.path.join(folder, "wack-report.xml"), "w", encoding="utf-8") as handle:
+                        handle.write(self.wack_xml)
+                return subprocess.CompletedProcess(["gh", *args], 0, stdout="", stderr="")
+            if artifact != submit.ARTIFACT:
+                raise AssertionError("unexpected artifact %r" % artifact)
             fname = "myflames-%s-windows-x64-store.appx" % self.version
             pkg_path = os.path.join(folder, fname)
             with open(pkg_path, "wb") as handle:
@@ -226,8 +278,14 @@ class FakeStoreTransport:
         token_response=None,
         blob_error=None,
         redirect_on=None,
+        last_published_en_us=True,
+        overrides=None,
     ):
         self.pending_id = pending_id
+        self.last_published_en_us = last_published_en_us
+        # {(method, path): [HttpResponse | Exception | callable(store)]}, consumed in order.
+        self.overrides = {key: list(items) for key, items in (overrides or {}).items()}
+        self.deleted_own = 0
         self.last_published_version = last_published_version
         self.file_upload_url = file_upload_url
         self.include_en_us = include_en_us
@@ -275,6 +333,14 @@ class FakeStoreTransport:
         if host == submit.STORE_API_HOST:
             path = parts.path
             base = "/v1.0/my/applications/%s" % submit.STORE_APP_ID
+            queue = self.overrides.get((method, path))
+            if queue:
+                item = queue.pop(0)
+                if callable(item) and not isinstance(item, submit.HttpResponse):
+                    item = item(self)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
             if method == "GET" and path == base:
                 payload = {
                     "id": submit.STORE_APP_ID,
@@ -291,12 +357,18 @@ class FakeStoreTransport:
                 return submit.HttpResponse(200, {"Content-Type": "application/json"}, json.dumps(payload).encode("utf-8"))
 
             if method == "GET" and path == base + "/submissions/100":
-                payload = _base_submission(sub_id="100", pkg_version=self.last_published_version)
+                payload = _base_submission(
+                    sub_id="100", pkg_version=self.last_published_version, include_en_us=self.last_published_en_us
+                )
                 return submit.HttpResponse(200, {"Content-Type": "application/json"}, json.dumps(payload).encode("utf-8"))
 
             if method == "DELETE" and self.pending_id and path == base + "/submissions/%s" % self.pending_id:
                 self.deleted_pending = True
                 return submit.HttpResponse(200, {}, b"")
+
+            if method == "DELETE" and path == base + "/submissions/200":
+                self.deleted_own += 1
+                return submit.HttpResponse(204, {}, b"")
 
             if method == "POST" and path == base + "/submissions":
                 payload = _base_submission(
@@ -1061,7 +1133,8 @@ class StatusCommandTest(StoreSubmitTestBase):
         self.assertIn("255", stdout)
         self.assertIn("Certification", stdout)
         self.assertIn("PackageValidationWarning", stdout)
-        self.assertIn("https://partner.microsoft.com/reports/255", stdout)
+        self.assertNotIn("https://partner.microsoft.com/reports/255", stdout)
+        self.assertIn("certification report available in Partner Center (2026-12-08T15:00:00Z)", stdout)
         status_file = os.path.join(self.out_dir, "store-status.json")
         data = json.loads(Path(status_file).read_text(encoding="utf-8"))
         self.assertEqual(data["submission_kind"], "pending")
@@ -1091,6 +1164,485 @@ class StatusCommandTest(StoreSubmitTestBase):
         self.assertEqual(code, 1)
         self.assertIn("already exists", stderr)
         self.assertEqual(store.requests, [])
+
+
+API_BASE_PATH = "/v1.0/my/applications/%s" % submit.STORE_APP_ID
+CREATE_KEY = ("POST", API_BASE_PATH + "/submissions")
+COMMIT_KEY = ("POST", API_BASE_PATH + "/submissions/200/commit")
+PUT_KEY = ("PUT", API_BASE_PATH + "/submissions/200")
+DELETE_OWN_KEY = ("DELETE", API_BASE_PATH + "/submissions/200")
+SUBMIT_ARGS = ["submit", "--commit", COMMIT, "--version", VERSION]
+
+
+def _api_calls(store):
+    return [
+        (r["method"], urllib.parse.urlsplit(r["url"]).path)
+        for r in store.requests
+        if urllib.parse.urlsplit(r["url"]).hostname == submit.STORE_API_HOST
+    ]
+
+
+def _json_response(status, payload):
+    return submit.HttpResponse(status, {"Content-Type": "application/json"}, json.dumps(payload).encode("utf-8"))
+
+
+class RequestSafetyTest(StoreSubmitTestBase):
+    """Create and commit are never retried; a run cleans up only the submission it created."""
+
+    def _record(self):
+        return json.loads(Path(self.out_dir, "store-submission-%s.json" % VERSION).read_text(encoding="utf-8"))
+
+    def test_create_answer_lost_after_the_store_created_it(self):
+        def created_then_lost(store):
+            store.pending_id = "200"
+            return submit.TransportError("connection reset by peer")
+
+        store = FakeStoreTransport(overrides={CREATE_KEY: [created_then_lost]})
+        code, _, stderr, sleeps = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        self.assertIn("created submission 200 but lost the answer; check Partner Center", stderr)
+        self.assertEqual(_api_calls(store).count(CREATE_KEY), 1)
+        self.assertEqual(store.deleted_own, 0)
+        self.assertIsNone(store.put_submission_body)
+        self.assertEqual(sleeps, [])
+        record = self._record()
+        self.assertEqual((record["submission_id"], record["failed_step"]), ("200", "create"))
+
+    def test_create_503_with_nothing_created_is_not_retried(self):
+        store = FakeStoreTransport(overrides={CREATE_KEY: [_json_response(503, {"code": "ServiceUnavailable"})]})
+        code, _, stderr, sleeps = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        self.assertIn("nothing was created", stderr)
+        self.assertEqual(_api_calls(store).count(CREATE_KEY), 1)
+        self.assertEqual(sleeps, [])
+        # The reconcile GET of the application follows the single POST.
+        self.assertEqual(_api_calls(store)[-1], ("GET", API_BASE_PATH))
+
+    def test_commit_answer_lost_but_commit_started_continues_polling(self):
+        store = FakeStoreTransport(overrides={COMMIT_KEY: [submit.TransportError("read timed out")]})
+        code, stdout, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(_api_calls(store).count(COMMIT_KEY), 1)
+        self.assertIn("commit answer lost", stdout)
+        self.assertIn("in certification", stdout)
+        self.assertEqual(store.deleted_own, 0)
+
+    def test_commit_503_with_status_pending_commit_is_refused_and_cleaned_up(self):
+        store = FakeStoreTransport(
+            overrides={COMMIT_KEY: [_json_response(503, {"code": "ServiceUnavailable"})]},
+            status_sequence=[{"status": "PendingCommit", "statusDetails": {}}],
+        )
+        code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        self.assertEqual(_api_calls(store).count(COMMIT_KEY), 1)
+        self.assertIn("PendingCommit", stderr)
+        self.assertIn("cleanup: deleted submission 200", stderr)
+        self.assertEqual(store.deleted_own, 1)
+        record = self._record()
+        self.assertEqual((record["failed_step"], record["cleanup"]), ("commit", "deleted"))
+
+    def test_replace_pending_delete_404_counts_as_deleted(self):
+        store = FakeStoreTransport(
+            pending_id="199",
+            overrides={("DELETE", API_BASE_PATH + "/submissions/199"): [_json_response(404, {"code": "NotFound"})]},
+        )
+        code, _, stderr, _ = self.run_cli(
+            SUBMIT_ARGS + ["--out", self.out_dir, "--replace-pending"], gh=FakeGitHub(), transport=store
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(_api_calls(store).count(CREATE_KEY), 1)
+
+    def test_put_failure_deletes_only_the_run_submission_and_writes_partial_record(self):
+        store = FakeStoreTransport(
+            pending_id="199",
+            overrides={PUT_KEY: [_json_response(400, {"code": "InvalidParameterValue", "message": "bad"})]},
+        )
+        code, _, stderr, _ = self.run_cli(
+            SUBMIT_ARGS + ["--out", self.out_dir, "--replace-pending"], gh=FakeGitHub(), transport=store
+        )
+        self.assertEqual(code, 1)
+        deletes = [path for method, path in _api_calls(store) if method == "DELETE"]
+        # The pending one (replace) and then only the run's own submission.
+        self.assertEqual(deletes, [API_BASE_PATH + "/submissions/199", API_BASE_PATH + "/submissions/200"])
+        self.assertIn("cleanup: deleted submission 200 that this run created", stderr)
+        self.assertIn("InvalidParameterValue", stderr)
+        self.assertFalse(any("blob.core.windows.net" in r["url"] for r in store.requests))
+        record = self._record()
+        self.assertEqual(record["submission_id"], "200")
+        self.assertEqual(record["failed_step"], "put")
+        self.assertEqual(record["cleanup"], "deleted")
+        self.assertEqual(record["status"], "PendingCommit")
+
+    def test_put_block_failure_deletes_the_run_submission(self):
+        store = FakeStoreTransport(blob_error=submit.HttpResponse(403, {}, b"AuthenticationFailed"))
+        code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        self.assertEqual(store.deleted_own, 1)
+        self.assertNotIn(COMMIT_KEY, _api_calls(store))
+        self.assertIn("cleanup: deleted submission 200", stderr)
+        record = self._record()
+        self.assertEqual((record["failed_step"], record["cleanup"]), ("upload", "deleted"))
+
+    def test_cleanup_failure_is_said_in_one_line(self):
+        store = FakeStoreTransport(
+            overrides={
+                PUT_KEY: [_json_response(400, {"code": "InvalidParameterValue"})],
+                DELETE_OWN_KEY: [_json_response(500, {"code": "InternalError"})] * 4,
+            }
+        )
+        code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        cleanup_lines = [line for line in stderr.splitlines() if line.startswith("cleanup")]
+        self.assertEqual(len(cleanup_lines), 1)
+        self.assertIn("cleanup failed", cleanup_lines[0])
+        self.assertEqual(self._record()["cleanup"], "failed")
+
+    def test_listing_checked_before_deleting_a_pending_submission(self):
+        store = FakeStoreTransport(pending_id="199", last_published_en_us=False)
+        code, _, stderr, _ = self.run_cli(
+            SUBMIT_ARGS + ["--out", self.out_dir, "--replace-pending"], gh=FakeGitHub(), transport=store
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("en-us", stderr)
+        self.assertFalse(any(method == "DELETE" for method, _ in _api_calls(store)))
+        self.assertNotIn(CREATE_KEY, _api_calls(store))
+
+    def test_unexpected_exception_prints_type_only(self):
+        store = FakeStoreTransport()
+
+        def leaky(method, url, headers, body, timeout):
+            if method == "GET" and urllib.parse.urlsplit(url).path == API_BASE_PATH:
+                raise ValueError("broken header Bearer %s" % ACCESS_TOKEN)
+            return store(method, url, headers, body, timeout)
+
+        code, stdout, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=leaky)
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.strip().splitlines(), ["refused: unexpected error (ValueError)"])
+        self.assertNotIn("Traceback", stdout + stderr)
+        self.assertNotIn(ACCESS_TOKEN, stdout + stderr + _collect_all_out_text(self.out_dir))
+
+    def test_content_type_on_api_requests_and_put_block(self):
+        store = FakeStoreTransport()
+        code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 0, stderr)
+        api = [r for r in store.requests if urllib.parse.urlsplit(r["url"]).hostname == submit.STORE_API_HOST]
+        self.assertTrue(api)
+        for req in api:
+            with self.subTest(method=req["method"], url=req["url"]):
+                self.assertEqual(req["headers"].get("Content-Type"), "application/json")
+                if req["method"] in ("POST", "PUT"):
+                    self.assertEqual(req["headers"]["Content-Length"], str(len(req["body"])))
+        empty_posts = [r for r in api if r["method"] == "POST"]
+        self.assertEqual([r["headers"]["Content-Length"] for r in empty_posts], ["0", "0"])
+        blocks = [r for r in store.requests if "comp=block&" in r["url"]]
+        self.assertTrue(blocks)
+        for req in blocks:
+            self.assertEqual(req["headers"].get("Content-Type"), "application/octet-stream")
+
+    def test_status_canceled_and_failed_exit_1(self):
+        for status in ("Canceled", "PreProcessingFailed", "CertificationFailed"):
+            with self.subTest(status=status):
+                out_dir = os.path.join(self.parent, "st_" + status)
+                store = FakeStoreTransport(status_sequence=[{"status": status, "statusDetails": {}}])
+                code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", out_dir], gh=FakeGitHub(), transport=store)
+                self.assertEqual(code, 1)
+                self.assertIn(status, stderr)
+
+
+class _FakeResponse:
+    status = 200
+    headers = {}
+
+    def __init__(self, body):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TransportAndHelpersTest(unittest.TestCase):
+    def test_incomplete_read_is_a_transport_error_and_get_is_retried(self):
+        transport = submit.UrllibTransport()
+        outcomes = [http.client.IncompleteRead(b"par", 10), _FakeResponse(b'{"ok": true}')]
+
+        class FlakyOpener:
+            def open(self, req, timeout=None):
+                item = outcomes.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        transport._opener = FlakyOpener()
+        sleeps = []
+        client = submit.HttpClient(transport, submit.Redactor(), sleep=sleeps.append)
+        resp = client.request("GET", "https://manage.devcenter.microsoft.com/v1.0/my/applications/x", host_kind="api")
+        self.assertEqual((resp.status, resp.body), (200, b'{"ok": true}'))
+        self.assertEqual(sleeps, [1.0])
+
+        for exc in (http.client.BadStatusLine("x"), http.client.LineTooLong("header line")):
+            transport._opener = type("O", (), {"open": lambda self, req, timeout=None, e=exc: (_ for _ in ()).throw(e)})()
+            with self.assertRaises(submit.TransportError):
+                transport("GET", "https://manage.devcenter.microsoft.com/v1.0/my/applications/x", {}, None, 5)
+
+    def test_redirects_refused_through_the_real_opener(self):
+        transport = submit.UrllibTransport()
+        opener = transport._opener
+        redirect_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+        self.assertEqual([type(h) for h in redirect_handlers], [submit._NoRedirectHandler])
+        self.assertFalse(any(type(h) is urllib.request.HTTPHandler for h in opener.handlers))
+        req = urllib.request.Request("https://manage.devcenter.microsoft.com/v1.0/my/applications/x")
+        for code in (301, 302, 303, 307, 308):
+            fp = io.BytesIO(b"")
+            with self.subTest(code=code), self.assertRaises(submit.Refused):
+                # The opener's own error dispatch, as urllib runs it for a 3xx answer.
+                opener.error("https", req, fp, code, "Found", {"Location": "https://evil.example.com/"})
+
+    def test_append_query_keeps_the_sas_url_bytes(self):
+        for url in (
+            SAS_URL,
+            "HTTPS://Productingestionbin1.blob.core.windows.net/ingestion/x?sv=1&sig=a%2Bb+c%3d",
+            "https://a.blob.core.windows.net/c/b?sig=a%2bb&",
+        ):
+            with self.subTest(url=url):
+                expected = url + ("" if url.endswith("&") else "&") + "comp=block"
+                self.assertEqual(submit.append_query(url, "comp=block"), expected)
+        self.assertEqual(submit.append_query("https://a.blob.core.windows.net/c/b", "comp=x"),
+                         "https://a.blob.core.windows.net/c/b?comp=x")
+
+    def test_redactor_covers_raw_decoded_and_plus_as_space_sig(self):
+        url = "https://a.blob.core.windows.net/c/b?sv=1&sig=abc%2Bdef+ghi%2F&se=2"
+        redactor = submit.Redactor()
+        redactor.add_sas_url(url)
+        for form in ("abc%2Bdef+ghi%2F", "abc+def+ghi/", "abc+def ghi/"):
+            with self.subTest(form=form):
+                self.assertEqual(redactor.scrub("echo [%s]" % form), "echo [[REDACTED]]")
+
+    def test_api_requests_to_another_host_refused(self):
+        calls = []
+        client = submit.HttpClient(lambda *a: calls.append(a) or submit.HttpResponse(200, {}, b""), submit.Redactor())
+        for url in ("https://evil.example.com/v1.0/my/applications/x", "https://manage.devcenter.microsoft.com.evil.com/x"):
+            with self.subTest(url=url), self.assertRaises(submit.Refused):
+                client.request("GET", url, host_kind="api", headers={"Authorization": "Bearer t"})
+        self.assertEqual(calls, [])
+
+    def test_default_gh_runner_drops_store_variables(self):
+        captured = {}
+
+        def fake_run(command, **options):
+            captured.update(options)
+            return subprocess.CompletedProcess(command, 0, stdout="{}", stderr="")
+
+        environment = {
+            submit.ENV_CLIENT_SECRET: CLIENT_SECRET,
+            submit.ENV_CLIENT_ID: CLIENT_ID,
+            submit.ENV_TENANT_ID: TENANT_ID,
+            "MYFLAMES_STORE_ANYTHING": "x",
+            "GH_TOKEN": "ghs_example",
+            "GH_HOST": "github.com",
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/home/runner",
+        }
+        with mock.patch.dict(os.environ, environment), mock.patch.object(submit.subprocess, "run", fake_run):
+            submit.default_gh_runner(["api", "repos/vgrippa/myflames"])
+        env = captured["env"]
+        self.assertFalse([key for key in env if key.upper().startswith("MYFLAMES_STORE_")])
+        for key in ("GH_TOKEN", "GH_HOST", "PATH", "HOME"):
+            self.assertEqual(env[key], environment[key])
+
+    def test_version_comparison_is_numeric(self):
+        submit.check_version_higher_than_published({"applicationPackages": [{"version": "3.9.0.0"}]}, "3.10.0")
+        with self.assertRaises(submit.Refused):
+            submit.check_version_higher_than_published({"applicationPackages": [{"version": "3.10.0.0"}]}, "3.9.0")
+
+    def test_release_notes_limit_is_1500(self):
+        self.assertEqual(submit.MAX_RELEASE_NOTES_CHARS, 1500)
+        md = "\n".join("- Bullet %03d %s" % (i, "word " * 12) for i in range(80))
+        out = submit.format_release_notes(md, VERSION)
+        self.assertLessEqual(len(out), 1500)
+        self.assertGreater(len(out), 1300)
+
+    def test_pathological_markdown_converts_within_one_second(self):
+        # A child process: the old patterns would hang here instead of failing.
+        child = (
+            "import importlib.util, sys, time\n"
+            "spec = importlib.util.spec_from_file_location('store_submit', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "cases = ['See [docs](' + 'x' * 200, '# a' + ' ' * 5000 + 'b', '#' + ' ' * 5000 + 'x #',\n"
+            "         '## ' + ' ' * 5000 + '#' * 3 + ' ' * 5000 + 'y']\n"
+            "start = time.monotonic()\n"
+            "for case in cases:\n"
+            "    m.format_release_notes(case, '3.7.1')\n"
+            "print(time.monotonic() - start)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", child, str(ROOT / "scripts" / "store_submit.py")],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLess(float(proc.stdout.strip()), 1.0)
+        self.assertEqual(submit.format_release_notes("## Title ##\n", VERSION).splitlines()[0], "Title")
+
+
+class TokenAndRedactionTest(StoreSubmitTestBase):
+    def _token(self, value):
+        return _json_response(200, {"access_token": value})
+
+    def test_empty_bearer_token_refused(self):
+        store = FakeStoreTransport(token_response=self._token(""))
+        code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        self.assertIn("access_token", stderr)
+        self.assertEqual(_api_calls(store), [])
+
+    def test_token_with_a_line_break_refused_without_its_text(self):
+        store = FakeStoreTransport(token_response=self._token("abcTOKENPART\nSECONDPART"))
+        code, stdout, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        lines = stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("refused:"))
+        for part in ("abcTOKENPART", "SECONDPART"):
+            self.assertNotIn(part, stdout + stderr + _collect_all_out_text(self.out_dir))
+        self.assertEqual(_api_calls(store), [])
+
+    def test_case_variants_of_client_and_tenant_id_redacted(self):
+        client_id = "ABCDEF12-3456-7890-ABCD-EF1234567890"
+        tenant_id = "AAAABBBB-1111-2222-3333-CCCCDDDDEEEE"
+        env = dict(_valid_env(), **{submit.ENV_CLIENT_ID: client_id, submit.ENV_TENANT_ID: tenant_id})
+        token_err = _json_response(401, {
+            "error": "invalid_client",
+            "error_description": "client %s tenant %s" % (client_id.lower(), tenant_id.lower()),
+        })
+        store = FakeStoreTransport(token_response=token_err)
+        code, stdout, stderr, _ = self.run_cli(
+            SUBMIT_ARGS + ["--out", self.out_dir], env=env, gh=FakeGitHub(), transport=store
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("invalid_client", stderr)
+        all_output = stdout + stderr + _collect_all_out_text(self.out_dir)
+        for value in (client_id, tenant_id):
+            for form in (value, value.lower(), value.upper()):
+                self.assertNotIn(form, all_output)
+
+
+class StatusSecretsTest(StoreSubmitTestBase):
+    def test_report_url_and_injected_secrets_never_shown(self):
+        leak = "secret %s token %s client %s tenant %s" % (CLIENT_SECRET, ACCESS_TOKEN, CLIENT_ID.upper(), TENANT_ID)
+        report_url = "https://partner.microsoft.com/reports/255?sv=1&sig=REPORTSIG%2Bvalue"
+        store = FakeStoreTransport(
+            status_sequence=[{
+                "status": "Certification",
+                "statusDetails": {
+                    "errors": [{"code": "E1", "details": leak}],
+                    "warnings": [{"code": "W1", "details": leak}],
+                    "certificationReports": [{"date": "2026-12-08T15:00:00Z", "reportUrl": report_url}],
+                },
+            }],
+        )
+        code, stdout, stderr, _ = self.run_cli(["status", "--out", self.out_dir], transport=store)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("certification report available in Partner Center", stdout)
+        self.assertIn("2026-12-08T15:00:00Z", stdout)
+        all_output = stdout + stderr + _collect_all_out_text(self.out_dir)
+        for sensitive in ("REPORTSIG", "partner.microsoft.com/reports", CLIENT_SECRET, ACCESS_TOKEN,
+                          CLIENT_ID, CLIENT_ID.upper(), TENANT_ID):
+            self.assertNotIn(sensitive, all_output)
+        data = json.loads(Path(self.out_dir, "store-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["status_details"]["certification_reports"],
+            [{"date": "2026-12-08T15:00:00Z", "note": "certification report available in Partner Center"}],
+        )
+
+    def test_error_body_echoing_secrets_never_shown(self):
+        leak = "secret %s token %s client %s" % (CLIENT_SECRET, ACCESS_TOKEN, CLIENT_ID)
+        store = FakeStoreTransport(
+            overrides={("GET", API_BASE_PATH + "/submissions/100/status"): [
+                _json_response(403, {"code": "Forbidden", "message": leak})
+            ]}
+        )
+        code, stdout, stderr, _ = self.run_cli(["status", "--out", self.out_dir], transport=store)
+        self.assertEqual(code, 1)
+        self.assertIn("Forbidden", stderr)
+        for sensitive in (CLIENT_SECRET, ACCESS_TOKEN, CLIENT_ID):
+            self.assertNotIn(sensitive, stdout + stderr + _collect_all_out_text(self.out_dir))
+
+
+class WackGateTest(StoreSubmitTestBase):
+    def _dry_run(self, gh, out_dir=None):
+        out_dir = out_dir or self.out_dir
+        store = FakeStoreTransport()
+        code, stdout, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", out_dir, "--dry-run"], env={}, gh=gh, transport=store)
+        self.assertEqual(store.requests, [])
+        return code, stdout, stderr
+
+    def test_pass_and_warning_accepted_and_recorded(self):
+        for overall, fails in (("PASS", ()), ("WARNING", ("Optional test",))):
+            with self.subTest(overall=overall):
+                out_dir = os.path.join(self.parent, overall)
+                gh = FakeGitHub(wack_xml=wack_report_xml(overall, fails))
+                code, _, stderr = self._dry_run(gh, out_dir)
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(gh.downloads, [("42", submit.WACK_ARTIFACT), ("42", submit.ARTIFACT)])
+                plan = json.loads(Path(out_dir, "plan.json").read_text(encoding="utf-8"))
+                self.assertEqual(plan["wack"], {"overall_result": overall, "failed_tests": list(fails)})
+
+        store = FakeStoreTransport()
+        out_dir = os.path.join(self.parent, "submit")
+        code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 0, stderr)
+        record = json.loads(Path(out_dir, "store-submission-%s.json" % VERSION).read_text(encoding="utf-8"))
+        self.assertEqual(record["wack"], {"overall_result": "PASS", "failed_tests": []})
+
+    def test_bad_or_missing_reports_refused(self):
+        cases = {
+            "fail": (FakeGitHub(wack_xml=wack_report_xml("FAIL", ("Crash test",))), "Crash test"),
+            "missing artifact": (FakeGitHub(wack_artifact=False), "run store-wack again for run 42"),
+            "missing report": (FakeGitHub(wack_report=False), "run store-wack again for run 42"),
+            "lower case pass": (FakeGitHub(wack_xml=wack_report_xml("pass")), "expected PASS or WARNING"),
+            "passed": (FakeGitHub(wack_xml=wack_report_xml("PASSED")), "expected PASS or WARNING"),
+            "padded": (FakeGitHub(wack_xml=wack_report_xml(" PASS")), "expected PASS or WARNING"),
+            "empty": (FakeGitHub(wack_xml=wack_report_xml("")), "expected PASS or WARNING"),
+            "no attribute": (FakeGitHub(wack_xml=wack_report_xml(None)), "expected PASS or WARNING"),
+            "doctype": (FakeGitHub(wack_xml=wack_report_xml("PASS", doctype=True)), "DOCTYPE"),
+            "not xml": (FakeGitHub(wack_xml="PASS"), "run store-wack again for run 42"),
+        }
+        for label, (gh, expected) in cases.items():
+            with self.subTest(label):
+                out_dir = os.path.join(self.parent, label.replace(" ", "_"))
+                code, _, stderr = self._dry_run(gh, out_dir)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr)
+                self.assertNotIn(("42", submit.ARTIFACT), gh.downloads)
+                self.assertFalse(os.path.exists(out_dir))
+
+
+class MasterAncestryTest(StoreSubmitTestBase):
+    def test_commit_not_on_master_refused_before_any_download(self):
+        for status, base in (("diverged", OTHER_COMMIT), ("behind", MASTER_SHA), ("behind", COMMIT), ("ahead", OTHER_COMMIT)):
+            with self.subTest(status=status, base=base):
+                out_dir = os.path.join(self.parent, "%s_%s" % (status, base[:1]))
+                gh = FakeGitHub(compare_status=status, merge_base=base)
+                store = FakeStoreTransport()
+                code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", out_dir], gh=gh, transport=store)
+                self.assertEqual(code, 1)
+                self.assertIn("not on master", stderr)
+                self.assertEqual(store.requests, [])
+                self.assertEqual(gh.downloads, [])
+                self.assertFalse(any("actions/workflows" in " ".join(call) for call in gh.calls))
+
+    def test_ahead_and_identical_proceed(self):
+        for status in ("ahead", "identical"):
+            with self.subTest(status=status):
+                out_dir = os.path.join(self.parent, status)
+                gh = FakeGitHub(compare_status=status)
+                code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", out_dir], gh=gh, transport=FakeStoreTransport())
+                self.assertEqual(code, 0, stderr)
 
 
 if __name__ == "__main__":

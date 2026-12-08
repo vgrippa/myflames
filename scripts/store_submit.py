@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import email.utils
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -34,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 
 
@@ -53,6 +55,13 @@ fetch_store_package = _load_fetch_store_package()
 REPOSITORY = fetch_store_package.REPOSITORY
 WORKFLOW_FILE = fetch_store_package.WORKFLOW_FILE
 ARTIFACT = fetch_store_package.ARTIFACT
+
+# Artifact the store-wack job of windows-desktop.yml uploads (report at its root).
+WACK_ARTIFACT = "windows-store-wack-report"
+WACK_REPORT_FILE = "wack-report.xml"
+WACK_ACCEPTED_RESULTS = ("PASS", "WARNING")
+MAX_WACK_REPORT_BYTES = 32 * 1024 * 1024
+CERTIFICATION_REPORT_NOTE = "certification report available in Partner Center"
 
 # Store ID from Partner Center for myflames.
 STORE_APP_ID = "9NS0NZGL63LF"
@@ -97,6 +106,15 @@ ACCEPTED_SUBMISSION_STATUSES = frozenset((
     "Publishing",
     "Published",
 ))
+# Statuses that show a commit request reached the Store (CommitStarted or later).
+COMMIT_REACHED_STATUSES = ACCEPTED_SUBMISSION_STATUSES | frozenset((
+    STATUS_COMMIT_STARTED,
+    "CommitFailed",
+    "PreProcessingFailed",
+    "CertificationFailed",
+    "ReleaseFailed",
+    "PublishFailed",
+))
 
 # Source: https://learn.microsoft.com/en-us/rest/api/storageservices/put-block
 # Source: https://learn.microsoft.com/en-us/rest/api/storageservices/put-block-list
@@ -123,6 +141,8 @@ _GUID_RE = re.compile(
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 _BLOB_HOST_RE = re.compile(r"[a-z0-9][a-z0-9.-]*\.blob\.core\.windows\.net")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ACCESS_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]+")
+_HEADING_RE = re.compile(r"#{1,6}(?=\s)")
 
 
 class Refused(Exception):
@@ -135,6 +155,10 @@ class Refused(Exception):
 
 class TransportError(Exception):
     """Connection-level error from the HTTP transport seam."""
+
+
+class RequestLost(Refused):
+    """A non-idempotent request got no usable answer (transport error or 5xx)."""
 
 
 @dataclass(frozen=True)
@@ -167,6 +191,14 @@ class Redactor:
             if variant:
                 self._secrets.add(variant)
 
+    def add_identifier(self, value):
+        """Add an identifier (client ID, tenant ID) in its given, lower and upper case."""
+        if not value:
+            return
+        text = str(value)
+        for variant in (text, text.lower(), text.upper()):
+            self.add(variant)
+
     def add_sas_url(self, url):
         if not isinstance(url, str) or not url:
             return
@@ -176,8 +208,11 @@ class Redactor:
             self.add(parts.query)
             for item in parts.query.split("&"):
                 key, sep, raw_val = item.partition("=")
-                if sep and key.lower() == "sig" and raw_val:
+                if sep and urllib.parse.unquote(key).lower() == "sig" and raw_val:
+                    # Raw, percent-decoded and "+"-as-space forms of the signature.
                     self.add(raw_val)
+                    self.add(urllib.parse.unquote(raw_val))
+                    self.add(urllib.parse.unquote_plus(raw_val))
             for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
                 if key.lower() == "sig" and value:
                     self.add(value)
@@ -234,10 +269,14 @@ def validate_upload_url(url):
 
 
 def append_query(url, extra_query):
-    """Append query parameters without re-encoding existing SAS parameters."""
-    parts = urllib.parse.urlsplit(url)
-    query = "%s&%s" % (parts.query, extra_query) if parts.query else extra_query
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+    """Append query parameters keeping the given URL (and its SAS query) byte for byte."""
+    base = url.split("#", 1)[0]
+    _, sep, query = base.partition("?")
+    if not sep:
+        return base + "?" + extra_query
+    if not query or query.endswith("&"):
+        return base + extra_query
+    return base + "&" + extra_query
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -295,6 +334,9 @@ class UrllibTransport:
             return HttpResponse(status=err.code, headers=resp_headers, body=err_body)
         except (urllib.error.URLError, TimeoutError, OSError) as err:
             raise TransportError(str(err)) from err
+        except http.client.HTTPException as err:
+            # IncompleteRead, BadStatusLine, LineTooLong: the connection broke mid-answer.
+            raise TransportError("%s: %s" % (type(err).__name__, err)) from err
 
 
 def _retry_delay(attempt, headers):
@@ -319,8 +361,12 @@ class HttpClient:
         self._timeout = timeout
         self._max_retries = max_retries
 
-    def request(self, method, url, *, host_kind, headers=None, body=None):
-        """Send one request with host/header enforcement and bounded retries."""
+    def request(self, method, url, *, host_kind, headers=None, body=None, retry=True):
+        """Send one request with host/header enforcement and bounded retries.
+
+        retry=False is for non-idempotent requests (create, commit): one attempt
+        only; a transport error raises RequestLost and a 5xx is returned as is.
+        """
         if not isinstance(url, str) or not url or _CONTROL_RE.search(url) or any(ch.isspace() for ch in url):
             raise Refused("malformed request URL")
         parts = urllib.parse.urlsplit(url)
@@ -352,13 +398,18 @@ class HttpClient:
             raise Refused("Authorization header is allowed only for %s" % STORE_API_HOST)
 
         last_error = None
-        for attempt in range(self._max_retries + 1):
+        attempts = self._max_retries + 1 if retry else 1
+        for attempt in range(attempts):
             try:
                 response = self._transport(method, url, req_headers, body, self._timeout)
             except Refused:
                 raise
             except (TransportError, urllib.error.URLError, TimeoutError, OSError) as err:
                 last_error = self._redactor.scrub(str(err))
+                if not retry:
+                    raise RequestLost(
+                        "%s %s got no answer: %s" % (method, host, sanitize_line(last_error))
+                    ) from None
                 if attempt < self._max_retries:
                     self._sleep(_retry_delay(attempt, None))
                     continue
@@ -371,7 +422,7 @@ class HttpClient:
                 raise Refused("HTTP redirect (%d) refused" % response.status)
 
             if response.status == 429 or 500 <= response.status < 600:
-                if attempt < self._max_retries:
+                if retry and attempt < self._max_retries:
                     self._sleep(_retry_delay(attempt, response.headers))
                     continue
             return response
@@ -379,9 +430,20 @@ class HttpClient:
         raise Refused("%s %s failed: %s" % (method, host, sanitize_line(last_error or "unknown error")))
 
 
+def _gh_environment():
+    """os.environ without any MYFLAMES_STORE_* variable (gh never needs Store secrets)."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("MYFLAMES_STORE_")
+    }
+
+
 def default_gh_runner(args):
     """Run gh with args and return CompletedProcess without raising on non-zero exit."""
-    return subprocess.run(["gh", *args], check=False, capture_output=True, text=True)
+    return subprocess.run(
+        ["gh", *args], check=False, capture_output=True, text=True, env=_gh_environment()
+    )
 
 
 def _is_gh_not_found(proc):
@@ -468,6 +530,13 @@ def verify_github_release(gh_runner, commit, version):
     if resolved != commit:
         raise Refused("tag %s resolves to %s, expected %s" % (tag, resolved, commit))
 
+    # A run with head_branch "master" can come from a tag named master: require the
+    # commit to be an ancestor of (or equal to) refs/heads/master itself.
+    try:
+        fetch_store_package.check_on_master(lambda endpoint: _gh_api_json(gh_runner, endpoint), commit)
+    except fetch_store_package.Refused as err:
+        raise Refused(str(err)) from None
+
     pkg_text = _gh_file_text(gh_runner, "apps/desktop/package.json", commit)
     try:
         pkg_json = json.loads(pkg_text)
@@ -487,8 +556,67 @@ def verify_github_release(gh_runner, commit, version):
     }
 
 
+def _parse_wack_report(path, again):
+    """Parse wack-report.xml and return (OVERALL_RESULT, names of FAIL tests)."""
+    if os.path.getsize(path) > MAX_WACK_REPORT_BYTES:
+        raise Refused("%s is larger than %d bytes; %s" % (WACK_REPORT_FILE, MAX_WACK_REPORT_BYTES, again))
+    with open(path, "rb") as handle:
+        data = handle.read()
+    # Refuse DTDs and entity declarations in any byte encoding (UTF-16 included).
+    probe = data.replace(b"\x00", b"").lower()
+    if b"<!doctype" in probe or b"<!entity" in probe:
+        raise Refused("%s declares a DOCTYPE or entities; refused" % WACK_REPORT_FILE)
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as err:
+        raise Refused("%s is not readable XML (%s); %s" % (WACK_REPORT_FILE, err, again)) from None
+    if root.tag != "REPORT":
+        raise Refused("%s has root element %r, expected REPORT; %s" % (WACK_REPORT_FILE, sanitize_line(root.tag)[:80], again))
+    overall = root.get("OVERALL_RESULT")
+    failed = []
+    for test in root.iter("TEST"):
+        result_node = test.find("RESULT")
+        if result_node is not None:
+            result = "".join(result_node.itertext())
+        else:
+            result = test.get("RESULT") or ""
+        if result.strip() == "FAIL":
+            failed.append(sanitize_line(test.get("NAME") or test.get("INDEX") or "unnamed test")[:200])
+    return overall, failed
+
+
+def check_wack_report(gh_runner, run_id, wack_dir):
+    """Download the run's WACK report artifact and refuse unless OVERALL_RESULT is PASS or WARNING."""
+    again = "run store-wack again for run %d" % run_id
+    os.makedirs(wack_dir, exist_ok=False)
+    try:
+        proc = gh_runner(["run", "download", str(run_id), "-R", REPOSITORY, "-n", WACK_ARTIFACT, "-D", wack_dir])
+    except OSError as err:
+        raise Refused("cannot run gh: %s" % (err.strerror or err)) from None
+    if proc.returncode != 0:
+        reason = sanitize_line((proc.stderr or proc.stdout or "").strip())[:300]
+        raise Refused(
+            "artifact %s of run %d could not be downloaded (%s); %s"
+            % (WACK_ARTIFACT, run_id, reason or "exit %d" % proc.returncode, again)
+        )
+    path = os.path.join(wack_dir, WACK_REPORT_FILE)
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise Refused("artifact %s of run %d has no %s; %s" % (WACK_ARTIFACT, run_id, WACK_REPORT_FILE, again))
+    overall, failed = _parse_wack_report(path, again)
+    if overall not in WACK_ACCEPTED_RESULTS:
+        shown = sanitize_line(overall)[:40] if overall is not None else "missing"
+        raise Refused(
+            "WACK OVERALL_RESULT of run %d is %s, expected PASS or WARNING%s"
+            % (run_id, shown, ("; failed tests: %s" % ", ".join(failed)) if failed else "")
+        )
+    return {"run_id": run_id, "overall_result": overall, "failed_tests": failed}
+
+
 def fetch_and_check_package(gh_runner, commit, version, out_dir):
-    """Reuse fetch_store_package to select, download and verify the Store package."""
+    """Reuse fetch_store_package to select, download and verify the Store package.
+
+    The WACK report of the same run must say PASS or WARNING first.
+    """
     runs_endpoint = (
         "repos/%s/actions/workflows/%s/runs?head_sha=%s&event=push&branch=master&per_page=100"
         % (REPOSITORY, WORKFLOW_FILE, commit)
@@ -508,8 +636,10 @@ def fetch_and_check_package(gh_runner, commit, version, out_dir):
 
     os.makedirs(out_dir, exist_ok=False)
     pkg_dir = os.path.join(out_dir, "package")
-    os.makedirs(pkg_dir, exist_ok=False)
+    wack_dir = os.path.join(out_dir, "wack")
     try:
+        wack = check_wack_report(gh_runner, run_id, wack_dir)
+        os.makedirs(pkg_dir, exist_ok=False)
         try:
             proc = gh_runner(["run", "download", str(run_id), "-R", REPOSITORY, "-n", ARTIFACT, "-D", pkg_dir])
         except OSError as err:
@@ -523,18 +653,19 @@ def fetch_and_check_package(gh_runner, commit, version, out_dir):
             raise Refused(str(err)) from None
     except Exception:
         shutil.rmtree(pkg_dir, ignore_errors=True)
+        shutil.rmtree(wack_dir, ignore_errors=True)
         try:
             os.rmdir(out_dir)
         except OSError:
             pass
         raise
-    return package_path, digest, run_id
+    return package_path, digest, run_id, wack
 
 
 def _strip_inline_markdown(text):
     """Convert inline Markdown links, code spans and emphasis to plain text."""
     # Images and links: keep only the visible text.
-    text = re.sub(r"!?\[([^\]]+)\]\((?:[^()\n]+|\([^()\n]*\))+\)", r"\1", text)
+    text = re.sub(r"!?\[([^\]]+)\]\((?:[^()\n]|\([^()\n]*\))+\)", r"\1", text)
     # Reference links: [text][id] -> text.
     text = re.sub(r"!?\[([^\]]+)\]\[[^\]]*\]", r"\1", text)
     # Inline code spans.
@@ -578,10 +709,12 @@ def format_release_notes(markdown_text, version, limit=MAX_RELEASE_NOTES_CHARS):
             continue
         # Strip blockquote prefixes.
         line = re.sub(r"^\s*(?:>\s*)+", "", raw)
-        # Drop heading markers.
-        heading = re.match(r"^\s*#{1,6}\s+(.*?)\s*#*\s*$", line)
+        # Drop heading markers (str methods keep this linear on long runs of spaces).
+        lead = line.lstrip()
+        heading = _HEADING_RE.match(lead)
         if heading:
-            clean = _strip_inline_markdown(heading.group(1)).strip()
+            content = lead[heading.end():].strip().rstrip("#").rstrip()
+            clean = _strip_inline_markdown(content).strip()
             if clean:
                 plain_lines.append(clean)
             continue
@@ -658,7 +791,8 @@ def _read_store_credentials(env, redactor):
     client_id = (env.get(ENV_CLIENT_ID) or "").strip()
     client_secret = (env.get(ENV_CLIENT_SECRET) or "").strip()
     redactor.add(client_secret)
-    redactor.add(client_id)
+    redactor.add_identifier(client_id)
+    redactor.add_identifier(tenant_id)
     missing = [
         name
         for name, value in (
@@ -754,39 +888,58 @@ def request_access_token(client, tenant_id, client_id, client_secret, redactor):
     if not isinstance(token, str) or not token:
         raise Refused("token endpoint response did not include access_token")
     redactor.add(token)
+    if not _ACCESS_TOKEN_RE.fullmatch(token):
+        raise Refused("token endpoint returned a malformed access_token")
     return token
 
 
-def _store_api_request(client, token, redactor, method, relative_path, json_body=None):
-    """Send a JSON request to the Microsoft Store submission API."""
+def _store_api_request(
+    client, token, redactor, method, relative_path, json_body=None, *, retry=True, allow_not_found=False
+):
+    """Send a JSON request to the Microsoft Store submission API.
+
+    retry=False (create, commit) makes one attempt and raises RequestLost on a
+    transport error or 5xx; allow_not_found returns None on 404.
+    """
     url = STORE_API_BASE + relative_path.lstrip("/")
     headers = {
         "Authorization": "Bearer %s" % token,
         "Accept": "application/json",
+        "Content-Type": "application/json",
     }
     body = None
     if json_body is not None:
         body = json.dumps(json_body).encode("utf-8")
-        headers["Content-Type"] = "application/json; charset=utf-8"
         headers["Content-Length"] = str(len(body))
     elif method in ("POST", "PUT"):
         body = b""
         headers["Content-Length"] = "0"
 
-    resp = client.request(method, url, host_kind="api", headers=headers, body=body)
+    resp = client.request(method, url, host_kind="api", headers=headers, body=body, retry=retry)
+    if allow_not_found and resp.status == 404:
+        return None
     if not (200 <= resp.status < 300):
         summary, details = _extract_error_details(resp.body, redactor)
-        raise Refused(
-            "Store API %s %s failed (HTTP %d): %s"
-            % (method, relative_path, resp.status, summary or "no details"),
-            details=details,
+        message = "Store API %s %s failed (HTTP %d): %s" % (
+            method, relative_path, resp.status, summary or "no details"
         )
+        if not retry and 500 <= resp.status < 600:
+            raise RequestLost(message, details=details)
+        raise Refused(message, details=details)
     if not resp.body or not resp.body.strip():
         return None
     try:
         return json.loads(resp.body.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as err:
         raise Refused("Store API %s %s returned invalid JSON: %s" % (method, relative_path, err)) from None
+
+
+def _require_en_us_base_listing(submission, label):
+    """Refuse unless submission has listings["en-us"].baseListing (the edit sets its releaseNotes)."""
+    listings = submission.get("listings") if isinstance(submission, dict) else None
+    en_us = listings.get("en-us") if isinstance(listings, dict) else None
+    if not isinstance(en_us, dict) or not isinstance(en_us.get("baseListing"), dict):
+        raise Refused("%s has no en-us listing with a baseListing" % label)
 
 
 def _require_safe_id(value, label):
@@ -900,6 +1053,7 @@ def upload_package_zip(client, redactor, file_upload_url, package_path, block_si
                         "x-ms-version": AZURE_STORAGE_VERSION,
                         "x-ms-date": email.utils.formatdate(usegmt=True),
                         "Content-Length": str(len(chunk)),
+                        "Content-Type": "application/octet-stream",
                         "Content-MD5": content_md5,
                     },
                     body=chunk,
@@ -972,7 +1126,8 @@ def sanitize_status_details(raw_details, redactor, *, include_reports=False):
                     continue
                 reports.append({
                     "date": sanitize_line(redactor.scrub(str(report.get("date", "")))),
-                    "report_url": sanitize_line(redactor.scrub(str(report.get("reportUrl", "")))),
+                    # reportUrl is a signed link and the Actions log is public: never kept.
+                    "note": CERTIFICATION_REPORT_NOTE,
                 })
         result["certification_reports"] = reports
     return result
@@ -997,6 +1152,114 @@ def _write_json(path, payload, redactor):
         handle.write(text)
 
 
+def _write_partial_record(path, record, redactor):
+    """Write the partial submission record; a write failure is reported, not raised."""
+    try:
+        _write_json(path, record, redactor)
+    except OSError as err:
+        print(
+            "could not write %s: %s" % (os.path.basename(path), sanitize_line(err.strerror or type(err).__name__)),
+            file=sys.stderr,
+        )
+
+
+def _create_submission(client, token, redactor, record_base, record_path):
+    """POST one new submission (never retried); reconcile a lost answer through GET application."""
+    lost_reason = "the Store returned an unreadable submission"
+    try:
+        submission = _store_api_request(
+            client, token, redactor, "POST", "applications/%s/submissions" % STORE_APP_ID, retry=False
+        )
+    except RequestLost as err:
+        submission = None
+        lost_reason = sanitize_line(redactor.scrub(str(err)))
+    if isinstance(submission, dict) and _SAFE_ID_RE.fullmatch(str(submission.get("id") or "")):
+        submission["id"] = str(submission["id"])
+        return submission
+
+    # The create may or may not have happened: look, and never create again.
+    try:
+        app_after = _store_api_request(client, token, redactor, "GET", "applications/%s" % STORE_APP_ID)
+    except Refused as err:
+        raise Refused(
+            "creating the submission got no usable answer (%s) and the check that followed failed (%s); "
+            "check Partner Center before running again" % (lost_reason, sanitize_line(redactor.scrub(str(err))))
+        ) from None
+    pending_after = app_after.get("pendingApplicationSubmission") if isinstance(app_after, dict) else None
+    if isinstance(pending_after, dict) and pending_after.get("id"):
+        created_id = _require_safe_id(pending_after.get("id"), "pending submission id")
+        partial = dict(
+            record_base,
+            submission_id=created_id,
+            failed_step="create",
+            error=lost_reason,
+            cleanup="not attempted: the answer was lost; check Partner Center",
+            status="unknown",
+            finished_at=utc_now_iso(),
+        )
+        _write_partial_record(record_path, partial, redactor)
+        raise Refused("created submission %s but lost the answer; check Partner Center" % created_id)
+    raise Refused(
+        "creating the submission failed (%s); no pending submission exists, so nothing was created"
+        % lost_reason
+    )
+
+
+def _commit_submission(client, token, redactor, submission_id):
+    """POST commit once (never retried); after a lost answer, continue only if the commit started."""
+    try:
+        _store_api_request(
+            client,
+            token,
+            redactor,
+            "POST",
+            "applications/%s/submissions/%s/commit" % (STORE_APP_ID, submission_id),
+            retry=False,
+        )
+        return
+    except RequestLost as err:
+        lost_reason = sanitize_line(redactor.scrub(str(err)))
+    payload = _store_api_request(
+        client,
+        token,
+        redactor,
+        "GET",
+        "applications/%s/submissions/%s/status" % (STORE_APP_ID, submission_id),
+    )
+    status = sanitize_line(redactor.scrub(str(payload.get("status", "")))) if isinstance(payload, dict) else ""
+    if status not in COMMIT_REACHED_STATUSES:
+        raise Refused(
+            "commit of submission %s got no usable answer (%s) and its status is %s"
+            % (submission_id, lost_reason, status or "unknown")
+        )
+    print("commit answer lost; submission %s is %s, continuing" % (submission_id, status), flush=True)
+
+
+def _cleanup_created_submission(client, token, redactor, submission_id):
+    """Best-effort DELETE of the submission this run created; prints one line with the result."""
+    try:
+        _store_api_request(
+            client,
+            token,
+            redactor,
+            "DELETE",
+            "applications/%s/submissions/%s" % (STORE_APP_ID, submission_id),
+            allow_not_found=True,
+        )
+    except Exception as err:  # noqa: BLE001 - cleanup must never hide the original failure
+        reason = (
+            sanitize_line(redactor.scrub(str(err))) if isinstance(err, Refused) else type(err).__name__
+        )
+        print(
+            "cleanup failed: could not delete submission %s that this run created (%s); "
+            "delete it in Partner Center" % (submission_id, reason),
+            file=sys.stderr,
+        )
+        return "failed"
+    print("cleanup: deleted submission %s that this run created" % submission_id, file=sys.stderr)
+    return "deleted"
+
+
 def run_submit(
     args,
     *,
@@ -1016,7 +1279,7 @@ def run_submit(
 
     created_at = utc_now_iso()
     release_info = verify_github_release(gh_runner, args.commit, args.version)
-    package_path, package_sha256, run_id = fetch_and_check_package(
+    package_path, package_sha256, run_id, wack = fetch_and_check_package(
         gh_runner, args.commit, args.version, args.out
     )
     package_filename = os.path.basename(package_path)
@@ -1041,6 +1304,10 @@ def run_submit(
                 "file": package_filename,
                 "sha256": package_sha256,
                 "run_id": run_id,
+            },
+            "wack": {
+                "overall_result": wack["overall_result"],
+                "failed_tests": wack["failed_tests"],
             },
             "publish_mode": PUBLISH_MODES[args.publish_mode],
             "release_notes": release_notes,
@@ -1101,45 +1368,79 @@ def run_submit(
     if not isinstance(last_published, dict):
         raise Refused("Store API returned an invalid last published submission")
     check_version_higher_than_published(last_published, args.version)
+    # Everything checkable without changing the Store is checked before any DELETE.
+    _require_en_us_base_listing(last_published, "last published submission %s" % last_published_id)
 
     if pending_id is not None and args.replace_pending:
+        # A 404 means the pending submission is already gone.
         _store_api_request(
             client,
             token,
             redactor,
             "DELETE",
             "applications/%s/submissions/%s" % (STORE_APP_ID, pending_id),
+            allow_not_found=True,
         )
 
-    submission = _store_api_request(
-        client, token, redactor, "POST", "applications/%s/submissions" % STORE_APP_ID
-    )
-    if not isinstance(submission, dict):
-        raise Refused("Store API returned an invalid new submission")
-    submission_id = _require_safe_id(submission.get("id"), "submission id")
+    record_base = {
+        "version": args.version,
+        "commit": args.commit,
+        "package": {
+            "file": package_filename,
+            "sha256": package_sha256,
+        },
+        "wack": {
+            "overall_result": wack["overall_result"],
+            "failed_tests": wack["failed_tests"],
+        },
+        "store_id": STORE_APP_ID,
+        "publish_mode": PUBLISH_MODES[args.publish_mode],
+        "release_notes_chars": len(release_notes),
+        "created_at": created_at,
+    }
+    record_path = os.path.join(args.out, "store-submission-%s.json" % args.version)
+
+    submission = _create_submission(client, token, redactor, record_base, record_path)
+    submission_id = submission["id"]
     file_upload_url = submission.get("fileUploadUrl")
     redactor.add_sas_url(file_upload_url)
-    validate_upload_url(file_upload_url)
+    known_status = sanitize_line(redactor.scrub(str(submission.get("status") or "PendingCommit")))
 
-    edited = edit_submission(submission, package_filename, release_notes, cert_notes, args.publish_mode)
-    _store_api_request(
-        client,
-        token,
-        redactor,
-        "PUT",
-        "applications/%s/submissions/%s" % (STORE_APP_ID, submission_id),
-        json_body=edited,
-    )
-
-    upload_package_zip(client, redactor, file_upload_url, package_path, block_size=block_size)
-
-    _store_api_request(
-        client,
-        token,
-        redactor,
-        "POST",
-        "applications/%s/submissions/%s/commit" % (STORE_APP_ID, submission_id),
-    )
+    step = "upload_url_check"
+    try:
+        validate_upload_url(file_upload_url)
+        step = "edit"
+        edited = edit_submission(submission, package_filename, release_notes, cert_notes, args.publish_mode)
+        step = "put"
+        _store_api_request(
+            client,
+            token,
+            redactor,
+            "PUT",
+            "applications/%s/submissions/%s" % (STORE_APP_ID, submission_id),
+            json_body=edited,
+        )
+        step = "upload"
+        upload_package_zip(client, redactor, file_upload_url, package_path, block_size=block_size)
+        step = "commit"
+        _commit_submission(client, token, redactor, submission_id)
+    except Exception as err:
+        cleanup = _cleanup_created_submission(client, token, redactor, submission_id)
+        failure = (
+            sanitize_line(redactor.scrub(str(err))) if isinstance(err, Refused)
+            else "unexpected error (%s)" % type(err).__name__
+        )
+        partial = dict(
+            record_base,
+            submission_id=submission_id,
+            failed_step=step,
+            error=failure,
+            cleanup=cleanup,
+            status=known_status,
+            finished_at=utc_now_iso(),
+        )
+        _write_partial_record(record_path, partial, redactor)
+        raise
 
     start_time = monotonic()
     last_status = None
@@ -1169,23 +1470,14 @@ def run_submit(
         sleep(poll_interval)
 
     finished_at = utc_now_iso()
-    record = {
-        "version": args.version,
-        "commit": args.commit,
-        "package": {
-            "file": package_filename,
-            "sha256": package_sha256,
-        },
-        "store_id": STORE_APP_ID,
-        "submission_id": submission_id,
-        "publish_mode": PUBLISH_MODES[args.publish_mode],
-        "status": current_status,
-        "status_details": status_details,
-        "release_notes_chars": len(release_notes),
-        "created_at": created_at,
-        "finished_at": finished_at,
-    }
-    _write_json(os.path.join(args.out, "store-submission-%s.json" % args.version), record, redactor)
+    record = dict(
+        record_base,
+        submission_id=submission_id,
+        status=current_status,
+        status_details=status_details,
+        finished_at=finished_at,
+    )
+    _write_json(record_path, record, redactor)
 
     if timed_out:
         raise Refused(
@@ -1259,7 +1551,7 @@ def run_status(args, *, env, transport, sleep, redactor):
     for entry in status_details["warnings"]:
         print("  warning %s: %s" % (entry["code"], entry["details"]))
     for report in status_details["certification_reports"]:
-        print("  certification report (%s): %s" % (report["date"], report["report_url"]))
+        print("  %s (%s)" % (CERTIFICATION_REPORT_NOTE, report["date"] or "no date"))
     return 0
 
 
@@ -1364,6 +1656,10 @@ def main(
         return 1
     except OSError as err:
         print("refused: %s" % sanitize_line(redactor.scrub(str(err))), file=sys.stderr)
+        return 1
+    except Exception as err:  # noqa: BLE001 - last resort: one line, never a traceback
+        # The text of an unexpected exception may hold a token or a SAS URL: type only.
+        print("refused: unexpected error (%s)" % type(err).__name__, file=sys.stderr)
         return 1
 
 

@@ -1542,8 +1542,14 @@ so the client secret stays in reviewed stdlib code.
   2. *Release* (`gh api` with `GH_TOKEN` from env, repository
      `vgrippa/myflames` hard-coded): release `v<version>` exists, is not a draft
      and not a prerelease; tag `v<version>` resolves to `<commit>`
-     (dereferencing an annotated tag); `apps/desktop/package.json` at
-     `<commit>` has `"version": "<version>"`.
+     (dereferencing an annotated tag); `<commit>` is on `master`: the exact
+     `refs/heads/master` ref is read and GitHub's compare API must report
+     `<commit>` as the merge base with status `ahead` or `identical` (a run on
+     a tag named `master` also reports `head_branch` `master`, so the run
+     alone proves nothing; `fetch_store_package.py` makes the same check);
+     `apps/desktop/package.json` at `<commit>` has `"version": "<version>"`.
+     An access token outside `[A-Za-z0-9._~+/=-]` is refused, and any
+     unexpected error prints one line with its type only.
   3. *Package and WACK gate*: imports and runs `scripts/fetch_store_package.py`
      (never copying its logic) to download the `myflames-windows-x64-store`
      artifact from `<commit>`'s successful push run of `Windows desktop` on

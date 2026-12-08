@@ -21,6 +21,7 @@ store = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(store)
 
 COMMIT = "a" * 40
+MASTER_SHA = "e" * 40
 REPO = {"full_name": "vgrippa/myflames"}
 
 
@@ -108,8 +109,10 @@ class CheckPackageTest(unittest.TestCase):
 class MainTest(unittest.TestCase):
     """main() with git and gh replaced: which run it downloads, and what a refusal leaves."""
 
-    def drive(self, runs, artifacts, missing_tool=None):
+    def drive(self, runs, artifacts, missing_tool=None, compare_status="ahead", merge_base=COMMIT):
         downloads = []
+        api_calls = []
+        self.api_calls = api_calls
 
         def fake(command, **options):
             if missing_tool and command[0] == missing_tool:
@@ -118,6 +121,13 @@ class MainTest(unittest.TestCase):
                 self.assertEqual(command[2], COMMIT + ":apps/desktop/package.json")
                 return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"version": "3.7.0"}), stderr="")
             if command[:2] == ["gh", "api"]:
+                api_calls.append(command[2])
+                if command[2] == "repos/vgrippa/myflames/git/ref/heads/master":
+                    body = {"ref": "refs/heads/master", "object": {"type": "commit", "sha": MASTER_SHA}}
+                    return subprocess.CompletedProcess(command, 0, stdout=json.dumps(body), stderr="")
+                if command[2] == "repos/vgrippa/myflames/compare/%s...%s" % (COMMIT, MASTER_SHA):
+                    body = {"status": compare_status, "merge_base_commit": {"sha": merge_base}}
+                    return subprocess.CompletedProcess(command, 0, stdout=json.dumps(body), stderr="")
                 self.assertIn("head_sha=%s&event=push&branch=master" % COMMIT, command[2])
                 return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"workflow_runs": runs}), stderr="")
             if command[:3] == ["gh", "run", "download"]:
@@ -159,6 +169,21 @@ class MainTest(unittest.TestCase):
             self.assertEqual((code, downloads), (1, ["8"]))
             self.assertFalse(os.path.exists(folder), "a refused download must not stay where it could be uploaded")
             self.assertIn("the download was deleted", err)
+
+    def test_a_commit_not_on_master_downloads_nothing(self):
+        # A tag named master gives runs with head_branch "master": the exact branch
+        # ref and the compare API decide, before any run is listed or downloaded.
+        for status, base in (("diverged", "d" * 40), ("behind", MASTER_SHA), ("behind", COMMIT), ("ahead", "d" * 40)):
+            with self.subTest(status=status, base=base):
+                code, downloads, folder, err = self.drive([run(id=8)], {}, compare_status=status, merge_base=base)
+                self.assertEqual((code, downloads), (1, []))
+                self.assertIn("not on master", err)
+                self.assertFalse(any("actions/workflows" in call for call in self.api_calls))
+                self.assertFalse(os.path.exists(folder))
+        for status in ("ahead", "identical"):
+            with self.subTest(status=status):
+                code, downloads, _, err = self.drive([run(id=8)], {}, compare_status=status)
+                self.assertEqual((code, downloads), (0, ["8"]), err)
 
     def test_a_missing_tool_is_a_refusal_not_a_traceback(self):
         for tool in ("gh", "git"):
