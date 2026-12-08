@@ -46,8 +46,14 @@ try {
   const page = await browser.newPage();
   const pageErrors = [];
   const cspConsole = [];
+  let findWorkerCsp = null;
 
   page.on("pageerror", (error) => pageErrors.push(String(error)));
+  page.on("response", (response) => {
+    if (new URL(response.url()).pathname === "/assets/find-worker.js") {
+      findWorkerCsp = response.headers()["content-security-policy"] || "";
+    }
+  });
   page.on("console", (msg) => {
     const text = msg.text();
     if (/content security policy/i.test(text)) cspConsole.push(text);
@@ -144,6 +150,7 @@ try {
     const err = document.querySelector(".sql-find-error")?.textContent || "";
     return (/\d+ of \d+/.test(count) || /No results/i.test(count)) && !err;
   }, { timeout: 5000 });
+  assert.equal(findWorkerCsp, "default-src 'none'", "/assets/find-worker.js carries default-src 'none' CSP");
   await assertZeroViolations("Query editor");
 
   // 4. Plans (import a real fixture plan and render native charts)
@@ -187,6 +194,42 @@ try {
   assert.equal(lessonState.origin, "null", "lesson iframe stays in an opaque sandbox origin");
   assert.equal(lessonState.parentReadable, false, "lesson iframe cannot read the parent workspace");
   await assertZeroViolations("Learn lesson");
+
+  // 5b. Preview frame isolation: direct top-level navigation to /preview/<token>
+  // is refused (403, Sec-Fetch-Dest: document), and an iframe loaded without
+  // the HTML sandbox attribute still gets an opaque "null" origin from the
+  // response's HTTP Content-Security-Policy sandbox directive.
+  const topPage = await browser.newPage();
+  try {
+    const topResponse = await topPage.goto(origin + frameSrc, { waitUntil: "networkidle0" });
+    assert.equal(topResponse?.status(), 403, "top-level navigation to /preview/<token> is refused with 403");
+    const topBody = await topPage.evaluate(() => document.body?.innerText || "");
+    assert.match(topBody, /workspace frame/i, "top-level preview refusal explains frame-only access");
+    assert.ok(!topBody.includes("teachFocus"), "top-level preview refusal does not serve preview HTML");
+  } finally {
+    await topPage.close();
+  }
+  await page.evaluate((src) => new Promise((resolve, reject) => {
+    const frame = document.createElement("iframe");
+    frame.id = "csp-unsandboxed-preview-probe";
+    frame.src = src;
+    frame.onload = () => resolve();
+    frame.onerror = () => reject(new Error("unsandboxed preview iframe failed to load"));
+    document.body.appendChild(frame);
+  }), frameSrc);
+  const unsandboxedEl = await page.$("#csp-unsandboxed-preview-probe");
+  assert.equal(await unsandboxedEl.evaluate((el) => el.getAttribute("sandbox")), null, "probe iframe has no sandbox attribute");
+  const unsandboxedFrame = await unsandboxedEl.contentFrame();
+  await unsandboxedFrame.waitForSelector("#btn-play");
+  const unsandboxedState = await unsandboxedFrame.evaluate(() => {
+    let parentReadable = false;
+    try { parentReadable = !!parent.document; } catch { /* expected opaque origin from HTTP CSP sandbox */ }
+    return { origin: window.origin, parentReadable };
+  });
+  assert.equal(unsandboxedState.origin, "null", "preview in an iframe without sandbox attribute still has origin 'null'");
+  assert.equal(unsandboxedState.parentReadable, false, "preview in an iframe without sandbox attribute cannot read parent");
+  await page.evaluate(() => document.getElementById("csp-unsandboxed-preview-probe")?.remove());
+  await assertZeroViolations("Preview isolation probe");
 
   // 6. Active enforcement probes on the workspace page: inline script, string
   // eval (via setTimeout, which runs outside CDP's privileged Runtime.evaluate

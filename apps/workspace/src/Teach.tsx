@@ -373,7 +373,6 @@ export function Teach({
                 title={`Lesson: ${lesson.title}`}
                 className="lesson-frame"
                 sandbox="allow-scripts allow-downloads allow-modals"
-                allow="fullscreen"
                 tabIndex={0}
                 onLoad={() => tellLesson(focusNow.current !== "")}
                 src={previewUrl}

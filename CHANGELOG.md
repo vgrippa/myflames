@@ -17,7 +17,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Security fixes
 
-- Tightened the workspace `Content-Security-Policy` to `default-src 'none'`, `script-src 'self'` (no inline scripts or `eval`), `connect-src 'self'`, `worker-src 'self'`, `frame-src 'self'`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'` and `form-action 'none'`. The pre-paint theme script and Query editor regex worker now load as same-origin assets (`/assets/theme-boot.js` and `/assets/find-worker.js`), and sandboxed previews (Learn lessons, fallback charts and baseline comparisons) serve over local sandboxed `/preview/<token>` URLs with an isolated opaque-origin policy while exported standalone HTML reports keep their own offline policy.
+- Tightened the workspace `Content-Security-Policy` to `default-src 'none'`, `script-src 'self'` (no inline scripts or `eval`), `connect-src 'self'`, `worker-src 'self'`, `frame-src 'self'`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'` and `form-action 'none'`. The pre-paint theme script and Query editor regex worker now load as same-origin assets (`/assets/theme-boot.js` and `/assets/find-worker.js`, the latter served with `Content-Security-Policy: default-src 'none'`), sandboxed previews (Learn lessons, fallback charts and baseline comparisons) serve only inside same-origin workspace frames over local sandboxed `/preview/<token>` URLs with an isolated opaque-origin policy, and the desktop shell restricts fullscreen permissions and the update bridge to the workspace main frame while exported standalone HTML reports keep their own offline policy.
 
 ### Bug fixes
 

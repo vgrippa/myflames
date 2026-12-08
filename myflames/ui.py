@@ -90,6 +90,7 @@ PREVIEW_CSP_MODES = {
         "frame-ancestors 'self'"
     ),
 }
+WORKER_CONTENT_SECURITY_POLICY = "default-src 'none'"
 
 #: Bundled asset names only: drive-qualified names (D:x.js), alternate data
 #: streams (app.js:s.js) and device names (CON.js) never reach the filesystem.
@@ -4430,8 +4431,10 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", frame_options)
         self.send_header("Referrer-Policy", "no-referrer")
-        if content_type.startswith("text/html"):
-            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY if csp is None else csp)
+        if csp is not None:
+            self.send_header("Content-Security-Policy", csp)
+        elif content_type.startswith("text/html"):
+            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
@@ -4495,6 +4498,9 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self._send(200, index, "text/html; charset=utf-8")
             return
         if path.startswith("/preview/"):
+            if headers.get("Sec-Fetch-Dest") != "iframe" or headers.get("Sec-Fetch-Site") != "same-origin":
+                self._send(403, {"error": "Previews may only be loaded in a workspace frame."})
+                return
             preview = self.server.get_preview(path[len("/preview/"):])
             if preview is not None:
                 data, mode = preview
@@ -4508,7 +4514,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         name = path[len("/assets/"):] if path.startswith("/assets/") else ""
         asset = _asset_candidate(name)
         if asset is not None:
-            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8")
+            asset_csp = WORKER_CONTENT_SECURITY_POLICY if asset.name.lower() == "find-worker.js" else None
+            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8", csp=asset_csp)
             return
         self._send(404, {"error": "Not found."})
 

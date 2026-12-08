@@ -1527,6 +1527,7 @@ class TestWorkspaceHTTP(unittest.TestCase):
             self.assertEqual(self.request('POST', '/api/preview', {'html': 'x' * 33})[0], 400)
         self.assertGreater(MAX_PREVIEW_BYTES, 1024 * 1024)
 
+        frame_headers = {'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Site': 'same-origin'}
         for mode in ('comparison', 'interactive'):
             with self.subTest(mode=mode):
                 doc = '<!doctype html><html><body><p>preview-%s</p></body></html>' % mode
@@ -1534,7 +1535,20 @@ class TestWorkspaceHTTP(unittest.TestCase):
                 self.assertEqual(status, 200)
                 url = json.loads(body)['url']
                 self.assertRegex(url, r'^/preview/[A-Za-z0-9_-]{32,64}$')
-                status, served, headers = self.request('GET', url, headers={'Cookie': '', 'X-Myflames-Token': ''})
+                # Non-iframe destinations and non-same-origin sites are refused (403).
+                for bad_dest in ('document', '', 'script', None):
+                    hdrs = {'Sec-Fetch-Site': 'same-origin'}
+                    if bad_dest is not None:
+                        hdrs['Sec-Fetch-Dest'] = bad_dest
+                    self.assertEqual(self.request('GET', url, headers=hdrs)[0], 403, f'dest={bad_dest!r}')
+                for bad_site in ('cross-site', 'same-site', 'none', '', None):
+                    hdrs = {'Sec-Fetch-Dest': 'iframe'}
+                    if bad_site is not None:
+                        hdrs['Sec-Fetch-Site'] = bad_site
+                    self.assertEqual(self.request('GET', url, headers=hdrs)[0], 403, f'site={bad_site!r}')
+                # Only iframe + same-origin serves the preview (token-only GET exception).
+                status, served, headers = self.request(
+                    'GET', url, headers={**frame_headers, 'Cookie': '', 'X-Myflames-Token': ''})
                 self.assertEqual(status, 200)
                 self.assertEqual(served.decode('utf-8'), doc)
                 self.assertEqual(headers['Content-Type'], 'text/html; charset=utf-8')
@@ -1547,13 +1561,13 @@ class TestWorkspaceHTTP(unittest.TestCase):
                 self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
                 self.assertEqual(headers['Referrer-Policy'], 'no-referrer')
                 self.assertEqual(headers['Cross-Origin-Resource-Policy'], 'same-origin')
-                # Cross-site fetch metadata and wrong Host are refused.
-                self.assertEqual(self.request('GET', url, headers={'Sec-Fetch-Site': 'cross-site'})[0], 403)
-                self.assertEqual(self.request('GET', url, headers={'Host': 'evil.example'})[0], 403)
+                # Wrong Host is refused even with iframe + same-origin metadata.
+                self.assertEqual(self.request('GET', url, headers={**frame_headers, 'Host': 'evil.example'})[0], 403)
 
-        # Unknown or malformed tokens return 404.
+        # Unknown or malformed tokens return 404 for iframe + same-origin, 403 without.
         for bad in ('/preview/', '/preview/short', '/preview/../index.html', '/preview/' + 'a' * 43):
-            self.assertEqual(self.request('GET', bad)[0], 404)
+            self.assertEqual(self.request('GET', bad)[0], 403)
+            self.assertEqual(self.request('GET', bad, headers=frame_headers)[0], 404)
 
         # Bounded ring evicts the oldest preview once MAX_PREVIEWS is exceeded.
         urls = []
@@ -1561,9 +1575,25 @@ class TestWorkspaceHTTP(unittest.TestCase):
             status, body, _ = self.request('POST', '/api/preview', {'html': '<p>%d</p>' % idx})
             self.assertEqual(status, 200)
             urls.append(json.loads(body)['url'])
-        self.assertEqual(self.request('GET', urls[0])[0], 404)
-        self.assertEqual(self.request('GET', urls[1])[0], 404)
-        self.assertEqual(self.request('GET', urls[-1])[0], 200)
+        self.assertEqual(self.request('GET', urls[0], headers=frame_headers)[0], 404)
+        self.assertEqual(self.request('GET', urls[1], headers=frame_headers)[0], 404)
+        self.assertEqual(self.request('GET', urls[-1], headers=frame_headers)[0], 200)
+
+    def test_find_worker_asset_serves_strict_csp(self):
+        from myflames.ui import WORKER_CONTENT_SECURITY_POLICY
+        self.assertEqual(WORKER_CONTENT_SECURITY_POLICY, "default-src 'none'")
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / 'assets'
+            assets.mkdir()
+            (assets / 'find-worker.js').write_text('self.onmessage = () => {};\n', encoding='utf-8')
+            (assets / 'theme-boot.js').write_text('/* boot */\n', encoding='utf-8')
+            with mock.patch('myflames.ui.ASSET_DIR', Path(tmp)):
+                status, _, headers = self.request('GET', '/assets/find-worker.js')
+                self.assertEqual(status, 200)
+                self.assertEqual(headers['Content-Security-Policy'], "default-src 'none'")
+                status, _, headers = self.request('GET', '/assets/theme-boot.js')
+                self.assertEqual(status, 200)
+                self.assertIsNone(headers.get('Content-Security-Policy'))
 
     def test_built_workspace_has_no_inline_scripts_and_serves_worker(self):
         from myflames.ui import ASSET_DIR
@@ -1584,6 +1614,10 @@ class TestWorkspaceHTTP(unittest.TestCase):
             self.assertEqual(status, 200, asset)
             self.assertTrue(headers['Content-Type'].startswith('text/javascript'))
             self.assertGreater(len(content), 20)
+            if asset == '/assets/find-worker.js':
+                self.assertEqual(headers.get('Content-Security-Policy'), "default-src 'none'")
+            else:
+                self.assertIsNone(headers.get('Content-Security-Policy'))
 
     def test_missing_index_returns_plain_503_with_build_command_and_security_headers(self):
         with tempfile.TemporaryDirectory() as missing, mock.patch('myflames.ui.ASSET_DIR', Path(missing)):

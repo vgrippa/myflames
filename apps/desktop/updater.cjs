@@ -108,10 +108,12 @@ function verifyStaged(folder, currentVersion, platform = process.platform) {
   return { version: record.version, file, size: record.size, sha256: record.sha256 };
 }
 
-// Only the workspace's own top frame may use the update bridge.
+// Only the workspace's own top frame (with the workspace security origin,
+// never an opaque "null" origin such as a sandboxed preview) may use the
+// update bridge.
 function isWorkspaceSender(event, contents, origin) {
   return !!event && event.sender === contents && !!event.senderFrame && event.senderFrame === contents.mainFrame &&
-    sameOrigin(event.senderFrame.url, origin);
+    sameOrigin(event.senderFrame.url, origin) && event.senderFrame.origin === origin;
 }
 
 // Unlink only the names the updater writes: the record, staged release files

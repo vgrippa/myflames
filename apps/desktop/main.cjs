@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const { backendEnvironment, startBackend, sameOrigin, externalLink, isolatedBackendHome, createDataFolder, toolGroupsFile, launchTempDirectory } = require('./backend.cjs');
 const { SmokePhases } = require('./smoke-timing.cjs');
 const updater = require('./updater.cjs');
-const { guardWebContents } = require('./web-contents-guard.cjs');
+const { guardWebContents, allowSessionRequest, allowFullscreen } = require('./web-contents-guard.cjs');
 
 app.setName('myflames');
 process.on('SIGTERM', () => app.quit());
@@ -241,13 +241,15 @@ async function start() {
   guardWebContents(app, { sameOrigin, origin });
   const browserSession = session.fromPartition(`desktop-${crypto.randomUUID()}`);
   await browserSession.setProxy({ mode: 'direct' });
-  // One permission is granted, and only to the workspace's own page: the
-  // Fullscreen API, for Learn's Full screen (the lesson's container is the
-  // full-screen element; Escape leaves). Every other request is refused.
-  const fullscreenOnly = (permission, url) => permission === 'fullscreen' && sameOrigin(url || '', origin);
+  // One permission is granted, and only to the workspace's own main frame: the
+  // Fullscreen API, for Learn's Full screen (the lesson's container in the
+  // parent page is the full-screen element; Escape leaves). Subframes,
+  // /preview/ URLs and every other permission request are refused.
+  const fullscreenOnly = (permission, url, details) => allowFullscreen(permission, url, details, origin, sameOrigin);
   browserSession.setPermissionRequestHandler((_contents, permission, callback, details) =>
-    callback(fullscreenOnly(permission, details && details.requestingUrl)));
-  browserSession.setPermissionCheckHandler((_contents, permission, requestingOrigin) => fullscreenOnly(permission, requestingOrigin));
+    callback(fullscreenOnly(permission, details && details.requestingUrl, details)));
+  browserSession.setPermissionCheckHandler((_contents, permission, requestingOrigin, details) =>
+    fullscreenOnly(permission, requestingOrigin, details));
   browserSession.setDevicePermissionHandler(() => false);
   browserSession.webRequest.onBeforeRequest((details, callback) => {
     // The startup smoke exercises local keyword completion only. Never let its
@@ -255,8 +257,7 @@ async function start() {
     if (smoke && sameOrigin(details.url, origin) && new URL(details.url).pathname.startsWith('/api/live/')) {
       callback({ cancel: true }); return;
     }
-    const allowed = sameOrigin(details.url, origin) || details.url.startsWith(`blob:${origin}/`) ||
-      (details.resourceType !== 'mainFrame' && (details.url.startsWith('data:') || details.url === 'about:blank'));
+    const allowed = allowSessionRequest(details, origin, sameOrigin);
     if (smoke && !allowed && details.url === 'http://127.0.0.1:65534/') blockedSmokeRequests += 1;
     callback({ cancel: !allowed });
   });
@@ -404,30 +405,47 @@ async function smokeWindow(origin) {
       // Readiness and authentication are proven; the interaction steps below
       // keep their own waitForSmoke labels and bounds.
       timing.end();
-      // connect-src 'self' blocks the probe before onBeforeRequest sees it;
-      // accept either the CSP connect-src block or the webRequest block so
-      // a plain TCP refusal never passes as an origin restriction.
+      // 1. Page-level CSP probe: connect-src 'self' blocks the fetch before
+      // onBeforeRequest sees it; wait (bounded) for the asynchronous
+      // securitypolicyviolation event before reading cspBlocked.
       const externalProbe = await window.webContents.executeJavaScript(`(async () => {
         let cspBlocked = false;
+        let resolveViolation;
+        const violation = new Promise(resolve => { resolveViolation = resolve; });
         const onViolation = event => {
           if (String(event.violatedDirective || '').startsWith('connect-src') &&
-              String(event.blockedURI || '').startsWith('http://127.0.0.1:65534')) cspBlocked = true;
+              String(event.blockedURI || '').startsWith('http://127.0.0.1:65534')) {
+            cspBlocked = true;
+            resolveViolation();
+          }
         };
         document.addEventListener('securitypolicyviolation', onViolation);
         try {
           const blocked = await fetch('http://127.0.0.1:65534/').then(() => false, () => true);
+          if (!cspBlocked) {
+            await Promise.race([violation, new Promise(resolve => setTimeout(resolve, 500))]);
+          }
           return { blocked, cspBlocked };
         } finally {
           document.removeEventListener('securitypolicyviolation', onViolation);
         }
       })()`);
+      // 2. Main-process session.fetch probe: bypasses the page CSP so the
+      // session webRequest.onBeforeRequest filter itself is proven to block
+      // off-origin traffic (net::ERR_BLOCKED_BY_CLIENT) and increment the counter.
+      const filterProbeBlocked = await window.webContents.session.fetch('http://127.0.0.1:65534/').then(
+        () => false,
+        error => /ERR_BLOCKED_BY_CLIENT/.test(String(error && error.message || error)),
+      );
       // The preload is packaged and exposes the Files place's dropped-file
       // paths and the update bridge, which answers from the workspace page.
       const preload = await window.webContents.executeJavaScript(`(async () => { const d = window.myflamesDesktop || {};
         const support = await d.update.support();
         return JSON.stringify(Object.keys(d)) === '["pathForFile","update"]' && JSON.stringify(Object.keys(d.update)) === '["support","prepare","restart"]' &&
           d.pathForFile(new File(['x'], 'x.txt')) === '' && support.ok === true && typeof support.supported === 'boolean'; })()`);
-      if (!externalProbe.blocked || (!externalProbe.cspBlocked && blockedSmokeRequests < 1)) throw new Error('Desktop origin restriction failed.');
+      if (!externalProbe.blocked || !externalProbe.cspBlocked || !filterProbeBlocked || blockedSmokeRequests < 1) {
+        throw new Error(`Desktop origin restriction failed (blocked=${externalProbe.blocked}, cspBlocked=${externalProbe.cspBlocked}, filterProbeBlocked=${filterProbeBlocked}, blockedSmokeRequests=${blockedSmokeRequests}).`);
+      }
       // A smoke started from a terminal or CI does not make the window key, so
       // Chromium withholds focus events and the editor never opens completion.
       // Emulate page focus for this test mode instead of stealing the user's.
