@@ -70,8 +70,28 @@ export type ConnectionsData = {
   topologies: ConnTopology[];
 };
 
+/** Unfiltered counts per area, before scope and search. */
+export type ConnTotals = {
+  topologies: number;
+  servers: number;
+  databases: number;
+  ssh: number;
+};
+
+/** Active scope and search state passed to presentational views. */
+export type ConnFilterState = {
+  /** True when the scope is not "All connections". */
+  scoped: boolean;
+  query: string;
+  onClearSearch: () => void;
+};
+
 /** Props of every presentational Connections view. */
 export type ConnViewProps = ConnectionsData & {
+  /** Counts before filtering, for "N of M" badges and filtered empty states. */
+  totals?: ConnTotals;
+  /** Scope and search state, for filtered empty messages and Clear search. */
+  filter?: ConnFilterState;
   selected: ConnRef | null;
   /** The database connection in use, if any (marked "In use"). */
   activeProfileId: string | null;

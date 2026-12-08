@@ -81,24 +81,27 @@ function Card({ refItem, name, metas, label, selected, dimmed, related, onSelect
 }
 
 function Tier({
-  id, title, count, addLabel, kind, busy, onAdd, empty, className, children,
+  id, title, areaLabel, count, total, addLabel, kind, busy, onAdd, empty, className, children,
 }: {
   id: string;
   title: string;
+  areaLabel: string;
   count: number;
+  total: number;
   addLabel: string;
   kind: ConnKind;
   busy?: boolean;
   onAdd: (kind: ConnKind) => void;
-  empty: string;
+  empty: ReactNode;
   className?: string;
   children: ReactNode;
 }) {
+  const countText = count < total ? `${count} of ${total}` : `${count}`;
   return (
     <section className={`cmap-tier${className ? ` ${className}` : ""}`} aria-labelledby={`cmap-${id}`}>
       <header className="cmap-tier-head">
         <h3 id={`cmap-${id}`} className="cluster-row-label cmap-tier-title" data-cobs="">{title}</h3>
-        <span className="cmap-count" data-cobs="" aria-label={`${count} ${title.toLowerCase()}`}>{count}</span>
+        <span className="cmap-count" data-cobs="" aria-label={`${countText} ${areaLabel}`}>{countText}</span>
         <button type="button" className="button small cmap-add" data-cobs="" disabled={busy} onClick={() => onAdd(kind)}>
           <Icon name="plus" size={14} /> {addLabel}
         </button>
@@ -111,7 +114,7 @@ function Tier({
 type Line = { id: string; d: string; state: string; emphasized: boolean };
 
 export default function ConnectionsMap(props: ConnViewProps) {
-  const { selected, activeProfileId, activeTopology, onSelect, onOpen, onAdd, busy } = props;
+  const { selected, activeProfileId, activeTopology, onSelect, onOpen, onAdd, busy, totals, filter } = props;
   const { databases, ssh, servers, topologies } = props;
   const [hover, setHover] = useState<string | null>(null);
   const [narrow, setNarrow] = useState(false);
@@ -183,7 +186,30 @@ export default function ConnectionsMap(props: ConnViewProps) {
   const dimmed = (key: string) => focus !== null && !related.has(key);
   const isRelated = (key: string) => focus !== null && related.has(key);
 
-  const empty = databases.length + ssh.length + servers.length + topologies.length === 0;
+  const shownTotal = databases.length + ssh.length + servers.length + topologies.length;
+  const savedTotal = totals
+    ? totals.databases + totals.ssh + totals.servers + totals.topologies
+    : shownTotal;
+  const hasQuery = Boolean(filter?.query.trim());
+  const hasFilter = Boolean(filter && (filter.scoped || hasQuery));
+  const areaTotals = {
+    topologies: totals?.topologies ?? ordered.topologies.length,
+    servers: totals?.servers ?? ordered.servers.length,
+    databases: totals?.databases ?? ordered.databases.length,
+    ssh: totals?.ssh ?? ordered.ssh.length,
+  };
+  const filteredEmptyNote: ReactNode = hasQuery && filter ? (
+    <>
+      No matches.{" "}
+      <button type="button" className="text-button" onClick={filter.onClearSearch}>Clear search</button>
+    </>
+  ) : topologies.length > 0 ? (
+    "Nothing in this topology matches."
+  ) : (
+    "None outside topologies."
+  );
+  const tierEmpty = (count: number, total: number, fallback: string): ReactNode =>
+    count === 0 && total > 0 && hasFilter ? filteredEmptyNote : fallback;
 
   const cardBase = (ref: ConnRef) => {
     const key = refKey(ref);
@@ -274,18 +300,33 @@ export default function ConnectionsMap(props: ConnViewProps) {
     );
   };
 
-  if (empty) {
-    return (
-      <div className="cmap" role="region" aria-label="Connections map" ref={mapRef}>
-        <div className="cmap-empty">
-          <Icon name="connection" size={22} />
-          <h3>No connections yet</h3>
-          <p>Add a database connection or an SSH connection. Link the two to manage a server, and group connections into a topology.</p>
-          <div className="cmap-empty-actions">
-            <button type="button" className="button primary" disabled={busy} onClick={() => onAdd("database")}><Icon name="plus" size={14} /> Add connection</button>
-            <button type="button" className="button" disabled={busy} onClick={() => onAdd("ssh")}><Icon name="plus" size={14} /> Add SSH connection…</button>
+  if (shownTotal === 0) {
+    if (savedTotal === 0) {
+      return (
+        <div className="cmap" role="region" aria-label="Connections map" ref={mapRef}>
+          <div className="cmap-empty">
+            <Icon name="connection" size={22} />
+            <h3>No connections yet</h3>
+            <p>Add a database connection or an SSH connection. Link the two to manage a server, and group connections into a topology.</p>
+            <div className="cmap-empty-actions">
+              <button type="button" className="button primary" disabled={busy} onClick={() => onAdd("database")}><Icon name="plus" size={14} /> Add connection</button>
+              <button type="button" className="button" disabled={busy} onClick={() => onAdd("ssh")}><Icon name="plus" size={14} /> Add SSH connection…</button>
+            </div>
           </div>
         </div>
+      );
+    }
+    return (
+      <div className="cmap" role="region" aria-label="Connections map" ref={mapRef}>
+        <p className="cmap-empty-filtered">
+          No connections match.
+          {hasQuery && filter && (
+            <>
+              {" "}
+              <button type="button" className="text-button" onClick={filter.onClearSearch}>Clear search</button>
+            </>
+          )}
+        </p>
       </div>
     );
   }
@@ -312,21 +353,29 @@ export default function ConnectionsMap(props: ConnViewProps) {
           />
         ))}
       </svg>
-      <Tier id="topologies" title="Topologies" kind="topology" count={ordered.topologies.length} addLabel="New topology…" busy={busy} onAdd={onAdd}
-        empty="No topologies. Group database connections to open them together.">
+      <Tier id="topologies" title="Topologies" areaLabel="topologies" kind="topology"
+        count={ordered.topologies.length} total={areaTotals.topologies}
+        addLabel="New topology…" busy={busy} onAdd={onAdd}
+        empty={tierEmpty(ordered.topologies.length, areaTotals.topologies, "No topologies. Group database connections to open them together.")}>
         {ordered.topologies.map(renderTopology)}
       </Tier>
-      <Tier id="servers" title="Server connections" kind="server" count={ordered.servers.length} addLabel="Link SSH connection…" busy={busy} onAdd={onAdd}
-        empty="No server connections. Link an SSH connection to a database connection to manage its service.">
+      <Tier id="servers" title="Server connections" areaLabel="server connections" kind="server"
+        count={ordered.servers.length} total={areaTotals.servers}
+        addLabel="Link SSH connection…" busy={busy} onAdd={onAdd}
+        empty={tierEmpty(ordered.servers.length, areaTotals.servers, "No server connections. Link an SSH connection to a database connection to manage its service.")}>
         {ordered.servers.map(renderServer)}
       </Tier>
       <div className="cmap-base">
-        <Tier id="databases" title="Database connections" kind="database" count={ordered.databases.length} addLabel="Add connection" busy={busy} onAdd={onAdd}
-          className="is-database" empty="No database connections. Add one to read a server.">
+        <Tier id="databases" title="Database connections" areaLabel="database connections" kind="database"
+          count={ordered.databases.length} total={areaTotals.databases}
+          addLabel="Add connection" busy={busy} onAdd={onAdd} className="is-database"
+          empty={tierEmpty(ordered.databases.length, areaTotals.databases, "No database connections. Add one to read a server.")}>
           {ordered.databases.map(renderDatabase)}
         </Tier>
-        <Tier id="ssh" title="SSH connections" kind="ssh" count={ordered.ssh.length} addLabel="Add SSH connection…" busy={busy} onAdd={onAdd}
-          className="is-ssh" empty="No SSH connections. Add one to reach a server's host.">
+        <Tier id="ssh" title="SSH connections" areaLabel="SSH connections" kind="ssh"
+          count={ordered.ssh.length} total={areaTotals.ssh}
+          addLabel="Add SSH connection…" busy={busy} onAdd={onAdd} className="is-ssh"
+          empty={tierEmpty(ordered.ssh.length, areaTotals.ssh, "No SSH connections. Add one to reach a server's host.")}>
           {ordered.ssh.map(renderSsh)}
         </Tier>
       </div>

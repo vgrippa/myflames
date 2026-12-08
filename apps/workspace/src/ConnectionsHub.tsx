@@ -275,6 +275,17 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const busy = host.busy || delSsh.pending || delLink.pending;
   const viewProps: ConnViewProps = {
     ...shown,
+    totals: {
+      topologies: data.topologies.length,
+      servers: data.servers.length,
+      databases: data.databases.length,
+      ssh: data.ssh.length,
+    },
+    filter: {
+      scoped: scope.kind !== "all",
+      query,
+      onClearSearch: () => setQuery(""),
+    },
     selected,
     activeProfileId: host.activeProfileId,
     activeTopology: host.activeTopology,

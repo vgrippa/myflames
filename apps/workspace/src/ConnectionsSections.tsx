@@ -2,11 +2,12 @@
 // Server connections and SSH connections. Presentational only: data and
 // callbacks come through ConnViewProps (connectionsModel.ts); styles live in
 // connections-sections.css (already imported from styles.ts).
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { TypeDot } from "./Connections";
 import { DataTable, Pill, StatusPill, ToolbarButton, type Column, type SortState, type Tone } from "./kit";
 import {
   type ConnDatabase,
+  type ConnFilterState,
   type ConnRef,
   type ConnServer,
   type ConnSsh,
@@ -119,10 +120,27 @@ const SERVER_DETAIL_COLUMNS: Record<WidthBand, string[]> = {
   tiny: ["topology", "ssh", "database"],
 };
 
+function filteredEmptyNote(filter: ConnFilterState, hasTopology: boolean): ReactNode {
+  if (filter.query.trim()) {
+    return (
+      <>
+        No matches.{" "}
+        <button type="button" className="text-button" onClick={filter.onClearSearch}>
+          Clear search
+        </button>
+      </>
+    );
+  }
+  return hasTopology ? "Nothing in this topology matches." : "None outside topologies.";
+}
+
 export function ServerConnectionsSection({
   databases,
   ssh,
   servers,
+  topologies,
+  totals,
+  filter,
   selected,
   activeProfileId,
   onSelect,
@@ -315,6 +333,11 @@ export function ServerConnectionsSection({
     else if (selectedElsewhere) setCursor("");
   }, [selectedKey, selectedElsewhere]);
 
+  const totalServers = totals?.servers ?? rows.length;
+  const isFiltered = rows.length < totalServers;
+  const isFilteredEmpty =
+    rows.length === 0 && totalServers > 0 && Boolean(filter && (filter.scoped || filter.query.trim()));
+
   return (
     <section
       ref={sectionRef}
@@ -324,8 +347,11 @@ export function ServerConnectionsSection({
     >
       <div className="connections-section-head">
         <h3 className="group-connections-title connections-section-title">Server connections</h3>
-        <span className="connections-section-count">
-          {rows.length} {rows.length === 1 ? "connection" : "connections"}
+        <span
+          className="connections-section-count"
+          aria-label={isFiltered ? `${rows.length} of ${totalServers} server connections` : undefined}
+        >
+          {isFiltered ? `${rows.length} of ${totalServers}` : `${rows.length} ${rows.length === 1 ? "connection" : "connections"}`}
         </span>
         {rows.length > 0 && (
           <ToolbarButton
@@ -342,7 +368,9 @@ export function ServerConnectionsSection({
       {rows.length === 0 ? (
         <div className="connections-section-empty">
           <p className="hint">
-            No server connections yet. Link an SSH connection to a database connection to manage its service.
+            {isFilteredEmpty && filter
+              ? filteredEmptyNote(filter, topologies.length > 0)
+              : "No server connections yet. Link an SSH connection to a database connection to manage its service."}
           </p>
           <ToolbarButton
             icon="plus"
@@ -420,6 +448,9 @@ export function SshConnectionsSection({
   databases,
   ssh,
   servers,
+  topologies,
+  totals,
+  filter,
   selected,
   onSelect,
   onOpen,
@@ -580,6 +611,11 @@ export function SshConnectionsSection({
     else if (selectedElsewhere) setCursor("");
   }, [selectedKey, selectedElsewhere]);
 
+  const totalSsh = totals?.ssh ?? rows.length;
+  const isFiltered = rows.length < totalSsh;
+  const isFilteredEmpty =
+    rows.length === 0 && totalSsh > 0 && Boolean(filter && (filter.scoped || filter.query.trim()));
+
   return (
     <section
       ref={sectionRef}
@@ -589,8 +625,11 @@ export function SshConnectionsSection({
     >
       <div className="connections-section-head">
         <h3 className="group-connections-title connections-section-title">SSH connections</h3>
-        <span className="connections-section-count">
-          {rows.length} {rows.length === 1 ? "connection" : "connections"}
+        <span
+          className="connections-section-count"
+          aria-label={isFiltered ? `${rows.length} of ${totalSsh} SSH connections` : undefined}
+        >
+          {isFiltered ? `${rows.length} of ${totalSsh}` : `${rows.length} ${rows.length === 1 ? "connection" : "connections"}`}
         </span>
         {rows.length > 0 && (
           <ToolbarButton
@@ -607,7 +646,9 @@ export function SshConnectionsSection({
       {rows.length === 0 ? (
         <div className="connections-section-empty">
           <p className="hint">
-            No SSH connections yet. Add one to transfer files or to manage a database server's service.
+            {isFilteredEmpty && filter
+              ? filteredEmptyNote(filter, topologies.length > 0)
+              : "No SSH connections yet. Add one to transfer files or to manage a database server's service."}
           </p>
           <ToolbarButton
             icon="plus"

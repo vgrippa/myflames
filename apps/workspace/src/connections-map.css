@@ -108,6 +108,7 @@
   color: var(--ink-secondary);
   background: var(--surface-muted);
   border-radius: 999px;
+  white-space: nowrap;
 }
 
 .cmap-add { margin-left: auto; flex: none; }
@@ -223,6 +224,22 @@
 .cmap-empty h3 { margin: 0; font-size: var(--text-lg); color: var(--ink); }
 .cmap-empty p { margin: 0; max-width: 56ch; font-size: var(--text-sm); }
 .cmap-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); }
+
+.cmap-empty-filtered {
+  margin: 0;
+  padding: var(--space-4);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+  text-align: center;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.cmap-hint .text-button,
+.cmap-empty-filtered .text-button {
+  padding: 0;
+}
 
 @media (prefers-reduced-motion: reduce) {
   .cmap-line { transition: none; }
