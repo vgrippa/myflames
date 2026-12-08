@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Abuse cases for the Connections area guards: ssh_ids of other record kinds,
 the SSH group writer, the under-lock group read and malformed ids."""
-"""Proposed abuse cases (scratch copy only, for test-author): the guards the mutation run found unpinned."""
 from contextlib import closing
 import json
 import sqlite3
