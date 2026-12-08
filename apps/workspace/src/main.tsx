@@ -3565,7 +3565,7 @@ function App() {
           )}
           {ready && mountFiles && (
             <div hidden={mode !== "files"}>
-              <FilesPlace profiles={profiles} />
+              <FilesPlace profiles={profiles} visible={mode === "files"} />
             </div>
           )}
           {ready && mode === "library" && <Library onOpen={openBundle} openPlanCount={plans.length}

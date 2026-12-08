@@ -3,7 +3,8 @@
 // transfer queue (FileBrowser.tsx). It does not use the workspace's database
 // connection: SSH connections are their own saved objects (filesApi.ts). The
 // open connection is remembered per viewer in localStorage; the list reads
-// once on the first visit and again after a save or delete. A row's menu
+// on the first visit, when the place becomes visible again, and updates after
+// a save or delete. A row's menu
 // actions (Edit…, Duplicate, Test connection, Copy address, Delete…) live
 // here, so they never select or connect by accident.
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -40,7 +41,7 @@ function storedSelection(): string {
   }
 }
 
-export function FilesPlace({ profiles }: { profiles: Profile[] }) {
+export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; visible?: boolean }) {
   const [connections, setConnections] = useState<SshConnection[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -53,33 +54,78 @@ export function FilesPlace({ profiles }: { profiles: Profile[] }) {
   const [deleting, setDeleting] = useState<SshConnection | null>(null);
   const [deleteError, setDeleteError] = useState("");
   const request = useRef<AbortController | null>(null);
+  const requestSeq = useRef(0);
+  const selectionSeq = useRef(0);
+  const connectionsRef = useRef(connections);
+  connectionsRef.current = connections;
+  const errorRef = useRef(error);
+  errorRef.current = error;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const clearedRef = useRef(cleared);
+  clearedRef.current = cleared;
+  const openIdRef = useRef("");
   const rowAction = useAction();
   const [rowActionId, setRowActionId] = useState("");
   const del = useAction();
+
+  const invalidatePendingLoad = useCallback(() => {
+    requestSeq.current += 1;
+    request.current?.abort();
+    request.current = null;
+    setLoading(false);
+  }, []);
 
   const load = useCallback(async () => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    setLoading(true);
+    const seq = ++requestSeq.current;
+    const selSeq = selectionSeq.current;
+    const initial = connectionsRef.current.length === 0;
+    // Keep the list and open browser mounted during background refreshes.
+    if (initial || errorRef.current) setLoading(true);
     setError("");
     try {
       const answer = await sshConnections(controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || requestSeq.current !== seq) return;
       setConnections(answer.connections);
+      if (selectionSeq.current === selSeq) {
+        const stored = storedSelection();
+        if (stored && answer.connections.some((c) => c.id === stored)) {
+          setCleared(false);
+          setSelectedId(stored);
+        } else if (!initial && !clearedRef.current) {
+          const currentOpen = openIdRef.current;
+          if (currentOpen && answer.connections.some((c) => c.id === currentOpen) && selectedIdRef.current !== currentOpen) {
+            // Keep a fallback-opened connection open when new connections sort ahead of it.
+            setSelectedId(currentOpen);
+          }
+        }
+      }
     } catch (e) {
-      if (!controller.signal.aborted) setError(errorText(e));
+      if (!controller.signal.aborted && requestSeq.current === seq) setError(errorText(e));
     } finally {
-      if (request.current === controller) {
+      if (request.current === controller && requestSeq.current === seq) {
         request.current = null;
         setLoading(false);
       }
     }
   }, []);
   useEffect(() => {
+    if (!visible) {
+      requestSeq.current += 1;
+      request.current?.abort();
+      request.current = null;
+      return;
+    }
     void load();
-    return () => request.current?.abort();
-  }, [load]);
+    return () => {
+      requestSeq.current += 1;
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [visible, load]);
 
   const select = (id: string) => {
     setSelectedId(id);
@@ -91,14 +137,18 @@ export function FilesPlace({ profiles }: { profiles: Profile[] }) {
   };
   // Opening is the only selection: a click, Enter, or the row menu's Open.
   const openConnection = (id: string) => {
+    selectionSeq.current += 1;
     setCleared(false);
     select(id);
   };
   // A remembered id that no longer exists falls back to the first connection;
   // an explicit delete (cleared) never opens another server by itself.
   const selected = connections.find((c) => c.id === selectedId) || (loading || cleared ? undefined : connections[0]);
+  openIdRef.current = selected?.id || "";
 
   const removeConnection = (id: string) => {
+    invalidatePendingLoad();
+    selectionSeq.current += 1;
     setConnections((list) => list.filter((c) => c.id !== id));
     // The open one may have come from the fallback, not from selectedId.
     if (id === selectedId || id === selected?.id) {
@@ -234,6 +284,7 @@ export function FilesPlace({ profiles }: { profiles: Profile[] }) {
           existingNames={connections.map((c) => c.name)}
           onClose={() => setSheet(null)}
           onSaved={(saved) => {
+            invalidatePendingLoad();
             setSheet(null);
             setConnections((list) =>
               [...list.filter((c) => c.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name)),
