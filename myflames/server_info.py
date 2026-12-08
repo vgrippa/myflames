@@ -209,12 +209,12 @@ VILLAGESQL_VARIABLES = frozenset((
 ))
 
 # VillageSQL system variables marked sensitive in upstream `main` source
-# (`../villagesql-server` commit `4ddadf842ff`: `sys_var.h:110-119`, `.sensitive()`
-# at `preview/sys_var.h:178-181`, `PLUGIN_VAR_SENSITIVE` at `sys_var.cc:466`).
+# (`../villagesql-server` commit `4ddadf842ff`: `abi/preview/sys_var.h:110-119`, `.sensitive()`
+# at `preview/sys_var.h:178-182`, `PLUGIN_VAR_SENSITIVE` at `services/preview/sys_var.cc:466`).
 # Released VillageSQL 0.0.8 (`release/0.0.8`, `publish/*_0.0.8`) lacks commit
 # `4ddadf842ff` and does not mark variables sensitive yet.
 VILLAGESQL_SENSITIVE_VARIABLES = frozenset((
-    # Bundled `vsql-rest` extension (`dev_server/bundled_extensions.txt:36`).
+    # Bundled `vsql-rest` extension (`villagesql/dev_server/bundled_extensions.txt:36`).
     "vsql_rest.jwt_secret",
     # Only `.sensitive()` sys_var in `villagesql-server` `main`:
     # `villagesql/test-extensions/vsql-sys-var-sensitive-test/src/extension.cc:48-49`.

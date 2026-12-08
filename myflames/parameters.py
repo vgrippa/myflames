@@ -274,12 +274,20 @@ def read_parameters(reader, server, notes, checks):
         data["catalog_rows"] = reader.optional(MARIADB_SQL, "information_schema.SYSTEM_VARIABLES", local_notes)
     # Batch output prints SQL NULL and the text NULL alike: read those values again exactly.
     value_rows = data.get("rows") if server.engine == "mysql" else data.get("catalog_rows")
-    resolved = _resolve_nulls(reader, server.engine, value_rows, local_notes)
+    flag_col = 2 if server.engine == "mysql" else len(_CATALOG_KEYS)
+    known_sensitive = _sensitive_map(
+        None,
+        (value_rows or [], flag_col),
+        (data.get("info_rows"), len(_INFO_KEYS)),
+        (data.get("metadata_rows"), len(_METADATA_KEYS)),
+    )
+    resolved, null_sensitive = _resolve_nulls(reader, server.engine, value_rows, local_notes,
+                                              sensitive_names=known_sensitive)
     # The enclosing report may already say the same thing (config_review's 5.7 note).
     notes.extend(n for n in local_notes if n not in notes)
     report = compute_parameters(server.engine, server.version_tuple, checks=checks, notes=local_notes,
                                 flavor=getattr(server, "flavor", None), base=getattr(server, "base", None),
-                                sensitive_names=_sensitive_map(None, (value_rows or [], 2 if server.engine == "mysql" else len(_CATALOG_KEYS))),
+                                sensitive_names=known_sensitive | null_sensitive,
                                 **data)
     if not resolved:
         # SQL NULL and the text NULL are still indistinguishable for some values.
@@ -295,33 +303,40 @@ MARIADB_EXACT_SQL = ("SELECT VARIABLE_NAME, GLOBAL_VALUE IS NULL, HEX(GLOBAL_VAL
                      "FROM information_schema.SYSTEM_VARIABLES WHERE VARIABLE_NAME IN (%s)")
 
 
-def _resolve_nulls(reader, engine, rows, notes):
+def _resolve_nulls(reader, engine, rows, notes, sensitive_names=None):
     """Replace a None value (column 1) with the exact value from the variable
     catalog: SQL NULL stays None, the text 'NULL' becomes 'NULL'. Names
     outside the variable name syntax, names the catalog does not return and a
-    failed read (one note) keep None. False when a read failed."""
+    failed read (one note) keep None. Returns ``(resolved, sensitive_names)``."""
+    flag_col = 2 if engine == "mysql" else len(_CATALOG_KEYS)
+    known_sensitive = {n.lower() for n in (sensitive_names or ()) if isinstance(n, str) and n}
     pending = {row[0].lower(): row for row in rows or []
                if len(row) > 1 and row[1] is None and row[0] and variables._NAME.match(row[0].lower())
-               and not dbops.sensitive(row[0]) and not dbops.row_sensitive_flag(row, 2)}
+               and not dbops.sensitive(row[0]) and row[0].lower() not in known_sensitive
+               and not dbops.row_sensitive_flag(row, flag_col)}
+    discovered = set()
     names = sorted(pending)
     if not names:
-        return True
+        return True, discovered
     for start in range(0, len(names), NULL_CHUNK):
         chunk = names[start:start + NULL_CHUNK]
         quoted = ", ".join("'%s'" % (n if engine == "mysql" else n.upper()) for n in chunk)
         found = reader.optional((MYSQL_EXACT_SQL if engine == "mysql" else MARIADB_EXACT_SQL) % quoted,
                                 "values shown as NULL", notes)
         if found is None:
-            return False
+            return False, discovered
         for cells in found:
-            row = pending.get((cells[0] or "").lower()) if len(cells) >= 3 else None
+            name = (cells[0] or "").lower() if len(cells) >= 3 else ""
+            row = pending.get(name)
             if row is None:
                 continue
-            if dbops.row_sensitive_flag(cells, 3) and isinstance(row, list) and len(row) == 2:
-                row.append(True)
+            if dbops.row_sensitive_flag(cells, 3):
+                discovered.add(name)
+                if isinstance(row, list) and cells[1] == "0":
+                    row[1] = dbops.REDACTED
                 continue
             try:
                 row[1] = variables._decode_value(cells[1:3])
             except ValueError:
                 pass
-    return True
+    return True, discovered

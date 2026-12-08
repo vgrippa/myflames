@@ -157,20 +157,35 @@ NOT_CHECKED = (
 # ---- running the views ------------------------------------------------------------------------
 
 
-_CONFIG_SECRET_LINE = (
-    re.compile(
-        r"(?im)^(\s*(?:(?:loose|maximum|persisted)[-_])?(?:"
-        + "|".join(sorted((re.escape(n) for n in dbops._SECRET_VARIABLES), key=len, reverse=True))
-        + r")\s*=\s*)([^\r\n#]*?)(\s*(?:#.*)?)$"
+def _config_secret_pattern(names):
+    ordered = sorted({n for n in names if isinstance(n, str) and n}, key=len, reverse=True)
+    if not ordered:
+        return None
+    alternatives = "|".join(
+        r"[-_]".join(re.escape(part) for part in re.split(r"[-_]", name))
+        for name in ordered
     )
-    if dbops._SECRET_VARIABLES else None
-)
+    # Redact the entire value RHS on matching option lines so secrets containing '#'
+    # (quoted or unquoted) never leak after '#', and match '-'/'_' interchangeably
+    # per MySQL option-file rules (mysys/my_getopt.cc).
+    return re.compile(
+        r"(?im)^(\s*(?:--)?(?:(?:loose|maximum|persisted)[-_])?(?:"
+        + alternatives
+        + r")\s*=\s*)[^\r\n]*"
+    )
 
 
-def _redact_config(text):
+_CONFIG_SECRET_LINE = _config_secret_pattern(dbops._SECRET_VARIABLES)
+
+
+def _redact_config(text, extra_names=None):
     redacted = dbops.redact(text)
     if _CONFIG_SECRET_LINE is not None:
-        redacted = _CONFIG_SECRET_LINE.sub(r"\1[redacted]\3", redacted)
+        redacted = _CONFIG_SECRET_LINE.sub(r"\1[redacted]", redacted)
+    if extra_names:
+        extra_re = _config_secret_pattern(extra_names)
+        if extra_re is not None:
+            redacted = extra_re.sub(r"\1[redacted]", redacted)
     return redacted
 
 
@@ -435,6 +450,18 @@ def _redact_setting(setting):
     return out
 
 
+def _sensitive_setting_names(settings):
+    names = []
+    for setting in settings or ():
+        if not isinstance(setting, dict) or not setting.get("sensitive"):
+            continue
+        for key in ("name", "alias"):
+            val = setting.get(key)
+            if isinstance(val, str) and val:
+                names.append(val)
+    return names
+
+
 def _finding(fid, family, status, title, headline="", verdict="", why="", rule=None, caveat=None, action=None,
              numbers=(), settings=(), links=(), source=None, learn=None, impact=None, attribution=None):
     verdict = verdict or ""
@@ -448,17 +475,19 @@ def _finding(fid, family, status, title, headline="", verdict="", why="", rule=N
     for link in links:
         if link and link not in unique:
             unique.append(link)
+    redacted_settings = [_redact_setting(s) for s in settings if s]
+    extra_secret_names = _sensitive_setting_names(redacted_settings)
     if isinstance(action, dict):
         action = dict(action)
         if isinstance(action.get("sql"), str):
             action["sql"] = dbops.redact(action["sql"])
         if isinstance(action.get("config"), str):
-            action["config"] = _redact_config(action["config"])
+            action["config"] = _redact_config(action["config"], extra_names=extra_secret_names)
     return {"id": fid, "family": family, "status": status if status in STATUS_RANK else "unknown", "title": title,
             "headline": headline or "", "verdict": dbops.redact(verdict) if verdict else "",
             "why": dbops.redact(why) if why else "", "rule": rule, "caveat": dbops.redact(caveat) if caveat else caveat,
             "action": action, "numbers": [n for n in numbers if n],
-            "settings": [_redact_setting(s) for s in settings if s],
+            "settings": redacted_settings,
             "links": unique, "source": source, "learn": learn,
             "impact": impact if isinstance(impact, (int, float)) and not isinstance(impact, bool) else None,
             "attribution": attribution}
@@ -1816,12 +1845,13 @@ def _sanitize_report(report):
             item = dict(f)
             if isinstance(item.get("settings"), list):
                 item["settings"] = [_redact_setting(s) for s in item["settings"]]
+            extra_secret_names = _sensitive_setting_names(item.get("settings"))
             if isinstance(item.get("action"), dict):
                 act = dict(item["action"])
                 if isinstance(act.get("sql"), str):
                     act["sql"] = dbops.redact(act["sql"])
                 if isinstance(act.get("config"), str):
-                    act["config"] = _redact_config(act["config"])
+                    act["config"] = _redact_config(act["config"], extra_names=extra_secret_names)
                 item["action"] = act
             for field in ("verdict", "why", "caveat"):
                 if isinstance(item.get(field), str):

@@ -116,7 +116,7 @@ class VariablesSensitiveDetectionTests(unittest.TestCase):
                 return "mysql-8.4_0.0.9-dev\n"
             if "performance_schema.variables_info" in sql:
                 return "myflames:info\nmyflames:persisted\n"
-            if "SELECT @@custom_ext.api_token" in sql:
+            if "SELECT @@`custom_ext`.`api_token`" in sql:
                 raise connector.ConnectorError(
                     "ERROR 1227 (42000): Access denied; you need (at least one of) "
                     "the SENSITIVE_VARIABLES_OBSERVER privilege(s) for this operation")
@@ -140,7 +140,7 @@ class VariablesSensitiveDetectionTests(unittest.TestCase):
                 return "mysql-8.4_0.0.9-dev\n"
             if "performance_schema.variables_info" in sql:
                 return "myflames:info\nmyflames:persisted\n"
-            if "SELECT @@no_such.var" in sql:
+            if "SELECT @@`no_such`.`var`" in sql:
                 raise connector.ConnectorError("ERROR 1193 (HY000): Unknown system variable 'no_such.var'")
             raise AssertionError("Unexpected SQL: " + sql)
 
@@ -544,6 +544,652 @@ class ExtensionsTopologyAndReportSensitiveTests(unittest.TestCase):
             self.assertNotIn(tok, exported, fmt)
             self.assertNotIn(jwt, exported, fmt)
             self.assertIn("[redacted]", exported, fmt)
+
+
+class AbuseCaseSensitiveFixRoundTests(unittest.TestCase):
+    def _sensitive_expect(self, conn, name, value):
+        plan = variables.plan_change(conn, name, value, "global", grants=True)
+        self.assertEqual(plan["status"], "ready")
+        return plan
+
+    def test_f1_apply_change_early_refusals_redact_server_reported_sensitive(self):
+        old_secret = "f1-old-secret-101"
+        new_secret = "f1-early-refusal-secret-999"
+
+        def handler(sql, extra_flags=None, timeout=None):
+            if "SHOW GLOBAL VARIABLES" in sql:
+                return _vsql_global_header_rows([("custom_ext.f1_secret", old_secret, "1")]) + "myflames:session\n"
+            if "SELECT @@villagesql_server_version" in sql:
+                return "mysql-8.4_0.0.9-dev\n"
+            if "performance_schema.variables_info" in sql:
+                return "myflames:info\nDYNAMIC\t\t\t\t\t\t\t1\nmyflames:persisted\n"
+            if "SHOW GRANTS" in sql:
+                return "GRANT SYSTEM_VARIABLES_ADMIN, SENSITIVE_VARIABLES_OBSERVER ON *.* TO `root`@`localhost`\n"
+            raise AssertionError("Unexpected SQL: " + sql)
+
+        conn = _StubConn(handler)
+        plan = self._sensitive_expect(conn, "custom_ext.f1_secret", new_secret)
+        req = {"name": "custom_ext.f1_secret", "mode": "global", "requested": new_secret}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = workspace_store.WorkspaceStore(Path(tmp) / "ws.db")
+
+            # 1) confirmed=False (needs_confirmation)
+            audit1 = dbops.AuditTrail(store, "set_global", "ui",
+                                      connection={"host": "127.0.0.1", "port": 3306, "user": "root"})
+            res_confirm = variables.apply_change(
+                conn, req, plan["expect"],
+                decision={"action": "confirm", "mode": "confirm", "text": "Confirm change."},
+                confirmed=False, audit=audit1,
+            )
+            self.assertEqual(res_confirm["status"], "needs_confirmation")
+            self.assertEqual(res_confirm["requested"], "[redacted]")
+            self.assertEqual(res_confirm["plan"]["statement"], "[redacted]")
+
+            # 2) read_only refusal
+            audit2 = dbops.AuditTrail(store, "set_global", "ui",
+                                      connection={"host": "127.0.0.1", "port": 3306, "user": "root"})
+            res_ro = variables.apply_change(
+                conn, req, plan["expect"],
+                decision={"action": "refuse", "mode": "refuse", "text": "Connection is read-only."},
+                confirmed=True, audit=audit2,
+            )
+            self.assertEqual(res_ro["status"], "refused")
+            self.assertEqual(res_ro["outcome"], "read_only")
+            self.assertEqual(res_ro["requested"], "[redacted]")
+            self.assertEqual(res_ro["plan"]["statement"], "[redacted]")
+
+            # 3) identity_outcome refusal from read_variable (server UUID flips between Call 1 and Call 2)
+            flip_conn = None
+
+            def id_flip(sql, extra_flags=None, timeout=None):
+                if "SHOW GLOBAL VARIABLES" in sql:
+                    flip_conn._identity = dict(flip_conn._identity, server_uuid="99999999-2222-3333-4444-555555555555")
+                    return _vsql_global_header_rows([("custom_ext.f1_secret", old_secret, "1")]) + "myflames:session\n"
+                if "SELECT @@villagesql_server_version" in sql:
+                    return "mysql-8.4_0.0.9-dev\n"
+                return "myflames:info\nDYNAMIC\t\t\t\t\t\t\t1\nmyflames:persisted\n"
+
+            flip_conn = _StubConn(id_flip)
+            audit3 = dbops.AuditTrail(store, "set_global", "ui",
+                                      connection={"host": "127.0.0.1", "port": 3306, "user": "root"})
+            res_id = variables.apply_change(
+                flip_conn, req, plan["expect"],
+                decision={"action": "allow", "mode": "allow"},
+                confirmed=True, audit=audit3,
+            )
+            self.assertEqual(res_id["status"], "refused")
+            self.assertIn(res_id["outcome"], ("identity_mismatch", "identity_unavailable"))
+            self.assertEqual(res_id["requested"], "[redacted]")
+            self.assertEqual(res_id["plan"]["statement"], "[redacted]")
+
+            for payload in (res_confirm, res_ro, res_id, store.audit_records()):
+                encoded = json.dumps(payload)
+                self.assertNotIn(new_secret, encoded)
+                self.assertNotIn(old_secret, encoded)
+            for fmt in ("json", "csv"):
+                exported = dbops.audit_export(store, fmt=fmt)["content"]
+                self.assertNotIn(new_secret, exported)
+                self.assertNotIn(old_secret, exported)
+
+    def test_f4_missing_value_bindings_refuses_as_changed_variable_without_keyerror(self):
+        old_secret = "f4-old-secret-111"
+        new_secret = "f4-new-secret-222"
+        state = {"flag": False}
+
+        def handler(sql, extra_flags=None, timeout=None):
+            if "SHOW GLOBAL VARIABLES" in sql:
+                row = ("custom_ext.f4_mid", old_secret, "1") if state["flag"] else ("custom_ext.f4_mid", old_secret)
+                return _vsql_global_header_rows([row]) + "myflames:session\n"
+            if "SELECT @@villagesql_server_version" in sql:
+                return "mysql-8.4_0.0.9-dev\n"
+            if "performance_schema.variables_info" in sql:
+                tail = "\t1" if state["flag"] else ""
+                return "myflames:info\nDYNAMIC\t\t\t\t\t\t%s\nmyflames:persisted\n" % tail
+            if "SHOW GRANTS" in sql:
+                return "GRANT SYSTEM_VARIABLES_ADMIN, SENSITIVE_VARIABLES_OBSERVER ON *.* TO `root`@`localhost`\n"
+            raise AssertionError("Unexpected SQL: " + sql)
+
+        conn = _StubConn(handler)
+        # Plan created BEFORE server marks variable sensitive: expect lacks value_bindings.
+        plan = variables.plan_change(conn, "custom_ext.f4_mid", new_secret, "global", grants=True)
+        self.assertEqual(plan["status"], "ready")
+        self.assertNotIn("value_bindings", plan["expect"])
+
+        # Server now marks variable sensitive before apply.
+        state["flag"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            store = workspace_store.WorkspaceStore(Path(tmp) / "ws.db")
+            audit = dbops.AuditTrail(store, "set_global", "ui",
+                                     connection={"host": "127.0.0.1", "port": 3306, "user": "root"})
+            res = variables.apply_change(
+                conn,
+                {"name": "custom_ext.f4_mid", "mode": "global", "requested": new_secret},
+                plan["expect"],
+                decision={"action": "allow", "mode": "allow"},
+                confirmed=True,
+                audit=audit,
+            )
+            self.assertEqual(res["status"], "refused")
+            self.assertEqual(res["outcome"], "changed_variable")
+            self.assertEqual(res["requested"], "[redacted]")
+            for blob in (json.dumps(res), json.dumps(store.audit_records()),
+                         dbops.audit_export(store, fmt="json")["content"]):
+                self.assertNotIn(old_secret, blob)
+                self.assertNotIn(new_secret, blob)
+
+    def test_f4_post_discovery_exception_redacts_error_and_ui_audit(self):
+        old_secret = "f4-exc-old-301"
+        new_secret = "f4-exc-secret-333"
+        phase = {"apply": False}
+
+        def handler(sql, extra_flags=None, timeout=None):
+            if "SHOW GLOBAL VARIABLES" in sql:
+                row = ("custom_ext.f4_exc", old_secret, "1") if phase["apply"] else ("custom_ext.f4_exc", old_secret)
+                return _vsql_global_header_rows([row]) + "myflames:session\n"
+            if "SELECT @@villagesql_server_version" in sql:
+                return "mysql-8.4_0.0.9-dev\n"
+            if "performance_schema.variables_info" in sql:
+                if phase["apply"]:
+                    raise connector.ConnectorError(
+                        "ERROR 2013 (HY000): Lost connection quoting %s and %s" % (old_secret, new_secret))
+                return "myflames:info\nDYNAMIC\t\t\t\t\t\t\nmyflames:persisted\n"
+            if "SHOW GRANTS" in sql:
+                return "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `root`@`localhost`\n"
+            raise AssertionError("Unexpected SQL: " + sql)
+
+        conn = _StubConn(handler)
+        conn_dict = {"host": "127.0.0.1", "port": 3306, "user": "root"}
+        with tempfile.TemporaryDirectory() as tmp:
+            store = workspace_store.WorkspaceStore(Path(tmp) / "ws.db")
+            ws = type("WS", (), {"store": store})()
+            policy_pair = ({"type": "development", "read_only": False},
+                           {"action": "allow", "tone": "ok", "title": "", "text": "",
+                            "connection_type": "development", "read_only": False})
+            with mock.patch.object(ui, "_group_guarded_connection",
+                                   return_value=mock.MagicMock(__enter__=lambda s: conn, __exit__=lambda s, *a: False)), \
+                    mock.patch.object(ui, "_variable_policy", return_value=policy_pair):
+                # Plan succeeds when variable is not yet flagged sensitive.
+                plan = ui._variable_plan(
+                    {"name": "custom_ext.f4_exc", "mode": "global", "value": new_secret, "connection": conn_dict},
+                    ws,
+                )
+            self.assertEqual(plan["status"], "ready")
+            self.assertNotIn("value_bindings", plan["expect"])
+
+            # Server marks variable sensitive on re-read, and an error is raised AFTER discovery
+            # (simulating a post-discovery failure inside apply_change before audit completion).
+            phase["apply"] = True
+            real_build = variables.build_plan
+
+            def boom_after_discovery(v, requested, mode, grants=None):
+                res = real_build(v, requested, mode, grants)
+                # Force sensitivity propagation to run first, then fail as if a post-discovery ValueError occurred.
+                return res
+
+            def fail_after_discovery(sql, extra_flags=None, timeout=None):
+                if "SHOW GLOBAL VARIABLES" in sql:
+                    return _vsql_global_header_rows([("custom_ext.f4_exc", old_secret, "1")]) + "myflames:session\n"
+                if "SELECT @@villagesql_server_version" in sql:
+                    return "mysql-8.4_0.0.9-dev\n"
+                if "performance_schema.variables_info" in sql:
+                    return "myflames:info\nDYNAMIC\t\t\t\t\t\t\t1\nmyflames:persisted\n"
+                raise AssertionError("Unexpected SQL: " + sql)
+
+            # 1) Direct post-discovery ValueError (e.g. failure after _is_sensitive(v) is discovered):
+            #    apply_change must redact the exception and set sensitive_variable=True, and
+            #    ui._variable_apply's except block must wrap audit before calling audit.fail.
+            def boom_check(*args, **kwargs):
+                raise ValueError("Internal boom quoting %s and %s" % (old_secret, new_secret))
+
+            with mock.patch.object(ui, "_group_guarded_connection",
+                                   return_value=mock.MagicMock(__enter__=lambda s: _StubConn(fail_after_discovery),
+                                                               __exit__=lambda s, *a: False)), \
+                    mock.patch.object(ui, "_variable_policy", return_value=policy_pair), \
+                    mock.patch.object(variables, "_same", side_effect=boom_check):
+                with self.assertRaises(ValueError) as ctx:
+                    ui._variable_apply(
+                        {"name": "custom_ext.f4_exc", "mode": "global", "value": new_secret,
+                         "confirmed": True, "expect": plan["expect"], "connection": conn_dict},
+                        ws,
+                    )
+            self.assertNotIn(old_secret, str(ctx.exception))
+            self.assertNotIn(new_secret, str(ctx.exception))
+            self.assertTrue(getattr(ctx.exception, "sensitive_variable", False))
+
+            # 1b) Post-discovery unknown write timeout (variable_write_unknown=True) after apply_change
+            #     discovers sensitivity: ui._variable_apply must wrap audit and return redacted status="unknown".
+            ws_unk = type("WS", (), {"store": store})()
+            phase["apply"] = False
+            with mock.patch.object(ui, "_group_guarded_connection",
+                                   return_value=mock.MagicMock(__enter__=lambda s: conn, __exit__=lambda s, *a: False)), \
+                    mock.patch.object(ui, "_variable_policy", return_value=policy_pair):
+                plan_unk = ui._variable_plan(
+                    {"name": "custom_ext.f4_exc", "mode": "global", "value": new_secret, "connection": conn_dict},
+                    ws_unk,
+                )
+
+            def boom_timeout(*args, **kwargs):
+                err = connector.ConnectorError("ERROR 2013 (HY000): Lost connection quoting %s" % new_secret)
+                err.variable_write_unknown = True
+                raise err
+
+            with mock.patch.object(ui, "_group_guarded_connection",
+                                   return_value=mock.MagicMock(__enter__=lambda s: _StubConn(fail_after_discovery),
+                                                               __exit__=lambda s, *a: False)), \
+                    mock.patch.object(ui, "_variable_policy", return_value=policy_pair), \
+                    mock.patch.object(variables, "_same", side_effect=boom_timeout):
+                res_unk = ui._variable_apply(
+                    {"name": "custom_ext.f4_exc", "mode": "global", "value": new_secret,
+                     "confirmed": True, "expect": plan_unk["expect"], "connection": conn_dict},
+                    ws_unk,
+                )
+            self.assertEqual(res_unk["status"], "unknown")
+            self.assertEqual(res_unk["requested"], "[redacted]")
+            self.assertNotIn(old_secret, json.dumps(res_unk))
+            self.assertNotIn(new_secret, json.dumps(res_unk))
+
+            # 2) Post-discovery ConnectorError during read_variable (Call 2 drops connection after Call 1 flagged sensitive):
+            #    neither the returned refusal nor the audit trail may leak secrets.
+            ws2 = type("WS", (), {"store": store})()
+            phase["apply"] = False
+            with mock.patch.object(ui, "_group_guarded_connection",
+                                   return_value=mock.MagicMock(__enter__=lambda s: conn, __exit__=lambda s, *a: False)), \
+                    mock.patch.object(ui, "_variable_policy", return_value=policy_pair):
+                plan2 = ui._variable_plan(
+                    {"name": "custom_ext.f4_exc", "mode": "global", "value": new_secret, "connection": conn_dict},
+                    ws2,
+                )
+            phase["apply"] = True
+            with mock.patch.object(ui, "_group_guarded_connection",
+                                   return_value=mock.MagicMock(__enter__=lambda s: conn, __exit__=lambda s, *a: False)), \
+                    mock.patch.object(ui, "_variable_policy", return_value=policy_pair):
+                res2 = ui._variable_apply(
+                    {"name": "custom_ext.f4_exc", "mode": "global", "value": new_secret,
+                     "confirmed": True, "expect": plan2["expect"], "connection": conn_dict},
+                    ws2,
+                )
+            self.assertEqual(res2["status"], "refused")
+            self.assertNotIn(old_secret, json.dumps(res2))
+            self.assertNotIn(new_secret, json.dumps(res2))
+            for blob in (json.dumps(store.audit_records()), dbops.audit_export(store, fmt="json")["content"],
+                         dbops.audit_export(store, fmt="csv")["content"]):
+                self.assertNotIn(old_secret, blob)
+                self.assertNotIn(new_secret, blob)
+                self.assertIn("[redacted]", blob)
+
+    def test_f5_decline_before_plan_and_server_side_memory(self):
+        secret_ui = "f5-ui-decline-secret-401"
+        secret_mem_var = "f5-mem-var-secret-402"
+        secret_mem_cfg = "f5-mem-cfg-secret-403"
+        secret_mem_tok = "f5-mem-tok-secret-404"
+        conn_dict = {"host": "127.0.0.1", "port": 3306, "user": "root"}
+
+        def handler(sql, extra_flags=None, timeout=None):
+            if "SHOW GLOBAL VARIABLES" in sql:
+                return _vsql_global_header_rows([
+                    ("custom_ext.mem_var", "old-v", "1"),
+                    ("custom_ext.mem_tok", "old-t", "1"),
+                ]) + "myflames:session\n"
+            if "SELECT @@villagesql_server_version" in sql:
+                return "mysql-8.4_0.0.9-dev\n"
+            if "performance_schema.variables_info" in sql:
+                return "myflames:info\nDYNAMIC\t\t\t\t\t\t\t1\nmyflames:persisted\n"
+            if "SHOW GRANTS" in sql:
+                return "GRANT SYSTEM_VARIABLES_ADMIN, SENSITIVE_VARIABLES_OBSERVER ON *.* TO `root`@`localhost`\n"
+            raise AssertionError("Unexpected SQL: " + sql)
+
+        conn = _StubConn(handler)
+        policy_pair = ({"type": "development", "read_only": False},
+                       {"action": "allow", "tone": "ok", "title": "", "text": "",
+                        "connection_type": "development", "read_only": False})
+        with tempfile.TemporaryDirectory() as tmp:
+            store = workspace_store.WorkspaceStore(Path(tmp) / "ws.db")
+            ws = type("WS", (), {"store": store})()
+            with mock.patch.object(ui, "_group_guarded_connection",
+                                   return_value=mock.MagicMock(__enter__=lambda s: conn, __exit__=lambda s, *a: False)), \
+                    mock.patch.object(ui, "_variable_policy", return_value=policy_pair):
+                # 1) Decline with explicit sensitive: True (as Config.tsx sends) before any plan arrives.
+                res_ui = ui._variable_apply(
+                    {"name": "custom_ext.ui_flag", "mode": "global", "value": secret_ui,
+                     "declined": True, "expect": None, "reviewed_statement": None,
+                     "sensitive": True, "connection": conn_dict},
+                    ws,
+                )
+                self.assertEqual(res_ui["status"], "declined")
+                self.assertEqual(res_ui["requested"], "[redacted]")
+
+                # 2) Server remembers sensitivity from /api/live/variable, then client cancels with NO sensitive flag and expect=None.
+                v_read = ui._variable_response(
+                    "/api/live/variable", {"name": "custom_ext.mem_var", "connection": conn_dict}, ws)
+                self.assertTrue(v_read["sensitive"])
+                res_var = ui._variable_apply(
+                    {"name": "custom_ext.mem_var", "mode": "global", "value": secret_mem_var,
+                     "declined": True, "expect": None, "reviewed_statement": None,
+                     "connection": dict(conn_dict, read_only=True)},
+                    ws,
+                )
+                self.assertEqual(res_var["status"], "declined")
+                self.assertEqual(res_var["requested"], "[redacted]")
+
+                # 3) Server remembers sensitivity from /api/live/config, then client cancels with NO sensitive flag and expect=None.
+                fake_cfg = {"parameters": {"items": [{"name": "custom_ext.mem_cfg", "sensitive": True}]}}
+                with mock.patch("myflames.config_review.config_report", return_value=fake_cfg):
+                    ui._discover_response("/api/live/config", {"connection": conn_dict}, ws)
+                res_cfg = ui._variable_apply(
+                    {"name": "custom_ext.mem_cfg", "mode": "global", "value": secret_mem_cfg,
+                     "declined": True, "expect": None, "reviewed_statement": None,
+                     "connection": conn_dict},
+                    ws,
+                )
+                self.assertEqual(res_cfg["status"], "declined")
+                self.assertEqual(res_cfg["requested"], "[redacted]")
+
+                # 4) Server remembers sensitive review_token even if revoked/stale or connection metadata differs.
+                plan = ui._variable_plan(
+                    {"name": "custom_ext.mem_tok", "mode": "global", "value": secret_mem_tok, "connection": conn_dict},
+                    ws,
+                )
+                token = plan["expect"]["review_token"]
+                # Revoke once so decline hits declined_stale with expect=None and no sensitive flag.
+                ui._review_tokens(ws).revoke(token)
+                res_tok = ui._variable_apply(
+                    {"name": "custom_ext.mem_tok", "mode": "global", "value": secret_mem_tok,
+                     "declined": True, "expect": None, "reviewed_statement": None,
+                     "review_token": token,
+                     "connection": {"host": "10.0.0.99", "port": 3307, "user": "other"}},
+                    ws,
+                )
+                self.assertEqual(res_tok["status"], "declined")
+                self.assertEqual(res_tok["outcome"], "declined_stale")
+                self.assertEqual(res_tok["requested"], "[redacted]")
+
+            all_blobs = [json.dumps(x) for x in (res_ui, res_var, res_cfg, res_tok, store.audit_records())]
+            all_blobs.append(dbops.audit_export(store, fmt="json")["content"])
+            all_blobs.append(dbops.audit_export(store, fmt="csv")["content"])
+            for secret in (secret_ui, secret_mem_var, secret_mem_cfg, secret_mem_tok):
+                for blob in all_blobs:
+                    self.assertNotIn(secret, blob)
+
+    def test_f2_resolve_nulls_mariadb_and_mysql_falsy_col(self):
+        mdb_secret = "f2-mdb-null-secret-555"
+        mdb_def = "f2-mdb-default-secret-556"
+        mysql_secret = "f2-mysql-falsy-secret-557"
+
+        # 1) MariaDB catalog row flagged sensitive at col 14 must NOT be re-queried by _resolve_nulls.
+        def mdb_flagged_handler(sql, extra_flags=None, timeout=None):
+            if "WHERE VARIABLE_SCOPE <> 'SESSION ONLY'" in sql:
+                return ("CUSTOM_MDB.FLAGGED\tNULL\tCONFIG\t%s\tGLOBAL\tVARCHAR\tNULL\tNULL\tNULL\tNULL\tNO\tNULL\tdoc\tBOTH\t1\n"
+                        % mdb_def)
+            if "GLOBAL_VALUE IS NULL" in sql:
+                raise AssertionError("MariaDB sensitive NULL row should not be re-queried: " + sql)
+            raise AssertionError("Unexpected SQL: " + sql)
+
+        mdb_server = perf_common.Server({"version": "11.4.13-MariaDB", "version_comment": "MariaDB Server"}, {"Uptime": "10"})
+        rep1 = parameters.read_parameters(perf_common.Reader(_StubConn(mdb_flagged_handler), variables.TAG), mdb_server, [], [])
+        item1 = {i["name"]: i for i in rep1["items"]}["custom_mdb.flagged"]
+        self.assertTrue(item1["sensitive"])
+        self.assertIsNone(item1["value"])
+        self.assertEqual(item1["default"], "[redacted]")
+        self.assertNotIn(mdb_def, json.dumps(rep1))
+
+        # 2) MariaDB 14-col catalog row unflagged initially, then _resolve_nulls returns cells[3] = "1".
+        def mdb_late_flag_handler(sql, extra_flags=None, timeout=None):
+            if "WHERE VARIABLE_SCOPE <> 'SESSION ONLY'" in sql:
+                return ("CUSTOM_MDB.LATE\tNULL\tCONFIG\t%s\tGLOBAL\tVARCHAR\tNULL\tNULL\tNULL\tNULL\tNO\tNULL\tdoc\tBOTH\n"
+                        % mdb_def)
+            if "GLOBAL_VALUE IS NULL" in sql:
+                return "CUSTOM_MDB.LATE\t0\t%s\t1\n" % mdb_secret.encode("utf-8").hex()
+            raise AssertionError("Unexpected SQL: " + sql)
+
+        rep2 = parameters.read_parameters(perf_common.Reader(_StubConn(mdb_late_flag_handler), variables.TAG), mdb_server, [], [])
+        item2 = {i["name"]: i for i in rep2["items"]}["custom_mdb.late"]
+        self.assertTrue(item2["sensitive"])
+        self.assertEqual(item2["value"], "[redacted]")
+        self.assertEqual(item2["default"], "[redacted]")
+        self.assertNotIn(mdb_secret, json.dumps(rep2))
+        self.assertNotIn(mdb_def, json.dumps(rep2))
+
+        # 3) MySQL row with falsy 3rd column ("0"), then _resolve_nulls returns cells[3] = "1".
+        def mysql_falsy_handler(sql, extra_flags=None, timeout=None):
+            if sql.endswith("SHOW GLOBAL VARIABLES"):
+                return "custom_ext.falsy_col\tNULL\t0\n"
+            if "performance_schema.variables_info" in sql:
+                return ""
+            if "performance_schema.persisted_variables" in sql:
+                return ""
+            if "performance_schema.global_variables" in sql:
+                return "custom_ext.falsy_col\t0\t%s\t1\n" % mysql_secret.encode("utf-8").hex()
+            raise AssertionError("Unexpected SQL: " + sql)
+
+        mysql_server = perf_common.Server(
+            {"version": "8.4.11-villagesql-0.0.9-dev", "villagesql_server_version": "mysql-8.4_0.0.9-dev"},
+            {"Uptime": "10"},
+        )
+        rep3 = parameters.read_parameters(perf_common.Reader(_StubConn(mysql_falsy_handler), variables.TAG), mysql_server, [], [])
+        item3 = {i["name"]: i for i in rep3["items"]}["custom_ext.falsy_col"]
+        self.assertTrue(item3["sensitive"])
+        self.assertEqual(item3["value"], "[redacted]")
+        self.assertNotIn(mysql_secret, json.dumps(rep3))
+
+    def test_f3_compare_and_compare_many_union_sensitive_across_sides(self):
+        docs = Path(__file__).resolve().parent.parent / "docs" / "schemas"
+        cmp_schema = json.loads((docs / "parameter-compare-1.0.json").read_text())
+        unflagged_val = "f3-unflagged-secret-666"
+        unflagged_def = "f3-unflagged-default-667"
+        unflagged_opt = "f3-unflagged-option-668"
+
+        flagged = compare_snapshot([
+            dict(compare_item("custom_ext.shared_secret", "flagged-secret", "string", "flagged-def"), sensitive=True),
+        ])
+        unflagged = compare_snapshot([
+            compare_item("custom_ext.shared_secret", unflagged_val, "string", unflagged_def, values=[unflagged_opt]),
+        ])
+        unflagged_at_def = compare_snapshot([
+            compare_item("custom_ext.shared_secret", unflagged_val, "string", unflagged_val, values=[unflagged_opt]),
+        ])
+
+        for left, right in ((flagged, unflagged), (unflagged, flagged), (flagged, unflagged_at_def)):
+            cmp_rep = param_compare.compare(left, right)
+            validate_schema(cmp_rep, cmp_schema)
+            row = cmp_rep["items"][0]
+            self.assertEqual(row["status"], "not_compared")
+            self.assertIsNone(row["source_at_default"])
+            self.assertIsNone(row["target_at_default"])
+            for side in (row["source"], row["target"]):
+                self.assertTrue(side["sensitive"])
+                self.assertTrue(side["redacted"])
+                self.assertEqual(side["value"], "[redacted]")
+                self.assertEqual(side["default"], "[redacted]")
+                self.assertIsNone(side["values"])
+            encoded = json.dumps(cmp_rep)
+            for secret in (unflagged_val, unflagged_def, unflagged_opt, "flagged-secret", "flagged-def"):
+                self.assertNotIn(secret, encoded)
+
+        many = param_compare.compare_many({"vsql_main": flagged, "vsql_008": unflagged})
+        row = many[0]
+        self.assertEqual(row["status"], "missing")
+        self.assertEqual(row["values"], {"vsql_main": "[redacted]", "vsql_008": "[redacted]"})
+        encoded_many = json.dumps(many)
+        for secret in (unflagged_val, unflagged_def, unflagged_opt, "flagged-secret", "flagged-def"):
+            self.assertNotIn(secret, encoded_many)
+
+    def test_f6_report_config_redacts_hash_and_hyphenated_names(self):
+        unquoted_tail = "f6_unquoted_hash_tail_701"
+        quoted_tail = "f6_quoted_hash_tail_702"
+        single_tail = "f6_single_hash_tail_703"
+        hyphen_secret = "f6_hyphen_secret_704"
+        loose_secret = "f6_loose_hyphen_705"
+        cli_secret = "f6_cli_secret_706"
+        crlf_secret = "f6_crlf_secret_707"
+        dyn_secret = "f6_dyn_secret_708"
+
+        config_blob = (
+            "[mysqld]\n"
+            "vsql_rest.jwt_secret = head#%s\n"
+            "vsql_rest.jwt_secret = \"qhead#%s\"\n"
+            "vsql_rest.jwt_secret = 'shead#%s' # comment\n"
+            "vsql-rest.jwt-secret = %s\n"
+            "loose-vsql-rest.jwt-secret = %s\n"
+            "--vsql-sys-var-sensitive-test.api-token = %s\n"
+            "vsql_rest.jwt_secret = crlf#%s\r\n"
+            "custom-ext.dyn-secret = dyn#%s\n"
+            "max_connections = 200\n"
+        ) % (unquoted_tail, quoted_tail, single_tail, hyphen_secret, loose_secret, cli_secret, crlf_secret, dyn_secret)
+
+        redacted = report._redact_config(config_blob, extra_names=["custom_ext.dyn_secret"])
+        for secret in (unquoted_tail, quoted_tail, single_tail, hyphen_secret, loose_secret, cli_secret, crlf_secret, dyn_secret):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("max_connections = 200", redacted)
+
+        rep = {
+            "schema_version": report.SCHEMA_VERSION,
+            "myflames_version": report.__version__,
+            "engine": "mysql",
+            "flavor": "villagesql",
+            "server_base": "mysql",
+            "server_product": "VillageSQL",
+            "server_version": "8.4.11-villagesql-0.0.9-dev",
+            "taken_at": "2026-12-08T00:00:00+00:00",
+            "server": {"engine": "mysql", "flavor": "villagesql", "server_base": "mysql",
+                       "server_product": "VillageSQL", "server_version": "8.4.11-villagesql-0.0.9-dev",
+                       "uptime_s": 100},
+            "header": {
+                "server": {"engine": "mysql", "flavor": "villagesql", "server_base": "mysql",
+                           "server_product": "VillageSQL", "server_version": "8.4.11-villagesql-0.0.9-dev",
+                           "version": "8.4.11-villagesql-0.0.9-dev", "uptime_s": 100},
+                "started_at": "2026-12-08T00:00:00+00:00", "elapsed_s": 0.1, "interval": 5,
+                "scope": {"schemas": None, "all_user_schemas": True, "text": "All user schemas"},
+                "uptime_s": 100, "taken_at": "2026-12-08T00:00:00+00:00", "partial": False,
+                "views": [], "failures": [],
+            },
+            "summary": {"status": "watch", "text": "1 watch", "problem": 0, "watch": 1, "ok": 0, "info": 0, "unknown": 0,
+                        "counts": {"problem": 0, "watch": 1, "ok": 0, "info": 0, "unknown": 0}, "views_failed": 0},
+            "look_first": None,
+            "findings": [{
+                "id": "config.f6_check", "family": "security", "status": "watch",
+                "title": "Config secret", "headline": "Set",
+                "verdict": "Check config", "why": "", "rule": None, "caveat": None,
+                "action": {"text": "Rotate", "sql": None, "config": config_blob},
+                "numbers": [],
+                "settings": [{"name": "custom_ext.dyn_secret", "sensitive": True, "value": dyn_secret, "display": dyn_secret}],
+                "links": [], "source": None, "learn": None, "impact": None, "attribution": None,
+            }],
+            "sections": [{"key": "security", "title": "Security basics", "status": "watch", "summary": "1 watch", "findings": []}],
+            "attribution": {"available": False, "window_text": "since start", "full_joins": {"statements": []}, "full_scans": []},
+            "checklist": {"covered": [], "not_checked": []},
+            "health_metrics": [],
+            "notes": [],
+        }
+        for fmt in ("json", "text", "digest", "markdown", "html"):
+            exported = report.export(rep, fmt)
+            for secret in (unquoted_tail, quoted_tail, single_tail, hyphen_secret, loose_secret, cli_secret, crlf_secret, dyn_secret):
+                self.assertNotIn(secret, exported, (fmt, secret))
+            if fmt != "digest":
+                self.assertIn("[redacted]", exported, fmt)
+
+    def test_f7_probe_quotes_reserved_keyword_components(self):
+        seen = []
+
+        def handler(sql, extra_flags=None, timeout=None):
+            seen.append(sql)
+            if "SHOW GLOBAL VARIABLES" in sql:
+                return _vsql_global_header_rows() + "myflames:session\n"
+            if "SELECT @@villagesql_server_version" in sql:
+                return "mysql-8.4_0.0.9-dev\n"
+            if "performance_schema.variables_info" in sql:
+                return "myflames:info\nmyflames:persisted\n"
+            if "SELECT @@`select`.`key`" in sql:
+                raise connector.ConnectorError(
+                    "ERROR 1227 (42000): Access denied; you need (at least one of) "
+                    "the SENSITIVE_VARIABLES_OBSERVER privilege(s) for this operation")
+            if "SELECT @@`key`" in sql:
+                raise connector.ConnectorError(
+                    "ERROR 1227 (42000): Access denied; you need (at least one of) "
+                    "the SENSITIVE_VARIABLES_OBSERVER privilege(s) for this operation")
+            raise AssertionError("Unexpected SQL: " + sql)
+
+        desc_dotted = variables.read_variable(_StubConn(handler), "select.key")
+        self.assertTrue(desc_dotted["exists"])
+        self.assertTrue(desc_dotted["sensitive"])
+        self.assertTrue(any("SELECT @@`select`.`key`" in s for s in seen))
+        self.assertFalse(any("SELECT @@select.key" in s for s in seen))
+
+        seen.clear()
+        desc_single = variables.read_variable(_StubConn(handler), "key")
+        self.assertTrue(desc_single["exists"])
+        self.assertTrue(desc_single["sensitive"])
+        self.assertTrue(any("SELECT @@`key`" in s for s in seen))
+
+    def test_read_variable_never_probes_mysql57_mysql8028_or_mariadb(self):
+        cases = [
+            ("5.7.44", "MySQL Community Server (GPL)", False),
+            ("8.0.28", "MySQL Community Server - GPL", False),
+            ("11.4.13-MariaDB", "MariaDB Server", False),
+            ("8.0.29", "MySQL Community Server - GPL", True),
+        ]
+        for version, comment, expect_probe in cases:
+            probed = []
+            identity = {
+                "server_uuid": "11111111-2222-3333-4444-555555555555",
+                "version": version,
+                "version_comment": comment,
+                "hostname": "node1",
+                "port": "3306",
+                "server_id": "1",
+            }
+
+            def make_handler(ver, com, probe_log):
+                def handler(sql, extra_flags=None, timeout=None):
+                    if "SHOW GLOBAL VARIABLES" in sql:
+                        rows = [
+                            ("hostname", "node1"),
+                            ("persisted_globals_load", "ON"),
+                            ("port", "3306"),
+                            ("server_id", "1"),
+                            ("server_uuid", "11111111-2222-3333-4444-555555555555"),
+                            ("version", ver),
+                            ("version_comment", com),
+                            ("version_compile_os", "Linux"),
+                        ]
+                        return "\n".join("\t".join(r) for r in rows) + "\nmyflames:session\n"
+                    if "performance_schema.variables_info" in sql:
+                        return "myflames:info\nmyflames:persisted\n"
+                    if "information_schema.SYSTEM_VARIABLES" in sql:
+                        return ""
+                    if "SELECT @@" in sql:
+                        probe_log.append(sql)
+                        raise connector.ConnectorError(
+                            "ERROR 1227 (42000): Access denied; you need (at least one of) "
+                            "the SENSITIVE_VARIABLES_OBSERVER privilege(s) for this operation")
+                    raise AssertionError("Unexpected SQL: " + sql)
+                return handler
+
+            desc = variables.read_variable(_StubConn(make_handler(version, comment, probed), identity=identity),
+                                           "custom_ext.tok")
+            if expect_probe:
+                self.assertEqual(len(probed), 1, version)
+                self.assertIn("SELECT @@`custom_ext`.`tok`", probed[0])
+                self.assertTrue(desc["sensitive"], version)
+                self.assertTrue(desc["exists"], version)
+            else:
+                self.assertEqual(probed, [], version)
+                self.assertFalse(desc["sensitive"], version)
+                self.assertFalse(desc["exists"], version)
+
+    def test_f8_source_citations_use_full_villagesql_paths_and_closing_line(self):
+        root = Path(__file__).resolve().parent.parent
+        server_info_text = (root / "myflames" / "server_info.py").read_text()
+        dev_ref_text = (root / "docs" / "DEVELOPER_REFERENCE.md").read_text()
+        self.assertIn("villagesql/dev_server/bundled_extensions.txt:36", server_info_text)
+        self.assertIn("preview/sys_var.h:178-182", server_info_text)
+        self.assertNotIn("(`dev_server/bundled_extensions.txt:36`)", server_info_text)
+        self.assertNotIn("preview/sys_var.h:178-181", server_info_text)
+        self.assertIn("villagesql/dev_server/bundled_extensions.txt:36", dev_ref_text)
+        self.assertIn("preview/sys_var.h:178-182", dev_ref_text)
+        self.assertNotIn("`dev_server/bundled_extensions.txt:36`", dev_ref_text)
+        self.assertNotIn("`bundled_extensions.txt:36`", dev_ref_text)
+        self.assertNotIn("preview/sys_var.h:178-181", dev_ref_text)
 
 
 if __name__ == "__main__":

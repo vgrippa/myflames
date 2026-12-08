@@ -263,6 +263,18 @@ def side_metadata(side, meta=None):
     return out
 
 
+def _redact_sensitive_item(item):
+    """Apply sensitive-variable redaction when any side marks the variable sensitive."""
+    if item is None:
+        return None
+    out = dict(item, sensitive=True, redacted=True, values=None)
+    if not (out.get('truncated') and out.get('value') is None):
+        out['value'] = dbops.REDACTED
+    if not (out.get('truncated') and out.get('default') is None):
+        out['default'] = dbops.REDACTED
+    return out
+
+
 def compare(source, target, source_meta=None, target_meta=None):
     sides = [validate_snapshot(s) if not s.get('error') else s for s in (source, target)]
     notes = []
@@ -273,9 +285,16 @@ def compare(source, target, source_meta=None, target_meta=None):
     if all(s.get('server') for s in sides) and sides[0]['server']['engine'] != sides[1]['server']['engine']:
         notes.append('Source and target use different engines (MySQL and MariaDB); matching names may have different meanings.')
     indexed = [{i['name']: i for i in s.get('items', [])} for s in sides]
+    sensitive_names = {
+        name for side in indexed for name, item in side.items()
+        if sensitive(name) or bool(item.get('sensitive'))
+    }
     rows = []
     for name in sorted(set(indexed[0]) | set(indexed[1])):
         a, b = (i.get(name) for i in indexed)
+        if name in sensitive_names:
+            a = _redact_sensitive_item(a)
+            b = _redact_sensitive_item(b)
         reason = None
         if any(s.get('error') for s in sides):
             reason = 'A comparison side could not be read.'
@@ -382,6 +401,13 @@ def compare_many(snapshots, role_settings=None, active_clusters=None):
     Persisted mode settings alone cannot establish either fact.
     """
     profile_ids = _many_snapshots(snapshots)
+    sensitive_names = set()
+    for pid in profile_ids:
+        for item in snapshots[pid]['items']:
+            if isinstance(item, dict) and isinstance(item.get('name'), str):
+                lname = item['name'].lower()
+                if sensitive(lname) or bool(item.get('sensitive')):
+                    sensitive_names.add(lname)
     indexed = {}
     for pid in profile_ids:
         items = {}
@@ -398,7 +424,7 @@ def compare_many(snapshots, role_settings=None, active_clusters=None):
             # Reapply the capture projection at this pure-function boundary.
             # Do not trust a caller to have removed a secret already.
             oversized = isinstance(raw, str) and len(raw) > MAX_VALUE_CHARS
-            item_sensitive = sensitive(name) or bool(item.get('sensitive'))
+            item_sensitive = name in sensitive_names
             value = (None if oversized else '[redacted]' if item_sensitive else
                      _redact_parameter_value(raw))
             json.dumps(value, allow_nan=False)

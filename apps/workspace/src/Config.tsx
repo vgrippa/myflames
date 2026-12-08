@@ -157,7 +157,7 @@ export function openSessionSql(plan: VariablePlan, onOpenSql?: (sql: string) => 
 
 /** The connection a Change sheet was opened for (Locks' killVia pattern). */
 type Via = { connection: Connection; key: string; label: string };
-type ChangeRequest = { name: string; mode: VariableMode | null; via: Via; draft?: string | null; exactMode?: boolean };
+type ChangeRequest = { name: string; mode: VariableMode | null; via: Via; draft?: string | null; exactMode?: boolean; sensitive?: boolean };
 type ChangeNote = { name: string; mode: VariableMode; status: string; message: string; type: VariableInfo["type"]; result: VariableChange | null; via?: Via };
 
 const BYTE_NAMES = /(_size|_capacity|_ram|_packet|_buffer|_limit|_threshold|_max_table_size)$/i;
@@ -521,9 +521,11 @@ function VariableSheet({
       return;
     }
     const reviewed = current ? plan : null;
+    const isSensitive = !!(request.sensitive || info?.sensitive || reviewed?.sensitive || reviewed?.variable?.sensitive || plan?.sensitive || plan?.variable?.sensitive);
     void api<VariableChange>("live/variable/apply", {
       connection: via.connection, name, mode: intentMode, value: requestedValue,
       declined: true, expect: reviewed?.expect ?? null, reviewed_statement: reviewed?.statement ?? null,
+      ...(isSensitive ? { sensitive: true } : {}),
       // The decline revokes the latest token server-side; it stays out of the
       // audited expect. Any token a replaced plan left goes back on its own.
       ...(latest ? { review_token: latest } : {}),
@@ -561,6 +563,7 @@ function VariableSheet({
       }
     }
     try {
+      const isSensitive = !!(request.sensitive || info?.sensitive || plan.sensitive || plan.variable?.sensitive);
       const result = await api<VariableChange>("live/variable/apply", {
         connection: via.connection,
         name,
@@ -568,6 +571,7 @@ function VariableSheet({
         value: requestedValue,
         expect: plan.expect,
         confirmed: true,
+        ...(isSensitive ? { sensitive: true } : {}),
       });
       // The server consumed this plan's token; the sheet forgets it.
       reviewTokens.current = reviewTokens.current.filter(t => t !== planToken(plan));
@@ -1084,11 +1088,14 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
   function cancel() {
     if (sending.current || cancelled.current) return;
     cancelled.current = true;
+    const byName = new Map(rows.map(r => [r.parameter.name, r.parameter]));
     for (const intent of intents) {
       const reviewed = plans[intent.name];
+      const isSensitive = !!(byName.get(intent.name)?.sensitive || reviewed?.sensitive || reviewed?.variable?.sensitive);
       void api<VariableChange>("live/variable/apply", {
         connection: request.via.connection, ...intent, declined: true,
         expect: reviewed?.expect ?? null, reviewed_statement: reviewed?.statement ?? null,
+        ...(isSensitive ? { sensitive: true } : {}),
       }).catch(() => null);
     }
     // Tokens the declines did not consume (a replaced plan, a row whose read
@@ -1106,11 +1113,16 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
   async function confirm() {
     if (!ready || sending.current || stale || blocked || gate.disabledReason) return;
     sending.current = true; setBusy(true);
+    const byName = new Map(rows.map(r => [r.parameter.name, r.parameter]));
     const results = await applyParameterBatch(rows, intents, request.via, plans, policy ? () => policy.check(request.via.connection) : undefined,
       () => latestKey.current,
-      (intent, plan) => api<VariableChange>("live/variable/apply", {
-        connection: request.via.connection, ...intent, expect: plan.expect, confirmed: true,
-      }),
+      (intent, plan) => {
+        const isSensitive = !!(byName.get(intent.name)?.sensitive || plan.sensitive || plan.variable?.sensitive);
+        return api<VariableChange>("live/variable/apply", {
+          connection: request.via.connection, ...intent, expect: plan.expect, confirmed: true,
+          ...(isSensitive ? { sensitive: true } : {}),
+        });
+      },
     );
     // A sent change consumed its plan's token; the tokens of the changes the
     // batch never reached go back.
@@ -1306,10 +1318,10 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
     setEditing(true); setSearch(p.name); setFilter("all"); setFocusName(p.name);
     selection.select(p.name, false); sharedInspector?.setOpen(false);
   }
-  function openChange(name: string, mode: VariableMode | null, el: HTMLElement) {
+  function openChange(name: string, mode: VariableMode | null, el: HTMLElement, sensitive?: boolean) {
     if (other || disabled || change || batch) return;
     trigger.current = el; setNote(null);
-    setChange({ name, mode, via: { connection, key: reads.key, label: connectionLabel(connection) } });
+    setChange({ name, mode, via: { connection, key: reads.key, label: connectionLabel(connection) }, ...(sensitive ? { sensitive: true } : {}) });
   }
   function closeChange() { setChange(null); window.setTimeout(() => trigger.current?.focus(), 0); }
   async function changed(result: ChangeNote) {
@@ -1370,8 +1382,8 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
         <button type="button" className="button primary" disabled={editOff || !!reason} title={offTitle || reason || undefined} onClick={() => editParameter(p)}>Stage value for review</button>
         {resettable && <button type="button" className="button" disabled={editOff || !!reason} title={offTitle || reason || undefined} onClick={() => { setEditing(true); stage(p, "DEFAULT"); sharedInspector?.setOpen(false); setPreview(true); }}>Reset to default</button>}
         <button type="button" className="button" data-change={p.name} disabled={actionsOff || !!offTitle || p.modifiable === "none"}
-          title={offTitle || (p.modifiable === "none" ? reason : undefined) || undefined} onClick={e => openChange(p.name, null, e.currentTarget)}>Change this parameter…</button>
-        {p.persisted === true && <button type="button" className="button" data-reset={p.name} disabled={actionsOff || !!offTitle} title={offTitle || undefined} onClick={e => openChange(p.name, "reset_persist", e.currentTarget)}>Reset persisted value…</button>}
+          title={offTitle || (p.modifiable === "none" ? reason : undefined) || undefined} onClick={e => openChange(p.name, null, e.currentTarget, p.sensitive)}>Change this parameter…</button>
+        {p.persisted === true && <button type="button" className="button" data-reset={p.name} disabled={actionsOff || !!offTitle} title={offTitle || undefined} onClick={e => openChange(p.name, "reset_persist", e.currentTarget, p.sensitive)}>Reset persisted value…</button>}
         {onVersionHistory && <button type="button" className="button" data-action="version-history" title={`Every ${report.engine === "mariadb" ? "MariaDB" : "MySQL"} release where ${p.name} changed or was deprecated`}
           onClick={() => onVersionHistory(p.name, report.engine === "mariadb" ? "mariadb" : report.engine === "mysql" ? "mysql" : null)}>Version history</button>}
       </div>,
@@ -1399,6 +1411,7 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
               if (actionsOff || offTitle || reason) return;
               trigger.current = e.currentTarget; setNote(null);
               setChange({ name: p.name, mode: intent.mode, draft: intent.value, exactMode: true,
+                ...(p.sensitive ? { sensitive: true } : {}),
                 via: { connection, key: reads.key, label: connectionLabel(connection) } });
             }}>Undo…</button>;
         }} />}
