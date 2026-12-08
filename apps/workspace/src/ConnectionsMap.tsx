@@ -126,8 +126,9 @@ export default function ConnectionsMap(props: ConnViewProps) {
   const ordered = useMemo(() => orderData(data), [data]);
   const graph = useMemo(() => buildGraph(data), [data]);
   const members = useMemo(() => topologyMembers(data), [data]);
-  const dbById = useMemo(() => new Map(databases.map((d) => [d.id, d])), [databases]);
-  const sshById = useMemo(() => new Map(ssh.map((s) => [s.id, s])), [ssh]);
+  const { lookup } = props;
+  const dbById = useMemo(() => lookup?.databases ?? new Map(databases.map((d) => [d.id, d])), [lookup, databases]);
+  const sshById = useMemo(() => lookup?.ssh ?? new Map(ssh.map((s) => [s.id, s])), [lookup, ssh]);
   const serverByProfile = useMemo(() => new Map(servers.map((s) => [s.profile_id, s])), [servers]);
   const sshUse = useMemo(() => {
     const n = new Map<string, number>();

@@ -21,7 +21,10 @@ import {
   type ConnViewProps,
 } from "./connectionsModel";
 import type { InspectorActions } from "./ConnectionsInspector";
-import { defaultScope, filterConnections, parseScope, scopeOptions, type ConnScope, type ConnView } from "./connectionsFilter";
+import {
+  ALL_LABEL, buildLookup, defaultScope, filterConnections, NO_TOPOLOGY_LABEL, parseScope, refName, scopeContaining,
+  scopeOptions, sshTopologyName, unsavedShown, type ConnScope, type ConnView,
+} from "./connectionsFilter";
 
 const scopeKey = (s: ConnScope) => (s.kind === "topology" ? `t:${s.name}` : s.kind);
 const scopeStore = (view: ConnView) => `myflames.connections.scope.${view}`;
@@ -101,6 +104,8 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   delLinkRef.current = delLink;
   const readSeq = useRef(0);
   const [query, setQuery] = useState("");
+  const [reveal, setReveal] = useState<ConnRef | null>(null);
+  const [scopeNote, setScopeNote] = useState("");
   const [stored, setStored] = useState<Record<ConnView, ConnScope | null>>(() => {
     const read = (v: ConnView) => { try { return parseScope(localStorage.getItem(scopeStore(v))); } catch { return null; } };
     return { map: read("map"), list: read("list") };
@@ -129,7 +134,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   }, []);
   const hostRef = useRef(host);
   hostRef.current = host;
-  const choose = useCallback((ref: ConnRef) => { hostRef.current.chosen(); setSelected(ref); }, []);
+  const choose = useCallback((ref: ConnRef) => { hostRef.current.chosen(); setSelected(ref); setReveal(ref); }, []);
   const reload = useCallback(async () => {
     const seq = ++readSeq.current;
     setReading(true);
@@ -153,7 +158,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   // ---- ConnectionsData: saved metadata only -------------------------------
   const data: ConnectionsData = useMemo(() => {
     const groups = profileGroups(profiles);
-    const known = new Set(groups.map((g) => g.name));
+    const known = groups.map((g) => g.name);
     const sshOf = (name: string) => sshRead.items.filter((c) => (c.group || "").trim() === name).map((c) => c.id);
     return {
       databases: profiles.map((p) => ({
@@ -170,7 +175,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
         name: c.name || targetLabel(c),
         target: targetLabel(c),
         auth: c.auth,
-        topology: known.has((c.group || "").trim()) ? (c.group || "").trim() : "",
+        topology: sshTopologyName(c.group, known),
       })),
       servers: linkRead.items.filter((l) => profiles.some((p) => p.id === l.profile_id)),
       topologies: groups.map((g) => ({
@@ -187,12 +192,30 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const scope = defaultScope(data, view, stored[view], host.activeTopology);
   const shown = useMemo(() => filterConnections(data, scope, query), [data, scope.kind, (scope as { name?: string }).name, query]);
   const options = useMemo(() => scopeOptions(data, view), [data, view]);
-  const chooseScope = (key: string) => {
-    const next = options.find((o) => scopeKey(o.scope) === key)?.scope;
-    if (!next) return;
+  const applyScope = (next: ConnScope) => {
     setStored((prev) => ({ ...prev, [view]: next }));
     try { localStorage.setItem(scopeStore(view), JSON.stringify(next)); } catch { /* not remembered */ }
   };
+  const chooseScope = (key: string) => {
+    const next = options.find((o) => scopeKey(o.scope) === key)?.scope;
+    if (!next) return;
+    setScopeNote("");
+    applyScope(next);
+  };
+  // A saved or explicitly selected item outside the scope or search: show the
+  // scope that holds it instead of selecting something that is not drawn.
+  useEffect(() => {
+    if (!reveal || reading) return;
+    const name = refName(data, reveal);
+    if (name === null) return;
+    const found = scopeContaining(data, reveal, view, scope, query);
+    setReveal(null);
+    if (!found) return;
+    applyScope(found.scope);
+    if (found.clearSearch) setQuery("");
+    const label = found.scope.kind === "topology" ? found.scope.name : found.scope.kind === "all" ? ALL_LABEL : NO_TOPOLOGY_LABEL;
+    setScopeNote(`Showing ${label} to include ${name}.${found.clearSearch ? " Search cleared." : ""}`);
+  }, [reveal, reading, data, view, scope, query]);
   const listFilter: ListFilter = {
     scope, query,
     topologies: new Set(shown.topologies.map((t) => t.name)),
@@ -200,7 +223,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     totalTopologies: data.topologies.length,
     totalDatabases: data.databases.length,
     count: (n, total, noun) => (n < total ? `${n} of ${total}` : noun ? `${total} ${total === 1 ? noun : `${noun}s`}` : total),
-    unsaved: (name, target) => scope.kind !== "topology" && [name, target].some((v) => (v || "").toLowerCase().includes(query.trim().toLowerCase())),
+    unsaved: (name, target) => unsavedShown(scope, query, name, target),
     rowProps: (name) => ({
       "data-row-key": name,
       tabIndex: 0,
@@ -228,6 +251,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   };
   useEffect(() => {
     if (selected && !reading && !exists(selected)) setSelected(null);
+    if (reveal && !reading && !exists(reveal)) setReveal(null);
   }, [data, reading]);
 
   // ---- Actions -------------------------------------------------------------
@@ -273,8 +297,10 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     else setSshSheet("new");
   };
   const busy = host.busy || delSsh.pending || delLink.pending;
+  const lookup = useMemo(() => buildLookup(data), [data]);
   const viewProps: ConnViewProps = {
     ...shown,
+    lookup,
     totals: {
       topologies: data.topologies.length,
       servers: data.servers.length,
@@ -365,6 +391,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
         </label>
         <SearchField label="Search connections" value={query} onChange={setQuery} />
       </div>
+      {scopeNote && <p role="status" className="hint" data-testid="connections-scope-note">{scopeNote}</p>}
       {view === "map" ? (
         <>
           {serverNote}
@@ -398,7 +425,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
             profiles={profiles}
             existingNames={sshNames.filter((n) => sshSheet === "new" || n !== sshSheet.name)}
             onClose={() => setSshSheet(null)}
-            onSaved={(c) => { setSshSheet(null); setSelected({ kind: "ssh", id: c.id }); void reload(); }}
+            onSaved={(c) => { setSshSheet(null); choose({ kind: "ssh", id: c.id }); void reload(); }}
             onDeleted={() => { setSshSheet(null); setSelected(null); void reload(); }} />
         </Suspense>
       )}

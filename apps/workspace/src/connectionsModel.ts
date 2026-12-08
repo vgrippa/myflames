@@ -86,8 +86,18 @@ export type ConnFilterState = {
   onClearSearch: () => void;
 };
 
+/** Name lookups built from the unfiltered data: a card or row shown through
+ * one side only (a server connection whose peer the search hides) still
+ * resolves the other side's name, target, type and state. */
+export type ConnLookup = {
+  databases: Map<string, ConnDatabase>;
+  ssh: Map<string, ConnSsh>;
+};
+
 /** Props of every presentational Connections view. */
 export type ConnViewProps = ConnectionsData & {
+  /** Lookups over everything saved; when absent the views use the arrays above. */
+  lookup?: ConnLookup;
   /** Counts before filtering, for "N of M" badges and filtered empty states. */
   totals?: ConnTotals;
   /** Scope and search state, for filtered empty messages and Clear search. */
