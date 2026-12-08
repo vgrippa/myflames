@@ -77,6 +77,14 @@ try {
   await page.type('.connections-filter input[type="search"]', "bastion");
   await page.waitForFunction(() => document.querySelectorAll(".connections .cmap [data-ckey^='ssh:']").length === 1 && !document.querySelector(".connections .cmap [data-ckey^='database:']"));
   assert.deepEqual(await kinds("topology"), ["Prod"], "a topology with a shown member stays");
+  assert.deepEqual(
+    await page.$eval(".connections .cmap [data-ckey='topology:Prod']", (e) => [
+      e.querySelector(".cluster-meta")?.textContent.trim(),
+      e.getAttribute("aria-label"),
+    ]),
+    ["2 database · 1 SSH", "Topology Prod, 2 database connections, 1 SSH connection"],
+    "Z7: topology card keeps real member counts when search hides its database connections",
+  );
   assert.equal((await kinds("server")).length, 1, "a server connection shows when its SSH connection matches");
   // N1: the server card shows through its SSH side only and still names both sides.
   assert.equal(await page.$eval(".connections .cmap [data-ckey^='server:']", (e) => e.textContent.includes("Conn 1 · Bastion")), true, "both real names on the card");

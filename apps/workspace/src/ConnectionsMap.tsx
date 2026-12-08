@@ -125,10 +125,18 @@ export default function ConnectionsMap(props: ConnViewProps) {
   const data = useMemo(() => ({ databases, ssh, servers, topologies }), [databases, ssh, servers, topologies]);
   const ordered = useMemo(() => orderData(data), [data]);
   const graph = useMemo(() => buildGraph(data), [data]);
-  const members = useMemo(() => topologyMembers(data), [data]);
   const { lookup } = props;
   const dbById = useMemo(() => lookup?.databases ?? new Map(databases.map((d) => [d.id, d])), [lookup, databases]);
   const sshById = useMemo(() => lookup?.ssh ?? new Map(ssh.map((s) => [s.id, s])), [lookup, ssh]);
+  // Count topology members from the unfiltered lookup (or the topology's own IDs)
+  // while keeping ordered and graph on the filtered data so links stay on shown cards.
+  const members = useMemo(
+    () =>
+      lookup
+        ? topologyMembers({ databases: [...lookup.databases.values()], ssh: [...lookup.ssh.values()], servers: [], topologies })
+        : null,
+    [lookup, topologies],
+  );
   const serverByProfile = useMemo(() => new Map(servers.map((s) => [s.profile_id, s])), [servers]);
   const sshUse = useMemo(() => {
     const n = new Map<string, number>();
@@ -227,8 +235,10 @@ export default function ConnectionsMap(props: ConnViewProps) {
   const topologyChip = (name: string) => (name ? <Chip title={`Topology ${name}`}><Icon name="topology" size={12} /> <bdi>{name}</bdi></Chip> : null);
 
   const renderTopology = (t: ConnTopology) => {
-    const m = members.get(t.name) ?? { databases: [], ssh: [] };
-    const counts = `${m.databases.length} database · ${m.ssh.length} SSH`;
+    const m = members?.get(t.name);
+    const dbCount = m ? m.databases.length : new Set(t.profile_ids).size;
+    const sshCount = m ? m.ssh.length : new Set(t.ssh_ids).size;
+    const counts = `${dbCount} database · ${sshCount} SSH`;
     const inUse = activeTopology === t.name;
     return (
       <Card
@@ -236,7 +246,7 @@ export default function ConnectionsMap(props: ConnViewProps) {
         {...cardBase({ kind: "topology", name: t.name })}
         name={t.name}
         metas={[counts]}
-        label={`${KIND_WORD.topology} ${t.name}, ${m.databases.length} database ${m.databases.length === 1 ? "connection" : "connections"}, ${m.ssh.length} SSH ${m.ssh.length === 1 ? "connection" : "connections"}${inUse ? ", in use" : ""}`}
+        label={`${KIND_WORD.topology} ${t.name}, ${dbCount} database ${dbCount === 1 ? "connection" : "connections"}, ${sshCount} SSH ${sshCount === 1 ? "connection" : "connections"}${inUse ? ", in use" : ""}`}
       >
         {t.type && <SafetyTags type={t.type} readOnly={t.read_only} />}
         {inUse && <Chip tone="use">In use</Chip>}
