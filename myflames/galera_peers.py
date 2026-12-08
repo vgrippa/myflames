@@ -22,8 +22,10 @@ storage/perfschema/pfs_variable.h:183, WSREP_PS_VAR_VALUE_BUFF_SIZE). The
 provider parser leaves an unfinished option unknown. A direct
 SELECT @@GLOBAL.wsrep_provider_options would avoid that cut on Galera, but
 would fail this same packet on ordinary MySQL peers without the variable.
-This reader accepts only complete packets and cannot add a discovery login
-or retry, so it keeps SHOW's missing-variable behavior and this length limit.
+This reader accepts only complete packets and adds no discovery login
+(only TargetEvidenceConnection's single detached-WSREP marker retry when
+a server rejects tableless SELECT with ERROR 1047 before the marker runs),
+so it keeps SHOW's missing-variable behavior and this length limit.
 """
 import re
 import sys
@@ -359,7 +361,9 @@ def _unproved_packet(transport):
     """Inspect a rejected, complete packet without promoting it to evidence."""
     if transport.output is None or not transport.packet.startswith('DELIMITER '):
         return None
-    marker = re.search(r"SELECT '(myflames_evidence_[0-9a-f]{32})';\n", transport.packet)
+    marker = re.search(
+        r"SELECT '(myflames_evidence_[0-9a-f]{32})'(?:" + re.escape(dbops._DETACHED_WSREP_FROM) + r")?;\n",
+        transport.packet)
     if not marker or transport.output.count(marker.group(1)) != 1:
         raise _Mismatch()
     prefix, separator, body = transport.output.partition(marker.group(1) + '\n')

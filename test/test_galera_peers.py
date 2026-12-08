@@ -2218,6 +2218,32 @@ class RealGaleraMemberLoginTests(GroupCase):
         self.assertEqual({row['profile_id']: row['outcome'] for row in result['peers']},
                          {'galera-1': 'skipped_active', 'galera-2': 'read', 'galera-3': 'read'})
 
+    def test_unproved_packet_recognizes_detached_wsrep_marker_after_retry(self):
+        marker = 'myflames_evidence_' + 'a' * 32
+        packet = (
+            "DELIMITER __mf__\n"
+            "/*myflames:cluster*/ SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_id');\n"
+            "/*myflames:cluster*/ SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_gcomm_uuid');\n"
+            "/*myflames:cluster*/ SELECT '%s'%s;\n"
+            "/*myflames:cluster*/ SHOW GLOBAL VARIABLES;\n__mf__\n"
+        ) % (marker, dbops._DETACHED_WSREP_FROM)
+        # Invalid MariaDB identity (missing server_id/hostname/port) classifies as
+        # _InvalidIdentity, never _Mismatch, even after a detached-WSREP retry.
+        output = (
+            "version\t11.8.9-MariaDB\n"
+            "wsrep_on\tOFF\n"
+            "wsrep_provider\t/usr/lib/galera/libgalera_smm.so\n"
+            "%s\n"
+            "version\t11.8.9-MariaDB\n"
+            "wsrep_on\tOFF\n"
+            "wsrep_provider\t/usr/lib/galera/libgalera_smm.so\n"
+            "wsrep_connected\tON\n"
+            "wsrep_cluster_size\t2\n"
+        ) % marker
+        transport = types.SimpleNamespace(packet=packet, output=output)
+        with self.assertRaises(galera_peers._InvalidIdentity):
+            galera_peers._unproved_packet(transport)
+
 
 if __name__ == '__main__':
     unittest.main()

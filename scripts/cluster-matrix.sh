@@ -9,9 +9,9 @@
 # the servers are throwaway and mf_admin has ALL PRIVILEGES.
 #
 # Usage:
-#   scripts/cluster-matrix.sh up [galera|pxc|ic|proxysql|all] [--version V] [--arbitrator] [--segments] [--ssh] [--ssh-exec]
+#   scripts/cluster-matrix.sh up [galera|pxc|codership|ic|proxysql|all] [--version V] [--arbitrator] [--segments] [--ssh] [--ssh-exec]
 #                                                        start, form, seed, wait healthy (idempotent)
-#   scripts/cluster-matrix.sh down [galera|pxc|ic|proxysql|all]  remove containers, data volumes and networks
+#   scripts/cluster-matrix.sh down [galera|pxc|codership|ic|proxysql|all]  remove containers, data volumes and networks
 #   scripts/cluster-matrix.sh status                     one line per node with its cluster state
 #   scripts/cluster-matrix.sh check [CLUSTER...]         health gate per cluster (exit 1 when unhealthy)
 #   scripts/cluster-matrix.sh profiles [--home DIR] [LAB...]  saved connections with passwords in DIR
@@ -200,15 +200,17 @@ GALERA_VERSIONS="10.11 11.4 11.8 12.3"
 GALERA_DEFAULT_VERSION="11.8"
 PXC_VERSIONS="5.7 8.0 8.4"
 PXC_DEFAULT_VERSION="8.4"
+CODERSHIP_VERSIONS="8.0.42"
+CODERSHIP_DEFAULT_VERSION="8.0.42"
 SSHD_IMAGE="mf-cluster-sshd:2"
 
 log() { echo "[cluster-matrix] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
 # --- names ---------------------------------------------------------------
-cluster_of() { case "$1" in galera-[123]) echo galera ;; pxc-[123]) echo pxc ;; ic-[123]|ic-router) echo ic ;; proxysql) echo proxysql ;; *) return 1 ;; esac; }
-valid_node() { cluster_of "$1" > /dev/null 2>&1 || die "unknown node '$1' (known: $ALL_NODES)"; }
-valid_cluster() { case "$1" in galera|pxc|ic|proxysql) ;; *) die "unknown cluster '$1' (known: $ALL_GROUPS all)" ;; esac; }
+cluster_of() { case "$1" in galera-[123]) echo galera ;; pxc-[123]) echo pxc ;; codership-[123]) echo codership ;; ic-[123]|ic-router) echo ic ;; proxysql) echo proxysql ;; *) return 1 ;; esac; }
+valid_node() { cluster_of "$1" > /dev/null 2>&1 || die "unknown node '$1' (known: $ALL_NODES codership-1 codership-2 codership-3)"; }
+valid_cluster() { case "$1" in galera|pxc|codership|ic|proxysql) ;; *) die "unknown cluster '$1' (known: $ALL_GROUPS codership all)" ;; esac; }
 cname() { echo "mf-$1"; }
 volume() { echo "mf-$1-data"; }
 network() { echo "mf-$1-net"; }
@@ -218,25 +220,33 @@ port() {
   case "$1" in
     galera-*) echo $((34100 + $(idx "$1"))) ;;
     pxc-*) echo $((34200 + $(idx "$1"))) ;;
+    codership-*) echo $((34400 + $(idx "$1"))) ;;
     ic-router) echo 34306 ;;
     ic-*) echo $((34300 + $(idx "$1"))) ;;
     proxysql) echo 36032 ;;   # Admin; the MySQL interface is 36033
   esac
 }
-# cluster_version CLUSTER: the Galera/PXC version up brought the cluster up
+# cluster_version CLUSTER: the Galera/PXC/Codership version up brought the cluster up
 # with (recorded by up --version in $STATE), else the default. One version of a
 # cluster at a time; down removes the record.
 cluster_version() {
   local d
-  case "$1" in galera) d="$GALERA_DEFAULT_VERSION" ;; pxc) d="$PXC_DEFAULT_VERSION" ;; *) return 1 ;; esac
+  case "$1" in galera) d="$GALERA_DEFAULT_VERSION" ;; pxc) d="$PXC_DEFAULT_VERSION" ;; codership) d="$CODERSHIP_DEFAULT_VERSION" ;; *) return 1 ;; esac
   if [ -f "$STATE/$1.version" ]; then cat "$STATE/$1.version"; else echo "$d"; fi
 }
-wsrep_image() { case "$1" in galera) echo "mariadb:$(cluster_version galera)" ;; pxc) echo "percona/percona-xtradb-cluster:$(cluster_version pxc)" ;; esac; }
-image_of() { case "$(cluster_of "$1")" in galera) wsrep_image galera ;; pxc) wsrep_image pxc ;; ic) echo "$IC_IMAGE" ;; proxysql) echo "$PROXYSQL_IMAGE" ;; esac; }
+wsrep_image() {
+  case "$1" in
+    galera) echo "mariadb:$(cluster_version galera)" ;;
+    pxc) echo "percona/percona-xtradb-cluster:$(cluster_version pxc)" ;;
+    codership) echo "codership/mysql-galera:$(cluster_version codership)" ;;
+  esac
+}
+image_of() { case "$(cluster_of "$1")" in galera) wsrep_image galera ;; pxc) wsrep_image pxc ;; codership) wsrep_image codership ;; ic) echo "$IC_IMAGE" ;; proxysql) echo "$PROXYSQL_IMAGE" ;; esac; }
 group_image() { case "$1" in proxysql) echo "$PROXYSQL_IMAGE" ;; *) image_of "$1-1" ;; esac; }
 # Images published for linux/amd64 only run under emulation on arm64 hosts.
 cluster_platform_args() {
   if [ "$1" = pxc ] && [ "$(cluster_version pxc)" = 5.7 ]; then echo "--platform linux/amd64"; fi
+  if [ "$1" = codership ]; then echo "--platform linux/amd64"; fi
 }
 node_platform_args() { cluster_platform_args "$(cluster_of "$1")"; }
 # data_nodes CLUSTER: the data nodes the cluster runs in the current layout
@@ -373,8 +383,9 @@ recovered_seqno() {
     out="$(docker run --rm --user mysql -v "$(volume "$n"):/var/lib/mysql" --entrypoint mariadbd "$(wsrep_image galera)" \
       $(galera_args "$n") --wsrep-recover 2>&1 || true)"
   else
+    local c; c="$(cluster_of "$n")"
     # shellcheck disable=SC2046
-    out="$(docker run --rm $(cluster_platform_args pxc) --user mysql -v "$(volume "$n"):/var/lib/mysql" --entrypoint sh "$(wsrep_image pxc)" -c \
+    out="$(docker run --rm $(cluster_platform_args "$c") --user mysql -v "$(volume "$n"):/var/lib/mysql" --entrypoint sh "$(wsrep_image "$c")" -c \
       'mysqld --wsrep-recover --log-error-verbosity=3 --log-error=/tmp/recover.log --innodb-buffer-pool-size=64M > /dev/null 2>&1; cat /tmp/recover.log' \
       2>&1 || true)"
   fi
@@ -487,6 +498,20 @@ pxc_args() {
     --innodb-buffer-pool-size=128M --server-id=$((4200 + $(idx "$n"))) $seg_opt
 }
 
+# codership_args NAME: server options for Galera Cluster for MySQL 8.0.42
+# (codership/mysql-galera:8.0.42, linux/amd64, Galera 4 at /usr/lib64/galera-4/libgalera_smm.so,
+# rsync SST so joiners replicate node 1's datadir including server_uuid).
+codership_args() {
+  local n="$1" seg_opt=""
+  [ -f "$STATE/codership.segments" ] && seg_opt="--wsrep-provider-options=gmcast.segment=$(gmcast_segment "$n")"
+  # shellcheck disable=SC2086
+  echo --wsrep-on=ON --wsrep-provider=/usr/lib64/galera-4/libgalera_smm.so \
+    --wsrep-cluster-name=mf_codership --wsrep-node-name="$n" --wsrep-sst-method=rsync \
+    --binlog-format=ROW --default-storage-engine=InnoDB --innodb-autoinc-lock-mode=2 \
+    --innodb-buffer-pool-size=128M --performance-schema=ON \
+    --log-bin=mysql-bin --log-slave-updates=ON --server-id=$((4400 + $(idx "$n"))) $seg_opt
+}
+
 # run_wsrep_node NAME bootstrap|join: (re)create the container on its data volume.
 run_wsrep_node() {
   local n="$1" mode="$2" c cn others="" o
@@ -505,6 +530,20 @@ run_wsrep_node() {
       docker run -d --name "$cn" --hostname "$cn" --network "$(network galera)" -p "127.0.0.1:$(port "$n"):3306" \
         -v "$(volume "$n"):/var/lib/mysql" -e MARIADB_ROOT_PASSWORD --label myflames-cluster=galera "$(wsrep_image galera)" \
         $(galera_args "$n") "$boot" > /dev/null )
+  elif [ "$c" = codership ]; then
+    # codership/mysql-galera /entrypoint.sh appends --wsrep-new-cluster when
+    # WSREP_JOIN is empty and --wsrep-cluster-address=gcomm://$WSREP_JOIN when
+    # WSREP_JOIN is set (skipping local init on join so SST copies node 1).
+    local join="" addr_opt=""
+    if [ "$mode" = join ]; then join="$others"
+    else addr_opt="--wsrep-cluster-address=$(cluster_address codership)"; fi
+    # shellcheck disable=SC2046,SC2086
+    ( export MYSQL_ROOT_PASSWORD="$ROOT_PASSWORD" MYSQL_INITDB_TZINFO=0 WSREP_JOIN="$join"
+      docker run -d $(cluster_platform_args codership) --name "$cn" --hostname "$cn" --network "$(network codership)" \
+        -p "127.0.0.1:$(port "$n"):3306" -v "$(volume "$n"):/var/lib/mysql" \
+        -e MYSQL_ROOT_PASSWORD -e MYSQL_INITDB_TZINFO -e WSREP_JOIN \
+        --label myflames-cluster=codership "$(wsrep_image codership)" \
+        $(codership_args "$n") $addr_opt > /dev/null )
   else
     # CLUSTER_JOIN (the image's switch) is empty only for the bootstrap node,
     # which makes the entrypoint initialize an empty datadir. Every node gets
@@ -544,20 +583,26 @@ run_wsrep_node() {
 # that package (the image's own repositories carry the matching version: the
 # MariaDB apt repo, percona-release's pxc repo enabled in the image).
 arb_image() {
-  local c="$1" img tag
-  img="$(wsrep_image "$c")"; tag="mf-$c-garb:$(cluster_version "$c")"
-  if docker run --rm --entrypoint sh "$img" -c 'command -v garbd' > /dev/null 2>&1; then
+  local c="$1" img tag plat
+  img="$(wsrep_image "$c")"; tag="mf-$c-garb:$(cluster_version "$c")"; plat="$(cluster_platform_args "$c")"
+  # shellcheck disable=SC2086
+  if docker run --rm $plat --entrypoint sh "$img" -c 'command -v garbd' > /dev/null 2>&1; then
     echo "$img"; return 0
   fi
   if ! docker image inspect "$tag" > /dev/null 2>&1; then
-    log "$c: $img has no garbd; building $tag (needs the $( [ "$c" = galera ] && echo galera-arbitrator-4 || echo percona-xtradb-cluster-garbd) package)"
+    local pkg="percona-xtradb-cluster-garbd"
+    [ "$c" = galera ] && pkg="galera-arbitrator-4"
+    [ "$c" = pxc ] && [ "$(cluster_version pxc)" = 5.7 ] && pkg="Percona-XtraDB-Cluster-garb-57"
+    log "$c: $img has no garbd; building $tag (needs the $pkg package)"
     if [ "$c" = galera ]; then
-      printf 'FROM %s\nUSER root\nRUN apt-get update && apt-get install -y --no-install-recommends galera-arbitrator-4 && rm -rf /var/lib/apt/lists/*\nUSER mysql\n' "$img" \
-        | docker build -q -t "$tag" - > /dev/null 2> "$LOGS/$c-garb-build.log" \
+      # shellcheck disable=SC2086
+      printf 'FROM %s\nUSER root\nRUN apt-get update && apt-get install -y --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\nUSER mysql\n' "$img" "$pkg" \
+        | docker build -q $plat -t "$tag" - > /dev/null 2> "$LOGS/$c-garb-build.log" \
         || { log "$c: garbd image build failed: $(tail -3 "$LOGS/$c-garb-build.log")"; return 1; }
     else
-      printf 'FROM %s\nUSER root\nRUN microdnf install -y percona-xtradb-cluster-garbd && microdnf clean all\nUSER 1001\n' "$img" \
-        | docker build -q -t "$tag" - > /dev/null 2> "$LOGS/$c-garb-build.log" \
+      # shellcheck disable=SC2086
+      printf 'FROM %s\nUSER root\nRUN microdnf install -y %s && microdnf clean all\nUSER 1001\n' "$img" "$pkg" \
+        | docker build -q $plat -t "$tag" - > /dev/null 2> "$LOGS/$c-garb-build.log" \
         || { log "$c: garbd image build failed: $(tail -3 "$LOGS/$c-garb-build.log")"; return 1; }
     fi
   fi
@@ -588,10 +633,10 @@ arb_up() {
   local n
   for n in $(data_nodes "$c"); do a="${a:+$a,}$(cname "$n")"; done
   if [ -n "$opts" ]; then set -- -o "$opts"; else set --; fi
-  # shellcheck disable=SC2086
-  docker run -d --name "$cn" --hostname "$cn" --network "$(network "$c")" $vol -w /tmp \
+  # shellcheck disable=SC2046,SC2086
+  docker run -d $(cluster_platform_args "$c") --name "$cn" --hostname "$cn" --network "$(network "$c")" $vol -w /tmp \
     --label myflames-cluster="$c" --entrypoint garbd "$img" \
-    -a "gcomm://$a" -g "$( [ "$c" = galera ] && echo mf_galera || echo mf_pxc)" -n "$cn" "$@" > /dev/null
+    -a "gcomm://$a" -g "$(case "$c" in galera) echo mf_galera ;; codership) echo mf_codership ;; *) echo mf_pxc ;; esac)" -n "$cn" "$@" > /dev/null
 }
 
 # wait_arb CLUSTER [SECONDS]: until a data node sees the arbitrator in the
@@ -710,18 +755,21 @@ ssh_up() {
 # non-interactive ssh command has a short PATH without /usr/sbin). galera:
 # Ubuntu (apt-get); pxc: UBI (microdnf), like arb_image.
 exec_image() {
-  local c="$1" img tag pkg
-  img="$(wsrep_image "$c")"; tag="mf-$c-exec:$(cluster_version "$c")-2"
+  local c="$1" img tag pkg plat
+  img="$(wsrep_image "$c")"; tag="mf-$c-exec:$(cluster_version "$c")-2"; plat="$(cluster_platform_args "$c")"
   if docker image inspect "$tag" > /dev/null 2>&1; then echo "$tag"; return 0; fi
   log "$c: building $tag ($img + openssh-server, key login as the server account mysql)"
   if [ "$c" = galera ]; then
     pkg='apt-get update && apt-get install -y --no-install-recommends openssh-server && rm -rf /var/lib/apt/lists/*'
+  elif [ "$c" = codership ]; then
+    pkg='dnf install -y openssh-server && dnf clean all'
   else
     pkg='microdnf install -y openssh-server && microdnf clean all'
   fi
+  # shellcheck disable=SC2086
   printf 'FROM %s\nUSER root\nRUN %s \\\n && id mysql \\\n && usermod -s /bin/bash mysql \\\n && mkdir -p /home/mysql \\\n && usermod -d /home/mysql mysql \\\n && chown mysql:mysql /home/mysql \\\n && sed -i "s/^mysql:[^:]*:/mysql:*:/" /etc/shadow \\\n && for b in mysqld mariadbd mysqld_safe mariadbd-safe; do p="$(command -v "$b" 2>/dev/null || true)"; [ -z "$p" ] || ln -sf "$p" "/usr/local/bin/$b"; done\n' \
     "$img" "$pkg" \
-    | docker build -q -t "$tag" - > /dev/null 2> "$LOGS/$c-exec-build.log" \
+    | docker build -q $plat -t "$tag" - > /dev/null 2> "$LOGS/$c-exec-build.log" \
     || { log "$c: exec image build failed: $(tail -3 "$LOGS/$c-exec-build.log")"; return 1; }
   echo "$tag"
 }
@@ -838,8 +886,8 @@ cmd_exec_up() {
   # write_exec_wsrep_cnf installs (the recovery command starts the provider).
   local certvol=""
   [ "$c" = pxc ] && certvol="-v mf-pxc-certs:/cert:ro"
-  # shellcheck disable=SC2086   # $certvol is one mount, empty for galera
-  docker run -d --name "$cn" --hostname "$cn" -p "127.0.0.1:$(exec_port "$n"):22" \
+  # shellcheck disable=SC2046,SC2086   # $certvol is one mount, empty for galera
+  docker run -d $(cluster_platform_args "$c") --name "$cn" --hostname "$cn" -p "127.0.0.1:$(exec_port "$n"):22" \
     -v "$(volume "$n"):/var/lib/mysql" -v "$(lab_ssh_key).pub:/key.pub:ro" $certvol \
     --label myflames-cluster="$c" --user root --entrypoint sh "$img" -c '
       ssh-keygen -A > /dev/null
@@ -1088,7 +1136,7 @@ wait_router() {
 # --- accounts and data -----------------------------------------------------
 primary_of() {   # where to send writes for a cluster
   case "$1" in
-    galera|pxc) local n; for n in $(nodes "$1"); do is_up "$n" && { echo "$n"; return 0; }; done; echo "$1-1" ;;
+    galera|pxc|codership) local n; for n in $(nodes "$1"); do is_up "$n" && { echo "$n"; return 0; }; done; echo "$1-1" ;;
     ic) ic_primary ;;
   esac
 }
@@ -1424,7 +1472,7 @@ px_summary() {   # one line: ONLINE/total per runtime hostgroup
 check_cluster() {   # prints one line per node; returns 1 when the cluster is not healthy
   local c="$1" n ok=0 line
   case "$c" in
-    galera|pxc)
+    galera|pxc|codership)
       # Expected size 3: three data nodes, or two data nodes plus the
       # arbitrator (garbd is a member and counts in wsrep_cluster_size).
       for n in $(data_nodes "$c"); do
@@ -1495,7 +1543,7 @@ PY
 # --- commands --------------------------------------------------------------
 cluster_up_one() {
   local c="$1"
-  case "$c" in galera|pxc) wsrep_up "$c" ;; ic) ic_up ;; proxysql) proxysql_up ;; esac
+  case "$c" in galera|pxc|codership) wsrep_up "$c" ;; ic) ic_up ;; proxysql) proxysql_up ;; esac
   check_cluster "$c"
 }
 
@@ -1538,18 +1586,19 @@ cmd_up() {
   # The up options apply to the Galera and PXC clusters in the selection and
   # are recorded in the lab state, so a plain up keeps them (down clears).
   local wsrep_sel=""
-  for c in $cs; do case "$c" in galera|pxc) wsrep_sel="$wsrep_sel $c" ;; esac; done
+  for c in $cs; do case "$c" in galera|pxc|codership) wsrep_sel="$wsrep_sel $c" ;; esac; done
   if [ -n "$version" ] || [ "$arbitrator" = 1 ] || [ "$segments" = 1 ] || [ "$ssh" = 1 ] || [ "$sshexec" = 1 ]; then
-    [ -n "$wsrep_sel" ] || die "--version/--arbitrator/--segments/--ssh/--ssh-exec apply to galera or pxc"
+    [ -n "$wsrep_sel" ] || die "--version/--arbitrator/--segments/--ssh/--ssh-exec apply to galera, pxc or codership"
   fi
   if [ -n "$version" ]; then
     # shellcheck disable=SC2086   # word splitting intended: one cluster per line list
     set -- $wsrep_sel
-    [ "$#" -eq 1 ] || die "--version needs exactly one of galera or pxc"
+    [ "$#" -eq 1 ] || die "--version needs exactly one of galera, pxc or codership"
     local vc="$1"
     case "$vc" in
       galera) case " $GALERA_VERSIONS " in *" $version "*) ;; *) die "unknown galera version '$version' (known: $GALERA_VERSIONS)" ;; esac ;;
       pxc) case " $PXC_VERSIONS " in *" $version "*) ;; *) die "unknown pxc version '$version' (known: $PXC_VERSIONS)" ;; esac ;;
+      codership) case " $CODERSHIP_VERSIONS " in *" $version "*) ;; *) die "unknown codership version '$version' (known: $CODERSHIP_VERSIONS)" ;; esac ;;
     esac
     local recorded; recorded="$(cluster_version "$vc")"
     if [ -f "$STATE/$vc.version" ] && [ "$recorded" != "$version" ]; then
@@ -1597,7 +1646,7 @@ cmd_down() {
     # first (the sshd sidecars, the exec containers running or stopped, the
     # arbitrator), else the volume removal below fails "volume is in use" and
     # a following up reuses the datadir (silent when they never existed).
-    if [ "$c" = galera ] || [ "$c" = pxc ]; then
+    if [ "$c" = galera ] || [ "$c" = pxc ] || [ "$c" = codership ]; then
       for n in $(nodes "$c"); do
         docker rm -f "$(cname "$n")-sshd" > /dev/null 2>&1 && log "removed $(cname "$n")-sshd" || true
         docker rm -f "$(exec_cname "$n")" > /dev/null 2>&1 && log "removed $(exec_cname "$n")" || true
@@ -1630,7 +1679,11 @@ cmd_status() {
   load_creds
   local n c v detail
   printf '%-10s %-14s %-8s %-6s %-26s %s\n' NAME CONTAINER STATE PORT VERSION DETAIL
-  for n in $ALL_NODES; do
+  local list="$ALL_NODES"
+  if exists codership-1 || exists codership-2 || exists codership-3; then
+    list="$list codership-1 codership-2 codership-3"
+  fi
+  for n in $list; do
     c="$(cluster_of "$n")"
     if ! is_up "$n"; then printf '%-10s %-14s %-8s %-6s %-26s %s\n' "$n" "$(cname "$n")" down "$(port "$n")" - -; continue; fi
     case "$n" in
@@ -1682,7 +1735,7 @@ cmd_fail() {
 # would start a killed ic node again at once.
 cmd_crash() {
   valid_node "$1"; is_up "$1" || die "$1 is not running"
-  case "$(cluster_of "$1")" in galera|pxc) ;; *) die "crash applies to galera and pxc nodes" ;; esac
+  case "$(cluster_of "$1")" in galera|pxc|codership) ;; *) die "crash applies to galera, pxc and codership nodes" ;; esac
   docker kill -s KILL "$(cname "$1")" > /dev/null
   log "$1 killed (docker kill -s KILL; no clean shutdown, grastate.dat keeps seqno -1); recover with: $0 recover $1"
 }
@@ -1700,7 +1753,7 @@ cmd_recover() {
       # A restart empties the stats tables.
       px_wait_hostgroups 60 || die "proxysql: hostgroups not ready"
       px_traffic ;;
-    galera|pxc)
+    galera|pxc|codership)
       for o in $(nodes "$c"); do [ "$o" != "$n" ] && is_up "$o" && peer="$o"; done
       if [ -z "$peer" ]; then log "$c: no node is running; bringing the cluster up instead"; wsrep_up "$c"; return; fi
       [ "$c" = pxc ] && pxc_certs
@@ -1970,6 +2023,9 @@ PY
 profile_rows() {   # profile node port
   local n
   for n in $(data_nodes galera) $(data_nodes pxc) ic-1 ic-2 ic-3; do echo "cluster-$n $n $(port "$n")"; done
+  if [ -f "$STATE/codership.version" ] || exists codership-1 || [ "${PROFILES_ONLY:-}" != "${PROFILES_ONLY#*codership}" ]; then
+    for n in $(data_nodes codership); do echo "cluster-$n $n $(port "$n")"; done
+  fi
   echo "cluster-ic-router-rw ic-router 34306"
 }
 
@@ -2301,16 +2357,16 @@ EOF
   ROWS="$rows" HOMEDIR="$MYFLAMES_HOME" CREDS="$CREDS_FILE" STATEDIR="$STATE" PX_VERSION="$pxv" \
   PX_UP="$(is_up proxysql && echo 1 || echo 0)" PX_IMAGE="$PROXYSQL_IMAGE" PX_ADMIN="$PROXYSQL_ADMIN_USER" \
   PX_MONITOR="$PROXYSQL_MONITOR_USER" \
-  GALERA_OPTS="$(opt_line galera)" PXC_OPTS="$(opt_line pxc)" SSHD_ROWS="$sshd_rows" EXEC_ROWS="$exec_rows" \
-  IMAGES="galera=$(wsrep_image galera) pxc=$(wsrep_image pxc) ic=$IC_IMAGE" python3 - <<'PY'
+  GALERA_OPTS="$(opt_line galera)" PXC_OPTS="$(opt_line pxc)" CODERSHIP_OPTS="$(opt_line codership)" SSHD_ROWS="$sshd_rows" EXEC_ROWS="$exec_rows" \
+  IMAGES="galera=$(wsrep_image galera) pxc=$(wsrep_image pxc) codership=$(wsrep_image codership) ic=$IC_IMAGE" python3 - <<'PY'
 import json, os, re
 images = dict(kv.split("=", 1) for kv in os.environ["IMAGES"].split())
 opts = {}
-for cluster, key in (("galera", "GALERA_OPTS"), ("pxc", "PXC_OPTS")):
+for cluster, key in (("galera", "GALERA_OPTS"), ("pxc", "PXC_OPTS"), ("codership", "CODERSHIP_OPTS")):
     opts[cluster] = dict(kv.split("=", 1) for kv in os.environ[key].split()) if os.environ.get(key) else {}
 sshd = dict(kv.split(":", 1) for kv in os.environ.get("SSHD_ROWS", "").split())
 sshexec = dict(kv.split(":", 1) for kv in os.environ.get("EXEC_ROWS", "").split())
-names = {"galera": "mf_galera", "pxc": "mf_pxc", "ic": "mfcluster"}
+names = {"galera": "mf_galera", "pxc": "mf_pxc", "codership": "mf_codership", "ic": "mfcluster"}
 out = {"env": {"HOME": os.environ["HOMEDIR"], "MYFLAMES_SECRET_BACKEND": "vault"},
        "credentials_env": os.environ["CREDS"], "clusters": {}}
 smoke = os.path.join(os.environ["STATEDIR"], "smoke", "proxysql-admin.result")

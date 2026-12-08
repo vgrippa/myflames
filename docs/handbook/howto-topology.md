@@ -141,7 +141,7 @@ What you see: every action for the cluster kind stays visible under **Changes ·
 Good to know:
 
 - InnoDB Cluster mode switches and member rejoin (**Rejoin to the cluster…**) run through MySQL Shell installed on this computer (use **Get MySQL Shell** in **Settings** > **Client tools** > **Client tools…** if needed; see [Get MySQL Shell](howto-server.md#get-mysql-shell)) and stay disabled over an SSH connection, because MySQL Shell connects to the other members directly outside the tunnel.
-- Mode switches are refused inside an InnoDB ClusterSet, on an InnoDB Cluster unless every member is `ONLINE`, on a read replica, or for **Switch to multi-primary…** while `group_replication_preemptive_garbage_collection` is `ON`. On MariaDB Galera, PXC and Galera Cluster for MySQL there is no primary to switch. Use the node actions described below; Galera Cluster for MySQL earlier than 8.0 keeps a read-only view with actions listed disabled.
+- Mode switches are refused inside an InnoDB ClusterSet, on an InnoDB Cluster unless every member is `ONLINE`, on a read replica, or for **Switch to multi-primary…** while `group_replication_preemptive_garbage_collection` is `ON`. On MariaDB Galera, PXC and Galera Cluster for MySQL there is no primary to switch. Use the node actions described below; Galera Cluster for MySQL outside 8.0 and 8.4 keeps a read-only view with actions listed disabled.
 
 Related: [Manage an InnoDB ClusterSet](howto-topology.md#manage-an-innodb-clusterset), [Run a cluster action on another member](howto-topology.md#run-a-cluster-action-on-another-member), [Cluster](server.md#cluster) and [Reviewed changes](safety.md#reviewed-changes).
 
@@ -221,7 +221,7 @@ Related: [Cluster](server.md#cluster) and [Open a topology and work on any serve
 
 ## Desync, resync or maintain a Galera node
 
-Use this before a backup or maintenance task on MariaDB Galera or PXC.
+Use this before a backup or maintenance task on MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4; Desync, Resync and Bootstrap only) or PXC.
 
 1. In **Cluster**, select the node in **Nodes** or **Topology** to open its inspector.
 2. Choose **Desync this node…** to let the cluster keep committing if this node falls behind. Check the target and statement, then confirm. The node keeps receiving and applying writes, but its reads can be stale. A proxy that routes by state can take it out of traffic.
@@ -260,7 +260,7 @@ Good to know:
 - If a provider file reports permission denied, add the SSH user to the group that owns the data directory, often `mysql`, then read again. The sudo opt-in applies to host commands, not SFTP reads.
 - A clean shutdown can remove the saved Primary view. The review then warns that host identity is proved only by the saved history and still asks for the node name.
 - Foreground server starts and manual file edits remain steps to do yourself. Run mode still needs proof on systemd hosts.
-- Galera Cluster for MySQL earlier than 8.0 stays read-only, and Recovery advisor host commands are not yet supported for Galera Cluster for MySQL.
+- Galera Cluster for MySQL outside 8.0 and 8.4 stays read-only, and Recovery advisor host commands are not yet supported for Galera Cluster for MySQL.
 
 Related: [Cluster](server.md#cluster), [File transfer](files.md) and [Reviewed changes](safety.md#reviewed-changes).
 

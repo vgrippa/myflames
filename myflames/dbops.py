@@ -2504,9 +2504,19 @@ class TargetEvidenceConnection(object):
 
     def server_version(self):
         """Use this scope's packet metadata, never the transport's cache."""
+        from .connector import ConnectorError
         self.check()
         if self.variables is None:
-            self.run("SELECT @@version", extra_flags=["--comments"])
+            sql = "SELECT @@version" + (_DETACHED_WSREP_FROM if self._detached_select else "")
+            try:
+                self.run(sql, extra_flags=["--comments"])
+            except ConnectorError as exc:
+                if self._detached_select and _DETACHED_WSREP_FROM in sql:
+                    raise
+                if not _is_wsrep_not_ready(exc):
+                    raise
+                self.check()
+                self.run("SELECT @@version" + _DETACHED_WSREP_FROM, extra_flags=["--comments"])
         return self.variables.get("version", "")
 
     def server_version_comment(self):
@@ -2624,9 +2634,6 @@ class TargetEvidenceConnection(object):
                     text, failure = exc.stdout, exc
                     break
                 except ConnectorError as exc:
-                    if attempt == 0 and not self._detached_select and _is_wsrep_not_ready(exc):
-                        self._detached_select = True
-                        continue
                     failure = exc
                     raise
                 except BaseException as exc:

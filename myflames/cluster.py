@@ -769,7 +769,7 @@ def read_status(conn, _identity=None, profiles=(), open_profile=None, reached_ho
     report["statements"].append("SHOW GLOBAL VARIABLES")
     wsrep_on = _on(server.var("wsrep_on"))
     galera_candidate = (is_galera_node(server.variables) or
-                        (server.engine == "mariadb" and wsrep_on is False and provider_loaded(server.variables)))
+                        (wsrep_on is False and provider_loaded(server.variables)))
     if galera_candidate:
         report = _read_galera_scoped(conn, reader, server, current_user, report, existing_evidence)
     elif server.engine == "mariadb":
@@ -1099,7 +1099,7 @@ def _read_galera_in_scope(evidence, server, report):
     wsrep_on = _on(server.var("wsrep_on"))
     if is_galera_node(server.variables):
         status = _read_galera(bound_reader, server, report)
-    elif server.engine == "mariadb" and wsrep_on is False and provider_loaded(server.variables):
+    elif wsrep_on is False and provider_loaded(server.variables):
         status = _read_galera_off(bound_reader, server, report)
     else:
         evidence.problem = ("The identity check could not run: the connection did not stay on one "
@@ -1157,7 +1157,7 @@ def _read_galera_scoped(conn, reader, server, current_user, report, existing_evi
     if report.get("kind") in ("galera", "pxc"):
         if not report.get("available"):
             note = _GALERA_UNBOUND_DENIED_NOTE
-        elif wsrep_on is False:
+        elif wsrep_on is False and server.engine == "mariadb":
             note = _GALERA_UNBOUND_OFF_NOTE
         else:
             note = _GALERA_UNBOUND_NOTE
@@ -1200,9 +1200,9 @@ def _read_galera(reader, server, report):
 
 
 def _read_galera_off(reader, server, report):
-    """MariaDB with the global wsrep_on OFF and a provider loaded: still a
-    member while the provider stays connected, but new sessions do not
-    replicate (module docstring)."""
+    """MariaDB or Galera Cluster for MySQL with global wsrep_on OFF and a
+    provider loaded: still a member while the provider stays connected, but
+    new sessions do not replicate (module docstring)."""
     from . import dbops
     try:
         status = reader.pairs(WSREP_STATUS_SQL)
@@ -4028,6 +4028,12 @@ def _galera_action_variable(report, action):
     return GALERA_ACTION_VARIABLES.get(action)
 
 
+def _codership_actions_supported(report):
+    """Galera Cluster for MySQL actions are verified only on 8.0 and 8.4."""
+    version = _version_of(report)
+    return (8, 0, 0) <= version < (8, 5, 0)
+
+
 def _privilege_requirements(report, action):
     """(requirements, Shell-runtime-only). Specs retain scope/grant option.
 
@@ -4038,6 +4044,9 @@ def _privilege_requirements(report, action):
     base, _ = _action_name(action["id"])
     version = _version_of(report)
     if report.get("engine") == "mariadb" or report.get("kind") in ("galera", "pxc"):
+        if (report.get("kind") == "galera" and report.get("engine") == "mysql" and
+                not _codership_actions_supported(report)):
+            return [], False
         variable = _galera_action_variable(report, base)
         if not variable:
             return [], False
@@ -4142,8 +4151,8 @@ def _tool_issue(report, action, checks):
                     return ("Every group member must run MySQL 8.0.13 or later for this change.",
                             "Upgrade the group members to MySQL 8.0.13 or later, then Refresh.")
     if report.get("kind") == "galera" and report.get("engine") == "mysql":
-        if _version_of(report) < (8, 0, 0):
-            return ("Galera Cluster for MySQL actions require MySQL 8.0 or later.",
+        if not _codership_actions_supported(report):
+            return ("Galera Cluster for MySQL actions require MySQL 8.0 or 8.4.",
                     "Use the read-only Cluster view for this server.")
     return None
 
@@ -5581,8 +5590,10 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
                                     "This Galera report could not be bound to one identified node. "
                                     "Connect directly to one node, then Refresh.")
         galera = report.get("galera") or {}
+        metrics = galera.get("metrics") or {}
         expect.update(desync=galera.get("desync"), wsrep_on=galera.get("wsrep_on"),
-                      local_state=(galera.get("metrics") or {}).get("local_state_comment"))
+                      local_state=metrics.get("local_state_comment"),
+                      wsrep_ready=metrics.get("ready"))
         requirements, _ = _privilege_requirements(report, selected)
         plan["facts"].append(["Privilege", "Needs " + " and ".join(" or ".join(alternatives)
                               for alternatives, _, _ in requirements)])

@@ -19,7 +19,7 @@ from test_cluster_actions import Home, Writes, local
 from test_cluster_privileges import GrantsClient, statement
 
 
-CODERSHIP_MIN_MSG = 'Galera Cluster for MySQL actions require MySQL 8.0 or later.'
+CODERSHIP_MIN_MSG = 'Galera Cluster for MySQL actions require MySQL 8.0 or 8.4.'
 OUTSIDE_GROUP = ('Other nodes were not compared: this is not a topology. '
                  'Bootstrap only the most advanced node.')
 GALERA_ACTIONS = {'desync_node', 'resync_node', 'bootstrap_pc'}
@@ -43,12 +43,17 @@ class PxcConnection(Writes):
     """Replay a node whose maintained state changes only at the recorded send."""
 
     def __init__(self, version='8.4.11-11.1', mode='DISABLED', period='10',
-                 donor=False, non_primary=False, fail=None, after_mode=None):
+                 donor=False, non_primary=False, fail=None, after_mode=None,
+                 local_state_comment=None, wsrep_ready=None):
         self.variables = {'version': version, 'pxc_maint_mode': mode,
                           'pxc_maint_transition_period': period}
         self.status = {}
         if non_primary:
             self.status.update(wsrep_cluster_status='non-Primary', wsrep_ready='OFF')
+        if local_state_comment is not None:
+            self.status['wsrep_local_state_comment'] = local_state_comment
+        if wsrep_ready is not None:
+            self.status['wsrep_ready'] = wsrep_ready
         self.after_mode = after_mode
         self.timeouts = []
         self.read_count_at_send = None
@@ -186,14 +191,20 @@ class TestPxcActionCatalog(Home):
         self.assertFalse(actions['bootstrap_pc']['enabled'])
         self.assertIn('non-Primary', actions['bootstrap_pc']['why_not'])
 
-        for version in ('5.7.44', '5.6.51'):
+        for version in ('5.7.44', '5.6.51', '8.5.0', '9.0.0', ''):
             with self.subTest(version=version):
-                pre8 = copy.deepcopy(report)
-                pre8['server_version'] = version
-                pre8_actions = catalog(pre8)
-                self.assertEqual(set(pre8_actions), GALERA_ACTIONS)
-                self.assertFalse(any(entry['enabled'] for entry in pre8_actions.values()))
-                self.assertEqual({entry['why_not'] for entry in pre8_actions.values()}, {CODERSHIP_MIN_MSG})
+                unsupported = copy.deepcopy(report)
+                unsupported['server_version'] = version
+                unsupported_actions = catalog(unsupported)
+                self.assertEqual(set(unsupported_actions), GALERA_ACTIONS)
+                self.assertFalse(any(entry['enabled'] for entry in unsupported_actions.values()))
+                self.assertEqual({entry['why_not'] for entry in unsupported_actions.values()}, {CODERSHIP_MIN_MSG})
+                self.assertTrue(all(entry['missing_privileges'] == [] for entry in unsupported_actions.values()))
+                self.assertTrue(all(entry['grant_sql'] is None for entry in unsupported_actions.values()))
+                self.assertTrue(all(entry['privileges_unreadable'] is False for entry in unsupported_actions.values()))
+                for aid in GALERA_ACTIONS:
+                    with self.assertRaisesRegex(ValueError, 'require MySQL 8.0 or 8.4'):
+                        m.plan_action(unsupported, aid, local(unsupported)['key'])
 
     def test_resync_description_does_not_claim_to_wait_for_catchup(self):
         for conn in (Writes(F.conn('galera-11.8-donor')), PxcConnection(donor=True)):
@@ -470,7 +481,8 @@ class TestBootstrapPeerConsumption(Home):
 class CodershipConnection(Writes):
     """Derived Codership Galera Cluster for MySQL 8.x replay connection."""
 
-    def __init__(self, version='8.0.42', donor=False, non_primary=False, wsrep_on='ON'):
+    def __init__(self, version='8.0.42', donor=False, non_primary=False, wsrep_on='ON',
+                 status_overrides=None):
         self.variables = {
             'version': version,
             'version_comment': 'Galera Cluster for MySQL',
@@ -479,6 +491,8 @@ class CodershipConnection(Writes):
         self.status = {}
         if non_primary:
             self.status.update(wsrep_cluster_status='non-Primary', wsrep_ready='OFF')
+        if status_overrides:
+            self.status.update(status_overrides)
         conn, _ = F.recorded('pxc-8.4-donor' if donor else 'pxc-8.4-healthy', edit=self.edit)
         super(CodershipConnection, self).__init__(conn)
 
@@ -487,7 +501,19 @@ class CodershipConnection(Writes):
             return F.set_pairs(text, self.variables)
         if F.WSREP in sql:
             return F.set_pairs(text, self.status)
+        if 'SHOW GLOBAL STATUS WHERE Variable_name IN' in sql and self.status:
+            return F.set_pairs(text, {k: v for k, v in self.status.items()
+                                      if k in ('wsrep_gcomm_uuid', 'wsrep_connected', 'wsrep_cluster_size')})
         return text
+
+    def run(self, sql, extra_flags=None, timeout=None, **kwargs):
+        if 'mysql_innodb_cluster_metadata.schema_version' in sql:
+            raise ConnectorError("ERROR 1146 (42S02): Table 'mysql_innodb_cluster_metadata.schema_version' doesn't exist")
+        if 'mysql_innodb_cluster_metadata' in sql:
+            for line in super(CodershipConnection, self).run(m.CLUSTER_TAG + m._preflight_variables_sql()).splitlines():
+                if line.startswith('server_uuid\t'):
+                    return line.split('\t', 1)[1] + '\n'
+        return super(CodershipConnection, self).run(sql, extra_flags=extra_flags, timeout=timeout, **kwargs)
 
 
 class TestCodershipActions(Home):
@@ -527,11 +553,72 @@ class TestCodershipActions(Home):
                 self.assertEqual(action['enabled'], privilege != 'USAGE')
 
     def test_codership_wsrep_on_off_disables_actions(self):
-        report = m.read_status(CodershipConnection(version='8.0.42'))
-        report['galera']['wsrep_on'] = 'OFF'
+        # Connected Codership node with global wsrep_on=OFF reports kind='galera',
+        # never falls through to Group Replication, and disables all actions.
+        conn = CodershipConnection(version='8.0.42', wsrep_on='OFF')
+        report = m.read_status(conn)
+        self.assertEqual((report['kind'], report['engine']), ('galera', 'mysql'))
+        self.assertTrue(report['available'])
+        self.assertEqual(report['galera']['wsrep_on'], 'OFF')
+        self.assertTrue(report._galera_bound)
         actions = catalog(report)
         self.assertFalse(any(entry['enabled'] for entry in actions.values()))
         self.assertIn('Galera replication is not enabled', actions['desync_node']['why_not'])
+
+        # Connected Codership node with wsrep_on=OFF and hidden/missing gcomm UUID stays unbound Galera.
+        unbound_conn = CodershipConnection(version='8.0.42', wsrep_on='OFF',
+                                           status_overrides={'wsrep_gcomm_uuid': None})
+        unbound = m.read_status(unbound_conn)
+        self.assertEqual(unbound['kind'], 'galera')
+        self.assertFalse(unbound._galera_bound)
+        self.assertFalse(any(entry['enabled'] for entry in catalog(unbound).values()))
+
+        # Disconnected Codership node with wsrep_on=OFF reports disconnected provider, not GR.
+        off_conn = CodershipConnection(
+            version='8.0.42', wsrep_on='OFF',
+            status_overrides={'wsrep_gcomm_uuid': None, 'wsrep_connected': 'OFF', 'wsrep_cluster_size': '0'})
+        off_report = m.read_status(off_conn)
+        self.assertEqual(off_report['kind'], 'none')
+        self.assertIn('wsrep_on is OFF, and the Galera provider', off_report['message'])
+
+    def test_codership_unsupported_versions_skip_grants_and_refuse_at_plan_and_execute(self):
+        for version in ('5.7.44', '8.5.0', '9.0.0'):
+            for grants_mode in ('usage', 'unreadable'):
+                with self.subTest(version=version, grants_mode=grants_mode):
+                    grants = [statement(['USAGE'])] if grants_mode == 'usage' else None
+                    conn = GrantsClient('pxc-8.4-healthy', grants=grants, variables={
+                        'version': version, 'version_comment': 'Galera Cluster for MySQL', 'wsrep_on': 'ON'})
+                    report = m.read_status(conn)
+                    with mock.patch.object(dbops, 'read_grants', wraps=dbops.read_grants) as rg:
+                        actions = catalog(report)
+                    rg.assert_not_called()
+                    self.assertEqual(set(actions), GALERA_ACTIONS)
+                    for entry in actions.values():
+                        self.assertFalse(entry['enabled'])
+                        self.assertEqual(entry['why_not'], CODERSHIP_MIN_MSG)
+                        self.assertEqual(entry['missing_privileges'], [])
+                        self.assertIsNone(entry['grant_sql'])
+                        self.assertFalse(entry['privileges_unreadable'])
+                    with self.assertRaisesRegex(ValueError, 'require MySQL 8.0 or 8.4'):
+                        m.plan_action(report, 'desync_node', local(report)['key'])
+
+        # Refusal also holds at execute_action for pre-8.0, 8.5.0 and 9.0.0.
+        for bad_version in ('5.7.44', '8.5.0', '9.0.0'):
+            with self.subTest(execute_version=bad_version):
+                ok_conn = CodershipConnection(version='8.0.42')
+                _, _, plan = prepare(ok_conn, 'desync_node')
+                bad_conn = CodershipConnection(version=bad_version)
+                # Case 1: server version changed between review and execute.
+                res_changed = m.execute_action(bad_conn, plan)
+                self.assertEqual(res_changed['status'], 'refused')
+                self.assertEqual(bad_conn.writes, [])
+                # Case 2: reviewed plan claims the unsupported version directly.
+                crafted = copy.deepcopy(plan)
+                crafted['expect']['server_version'] = bad_version
+                res_crafted = m.execute_action(bad_conn, crafted)
+                self.assertEqual(res_crafted['status'], 'refused')
+                self.assertIn('require MySQL 8.0 or 8.4', res_crafted['message'])
+                self.assertEqual(bad_conn.writes, [])
 
 
 class TestPxc57DetachedWsrepFallback(Home):
@@ -608,6 +695,48 @@ class TestPxc57DetachedWsrepFallback(Home):
         self.assertEqual(result['status'], 'done', result)
         self.assertEqual(len(sent), 1)
         self.assertIn(dbops._DETACHED_WSREP_FROM, sent[0])
+
+    def test_detached_wsrep_from_form_scoping_across_engines_versions_and_states(self):
+        # PXC 5.7 Primary + wsrep_ready=OFF (e.g. Joining): maint_on, maint_off, resync_node use FROM form.
+        for aid, kwargs in (
+            ('maint_on', {'mode': 'DISABLED', 'local_state_comment': 'Joining', 'wsrep_ready': 'OFF'}),
+            ('maint_off', {'mode': 'MAINTENANCE', 'local_state_comment': 'Joining', 'wsrep_ready': 'OFF'}),
+            ('resync_node', {'donor': True, 'local_state_comment': 'Joining', 'wsrep_ready': 'OFF'}),
+        ):
+            with self.subTest(pxc57_primary_not_ready=aid):
+                conn = PxcConnection(version='5.7.44-48-57', **kwargs)
+                _, _, plan = prepare(conn, aid)
+                sent = []
+                orig_write = conn.run_write
+
+                def capture_write(sql, extra_flags=None, timeout=None, orig=orig_write, out=sent):
+                    out.append(sql)
+                    return orig(sql.replace(dbops._DETACHED_WSREP_FROM, ''), extra_flags=extra_flags, timeout=timeout)
+
+                conn.run_write = capture_write
+                res = m.execute_action(conn, plan)
+                self.assertEqual(res['status'], 'done', res)
+                self.assertEqual(len(sent), 1)
+                self.assertIn(dbops._DETACHED_WSREP_FROM, sent[0])
+
+        # PXC 5.7 Primary + wsrep_ready=ON (Synced): no FROM form.
+        conn_ready = PxcConnection(version='5.7.44-48-57', mode='DISABLED')
+        _, _, plan_ready = prepare(conn_ready, 'maint_on')
+        res_ready = m.execute_action(conn_ready, plan_ready)
+        self.assertEqual(res_ready['status'], 'done', res_ready)
+        self.assertNotIn(dbops._DETACHED_WSREP_FROM, conn_ready.writes[0])
+
+        # PXC 8.4, Codership 8.0 and MariaDB 11.8 non-Primary: never use FROM form.
+        for label, conn_other in (
+            ('pxc-8.4', PxcConnection(version='8.4.11-11.1', non_primary=True)),
+            ('codership-8.0', CodershipConnection(version='8.0.42', non_primary=True)),
+            ('mariadb-11.8', Writes(F.conn('galera-11.8-non-primary'))),
+        ):
+            with self.subTest(other_non_primary=label):
+                _, _, plan_other = prepare(conn_other, 'bootstrap_pc')
+                res_other = m.execute_action(conn_other, plan_other, typed=plan_other['typed_guard'])
+                self.assertEqual(res_other['status'], 'done', res_other)
+                self.assertNotIn(dbops._DETACHED_WSREP_FROM, conn_other.writes[0])
 
     def test_preflight_and_connector_version_fallback_on_detached_wsrep_1047(self):
         from myflames.perf_common import Reader

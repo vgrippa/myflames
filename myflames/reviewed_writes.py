@@ -423,11 +423,13 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
     packet_lines = None
     script = "\n".join(out["session_guard"] + statements)
     if out["session_guard"] and fresh.get("via") != "mysqlsh":
-        # PXC 5.7 (Galera 3) rejects tableless SELECTs while non-Primary
-        # (ERROR 1047), so anchor the guard acknowledgement to information_schema.
+        # PXC 5.7 (Galera 3) rejects tableless SELECTs while wsrep_ready is OFF
+        # (non-Primary or joining) with ERROR 1047, so anchor the guard
+        # acknowledgement to information_schema.
         ver = tuple(int(p) for p in re.findall(r"\d+", str(expect.get("server_version") or ""))[:2])
         detached_wsrep = (expect.get("engine") == "mysql" and expect.get("kind") in ("galera", "pxc")
-                          and expect.get("component") == "non-Primary" and bool(ver) and ver < (8, 0))
+                          and (expect.get("component") == "non-Primary" or expect.get("wsrep_ready") is False)
+                          and bool(ver) and ver < (8, 0))
         try:
             script, packet_lines = target_guarded_script(out["session_guard"], statements,
                                                          detached_wsrep=detached_wsrep)
