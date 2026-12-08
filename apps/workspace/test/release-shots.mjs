@@ -421,7 +421,7 @@ const backToList = async () => {
 
 try {
   // home-groups: Home with two group cards (members listed, Open on each),
-  // the Saved connections heading and New group… beside Add connection.
+  // the Database connections heading and New group… beside Add connection.
   await view("home-groups", async () => {
     await page.click('.main-nav button[data-place="home"]');
     await page.waitForSelector('[data-testid="home-group-connections"]', { visible: true });
@@ -435,7 +435,7 @@ try {
       return true;
     });
     await until(() => [...document.querySelectorAll(".connections h3")]
-      .some((e) => e.textContent.trim() === "Saved connections"));
+      .some((e) => e.textContent.trim() === "Database connections"));
     await until(() => [...document.querySelectorAll(".connections-header-actions button")]
       .some((b) => b.textContent.includes("New topology…"))
       && [...document.querySelectorAll(".connections-header-actions button")]

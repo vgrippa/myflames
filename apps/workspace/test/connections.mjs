@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
-import { connectionAction, connectionRow } from './connection-helpers.mjs';
+import { connectionAction, connectionRow, listView } from './connection-helpers.mjs';
 import { openConnectionPicker } from './chrome-helpers.mjs';
 import { open } from './perf-harness.mjs';
 
@@ -48,6 +48,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: 'shell', args: (process.env.MYFLAMES_BROWSER_ARGS || '').split(' ').filter(Boolean) });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.setRequestInterception(true);

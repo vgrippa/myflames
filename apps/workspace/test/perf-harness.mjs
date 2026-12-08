@@ -223,6 +223,8 @@ export async function setUiPreferences(page, changes) {
 export async function open(endpoint, name, extra = {}, {
   fallback = null, list = "floating", seed = "", beforeGoto = null, viewport = { width: 1440, height: 1000 }, refuse = null,
   offline = false, launchArgs = [],
+  /** The Connections pane's stored view: "list" (the suites' default) or null for the Map. */
+  connectionsView = "list",
   /** A report field (e.g. "taken_at") set to the moment each view read is answered,
    * for views that only trust reports read after an action (a Kill note). */
   stampReport = "",
@@ -314,6 +316,8 @@ export async function open(endpoint, name, extra = {}, {
   });
   await page.setViewport(viewport);
   await applyCpuThrottle(page);
+  // The Connections pane opens on its Map; the suites test the List view.
+  if (connectionsView) await page.evaluateOnNewDocument((view) => { try { localStorage.setItem("myflames.connections.view", view); } catch {} }, connectionsView);
   if (beforeGoto) await beforeGoto(page);
   await page.goto(url, { waitUntil: "networkidle0" });
   /** The element is on screen (not in a hidden place, view or list). */

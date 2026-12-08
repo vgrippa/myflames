@@ -215,6 +215,12 @@
       "timeout": 180,
       "reason": "no npm script; SSH connection form against a temporary HOME with a written ~/.ssh/config; database requests mocked, only the local backend's /api/ssh/hosts is real."
     },
+    "connections-hub.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 180,
+      "reason": "no npm script; Connections area wiring (Map and List views, inspector, SSH delete confirmation, server-connection read failure, topology editor ssh_ids) on a seeded throwaway store; SSH and Remote management reads mocked, no session opened."
+    },
     "connections.mjs": {
       "kind": "suite",
       "script": "test:connections",

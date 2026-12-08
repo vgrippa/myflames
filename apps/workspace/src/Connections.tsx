@@ -2,9 +2,10 @@
 // that the Query editor and Server use. The UI says "connection"; requests
 // keep the `profiles/*` endpoints and `profile_id`.
 import { villageSQLLabel } from "./serverIdentity";
-import { lazy, Suspense, createContext, useContext, useEffect, useId, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { lazy, Suspense, createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, clientMissingCode, profileGroups, type Connection, type ConnectionType, type GroupSaveResult, type Profile, type SecretStore } from "./api";
+import type { ConnectionsHost } from "./ConnectionsHub";
+import type { ConnRef } from "./connectionsModel";
 import { ClientMissingNotice } from "./ClientMissing";
 import { Icon } from "./components";
 import { groupConnectionLabel } from "./binding";
@@ -19,11 +20,17 @@ const ReadinessFacts = lazyComponent(() => import("./readiness").then((m) => m.R
 void ReadinessFacts.preload().catch(() => {});
 import { connectionKey, connectionLabel, hostHasSpace, sshKey, trimPasted, trimPastedEnd } from "./binding";
 import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, InfoPopover, InspectorContext, Popover, closePopovers,
-  SearchField, Segmented, Select, ViewLayout, useFocusScope, type Column } from "./kit";
-import { actionLabel, privilegeResult, usePrivileges } from "./privileges";
+  SearchField, Segmented, Select, ViewLayout, useFocusScope, type Column, type InspectorContent } from "./kit";
+import { usePrivileges } from "./privileges";
 import { lazyComponent } from "./lazy";
 import { defaultConnection, relativeTime, SSL_MODES, type SessionConnection } from "./session";
 
+// The Map and List views of the four kinds of connection (and their reads,
+// selection and sheets) load beside the first render, like the readiness strip.
+const loadHub = () => import("./ConnectionsHub");
+const ConnectionsHub = lazy(loadHub);
+void loadHub().catch(() => {});
+const VIEW_KEY = "myflames.connections.view";
 const ImportConnections = lazy(() => import("./ImportConnections").then(module => ({ default: module.ImportConnections })));
 const RemoteSettingsBody = lazyComponent(() => import("./RemoteSettings").then((m) => m.RemoteSettingsBody));
 
@@ -505,6 +512,15 @@ export function Connections({
   // Create mode of the same sheet: the saved connections ticked when it opens
   // (null: closed). The unsaved "active" row is never a member.
   const [creatingGroup, setCreatingGroup] = useState<string[] | null>(null);
+  // The SSH connections ticked in create mode, and "Delete topology…" from an inspector.
+  const [creatingSsh, setCreatingSsh] = useState<string[]>([]);
+  const [groupDeleting, setGroupDeleting] = useState(false);
+  // Map or List; the Map is the default. The hub (ConnectionsHub) owns the reads and the selection.
+  const [view, setViewState] = useState<"map" | "list">(() => { try { return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "map"; } catch { return "map"; } });
+  const setView = (v: "map" | "list") => { setViewState(v); try { localStorage.setItem(VIEW_KEY, v); } catch { /* not remembered */ } };
+  const [hubInspector, setHubInspector] = useState<InspectorContent | null>(null);
+  const hubApi = useRef<{ reload(): void; clear(): void; select(ref: ConnRef): void } | null>(null);
+  const registerHub = useCallback((api: typeof hubApi.current) => { hubApi.current = api; }, []);
   const [sheet, setSheet] = useState(() => typeof window !== "undefined" && window.innerWidth < 1040);
   const [phone, setPhone] = useState(() => typeof window !== "undefined" && window.innerWidth <= 650);
   const [inspectorWidth, setInspectorWidth] = useState(340);
@@ -921,10 +937,20 @@ export function Connections({
   // Only saved connections can join a group; the unsaved "active" row cannot.
   const selectedSaved = selectedRows.filter(row => row.profile);
   /** Open the group editor in create mode, with these saved connections ticked. */
-  function openNewGroup(members: string[]) {
+  function openNewGroup(members: string[], sshIds: string[] = []) {
     if (deleting || saving) return;
     setEditingGroup(null);
+    setGroupDeleting(false);
+    setCreatingSsh(sshIds);
     setCreatingGroup(members);
+  }
+  async function groupSavedHere(result: GroupSaveResult, previousName: string) {
+    await onGroupSaved?.(result, previousName);
+    hubApi.current?.reload();
+  }
+  async function groupDeletedHere(name: string) {
+    await onGroupDeleted?.(name);
+    hubApi.current?.reload();
   }
   // New group… starts with the saved connection in use ticked, when there is one.
   const activeSavedId = active.id && profiles.some(p => p.id === active.id) ? [active.id] : [];
@@ -1406,26 +1432,7 @@ export function Connections({
           </p>
         </div>
   );
-  return (
-    <InspectorContext.Provider value={{ open: editingId !== null, setOpen: value => {
-      if (!value) closeForm();
-      else openForm(rows.find(row => row.key === cursor)?.profile, rows.find(row => row.key === cursor)?.fields);
-    }, sheet, width: inspectorWidth, setWidth: setInspectorWidth }}>
-      <ViewLayout id="connections" title="Connections" className="home-pane connections"
-        info={<p>Double click or press Enter to use a connection. Select rows to delete them together. Last used covers this window only.</p>}
-        controls={<span className="connections-header-actions"><button ref={addButtonRef} className="button primary pane-action" disabled={deleting || saving} onClick={() => openForm()}>
-          <Icon name="plus" size={14} /> Add connection
-        </button><button className="button pane-action" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}>
-          <Icon name="plus" size={14} /> New topology…
-        </button><Popover menu label="Connections menu" buttonClassName="icon-button" trigger={<Icon name="more" />}>
-          <div className="connection-menu"><button role="menuitem" onClick={() => { closePopovers(); setImportingConnections(true); }}>
-            Import from MySQL Workbench or DBeaver…
-          </button></div>
-        </Popover></span>}
-        inspector={editingId === null ? null : { key: editingId || "new", title: editingId ? `Edit “${profile?.name || draft.name}”` : "Add connection", body: form }}>
-        {loading && <p role="status">Loading connections…</p>}
-        {loadError && <p role="alert" className="error">{loadError} <button className="text-button" onClick={() => void refresh().catch(e => { setError((e as Error).message); setErrorMissing(""); })}>Retry connections</button></p>}
-        {!loading && !loadError && (
+  const topologiesNode = (
           <section className="group-connections-section" aria-label="Topologies" data-testid="home-group-connections">
             <h3 className="group-connections-title">Topologies</h3>
             {connectionGroups.length === 0 ? (
@@ -1466,15 +1473,22 @@ export function Connections({
               </ul>
             )}
           </section>
-        )}
+  );
+  const databasesNode = (
+  <>
         <div className="connections-table-toolbar">
-          {!loading && !loadError && <h3 className="group-connections-title saved-connections-title">Saved connections</h3>}
+          {!loading && !loadError && <h3 className="group-connections-title saved-connections-title">Database connections</h3>}
           {(rows.length >= 6 || !!search) && <SearchField label="Search connections" value={search} onChange={setSearch} />}
           {editingId === null && selectedSaved.length > 0 && <button className="button" disabled={deleting || saving} onClick={() => openNewGroup(selectedSaved.map(row => row.key))}>Topology ({selectedSaved.length})…</button>}
           {editingId === null && !!selectedRows.length && <button className="button" disabled={deleting || saving} onClick={() => askDelete(selectedRows)}>Delete ({selectedRows.length})</button>}
           <span className="connections-count">{rows.length} {rows.length === 1 ? "connection" : "connections"}</span>
         </div>
-        <div ref={tableRef} id="connections-table" tabIndex={-1} aria-label="Connections table" data-compact={phone || editingId !== null || undefined} onKeyDown={e => {
+        <div ref={tableRef} id="connections-table" tabIndex={-1} aria-label="Connections table" data-compact={phone || editingId !== null || !!hubInspector || undefined} onClick={e => {
+          // A plain click on a saved connection's row shows it in the inspector (side panel only, never
+          // the narrow sheet); Shift and Cmd/Ctrl select several rows, and keys keep their meaning (Enter uses).
+          const el = e.target as HTMLElement, row = el.closest<HTMLElement>("tbody [data-row-key]");
+          if (row && !sheet && !e.shiftKey && !e.metaKey && !e.ctrlKey && row.dataset.rowKey !== "active" && !el.closest("button, label, input, select, a, [role=menu]")) hubApi.current?.select({ kind: "database", id: row.dataset.rowKey! });
+        }} onKeyDown={e => {
           if ((e.target as HTMLElement).closest('input:not([type="checkbox"]), select, textarea, button, [role=menu], [role=dialog]')) return;
           if (e.key === "Delete" || e.key === "Backspace") {
             e.preventDefault();
@@ -1489,9 +1503,62 @@ export function Connections({
             selection={{ key: cursor, select: key => setCursor(key) }} multiSelection={{ keys: selected, select: setSelected }} onActivate={activate}
             rowClass={row => `connection-row${(row.profile?.id === active.id || row.key === "active") ? " is-active" : ""}`}
             rowAttrs={row => ({ "aria-label": `${row.fields.name || connectionTarget(row.fields)}${row.profile?.group ? `, topology ${row.profile.group}` : ""}${row.profile?.id === active.id || row.key === "active" ? ", in use" : ""}` })}
-            rowAction={rowMenu} compact={sheet || editingId !== null} detailColumns={phone || editingId !== null ? ["type", "endpoint", "schema", "server", "password", "last-used"] : ["schema", "server", "password", "last-used"]}
+            rowAction={rowMenu} compact={sheet || editingId !== null || !!hubInspector} detailColumns={phone || editingId !== null || !!hubInspector ? ["type", "endpoint", "schema", "server", "password", "last-used"] : ["schema", "server", "password", "last-used"]}
             empty={loading ? undefined : <p className="empty-small">{search ? "No connections match your search." : "Add a connection to start working with a server."}</p>} />
         </div>
+  </>
+  );
+  const hubProfiles = useMemo(() => profiles.filter(p => !deletedIds.includes(p.id)), [profiles, deletedIds]);
+  const host: ConnectionsHost = {
+    profiles: hubProfiles,
+    activeProfileId: active.id || null,
+    activeTopology: activeGroup?.name || null,
+    busy: deleting || saving,
+    view,
+    topologiesList: topologiesNode,
+    databasesList: databasesNode,
+    use: id => { const row = rows.find(r => r.key === id); if (row) activate(row); },
+    editDatabase: id => { const p = profiles.find(item => item.id === id); if (p) openForm(p); },
+    deleteDatabase: id => { const row = rows.find(r => r.key === id); if (row) askDelete([row]); },
+    addDatabase: () => openForm(),
+    openTopology: name => onOpenGroup?.(name),
+    editTopology: name => { setGroupDeleting(false); setEditingGroup(name); },
+    deleteTopology: name => { setGroupDeleting(true); setEditingGroup(name); },
+    newTopology: (ids, sshIds) => openNewGroup(ids.length || sshIds.length ? ids : activeSavedId, sshIds),
+    openFiles: () => onOpenFiles?.(),
+    setInspector: setHubInspector,
+    chosen: () => { if (editingId !== null && !saving) closeForm(); },
+    register: registerHub,
+  };
+  return (
+    <InspectorContext.Provider value={{ open: editingId !== null || !!hubInspector, setOpen: value => {
+      if (!value) { if (editingId !== null) closeForm(); else hubApi.current?.clear(); }
+      else if (hubApi.current && profiles.some(p => p.id === cursor)) hubApi.current.select({ kind: "database", id: cursor });
+      else openForm(rows.find(row => row.key === cursor)?.profile, rows.find(row => row.key === cursor)?.fields);
+    }, sheet, width: inspectorWidth, setWidth: setInspectorWidth }}>
+      <ViewLayout id="connections" title="Connections" className="home-pane connections"
+        // The edit form is a full view with Back; a selected item is a side panel beside the Map or the lists.
+        detailBackLabel={editingId === null ? "" : undefined}
+        info={<p>Double click or press Enter to use a connection. Select rows to delete them together. Last used covers this window only.</p>}
+        controls={<span className="connections-header-actions"><button ref={addButtonRef} className="button primary pane-action" disabled={deleting || saving} onClick={() => openForm()}>
+          <Icon name="plus" size={14} /> Add connection
+        </button><button className="button pane-action" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}>
+          <Icon name="plus" size={14} /> New topology…
+        </button><Segmented<"map" | "list"> label="Connections view" className="connections-view-switch" value={view} onChange={setView}
+          options={[{ value: "map", label: "Map", title: "The hierarchy of topologies, server, database and SSH connections" }, { value: "list", label: "List", title: "Four lists: topologies, server, database and SSH connections" }]} /><Popover menu label="Connections menu" buttonClassName="icon-button" trigger={<Icon name="more" />}>
+          <div className="connection-menu"><button role="menuitem" onClick={() => { closePopovers(); setImportingConnections(true); }}>
+            Import from MySQL Workbench or DBeaver…
+          </button></div>
+        </Popover></span>}
+        inspector={editingId === null ? hubInspector : { key: editingId || "new", title: editingId ? `Edit “${profile?.name || draft.name}”` : "Add connection", body: form }}>
+        {loading && <p role="status">Loading connections…</p>}
+        {loadError && <p role="alert" className="error">{loadError} <button className="text-button" onClick={() => void refresh().catch(e => { setError((e as Error).message); setErrorMissing(""); })}>Retry connections</button></p>}
+        {!loading && !loadError ? (
+          // Until the chunk lands, the list view shows the lists as they were.
+          <Suspense fallback={view === "list" ? <>{topologiesNode}{databasesNode}</> : <p role="status">Loading connections…</p>}>
+            <ConnectionsHub host={host} />
+          </Suspense>
+        ) : databasesNode}
         {Object.entries(deleteErrors).map(([id, message]) => <p key={id} role="alert" className="error connection-delete-error">
           {profiles.find(p => p.id === id)?.name || id}: {message}
         </p>)}
@@ -1508,10 +1575,11 @@ export function Connections({
         <Suspense fallback={<p role="status">Loading the topology editor…</p>}>
           <GroupEditorSheet
             group={editingGroup}
+            startDeleting={groupDeleting}
             profiles={profiles.filter(p => !deletedIds.includes(p.id))}
-            onSaved={async (result, previousName) => { await onGroupSaved?.(result, previousName); }}
-            onDeleted={async (name) => { await onGroupDeleted?.(name); }}
-            onClose={() => setEditingGroup(null)}
+            onSaved={groupSavedHere}
+            onDeleted={groupDeletedHere}
+            onClose={() => { setEditingGroup(null); setGroupDeleting(false); }}
           />
         </Suspense>
       )}
@@ -1520,9 +1588,10 @@ export function Connections({
           <GroupEditorSheet
             group={null}
             initialMembers={creatingGroup}
+            initialSshMembers={creatingSsh}
             profiles={profiles.filter(p => !deletedIds.includes(p.id))}
-            onSaved={async (result, previousName) => { await onGroupSaved?.(result, previousName); }}
-            onDeleted={async (name) => { await onGroupDeleted?.(name); }}
+            onSaved={groupSavedHere}
+            onDeleted={groupDeletedHere}
             onClose={() => setCreatingGroup(null)}
           />
         </Suspense>
@@ -1719,62 +1788,6 @@ export function ConnectionPicker({
         </div>
       </Popover>
     </div>
-  );
-}
-
-/**
- * Account and privileges of the connection in use: the account a new session
- * logs in as, its active roles, its grants and the actions it is denied or
- * that SHOW GRANTS cannot verify. Opened from the connection picker or the
- * command palette; greyed actions keep their own reasons where they appear.
- */
-export function AccountPrivilegesSheet({ name, hasConnection, onClose }: {
-  /** Name of the connection in use, for the lead line. */
-  name: string;
-  hasConnection: boolean;
-  onClose: () => void;
-}) {
-  const privileges = usePrivileges();
-  const report = privileges?.report || null;
-  // read_privileges returns credential-stripped grant lines at the top level.
-  const grantLines = (report as { grants?: string[] } | null)?.grants;
-  const dialog = useRef<HTMLDialogElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
-  const titleId = useId();
-  const leadId = useId();
-  useFocusScope(dialog, { open: true, onClose, initialFocus: () => close.current,
-    // Back to the picker when it is on screen, else where the sheet was opened.
-    returnFocus: () => document.querySelector<HTMLElement>(".window-toolbar .connection-pill") });
-  return createPortal(
-    <dialog ref={dialog} className="confirm-sheet account-sheet" role="dialog" tabIndex={-1}
-      aria-labelledby={titleId} aria-describedby={leadId}
-      onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <div className="dialog-heading"><div><h2 id={titleId}>Account and privileges</h2></div></div>
-      <div className="sheet-body">
-        <p id={leadId} className="sheet-lead">{hasConnection ? name : "No connection in use. Choose one in the connection picker or in Connections on Home."}</p>
-        {hasConnection && (report ? <>
-          <p>Connected as {report.account}</p>
-          <p className="hint">New sessions. An editor tab can have different active roles.</p>
-          <p>Active roles: {(report.current_roles || []).map(r => r.host ? `${r.name}@${r.host}` : r.name).join(", ") || "None"}</p>
-          {(grantLines || report.model) && <details><summary>Grants</summary>
-            <pre className="ops-pre">{grantLines ? grantLines.join("\n") : JSON.stringify(report.model, null, 2)}</pre>
-          </details>}
-          <details><summary>Denied and unverified actions</summary><ul>
-            {Object.entries(report.actions).filter(([, answer]) => answer.state !== "allowed").map(([action, answer]) =>
-              <li key={action}><strong>{actionLabel(action)}</strong>: {privilegeResult(answer, report.account).reason}</li>)}
-          </ul></details>
-        </> : <p className="hint">{privileges?.loading ? "Reading privileges…" : "Unverified. Privileges have not been read for this connection."}</p>)}
-        {hasConnection && privileges?.error && <p role="alert" className="error">{privileges.error}</p>}
-      </div>
-      <div className="dialog-actions sheet-actions">
-        {hasConnection && privileges && <button type="button" className={`button${privileges.loading ? " is-busy" : ""}`} aria-disabled={privileges.loading || undefined}
-          onClick={() => { if (!privileges.loading) void privileges.refresh(true); }}>
-          {privileges.loading ? "Reading privileges…" : "Refresh privileges"}
-        </button>}
-        <button ref={close} type="button" className="button primary" onClick={onClose}>Close</button>
-      </div>
-    </dialog>,
-    document.body,
   );
 }
 

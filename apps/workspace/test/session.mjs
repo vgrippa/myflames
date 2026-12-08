@@ -1,4 +1,4 @@
-import { connectionAction } from "./connection-helpers.mjs";
+import { connectionAction, listView } from "./connection-helpers.mjs";
 import { chooseView, currentView, openConnectionPicker } from "./chrome-helpers.mjs";
 import { setEditorText } from "./editor-helpers.mjs";
 // Session restore: reload, server restart, Start fresh, a two-tab conflict,
@@ -66,6 +66,7 @@ try {
   let url = await start();
   browser = await puppeteer.launch({ headless: "shell", args: process.env.MYFLAMES_NO_SANDBOX ? ["--no-sandbox"] : [] });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   const dialogs = [];
   const watch = (p) => {

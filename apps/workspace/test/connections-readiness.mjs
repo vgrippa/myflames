@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
-import { connectionAction, connectionRow } from './connection-helpers.mjs';
+import { connectionAction, connectionRow, listView } from './connection-helpers.mjs';
 import { chooseConnection, openConnectionPicker } from './chrome-helpers.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -56,6 +56,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: 'shell' });
   const page = await browser.newPage();
+  await listView(page);
   page.setDefaultTimeout(10000);
   page.on('pageerror', e => diagnostics.push(String(e)));
   const consoleErrors = [];

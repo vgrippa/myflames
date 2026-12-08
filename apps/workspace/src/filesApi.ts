@@ -21,9 +21,11 @@ export type SshConnection = {
   /** Folder opened first on this computer; "" opens the home folder. */
   local_dir: string;
   updated: string;
+  /** Topology name; absent or "" when it is in none. Set by the topology editor, never by the connection sheet. */
+  group?: string;
 };
 /** What the connection sheet sends: no id for a new connection. */
-export type SshConnectionDraft = Omit<SshConnection, "id" | "has_secret" | "updated"> & { id?: string };
+export type SshConnectionDraft = Omit<SshConnection, "id" | "has_secret" | "updated" | "group"> & { id?: string };
 
 export type FileEntry = {
   name: string;
