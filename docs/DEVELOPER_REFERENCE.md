@@ -11873,17 +11873,35 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     matching name and target of database and SSH connections, the topology name,
     and a server connection's database name, SSH name and unit. Within the
     scope, a card or row shows when it matches; a server connection also shows
-    when its database or its SSH connection matches; a topology card shows when
-    its name matches or any of its shown members does. Map lines are drawn only
-    between shown cards. In List view, the Topologies list, Server connections
-    table, Database connections table and SSH connections table all follow the
-    scope and search.
+    when its database or its SSH connection matches; under a topology scope
+    (`kind: "topology"`), the chosen topology card always shows (even when the
+    search does not match its name or members), while under `"All connections"`
+    a topology card shows when its name matches or any of its shown members
+    does. Map lines are drawn only between shown cards. In List view, the
+    Topologies list, Server connections table, Database connections table and
+    SSH connections table all follow the scope and search.
   - Counts and empty states: every area keeps its heading, its Add button and
-    its count; the count shows `"shown of total"` (such as `"2 of 7"`) when a
-    filter hides some items, and Map and List count saved database connections
-    the same way. An area emptied by the filter says `"Nothing in this topology
-    matches."` or `"No matches."` with a `"Clear search"` button when a search
-    is set.
+    its count in both views; when the search hides items, the count shows
+    `"N of M"` (such as `"2 of 7"`), where `M` counts the chosen scope before
+    the search (`inScope`) in all four areas and both views, and Map and List
+    count saved database connections the same way (leaving out the unsaved
+    in-use row). On the Map, the whole-map `"No connections yet"` empty state
+    shows only when nothing is saved at all (`savedTotal === 0`); otherwise,
+    every area stays visible with its heading, count, Add button and a filtered
+    empty note (`"No matches."` with a `"Clear search"` button when a search is
+    set, `"Nothing in this topology matches."` under a topology scope with no
+    search, or `"None outside topologies."` under `"Not in a topology"` with no
+    search).
+  - Revealing hidden items (`scopeContaining` in `connectionsFilter.ts`,
+    `reveal` in `ConnectionsHub.tsx` and `Connections.tsx`): selecting an item
+    hidden only by the search keeps the current scope and clears the search
+    with status note `"Search cleared to show <name>."`. A new or saved item
+    outside the current scope (database connection, server connection or SSH
+    connection, or a selected item outside the scope) switches the scope to one
+    that contains it (its topology or `"Not in a topology"` in Map; `"All
+    connections"` in List), clears the search if it would still hide the item,
+    and shows `"Showing <scope> to include <name>."` (plus `" Search cleared."`
+    when the search was cleared).
 - **Map / List switch**: switched by a two-button segmented control `"Map"` /
   `"List"` in the pane header, remembered in `localStorage` key
   `myflames.connections.view` (`"map"` default, `"list"`).
@@ -11943,18 +11961,25 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     (`onEditTopology`), `Delete topology…` (`onDeleteTopology`).
   - Double click (or Enter on a list row) uses a database or server connection,
     opens a topology, or edits an SSH connection.
-- **Lazy loading and entry-chunk boundary**: `ConnectionsMap`,
+- **Lazy loading and entry-chunk boundary**: `ConnectionsHub`, `ConnectionsMap`,
   `ServerConnectionsSection`, `SshConnectionsSection` and `ConnectionsInspector`
-  are presentational (no API calls, no global state, no router; props callbacks
-  only) and are loaded lazily (`React.lazy`), receiving `ConnViewProps` (the
-  view components). The entry chunk must stay under 474,000 bytes
-  (`apps/workspace/test/bundle-split.mjs`; about 700 bytes of headroom on master),
-  so nothing new enters the entry chunk except the view switch and the lazy
-  imports. Styles (`connections-map.css`, `connections-sections.css`,
-  `connections-inspector.css`) are imported from `styles.ts` (one stylesheet per
-  build; components never import CSS). Server and user text renders as React
-  text (never `innerHTML`), and all views support light and dark themes at 1440
-  px and the 720 px minimum window width.
+  keep the four-area UI out of the entry chunk; the views and inspector are
+  presentational (no API calls, no global state, no router; props callbacks
+  only) and are loaded lazily (`React.lazy`), with views receiving
+  `ConnViewProps`. The database connection form's lower sections
+  (`ConnectionFormSections.tsx`: `PasswordField`, `SchemaAndTopologyFields`,
+  `ConnectionSafetyAndTls`, `SshSettings` and `RemoteSettings`) also load as
+  their own chunk beside the first render (`Connections.tsx`); while waiting
+  the form shows `"Loading the form…"`, and if loading fails it shows `"The
+  connection form could not be loaded."` with a `"Retry"` button that retries
+  through cache-busted module imports (`?open-retry`). The entry chunk must
+  stay under 474,000 bytes (`apps/workspace/test/bundle-split.mjs`; about 700
+  bytes of headroom on master), so nothing new enters the entry chunk except
+  the view switch and the lazy imports. Styles (`connections-map.css`,
+  `connections-sections.css`, `connections-inspector.css`) are imported from
+  `styles.ts` (one stylesheet per build; components never import CSS). Server
+  and user text renders as React text (never `innerHTML`), and all views
+  support light and dark themes at 1440 px and the 720 px minimum window width.
 
 ### Connection readiness and import
 
@@ -13313,13 +13338,24 @@ Frontend: `FilesPlace.tsx` (the frame, `files-place.css`) composes
 `SshConnections.tsx` (`SshConnectionList`, `SshConnectionSheet`,
 `HostKeySheet`; `ssh-connections.css`) and `FileBrowser.tsx` (`FilePane.tsx`,
 `Transfers.tsx`; `files.css`), all through `filesApi.ts`. The place stays
-mounted after its first visit, so transfers and the folders on screen survive
-a trip to another place. The selected connection id is a per-viewer
-convenience in localStorage (`myflames.files.selected`).
+mounted after its first visit (`visible={mode === "files"}`), so transfers and
+the folders on screen survive a trip to another place, and it re-reads its
+saved SSH connection list and the remembered selection each time it is shown
+(aborting pending loads while hidden). The selected connection id is a
+per-viewer convenience in localStorage (`myflames.files.selected`). File
+transfer never opens an SSH connection by itself: on a first visit with nothing
+remembered, or when the remembered (or open) connection was deleted (including
+from Home > Connections), the list shows and the main pane displays `"Choose an
+SSH connection"` with `"Choose an SSH connection to browse its files."` (or
+`"<name> was deleted. Choose a connection."` when the deleted connection's name
+is known, and `"The SSH connection that was open was deleted. Choose a
+connection."` otherwise). A remembered selection that still exists reopens.
 
-- Connection list: a click, Enter or Space opens a connection; arrow keys,
-  Home and End only move focus (nothing connects). Each row has a menu
-  (right-click, Shift+F10 or the context-menu key, or its ⋯ button): Open,
+- Connection list: a click, Enter, Space or the row menu's Open opens a
+  connection; arrow keys, Home and End only move focus (nothing connects). When
+  nothing is selected, the first row is the keyboard tab stop (`tabIndex={0}`
+  on the selected row, or the first row when none is selected). Each row has a
+  menu (right-click, Shift+F10 or the context-menu key, or its ⋯ button): Open,
   Edit… (F2), Duplicate (the New sheet prefilled as "NAME copy", never the id
   or the saved secret), Test connection (inline result under the row; an
   unknown host key opens the trust prompt and tests again), Copy address

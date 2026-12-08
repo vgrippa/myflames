@@ -19,8 +19,9 @@ Use **Home** to view, organize and edit your **Topologies**, **Server connection
    - **Map** draws the hierarchy in tiers from top to bottom: **Topologies**, **Server connections**, and **Database connections** beside **SSH connections** at the base (stacked at narrow widths). Cards state their relationships in text and draw lines between related cards across tiers (all links faintly when there are at most 40 and the map is at least 600 px wide, or only the selected or hovered card's links otherwise).
    - **List** stacks the four areas as separate sections, each with its heading, count and add button.
 3. Narrow what is shown with the filter bar under the Connections header:
-   - Use the **Show** picker to focus on one topology at a time or **Not in a topology** on the **Map**, or choose **All connections**, a single topology or **Not in a topology** in the **List** (**All connections** is available only in **List**). myflames remembers your last **Show** choice separately for **Map** and **List**.
-   - Type in **Search connections** to filter all four areas by name, target or service unit. When a filter hides items, each area's count shows **shown of total** (for example, `2 of 7`), and an emptied area offers **Clear search**.
+   - Use the **Show** picker to focus on one topology at a time or **Not in a topology** on the **Map**, or choose **All connections**, a single topology or **Not in a topology** in the **List** (**All connections** is available only in **List**). myflames remembers your last **Show** choice separately for **Map** and **List**. Under a topology scope, the chosen topology card always stays visible.
+   - Type in **Search connections** to filter all four areas by name, target or service unit. When the search hides items, each area's count shows **N of M** (for example, `2 of 7`), where `M` counts what the chosen scope holds before the search, across all four areas and both views. As long as at least one connection is saved, the **Map** keeps every area visible with its heading, count, add button and a filtered empty note (with **Clear search** when a search is set); the whole-map **No connections yet** screen appears only when nothing is saved.
+   - Selecting an item hidden only by the search keeps your current **Show** choice and clears the search (`Search cleared to show <name>.`). Saving a new item outside the current scope switches **Show** to include it and displays a note (`Showing <scope> to include <name>.`).
 4. Click any map card or list row (plain click above 1040 px in the list) to open it in the inspector with its details, clickable related items and actions:
    - **Database connection**: **Use**, **Edit…**, **Link SSH connection…**, **Topology…** and **Delete…**.
    - **SSH connection**: **Edit…**, **Open in File transfer**, **Topology…** and **Delete…**.
@@ -122,6 +123,7 @@ What you see: the two panes show this computer and the server side by side; each
 
 Good to know:
 
+- **File transfer** never opens an SSH connection by itself: on a first visit with nothing remembered, or after the remembered connection is deleted (including from **Home**), choose one from the list by clicking it, pressing Enter or opening its menu and choosing **Open** (a remembered connection that still exists reopens when you return).
 - File transfer uses your own SSH config, keys and agent; it does not use the database connection in use.
 - On Windows, uploads and downloads are not available yet.
 
