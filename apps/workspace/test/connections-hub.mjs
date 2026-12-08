@@ -37,7 +37,7 @@ const extra = {
   "/api/profiles/groups/save": (body) => { calls.groupSave.push(body); return { status: 200, body: { group: body.name, name: body.name, profile_ids: body.profile_ids, updated: [], groups: [], profiles: [] } }; },
 };
 const h = await open("/api/unused-connections-hub", "connections-hub", extra, { seed, connectionsView: null });
-const { page } = h;
+const { page, state } = h;
 try {
   profileIds = h.seeded;
   await page.reload({ waitUntil: "networkidle0" });
@@ -158,7 +158,7 @@ try {
   await pick("Lab");
   await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]").length === 1);
   assert.equal(await page.$$eval(".group-connection-row", (r) => r.length), 1);
-  assert.match(await page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent), /^1 of 4$/);
+  assert.match(await page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent), /^1 connection$/, "M is the Lab scope total");
   assert.equal(await page.$$eval('[aria-label="SSH connections table"] tbody [data-row-key]', (r) => r.length), 1);
   await page.type('.connections-filter input[type="search"]', "nothing-here");
   await page.waitForFunction(() => document.querySelector(".connections-table-toolbar + * .empty-small, #connections-table .empty-small"));
@@ -194,6 +194,74 @@ try {
   await page.locator('[data-testid="connections-read-error"] button ::-p-text(Retry)').click();
   await page.waitForFunction(() => !document.querySelector('[data-testid="connections-read-error"]'));
   assert.ok(calls.links > before);
+
+  // Z6 F1: one denominator. In List under Lab (1 database, 1 SSH, no server connection) every area counts inside the scope.
+  await pick("Lab");
+  await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]").length === 1);
+  const areaCount = (label) => page.$eval(`section[aria-label="${label}"] .connections-section-count, section[aria-label="${label}"] .connections-count`, (e) => e.textContent.trim());
+  assert.equal(await areaCount("Server connections"), "0 connections", "no 'of M' against the global total");
+  assert.equal(await areaCount("SSH connections"), "1 connection");
+  assert.equal(await areaCount("Topologies"), "1");
+  assert.match(await page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent), /^1 connection$/, "databases: scope total, not 1 of 4");
+  assert.match(await page.$eval('section[aria-label="Server connections"] .connections-section-empty', (e) => e.textContent), /Nothing in this topology matches\./, "an empty scope says so, not 'No server connections yet'");
+
+  // Z6 F5: only the search hides an item of the scope: keep the scope, clear the search.
+  await pick("Prod");
+  await page.type('.connections-filter input[type="search"]', "Conn 1");
+  await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]").length === 1);
+  await page.locator('[data-group="Prod"] .group-connection-name').click();
+  await page.waitForSelector(".conn-inspector-actions");
+  await page.locator(".conn-inspector-rel-button ::-p-text(Conn 2)").click();
+  await page.waitForFunction(() => document.querySelector('.connections-filter input[type="search"]').value === "");
+  assert.equal(await page.$eval(".connections-filter select", (e) => e.selectedOptions[0].textContent.startsWith("Prod")), true, "the scope stays");
+  assert.equal(await page.$eval('[data-testid="connections-scope-note"]', (e) => e.textContent), "Search cleared to show Conn 2.");
+  await page.keyboard.press("Escape");
+
+  // Z6 F2: the Map keeps all four tiers, counts and Add buttons when a search matches nothing in a scope with saved items.
+  await page.locator('.connections-view-switch button[data-value="map"]').click();
+  await page.waitForSelector(".connections .cmap");
+  await pick("Not in a topology");
+  await page.type('.connections-filter input[type="search"]', "zzz-none");
+  await page.waitForFunction(() => !document.querySelector(".connections .cmap [data-ckey^='database:']"));
+  assert.deepEqual(await page.$$eval(".connections .cmap section h3", (els) => els.map((e) => e.textContent.trim())), ["Topologies", "Server connections", "Database connections", "SSH connections"]);
+  assert.equal(await page.$$eval(".connections .cmap .cmap-add", (b) => b.length), 4, "every tier keeps its Add button");
+  assert.equal(await page.$$eval(".connections .cmap section", (els) => els.find((e) => e.querySelector("h3")?.textContent.trim() === "Database connections").querySelector(".cmap-count").textContent.trim()), "0 of 1");
+  assert.doesNotMatch(await page.$eval(".connections .cmap", (e) => e.textContent), /No connections match/);
+  await page.click('.connections-filter input[type="search"]', { count: 3 });
+  await page.keyboard.press("Backspace");
+  await page.waitForSelector(".connections .cmap [data-ckey^='database:']");
+
+  // Z6 F6: a new database connection outside the scope is revealed (scope switches, note, card selected or shown).
+  await pick("Prod");
+  await page.waitForSelector(".connections .cmap [data-ckey^='topology:Prod']");
+  await page.locator(".connections .cmap button ::-p-text(Add connection)").click();
+  await page.waitForSelector("#connection-form-title");
+  await page.waitForFunction(() => document.activeElement?.closest(".connection-fields label.field")?.textContent.startsWith("Connection name"));
+  await page.keyboard.type("Fresh db");
+  const hostInput = await page.evaluateHandle(() => [...document.querySelectorAll(".connection-panel label.field")].find((l) => l.firstChild?.textContent?.trim() === "Host").querySelector("input"));
+  await hostInput.type("fresh-db.example");
+  await page.locator(".connection-panel button ::-p-text(Save connection)").click();
+  await page.waitForSelector('[data-testid="connections-scope-note"]');
+  assert.match(await page.$eval('[data-testid="connections-scope-note"]', (e) => e.textContent), /^Showing Not in a topology to include .*Fresh db\./);
+  await page.waitForFunction(() => [...document.querySelectorAll(".connections .cmap [data-ckey^='database:']")].some((e) => e.textContent.includes("Fresh db")));
+
+  // Z6 F3 and F4: a form chunk that fails shows a failure with Retry (not "Loading" forever); Retry loads it and the name field takes focus.
+  state.failAssets = /\/ConnectionFormSections-[^/]+\.js$/;
+  await page.setCacheEnabled(false);
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".connections .cmap [data-ckey]");
+  await page.locator(".connections .cmap button ::-p-text(Add connection)").click();
+  await page.waitForSelector('[data-testid="connection-form-load-failed"]');
+  assert.match(await page.$eval('[data-testid="connection-form-load-failed"]', (e) => e.textContent), /could not be loaded\. Retry/);
+  assert.equal(await page.$("#connection-form-title"), null);
+  state.failAssets = null;
+  await page.locator('[data-testid="connection-form-load-failed"] button ::-p-text(Retry)').click();
+  await page.waitForSelector("#connection-form-title");
+  await page.waitForFunction(() => document.activeElement?.closest(".connection-fields label.field")?.textContent.startsWith("Connection name"));
+  await page.keyboard.press("Escape");
+  await page.setCacheEnabled(true);
+  await page.locator('.connections-view-switch button[data-value="list"]').click();
+  await page.waitForSelector('[data-group="Prod"]');
 
   // 8. The topology editor: two lists with their own headings; ssh_ids are sent.
   await page.locator('[data-group="Prod"] [data-action="edit-group"]').click();

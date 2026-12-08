@@ -22,7 +22,7 @@ import {
 } from "./connectionsModel";
 import type { InspectorActions } from "./ConnectionsInspector";
 import {
-  ALL_LABEL, buildLookup, defaultScope, filterConnections, NO_TOPOLOGY_LABEL, parseScope, refName, scopeContaining,
+  ALL_LABEL, buildLookup, defaultScope, filterConnections, NO_TOPOLOGY_LABEL, parseScope, refName, sameScope, scopeContaining,
   scopeOptions, sshTopologyName, unsavedShown, type ConnScope, type ConnView,
 } from "./connectionsFilter";
 
@@ -81,7 +81,7 @@ export type ConnectionsHost = {
   /** A card or row was chosen: Connections closes an open edit form. */
   chosen(): void;
   /** Connections calls these: read the saved records again, select, clear the selection. */
-  register(api: { reload(): void; clear(): void; select(ref: ConnRef): void } | null): void;
+  register(api: { reload(): void; clear(): void; select(ref: ConnRef): void; reveal(ref: ConnRef): void } | null): void;
 };
 
 type Read<T> = { items: T; error: string };
@@ -151,7 +151,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   // A new list of saved connections (any save, delete or topology change) reads the rest again.
   useEffect(() => { void reload(); }, [profiles, reload]);
   useEffect(() => {
-    register({ reload: () => void reload(), clear: () => { returnFocus(selectedRef.current); setSelected(null); }, select: choose });
+    register({ reload: () => void reload(), clear: () => { returnFocus(selectedRef.current); setSelected(null); }, select: choose, reveal: (ref) => setReveal(ref) });
     return () => register(null);
   }, [register, reload]);
 
@@ -213,6 +213,11 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     const found = scopeContaining(data, reveal, view, scope, query);
     setReveal(null);
     if (!found) return;
+    if (sameScope(found.scope, scope)) {
+      setQuery("");
+      setScopeNote(`Search cleared to show ${name}.`);
+      return;
+    }
     applyScope(found.scope);
     if (found.clearSearch) setQuery("");
     const label = found.scope.kind === "topology" ? found.scope.name : found.scope.kind === "all" ? ALL_LABEL : NO_TOPOLOGY_LABEL;
@@ -303,10 +308,13 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const viewProps: ConnViewProps = {
     ...shown,
     lookup,
-    // An empty scope keeps the full totals so the Map says "No connections match", not "No connections yet".
-    totals: inScope.topologies.length + inScope.servers.length + inScope.databases.length + inScope.ssh.length === 0
-      ? { topologies: data.topologies.length, servers: data.servers.length, databases: data.databases.length, ssh: data.ssh.length }
-      : { topologies: inScope.topologies.length, servers: inScope.servers.length, databases: inScope.databases.length, ssh: inScope.ssh.length },
+    // One denominator in every area: what the chosen scope holds before the search.
+    // The saved counts only tell "nothing saved at all" from "nothing in this scope".
+    totals: {
+      topologies: inScope.topologies.length, servers: inScope.servers.length,
+      databases: inScope.databases.length, ssh: inScope.ssh.length,
+      saved: { topologies: data.topologies.length, servers: data.servers.length, databases: data.databases.length, ssh: data.ssh.length },
+    },
     filter: {
       scoped: scope.kind !== "all",
       query,
@@ -415,7 +423,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
           <ServerLinkSheet databases={data.databases} ssh={data.ssh} servers={data.servers}
             profileId={linkSheet.profileId} sshId={linkSheet.sshId}
             onClose={() => setLinkSheet(null)}
-            onSaved={() => { setLinkSheet(null); void reload(); }} />
+            onSaved={(profileId) => { setLinkSheet(null); void reload(); if (profileId) setReveal({ kind: "server", profile_id: profileId }); }} />
         </Suspense>
       )}
       {sshSheet && (

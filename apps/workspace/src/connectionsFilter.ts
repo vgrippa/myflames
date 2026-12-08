@@ -166,6 +166,8 @@ export function scopeContaining(
 ): { scope: ConnScope; clearSearch: boolean } | null {
   if (refName(data, ref) === null) return null;
   if (drawsRef(filterConnections(data, current, query), ref)) return null;
+  // Only the search hides it: keep the scope and clear the search.
+  if (query.trim() && drawsRef(filterConnections(data, current, ""), ref)) return { scope: current, clearSearch: true };
   let scope: ConnScope;
   if (view === "list") scope = { kind: "all" };
   else {

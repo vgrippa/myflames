@@ -21,7 +21,7 @@ export type ServerLinkSheetProps = {
   profileId?: string;
   sshId?: string;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (profileId?: string) => void;
 };
 
 function formatDatabaseOption(db: ConnDatabase, existing: ConnServer | undefined): string {
@@ -233,7 +233,7 @@ export function ServerLinkSheet({
         expect_revision: expectRevision,
       });
       if (actionSeq.current !== seq) return;
-      onSaved();
+      onSaved(targetProfileId);
     } catch (err) {
       if (actionSeq.current !== seq) return;
       if (isRevisionConflict(err)) {

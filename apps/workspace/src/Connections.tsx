@@ -38,7 +38,23 @@ const ImportConnections = lazy(() => import("./ImportConnections").then(module =
 // appears a tick after the form opens).
 type FormSections = typeof import("./ConnectionFormSections");
 let formSections: FormSections | null = null;
-const loadFormSections = () => import("./ConnectionFormSections").then((m) => (formSections = m));
+// A failed chunk read is cached for the window, so each retry reads a
+// cache-busted copy of the same module (as the Import and Update dialogs do).
+const retryFormSections: (() => Promise<FormSections>)[] = (() => {
+  try {
+    return [
+      import.meta.glob("./ConnectionFormSections.tsx", { query: "?open-retry" }),
+      import.meta.glob("./ConnectionFormSections.tsx", { query: "?open-retry=2" }),
+      import.meta.glob("./ConnectionFormSections.tsx", { query: "?open-retry=3" }),
+    ].map((variant) => Object.values(variant)[0] as () => Promise<FormSections>);
+  } catch {
+    return []; // a bundler without import.meta.glob (the static render test): retry with the plain import
+  }
+})();
+let formFailures = 0;
+const loadFormSections = (): Promise<FormSections> =>
+  (formFailures === 0 || retryFormSections.length === 0 ? import("./ConnectionFormSections") : retryFormSections[Math.min(formFailures, retryFormSections.length) - 1]())
+    .then((m) => (formSections = m), (error) => { formFailures += 1; throw error; });
 void loadFormSections().catch(() => {});
 
 /** connection/test: the version, the product named in @@version_comment, and the bounded database list. */
@@ -432,8 +448,13 @@ export function Connections({
 }) {
   // null: the form is closed. "": a new connection. Otherwise the id being edited.
   const [importingConnections, setImportingConnections] = useState(false);
-  const [, setSectionsLoaded] = useState(formSections !== null);
-  useEffect(() => { if (!formSections) void loadFormSections().then(() => setSectionsLoaded(true), () => {}); }, []);
+  const [sectionsLoaded, setSectionsLoaded] = useState(formSections !== null);
+  const [sectionsFailed, setSectionsFailed] = useState(false);
+  const readSections = () => {
+    setSectionsFailed(false);
+    void loadFormSections().then(() => setSectionsLoaded(true), () => setSectionsFailed(true));
+  };
+  useEffect(() => { if (!formSections) readSections(); }, []);
   const [readinessNote, setReadinessNote] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Connection>(blank);
@@ -514,7 +535,7 @@ export function Connections({
   const [view, setViewState] = useState<"map" | "list">(() => { try { return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "map"; } catch { return "map"; } });
   const setView = (v: "map" | "list") => { setViewState(v); try { localStorage.setItem(VIEW_KEY, v); } catch { /* not remembered */ } };
   const [hubInspector, setHubInspector] = useState<InspectorContent | null>(null);
-  const hubApi = useRef<{ reload(): void; clear(): void; select(ref: ConnRef): void } | null>(null);
+  const hubApi = useRef<{ reload(): void; clear(): void; select(ref: ConnRef): void; reveal(ref: ConnRef): void } | null>(null);
   const registerHub = useCallback((api: typeof hubApi.current) => { hubApi.current = api; }, []);
   const [sheet, setSheet] = useState(() => typeof window !== "undefined" && window.innerWidth < 1040);
   const [phone, setPhone] = useState(() => typeof window !== "undefined" && window.innerWidth <= 650);
@@ -542,6 +563,14 @@ export function Connections({
   // save Production until Development is chosen again (as the server does).
   const [devFor, setDevFor] = useState<{ key: string; label: string } | null>(null);
   const nameField = useRef<HTMLInputElement>(null);
+  // The name field exists once the form's fields have loaded: focus waits for it.
+  const focusName = useRef(false);
+  const focusNameField = () => {
+    if (!focusName.current || !nameField.current) return;
+    focusName.current = false;
+    nameField.current.focus();
+  };
+  useEffect(focusNameField, [sectionsLoaded, editingId]);
   const formRef = useRef<HTMLDivElement>(null);
 
   const profile = editingId ? profiles.find((p) => p.id === editingId) : undefined;
@@ -603,7 +632,7 @@ export function Connections({
     setTypingSchema(false);
     setStatus("");
     setError("");
-    if (!sheet && !options?.skipFocus) window.setTimeout(() => nameField.current?.focus());
+    if (!sheet && !options?.skipFocus) { focusName.current = true; window.setTimeout(focusNameField); }
   }
   function closeForm() {
     formGen.current++;
@@ -718,6 +747,8 @@ export function Connections({
         remember_password: storeTyped || keepExisting,
       });
       savedPasswordById.current[p.id] = !!p.has_saved_password;
+      // A saved connection outside the scope or search is revealed, not left hidden.
+      hubApi.current?.reveal({ kind: "database", id: p.id });
       // The profile is durable now. Retain its id before another await, so
       // an optional module or list read failure cannot turn a retry into a
       // second create request.
@@ -1026,7 +1057,12 @@ export function Connections({
     </Popover>;
   }
   const FS = formSections;
-  const form = !FS ? <p role="status" className="hint">Loading the form…</p> : (
+  const form = !FS ? (sectionsFailed ? (
+    <p role="alert" className="error" data-testid="connection-form-load-failed">
+      The connection form could not be loaded.{" "}
+      <button type="button" className="text-button" onClick={readSections}>Retry</button>
+    </p>
+  ) : <p role="status" className="hint">Loading the form…</p>) : (
         <div
           className="connection-panel"
           ref={formRef}
@@ -1271,7 +1307,7 @@ export function Connections({
           <section className="group-connections-section" aria-label="Topologies" data-testid="home-group-connections">
             <div className="connections-area-head">
               <h3 className="group-connections-title">Topologies</h3>
-              <span className="connections-count">{f ? f.count(groups.length, connectionGroups.length) : connectionGroups.length}</span>
+              <span className="connections-count">{f ? f.count(groups.length, f.totalTopologies) : connectionGroups.length}</span>
               <button type="button" className="button small" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}><Icon name="plus" size={14} /> New topology…</button>
             </div>
             {groups.length === 0 ? connectionGroups.length > 0 && f ? (
@@ -1323,7 +1359,7 @@ export function Connections({
   <>
         <div className="connections-table-toolbar">
           {!loading && !loadError && <h3 className="group-connections-title saved-connections-title">Database connections</h3>}
-          <span className="connections-count">{f ? f.count(savedShown, savedTotal, "connection") : `${savedTotal} ${savedTotal === 1 ? "connection" : "connections"}`}</span>
+          <span className="connections-count">{f ? f.count(savedShown, f.totalDatabases, "connection") : `${savedTotal} ${savedTotal === 1 ? "connection" : "connections"}`}</span>
           {editingId === null && selectedSaved.length > 0 && <button className="button" disabled={deleting || saving} onClick={() => openNewGroup(selectedSaved.map(row => row.key))}>Topology ({selectedSaved.length})…</button>}
           {editingId === null && !!selectedRows.length && <button className="button" disabled={deleting || saving} onClick={() => askDelete(selectedRows)}>Delete ({selectedRows.length})</button>}
           <button ref={addButtonRef} type="button" className="button small primary" disabled={deleting || saving} onClick={() => openForm()}><Icon name="plus" size={14} /> Add connection</button>

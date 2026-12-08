@@ -335,7 +335,7 @@ export function ServerConnectionsSection({
   const totalServers = totals?.servers ?? rows.length;
   const isFiltered = rows.length < totalServers;
   const isFilteredEmpty =
-    rows.length === 0 && totalServers > 0 && Boolean(filter && (filter.scoped || filter.query.trim()));
+    rows.length === 0 && (totals?.saved?.servers ?? totalServers) > 0 && Boolean(filter && (filter.scoped || filter.query.trim()));
 
   return (
     <section
@@ -613,7 +613,7 @@ export function SshConnectionsSection({
   const totalSsh = totals?.ssh ?? rows.length;
   const isFiltered = rows.length < totalSsh;
   const isFilteredEmpty =
-    rows.length === 0 && totalSsh > 0 && Boolean(filter && (filter.scoped || filter.query.trim()));
+    rows.length === 0 && (totals?.saved?.ssh ?? totalSsh) > 0 && Boolean(filter && (filter.scoped || filter.query.trim()));
 
   return (
     <section

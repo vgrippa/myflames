@@ -70,12 +70,14 @@ export type ConnectionsData = {
   topologies: ConnTopology[];
 };
 
-/** Unfiltered counts per area, before scope and search. */
+/** Counts per area inside the chosen scope, before the search (the "M" of "N of M"). */
 export type ConnTotals = {
   topologies: number;
   servers: number;
   databases: number;
   ssh: number;
+  /** Everything saved, regardless of scope: only for "nothing saved at all" checks. */
+  saved?: { topologies: number; servers: number; databases: number; ssh: number };
 };
 
 /** Active scope and search state passed to presentational views. */
