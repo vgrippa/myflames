@@ -1,0 +1,97 @@
+// The shared contract of the Connections area (Home > Connections): the four
+// kinds of connection object and the props of the presentational views that
+// draw them (ConnectionsMap and ConnectionsSections). Connections.tsx builds
+// ConnectionsData from saved metadata only; nothing here opens a session.
+import type { ConnectionType } from "./api";
+import type { SshAuth } from "./filesApi";
+
+/** A saved database connection (a profile). */
+export type ConnDatabase = {
+  id: string;
+  name: string;
+  /** user@host:port, as connectionTarget() prints it. */
+  target: string;
+  type: ConnectionType | null;
+  read_only: boolean;
+  /** Topology name; "" when it is in none. */
+  topology: string;
+};
+
+/** A saved SSH connection. */
+export type ConnSsh = {
+  id: string;
+  name: string;
+  /** user@host:port of the SSH login. */
+  target: string;
+  auth: SshAuth;
+  /** Topology name; "" when it is in none. */
+  topology: string;
+};
+
+/** linked: endpoint unchanged and SSH connection present; stale: the database
+ * connection's endpoint changed since the link was saved; missing: the SSH
+ * connection was deleted. */
+export type LinkState = "linked" | "stale" | "missing";
+
+/** A server connection: a database connection whose Remote management links
+ * an SSH connection on the same host. At most one per database connection. */
+export type ConnServer = {
+  profile_id: string;
+  ssh_connection_id: string;
+  /** The systemd unit, when one was saved. */
+  unit: string | null;
+  state: LinkState;
+};
+
+/** A topology: database members (and so their server connections) and SSH members. */
+export type ConnTopology = {
+  name: string;
+  /** The strictest member type. */
+  type: ConnectionType | null;
+  /** True only when every database member is read-only. */
+  read_only: boolean;
+  profile_ids: string[];
+  ssh_ids: string[];
+};
+
+/** One selectable item; a server connection is keyed by its database connection. */
+export type ConnRef =
+  | { kind: "topology"; name: string }
+  | { kind: "server"; profile_id: string }
+  | { kind: "database"; id: string }
+  | { kind: "ssh"; id: string };
+
+export type ConnKind = ConnRef["kind"];
+
+export type ConnectionsData = {
+  databases: ConnDatabase[];
+  ssh: ConnSsh[];
+  servers: ConnServer[];
+  topologies: ConnTopology[];
+};
+
+/** Props of every presentational Connections view. */
+export type ConnViewProps = ConnectionsData & {
+  selected: ConnRef | null;
+  /** The database connection in use, if any (marked "In use"). */
+  activeProfileId: string | null;
+  /** The topology in use, if any. */
+  activeTopology: string | null;
+  /** Click, Space or Enter on a map card; click on a list row. */
+  onSelect: (ref: ConnRef) => void;
+  /** Double click: use a database or server connection, open a topology, edit an SSH connection. */
+  onOpen: (ref: ConnRef) => void;
+  /** The Add button of one area. */
+  onAdd: (kind: ConnKind) => void;
+  /** Disable the Add buttons while a save or delete runs. */
+  busy?: boolean;
+};
+
+export function sameRef(a: ConnRef | null, b: ConnRef | null): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "topology": return a.name === (b as typeof a).name;
+    case "server": return a.profile_id === (b as typeof a).profile_id;
+    default: return a.id === (b as { id: string }).id;
+  }
+}
