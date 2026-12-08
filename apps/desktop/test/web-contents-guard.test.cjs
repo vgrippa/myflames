@@ -106,3 +106,9 @@ test('main.cjs disables the WebTransport Blink feature before app startup', () =
   const ready = main.indexOf('app.whenReady()');
   assert.ok(disabled >= 0 && ready > disabled, 'the WebTransport switch is appended before app.whenReady()');
 });
+
+test('main.cjs smoke origin probe recognizes connect-src CSP blocking alongside webRequest', () => {
+  assert.match(main, /document\.addEventListener\('securitypolicyviolation', onViolation\)/);
+  assert.match(main, /violatedDirective \|\| ''\)\.startsWith\('connect-src'\)/);
+  assert.match(main, /if \(!externalProbe\.blocked \|\| \(!externalProbe\.cspBlocked && blockedSmokeRequests < 1\)\)/);
+});

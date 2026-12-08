@@ -2096,6 +2096,48 @@ old pair and requires its new launch URL. If browser storage is unavailable,
 the authenticated current tab still works; a reload requires a fresh launch.
 There is no CORS access. Responses use no-store and no-referrer policies.
 
+The workspace HTML page (`GET /`) sends a strict `Content-Security-Policy`
+(`ui.CONTENT_SECURITY_POLICY`):
+`default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
+together with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `Cache-Control: no-store` and
+`Cross-Origin-Resource-Policy: same-origin` (`end_headers` adds the baseline
+security headers to stdlib error responses as well). Non-HTML API and asset
+responses omit `Content-Security-Policy`. `script-src 'self'` allows neither
+`'unsafe-inline'` nor `'unsafe-eval'`: the pre-paint theme script is emitted by
+`apps/workspace/vite.config.ts` as `/assets/theme-boot.js` (loaded via
+`<script src="/assets/theme-boot.js">`), and the Query editor's regex find
+worker is emitted as `/assets/find-worker.js` so `worker-src 'self'` needs no
+`blob:` exception. `style-src` retains `'unsafe-inline'` because the
+launch-refusal `<style>` fallback, CodeMirror's runtime `style-mod` sheets,
+Mermaid diagrams and native SVG charts inject dynamic styles at runtime that
+static hashes cannot cover; external CSS exfiltration remains blocked by
+`default-src 'none'`, `img-src 'self' data:`, `font-src 'self'` and
+`connect-src 'self'` (and by Electron's `onBeforeRequest` origin filter).
+
+Sandboxed previews inside the workspace (Learn lessons, fallback `FrameChart`
+pages and Library baseline comparisons) need their own inline scripts, which an
+`srcdoc` iframe would inherit from the workspace's `script-src 'self'` and
+block. Instead, authenticated sessions register preview HTML through
+`POST /api/preview` (`{html, mode}`, bounded to `MAX_PREVIEW_BYTES = 4 MiB` per
+preview, `MAX_PREVIEW_TOTAL_BYTES = 16 MiB` total and `MAX_PREVIEWS = 16`
+entries in a FIFO ring cleared on shutdown) and load the returned
+`/preview/<token>` URL inside a sandboxed `<iframe>`. `GET /preview/<token>`
+checks `_local_request()` and `Sec-Fetch-Site`, validates the 256-bit random
+token with constant-time comparison, and answers with `X-Frame-Options: SAMEORIGIN`
+and `ui.PREVIEW_CSP_MODES[mode]` (`sandbox allow-scripts` for `comparison` or
+`sandbox allow-scripts allow-downloads allow-modals` for `interactive`, never
+`allow-same-origin`, plus `default-src 'none'; script-src 'unsafe-inline';
+style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none';
+form-action 'none'; base-uri 'none'; frame-ancestors 'self'`). Because the HTTP
+response itself carries `sandbox` without `allow-same-origin`, even direct
+top-level navigation to `/preview/<token>` stays in an opaque origin with no
+access to storage, cookies or `/api/`. Exported standalone HTML reports
+(`output_html_report.REPORT_CSP` and `reportTableExport.htmlReport`) keep their
+own self-contained `<meta http-equiv="Content-Security-Policy">` policies so
+offline files continue working unchanged. Tests: `test/test_ui.py`,
+`test/test_workspace_api.py` and `apps/workspace/test/csp.mjs`.
+
 The server admits at most 32 request workers and listens with a backlog of 128
 to absorb bursts of parallel connections. When every worker is busy, it
 first closes the oldest connection that has not yet sent a complete, authenticated

@@ -867,9 +867,10 @@ class TestWorkspaceAPI(unittest.TestCase):
             self.assertEqual(headers['Cache-Control'], 'no-store')
             self.assertNotIn('Server', headers)
         # The HTML page keeps its policy; non-HTML answers never grow one.
+        from myflames.ui import CONTENT_SECURITY_POLICY
         with patch('myflames.ui.ASSET_DIR', fixtures):
             self.assertEqual(self.request('/', method='GET')[2]['Content-Security-Policy'],
-                             'object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'; form-action \'none\'')
+                             CONTENT_SECURITY_POLICY)
             self.assertIsNone(self.request('/assets/missing.js', method='GET')[2].get('Content-Security-Policy'))
 
     def test_stdlib_error_answers_carry_security_headers(self):

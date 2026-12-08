@@ -369,6 +369,17 @@ export function safePreview(html: string) {
   return html.slice(0, at) + policy + html.slice(at);
 }
 
+/** Register a sandboxed HTML preview with the local server so the iframe gets
+ * its own HTTP CSP (including sandbox) instead of inheriting script-src 'self'. */
+export async function createPreview(
+  html: string,
+  mode: "comparison" | "interactive" = "comparison",
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await api<{ url: string }>("preview", { html, mode }, signal);
+  return result.url;
+}
+
 export type TeachHook = {
   lesson: string;
   match: { short_label?: string };

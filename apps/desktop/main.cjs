@@ -404,14 +404,30 @@ async function smokeWindow(origin) {
       // Readiness and authentication are proven; the interaction steps below
       // keep their own waitForSmoke labels and bounds.
       timing.end();
-      const externalBlocked = await window.webContents.executeJavaScript(`fetch('http://127.0.0.1:65534/').then(() => false, () => true)`);
+      // connect-src 'self' blocks the probe before onBeforeRequest sees it;
+      // accept either the CSP connect-src block or the webRequest block so
+      // a plain TCP refusal never passes as an origin restriction.
+      const externalProbe = await window.webContents.executeJavaScript(`(async () => {
+        let cspBlocked = false;
+        const onViolation = event => {
+          if (String(event.violatedDirective || '').startsWith('connect-src') &&
+              String(event.blockedURI || '').startsWith('http://127.0.0.1:65534')) cspBlocked = true;
+        };
+        document.addEventListener('securitypolicyviolation', onViolation);
+        try {
+          const blocked = await fetch('http://127.0.0.1:65534/').then(() => false, () => true);
+          return { blocked, cspBlocked };
+        } finally {
+          document.removeEventListener('securitypolicyviolation', onViolation);
+        }
+      })()`);
       // The preload is packaged and exposes the Files place's dropped-file
       // paths and the update bridge, which answers from the workspace page.
       const preload = await window.webContents.executeJavaScript(`(async () => { const d = window.myflamesDesktop || {};
         const support = await d.update.support();
         return JSON.stringify(Object.keys(d)) === '["pathForFile","update"]' && JSON.stringify(Object.keys(d.update)) === '["support","prepare","restart"]' &&
           d.pathForFile(new File(['x'], 'x.txt')) === '' && support.ok === true && typeof support.supported === 'boolean'; })()`);
-      if (!externalBlocked || blockedSmokeRequests < 1) throw new Error('Desktop origin restriction failed.');
+      if (!externalProbe.blocked || (!externalProbe.cspBlocked && blockedSmokeRequests < 1)) throw new Error('Desktop origin restriction failed.');
       // A smoke started from a terminal or CI does not make the window key, so
       // Chromium withholds focus events and the editor never opens completion.
       // Emulate page focus for this test mode instead of stealing the user's.

@@ -15,6 +15,10 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 - Renamed **Group connection** to **Topology** everywhere in the workspace and documentation; saved groups, their members and settings are unchanged.
 
+### Security fixes
+
+- Tightened the workspace `Content-Security-Policy` to `default-src 'none'`, `script-src 'self'` (no inline scripts or `eval`), `connect-src 'self'`, `worker-src 'self'`, `frame-src 'self'`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'` and `form-action 'none'`. The pre-paint theme script and Query editor regex worker now load as same-origin assets (`/assets/theme-boot.js` and `/assets/find-worker.js`), and sandboxed previews (Learn lessons, fallback charts and baseline comparisons) serve over local sandboxed `/preview/<token>` URLs with an isolated opaque-origin policy while exported standalone HTML reports keep their own offline policy.
+
 ### Bug fixes
 
 - **File transfer** no longer opens the first saved SSH connection by itself on a first visit or after the remembered connection is deleted (including from **Home**). Instead, it shows the **SSH connections** list with a prompt to choose a connection (naming the deleted connection when known), opens one only on click, Enter, the row menu's **Open** or when returning to a remembered connection that still exists, and re-reads the list and remembered selection each time you open **File transfer**.
