@@ -1062,12 +1062,12 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertEqual(peer['outcome'], 'read')
         self.assertEqual(peer['member_key'], target['key'])
 
-    def test_pxc_view_fallback_accepts_address_keyed_remote_members(self):
+    def test_pxc_view_fallback_upgrades_remote_member_keys_to_uuid(self):
         self.configure('pxc')
         answer = self.answers[self.active['host']]
         self.report = cluster.galera_status(Server(answer['variables'], {}), answer['status'], None, answer['pxc'])
         remotes = [member for member in self.report['members'] if not member['local']]
-        self.assertTrue(all(member['key'] != 'node:' + member['uuid'] for member in remotes))
+        self.assertTrue(all(member['key'] == 'node:' + member['uuid'] for member in remotes))
         result = self.read()
         for name in self.names[1:]:
             peer = self.rows(result)[name]

@@ -19,7 +19,7 @@ from test_cluster_actions import Home, Writes, local
 from test_cluster_privileges import GrantsClient, statement
 
 
-UNCHECKED_MYSQL = 'Not checked against Galera Cluster for MySQL 8 sources yet.'
+CODERSHIP_MIN_MSG = 'Galera Cluster for MySQL actions require MySQL 8.0 or later.'
 OUTSIDE_GROUP = ('Other nodes were not compared: this is not a topology. '
                  'Bootstrap only the most advanced node.')
 GALERA_ACTIONS = {'desync_node', 'resync_node', 'bootstrap_pc'}
@@ -177,12 +177,23 @@ class TestPxcActionCatalog(Home):
                         with self.assertRaisesRegex(ValueError, 'could not be bound'):
                             m.action_checks(None, report, aid)
 
-    def test_codership_mysql_catalog_is_disabled_with_exact_reason(self):
+    def test_codership_mysql_8_catalog_is_enabled_and_pre_8_disabled(self):
         report = F.report('galera-mysql-8.4-healthy')
         actions = catalog(report)
         self.assertEqual(set(actions), GALERA_ACTIONS)
-        self.assertFalse(any(entry['enabled'] for entry in actions.values()))
-        self.assertEqual({entry['why_not'] for entry in actions.values()}, {UNCHECKED_MYSQL})
+        self.assertTrue(actions['desync_node']['enabled'], actions['desync_node'])
+        self.assertFalse(actions['resync_node']['enabled'])
+        self.assertFalse(actions['bootstrap_pc']['enabled'])
+        self.assertIn('non-Primary', actions['bootstrap_pc']['why_not'])
+
+        for version in ('5.7.44', '5.6.51'):
+            with self.subTest(version=version):
+                pre8 = copy.deepcopy(report)
+                pre8['server_version'] = version
+                pre8_actions = catalog(pre8)
+                self.assertEqual(set(pre8_actions), GALERA_ACTIONS)
+                self.assertFalse(any(entry['enabled'] for entry in pre8_actions.values()))
+                self.assertEqual({entry['why_not'] for entry in pre8_actions.values()}, {CODERSHIP_MIN_MSG})
 
     def test_resync_description_does_not_claim_to_wait_for_catchup(self):
         for conn in (Writes(F.conn('galera-11.8-donor')), PxcConnection(donor=True)):
@@ -454,6 +465,183 @@ class TestBootstrapPeerConsumption(Home):
             with self.assertRaises(ValueError):
                 prepare(PxcConnection(non_primary=True), 'bootstrap_pc', lambda: {'bootstrap_peers': provider})
         provider.assert_not_called()
+
+
+class CodershipConnection(Writes):
+    """Derived Codership Galera Cluster for MySQL 8.x replay connection."""
+
+    def __init__(self, version='8.0.42', donor=False, non_primary=False, wsrep_on='ON'):
+        self.variables = {
+            'version': version,
+            'version_comment': 'Galera Cluster for MySQL',
+            'wsrep_on': wsrep_on,
+        }
+        self.status = {}
+        if non_primary:
+            self.status.update(wsrep_cluster_status='non-Primary', wsrep_ready='OFF')
+        conn, _ = F.recorded('pxc-8.4-donor' if donor else 'pxc-8.4-healthy', edit=self.edit)
+        super(CodershipConnection, self).__init__(conn)
+
+    def edit(self, sql, text, count):
+        if F.VARIABLES in sql:
+            return F.set_pairs(text, self.variables)
+        if F.WSREP in sql:
+            return F.set_pairs(text, self.status)
+        return text
+
+
+class TestCodershipActions(Home):
+    def test_codership_80_and_84_catalog_privileges_and_execution(self):
+        from _reviewed_replay import guarded_packets
+        from myflames.workspace_store import WorkspaceStore
+        store = WorkspaceStore(os.path.join(self.tmp.name, 'codership-audit.sqlite3'))
+        for version in ('8.0.42', '8.4.6'):
+            for aid, opts, want_sql in (
+                ('desync_node', {}, 'SET GLOBAL wsrep_desync = ON;'),
+                ('resync_node', {'donor': True}, 'SET GLOBAL wsrep_desync = OFF;'),
+                ('bootstrap_pc', {'non_primary': True}, "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"),
+            ):
+                with self.subTest(version=version, action=aid):
+                    conn = CodershipConnection(version=version, **opts)
+                    report, _, plan = prepare(conn, aid)
+                    self.assertEqual((report['kind'], report['engine']), ('galera', 'mysql'))
+                    self.assertEqual(plan['statements'], [m.CLUSTER_ACTION_TAG + want_sql])
+                    audit = dbops.AuditTrail(store, 'cluster_action', 'ui')
+                    result = m.execute_action(conn, plan, audit=audit, typed=plan.get('typed_guard'))
+                    self.assertEqual(result['status'], 'done', result)
+                    self.assertEqual(len(conn.writes), 1)
+                    self.assertEqual([(guard, sql) for guard, sql, _ in guarded_packets(conn.writes[0])],
+                                     [(result['session_guard'][0], dbops.split_statements(sql)[0]['text'])
+                                      for sql in plan['statements']])
+
+    def test_codership_8_accepts_system_variables_admin_or_super(self):
+        for privilege in ('SUPER', 'SYSTEM_VARIABLES_ADMIN', 'USAGE'):
+            with self.subTest(privilege=privilege):
+                conn = GrantsClient('pxc-8.4-healthy', grants=[statement([privilege])], variables={
+                    'version': '8.0.42', 'version_comment': 'Galera Cluster for MySQL', 'wsrep_on': 'ON'})
+                report = m.read_status(conn)
+                checks = m.action_checks(conn, report, 'desync_node')
+                action = catalog(report, checks)['desync_node']
+                self.assertEqual(action['missing_privileges'],
+                                 [['SYSTEM_VARIABLES_ADMIN', 'SUPER']] if privilege == 'USAGE' else [])
+                self.assertEqual(action['enabled'], privilege != 'USAGE')
+
+    def test_codership_wsrep_on_off_disables_actions(self):
+        report = m.read_status(CodershipConnection(version='8.0.42'))
+        report['galera']['wsrep_on'] = 'OFF'
+        actions = catalog(report)
+        self.assertFalse(any(entry['enabled'] for entry in actions.values()))
+        self.assertIn('Galera replication is not enabled', actions['desync_node']['why_not'])
+
+
+class TestPxc57DetachedWsrepFallback(Home):
+    ERR_1047 = "mysql client exited 1: ERROR 1047 (08S01) at line 2: WSREP has not yet prepared node for application use"
+
+    def test_target_guarded_script_detached_wsrep_marker_and_extraction(self):
+        guard = dbops.target_session_guard('mysql', {
+            'server_uuid': '11111111-2222-3333-4444-555555555555',
+            'wsrep_gcomm_uuid': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        })
+        script, lines = dbops.target_guarded_script(
+            guard, ["SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"], detached_wsrep=True)
+        self.assertIn(dbops._DETACHED_WSREP_FROM, script)
+        self.assertEqual(dbops.target_script_markers(script), lines.markers)
+
+    def test_evidence_and_grants_fallback_on_detached_wsrep_1047(self):
+        from myflames.connector import PartialReadError
+        calls = []
+        values = {
+            'server_uuid': '11111111-2222-3333-4444-555555555555',
+            'version': '5.7.44-48-57',
+            'version_comment': 'Percona XtraDB Cluster (GPL)',
+            'wsrep_provider': '/usr/lib64/galera3/libgalera_smm.so',
+            'wsrep_gcomm_uuid': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            'wsrep_connected': 'ON',
+            'wsrep_cluster_size': '1',
+        }
+
+        class DetachedFake(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                calls.append(sql)
+                if "SELECT 'myflames_evidence_" in sql and dbops._DETACHED_WSREP_FROM not in sql:
+                    raise PartialReadError(TestPxc57DetachedWsrepFallback.ERR_1047, "")
+                import re as _re
+                m_ev = _re.search(r"SELECT '(myflames_evidence_[0-9a-f]{32})'", sql)
+                prefix = ''.join('%s\t%s\n' % (k, v) for k, v in values.items()) + m_ev.group(1) + '\n'
+                if 'myflames_grants_begin' in sql:
+                    if dbops._DETACHED_WSREP_FROM not in sql:
+                        raise PartialReadError(TestPxc57DetachedWsrepFallback.ERR_1047, prefix)
+                    return prefix + (
+                        "myflames_grants_begin\tmf@%\tmf@%\t5.7.44-48-57\t7\t1\tpxc-1\t3306\n"
+                        "server_uuid\t11111111-2222-3333-4444-555555555555\n"
+                        "myflames_grants_rows\n"
+                        "GRANT SUPER ON *.* TO 'mf'@'%'\n"
+                        "myflames_grants_end\tmf@%\tmf@%\t5.7.44-48-57\t7\t1\tpxc-1\t3306\n"
+                        "server_uuid\t11111111-2222-3333-4444-555555555555\n"
+                        "myflames_grants_done\n"
+                    )
+                return prefix + "wsrep_cluster_status\tnon-Primary\n"
+
+        ev = dbops.TargetEvidenceConnection(DetachedFake())
+        out = ev.run("/*myflames:cluster*/ SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(out, "wsrep_cluster_status\tnon-Primary\n")
+        self.assertTrue(ev._detached_select)
+        self.assertEqual(len(calls), 2)
+        grants = dbops.read_grants(ev, "/*myflames:cluster*/ ")
+        self.assertTrue(grants['checked'], grants)
+        self.assertEqual(grants['grants'], ["GRANT SUPER ON *.* TO 'mf'@'%'"])
+
+    def test_pxc57_non_primary_bootstrap_uses_detached_wsrep_guard(self):
+        conn = PxcConnection(version='5.7.44-48-57', non_primary=True)
+        _, _, plan = prepare(conn, 'bootstrap_pc')
+        sent = []
+        orig_write = conn.run_write
+
+        def capture_write(sql, extra_flags=None, timeout=None):
+            sent.append(sql)
+            # Strip the detached FROM clause for the synthetic replay helper.
+            return orig_write(sql.replace(dbops._DETACHED_WSREP_FROM, ''), extra_flags=extra_flags, timeout=timeout)
+
+        conn.run_write = capture_write
+        result = m.execute_action(conn, plan, typed=plan['typed_guard'])
+        self.assertEqual(result['status'], 'done', result)
+        self.assertEqual(len(sent), 1)
+        self.assertIn(dbops._DETACHED_WSREP_FROM, sent[0])
+
+    def test_preflight_and_connector_version_fallback_on_detached_wsrep_1047(self):
+        from myflames.perf_common import Reader
+        seen = []
+
+        class DetachedConn(object):
+            def run(self, sql, extra_flags=None, **kwargs):
+                seen.append(sql)
+                if "SELECT 'myflames_current_user', CURRENT_USER()" in sql and dbops._DETACHED_WSREP_FROM not in sql:
+                    raise ConnectorError(TestPxc57DetachedWsrepFallback.ERR_1047)
+                if 'SHOW GLOBAL VARIABLES' in sql:
+                    return "version\t5.7.44-48-57\nmyflames_current_user\tmf_admin@%\n"
+                return "Uptime\t100\n"
+
+        server, current_user = m._preflight(Reader(DetachedConn(), m.CLUSTER_TAG))
+        self.assertEqual((server.version, current_user), ('5.7.44-48-57', 'mf_admin@%'))
+        self.assertTrue(any(dbops._DETACHED_WSREP_FROM in sql for sql in seen))
+
+        conn = object.__new__(MySQLConnection)
+        conn._version_cache = None
+        conn._version_comment_cache = None
+        conn.host, conn.port, conn.socket, conn.ssh_host, conn.ssh_port = '127.0.0.1', 34201, None, None, None
+        ver_calls = []
+
+        def fake_query_rows(sql):
+            ver_calls.append(sql)
+            if dbops._DETACHED_WSREP_FROM not in sql:
+                raise ConnectorError(TestPxc57DetachedWsrepFallback.ERR_1047)
+            return [['5.7.44-48-57']] if '@@version_comment' not in sql else [['Percona XtraDB Cluster (GPL)']]
+
+        conn.query_rows = fake_query_rows
+        self.assertEqual(conn.server_version(), '5.7.44-48-57')
+        self.assertEqual(conn.server_version_comment(), 'Percona XtraDB Cluster (GPL)')
+        self.assertEqual(len(ver_calls), 4)
 
 
 if __name__ == '__main__':

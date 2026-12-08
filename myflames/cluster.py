@@ -259,19 +259,28 @@ EXTRA_VARIABLES = GALERA_VARIABLES + (
 _CURRENT_USER_MARKER = "myflames_current_user"
 
 
-def _preflight_variables_sql():
+def _preflight_variables_sql(detached_wsrep=False):
+    from . import dbops
     names = sorted(set(PREFLIGHT_VARIABLES + EXTRA_VARIABLES))
-    return ("SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s); %sSELECT '%s', CURRENT_USER()"
-            % (", ".join("'%s'" % n for n in names), CLUSTER_TAG, _CURRENT_USER_MARKER))
+    from_clause = dbops._DETACHED_WSREP_FROM if detached_wsrep else ""
+    return ("SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s); %sSELECT '%s', CURRENT_USER()%s"
+            % (", ".join("'%s'" % n for n in names), CLUSTER_TAG, _CURRENT_USER_MARKER, from_clause))
 
 
 def _preflight(reader):
     """Read preflight variables and CURRENT_USER() in one client invocation,
     then Uptime and Performance Schema lost counters.
     """
+    from . import dbops
     variables = {}
     current_user = None
-    for row in reader.rows(_preflight_variables_sql()):
+    try:
+        rows = reader.rows(_preflight_variables_sql())
+    except ConnectorError as exc:
+        if not dbops._is_wsrep_not_ready(exc):
+            raise
+        rows = reader.rows(_preflight_variables_sql(detached_wsrep=True))
+    for row in rows:
         if len(row) == 2 and row[0] == _CURRENT_USER_MARKER:
             current_user = row[1]
         elif row:
@@ -1359,6 +1368,11 @@ def _galera_members(report, metrics, table, pxc, variables):
             if member is None:
                 continue
             member["uuid"] = member["uuid"] or uuid
+            if member["uuid"]:
+                uuid_key = "node:%s" % member["uuid"]
+                if member["key"] != uuid_key and not any(
+                        other is not member and other["key"] == uuid_key for other in members):
+                    member["key"] = uuid_key
             member["pxc_status"] = state
             member["segment"] = _number(row[4])
             if not member["local"]:
@@ -3657,9 +3671,16 @@ def check_in_text(router):
 #     (remote_clone_handler.cc:285-296).
 #   - START, STOP and the UDFs need SUPER or GROUP_REPLICATION_ADMIN
 #     (M/sql/sql_parse.cc:3560-3564, 3653-3657; udf_utils.cc:66-102).
-# * MariaDB Galera (Ma/) and Percona XtraDB Cluster (PXC 8.4 sources):
-#   Galera-side claims were checked against Galera 4.x (PXC 8.0/8.4 and
-#   MariaDB). PXC 5.7 uses Galera 3 and was checked on the server side only.
+# * MariaDB Galera (Ma/), Percona XtraDB Cluster (PXC 5.7/8.0/8.4) and
+#   Galera Cluster for MySQL (Codership 8.0/8.4):
+#   Galera 4.x claims were checked against Galera 4.x (release_26.4.29; PXC
+#   8.0/8.4, MariaDB and Codership 8.x) and live on MariaDB, PXC 8.4 and
+#   Codership 8.0.42 (Galera 4.23); PXC 5.7 (5.7.44-48-57, Galera 3.65) was
+#   verified live for all five PXC actions. Codership 8.0/8.4 server-side
+#   behavior was checked against mysql-wsrep-8.0.43-26.24 and 8.4.6-26.24
+#   (sql/wsrep_var.cc:532-552,799-853 / :539-564,811-865;
+#   sql/sys_vars.cc:6533,6700,6793 / :6275,6442,6535;
+#   sql/set_var.cc:203-213,1601-1606,1729-1733 / :207-217,1672-1677,1802-1806).
 #   - desync and resync: SET GLOBAL wsrep_desync = ON takes the node out of
 #     flow control. OFF returns after the node asks to rejoin flow control;
 #     it shows Joined until its receive queue reaches the flow-control lower
@@ -3668,6 +3689,7 @@ def check_in_text(router):
 #     gcs/src/gcs_group.cpp:1209-1213).
 #     The statement returns after requesting JOIN
 #     (Ma/sql/wsrep_var.cc:854-856; PXC/sql/wsrep_var.cc:733-741;
+#     Codership/sql/wsrep_var.cc:828-848;
 #     Galera 4.x/galera/src/replicator_smm.cpp:3182-3185 and
 #     gcs/src/gcs.cpp:980-1002,2439-2462). A node that is
 #     Donor/Desynced with wsrep_desync OFF is serving a state transfer or
@@ -3679,7 +3701,8 @@ def check_in_text(router):
 #     Offered only on a connected, non-joining node whose component is
 #     non-Primary, with a typed name: if another component is Primary, or a
 #     second node is bootstrapped, two components take writes.
-#     PXC passes the option to the provider (sql/wsrep_var.cc:470-486);
+#     PXC and Codership pass the option to the provider
+#     (PXC/sql/wsrep_var.cc:470-486; Codership/sql/wsrep_var.cc:541-552);
 #     Galera 4.x/gcomm/src/pc_proto.cpp:1704-1716 handles the bootstrap key.
 #     MariaDB 11.0.1+ with the wsrep_provider plugin ACTIVE makes the options
 #     variable read-only (Ma/sql/wsrep_plugin.cc:278-294, wsrep_var.cc:534-538).
@@ -4118,6 +4141,10 @@ def _tool_issue(report, action, checks):
                 if version < GR_UDF_MIN:
                     return ("Every group member must run MySQL 8.0.13 or later for this change.",
                             "Upgrade the group members to MySQL 8.0.13 or later, then Refresh.")
+    if report.get("kind") == "galera" and report.get("engine") == "mysql":
+        if _version_of(report) < (8, 0, 0):
+            return ("Galera Cluster for MySQL actions require MySQL 8.0 or later.",
+                    "Use the read-only Cluster view for this server.")
     return None
 
 
@@ -4576,9 +4603,6 @@ def _evaluate_action(report, aid, label, danger, description, scope, checks, mem
     _action_privileges(report, action, checks)
     if grouped and target and profile is None:
         action["why_not"] = issue[0]
-    if report.get("kind") == "galera" and report.get("engine") == "mysql":
-        action.update(enabled=False, why_not="Not checked against Galera Cluster for MySQL 8 sources yet.",
-                      fix="Use the read-only Cluster view for this server.")
     return action
 
 

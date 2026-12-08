@@ -14,8 +14,11 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Changes
 
 - Renamed **Group connection** to **Topology** everywhere in the workspace and documentation; saved groups, their members and settings are unchanged.
+- Enabled **Desync this node…**, **Resync this node…** and **Bootstrap a Primary component…** on Galera Cluster for MySQL (Codership) 8.0 and later, requiring `SYSTEM_VARIABLES_ADMIN` or `SUPER`. Earlier versions stay read-only, and **Recovery advisor** host commands remain disabled for Galera Cluster for MySQL until its packaging and systemd bootstrap helpers are verified in a live recovery lab.
 
 ### Bug fixes
+
+- Fixed two issues on Percona XtraDB Cluster 5.7 (Galera 3): peer actions in a topology now plan against the node's own connection when `mysql.wsrep_cluster_members` is absent by keying members from `performance_schema.pxc_cluster_view`, and reading, checking privileges, planning and running **Bootstrap a Primary component…** on a `non-Primary` node now work when the server rejects tableless `SELECT` statements with `ERROR 1047`.
 
 - **File transfer** no longer opens the first saved SSH connection by itself on a first visit or after the remembered connection is deleted (including from **Home**). Instead, it shows the **SSH connections** list with a prompt to choose a connection (naming the deleted connection when known), opens one only on click, Enter, the row menu's **Open** or when returning to a remembered connection that still exists, and re-reads the list and remembered selection each time you open **File transfer**.
 - Fixed an issue where **Replication** showed only the coordinator's summary (`Coordinator stopped because there were error(s) in the worker(s)`) when a parallel applier worker failed on a multi-threaded replica. The inspector, the **Recovery** tab and the skip review sheets now show the error the failing worker reported (reason, default database and the failed statement), so you can see what a skip leaves out.

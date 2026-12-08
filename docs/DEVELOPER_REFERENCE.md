@@ -8437,7 +8437,7 @@ ids and labels as eligibility changes:
 - InnoDB Cluster: the same two overview actions, plus the `clusterset`-scope families below; each member keeps `switchover`, `stop_member`, `start_member`, `rejoin_instance`. Read replicas keep their disabled member actions. Every ClusterSet family remains listed, with a disabled bare id when there is no qualifying target.
 - MariaDB Galera: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`.
 - PXC: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`.
-- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` stay listed disabled, with `Not checked against Galera Cluster for MySQL 8 sources yet.` No actions on servers outside a cluster.
+- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` are enabled on MySQL 8.0 and later (checked against `mysql-wsrep-8.0.43-26.24` and `8.4.6-26.24`, Galera 4 `release_26.4.29`, and live on `codership/mysql-galera:8.0.42`, Galera 4.23); versions earlier than 8.0 stay listed disabled with `Galera Cluster for MySQL actions require MySQL 8.0 or later.` Recovery advisor host commands stay disabled for Galera Cluster for MySQL because its packaging and systemd bootstrap helpers have not been verified in a live recovery lab. No actions on servers outside a cluster.
 
 Each `cluster-action-1.1` entry has `schema_version, id, label, scope, kind,
 via, danger, description, member_key, member_name, member_uuid, cluster_name,
@@ -8624,8 +8624,8 @@ recorded with the tables, separate from fixture or live-test evidence.
 | `resync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `bootstrap_pc`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_provider_options` | `myflames/cluster.py:3635`; `myflames/dbops.py:3294` |
 | `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`, SQL | PXC 8.0 and 8.4 | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_action_privileges`; `myflames/dbops.py` variable requirements |
-| Same five actions, SQL | PXC 5.7 | `SUPER` | Same variable requirements; server-side checks only for Galera 3 |
-| All listed Galera actions | Galera Cluster for MySQL | Disabled; no privilege list inferred | `myflames/cluster.py` `_evaluate_action` |
+| Same five actions, SQL | PXC 5.7 | `SUPER` | Verified live on PXC 5.7.44-48-57 (Galera 3.65); peer keys upgrade from `pxc_cluster_view` when `mysql.wsrep_cluster_members` is absent, and non-Primary detached-WSREP reads/writes anchor marker `SELECT`s to `information_schema.SCHEMATA` on `ERROR 1047` |
+| `desync_node`, `resync_node`, `bootstrap_pc`, SQL | Galera Cluster for MySQL 8.0+ | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_tool_issue`, `_action_privileges`; `mysql-wsrep-8.0.43-26.24` / `8.4.6-26.24` `sql/set_var.cc`, `sql/wsrep_var.cc`, `sql/sys_vars.cc`; live on `codership/mysql-galera:8.0.42` (earlier versions disabled) |
 
 For the three Shell topology actions, the global list is cumulative by
 **server** version, with `WITH GRANT OPTION` for every required privilege:
@@ -8822,8 +8822,12 @@ compared and warns that nodes outside this component without a saved
 connection here were not checked. Outside a topology, it warns that
 other nodes were not compared. Peers never select the write target.
 
-The Galera-side action behavior was checked against Galera 4.x. PXC 5.7
-uses Galera 3 and its actions are checked on the server side only.
+Galera 4.x action behavior was checked against Galera 4 (`release_26.4.29`)
+and live on MariaDB Galera, PXC 8.4 and Codership `codership/mysql-galera:8.0.42`
+(Galera 4.23; `wsrep_sync_server_uuid=ON` shares `server_uuid` across nodes,
+while `wsrep_gcomm_uuid` uniquely pins each node). PXC 5.7 (`5.7.44-48-57`,
+Galera 3.65) was verified live for all five PXC actions through
+`scripts/cluster-matrix.sh up pxc --version 5.7`.
 
 MySQL Shell actions stay in the catalog when `mysqlsh` is missing, too old,
 or the connection uses SSH; each condition has its own reason and fix.
@@ -9259,7 +9263,9 @@ cannot establish an internal precondition stage.
 Use "write-set cache" in user-facing text. There are no catalog actions for
 `SET GLOBAL wsrep_on` (sessions opened later stop replicating their writes)
 or direct SQL mode switches on InnoDB Cluster. Galera Cluster for MySQL
-actions remain listed disabled until checked against Codership 8.x sources.
+enables `desync_node`, `resync_node` and `bootstrap_pc` on 8.0 and later;
+versions earlier than 8.0 and Recovery advisor host commands stay disabled
+until verified in a live lab.
 Start remains visible but disabled on an ERROR Group Replication member
 because the plugin still runs.
 

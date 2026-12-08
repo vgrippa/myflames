@@ -31,7 +31,7 @@
 # plain up keeps it and down clears it):
 #   --version V   galera: 10.11, 11.4, 11.8 (default) or 12.3 (mariadb:12.3,
 #                 the newest official mariadb 12 tag on Docker Hub, 12.3.4 as
-#                 of 2026-11); pxc: 8.0 or 8.4 (default). One version of a
+#                 of 2026-11); pxc: 5.7, 8.0 or 8.4 (default). One version of a
 #                 cluster at a time under the existing container, network,
 #                 volume and port names; a different version than the recorded
 #                 one is refused until down removes the volumes. env, status,
@@ -78,7 +78,8 @@
 #   galera  mariadb:11.8 by default (Galera 4, rsync SST), --version also 10.11,
 #           11.4 or 12.3                            mf-galera-1..3  ports 34101-34103
 #           network mf-galera-net, wsrep_cluster_name mf_galera, nodes galera-1..3
-#   pxc     percona/percona-xtradb-cluster:8.4 by default, --version also 8.0
+#   pxc     percona/percona-xtradb-cluster:8.4 by default, --version also 5.7, 8.0
+#           (5.7 is linux/amd64 only and runs under emulation on arm64)
 #                                                       mf-pxc-1..3     ports 34201-34203
 #           network mf-pxc-net, cluster mf_pxc, nodes pxc-1..3; cluster traffic
 #           is encrypted with one CA and server certificate shared by all nodes
@@ -197,7 +198,7 @@ ALL_NODES="galera-1 galera-2 galera-3 pxc-1 pxc-2 pxc-3 ic-1 ic-2 ic-3 ic-router
 # on Docker Hub as of 2026-11); mariadb:12.3.4 is also published.
 GALERA_VERSIONS="10.11 11.4 11.8 12.3"
 GALERA_DEFAULT_VERSION="11.8"
-PXC_VERSIONS="8.0 8.4"
+PXC_VERSIONS="5.7 8.0 8.4"
 PXC_DEFAULT_VERSION="8.4"
 SSHD_IMAGE="mf-cluster-sshd:2"
 
@@ -233,6 +234,11 @@ cluster_version() {
 wsrep_image() { case "$1" in galera) echo "mariadb:$(cluster_version galera)" ;; pxc) echo "percona/percona-xtradb-cluster:$(cluster_version pxc)" ;; esac; }
 image_of() { case "$(cluster_of "$1")" in galera) wsrep_image galera ;; pxc) wsrep_image pxc ;; ic) echo "$IC_IMAGE" ;; proxysql) echo "$PROXYSQL_IMAGE" ;; esac; }
 group_image() { case "$1" in proxysql) echo "$PROXYSQL_IMAGE" ;; *) image_of "$1-1" ;; esac; }
+# Images published for linux/amd64 only run under emulation on arm64 hosts.
+cluster_platform_args() {
+  if [ "$1" = pxc ] && [ "$(cluster_version pxc)" = 5.7 ]; then echo "--platform linux/amd64"; fi
+}
+node_platform_args() { cluster_platform_args "$(cluster_of "$1")"; }
 # data_nodes CLUSTER: the data nodes the cluster runs in the current layout
 # (two with --arbitrator, else all three).
 data_nodes() { [ -f "$STATE/$1.arbitrator" ] && echo "$1-1 $1-2" || echo "$1-1 $1-2 $1-3"; }
@@ -349,7 +355,8 @@ wait_synced() {   # wait_synced NAME SECONDS
 # grastate VOLUME-NODE: prints "safe seqno" from the node's grastate.dat ("0 -1" when absent).
 grastate() {
   local n="$1" g
-  g="$(docker run --rm -v "$(volume "$n"):/d" --entrypoint cat "$(image_of "$n")" /d/grastate.dat 2> /dev/null || true)"
+  # shellcheck disable=SC2046
+  g="$(docker run --rm $(node_platform_args "$n") -v "$(volume "$n"):/d" --entrypoint cat "$(image_of "$n")" /d/grastate.dat 2> /dev/null || true)"
   local safe seq
   safe="$(echo "$g" | awk -F': *' '$1=="safe_to_bootstrap"{print $2}')"
   seq="$(echo "$g" | awk -F': *' '$1=="seqno"{print $2}')"
@@ -366,7 +373,8 @@ recovered_seqno() {
     out="$(docker run --rm --user mysql -v "$(volume "$n"):/var/lib/mysql" --entrypoint mariadbd "$(wsrep_image galera)" \
       $(galera_args "$n") --wsrep-recover 2>&1 || true)"
   else
-    out="$(docker run --rm --user mysql -v "$(volume "$n"):/var/lib/mysql" --entrypoint sh "$(wsrep_image pxc)" -c \
+    # shellcheck disable=SC2046
+    out="$(docker run --rm $(cluster_platform_args pxc) --user mysql -v "$(volume "$n"):/var/lib/mysql" --entrypoint sh "$(wsrep_image pxc)" -c \
       'mysqld --wsrep-recover --log-error-verbosity=3 --log-error=/tmp/recover.log --innodb-buffer-pool-size=64M > /dev/null 2>&1; cat /tmp/recover.log' \
       2>&1 || true)"
   fi
@@ -403,18 +411,21 @@ pick_bootstrap() {
 mark_safe_to_bootstrap() {
   local n="$1"
   has_volume "$n" || return 0
-  docker run --rm --user mysql -v "$(volume "$n"):/d" --entrypoint sh "$(image_of "$n")" -c \
+  # shellcheck disable=SC2046
+  docker run --rm $(node_platform_args "$n") --user mysql -v "$(volume "$n"):/d" --entrypoint sh "$(image_of "$n")" -c \
     '[ ! -f /d/grastate.dat ] || sed -i "s/^safe_to_bootstrap: 0/safe_to_bootstrap: 1/" /d/grastate.dat' > /dev/null
 }
 
 pxc_certs() {   # one CA and one server certificate for every PXC node
   local img; img="$(wsrep_image pxc)"
+  # shellcheck disable=SC2046
   if docker volume inspect mf-pxc-certs > /dev/null 2>&1 && \
-     docker run --rm -v mf-pxc-certs:/cert --entrypoint test "$img" -s /cert/server-cert.pem; then return 0; fi
+     docker run --rm $(cluster_platform_args pxc) -v mf-pxc-certs:/cert --entrypoint test "$img" -s /cert/server-cert.pem; then return 0; fi
   log "pxc: creating the shared CA and server certificate"
   docker volume create mf-pxc-certs > /dev/null
   docker volume create mf-pxc-conf > /dev/null
-  docker run --rm --user root -v mf-pxc-certs:/cert -v mf-pxc-conf:/conf --entrypoint bash "$img" -c '
+  # shellcheck disable=SC2046
+  docker run --rm $(cluster_platform_args pxc) --user root -v mf-pxc-certs:/cert -v mf-pxc-conf:/conf --entrypoint bash "$img" -c '
     set -e; cd /cert
     openssl genrsa -out ca-key.pem 2048 2> /dev/null
     openssl req -new -x509 -nodes -days 3650 -key ca-key.pem -out ca.pem -subj "/CN=mf-pxc-ca"
@@ -517,7 +528,7 @@ run_wsrep_node() {
     if [ "$mode" = join ]; then join="$others"; else boot=--wsrep-new-cluster; fi
     # shellcheck disable=SC2046   # $boot is one token, empty on join
     ( export MYSQL_ROOT_PASSWORD="$ROOT_PASSWORD" CLUSTER_JOIN="$join"
-      docker run -d --name "$cn" --hostname "$cn" --network "$(network pxc)" -p "127.0.0.1:$(port "$n"):3306" \
+      docker run -d $(cluster_platform_args pxc) --name "$cn" --hostname "$cn" --network "$(network pxc)" -p "127.0.0.1:$(port "$n"):3306" \
         -v "$(volume "$n"):/var/lib/mysql" -v mf-pxc-certs:/cert:ro -v mf-pxc-conf:/etc/percona-xtradb-cluster.conf.d:ro \
         -e MYSQL_ROOT_PASSWORD -e CLUSTER_JOIN -e CLUSTER_NAME=mf_pxc -e PERCONA_TELEMETRY_DISABLE=1 \
         --label myflames-cluster=pxc "$(wsrep_image pxc)" \
@@ -776,8 +787,10 @@ exec_wsrep_cnf() {
     args_to_cnf $(pxc_args "$n")
     # Not on the run line: from the image's node.cnf, the CLUSTER_NAME
     # environment and the mounted custom.cnf the node container has instead.
-    cat <<'EOF'
-wsrep_provider=/usr/lib64/galera4/libgalera_smm.so
+    local prov=/usr/lib64/galera4/libgalera_smm.so
+    [ "$(cluster_version pxc)" = 5.7 ] && prov=/usr/lib64/galera3/libgalera_smm.so
+    cat <<EOF
+wsrep_provider=$prov
 wsrep_cluster_name=mf_pxc
 wsrep_sst_method=xtrabackup-v2
 pxc-encrypt-cluster-traffic=ON
@@ -1109,17 +1122,37 @@ CREATE TABLE testdb.orders (
   status VARCHAR(12) NOT NULL, created_at DATETIME NOT NULL,
   KEY idx_customer (customer_id), KEY idx_status_created (status, created_at)) ENGINE=InnoDB;
 INSERT INTO testdb.customers
-WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200)
 SELECT n, CONCAT('Customer ', n), ELT(1 + MOD(n, 5), 'US', 'BR', 'DE', 'JP', 'IN'),
-       DATE_ADD('2025-01-01', INTERVAL MOD(n * 7, 365) DAY) FROM c;
+       DATE_ADD('2025-01-01', INTERVAL MOD(n * 7, 365) DAY)
+FROM (
+  SELECT a.d + b.d * 10 + c.d * 100 + 1 AS n
+  FROM (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+        UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a
+  CROSS JOIN (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+              UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b
+  CROSS JOIN (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2) c
+) nums WHERE n <= 200;
 INSERT INTO testdb.products
-WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 50)
-SELECT n, CONCAT('Product ', n), ROUND(5 + MOD(n * 37, 500) + 0.99, 2) FROM c;
+SELECT n, CONCAT('Product ', n), ROUND(5 + MOD(n * 37, 500) + 0.99, 2)
+FROM (
+  SELECT a.d + b.d * 10 + 1 AS n
+  FROM (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+        UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a
+  CROSS JOIN (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) b
+) nums WHERE n <= 50;
 INSERT INTO testdb.orders
-WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 800)
 SELECT n, 1 + MOD(n * 13, 200), 1 + MOD(n * 7, 50), 1 + MOD(n, 5),
        ELT(1 + MOD(n, 4), 'new', 'paid', 'shipped', 'returned'),
-       DATE_ADD('2025-01-01', INTERVAL MOD(n * 11, 365) DAY) FROM c;
+       DATE_ADD('2025-01-01', INTERVAL MOD(n * 11, 365) DAY)
+FROM (
+  SELECT a.d + b.d * 10 + c.d * 100 + 1 AS n
+  FROM (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+        UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a
+  CROSS JOIN (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+              UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b
+  CROSS JOIN (SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+              UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7) c
+) nums WHERE n <= 800;
 SQL
 }
 
@@ -1539,7 +1572,8 @@ cmd_up() {
   done
   for c in $cs; do
     image="$(group_image "$c")"
-    docker image inspect "$image" > /dev/null 2>&1 || { log "pulling $image"; docker pull -q "$image" > /dev/null; }
+    # shellcheck disable=SC2046
+    docker image inspect "$image" > /dev/null 2>&1 || { log "pulling $image"; docker pull -q $(cluster_platform_args "$c") "$image" > /dev/null; }
     if [ "$c" = proxysql ]; then proxy=proxysql; else clusters="$clusters $c"; fi
   done
   # shellcheck disable=SC2086
