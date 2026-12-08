@@ -3523,6 +3523,10 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     # but that SHOW result cannot be used in a conditional SQL expression.
     # The batch sender cannot inspect it before supplying the changes.
     # In particular, a proxied @@server_uuid identifies the upstream only.
+    # K15: the status read cannot move into the send's login. No Readyset
+    # statement is conditional, and MySQLConnection.run_write sends one batch
+    # without reading a reply between statements; a status read placed before
+    # the change in that login would report a swap only after the change ran.
     # Keep this limitation explicit until a read/check/send session exists.
     from . import reviewed_writes
     reviewed = reviewed_writes.check_reviewed(reviewed)

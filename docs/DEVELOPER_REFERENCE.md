@@ -2590,8 +2590,9 @@ guard is reviewed, token-bound and audited like the SQL prefix, and later error
 line numbers exclude it.
 ProxySQL Admin checks its persisted UUID with an Admin-local SQLite guard
 in the same batch login as the changes (see [ProxySQL](#proxysql)). Readyset
-retains its separate status re-read; its public-key `SHOW` cannot serve as a
-conditional identity guard in the batch sender (see [Readyset](#readyset)).
+retains its separate status re-read (known issue K15, checked for 3.7.1): its
+statements cannot express a conditional identity guard and the batch sender
+cannot read a reply between statements (see [Readyset](#readyset)).
 
 Topology Cluster reviews also bind `expect.target`: the target's saved
 `profile_id`, `profile_name`, every stored endpoint field (host, port, user,
@@ -3313,8 +3314,9 @@ desktop launcher.
 ProxySQL Admin changes bind the persisted instance UUID and prepend a
 conditional SQLite identity check to the same non-reconnecting client login.
 A guard error stops the batch before any reviewed change and finishes the
-audit as `refused`. Readyset still has a separate-login status re-read, so a
-target swap after that read is not covered. Replication skip-loop startup
+audit as `refused`. Readyset still has a separate-login status re-read (K15),
+so a target swap after that read is not covered; the limit is pinned by
+`test_k15_readyset_send_is_the_reviewed_statements_only_and_the_swap_after_the_reread_is_the_stated_limit`. Replication skip-loop startup
 requires its own one-use review token and checks the reviewed server identity
 before adopting the first loop baseline; individual skips retain their
 existing guarded write packets.
@@ -9366,6 +9368,17 @@ separate semicolon-terminated statements in one non-reconnecting batch session
 comments), a statement-routing proxy placed in front of ProxySQL Admin could
 route the guard and a following statement to different instances (ProxySQL Admin
 exposes no SQL-level instance-pinning guard across separate statements).
+K16 (checked against ProxySQL `lib/Admin_Handler.cpp` and `lib/sqlite3db.cpp`):
+a single guarded statement is not possible. Admin dispatches every `LOAD` and
+`SAVE` as a fixed command matched by its text (`is_admin_command_or_alias`
+against the `LOAD MYSQL SERVERS ...` lists, `Admin_Handler.cpp:209-218` and
+`:523`), so no guard can be put in or around one. Admin runs one statement per
+request (`SQLite3DB::execute_statement` prepares with no tail,
+`sqlite3db.cpp:393`, so anything after the first statement is ignored), and a
+reviewed `UPDATE` carrying its own `WHERE (SELECT ... uuid) = '...'` would
+change the reviewed text and, on a mismatch, match no rows and report success.
+The guard therefore stays the statement right before the reviewed ones in the
+same non-reconnecting login (`test_k16_reviewed_statements_carry_no_identity_check_and_load_save_stay_exact_commands`).
 Connect directly to the ProxySQL Admin interface (or over SSH), not through a
 statement-routing intermediary.
 
@@ -9444,6 +9457,18 @@ That `SHOW` result is not an SQL expression usable in a conditional guard.
 The current batch sender cannot compare it before supplying the changes;
 closing this gap requires a persistent read/check/send connection facility.
 Keep the current re-read and review-token checks until that facility exists.
+K15 (re-checked for 3.7.1): the re-read stays in a separate login because no
+Readyset statement can make a send conditional (Readyset's `SHOW READYSET ...`
+commands print rows; a proxied `@@server_uuid` names the upstream), and the
+batch client of `MySQLConnection.run_write` cannot read an answer between two
+statements. Adding the same status read in front of the send in that login
+would only report a swap after the change ran, so it is not done. The send
+therefore carries no session guard (`plan["session_guard"]` is absent) and
+exactly the reviewed statements. Tests: `test_target_changed_between_review_and_send_is_refused_before_any_write`
+(the re-read refuses a changed version, status or replication state with
+nothing sent and one audit row) and
+`test_k15_readyset_send_is_the_reviewed_statements_only_and_the_swap_after_the_reread_is_the_stated_limit`
+(pins the limit).
 
 Topology status, explain-cache, cache export and plan reads use the
 read consent guard; reviewed actions use the same per-login check with the

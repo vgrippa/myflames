@@ -3148,6 +3148,58 @@ class TestActionsAndAbuseCases(ReadysetBase):
                     self.assertEqual(records[0]["status"], "refused")
                     self.assertEqual(records[0]["outcome"], "changed")
 
+    def test_target_changed_between_review_and_send_is_refused_before_any_write(self):
+        # K15 abuse case: the status re-read that precedes the send sees a
+        # different Readyset (version, status or replication state).
+        cases = (
+            ("version", "enter_maintenance_mode", lambda conn: setattr(conn, "version", "stable-999999")),
+            ("status", "enter_maintenance_mode", lambda conn: setattr(conn, "status_text", "Maintenance Mode")),
+            ("replication", "stop_replication", lambda conn: setattr(conn, "repl_status", "Stopped")),
+        )
+        for label, action, change in cases:
+            with self.subTest(label=label):
+                conn = FakeReadyset()
+                plan = self.api_plan(conn, action)
+                audit_before = len(self.workspace.store.audit_records())
+                change(conn)
+                result = self.api_send(conn, plan)
+                self.assertEqual((result["status"], result["outcome"]), ("refused", "changed"), result)
+                self.assertEqual(result["sent"], [])
+                self.assertEqual(result["states"], ["not_sent"] * len(plan["statements"]))
+                self.assertEqual(conn.writes, [])
+                records = self.workspace.store.audit_records()
+                self.assertEqual(len(records), audit_before + 1)
+                self.assertEqual((records[0]["status"], records[0]["outcome"]), ("refused", "changed"))
+
+    def test_k15_readyset_send_is_the_reviewed_statements_only_and_the_swap_after_the_reread_is_the_stated_limit(self):
+        # Readyset has no conditional statement that could carry an identity
+        # check (SHOW READYSET ... only prints rows; a proxied @@server_uuid
+        # names the upstream), and the batch client cannot read an answer before
+        # it sends the next statement. So the send adds no guard, and a swap
+        # after the status re-read is not detected: this test pins that limit.
+        conn = FakeReadyset()
+        plan = self.api_plan(conn, "enter_maintenance_mode")
+        self.assertFalse(plan.get("session_guard"), "no unconditional guard may pretend to check identity")
+        events = []
+        original_run, original_write = conn.run, conn.run_write
+
+        def run(sql, extra_flags=None, timeout=None):
+            events.append("read")
+            return original_run(sql, extra_flags=extra_flags, timeout=timeout)
+
+        def write(sql, timeout=None):
+            events.append("write")
+            conn.version = "stable-swapped"  # the target answering the send is another Readyset
+            return original_write(sql, timeout=timeout)
+
+        with mock.patch.object(conn, "run", side_effect=run), mock.patch.object(conn, "run_write", side_effect=write):
+            result = self.api_send(conn, plan)
+        self.assertEqual(result["status"], "done", result)
+        self.assertEqual(conn.writes, plan["statements"], "exactly the reviewed statements, nothing prepended")
+        self.assertEqual(events.count("write"), 1)
+        self.assertLess(events.index("read"), events.index("write"), "the re-read comes before the send")
+        self.assertTrue(all(event == "read" for event in events[:events.index("write")]))
+
     def test_resnapshot_guard_is_reported_name_and_rejects_caller_alias(self):
         conn = FakeReadyset()
         plan = self.api_plan(conn, "resnapshot_table", {"table": "shop.orders"})
