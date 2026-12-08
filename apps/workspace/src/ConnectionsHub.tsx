@@ -6,10 +6,10 @@
 // The presentational views (ConnectionsMap, ConnectionsSections,
 // ConnectionsInspector, ServerLinkSheet) have no API calls; this module owns
 // the reads, the selection and every action.
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { profileGroups, type Profile } from "./api";
 import { connectionTarget } from "./Connections";
-import { ActionStatus, ConfirmSheet, errorText, useAction, type InspectorContent } from "./kit";
+import { ActionStatus, ConfirmSheet, errorText, SearchField, Select, useAction, type InspectorContent } from "./kit";
 import { sshConnectionDelete, sshConnections, type SshConnection } from "./filesApi";
 import { remoteAccessDelete, remoteAccessGet, remoteAccessList, type RemoteLink } from "./remoteApi";
 import { targetLabel } from "./SshConnections";
@@ -21,6 +21,29 @@ import {
   type ConnViewProps,
 } from "./connectionsModel";
 import type { InspectorActions } from "./ConnectionsInspector";
+import { defaultScope, filterConnections, parseScope, scopeOptions, type ConnScope, type ConnView } from "./connectionsFilter";
+
+const scopeKey = (s: ConnScope) => (s.kind === "topology" ? `t:${s.name}` : s.kind);
+const scopeStore = (view: ConnView) => `myflames.connections.scope.${view}`;
+
+/** What the Topologies list and the Database connections table (built by Connections) show. */
+export type ListFilter = {
+  scope: ConnScope;
+  query: string;
+  /** Topology names and database connection ids that pass scope and search. */
+  topologies: Set<string>;
+  databases: Set<string>;
+  totalTopologies: number;
+  totalDatabases: number;
+  /** "2 of 7" when the filter hides some, else the total (with its noun). */
+  count(shown: number, total: number, noun?: string): ReactNode;
+  /** What an area emptied by the filter says. */
+  emptyNote: ReactNode;
+  /** Whether the unsaved "in use" row shows: not inside a topology, and it matches the search. */
+  unsaved(name: string, target: string): boolean;
+  /** Props that make a Topologies row selectable (click, Enter, Space) and open on double click. */
+  rowProps(name: string): HTMLAttributes<HTMLLIElement> & { "data-row-key": string };
+};
 
 const ConnectionsMap = lazy(() => import("./ConnectionsMap"));
 const ConnectionsInspector = lazy(() => import("./ConnectionsInspector"));
@@ -39,8 +62,8 @@ export type ConnectionsHost = {
   busy: boolean;
   view: "map" | "list";
   /** The existing Topologies list and Database connections table, as Connections builds them. */
-  topologiesList: ReactNode;
-  databasesList: ReactNode;
+  topologiesList: (filter: ListFilter) => ReactNode;
+  databasesList: (filter: ListFilter) => ReactNode;
   use(profileId: string): void;
   editDatabase(profileId: string): void;
   deleteDatabase(profileId: string): void;
@@ -72,8 +95,38 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const [reading, setReading] = useState(false);
   const delSsh = useAction("connections-delete-ssh");
   const delLink = useAction("connections-remove-link");
+  const delSshRef = useRef(delSsh);
+  delSshRef.current = delSsh;
+  const delLinkRef = useRef(delLink);
+  delLinkRef.current = delLink;
   const readSeq = useRef(0);
+  const [query, setQuery] = useState("");
+  const [stored, setStored] = useState<Record<ConnView, ConnScope | null>>(() => {
+    const read = (v: ConnView) => { try { return parseScope(localStorage.getItem(scopeStore(v))); } catch { return null; } };
+    return { map: read("map"), list: read("list") };
+  });
 
+  const selectedRef = useRef<ConnRef | null>(null);
+  selectedRef.current = selected;
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  // Closing the inspector returns focus to the card or row that opened it.
+  const returnFocus = useCallback((ref: ConnRef | null) => {
+    if (!ref) return;
+    window.setTimeout(() => {
+      const active = document.activeElement;
+      if (active && active !== document.body) return;
+      const id = ref.kind === "topology" ? ref.name : ref.kind === "server" ? ref.profile_id : ref.id;
+      const key = CSS.escape(ref.kind === "topology" ? `topology:${id}` : `${ref.kind}:${id}`);
+      const row = CSS.escape(id);
+      const sel = viewRef.current === "map" ? `.cmap [data-ckey="${key}"]`
+        : ref.kind === "topology" ? `[data-testid="home-group-connections"] [data-row-key="${row}"]`
+        : ref.kind === "database" ? `#connections-table [data-row-key="${row}"]`
+        : ref.kind === "server" ? `[aria-label="Server connections table"] [data-row-key="${row}"]`
+        : `[aria-label="SSH connections table"] [data-row-key="${row}"]`;
+      document.querySelector<HTMLElement>(sel)?.focus({ preventScroll: true });
+    }, 30);
+  }, []);
   const hostRef = useRef(host);
   hostRef.current = host;
   const choose = useCallback((ref: ConnRef) => { hostRef.current.chosen(); setSelected(ref); }, []);
@@ -93,7 +146,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   // A new list of saved connections (any save, delete or topology change) reads the rest again.
   useEffect(() => { void reload(); }, [profiles, reload]);
   useEffect(() => {
-    register({ reload: () => void reload(), clear: () => setSelected(null), select: choose });
+    register({ reload: () => void reload(), clear: () => { returnFocus(selectedRef.current); setSelected(null); }, select: choose });
     return () => register(null);
   }, [register, reload]);
 
@@ -130,6 +183,40 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     };
   }, [profiles, sshRead.items, linkRead.items]);
 
+  // ---- Scope and search: the Map and the List show what passes both ----------
+  const scope = defaultScope(data, view, stored[view], host.activeTopology);
+  const shown = useMemo(() => filterConnections(data, scope, query), [data, scope.kind, (scope as { name?: string }).name, query]);
+  const options = useMemo(() => scopeOptions(data, view), [data, view]);
+  const chooseScope = (key: string) => {
+    const next = options.find((o) => scopeKey(o.scope) === key)?.scope;
+    if (!next) return;
+    setStored((prev) => ({ ...prev, [view]: next }));
+    try { localStorage.setItem(scopeStore(view), JSON.stringify(next)); } catch { /* not remembered */ }
+  };
+  const listFilter: ListFilter = {
+    scope, query,
+    topologies: new Set(shown.topologies.map((t) => t.name)),
+    databases: new Set(shown.databases.map((d) => d.id)),
+    totalTopologies: data.topologies.length,
+    totalDatabases: data.databases.length,
+    count: (n, total, noun) => (n < total ? `${n} of ${total}` : noun ? `${total} ${total === 1 ? noun : `${noun}s`}` : total),
+    unsaved: (name, target) => scope.kind !== "topology" && [name, target].some((v) => (v || "").toLowerCase().includes(query.trim().toLowerCase())),
+    rowProps: (name) => ({
+      "data-row-key": name,
+      tabIndex: 0,
+      className: `group-connection-row${host.activeTopology === name ? " is-active" : ""}${selected?.kind === "topology" && selected.name === name ? " is-selected" : ""}`,
+      onClick: (e) => { if (!(e.target as HTMLElement).closest("button")) choose({ kind: "topology", name }); },
+      onDoubleClick: (e) => { if (!(e.target as HTMLElement).closest("button")) host.openTopology(name); },
+      onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); choose({ kind: "topology", name }); } },
+    }),
+    emptyNote: (
+      <>
+        {query.trim() ? "No matches." : "Nothing in this topology matches."}
+        {query.trim() && <>{" "}<button type="button" className="text-button" onClick={() => setQuery("")}>Clear search</button></>}
+      </>
+    ),
+  };
+
   // The selected item left the data (deleted, renamed, unlinked): select nothing.
   const exists = (ref: ConnRef) => {
     switch (ref.kind) {
@@ -159,9 +246,9 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     onDeleteDatabase: (id) => hostRef.current.deleteDatabase(id),
     onDeleteSsh: (id) => {
       const c = sshRead.items.find((item) => item.id === id);
-      if (c) setDeletingSsh(c);
+      if (c) { delSshRef.current.reset(); setDeletingSsh(c); }
     },
-    onRemoveLink: (profileId) => setRemovingLink(profileId),
+    onRemoveLink: (profileId) => { delLinkRef.current.reset(); setRemovingLink(profileId); },
     onOpenTopology: (name) => hostRef.current.openTopology(name),
     onEditTopology: (name) => hostRef.current.editTopology(name),
     onNewTopology: (member) => {
@@ -187,7 +274,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   };
   const busy = host.busy || delSsh.pending || delLink.pending;
   const viewProps: ConnViewProps = {
-    ...data,
+    ...shown,
     selected,
     activeProfileId: host.activeProfileId,
     activeTopology: host.activeTopology,
@@ -258,6 +345,15 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
 
   return (
     <>
+      <div className="connections-filter" role="group" aria-label="Scope and search">
+        <label className="connections-filter-scope">
+          <span>Show</span>
+          <Select value={scopeKey(scope)} label="Show"
+            options={options.map((o): [string, string] => [scopeKey(o.scope), `${o.label} (${o.detail})`])}
+            onChange={chooseScope} />
+        </label>
+        <SearchField label="Search connections" value={query} onChange={setQuery} />
+      </div>
       {view === "map" ? (
         <>
           {serverNote}
@@ -268,10 +364,10 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
         </>
       ) : (
         <>
-          {host.topologiesList}
+          {host.topologiesList(listFilter)}
           <ServerConnectionsSection {...viewProps} />
           {serverNote}
-          {host.databasesList}
+          {host.databasesList(listFilter)}
           <SshConnectionsSection {...viewProps} />
           {sshNote}
         </>
@@ -298,16 +394,21 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
       {deletingSsh && (
         <ConfirmSheet
           title={`Delete SSH connection ${deletingSsh.name}?`}
-          description="Remove these settings and any saved SSH secret from this computer. Database connections linked to it keep their link, which then reads as missing."
+          description="Remove these settings and any saved SSH secret from this computer."
           confirmLabel="Delete SSH connection"
           busy={delSsh.pending}
           busyLabel="Deleting…"
-          onCancel={() => setDeletingSsh(null)}
+          onCancel={() => { delSsh.reset(); setDeletingSsh(null); }}
           onConfirm={dropSsh}
         >
-          {data.servers.some((s) => s.ssh_connection_id === deletingSsh.id) && (
-            <p className="hint">Server connections that use it: {data.servers.filter((s) => s.ssh_connection_id === deletingSsh.id).map((s) => nameOf(s.profile_id)).join(", ")}.</p>
-          )}
+          {(() => {
+            const used = data.servers.filter((s) => s.ssh_connection_id === deletingSsh.id);
+            return used.length > 0 && (
+              <p className="hint" data-testid="delete-ssh-links">
+                Deleting {deletingSsh.name} also removes its link from {used.length} database {used.length === 1 ? "connection" : "connections"}: {used.map((s) => nameOf(s.profile_id)).join(", ")}. Their server connections disappear; the database connections stay.
+              </p>
+            );
+          })()}
           <ActionStatus state={delSsh} />
         </ConfirmSheet>
       )}
@@ -318,7 +419,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
           confirmLabel="Remove link"
           busy={delLink.pending}
           busyLabel="Removing…"
-          onCancel={() => setRemovingLink(null)}
+          onCancel={() => { delLink.reset(); setRemovingLink(null); }}
           onConfirm={dropLink}
         >
           <ActionStatus state={delLink} />

@@ -129,3 +129,41 @@
     flex-wrap: wrap;
   }
 }
+
+/* Scope and search bar under the Connections header (both views). */
+.connections-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.connections-filter-scope {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+
+.connections-filter-scope .select {
+  max-width: 100%;
+}
+
+.connections-area-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.connections-area-head .button {
+  margin-left: auto;
+}
+
+/* Topologies list rows are selectable (inspector). */
+.group-connection-row[data-row-key] { cursor: pointer; }
+.group-connection-row.is-selected { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.group-connection-row:focus-visible { outline: 2px solid var(--focus, currentColor); outline-offset: -2px; }

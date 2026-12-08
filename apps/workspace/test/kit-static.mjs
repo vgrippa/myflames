@@ -86,6 +86,9 @@ try {
   const connectionProps = { profiles: [], active: { id: '', fields: connectionFields, password: '' }, secretStore: null, busy: false,
     refresh: async () => [], onUse() {}, onActiveDeleted() {} };
   const renderConnections = props => renderToStaticMarkup(React.createElement(home.Connections, { ...connectionProps, ...props }));
+  // The List lives in a lazily loaded chunk: the first render starts the load, the second draws it.
+  renderConnections({});
+  await new Promise(resolve => setTimeout(resolve, 100));
   const local = renderConnections({});
   assert.match(local, /id="connections-table" tabindex="-1"/);
   assert.match(local, /aria-label="Select Local MySQL"|Select Local MySQL/);

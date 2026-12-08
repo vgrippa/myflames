@@ -215,6 +215,18 @@
       "timeout": 180,
       "reason": "no npm script; SSH connection form against a temporary HOME with a written ~/.ssh/config; database requests mocked, only the local backend's /api/ssh/hosts is real."
     },
+    "connections-filter.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 120,
+      "reason": "no npm script; node-only: scope and search of the Connections area (src/connectionsFilter.ts), pure functions, no browser, no build."
+    },
+    "connections-map-layout.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 120,
+      "reason": "no npm script; node-only: pure layout of the Connections map (src/connectionsMapLayout.ts), no browser, no build."
+    },
     "connections-hub.mjs": {
       "kind": "suite",
       "script": null,
