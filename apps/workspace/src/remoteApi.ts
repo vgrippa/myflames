@@ -223,6 +223,19 @@ export function remoteAccessGet(profile_id: string, signal?: AbortSignal): Promi
   return api<RemoteAccessGetResult>("remote/access/get", { profile_id }, signal);
 }
 
+/** One database connection linked to an SSH connection (a server connection);
+ * saved metadata only: nothing is read from either server. */
+export type RemoteLink = {
+  profile_id: string;
+  ssh_connection_id: string;
+  unit: string | null;
+  state: "linked" | "stale" | "missing";
+};
+
+export function remoteAccessList(signal?: AbortSignal): Promise<{ links: RemoteLink[] }> {
+  return api<{ links: RemoteLink[] }>("remote/access/list", {}, signal);
+}
+
 export function remoteAccessSave(
   params: {
     profile_id: string;

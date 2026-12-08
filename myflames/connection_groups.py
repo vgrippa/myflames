@@ -17,6 +17,8 @@ IDENTITY_FIELDS = ('server_uuid', 'gr_group_name', 'cluster_kind', 'cluster_name
 CLUSTER_IDENTITY_FIELDS = tuple(key for key in IDENTITY_FIELDS if key != 'server_uuid')
 GROUP_MAX_LEN = 80
 GROUP_MAX_MEMBERS = 16
+#: SSH connections drawn with a topology; never read when it opens.
+GROUP_MAX_SSH_MEMBERS = 16
 
 #: Strictness order of connection types for a group's effective safety:
 #: production first, then staging, development, local; anything else is unset.
@@ -73,10 +75,13 @@ class ProfileStoreUnavailable(ProfileReadError):
 
 
 def validate_group(value):
-    if not isinstance(value, str) or any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value):
+    if not isinstance(value, str):
         raise ValueError('A topology name must be text without control characters.')
+    # The length comes first so a huge name costs no per-character work.
     if len(value) > 200:
         raise ValueError('A topology name must have at most 80 characters.')
+    if any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value):
+        raise ValueError('A topology name must be text without control characters.')
     value = value.strip()
     if len(value) > GROUP_MAX_LEN:
         raise ValueError('A topology name must have at most 80 characters.')

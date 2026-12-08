@@ -511,6 +511,8 @@ ProxySQL correctness fixes: unread routing variables leave affected digests Not 
 - Phase 2: **Restart**, **Stop** and **Start** with review (requiring passwordless `sudo` for the canonical unit), **Validate** (post-restart and on-demand verification), and **Check configuration**.
 - Phase 3: Galera bootstrap and per-node restart in **Cluster** through **Remote management**.
 
+**Shipped (unreleased): Connections area map and list.** Home's **Connections** pane separates **Topologies**, **Server connections** (database connections linked to an SSH connection via Remote management), **Database connections** and **SSH connections** across **Map** and **List** views using saved metadata only, and topologies can include SSH connections alongside database connections.
+
 ## Deferred / non-goals
 
 - **No LLM bundled into the package.** myflames is the deterministic, source-grounded tool an agent *calls*; it does not become the agent.

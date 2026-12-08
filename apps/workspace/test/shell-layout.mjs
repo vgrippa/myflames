@@ -254,6 +254,8 @@ try {
           }
         }
         if (place==='home') {
+          // Connections opens on its Map; the row menu this checks lives in the List.
+          await page.locator('.connections-view-switch button[data-value="list"]').click();
           await connectionAction(page, 'Footer layout connection', 'Edit');
           await page.waitForSelector('.connection-panel');
           if (viewport > 1000) {

@@ -10435,6 +10435,28 @@ explicitly saved topologies. Modules: `myflames/topology_group.py`
 `docs/schemas/topology-change-1.0.json` (plus `action-progress-1.0` via
 `reviewed_writes.Progress`).
 
+**SSH members (`POST /api/profiles/groups/save`, `POST /api/profiles/groups/delete`)**:
+
+- A topology holds database members (via each profile's `group` field) and
+  optional SSH members (via each SSH connection record's `group` field); a
+  connection belongs to at most one topology.
+- A topology still needs at least one database connection (`profile_ids` keeps
+  its existing non-empty rule, up to `GROUP_MAX_MEMBERS` = 16). Opening or
+  inspecting a topology reads database members only; SSH members are listed and
+  drawn, never opened or read by topology inspection or rolling changes.
+- `POST /api/profiles/groups/save` accepts an optional `ssh_ids` list of unique
+  string IDs, each an existing SSH connection, at most 16 SSH members (unknown
+  fields are still refused). When `ssh_ids` is present, SSH membership becomes
+  exactly that list (setting `group` on the listed SSH records and clearing it
+  on any SSH records of this topology, or of `previous_name`, not listed). When
+  `ssh_ids` is omitted, existing SSH membership stays, except that a rename
+  (`previous_name`) moves the old name's SSH members to the new name.
+- Profiles and SSH records update in one write transaction (all or nothing).
+  `POST /api/profiles/groups/delete` also clears `group` on that topology's SSH
+  records in the same transaction. Both responses add `ssh_connections` (the
+  full public SSH list after the edit, as `POST /api/ssh/connections/list`
+  returns it), while `groups` stays unchanged.
+
 **Endpoints and refusals** (POST JSON, workspace authentication, in the `ui.py`
 allowlist; none is in `_SERVER_VIEW_PATHS`, and only
 `/api/live/topology/variable/apply` is in `_WRITE_PATHS`):
@@ -11751,6 +11773,213 @@ New modules: `myflames/slowlog.py` (parser, fingerprints, aggregation, `slow-log
 `savedConnections.ts` (not `main.tsx`) owns the one list of saved connections per window. `useSavedConnections(load = true)` (React `useSyncExternalStore`) returns `{items, loaded, error, secretStore}`; `refreshSavedConnections()` reads `profiles/list` (the workspace store on this computer: no server is read, nothing is sent). The latest read wins: an older answer, success or failure, never replaces a newer one, and every caller gets the latest read's answer (write-policy checks keep that rule). An unchanged answer keeps the list's identity and publishes nothing. When it is read: once the workspace session is restored (the shell, `useSavedConnections(false)` plus its first read), after every create, edit, rename, delete, password save or forget in this window (Connections calls the shell's `refresh`, which is `refreshSavedConnections`), when the window comes back (`focus`, `visibilitychange`; at most once a second, only after a first read), and when a Compare tab opens or Refresh choices is pressed. A component shown on its own reads it once on mount. Every list reads it: the connection picker, Home's Connections, Compare's Source and Target (`ServerCompare.tsx`), Schema versions' Compare sides, Maintenance's clone donor, Cluster's member switch and the Audit log's connection names (the last four through the shell's props). A chosen side keeps its choice while it exists (choices are ids); a chosen saved connection that was deleted stays chosen and says so: "<name> (deleted)" (`deletedConnectionLabel`, from the names this window has seen, "A deleted saved connection" otherwise), the setup says "Target: the saved connection “<name>” was deleted. Choose another target." and Compare stays off; Schema versions' side reads "<name> (deleted)" or "<connection> · no saved password"; Maintenance's clone donor "Fill from saved connection" names "<name> (deleted)" and says the copied fields stay. The connection in use deleted in another window or with the CLI is kept on the next read as an unsaved connection and the picker shows "<name> (not saved)" with the note "The saved connection “<name>” was deleted. Its settings are kept as an unsaved connection." (a deletion on Home still clears it). Whole-topology edits (`POST /api/profiles/groups/save` with `{name, profile_ids, previous_name}` capped at 16 members, and `POST /api/profiles/groups/delete` with `{name}`) return the updated `groups` and secret-free `profiles` lists and take effect at once on the next login through the store-backed consent check (`replication.profile_opener` and `GroupScope.opener().check`). Tests: `apps/workspace/test/saved-connections.mjs` (`npm run test:saved-connections`), `profiles.mjs --unit`, `test/test_connection_groups.py`.
 
 Database diagram (`SchemaDiagram.tsx`, `schema-diagram.css`): choosing a database never reads it (a diagram read can be large, a keyboard walk through a closed select fires one change per arrow press, and a shown diagram is never replaced without asking); opening the place still reads nothing and Server's Refresh all still reads the chosen database once. Empty state: a live database chosen shows "See how the tables of <db> connect", one sentence naming what is read and through which connection ("Nothing on the server changes."), primary **Load <db>** (`.diagram-load`, an `ActionButton`) and secondary **Import a schema**; its progress (`Reading <db>…`, seconds after 1 s, Stop once slow) and error with **Try again** show once under the button (`.diagram-load-status`, `ActionStatus keepLine`), and the status line under the toolbar takes them over only once a diagram is shown; a load started there moves focus to the canvas. A connection but no database shows "Choose a database"; no connection leaves **Import a schema** as the only, primary action. The toolbar's one Refresh (`data-action="refresh"`) reads **Load** or **Loading…** until the diagram on screen is the chosen database read from the connection in use, then **Refresh** or **Refreshing…**. Another database chosen while a diagram is shown (and only after the user chose it) shows `<db> is chosen. The diagram shows <shown>.` with **Load <db>** (`.diagram-choice`), and the "Replace this diagram?" sheet confirms with **Load <db>**. A diagram from another connection says "This diagram was read from <connection>." with **Load <db>**. **Diagram | Mermaid** shows only with a diagram (Mermaid files import through Import a schema, format Mermaid). **Reload database list** is an icon button (`.diagram-reload-list`) and "Database list updated." shows only after it was pressed. Shared kit: `ViewLayout` takes `refreshLabel` (default "Refresh") and `refreshBusyLabel` (default "Refreshing…"), used as the button's `aria-label` and in the other-connection note, and `otherAction.text` replaces the note's generated sentence. Tests: `schema-diagram.mjs`, `action-feedback-batch-b.mjs` (`diagram-load`, `diagram-rebuild`).
+
+#### Connections area: Map and List
+
+Contract for the Home > Connections pane (`Connections.tsx`,
+`connectionsModel.ts`, `connectionsFilter.ts`, `ConnectionsMap.tsx`,
+`ConnectionsSections.tsx`, `ConnectionsInspector.tsx`, `ServerLinkSheet.tsx`):
+
+- **No session opens**: nothing in the Connections area opens a database or SSH
+  session to draw or list anything. `Connections.tsx` builds `ConnectionsData`
+  from saved metadata only (`profiles`, `ssh/connections/list`,
+  `remote/access/list`, and topologies from `profileGroups` plus SSH `group`).
+- **Object model** (`connectionsModel.ts`; four kinds, never mixed; selection ref
+  `ConnRef` is `{kind: "topology", name}` | `{kind: "server", profile_id}` |
+  `{kind: "database", id}` | `{kind: "ssh", id}`):
+  - **Database connection** (`ConnDatabase`: `{id, name, target, type,
+    read_only, topology}`): a saved connection (`myflames/workspace_store.py`,
+    `Profile` in `apps/workspace/src/api.ts`), unchanged; `target` is
+    `user@host:port` from `connectionTarget()` and `topology` is `""` when in
+    none.
+  - **SSH connection** (`ConnSsh`: `{id, name, target, auth, topology}`): a
+    saved SSH login (`myflames/ssh_connections.py`, `SshConnection` in
+    `apps/workspace/src/filesApi.ts`). Still managed in File transfer as
+    before; the Connections area also lists and edits them. An SSH record whose
+    topology has no database member counts as in no topology. Topology
+    membership does not change an SSH connection's save time, and
+    `ssh_connections.get()` leaves `group` out of the transport record (open
+    file transfers and host reads are not interrupted).
+  - **Server connection** (`ConnServer`: `{profile_id, ssh_connection_id, unit,
+    state}` with `LinkState` `"linked" | "stale" | "missing"`): a database
+    connection whose Remote management links an SSH connection on the same
+    host (`remote/access/*`, `RemoteSettings.tsx`). Not a new stored object: it
+    is that link. At most one per database connection; one SSH connection may
+    serve several database connections (several `mysqld` instances on one host).
+    In `POST /api/remote/access/list`, a link that is both stale and missing
+    reads `"stale"`; deleting an SSH connection clears its links (phase 1), so
+    `"missing"` only appears for older records.
+  - **Topology** (`ConnTopology`: `{name, type, read_only, profile_ids,
+    ssh_ids}`): a named set of members (formerly "group connection"), with
+    `type` the strictest member type and `read_only` true only when every
+    database member is read-only. Database members use the profile's `group`
+    field (a server connection is a member through its database connection); SSH
+    connections can also be members through the SSH record's `group` field. A
+    topology needs at least one database connection (at most 16 database members,
+    `GROUP_MAX_MEMBERS`, and at most 16 SSH members; opening a topology reads
+    database members only, while SSH members are listed and drawn, never read).
+    A connection belongs to at most one topology. In `POST /api/profiles/groups/save`,
+    `ssh_ids: null` is refused (leave the field out to keep SSH members) and
+    duplicate IDs are refused; `ssh_connections` in topology save and delete
+    responses is the array of public SSH connections (as `POST /api/ssh/connections/list`'s
+    `connections`, without `known_hosts_file`). When a topology's last database
+    connection leaves (deleted, moved or reassigned), its SSH members leave in
+    the same transaction.
+- **Four separate areas, pane header and Add buttons**: always separate, never
+  mixed, and always in this order: `"Topologies"`, `"Server connections"`,
+  `"Database connections"`, `"SSH connections"`. The pane header keeps only the
+  `"Map"` / `"List"` switch and the `"…"` menu (no Add buttons in the pane
+  header); each area has its own Add button, and keyboard focus that used to go
+  to the header `"Add connection"` goes to the Database connections area's Add
+  button.
+  - Add buttons: Topologies `"New topology…"` (`GroupEditorSheet.tsx`, keeping
+    database connections and SSH connections in two separate lists with their
+    own headings); Server connections `"Link SSH connection…"`
+    (`ServerLinkSheet.tsx`, titled `"Link SSH connection"`, selecting a
+    database connection, an SSH connection and an optional systemd `unit`
+    validated with `remoteUnitProblem` from `remoteApi.ts`, reading
+    `remoteAccessGet(profileId)` when the database connection is chosen on open
+    and on change and saving with that revision through `remoteAccessSave` just
+    as `RemoteSettings.tsx` does so concurrent changes conflict instead of
+    overwriting, replacing any existing link on that database connection);
+    Database connections `"Add connection"` (existing form); SSH connections
+    `"Add SSH connection…"` (the existing `SshConnectionSheet` from
+    `SshConnections.tsx`).
+- **Scope and search** (`connectionsFilter.ts`): a filter bar sits under the
+  Connections header in both views with a `"Show"` picker and one search field
+  (`"Search connections"`), replacing the database table's own search field.
+  - Scope model: `ConnScope` is `{ kind: "all" } | { kind: "topology"; name: string } | { kind: "none" }`,
+    with `filterConnections(data, scope, query)`, `scopeOptions(data, view)` and
+    `defaultScope(data, view, stored, activeTopology)`.
+  - Picker options per view: in the **Map**, one option per topology (label is
+    the topology name, detail `"N database · M SSH"`), then `"Not in a topology"`;
+    never `"All connections"`. In the **List**, `"All connections"` first, then
+    the same options.
+  - Scope rules: for topology `T`, topologies = `[T]`, databases = members of
+    `T`, servers = the server connections of those databases, and SSH = SSH
+    members of `T` plus the SSH connections those servers use. For `"Not in a
+    topology"` (`kind: "none"`), there is no topology card, databases are those
+    with no topology, servers are their server connections, and SSH are SSH
+    connections with no topology plus those their servers use. For `"All
+    connections"` (`kind: "all"`), everything is included.
+  - Defaults and storage: the last choice is stored per view in `localStorage`
+    under `myflames.connections.scope.map` and `myflames.connections.scope.list`
+    (JSON of `ConnScope`). Map defaults to the stored scope if it still exists
+    and is not `"all"`, else the active topology, else the first topology by
+    name, else `"Not in a topology"`. List defaults to the stored scope if it
+    still exists, else `"All connections"`. A topology renamed or deleted falls
+    back to the default.
+  - Search rules: case-insensitive substring, trimmed (empty means no filter),
+    matching name and target of database and SSH connections, the topology name,
+    and a server connection's database name, SSH name and unit. Within the
+    scope, a card or row shows when it matches; a server connection also shows
+    when its database or its SSH connection matches; under a topology scope
+    (`kind: "topology"`), the chosen topology card always shows (even when the
+    search does not match its name or members), while under `"All connections"`
+    a topology card shows when its name matches or any of its shown members
+    does. Map lines are drawn only between shown cards. In List view, the
+    Topologies list, Server connections table, Database connections table and
+    SSH connections table all follow the scope and search.
+  - Counts and empty states: every area keeps its heading, its Add button and
+    its count in both views; when the search hides items, the count shows
+    `"N of M"` (such as `"2 of 7"`), where `M` counts the chosen scope before
+    the search (`inScope`) in all four areas and both views, and Map and List
+    count saved database connections the same way (leaving out the unsaved
+    in-use row). On the Map, the whole-map `"No connections yet"` empty state
+    shows only when nothing is saved at all (`savedTotal === 0`); otherwise,
+    every area stays visible with its heading, count, Add button and a filtered
+    empty note (`"No matches."` with a `"Clear search"` button when a search is
+    set, `"Nothing in this topology matches."` under a topology scope with no
+    search, or `"None outside topologies."` under `"Not in a topology"` with no
+    search).
+  - Revealing hidden items (`scopeContaining` in `connectionsFilter.ts`,
+    `reveal` in `ConnectionsHub.tsx` and `Connections.tsx`): selecting an item
+    hidden only by the search keeps the current scope and clears the search
+    with status note `"Search cleared to show <name>."`. A new or saved item
+    outside the current scope (database connection, server connection or SSH
+    connection, or a selected item outside the scope) switches the scope to one
+    that contains it (its topology or `"Not in a topology"` in Map; `"All
+    connections"` in List), clears the search if it would still hide the item,
+    and shows `"Showing <scope> to include <name>."` (plus `" Search cleared."`
+    when the search was cleared).
+- **Map / List switch**: switched by a two-button segmented control `"Map"` /
+  `"List"` in the pane header, remembered in `localStorage` key
+  `myflames.connections.view` (`"map"` default, `"list"`).
+  - **Map view (`ConnectionsMap.tsx`, `connections-map.css`)**: draws the
+    hierarchy in the visual language of `TopologyTiers.tsx` (labeled tier rows,
+    Cluster card anatomy, stems/links between tiers). Tiers top to bottom:
+    Topologies; Server connections; then the base tier split into two separate,
+    separately titled areas side by side: Database connections (left) and SSH
+    connections (right), stacked at narrow widths. Each tier has its own heading
+    and Add button. Relationships always appear in card text (a topology chip
+    on member cards; a server card titled `"<database> · <SSH>"` with target and
+    unit meta lines only; a topology card counting members by kind) and as lines
+    between related cards across tiers.
+  - **Map link drawing rule**: cards, tier headings and Add buttons sit above
+    the line layer (opaque card backgrounds), and each link routes from the
+    bottom center of the upper card to the top center of the lower card so lines
+    never cross over cards, headings or buttons. Draw all links faintly when
+    there are at most 40 links and the map width is at least 600 px; otherwise
+    (more than 40 links, or below 600 px of map width) draw only the selected or
+    hovered card's links. Lines are drawn only between shown cards; the selected
+    or hovered card's related cards and lines are emphasized and the rest
+    dimmed.
+  - **List view (`Connections.tsx`, `ConnectionsSections.tsx`,
+    `connections-sections.css`)**: renders the four areas as stacked sections,
+    each with its heading, count and Add button: the existing Topologies list
+    in `Connections.tsx`, then `"Server connections"` (`ServerConnectionsSection`),
+    then the database connections table (heading renamed from `"Saved
+    connections"` to `"Database connections"`), then `"SSH connections"`
+    (`SshConnectionsSection`).
+- **Inspector and item actions (`ConnectionsInspector.tsx`,
+  `connections-inspector.css`)**: selecting a map card or list row opens the
+  item in the pane's existing `inspector` slot (`ConnectionsInspectorProps` with
+  `InspectorActions` callbacks); a list row opens the inspector on a plain click
+  above 1040 px. It shows a heading with the kind (`"Database connection"`,
+  `"SSH connection"`, `"Server connection"`, `"Topology"`) and name, key facts
+  (target, type and read-only for databases; auth method for SSH; unit and link
+  state for server connections; member counts by kind for topologies), related
+  items as buttons calling `onSelect` (from a database connection to its server
+  connection and topology; from an SSH connection to its server connections and
+  topology; from a server connection to its database and SSH connection; and
+  from a topology to its database connections and SSH connections in two
+  separate lists), and action buttons disabled while `busy`, never showing a
+  secret. A stale link explains `"The database connection's address changed
+  after this link was saved; link it again."`, and a missing link explains
+  `"The SSH connection was deleted."`.
+  - Database actions: `Use` (`onUse`), `Edit…` (`onEditDatabase`), `Link SSH
+    connection…` (`onLinkSsh`), `Topology…` (`onEditTopology` /
+    `onNewTopology`), `Delete…` (`onDeleteDatabase`).
+  - SSH actions: `Edit…` (`onEditSsh`), `Open in File transfer` (`onOpenFiles`,
+    selecting the connection through `myflames.files.selected`), `Topology…`
+    (`onEditTopology` / `onNewTopology`), `Delete…` (`onDeleteSsh` confirmation
+    then `ssh/connections/delete`).
+  - Server actions: `Use` (`onUse`), `Edit database connection…`
+    (`onEditDatabase`), `Edit SSH connection…` (`onEditSsh`), `Remove link…`
+    (`onRemoveLink` confirmation then `remote/access/delete`).
+  - Topology actions: `Open` (`onOpenTopology`), `Edit topology…`
+    (`onEditTopology`), `Delete topology…` (`onDeleteTopology`).
+  - Double click (or Enter on a list row) uses a database or server connection,
+    opens a topology, or edits an SSH connection.
+- **Lazy loading and entry-chunk boundary**: `ConnectionsHub`, `ConnectionsMap`,
+  `ServerConnectionsSection`, `SshConnectionsSection` and `ConnectionsInspector`
+  keep the four-area UI out of the entry chunk; the views and inspector are
+  presentational (no API calls, no global state, no router; props callbacks
+  only) and are loaded lazily (`React.lazy`), with views receiving
+  `ConnViewProps`. The database connection form's lower sections
+  (`ConnectionFormSections.tsx`: `PasswordField`, `SchemaAndTopologyFields`,
+  `ConnectionSafetyAndTls`, `SshSettings` and `RemoteSettings`) also load as
+  their own chunk beside the first render (`Connections.tsx`); while waiting
+  the form shows `"Loading the form…"`, and if loading fails it shows `"The
+  connection form could not be loaded."` with a `"Retry"` button that retries
+  through cache-busted module imports (`?open-retry`). The entry chunk must
+  stay under 474,000 bytes (`apps/workspace/test/bundle-split.mjs`; about 700
+  bytes of headroom on master), so nothing new enters the entry chunk except
+  the view switch and the lazy imports. Styles (`connections-map.css`,
+  `connections-sections.css`, `connections-inspector.css`) are imported from
+  `styles.ts` (one stylesheet per build; components never import CSS). Server
+  and user text renders as React text (never `innerHTML`), and all views
+  support light and dark themes at 1440 px and the 720 px minimum window width.
 
 ### Connection readiness and import
 
@@ -13109,13 +13338,24 @@ Frontend: `FilesPlace.tsx` (the frame, `files-place.css`) composes
 `SshConnections.tsx` (`SshConnectionList`, `SshConnectionSheet`,
 `HostKeySheet`; `ssh-connections.css`) and `FileBrowser.tsx` (`FilePane.tsx`,
 `Transfers.tsx`; `files.css`), all through `filesApi.ts`. The place stays
-mounted after its first visit, so transfers and the folders on screen survive
-a trip to another place. The selected connection id is a per-viewer
-convenience in localStorage (`myflames.files.selected`).
+mounted after its first visit (`visible={mode === "files"}`), so transfers and
+the folders on screen survive a trip to another place, and it re-reads its
+saved SSH connection list and the remembered selection each time it is shown
+(aborting pending loads while hidden). The selected connection id is a
+per-viewer convenience in localStorage (`myflames.files.selected`). File
+transfer never opens an SSH connection by itself: on a first visit with nothing
+remembered, or when the remembered (or open) connection was deleted (including
+from Home > Connections), the list shows and the main pane displays `"Choose an
+SSH connection"` with `"Choose an SSH connection to browse its files."` (or
+`"<name> was deleted. Choose a connection."` when the deleted connection's name
+is known, and `"The SSH connection that was open was deleted. Choose a
+connection."` otherwise). A remembered selection that still exists reopens.
 
-- Connection list: a click, Enter or Space opens a connection; arrow keys,
-  Home and End only move focus (nothing connects). Each row has a menu
-  (right-click, Shift+F10 or the context-menu key, or its ⋯ button): Open,
+- Connection list: a click, Enter, Space or the row menu's Open opens a
+  connection; arrow keys, Home and End only move focus (nothing connects). When
+  nothing is selected, the first row is the keyboard tab stop (`tabIndex={0}`
+  on the selected row, or the first row when none is selected). Each row has a
+  menu (right-click, Shift+F10 or the context-menu key, or its ⋯ button): Open,
   Edit… (F2), Duplicate (the New sheet prefilled as "NAME copy", never the id
   or the saved secret), Test connection (inline result under the row; an
   unknown host key opens the trust prompt and tests again), Copy address
@@ -13162,7 +13402,13 @@ SSLError, URLError).
 
 WorkspaceStore records of kind `ssh_connection` (the `records` table, no
 schema change). API shape: `{id, name, host, port, user, auth:
-agent|key|password, key_path, has_secret, remote_dir, local_dir, updated}`.
+agent|key|password, key_path, has_secret, remote_dir, local_dir, group,
+updated}`. Records carry an optional `group` (topology name, validated by
+`connection_groups.validate_group`, stored as `""` or absent when none):
+`POST /api/ssh/connections/list` returns `group` on every connection (`""` when
+none), `POST /api/ssh/connections/save` does not accept `group` (keeping its
+unchanged field set) and preserves the stored `group` on an edit, and deleting
+an SSH connection removes it from its topology along with the record.
 Validation (`ssh_connections.validate`): name 1 to 80 characters, unique
 ignoring case; host, user and port with `ssh_tunnel.ssh_fields` (a host may
 be a `~/.ssh/config` alias); `key_path` only for `key`, an absolute existing
@@ -13312,9 +13558,19 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
     connection changes or is cleared, and is kept for a unit-only change.
   - After a topology move, a later Collect may reuse the `remote_access` link
     but never the `sudo` flag, `sftp_state_dir` or node facts.
-- **Endpoints and exact outer key allowlists (`myflames/ui.py`)**: all five
+- **Endpoints and exact outer key allowlists (`myflames/ui.py`)**: all six
   endpoints are workspace-authenticated POST JSON routes and none is in
   `_WRITE_PATHS`:
+  - `POST /api/remote/access/list` `{}` (any other field refused) ->
+    `{"links": [{"profile_id", "ssh_connection_id", "unit", "state"}]}`: one
+    entry per saved database connection that has a `remote_access` record with a
+    non-null `ssh_connection_id`, sorted by `profile_id`. `state` is `"linked"`
+    (the record's bound endpoint fingerprint matches the profile's current
+    endpoint and the SSH connection exists), `"stale"` (the endpoint changed
+    since the link was saved), or `"missing"` (the SSH connection no longer
+    exists). Returns no secrets, host keys, sudo results or server reads, using
+    the same authentication, request limits and error shape as the other
+    `/api/remote/access/*` endpoints.
   - `/api/remote/access/get` `{profile_id}` -> `{access, suggestions}`:
     `access` is `null` or `{profile_id, ssh_connection_id, ssh_name, unit, revision, valid}`;
     `suggestions` lists saved SSH connections `{ssh_connection_id, name, reason}`
@@ -13483,7 +13739,7 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
   other host write or `sudo -n --` command), no shell-expanded or
   client-supplied argv, no polling or background probes, no sudo fallback for
   SFTP reads, no automatic host-key trusting, and no SQL, SSH or secret access
-  on `access/get`, `access/save`, `access/delete`, `no_link` or `invalid_link`.
+  on `access/list`, `access/get`, `access/save`, `access/delete`, `no_link` or `invalid_link`.
 
 ### Listings and file operations
 

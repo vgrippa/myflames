@@ -3091,12 +3091,16 @@ def _with_saved_password(payload, workspace):
 def _profile_group_response(path, payload, store):
     """Save or delete a topology as one object; responses never contain a password."""
     if path == "/api/profiles/groups/save":
-        if set(payload) - {"name", "profile_ids", "previous_name"}:
+        if set(payload) - {"name", "profile_ids", "previous_name", "ssh_ids"}:
             raise ValueError("Unexpected topology field.")
         if "name" not in payload or "profile_ids" not in payload:
             raise ValueError("Send name and profile_ids to save a topology.")
+        if "ssh_ids" in payload and not isinstance(payload["ssh_ids"], list):
+            # Absent keeps the SSH members; null is not a way to say so.
+            raise ValueError("Send ssh_ids as a list of saved SSH connection IDs.")
         return store.save_connection_group(
-            payload.get("name"), payload.get("profile_ids"), payload.get("previous_name"))
+            payload.get("name"), payload.get("profile_ids"), payload.get("previous_name"),
+            payload.get("ssh_ids"))
     if path == "/api/profiles/groups/delete":
         if set(payload) - {"name"}:
             raise ValueError("Unexpected topology field.")
@@ -3224,6 +3228,7 @@ def _remote_response(path, payload, workspace):
     from .live import connection_options
     from .workspace_store import ENDPOINT_FIELDS, _remote_key, remote_unit
     fields = {
+        '/api/remote/access/list': set(),
         '/api/remote/access/get': {'profile_id'},
         '/api/remote/access/save': {'profile_id', 'ssh_connection_id', 'unit', 'expect_revision'},
         '/api/remote/access/delete': {'profile_id', 'expect_revision'},
@@ -3231,8 +3236,13 @@ def _remote_response(path, payload, workspace):
         '/api/remote/check': {'profile_id'},
     }
     if set(payload) != fields[path]:
+        if not fields[path]:
+            raise ValueError('The Remote management list takes no fields.')
         raise ValueError('Send exactly these Remote management fields: ' + ', '.join(sorted(fields[path])) + '.')
     store = workspace.store
+    if path == '/api/remote/access/list':
+        # Saved links and their state only: no secret, host key or server read.
+        return {'links': store.remote_access_links()}
     if path == '/api/remote/service':
         connection = payload['connection']
         if not isinstance(connection, dict):

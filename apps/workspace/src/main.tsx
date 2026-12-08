@@ -47,7 +47,6 @@ import { MAC, shortcut } from "./platform";
 import { ViewOnScreenContext } from "./viewOnScreen";
 import { PLACES, Sidebar, SidebarToggle, type Place } from "./Sidebar";
 import {
-  AccountPrivilegesSheet,
   ConnectionPicker,
   ConnectionTypeStrip,
   Connections,
@@ -63,6 +62,7 @@ import {
 } from "./Connections";
 import { groupConnectionLabel } from "./binding";
 import { unavailableMemberConnection } from "./queryConnection";
+const AccountPrivilegesSheet = lazyComponent(() => import("./AccountPrivilegesSheet").then((m) => m.AccountPrivilegesSheet));
 const GroupEditorSheet = lazyComponent(() => import("./GroupEditorSheet").then((m) => m.GroupEditorSheet));
 // The Import dialog opens only from Import… (shell) and Investigations, so its
 // code stays out of the entry chunk. Every opener awaits its preload before
@@ -3565,7 +3565,7 @@ function App() {
           )}
           {ready && mountFiles && (
             <div hidden={mode !== "files"}>
-              <FilesPlace profiles={profiles} />
+              <FilesPlace profiles={profiles} visible={mode === "files"} />
             </div>
           )}
           {ready && mode === "library" && <Library onOpen={openBundle} openPlanCount={plans.length}

@@ -2,9 +2,10 @@
 // that the Query editor and Server use. The UI says "connection"; requests
 // keep the `profiles/*` endpoints and `profile_id`.
 import { villageSQLLabel } from "./serverIdentity";
-import { lazy, Suspense, createContext, useContext, useEffect, useId, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { lazy, Suspense, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, clientMissingCode, profileGroups, type Connection, type ConnectionType, type GroupSaveResult, type Profile, type SecretStore } from "./api";
+import type { ConnectionsHost, ListFilter } from "./ConnectionsHub";
+import type { ConnRef } from "./connectionsModel";
 import { ClientMissingNotice } from "./ClientMissing";
 import { Icon } from "./components";
 import { groupConnectionLabel } from "./binding";
@@ -18,14 +19,43 @@ const GroupEditorSheet = lazy(() => import("./GroupEditorSheet").then(module => 
 const ReadinessFacts = lazyComponent(() => import("./readiness").then((m) => m.ReadinessFacts));
 void ReadinessFacts.preload().catch(() => {});
 import { connectionKey, connectionLabel, hostHasSpace, sshKey, trimPasted, trimPastedEnd } from "./binding";
-import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, InfoPopover, InspectorContext, Popover, closePopovers,
-  SearchField, Segmented, Select, ViewLayout, useFocusScope, type Column } from "./kit";
-import { actionLabel, privilegeResult, usePrivileges } from "./privileges";
+import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, InspectorContext, Popover, closePopovers,
+  Segmented, Select, ViewLayout, useFocusScope, type Column, type InspectorContent } from "./kit";
+import { usePrivileges } from "./privileges";
 import { lazyComponent } from "./lazy";
-import { defaultConnection, relativeTime, SSL_MODES, type SessionConnection } from "./session";
+import { defaultConnection, relativeTime, type SessionConnection } from "./session";
 
+// The Map and List views of the four kinds of connection (and their reads,
+// selection and sheets) load beside the first render, like the readiness strip.
+const loadHub = () => import("./ConnectionsHub");
+const ConnectionsHub = lazy(loadHub);
+void loadHub().catch(() => {});
+const VIEW_KEY = "myflames.connections.view";
 const ImportConnections = lazy(() => import("./ImportConnections").then(module => ({ default: module.ImportConnections })));
-const RemoteSettingsBody = lazyComponent(() => import("./RemoteSettings").then((m) => m.RemoteSettingsBody));
+// The form's fields below the first ones and its SSH and Remote management
+// sections live in their own chunk, loaded beside the first render. The form
+// body mounts once it is here, so every field is present together (no field
+// appears a tick after the form opens).
+type FormSections = typeof import("./ConnectionFormSections");
+let formSections: FormSections | null = null;
+// A failed chunk read is cached for the window, so each retry reads a
+// cache-busted copy of the same module (as the Import and Update dialogs do).
+const retryFormSections: (() => Promise<FormSections>)[] = (() => {
+  try {
+    return [
+      import.meta.glob("./ConnectionFormSections.tsx", { query: "?open-retry" }),
+      import.meta.glob("./ConnectionFormSections.tsx", { query: "?open-retry=2" }),
+      import.meta.glob("./ConnectionFormSections.tsx", { query: "?open-retry=3" }),
+    ].map((variant) => Object.values(variant)[0] as () => Promise<FormSections>);
+  } catch {
+    return []; // a bundler without import.meta.glob (the static render test): retry with the plain import
+  }
+})();
+let formFailures = 0;
+const loadFormSections = (): Promise<FormSections> =>
+  (formFailures === 0 || retryFormSections.length === 0 ? import("./ConnectionFormSections") : retryFormSections[Math.min(formFailures, retryFormSections.length) - 1]())
+    .then((m) => (formSections = m), (error) => { formFailures += 1; throw error; });
+void loadFormSections().catch(() => {});
 
 /** connection/test: the version, the product named in @@version_comment, and the bounded database list. */
 type ConnectionTestResult = {
@@ -42,10 +72,7 @@ type ConnectionTestResult = {
   through_ssh?: string;
 };
 const SYSTEM_DATABASES = ["mysql", "sys", "performance_schema", "information_schema", "villagesql"];
-const TYPE_DATABASE_OPTION = "__type_database__";
-const SHOW_SYSTEM_DATABASES_OPTION = "__show_system_databases__";
-const HIDE_SYSTEM_DATABASES_OPTION = "__hide_system_databases__";
-function isSystemDatabase(name: string, flavor?: string) {
+export function isSystemDatabase(name: string, flavor?: string) {
   const database = name.trim().toLowerCase();
   return SYSTEM_DATABASES.includes(database) && (database !== "villagesql" || flavor === "villagesql");
 }
@@ -194,16 +221,6 @@ export function connectionSafety(active: ActiveConnection, profiles: Profile[] |
   };
 }
 export const TYPE_LABEL: Record<ConnectionType, string> = { production: "Production", development: "Development" };
-/** What each type confirms, for the ⓘ next to Type. */
-function TypeInfo() {
-  return (
-    <InfoPopover label="About connection types">
-      <p>Production asks before every change myflames sends. Development asks only before risky ones: DDL, KILL, SET GLOBAL, and UPDATE or DELETE without a key.</p>
-      <p>Read-only refuses every change, whatever the type. A connection used without saving is Production.</p>
-    </InfoPopover>
-  );
-}
-/** The small dot that names a connection's type (purple for Production, teal for Development). */
 export function TypeDot({ type, readOnly }: { type: ConnectionType; readOnly?: boolean }) {
   const label = readOnly ? `${TYPE_LABEL[type]}, read-only` : TYPE_LABEL[type];
   return <span className={`type-dot is-${readOnly ? "read-only" : type}`} role="img" aria-label={label} title={label} />;
@@ -431,6 +448,13 @@ export function Connections({
 }) {
   // null: the form is closed. "": a new connection. Otherwise the id being edited.
   const [importingConnections, setImportingConnections] = useState(false);
+  const [sectionsLoaded, setSectionsLoaded] = useState(formSections !== null);
+  const [sectionsFailed, setSectionsFailed] = useState(false);
+  const readSections = () => {
+    setSectionsFailed(false);
+    void loadFormSections().then(() => setSectionsLoaded(true), () => setSectionsFailed(true));
+  };
+  useEffect(() => { if (!formSections) readSections(); }, []);
   const [readinessNote, setReadinessNote] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Connection>(blank);
@@ -499,17 +523,27 @@ export function Connections({
   const [deleteErrors, setDeleteErrors] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<string[]>([]);
   const [cursor, setCursor] = useState("");
-  const [search, setSearch] = useState("");
   // The group being edited in the group editor sheet (null: closed).
   const [editingGroup, setEditingGroup] = useState<string | null>(null);
   // Create mode of the same sheet: the saved connections ticked when it opens
   // (null: closed). The unsaved "active" row is never a member.
   const [creatingGroup, setCreatingGroup] = useState<string[] | null>(null);
+  // The SSH connections ticked in create mode, and "Delete topology…" from an inspector.
+  const [creatingSsh, setCreatingSsh] = useState<string[]>([]);
+  const [groupDeleting, setGroupDeleting] = useState(false);
+  // Map or List; the Map is the default. The hub (ConnectionsHub) owns the reads and the selection.
+  const [view, setViewState] = useState<"map" | "list">(() => { try { return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "map"; } catch { return "map"; } });
+  const setView = (v: "map" | "list") => { setViewState(v); try { localStorage.setItem(VIEW_KEY, v); } catch { /* not remembered */ } };
+  const [hubInspector, setHubInspector] = useState<InspectorContent | null>(null);
+  const hubApi = useRef<{ reload(): void; clear(): void; select(ref: ConnRef): void; reveal(ref: ConnRef): void } | null>(null);
+  const registerHub = useCallback((api: typeof hubApi.current) => { hubApi.current = api; }, []);
   const [sheet, setSheet] = useState(() => typeof window !== "undefined" && window.innerWidth < 1040);
   const [phone, setPhone] = useState(() => typeof window !== "undefined" && window.innerWidth <= 650);
   const [inspectorWidth, setInspectorWidth] = useState(340);
   const tableRef = useRef<HTMLDivElement>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
+  // The Database connections area's Add button: in the List it is ours, in the Map the tier's.
+  const focusAdd = () => (addButtonRef.current || document.getElementById("cmap-databases")?.closest("section")?.querySelector<HTMLElement>("button.cmap-add"))?.focus();
   useEffect(() => {
     const media = window.matchMedia("(max-width: 1039px)");
     const change = () => setSheet(media.matches);
@@ -529,6 +563,14 @@ export function Connections({
   // save Production until Development is chosen again (as the server does).
   const [devFor, setDevFor] = useState<{ key: string; label: string } | null>(null);
   const nameField = useRef<HTMLInputElement>(null);
+  // The name field exists once the form's fields have loaded: focus waits for it.
+  const focusName = useRef(false);
+  const focusNameField = () => {
+    if (!focusName.current || !nameField.current) return;
+    focusName.current = false;
+    nameField.current.focus();
+  };
+  useEffect(focusNameField, [sectionsLoaded, editingId]);
   const formRef = useRef<HTMLDivElement>(null);
 
   const profile = editingId ? profiles.find((p) => p.id === editingId) : undefined;
@@ -556,10 +598,6 @@ export function Connections({
   const nameProblem = duplicateProfile
     ? `A saved connection named ${(duplicateProfile.name || "").trim()} already exists.`
     : "";
-  const userSchemas = schemas.filter((s) => !isSystemDatabase(s, schemaFlavor));
-  const systemSchemas = schemas.filter((s) => isSystemDatabase(s, schemaFlavor));
-  const visibleSchemas = showSystemSchemas ? [...userSchemas, ...systemSchemas] : userSchemas;
-  const showSchemaSelect = schemas.length > 0 && !typingSchema && !schemasError;
   const canRemember = !!secretStore?.available;
   const movedFromDevelopment = !!devFor && devFor.key !== endpoint(draft);
   const shownType: ConnectionType = devFor && !movedFromDevelopment ? "development" : "production";
@@ -594,7 +632,7 @@ export function Connections({
     setTypingSchema(false);
     setStatus("");
     setError("");
-    if (!sheet && !options?.skipFocus) window.setTimeout(() => nameField.current?.focus());
+    if (!sheet && !options?.skipFocus) { focusName.current = true; window.setTimeout(focusNameField); }
   }
   function closeForm() {
     formGen.current++;
@@ -602,6 +640,8 @@ export function Connections({
     setEditingId(null);
     setSavePrompt(null);
     setOfferSave(false);
+    // A link saved or removed in the form shows in the Map and the lists.
+    hubApi.current?.reload();
   }
   // New connection… from the picker or the palette.
   useEffect(() => {
@@ -707,6 +747,8 @@ export function Connections({
         remember_password: storeTyped || keepExisting,
       });
       savedPasswordById.current[p.id] = !!p.has_saved_password;
+      // A saved connection outside the scope or search is revealed, not left hidden.
+      hubApi.current?.reveal({ kind: "database", id: p.id });
       // The profile is durable now. Retain its id before another await, so
       // an optional module or list read failure cannot turn a retry into a
       // second create request.
@@ -873,7 +915,7 @@ export function Connections({
         if (next) {
           next.focus();
           next.scrollIntoView({ block: "nearest" });
-        } else addButtonRef.current?.focus();
+        } else focusAdd();
       });
     }
   }
@@ -915,16 +957,28 @@ export function Connections({
     ...(!active.id && active.fields.host ? [{ key: "active", fields: active.fields }] : []),
     ...profiles.filter(p => !deletedIds.includes(p.id)).map(p => ({ key: p.id, fields: connectionFields(p), profile: p })),
   ];
-  const visibleRows = rows.filter(row => [row.fields.name, connectionTarget(row.fields), row.fields.database, row.profile?.group || ""]
-    .some(value => value.toLowerCase().includes(search.toLowerCase())));
+  // Scope and search come from the hub's filter bar; no filter shows every row. The unsaved row
+  // follows the search text and is hidden inside a topology.
+  const rowsFor = (f: ListFilter | null) => f ? rows.filter(row => row.profile ? f.databases.has(row.key)
+    : f.unsaved(row.fields.name, connectionTarget(row.fields))) : rows;
   const selectedRows = rows.filter(row => selected.includes(row.key));
   // Only saved connections can join a group; the unsaved "active" row cannot.
   const selectedSaved = selectedRows.filter(row => row.profile);
   /** Open the group editor in create mode, with these saved connections ticked. */
-  function openNewGroup(members: string[]) {
+  function openNewGroup(members: string[], sshIds: string[] = []) {
     if (deleting || saving) return;
     setEditingGroup(null);
+    setGroupDeleting(false);
+    setCreatingSsh(sshIds);
     setCreatingGroup(members);
+  }
+  async function groupSavedHere(result: GroupSaveResult, previousName: string) {
+    await onGroupSaved?.(result, previousName);
+    hubApi.current?.reload();
+  }
+  async function groupDeletedHere(name: string) {
+    await onGroupDeleted?.(name);
+    hubApi.current?.reload();
   }
   // New group… starts with the saved connection in use ticked, when there is one.
   const activeSavedId = active.id && profiles.some(p => p.id === active.id) ? [active.id] : [];
@@ -1002,7 +1056,13 @@ export function Connections({
       </div>
     </Popover>;
   }
-  const form = (
+  const FS = formSections;
+  const form = !FS ? (sectionsFailed ? (
+    <p role="alert" className="error" data-testid="connection-form-load-failed">
+      The connection form could not be loaded.{" "}
+      <button type="button" className="text-button" onClick={readSections}>Retry</button>
+    </p>
+  ) : <p role="status" className="hint">Loading the form…</p>) : (
         <div
           className="connection-panel"
           ref={formRef}
@@ -1062,188 +1122,23 @@ export function Connections({
                 />
               </label>
             </div>
-            <div className="password-field">
-              <label className="field">
-                Password
-                <input
-                  type="password"
-                  autoComplete="current-password"
-                  value={draft.password || ""}
-                  placeholder={usingSaved ? "Saved password" : ""}
-                  aria-describedby={
-                    savedPassword
-                      ? "saved-password-hint"
-                      : editingId
-                        ? "no-saved-password-hint"
-                        : undefined
-                  }
-                  onChange={(e) => edit("password", e.target.value)}
-                />
-              </label>
-              {editingId && !savedPassword && (
-                <p className="hint" id="no-saved-password-hint">
-                  No password is saved for this connection. Enter it to connect
-                  {canRemember ? "; Save connection asks whether to keep it." : "."}
-                </p>
-              )}
-              {savedPassword && (
-                <div className="saved-password">
-                  <p className="hint" id="saved-password-hint">
-                    {usingSaved
-                      ? `Using the password ${storedIn(profile?.secret_backend, profile?.secret_backend_label)}. Type a password to use a different one for this session.`
-                      : "Using the typed password for this session. Clear the field to use the saved one."}
-                  </p>
-                  <button
-                    className="text-button"
-                    disabled={busy}
-                    aria-busy={forgetting || undefined}
-                    aria-disabled={forgetting || undefined}
-                    onClick={() => { if (editingId && !forgetting) void forget(editingId); }}
-                  >
-                    {forgetting ? "Forgetting…" : "Forget saved password"}
-                  </button>
-                </div>
-              )}
-            </div>
-            <label className="field">
-              Default database
-              {showSchemaSelect ? (
-                <Select
-                  label="Default database"
-                  value={draft.database}
-                  options={[
-                    ["", "None"],
-                    ...(draft.database && !visibleSchemas.includes(draft.database)
-                      ? [[draft.database, draft.database] as [string, string]]
-                      : []),
-                    ...visibleSchemas.map((s): [string, string] => [s, s]),
-                    ...(systemSchemas.length > 0
-                      ? [
-                          (showSystemSchemas
-                            ? [HIDE_SYSTEM_DATABASES_OPTION, "Hide system databases"]
-                            : [SHOW_SYSTEM_DATABASES_OPTION, "Show system databases"]) as [string, string],
-                        ]
-                      : []),
-                    [TYPE_DATABASE_OPTION, "Type a name…"],
-                  ]}
-                  onChange={(v) => {
-                    if (v === SHOW_SYSTEM_DATABASES_OPTION) {
-                      setShowSystemSchemas(true);
-                      return;
-                    }
-                    if (v === HIDE_SYSTEM_DATABASES_OPTION) {
-                      setShowSystemSchemas(false);
-                      return;
-                    }
-                    if (v === TYPE_DATABASE_OPTION) {
-                      setTypingSchema(true);
-                      window.setTimeout(() => schemaInputRef.current?.focus());
-                      return;
-                    }
-                    edit("database", v);
-                  }}
-                />
-              ) : (
-                <input
-                  ref={schemaInputRef}
-                  aria-label="Default database"
-                  list="schema-list"
-                  value={draft.database}
-                  aria-describedby={schemasError ? "connection-schema-hint" : undefined}
-                  onChange={(e) => edit("database", e.target.value)}
-                />
-              )}
-              <datalist id="schema-list">
-                {visibleSchemas.map((s) => (
-                  <option key={s} value={s} />
-                ))}
-              </datalist>
-              {schemasError && (
-                <span className="hint" id="connection-schema-hint">
-                  Could not read the database list ({schemasError}). Type a database name instead.
-                </span>
-              )}
-            </label>
-            <label className="field">
-              Topology
-              <input
-                list="connection-group-list"
-                maxLength={80}
-                value={draft.group || ""}
-                aria-describedby="connection-group-hint"
-                onChange={(e) => edit("group", e.target.value)}
-              />
-              <datalist id="connection-group-list">
-                {existingGroups.map((g) => (
-                  <option key={g} value={g} />
-                ))}
-              </datalist>
-              <span className="hint" id="connection-group-hint">
-                Connections in the same topology may be read together to draw a cluster or replication environment. myflames never reads a saved connection outside the topology of the connection in use.
-              </span>
-            </label>
+            <FS.PasswordField draft={draft} edit={edit} editingId={editingId} usingSaved={usingSaved} savedPassword={savedPassword}
+              canRemember={canRemember} backend={profile?.secret_backend} backendLabel={profile?.secret_backend_label} busy={busy}
+              forgetting={forgetting} forget={(id) => void forget(id)} />
+            <FS.SchemaAndTopologyFields draft={draft} edit={edit} schemas={schemas} schemasError={schemasError} flavor={schemaFlavor}
+              typing={typingSchema} setTyping={setTypingSchema} showSystem={showSystemSchemas} setShowSystem={setShowSystemSchemas}
+              schemaInputRef={schemaInputRef} existingGroups={existingGroups} />
           </div>
-          <div className="connection-safety" role="group" aria-labelledby="connection-type-label">
-            <div className="safety-field">
-              <span className="field-label" id="connection-type-label">
-                Type
-                <TypeInfo />
-              </span>
-              <Segmented<ConnectionType>
-                label="Connection type"
-                className="type-control"
-                value={shownType}
-                onChange={chooseType}
-                options={[
-                  { value: "production", label: "Production", title: "Asks before every change" },
-                  { value: "development", label: "Development", title: "Asks only before risky changes" },
-                ]}
-              />
-            </div>
-            <Checkbox className="read-only-field" checked={draft.read_only === true} onChange={(v) => edit("read_only", v)}>
-              Read-only
-            </Checkbox>
-          </div>
-          {movedFromDevelopment ? (
-            <p className="hint safety-hint is-warning" role="note">
-              Development covers {devFor!.label} only. Other host, port, user or TLS settings are Production until you
-              choose Development again.
-            </p>
-          ) : (
-            !editingId &&
-            shownType === "development" && (
-              <p className="hint safety-hint" role="note">
-                Development applies once saved. Used without saving, a connection is Production.
-              </p>
-            )
-          )}
-          <details>
-            <summary>TLS settings</summary>
-            <div className="connection-fields">
-              <label className="field">
-                TLS mode
-                <Select
-                  value={draft.ssl_mode}
-                  onChange={(v) => edit("ssl_mode", v)}
-                  options={SSL_MODES.map((m): [string, string] => [m, m])}
-                />
-              </label>
-              <label className="field">
-                CA file path
-                <input
-                  value={draft.ssl_ca || ""}
-                  onChange={(e) => edit("ssl_ca", e.target.value)}
-                />
-              </label>
-            </div>
-          </details>
-          <SshSettings draft={draft} edit={edit} formKey={formGen.current} />
-          <RemoteSettings
+          <FS.ConnectionSafetyAndTls draft={draft} edit={edit} editingId={editingId} shownType={shownType} chooseType={chooseType}
+            movedFromDevelopment={movedFromDevelopment} devForLabel={devFor?.label || ""} />
+          <FS.SshSettings draft={draft} edit={edit} formKey={formGen.current} />
+          <FS.RemoteSettings
             profileId={editingId || ""}
             formKey={formGen.current}
             saveRev={profileSaveRev}
             openRequest={remoteOpenSeq}
             onOpenFiles={onOpenFiles}
+            onLinkChanged={() => hubApi.current?.reload()}
           />
           <div className="button-row">
             {/* Busy buttons keep focus (aria-disabled): a spinner, a
@@ -1406,36 +1301,24 @@ export function Connections({
           </p>
         </div>
   );
-  return (
-    <InspectorContext.Provider value={{ open: editingId !== null, setOpen: value => {
-      if (!value) closeForm();
-      else openForm(rows.find(row => row.key === cursor)?.profile, rows.find(row => row.key === cursor)?.fields);
-    }, sheet, width: inspectorWidth, setWidth: setInspectorWidth }}>
-      <ViewLayout id="connections" title="Connections" className="home-pane connections"
-        info={<p>Double click or press Enter to use a connection. Select rows to delete them together. Last used covers this window only.</p>}
-        controls={<span className="connections-header-actions"><button ref={addButtonRef} className="button primary pane-action" disabled={deleting || saving} onClick={() => openForm()}>
-          <Icon name="plus" size={14} /> Add connection
-        </button><button className="button pane-action" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}>
-          <Icon name="plus" size={14} /> New topology…
-        </button><Popover menu label="Connections menu" buttonClassName="icon-button" trigger={<Icon name="more" />}>
-          <div className="connection-menu"><button role="menuitem" onClick={() => { closePopovers(); setImportingConnections(true); }}>
-            Import from MySQL Workbench or DBeaver…
-          </button></div>
-        </Popover></span>}
-        inspector={editingId === null ? null : { key: editingId || "new", title: editingId ? `Edit “${profile?.name || draft.name}”` : "Add connection", body: form }}>
-        {loading && <p role="status">Loading connections…</p>}
-        {loadError && <p role="alert" className="error">{loadError} <button className="text-button" onClick={() => void refresh().catch(e => { setError((e as Error).message); setErrorMissing(""); })}>Retry connections</button></p>}
-        {!loading && !loadError && (
+  const topologiesNodeFor = (f: ListFilter | null) => {
+    const groups = f ? connectionGroups.filter(g => f.topologies.has(g.name)) : connectionGroups;
+    return (
           <section className="group-connections-section" aria-label="Topologies" data-testid="home-group-connections">
-            <h3 className="group-connections-title">Topologies</h3>
-            {connectionGroups.length === 0 ? (
+            <div className="connections-area-head">
+              <h3 className="group-connections-title">Topologies</h3>
+              <span className="connections-count">{f ? f.count(groups.length, f.totalTopologies) : connectionGroups.length}</span>
+              <button type="button" className="button small" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}><Icon name="plus" size={14} /> New topology…</button>
+            </div>
+            {groups.length === 0 ? connectionGroups.length > 0 && f ? (
+              <p className="hint group-connections-empty">{f.emptyNote}</p>
+            ) : (
               <p className="hint group-connections-empty">
                 No topologies yet. A topology opens a cluster or replication environment as one connection.{" "}
-                <button type="button" className="text-button" disabled={deleting || saving} onClick={() => openNewGroup(activeSavedId)}>New topology…</button>
               </p>
             ) : (
               <ul className="group-connections-list">
-                {connectionGroups.map((g) => {
+                {groups.map((g) => {
                   const isActive = activeGroup?.name === g.name;
                   const memberList = g.profile_ids
                     .map((id) => {
@@ -1444,7 +1327,7 @@ export function Connections({
                     })
                     .join(", ");
                   return (
-                    <li key={g.name} className={`group-connection-row${isActive ? " is-active" : ""}`} data-group={g.name}>
+                    <li key={g.name} className={`group-connection-row${isActive ? " is-active" : ""}`} data-group={g.name} {...f?.rowProps(g.name)}>
                       <span className="group-connection-open">
                         <span className="group-connection-name">{g.name}</span>
                         <span className="group-connection-count">· {g.count} {g.count === 1 ? "server" : "servers"}</span>
@@ -1466,15 +1349,27 @@ export function Connections({
               </ul>
             )}
           </section>
-        )}
+    );
+  };
+  const databasesNodeFor = (f: ListFilter | null) => {
+    const visibleRows = rowsFor(f);
+    // Count saved database connections only: the unsaved "in use" row is not one.
+    const savedShown = visibleRows.filter(row => row.profile).length, savedTotal = profiles.filter(p => !deletedIds.includes(p.id)).length;
+    return (
+  <>
         <div className="connections-table-toolbar">
-          {!loading && !loadError && <h3 className="group-connections-title saved-connections-title">Saved connections</h3>}
-          {(rows.length >= 6 || !!search) && <SearchField label="Search connections" value={search} onChange={setSearch} />}
+          {!loading && !loadError && <h3 className="group-connections-title saved-connections-title">Database connections</h3>}
+          <span className="connections-count">{f ? f.count(savedShown, f.totalDatabases, "connection") : `${savedTotal} ${savedTotal === 1 ? "connection" : "connections"}`}</span>
           {editingId === null && selectedSaved.length > 0 && <button className="button" disabled={deleting || saving} onClick={() => openNewGroup(selectedSaved.map(row => row.key))}>Topology ({selectedSaved.length})…</button>}
           {editingId === null && !!selectedRows.length && <button className="button" disabled={deleting || saving} onClick={() => askDelete(selectedRows)}>Delete ({selectedRows.length})</button>}
-          <span className="connections-count">{rows.length} {rows.length === 1 ? "connection" : "connections"}</span>
+          <button ref={addButtonRef} type="button" className="button small primary" disabled={deleting || saving} onClick={() => openForm()}><Icon name="plus" size={14} /> Add connection</button>
         </div>
-        <div ref={tableRef} id="connections-table" tabIndex={-1} aria-label="Connections table" data-compact={phone || editingId !== null || undefined} onKeyDown={e => {
+        <div ref={tableRef} id="connections-table" tabIndex={-1} aria-label="Connections table" data-compact={phone || editingId !== null || !!hubInspector || undefined} onClick={e => {
+          // A plain click on a saved connection's row shows it in the inspector (side panel only, never
+          // the narrow sheet); Shift and Cmd/Ctrl select several rows, and keys keep their meaning (Enter uses).
+          const el = e.target as HTMLElement, row = el.closest<HTMLElement>("tbody [data-row-key]");
+          if (row && !sheet && !e.shiftKey && !e.metaKey && !e.ctrlKey && row.dataset.rowKey !== "active" && !el.closest("button, label, input, select, a, [role=menu]")) hubApi.current?.select({ kind: "database", id: row.dataset.rowKey! });
+        }} onKeyDown={e => {
           if ((e.target as HTMLElement).closest('input:not([type="checkbox"]), select, textarea, button, [role=menu], [role=dialog]')) return;
           if (e.key === "Delete" || e.key === "Backspace") {
             e.preventDefault();
@@ -1489,9 +1384,59 @@ export function Connections({
             selection={{ key: cursor, select: key => setCursor(key) }} multiSelection={{ keys: selected, select: setSelected }} onActivate={activate}
             rowClass={row => `connection-row${(row.profile?.id === active.id || row.key === "active") ? " is-active" : ""}`}
             rowAttrs={row => ({ "aria-label": `${row.fields.name || connectionTarget(row.fields)}${row.profile?.group ? `, topology ${row.profile.group}` : ""}${row.profile?.id === active.id || row.key === "active" ? ", in use" : ""}` })}
-            rowAction={rowMenu} compact={sheet || editingId !== null} detailColumns={phone || editingId !== null ? ["type", "endpoint", "schema", "server", "password", "last-used"] : ["schema", "server", "password", "last-used"]}
-            empty={loading ? undefined : <p className="empty-small">{search ? "No connections match your search." : "Add a connection to start working with a server."}</p>} />
+            rowAction={rowMenu} compact={sheet || editingId !== null || !!hubInspector} detailColumns={phone || editingId !== null || !!hubInspector ? ["type", "endpoint", "schema", "server", "password", "last-used"] : ["schema", "server", "password", "last-used"]}
+            empty={loading ? undefined : <p className="empty-small">{f && savedTotal > 0 ? f.emptyNote : "Add a connection to start working with a server."}</p>} />
         </div>
+  </>
+    );
+  };
+  const hubProfiles = useMemo(() => profiles.filter(p => !deletedIds.includes(p.id)), [profiles, deletedIds]);
+  const host: ConnectionsHost = {
+    profiles: hubProfiles,
+    activeProfileId: active.id || null,
+    activeTopology: activeGroup?.name || null,
+    busy: deleting || saving,
+    view,
+    topologiesList: topologiesNodeFor,
+    databasesList: databasesNodeFor,
+    use: id => { const row = rows.find(r => r.key === id); if (row) activate(row); },
+    editDatabase: id => { const p = profiles.find(item => item.id === id); if (p) openForm(p); },
+    deleteDatabase: id => { const row = rows.find(r => r.key === id); if (row) askDelete([row]); },
+    addDatabase: () => openForm(),
+    openTopology: name => onOpenGroup?.(name),
+    editTopology: name => { setGroupDeleting(false); setEditingGroup(name); },
+    deleteTopology: name => { setGroupDeleting(true); setEditingGroup(name); },
+    newTopology: (ids, sshIds) => openNewGroup(ids.length || sshIds.length ? ids : activeSavedId, sshIds),
+    openFiles: () => onOpenFiles?.(),
+    setInspector: setHubInspector,
+    chosen: () => { if (editingId !== null && !saving) closeForm(); },
+    register: registerHub,
+  };
+  return (
+    <InspectorContext.Provider value={{ open: editingId !== null || !!hubInspector, setOpen: value => {
+      if (!value) { if (editingId !== null) closeForm(); else hubApi.current?.clear(); }
+      else if (hubApi.current) { if (profiles.some(p => p.id === cursor)) hubApi.current.select({ kind: "database", id: cursor }); }
+      else openForm(rows.find(row => row.key === cursor)?.profile, rows.find(row => row.key === cursor)?.fields);
+    }, sheet, width: inspectorWidth, setWidth: setInspectorWidth }}>
+      <ViewLayout id="connections" title="Connections" className="home-pane connections"
+        // The edit form is a full view with Back; a selected item is a side panel beside the Map or the lists.
+        detailBackLabel={editingId === null ? "" : undefined}
+        info={<p>Double click or press Enter to use a connection. Select rows to delete them together. Last used covers this window only.</p>}
+        controls={<span className="connections-header-actions"><Segmented<"map" | "list"> label="Connections view" className="connections-view-switch" value={view} onChange={setView}
+          options={[{ value: "map", label: "Map", title: "The hierarchy of topologies, server, database and SSH connections" }, { value: "list", label: "List", title: "Four lists: topologies, server, database and SSH connections" }]} /><Popover menu label="Connections menu" buttonClassName="icon-button" trigger={<Icon name="more" />}>
+          <div className="connection-menu"><button role="menuitem" onClick={() => { closePopovers(); setImportingConnections(true); }}>
+            Import from MySQL Workbench or DBeaver…
+          </button></div>
+        </Popover></span>}
+        inspector={editingId === null ? hubInspector : { key: editingId || "new", title: editingId ? `Edit “${profile?.name || draft.name}”` : "Add connection", body: form }}>
+        {loading && <p role="status">Loading connections…</p>}
+        {loadError && <p role="alert" className="error">{loadError} <button className="text-button" onClick={() => void refresh().catch(e => { setError((e as Error).message); setErrorMissing(""); })}>Retry connections</button></p>}
+        {!loading && !loadError ? (
+          // Until the chunk lands only a status line shows: swapping a list for the hub's list would detach its nodes.
+          <Suspense fallback={<p role="status">Loading connections…</p>}>
+            <ConnectionsHub host={host} />
+          </Suspense>
+        ) : databasesNodeFor(null)}
         {Object.entries(deleteErrors).map(([id, message]) => <p key={id} role="alert" className="error connection-delete-error">
           {profiles.find(p => p.id === id)?.name || id}: {message}
         </p>)}
@@ -1508,10 +1453,11 @@ export function Connections({
         <Suspense fallback={<p role="status">Loading the topology editor…</p>}>
           <GroupEditorSheet
             group={editingGroup}
+            startDeleting={groupDeleting}
             profiles={profiles.filter(p => !deletedIds.includes(p.id))}
-            onSaved={async (result, previousName) => { await onGroupSaved?.(result, previousName); }}
-            onDeleted={async (name) => { await onGroupDeleted?.(name); }}
-            onClose={() => setEditingGroup(null)}
+            onSaved={groupSavedHere}
+            onDeleted={groupDeletedHere}
+            onClose={() => { setEditingGroup(null); setGroupDeleting(false); }}
           />
         </Suspense>
       )}
@@ -1520,9 +1466,10 @@ export function Connections({
           <GroupEditorSheet
             group={null}
             initialMembers={creatingGroup}
+            initialSshMembers={creatingSsh}
             profiles={profiles.filter(p => !deletedIds.includes(p.id))}
-            onSaved={async (result, previousName) => { await onGroupSaved?.(result, previousName); }}
-            onDeleted={async (name) => { await onGroupDeleted?.(name); }}
+            onSaved={groupSavedHere}
+            onDeleted={groupDeletedHere}
             onClose={() => setCreatingGroup(null)}
           />
         </Suspense>
@@ -1722,62 +1669,6 @@ export function ConnectionPicker({
   );
 }
 
-/**
- * Account and privileges of the connection in use: the account a new session
- * logs in as, its active roles, its grants and the actions it is denied or
- * that SHOW GRANTS cannot verify. Opened from the connection picker or the
- * command palette; greyed actions keep their own reasons where they appear.
- */
-export function AccountPrivilegesSheet({ name, hasConnection, onClose }: {
-  /** Name of the connection in use, for the lead line. */
-  name: string;
-  hasConnection: boolean;
-  onClose: () => void;
-}) {
-  const privileges = usePrivileges();
-  const report = privileges?.report || null;
-  // read_privileges returns credential-stripped grant lines at the top level.
-  const grantLines = (report as { grants?: string[] } | null)?.grants;
-  const dialog = useRef<HTMLDialogElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
-  const titleId = useId();
-  const leadId = useId();
-  useFocusScope(dialog, { open: true, onClose, initialFocus: () => close.current,
-    // Back to the picker when it is on screen, else where the sheet was opened.
-    returnFocus: () => document.querySelector<HTMLElement>(".window-toolbar .connection-pill") });
-  return createPortal(
-    <dialog ref={dialog} className="confirm-sheet account-sheet" role="dialog" tabIndex={-1}
-      aria-labelledby={titleId} aria-describedby={leadId}
-      onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <div className="dialog-heading"><div><h2 id={titleId}>Account and privileges</h2></div></div>
-      <div className="sheet-body">
-        <p id={leadId} className="sheet-lead">{hasConnection ? name : "No connection in use. Choose one in the connection picker or in Connections on Home."}</p>
-        {hasConnection && (report ? <>
-          <p>Connected as {report.account}</p>
-          <p className="hint">New sessions. An editor tab can have different active roles.</p>
-          <p>Active roles: {(report.current_roles || []).map(r => r.host ? `${r.name}@${r.host}` : r.name).join(", ") || "None"}</p>
-          {(grantLines || report.model) && <details><summary>Grants</summary>
-            <pre className="ops-pre">{grantLines ? grantLines.join("\n") : JSON.stringify(report.model, null, 2)}</pre>
-          </details>}
-          <details><summary>Denied and unverified actions</summary><ul>
-            {Object.entries(report.actions).filter(([, answer]) => answer.state !== "allowed").map(([action, answer]) =>
-              <li key={action}><strong>{actionLabel(action)}</strong>: {privilegeResult(answer, report.account).reason}</li>)}
-          </ul></details>
-        </> : <p className="hint">{privileges?.loading ? "Reading privileges…" : "Unverified. Privileges have not been read for this connection."}</p>)}
-        {hasConnection && privileges?.error && <p role="alert" className="error">{privileges.error}</p>}
-      </div>
-      <div className="dialog-actions sheet-actions">
-        {hasConnection && privileges && <button type="button" className={`button${privileges.loading ? " is-busy" : ""}`} aria-disabled={privileges.loading || undefined}
-          onClick={() => { if (!privileges.loading) void privileges.refresh(true); }}>
-          {privileges.loading ? "Reading privileges…" : "Refresh privileges"}
-        </button>}
-        <button ref={close} type="button" className="button primary" onClick={onClose}>Close</button>
-      </div>
-    </dialog>,
-    document.body,
-  );
-}
-
 // ---- Connect through SSH (myflames/ssh_tunnel.py) ----------------------------
 //
 // A connection can reach its server through an SSH tunnel that the backend
@@ -1805,152 +1696,4 @@ export function sshProblem(c: Partial<Connection>): string {
     return "SSH user: letters, digits, dots, hyphens, underscores or @, not starting with a hyphen or @.";
   if (port && !(Number.isInteger(port) && port >= 1 && port <= 65535)) return "Enter an SSH port from 1 to 65535, or leave it empty.";
   return "";
-}
-/** ssh/hosts (ssh-hosts-1.0): Host aliases of ~/.ssh/config, and whether ssh is installed. */
-type SshHosts = { hosts: string[]; ssh_found: boolean; message: string };
-
-/** Connect through SSH: the SSH host (a pick list of the Host aliases in
- * ~/.ssh/config, or any host name), SSH user and SSH port. Open while the
- * form's connection goes through SSH. */
-function SshSettings({ draft, edit, formKey }: {
-  draft: Connection;
-  edit: <K extends keyof Connection>(key: K, value: Connection[K]) => void;
-  /** Changes when the form opens another connection. */
-  formKey: number;
-}) {
-  const through = trimPasted(draft.ssh_host || "");
-  const [open, setOpen] = useState(!!through);
-  const [hosts, setHosts] = useState<SshHosts | null>(null);
-  const asked = useRef(false);
-  const listId = useId(), problemId = useId(), hintId = useId();
-  const problem = sshProblem(draft);
-  // Another connection in the form: open only when it goes through SSH.
-  useEffect(() => setOpen(!!trimPasted(draft.ssh_host || "")), [formKey]);
-  // The aliases are read once, when the section is first opened.
-  useEffect(() => {
-    if (!open || asked.current) return;
-    asked.current = true;
-    api<SshHosts>("ssh/hosts", {}).then(setHosts, () => setHosts({ hosts: [], ssh_found: true, message: "" }));
-  }, [open]);
-  return (
-    // No class: a plain <details> gets the shared disclosure chevron (kit.css), like TLS settings.
-    <details data-section="ssh" open={open} onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
-      <summary>Connect through SSH{through ? ` · ${through}` : ""}</summary>
-      <div className="connection-fields">
-        <label className="field">
-          SSH host
-          <input
-            list={listId}
-            value={draft.ssh_host || ""}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            placeholder="Host alias or host name"
-            aria-invalid={problem ? true : undefined}
-            aria-describedby={problem ? `${problemId} ${hintId}` : hintId}
-            onChange={(e) => edit("ssh_host", e.target.value)}
-          />
-          <datalist id={listId}>
-            {(hosts?.hosts || []).map((h) => (
-              <option key={h} value={h} />
-            ))}
-          </datalist>
-        </label>
-        {/* Port before user, like the database's Port and User above. */}
-        <div className="field-pair">
-          <label className="field">
-            SSH port
-            <input
-              type="number"
-              min="1"
-              max="65535"
-              value={draft.ssh_port || ""}
-              placeholder="22"
-              onChange={(e) => edit("ssh_port", e.target.value === "" ? 0 : +e.target.value)}
-            />
-          </label>
-          <label className="field">
-            SSH user
-            <input
-              value={draft.ssh_user || ""}
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              placeholder="From ~/.ssh/config"
-              onChange={(e) => edit("ssh_user", e.target.value)}
-            />
-          </label>
-        </div>
-      </div>
-      {problem && <span className="form-error" id={problemId} role="alert">{problem}</span>}
-      <p className="hint" id={hintId}>
-        Uses your SSH keys or agent. Password sign-in to SSH is not supported.
-        {through ? " Host and Port above are the database as the SSH host reaches it, often 127.0.0.1." : ""}
-      </p>
-      {hosts && !hosts.ssh_found && <p className="hint safety-hint is-warning" role="note">{hosts.message}</p>}
-    </details>
-  );
-}
-
-/** Remote management section shell: keeps <details>, <summary> focus handling
- * and the unsaved hint eager; loads RemoteSettingsBody lazily on first open. */
-function RemoteSettings({
-  profileId,
-  formKey,
-  saveRev,
-  openRequest,
-  onOpenFiles,
-}: {
-  profileId: string;
-  formKey: number;
-  saveRev: number;
-  openRequest: number;
-  onOpenFiles?: () => void;
-}) {
-  const [state, setState] = useState(() => ({ formKey, open: openRequest > 0, req: openRequest }));
-  const [summary, setSummary] = useState<{ target: string; text: string }>({ target: "", text: "" });
-  const lastOpenRequest = useRef(0);
-  const openedFor = useRef("");
-  const detailsRef = useRef<HTMLDetailsElement>(null);
-  const summaryRef = useRef<HTMLElement>(null);
-  const isOpen = state.req !== openRequest ? true : state.formKey === formKey ? state.open : false;
-  const currentTarget = profileId ? `${formKey}:${profileId}` : "";
-
-  useEffect(() => {
-    if (openRequest === lastOpenRequest.current) return;
-    lastOpenRequest.current = openRequest;
-    setState({ formKey, open: true, req: openRequest });
-    window.setTimeout(() => {
-      detailsRef.current?.scrollIntoView({ block: "nearest" });
-      summaryRef.current?.focus();
-    });
-  }, [openRequest, formKey]);
-
-  if (isOpen && currentTarget) openedFor.current = currentTarget;
-  const showBody = !!currentTarget && (isOpen || openedFor.current === currentTarget);
-  const summarySuffix = summary.target === currentTarget ? summary.text : "";
-
-  return (
-    <details
-      ref={detailsRef}
-      data-section="remote"
-      open={isOpen}
-      onToggle={(e) => setState({ formKey, open: (e.currentTarget as HTMLDetailsElement).open, req: openRequest })}
-    >
-      <summary ref={summaryRef}>Remote management{summarySuffix}</summary>
-      {!profileId ? (
-        <p className="hint">Save the connection first.</p>
-      ) : showBody ? (
-        <RemoteSettingsBody
-          key={currentTarget}
-          profileId={profileId}
-          formKey={formKey}
-          saveRev={saveRev}
-          open={isOpen}
-          onOpenFiles={onOpenFiles}
-          onSummary={(text) => setSummary((prev) => (prev.target === currentTarget && prev.text === text ? prev : { target: currentTarget, text }))}
-        />
-      ) : null}
-    </details>
-  );
 }

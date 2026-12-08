@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chooseConnection, chooseView, openConnectionPicker, openRefreshMenu } from "./chrome-helpers.mjs";
+import { listView } from "./connection-helpers.mjs";
 import { operationScenarios } from "./action-feedback-operations.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -251,6 +252,7 @@ export async function startWorkspace(name) {
 /** A page whose /api requests are mocked; paths in ctx.hold wait in ctx.held. */
 export async function openPage(browser, url, viewport = { width: 1440, height: 900 }) {
   const page = await browser.newPage();
+  await listView(page);
   const ctx = { page, hold: new Set(), held: [], log: [], mocks: {}, errors: [] };
   page.on("pageerror", (e) => ctx.errors.push(String(e)));
   await page.setRequestInterception(true);

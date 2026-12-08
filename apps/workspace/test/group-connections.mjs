@@ -734,16 +734,16 @@ try {
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("#connection-form-title"));
 
-  // --- Home makes groups first-class: the Saved connections heading sits
+  // --- Home makes groups first-class: the Database connections heading sits
   // between the group cards and the table, and each card opens its group.
   const stacked = await page.evaluate(() => {
     const top = (el) => (el ? el.getBoundingClientRect().top : -1);
     const section = document.querySelector('[data-testid="home-group-connections"]');
-    const heading = [...document.querySelectorAll(".connections h3")].find((e) => e.textContent.trim() === "Saved connections");
+    const heading = [...document.querySelectorAll(".connections h3")].find((e) => e.textContent.trim() === "Database connections");
     return { section: top(section), heading: top(heading), table: top(document.querySelector("#connections-table")) };
   });
   assert.ok(stacked.section >= 0 && stacked.heading > stacked.section && stacked.table > stacked.heading,
-    `the Saved connections heading sits between the group cards and the table: ${JSON.stringify(stacked)}`);
+    `the Database connections heading sits between the group cards and the table: ${JSON.stringify(stacked)}`);
   const mfIcxRow = '[data-testid="home-group-connections"] .group-connection-row[data-group="mf-icx"]';
   assert.equal(await page.$eval(`${mfIcxRow} .group-connection-members`, (e) => e.textContent), "cluster-ic-1, cluster-ic-3, solo-db",
     "the card lists its member names after the count");
@@ -807,9 +807,9 @@ try {
   await page.waitForFunction(() => ![...document.querySelectorAll(".connections-table-toolbar button")]
     .some((b) => /^Topology \(/.test(b.textContent.trim())));
 
-  // --- New topology… from the header: create mode ticks the saved connection in
+  // --- New topology… from the Topologies area: create mode ticks the saved connection in
   // use, refuses a duplicate name before sending, and sends no previous_name.
-  await page.evaluate(() => [...document.querySelectorAll(".connections-header-actions button")]
+  await page.evaluate(() => [...document.querySelectorAll('[data-testid="home-group-connections"] .connections-area-head button')]
     .find((b) => b.textContent.includes("New topology…")).click());
   await page.waitForSelector(sheet, { visible: true });
   assert.equal(await page.$eval(`${sheet} h2`, (e) => e.textContent), "New topology");
@@ -877,7 +877,7 @@ try {
     await page.screenshot({ path: new URL(`home-groups-${width}-${theme}.png`, topoShots).pathname });
   }
   // --- The Saved connections heading leads the toolbar line: an h3 at the
-  // left, the controls in the middle, the count right-aligned, on one line.
+  // left, the count beside it and the Add connection button at the right end, on one line.
   const toolbarLine = () => page.evaluate(() => {
     const bar = document.querySelector(".connections-table-toolbar");
     const heading = bar.querySelector("h3.saved-connections-title");
@@ -887,13 +887,15 @@ try {
     return { tag: heading.tagName, text: heading.textContent.trim(),
       sameLine: Math.abs(mid(heading) - mid(count)) < 2,
       oneLine: rect(bar).height < 48,
-      countRight: Math.abs(rect(count).right - rect(bar).right) < 2 };
+      countBesideHeading: rect(count).left - rect(heading).right < 24,
+      addRight: Math.abs(rect(bar.querySelector("button.primary")).right - rect(bar).right) < 2 };
   });
   const lineCheck = (line, where) => {
-    assert.equal(line.tag, "H3", `${where}: Saved connections stays an h3`);
-    assert.equal(line.text, "Saved connections", `${where}: the heading keeps its text`);
+    assert.equal(line.tag, "H3", `${where}: Database connections stays an h3`);
+    assert.equal(line.text, "Database connections", `${where}: the heading keeps its text`);
     assert.ok(line.sameLine && line.oneLine, `${where}: the heading and the count share one toolbar line`);
-    assert.ok(line.countRight, `${where}: the count stays right-aligned`);
+    assert.ok(line.countBesideHeading, `${where}: the count sits beside the heading`);
+    assert.ok(line.addRight, `${where}: Add connection sits at the right end`);
   };
   lineCheck(await toolbarLine(), "720 px");
   // 720 px with two rows selected: Topology (2)… and Delete (2) join the same line.
@@ -984,8 +986,8 @@ try {
   await page.waitForSelector('[data-testid="home-group-connections"] .group-connections-empty', { visible: true });
   assert.match(await page.$eval('[data-testid="home-group-connections"]', (e) => e.textContent.replace(/\s+/g, " ")),
     /No topologies yet\. A topology opens a cluster or replication environment as one connection\./);
-  assert.equal(await page.$eval('[data-testid="home-group-connections"] .group-connections-empty', (e) =>
-    [...e.querySelectorAll("button")].some((b) => b.textContent.trim() === "New topology…")), true, "the empty state offers New topology…");
+  assert.equal(await page.$eval('[data-testid="home-group-connections"]', (e) =>
+    [...e.querySelectorAll(".connections-area-head button")].some((b) => b.textContent.trim() === "New topology…")), true, "the empty state offers New topology…");
   for (const id of ["p-ic-1", "p-ic-2", "p-ic-3", "p-solo"]) {
     await page.waitForSelector(`.connection-row[data-row-key="${id}"]`, { visible: true });
   }
