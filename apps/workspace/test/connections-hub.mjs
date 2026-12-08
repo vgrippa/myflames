@@ -28,6 +28,10 @@ let profileIds = [];
 let linksFail = false;
 const extra = {
   "/api/ssh/connections/list": () => ({ status: 200, body: { connections: ssh, known_hosts_file: "" } }),
+  "/api/ssh/connections/save": (body) => {
+    const c = { ...body.connection, id: "ssh-new", has_secret: false, updated: "2026-12-08T00:00:00Z", group: "" };
+    ssh.push(c); return { status: 200, body: { connection: c } };
+  },
   "/api/ssh/connections/delete": (body) => { calls.delete.push(body); return { status: 200, body: { deleted: true } }; },
   "/api/remote/access/list": () => { calls.links++; return linksFail ? { status: 500, body: { error: "Synthetic read failure" } } : { status: 200, body: { links: profileIds[0] ? [{ profile_id: profileIds[0], ssh_connection_id: "ssh-1", unit: "mysqld", state: "linked" }] : [] } }; },
   "/api/profiles/groups/save": (body) => { calls.groupSave.push(body); return { status: 200, body: { group: body.name, name: body.name, profile_ids: body.profile_ids, updated: [], groups: [], profiles: [] } }; },
@@ -74,6 +78,9 @@ try {
   await page.waitForFunction(() => document.querySelectorAll(".connections .cmap [data-ckey^='ssh:']").length === 1 && !document.querySelector(".connections .cmap [data-ckey^='database:']"));
   assert.deepEqual(await kinds("topology"), ["Prod"], "a topology with a shown member stays");
   assert.equal((await kinds("server")).length, 1, "a server connection shows when its SSH connection matches");
+  // N1: the server card shows through its SSH side only and still names both sides.
+  assert.equal(await page.$eval(".connections .cmap [data-ckey^='server:']", (e) => e.textContent.includes("Conn 1 · Bastion")), true, "both real names on the card");
+  assert.equal(await page.$eval(".connections .cmap [data-ckey^='server:']", (e) => /deleted/i.test(e.textContent)), false);
   await page.click('.connections-filter input[type="search"]', { count: 3 });
   await page.keyboard.type("zzz-no-match");
   await page.waitForFunction(() => !document.querySelector(".connections .cmap [data-ckey]"));
@@ -85,6 +92,21 @@ try {
   await page.locator(".connections .cmap [data-ckey='ssh:ssh-1']").click();
   await page.waitForSelector('.conn-inspector-actions');
   assert.ok(await page.$(".connections .cmap"), "the Map stays beside the inspector");
+
+  // 4b. N2: adding an SSH connection under a topology scope switches to the scope that holds it.
+  await page.locator(".connections .cmap button ::-p-text(Add SSH connection…)").click();
+  await page.waitForSelector("#ssh-conn-name");
+  await page.type("#ssh-conn-name", "Fresh box");
+  await page.type("#ssh-conn-host", "fresh.example");
+  await page.click(".ssh-save-button");
+  await page.waitForSelector(".connections .cmap [data-ckey='ssh:ssh-new']");
+  assert.match(await page.$eval('[data-testid="connections-scope-note"]', (e) => e.textContent), /^Showing Not in a topology to include Fresh box\./);
+  assert.equal(await page.$eval(".connections-filter select", (e) => e.selectedOptions[0].textContent.startsWith("Not in a topology")), true);
+  assert.equal(await page.$eval(".connections .cmap [data-ckey='ssh:ssh-new']", (e) => e.getAttribute("aria-pressed") === "true" || e.classList.contains("is-selected")), true, "the new card is selected");
+  await pick("Prod");
+  await page.waitForSelector(".connections .cmap [data-ckey='ssh:ssh-1']");
+  await page.locator(".connections .cmap [data-ckey='ssh:ssh-1']").click();
+  await page.waitForSelector('.conn-inspector-actions');
 
   // 5. Deleting an SSH connection asks first and sends nothing until confirmed.
   await page.locator('.conn-inspector-actions button ::-p-text(Delete…)').click();
@@ -120,6 +142,14 @@ try {
   assert.ok(await page.$$eval(".connections h3", (els) => els.some((e) => e.textContent.trim() === "Database connections")));
   assert.equal(await page.$$eval("#connections-table tbody [data-row-key]", (r) => r.filter((e) => e.dataset.rowKey !== "active").length), 4);
   assert.match(await page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent), /^4 connections$/, "saved database connections only");
+  // N1: in the List a server connection shown through one side keeps both names.
+  await page.type('.connections-filter input[type="search"]', "bastion");
+  await page.waitForFunction(() => document.querySelectorAll('[aria-label="Server connections table"] tbody [data-row-key]').length === 1);
+  const serverRow = await page.$eval('[aria-label="Server connections table"] tbody [data-row-key]', (e) => e.textContent);
+  assert.ok(serverRow.includes("Conn 1") && serverRow.includes("Bastion") && !/Deleted/.test(serverRow), "list row names both sides");
+  await page.click('.connections-filter input[type="search"]', { count: 3 });
+  await page.keyboard.press("Backspace");
+  await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]:not([data-row-key=active])").length === 4);
   // The List's scope and search narrow the Topologies list, the database table and the SSH table.
   await pick("Lab");
   await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]").length === 1);

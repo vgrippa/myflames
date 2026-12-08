@@ -147,6 +147,7 @@ export function ServerConnectionsSection({
   onOpen,
   onAdd,
   busy = false,
+  lookup,
 }: ConnViewProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
@@ -156,10 +157,8 @@ export function ServerConnectionsSection({
   const [sort, setSort] = useState<SortState>({ key: "server", dir: "asc" });
 
   const rows = useMemo<ServerRow[]>(() => {
-    const dbById = new Map<string, ConnDatabase>();
-    for (const db of databases) dbById.set(db.id, db);
-    const sshById = new Map<string, ConnSsh>();
-    for (const conn of ssh) sshById.set(conn.id, conn);
+    const dbById = lookup?.databases ?? new Map<string, ConnDatabase>(databases.map((db) => [db.id, db]));
+    const sshById = lookup?.ssh ?? new Map<string, ConnSsh>(ssh.map((conn) => [conn.id, conn]));
 
     return servers.map((server) => {
       const db = dbById.get(server.profile_id);
@@ -186,7 +185,7 @@ export function ServerConnectionsSection({
         isActive: activeProfileId !== null && server.profile_id === activeProfileId,
       };
     });
-  }, [databases, ssh, servers, activeProfileId]);
+  }, [databases, ssh, servers, activeProfileId, lookup]);
 
   const sortedRows = useMemo(() => {
     const sign = sort.dir === "asc" ? 1 : -1;
@@ -456,6 +455,7 @@ export function SshConnectionsSection({
   onOpen,
   onAdd,
   busy = false,
+  lookup,
 }: ConnViewProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
@@ -465,8 +465,7 @@ export function SshConnectionsSection({
   const [sort, setSort] = useState<SortState>({ key: "name", dir: "asc" });
 
   const rows = useMemo<SshRow[]>(() => {
-    const dbById = new Map<string, ConnDatabase>();
-    for (const db of databases) dbById.set(db.id, db);
+    const dbById = lookup?.databases ?? new Map<string, ConnDatabase>(databases.map((db) => [db.id, db]));
 
     const usedByMap = new Map<string, string[]>();
     for (const server of servers) {
@@ -493,7 +492,7 @@ export function SshConnectionsSection({
         usedByText: usedByNames.join(", "),
       };
     });
-  }, [databases, ssh, servers]);
+  }, [databases, ssh, servers, lookup]);
 
   const sortedRows = useMemo(() => {
     const sign = sort.dir === "asc" ? 1 : -1;
