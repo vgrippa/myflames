@@ -61,6 +61,7 @@ import "./files.css";
 import "./ssh-connections.css";
 import "./connections-map.css";
 import "./connections-sections.css";
+import "./connections-inspector.css";
 import "./files-place.css";
 import "./topology-place.css";
 import "./style.css";
