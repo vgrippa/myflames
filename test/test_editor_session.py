@@ -86,6 +86,7 @@ def packet_client(source):
         self.route_uuid = route.get("server_uuid", "11111111-2222-3333-4444-555555555555")
         self.route_connection_id = route.get("connection_id", self.conn_id)
         self.route_sql_mode = route.get("sql_mode", self.sql_mode)
+        self.route_client_charset = route.get("client_charset", self.client_charset)
         statement = re.sub(r"/\*myflames:editor:[0-9a-f]{32}\*/ ", "", wire)
         if statement.startswith("SET @myflames_target = "):
             guard, separator, statement = statement.partition("; ")
@@ -99,7 +100,7 @@ def packet_client(source):
             mismatch = mismatch or bool(expected_mode and int(expected_mode.group(1)) != int(no_backslash))
             # The UTF-8 client character set check of a non-ASCII packet.
             mismatch = mismatch or ("@@SESSION.character_set_client" in guard and
-                                    self.client_charset not in ("utf8mb4", "utf8mb3", "utf8"))
+                                    self.route_client_charset not in ("utf8mb4", "utf8mb3", "utf8"))
             if mismatch:
                 self.error(line, 1242, "21000", "Subquery returns more than 1 row")
                 return
@@ -1065,9 +1066,10 @@ def replay_session(name, chunk_seed=7, crlf=False, chunk_sizes=None):
     session._write("DELIMITER %s\n" % session.delimiter)
     steps = []
     for item in data["steps"]:
-        # A user statement with a row limit in these captures is one plain SELECT.
+        # Replay historical client stdout/stderr captures with their original unguarded framing.
         steps.append(session._send(item["kind"], item["send"], limit=item["limit"], results=item["results"],
-                                   kill_ok=item["kind"] == "user" and item["limit"] is not None))
+                                   kill_ok=item["kind"] == "user" and item["limit"] is not None,
+                                   charset_guard=False))
     rng = random.Random(chunk_seed)
 
     def chunks(text):

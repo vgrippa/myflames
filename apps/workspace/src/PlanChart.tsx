@@ -8,7 +8,7 @@
 // untouched unless focus is inside a chart that binds it.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { api, safePreview, type Plan } from "./api";
+import { api, createPreview, safePreview, type Plan } from "./api";
 import { availableViews, mount, type ChartHandle } from "./charts";
 import type { MetricName } from "./charts/core/types";
 import { bindFrameAppearance, themeFrame } from "./charts/core/appearance";
@@ -433,7 +433,7 @@ function FrameChart({
   toolbar,
 }: PlanChartProps) {
   const frame = useRef<HTMLIFrameElement>(null);
-  const [html, setHtml] = useState("");
+  const [previewUrl, setPreviewUrl] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const selectedRef = useRef(selectedId);
@@ -457,8 +457,11 @@ function FrameChart({
       },
       controller.signal,
     )
-      .then((r) => {
-        if (!controller.signal.aborted) setHtml(safePreview(withFrameCopySanitizer(themeFrame(r.html))));
+      .then(async (r) => {
+        if (controller.signal.aborted) return;
+        const doc = safePreview(withFrameCopySanitizer(themeFrame(r.html)));
+        const url = await createPreview(doc, variant === "inspect" ? "interactive" : "comparison", controller.signal);
+        if (!controller.signal.aborted) setPreviewUrl(url);
       })
       .catch((e) => {
         if (!controller.signal.aborted) setError(e.message);
@@ -467,10 +470,10 @@ function FrameChart({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [plan.raw, plan.id, view, metric, focusId, collapsedKey]);
+  }, [plan.raw, plan.id, view, variant, metric, focusId, collapsedKey]);
   useEffect(() => {
     if (frame.current) return bindFrameAppearance(frame.current);
-  }, [html, loading]);
+  }, [previewUrl, loading]);
   const post = () =>
     frame.current?.contentWindow?.postMessage(
       { type: "myflames-select", node_id: selectedRef.current },
@@ -512,7 +515,7 @@ function FrameChart({
           ? "allow-scripts allow-downloads allow-modals"
           : "allow-scripts"
       }
-      srcDoc={html}
+      src={previewUrl}
       onLoad={post}
     />
     </>

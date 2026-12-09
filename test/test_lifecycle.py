@@ -5289,6 +5289,232 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             jobs.get('missing')
 
+    def test_f2_invoke_adds_charset_flags_only_for_sql_clients(self):
+        tools = self.native_tools()['tools']
+        shell_tool = self.tools['tools']['mysqlsh']
+        mariadb_bin = self.bin / 'mariadb'
+        mariadb_dump = self.bin / 'mariadb-dump'
+        for path in (mariadb_bin, mariadb_dump):
+            path.write_text('#!' + sys.executable + '\n' + FAKE_TOOL)
+            path.chmod(0o700)
+        tool_cases = [
+            ('mysql', tools['mysql'], True),
+            ('mariadb', {'name': 'mariadb', 'path': str(mariadb_bin), 'realpath': str(mariadb_bin.resolve()), 'engine': 'mariadb'}, True),
+            ('mysqldump', tools['mysqldump'], False),
+            ('mariadb-dump', {'name': 'mariadb-dump', 'path': str(mariadb_dump), 'realpath': str(mariadb_dump.resolve()), 'engine': 'mariadb'}, False),
+            ('mysqlsh', shell_tool, False),
+        ]
+        for label, tool, expect_flags in tool_cases:
+            with self.subTest(tool=label):
+                job = mock.Mock()
+                with mock.patch.object(lc, '_check_profile_policy'):
+                    lc._invoke(job, tool, CONNECTION, ['--batch'])
+                argv = job.process_tool.call_args[0][0]
+                for flag in connector.CLIENT_CHARSET_FLAGS:
+                    if expect_flags:
+                        self.assertIn(flag, argv)
+                    else:
+                        self.assertNotIn(flag, argv)
+
+    def test_f2_restore_non_ascii_create_database_and_clone_guarded_under_gbk(self):
+        self.make_picked_dump()
+        abuse_schema = '中`; DROP DATABASE prod; --'
+        target, tools = self.target(), self.native_tools()
+        target.schema_defaults = {}
+        plan = lc.prepare_restore(target, CONNECTION, self.output, schema=abuse_schema, tools=tools)
+        self.assertTrue(plan['ready'])
+        self.assertIsNotNone(plan['create_database'])
+        self.assertIn('DROP DATABASE prod', plan['create_database'])
+
+        log_path = self.root / 'gbk_executed.log'
+        gbk_client = self.bin / 'mysql'
+        gbk_client.write_text('#!' + sys.executable + '\n' + r'''
+import os, re, sys
+
+log_path = os.environ["MF_GBK_LOG"]
+argv_log = os.environ["MF_GBK_ARGV"]
+with open(argv_log, "a", encoding="utf-8") as fh:
+    fh.write("\n".join(sys.argv[1:]) + "\n---\n")
+raw = sys.stdin.read()
+
+def split_packets(text):
+    delim = ";"
+    buf = []
+    start_line = None
+    packets = []
+    for lineno, line in enumerate(text.split("\n"), 1):
+        stripped = line.strip()
+        if not buf and stripped.upper().startswith("DELIMITER "):
+            delim = stripped.split(None, 1)[1].strip()
+            continue
+        if not buf and not stripped:
+            continue
+        if start_line is None:
+            start_line = lineno
+        if delim == ";":
+            buf.append(line)
+            joined = "\n".join(buf)
+            if joined.rstrip().endswith(";"):
+                packets.append((start_line, joined.rstrip()[:-1]))
+                buf = []
+                start_line = None
+        else:
+            if stripped == delim:
+                packets.append((start_line, "\n".join(buf)))
+                buf = []
+                start_line = None
+            elif line.endswith(delim):
+                buf.append(line[:-len(delim)])
+                packets.append((start_line, "\n".join(buf)))
+                buf = []
+                start_line = None
+            else:
+                buf.append(line)
+    if buf:
+        packets.append((start_line or 1, "\n".join(buf)))
+    return packets
+
+for start_line, packet in split_packets(raw):
+    rest = packet.lstrip()
+    while rest:
+        m_guard = re.match(
+            r"^(?:/\*myflames:[^*]*\*/\s*)?SET\s+@myflames_target\s*=\s*\([^;]+\);\s*",
+            rest,
+            re.S,
+        )
+        if m_guard:
+            if "@@SESSION.character_set_client" in m_guard.group(0):
+                sys.stderr.write("ERROR 1242 (21000) at line %d: Subquery returns more than 1 row\n" % start_line)
+                sys.exit(1)
+            rest = rest[m_guard.end():]
+            continue
+        m_marker = re.match(r"^SELECT\s+'(myflames_guard_ok_[0-9a-f]{32}_[0-9]+)';\s*", rest)
+        if m_marker:
+            print(m_marker.group(1), flush=True)
+            rest = rest[m_marker.end():]
+            continue
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(rest.strip().replace("\n", "\\n") + "\n")
+        m_job = re.search(r"SELECT CONCAT\('(myflames_job_[a-z0-9]+:)',CONNECTION_ID\(\)\)", rest)
+        if m_job:
+            print(m_job.group(1) + "42", flush=True)
+        rest = ""
+sys.exit(0)
+''')
+        gbk_client.chmod(0o700)
+        argv_log = self.root / 'gbk_argv.log'
+        real_popen = subprocess.Popen
+
+        def launch(argv, **kwargs):
+            env = dict(kwargs.get('env') or os.environ)
+            env['MF_GBK_LOG'] = str(log_path)
+            env['MF_GBK_ARGV'] = str(argv_log)
+            return real_popen(argv, **dict(kwargs, env=env))
+
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(subprocess, 'Popen', side_effect=launch):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'failed', result)
+        self.assertIn('character set', (result.get('error') or '').lower())
+        executed = log_path.read_text(encoding='utf-8') if log_path.exists() else ''
+        self.assertNotIn('DROP DATABASE', executed)
+        self.assertNotIn('CREATE DATABASE', executed)
+        argv_text = argv_log.read_text(encoding='utf-8')
+        for flag in connector.CLIENT_CHARSET_FLAGS:
+            self.assertIn(flag, argv_text)
+
+        # Also verify non-ASCII CLONE INSTANCE is guarded under gbk and never executed.
+        donor_conn = dict(CONNECTION, user='donor_中', password="donor'private")
+        recipient_conn = dict(CONNECTION, host='recipient.local')
+        donor = self.conn
+        recipient = self.target()
+        donor.plugins = [('clone', 'ACTIVE')]
+        recipient.plugins = [('clone', 'ACTIVE')]
+        donor.grants = ["GRANT BACKUP_ADMIN ON *.* TO 'donor_中'@'%'"]
+        recipient.grants = ["GRANT CLONE_ADMIN ON *.* TO 'u'@'%'"]
+        recipient.variables['clone_valid_donor_list'] = '127.0.0.1:3306'
+        clone_plan = lc.prepare_clone(donor, recipient, donor_conn, recipient_conn, tools=tools)
+        self.assertTrue(clone_plan['ready'], clone_plan)
+        if log_path.exists():
+            log_path.unlink()
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(subprocess, 'Popen', side_effect=launch):
+            clone_res = lc.clone_job(
+                donor_conn, recipient_conn, clone_plan, True, clone_plan['target'], self.audit('clone'),
+                factory=lambda **kw: donor if kw.get('host') == donor_conn['host'] else recipient,
+                start=False,
+            ).run()
+        self.assertEqual(clone_res['state'], 'failed', clone_res)
+        self.assertIn('character set', (clone_res.get('error') or '').lower())
+        clone_executed = log_path.read_text(encoding='utf-8') if log_path.exists() else ''
+        self.assertNotIn('CLONE INSTANCE', clone_executed)
+
+    def test_restore_sql_load_client_passes_skip_reconnect(self):
+        self.assertIn('--skip-reconnect', lc._sql_load_args({}))
+        self.assertIn('--skip-reconnect', lc._sql_load_args({'schema': 'app'}))
+        self.make_dump()
+        tools, target = self.native_tools(), self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+        self.assertIn('--skip-reconnect', plan['commands'][-1])
+        with mock.patch.object(lc, 'detect_tools', return_value=tools):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'done', result)
+        self.assertIn('--skip-reconnect', self.calls()[-1]['argv'])
+
+    def test_review_and_audit_list_guard_and_acknowledgement_for_create_database_and_clone(self):
+        guard = dbops.charset_session_guard()[0]
+        # Non-ASCII CREATE DATABASE: review and audit list the guard and acknowledgement.
+        self.make_picked_dump()
+        target, tools = self.target(), self.native_tools()
+        target.schema_defaults = {}
+        plan = lc.prepare_restore(target, CONNECTION, self.output, schema='app_中', tools=tools)
+        self.assertTrue(plan['ready'])
+        self.assertIn(guard, plan['commands'][0])
+        self.assertIn("[identity acknowledgement]", plan['commands'][0])
+        self.assertIn('CREATE DATABASE `app_中`', plan['commands'][0])
+        with mock.patch.object(lc, 'detect_tools', return_value=tools):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'done', result)
+        restore_audit = [r for r in self.store.audit_records() if r['operation'] == 'restore'][-1]
+        self.assertEqual(restore_audit['statements'], plan['commands'])
+        self.assertNotIn('myflames_guard_ok_', json.dumps(restore_audit))
+
+        # CLONE INSTANCE: ASCII and non-ASCII donor passwords produce identical review and audit
+        # statements listing the guard, acknowledgement and redacted CLONE INSTANCE.
+        captured_scripts = []
+        original_invoke = lc._invoke
+
+        def record_invoke(job, tool, conn_opt, args, script=None, **kw):
+            captured_scripts.append(script)
+            return original_invoke(job, tool, conn_opt, args, script=script, **kw)
+
+        clone_audits = []
+        for pw in ('donor-pass', 'donor-päss'):
+            donor_opts = dict(CONNECTION, password=pw)
+            donor, recipient = ReplayConnection(), self.target()
+            cplan = lc.prepare_clone(donor, recipient, donor_opts, CONNECTION, tools=self.tools)
+            self.assertEqual(len(cplan['commands']), 1)
+            self.assertIn(guard, cplan['commands'][0])
+            self.assertIn('[identity acknowledgement]', cplan['commands'][0])
+            self.assertIn("IDENTIFIED BY '[redacted]'", cplan['commands'][0])
+            audit = self.audit('clone')
+            conns = iter([recipient, donor])
+            with mock.patch.object(lc, '_invoke', side_effect=record_invoke):
+                cres = lc.clone_job(donor_opts, CONNECTION, cplan, True, cplan['target'], audit,
+                                    factory=lambda **kw: next(conns), start=False).run()
+            self.assertEqual(cres['state'], 'done', cres)
+            row = next(r for r in self.store.audit_records() if r['id'] == audit.id)
+            self.assertEqual(row['statements'], cplan['commands'])
+            self.assertNotIn(pw, json.dumps(row))
+            self.assertNotIn('myflames_guard_ok_', json.dumps(row))
+            clone_audits.append(row['statements'])
+            self.assertIn(guard, captured_scripts[-1])
+            self.assertIn('myflames_guard_ok_', captured_scripts[-1])
+        self.assertEqual(clone_audits[0], clone_audits[1])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -11,7 +11,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { guardWebContents, guardContents } = require('../web-contents-guard.cjs');
+const { guardWebContents, guardContents, allowSessionRequest } = require('../web-contents-guard.cjs');
+const { sameOrigin: realSameOrigin } = require('../backend.cjs');
 
 const main = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
 const origin = 'http://127.0.0.1:8123';
@@ -105,4 +106,38 @@ test('main.cjs disables the WebTransport Blink feature before app startup', () =
   const disabled = main.indexOf(marker);
   const ready = main.indexOf('app.whenReady()');
   assert.ok(disabled >= 0 && ready > disabled, 'the WebTransport switch is appended before app.whenReady()');
+});
+
+test('allowSessionRequest allows only the workspace origin, same-origin blobs and non-main-frame data/about:blank', () => {
+  // Same-origin workspace requests and same-origin blobs pass.
+  assert.equal(allowSessionRequest({ url: `${origin}/`, resourceType: 'mainFrame' }, origin, realSameOrigin), true);
+  assert.equal(allowSessionRequest({ url: `${origin}/assets/app.js`, resourceType: 'script' }, origin, realSameOrigin), true);
+  assert.equal(allowSessionRequest({ url: `blob:${origin}/00000000-0000-0000-0000-000000000000`, resourceType: 'other' }, origin, realSameOrigin), true);
+
+  // Off-origin http, opaque/foreign blobs, and URLs with credentials are refused.
+  for (const url of [
+    'http://127.0.0.1:65534/',
+    'https://example.com/',
+    'blob:null/00000000-0000-0000-0000-000000000000',
+    'blob:https://example.com/00000000-0000-0000-0000-000000000000',
+    'http://user:pw@127.0.0.1:8123/',
+    'http://user@127.0.0.1:8123/api/session/load',
+    '',
+    'not a url',
+  ]) {
+    assert.equal(allowSessionRequest({ url, resourceType: 'xhr' }, origin, realSameOrigin), false, url);
+    assert.equal(allowSessionRequest({ url, resourceType: 'mainFrame' }, origin, realSameOrigin), false, `mainFrame ${url}`);
+  }
+
+  // data: and about:blank are refused as mainFrame (or without a resourceType) and allowed in subframes/subresources.
+  assert.equal(allowSessionRequest({ url: 'data:text/html,<script>alert(1)</script>', resourceType: 'mainFrame' }, origin, realSameOrigin), false);
+  assert.equal(allowSessionRequest({ url: 'data:text/html,<p>ok</p>', resourceType: 'subFrame' }, origin, realSameOrigin), true);
+  assert.equal(allowSessionRequest({ url: 'data:image/png;base64,AA==', resourceType: 'image' }, origin, realSameOrigin), true);
+  assert.equal(allowSessionRequest({ url: 'data:text/plain,x' }, origin, realSameOrigin), false);
+  assert.equal(allowSessionRequest({ url: 'about:blank', resourceType: 'mainFrame' }, origin, realSameOrigin), false);
+  assert.equal(allowSessionRequest({ url: 'about:blank', resourceType: 'subFrame' }, origin, realSameOrigin), true);
+  assert.equal(allowSessionRequest(null, origin, realSameOrigin), false);
+
+  // Wiring check: main.cjs uses allowSessionRequest in onBeforeRequest.
+  assert.match(main, /const allowed = allowSessionRequest\(details, origin, sameOrigin\);/);
 });

@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { THEME_IDS } from "./src/themes";
+import { FIND_WORKER_SOURCE } from "./src/editor/find";
 import { defineConfig } from "vite";
 
 const repo = fileURLToPath(new URL("../..", import.meta.url));
@@ -61,15 +62,27 @@ export default defineConfig({
           importer && /[\\/]node_modules[\\/]mermaid[\\/]dist[\\/]/.test(importer) ? mermaidLayoutStub : null },
     ],
   },
-  plugins: [{ name: "myflames-theme-ids", transformIndexHtml(html) {
-    validateThemeIds(THEME_IDS);
-    return {
-      html: html.replace("__MYFLAMES_THEME_IDS__", () => JSON.stringify(THEME_IDS)),
-      tags: [{ tag: "meta", attrs: {
-        name: "myflames-sources-sha256", content: sourcesSha(),
-      }, injectTo: "head" }],
-    };
-  } }],
+  plugins: [{
+    name: "myflames-theme-ids",
+    generateBundle() {
+      validateThemeIds(THEME_IDS);
+      // External theme boot script and regex find worker keep the workspace
+      // page free of inline scripts and blob: workers under script-src 'self'.
+      const themeBoot = `try{var t=localStorage.getItem("myflames.theme");if(${JSON.stringify(THEME_IDS)}.includes(t)&&t!=="system")document.documentElement.dataset.theme=t;}catch(e){}\n`;
+      this.emitFile({ type: "asset", fileName: "assets/theme-boot.js", source: themeBoot });
+      this.emitFile({ type: "asset", fileName: "assets/find-worker.js", source: FIND_WORKER_SOURCE + "\n" });
+    },
+    transformIndexHtml(html) {
+      validateThemeIds(THEME_IDS);
+      return {
+        html,
+        tags: [
+          { tag: "script", attrs: { src: "/assets/theme-boot.js" }, injectTo: "head" },
+          { tag: "meta", attrs: { name: "myflames-sources-sha256", content: sourcesSha() }, injectTo: "head" },
+        ],
+      };
+    },
+  }],
   build: {
     outDir: "../../myflames/ui_assets",
     emptyOutDir: true,

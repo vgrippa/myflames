@@ -2298,7 +2298,8 @@ def plan_skip(report, channel):
                            "@@GLOBAL.sql_replica_skip_counter and resolve it manually before any START.")
     plan["identity"]["method"] = plan["method"]
     try:
-        plan["session_guard"] = dbops.target_session_guard(engine, plan["identity"]["server_identity"])
+        plan["session_guard"] = dbops.session_guard_for_statements(
+            dbops.target_session_guard(engine, plan["identity"]["server_identity"]), plan["statements"])
     except ValueError as exc:
         plan["session_guard"] = []
         plan["available"] = False
@@ -2832,7 +2833,8 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
         return _unsent(result, audit, "refused", "identity", problem, expect, verified)
     result["verified"] = verified
     try:
-        session_guard = dbops.target_session_guard(report["engine"], expect.get("server_identity"))
+        session_guard = dbops.session_guard_for_statements(
+            dbops.target_session_guard(report["engine"], expect.get("server_identity")), plan["statements"])
         script, packet_lines = dbops.target_guarded_script(session_guard, _skip_packets(plan))
     except ValueError as exc:
         return _unsent(result, audit, "refused", "identity_unavailable", str(exc), expect, verified)

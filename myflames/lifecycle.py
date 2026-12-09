@@ -818,17 +818,24 @@ class LifecycleConnection(MySQLConnection):
         self.socket = socket
         super(LifecycleConnection, self).__init__(**options)
 
-    def run(self, sql, extra_flags=None, timeout=None, retain_partial_stdout=False):
+    def run(self, sql, extra_flags=None, timeout=None, retain_partial_stdout=False, charset_guard=True):
         with self._invocation_defaults() as defaults_path:
-            return self._run_with_defaults(sql, extra_flags, timeout, defaults_path, retain_partial_stdout)
+            return self._run_with_defaults(sql, extra_flags, timeout, defaults_path, retain_partial_stdout,
+                                           charset_guard=charset_guard)
 
-    def _run_with_defaults(self, sql, extra_flags, timeout, defaults_path, retain_partial_stdout=False):
-        argv = self._build_argv('', extra_flags, defaults_path=defaults_path)[:-2]
+    def _run_with_defaults(self, sql, extra_flags, timeout, defaults_path, retain_partial_stdout=False,
+                           charset_guard=True):
+        from .connector import _charset_guard_run_failed, _wrap_non_ascii_run
+        flags = list(extra_flags or [])
+        wire_sql, guard_meta = _wrap_non_ascii_run(sql, extra_flags=flags) if charset_guard else (sql, None)
+        if guard_meta and '--skip-reconnect' not in flags:
+            flags.append('--skip-reconnect')
+        argv = self._build_argv('', flags, defaults_path=defaults_path)[:-2]
         if self.socket:
             argv += ['--protocol=SOCKET', '--socket=' + self.socket]
         with tempfile.TemporaryDirectory(prefix='myflames-control-') as home:
             try:
-                proc = self._run_client(argv, input=sql.encode('utf-8'),
+                proc = self._run_client(argv, input=wire_sql.encode('utf-8'),
                                     timeout=timeout or self.query_timeout, env=_clean_env(home))
             except subprocess.TimeoutExpired:
                 raise ConnectorError('Lifecycle control query timed out.')
@@ -845,15 +852,25 @@ class LifecycleConnection(MySQLConnection):
                 error = ConnectorError(EXPIRED_PASSWORD_MESSAGE)
                 error.server_error_code = 1862
                 raise error
+            if guard_meta and _charset_guard_run_failed(raw, proc.stdout, guard_meta):
+                error = ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
+                error.server_error_code = 1242
+                raise error
             message = dbops.redact(raw, self.password)
             code = dbops.error_code(raw)
-            error = (PartialReadError(message, _client_text(proc.stdout))
+            out_text = _client_text(proc.stdout)
+            if guard_meta and guard_meta['markers']:
+                out_text = dbops.strip_target_guard_markers(out_text, guard_meta['markers'])
+            error = (PartialReadError(message, out_text)
                      if retain_partial_stdout and _server_read_error(raw)
                      else ConnectorError(message))
             error.server_error_code = code
             raise error
         from .connector import _client_text
-        return _client_text(proc.stdout)
+        out_text = _client_text(proc.stdout)
+        if guard_meta and guard_meta['markers']:
+            out_text = dbops.strip_target_guard_markers(out_text, guard_meta['markers'])
+        return out_text
 
 
 def _verification(check, status, reason, **extra):
@@ -1176,6 +1193,7 @@ class LifecycleJob(object):
         self.connection_id = None
         self.thread = None
         self.marker = 'myflames_job_' + self.id + ':'
+        self._guard_marker = None
         self._run_marker_seen = False
         self._started = False
         self.cancel_error = ''
@@ -1233,6 +1251,8 @@ class LifecycleJob(object):
                     self.partial_state = self.restore_started_state
             if self.cancelled.is_set():
                 self._kill_query()
+            return
+        if stream == 'stdout' and self._guard_marker and raw == self._guard_marker:
             return
         use_echo = stream == 'stderr' and (self._echo_stderr is None or self._echo_stderr)
         if use_echo:
@@ -1632,14 +1652,63 @@ class LifecycleJob(object):
             error = LifecycleError('Tool exited %d: %s' % (proc.returncode, detail))
             error.marker_seen = marker_seen
             error.server_error_code = _tool_error_code(stderr, marker_seen=marker_seen)
+            error.guard_markers = tuple(dbops.target_guard_markers(stdout))
+            guard_match = dbops._target_error_match(stderr)
+            error.error_line = (int(guard_match.group(1)), int(guard_match.group(2))) if guard_match else None
             raise error
         return stdout, stderr
+
+
+def _is_sql_client_tool(tool):
+    """True only for the classic mysql or mariadb SQL client binaries (never
+    mysqldump, mariadb-dump, mysqlsh or other lifecycle utilities)."""
+    name = (tool.get('name') or '').lower()
+    base = os.path.basename(tool.get('path') or '').lower()
+    return name in ('mysql', 'mariadb') or base in ('mysql', 'mysql.exe', 'mariadb', 'mariadb.exe')
+
+
+_GUARD_ACK_DISPLAY = "SELECT '[identity acknowledgement]';"
+
+
+def _charset_guarded_command(statement):
+    """Review and audit text matching _invoke_charset_guarded_sql's packet."""
+    return '%s %s %s' % (dbops.charset_session_guard()[0], _GUARD_ACK_DISPLAY, statement)
+
+
+def _invoke_charset_guarded_sql(job, tool, connection, args, statement, prefix_sql=None):
+    """Send a non-ASCII SQL statement through _invoke behind
+    @@SESSION.character_set_client in one DELIMITER-framed COM_QUERY packet."""
+    guard = dbops.charset_session_guard()[0]
+    delim = dbops.choose_packet_delimiter((guard, statement))
+    marker = 'myflames_guard_ok_%s_0' % uuid.uuid4().hex
+    prefix = prefix_sql or ''
+    guard_line = prefix.count('\n') + 2
+    script = "%sDELIMITER %s\n%s SELECT '%s'; %s\n%s\nDELIMITER ;\n" % (
+        prefix, delim, guard, marker, statement, delim)
+    call_args = list(args)
+    if '--skip-reconnect' not in call_args:
+        call_args.append('--skip-reconnect')
+    prev_marker = getattr(job, '_guard_marker', None)
+    job._guard_marker = marker
+    try:
+        return _invoke(job, tool, connection, call_args, script)
+    except LifecycleError as exc:
+        if (getattr(exc, 'error_line', None) == (1242, guard_line) and
+                marker not in getattr(exc, 'guard_markers', ())):
+            err = LifecycleError(dbops.CHARSET_GUARD_REFUSAL)
+            err.marker_seen = False
+            err.server_error_code = 1242
+            raise err from None
+        raise
+    finally:
+        job._guard_marker = prev_marker
 
 
 def _invoke(job, tool, connection, args, script=None, **kwargs):
     _check_profile_policy(job)
     with _credentials(connection, tool) as (argv, env):
-        from .connector import checked_program, checked_shell_program, bundled_client_dir, _same_dir
+        from .connector import (CLIENT_CHARSET_FLAGS, checked_program, checked_shell_program,
+                                bundled_client_dir, _same_dir)
         bundle = bundled_client_dir()
         if (tool.get('name') == 'mysqlsh' or
                 os.path.basename(tool['path']).lower() in ('mysqlsh', 'mysqlsh.exe')):
@@ -1651,6 +1720,8 @@ def _invoke(job, tool, connection, args, script=None, **kwargs):
         else:
             argv[0] = checked_program(tool['path'], tool.get('realpath'), bundled=bool(
                 bundle and _same_dir(os.path.dirname(os.path.realpath(tool['path'])), bundle)))
+            if _is_sql_client_tool(tool):
+                argv.extend(CLIENT_CHARSET_FLAGS)
         if connection.get('_login_guard') is not None:
             kwargs['login_guard'] = connection['_login_guard']
         if 'echo_stderr' not in kwargs:
@@ -3257,7 +3328,7 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
             else:
                 warnings.append('The dump manifest has no source database character set and collation; '
                                 'database %s will use the server defaults.' % schema)
-            commands.insert(0, create_database)
+            commands.insert(0, create_database if create_database.isascii() else _charset_guarded_command(TAG + create_database))
             checks.append(_verification('target_schema', 'passed',
                                         'Creates database %s first; it does not exist on this server.' % schema))
         else:
@@ -3292,7 +3363,10 @@ def _load_expression(request, dry_run=False):
 
 
 def _sql_load_args(request):
-    args = ['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered'] + list(dbops.WRITE_CLIENT_FLAGS)
+    # Disable automatic reconnect (opt_reconnect defaults to true in mysql
+    # client/mysql.cc:176,1945-1949 and retries at :3429-3435; --batch clears
+    # it at :2299, and --skip-reconnect keeps it explicit on argv).
+    args = ['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered', '--skip-reconnect'] + list(dbops.WRITE_CLIENT_FLAGS)
     if request.get('schema'):
         args.append('--database=' + request['schema'])
     return args
@@ -3349,9 +3423,12 @@ def restore_job(connection, plan, confirmed=False, typed_target=None, audit=None
                     # consumed token, policy checks and audit as the load. Do
                     # not select the new database until creation has succeeded.
                     job.step('Creating the reviewed target database.')
-                    _invoke(job, tool, connection,
-                            ['--local-infile=0', '--batch'] + list(dbops.WRITE_CLIENT_FLAGS),
-                            TAG + fresh['create_database'] + ';\n')
+                    create_sql = TAG + fresh['create_database']
+                    create_args = ['--local-infile=0', '--batch', '--skip-column-names', '--skip-reconnect'] + list(dbops.WRITE_CLIENT_FLAGS)
+                    if create_sql.isascii():
+                        _invoke(job, tool, connection, create_args, create_sql + ';\n')
+                    else:
+                        _invoke_charset_guarded_sql(job, tool, connection, create_args, create_sql)
                     job.partial_state = ('Database %s was created, but nothing was loaded into it: '
                                          'the load client stopped before running any statement.' % request['schema'])
                 job.step('Loading dump.sql with %s.' % tool['name'])
@@ -3648,7 +3725,7 @@ def prepare_clone(donor_conn, recipient_conn, donor_connection, recipient_connec
     tool = _load_tool(tools, 'mysql')
     expect = _clone_expect(donor_connection, recipient_connection, require_ssl, donor_address)
     plan = _plan('clone', recipient['server'], recipient_connection, request, tool, target,
-                 [clone_statement(donor_connection, data_directory, require_ssl, donor_address=donor_address)],
+                 [_charset_guarded_command(clone_statement(donor_connection, data_directory, require_ssl, donor_address=donor_address))],
                  checks, warnings, binding_extra={'donor_identity': donor['server']['identity'], 'expect': expect})
     plan['donor'] = donor['server']
     plan['expect'] = expect
@@ -3746,11 +3823,14 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
         restarted = False
         client_error = None
         try:
-            sql = TAG + "SELECT CONCAT('%s',CONNECTION_ID());\n" % job.marker
-            sql += clone_statement(donor_connection, request.get('data_directory'), request.get('require_ssl', True),
-                                   redact=False, donor_address=donor_address) + ';\n'
+            marker_stmt = TAG + "SELECT CONCAT('%s',CONNECTION_ID());\n" % job.marker
+            clone_sql = clone_statement(donor_connection, request.get('data_directory'), request.get('require_ssl', True),
+                                        redact=False, donor_address=donor_address)
+            clone_args = (['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered', '--skip-reconnect']
+                          + list(dbops.WRITE_CLIENT_FLAGS))
             try:
-                _invoke(job, tool, recipient_connection, ['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered'] + list(dbops.WRITE_CLIENT_FLAGS), sql)
+                _invoke_charset_guarded_sql(job, tool, recipient_connection, clone_args, clone_sql,
+                                            prefix_sql=marker_stmt)
             except Exception as exc:
                 if (not isinstance(exc, LifecycleError) or request.get('data_directory') or
                         job.cancelled.is_set() or not _restart_expected(exc)):

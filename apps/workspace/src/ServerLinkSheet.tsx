@@ -4,6 +4,7 @@
 // remote/access/save using the same fields, revision conflict handling, busy
 // state and validation as RemoteSettings.tsx.
 import { useEffect, useId, useRef, useState } from "react";
+import { SSH_STALE_TEXT, staleReason } from "./connectionsIdentity";
 import type { ConnDatabase, ConnServer, ConnSsh } from "./connectionsModel";
 import { ConfirmSheet, Select } from "./kit";
 import {
@@ -61,7 +62,10 @@ export function ServerLinkSheet({
   const validInitialSsh =
     initialSshId && ssh.some((s) => s.id === initialSshId)
       ? initialSshId
-      : initialExisting && ssh.some((s) => s.id === initialExisting.ssh_connection_id)
+      : initialExisting &&
+          initialExisting.source !== "galera" &&
+          initialExisting.state === "linked" &&
+          ssh.some((s) => s.id === initialExisting.ssh_connection_id)
         ? initialExisting.ssh_connection_id
         : "";
 
@@ -126,7 +130,8 @@ export function ServerLinkSheet({
         setUnit(result.access?.unit || "");
       }
       if (!sshTouched.current) {
-        const nextSsh = result.access?.ssh_connection_id || "";
+        // Never pre-select the old SSH connection when the link is stale (valid === false).
+        const nextSsh = result.access?.valid ? result.access.ssh_connection_id || "" : "";
         setSelectedSshId(
           nextSsh && sshRef.current.some((conn) => conn.id === nextSsh) ? nextSsh : "",
         );
@@ -178,6 +183,10 @@ export function ServerLinkSheet({
           sshId: loadedAccess.ssh_connection_id || "",
           sshName: loadedAccess.ssh_name || "",
           stale: !loadedAccess.valid,
+          staleReason:
+            !loadedAccess.valid && loadedAccess.stale_reason === "ssh_target_changed"
+              ? "ssh_target_changed"
+              : null,
           missing:
             !loadedAccess.ssh_connection_id || !sshById.has(loadedAccess.ssh_connection_id),
         }
@@ -187,6 +196,7 @@ export function ServerLinkSheet({
           sshId: existingLink.ssh_connection_id,
           sshName: "",
           stale: existingLink.state === "stale",
+          staleReason: staleReason(existingLink),
           missing:
             existingLink.state === "missing" || !sshById.has(existingLink.ssh_connection_id),
         }
@@ -265,7 +275,10 @@ export function ServerLinkSheet({
     }
     if (!sshTouched.current) {
       const nextSsh =
-        nextExisting && ssh.some((s) => s.id === nextExisting.ssh_connection_id)
+        nextExisting &&
+        nextExisting.source !== "galera" &&
+        nextExisting.state === "linked" &&
+        ssh.some((s) => s.id === nextExisting.ssh_connection_id)
           ? nextExisting.ssh_connection_id
           : "";
       setSelectedSshId(nextSsh);
@@ -315,7 +328,9 @@ export function ServerLinkSheet({
               {activeLink.missing
                 ? "This database connection has a link to a deleted SSH connection. Saving replaces it."
                 : activeLink.stale
-                  ? `Already linked to ${activeSshLabel} (address changed). Saving replaces this link.`
+                  ? activeLink.staleReason === "ssh_target_changed"
+                    ? SSH_STALE_TEXT
+                    : `Already linked to ${activeSshLabel} (address changed). Saving replaces this link.`
                   : `Already linked to ${activeSshLabel}. Saving replaces this link.`}
             </span>
           )}

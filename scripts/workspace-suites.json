@@ -239,6 +239,13 @@
       "timeout": 180,
       "reason": "Connection form and list on the packaged UI with an isolated server; database traffic mocked; honors MYFLAMES_BROWSER_ARGS."
     },
+    "csp.mjs": {
+      "kind": "suite",
+      "script": "test:csp",
+      "timeout": 180,
+      "safety": "Workspace CSP enforces script-src 'self' (no inline script or eval) and connect-src 'self' while keeping sandboxed Learn previews isolated in an opaque origin with zero violations across Home, Server, Query editor, Plans and Learn.",
+      "reason": "Strict workspace Content-Security-Policy browser check across Home, Server, Query editor, Plans and Learn on the packaged UI and real server."
+    },
     "datatable.mjs": {
       "kind": "suite",
       "script": "test:datatable",
@@ -582,6 +589,13 @@
       "kind": "generator",
       "script": "docs:howtos",
       "reason": "Records the how-to guide GIFs into docs/screenshots (default out path docs/screenshots, line 30); produces documentation media, not a pass/fail check."
+    },
+    "iframe-attributes-unit.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 180,
+      "safety": "No workspace iframe carries allow= or allowfullscreen (JSX, createElement or HTML), keeping fullscreen permission requests owned by the workspace main frame.",
+      "reason": "no npm script; static TypeScript AST check over apps/workspace/src and index.html proving no iframe carries allow= or allowfullscreen."
     },
     "import-csv-live.mjs": {
       "kind": "live",

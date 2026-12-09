@@ -1680,6 +1680,67 @@ class AccountsTest(unittest.TestCase):
                 a._run_stdin(conn, 'new-secret')
             self.assertNotIn('new-secret', str(cm.exception))
 
+    def test_n1_password_plans_hide_non_ascii_bit_and_guard_every_packet(self):
+        clause = dbops.CHARSET_CLIENT_CLAUSE
+        for engine in ('mysql', 'mariadb'):
+            for operation in ('password', 'create'):
+                with self.subTest(engine=engine, operation=operation):
+                    snapshots = {}
+                    for pw in ('Typed-pw1!z', 'Typed-pw1!ä'):
+                        self.conn = FakeConn(engine, exists=(operation == 'password'))
+                        self.store = WorkspaceStore()
+                        plan = self.plan(operation, password=pw)
+                        self.assertEqual(len(plan['session_guard']), 1)
+                        self.assertIn(clause, plan['session_guard'][0])
+                        res = self.apply(plan)
+                        self.assertEqual(res['status'], 'applied', res)
+                        self.assertEqual(res['session_guard'], plan['session_guard'])
+                        records = sorted(
+                            [r for r in self.store.audit_records() if r['id'] in res['audit_ids']],
+                            key=lambda r: res['audit_ids'].index(r['id']),
+                        )
+                        self.assertEqual(len(records), len(plan['statements']))
+                        for record, stmt in zip(records, plan['statements']):
+                            self.assertEqual(record['statements'], plan['session_guard'] + [stmt])
+                            self.assertIn(clause, record['statements'][0])
+                        for script in self.conn.stdin:
+                            packets = guarded_packets(script)
+                            self.assertTrue(packets)
+                            for guard, body, _line in packets:
+                                self.assertIn(clause, guard)
+                        snapshots[pw] = (plan['session_guard'], [r['statements'] for r in records])
+                    self.assertEqual(snapshots['Typed-pw1!z'], snapshots['Typed-pw1!ä'])
+
+        # MariaDB create with validation plugin (also multi-statement with two passwords)
+        self.conn = FakeConn('mariadb', exists=False)
+        self.conn.plugins = ['simple_password_check']
+        self.store = WorkspaceStore()
+        plan = self.plan('create', password='Typed-pw1!ä')
+        self.assertEqual(len(plan['statements']), 3)
+        self.assertIn(clause, plan['session_guard'][0])
+        res = self.apply(plan)
+        self.assertEqual(res['status'], 'applied', res)
+        records = sorted(
+            [r for r in self.store.audit_records() if r['id'] in res['audit_ids']],
+            key=lambda r: res['audit_ids'].index(r['id']),
+        )
+        self.assertEqual(len(records), 3)
+        for record, stmt in zip(records, plan['statements']):
+            self.assertEqual(record['statements'], plan['session_guard'] + [stmt])
+        for script in self.conn.stdin:
+            for guard, body, _line in guarded_packets(script):
+                self.assertIn(clause, guard)
+
+        # Non-password plans only add the charset clause when a shown statement is non-ASCII.
+        self.conn = FakeConn('mysql', exists=True)
+        ascii_grant = self.plan('grant', privileges=['SELECT'], level='database', database='app')
+        self.assertNotIn(clause, ascii_grant['session_guard'][0])
+        non_ascii_grant = self.plan('grant', privileges=['SELECT'], level='database', database='app_ä')
+        self.assertIn(clause, non_ascii_grant['session_guard'][0])
+        self.conn = FakeConn('mysql', exists=False)
+        server_random = self.plan('create', random_password=True)
+        self.assertNotIn(clause, server_random['session_guard'][0])
+
 
 
 

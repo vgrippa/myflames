@@ -35,4 +35,37 @@ function guardWebContents(app, { sameOrigin, origin }) {
   app.on('web-contents-created', (event, contents) => guardContents(contents, sameOrigin, origin));
 }
 
-module.exports = { guardWebContents, guardContents };
+// Session webRequest.onBeforeRequest predicate: allow only the workspace
+// origin, same-origin blob: URLs, and non-main-frame data:/about:blank loads.
+function allowSessionRequest(details, origin, sameOrigin) {
+  if (!details || typeof details.url !== 'string' || !details.url) return false;
+  const url = details.url;
+  if (sameOrigin(url, origin)) return true;
+  if (url.startsWith(`blob:${origin}/`)) return true;
+  return !!details.resourceType && details.resourceType !== 'mainFrame' &&
+    (url.startsWith('data:') || url === 'about:blank');
+}
+
+function isPreviewPath(url) {
+  try {
+    const pathname = new URL(url).pathname.replace(/^\/+/, '/');
+    return pathname === '/preview' || pathname.startsWith('/preview/');
+  } catch {
+    return true;
+  }
+}
+
+// Permission predicate: only Fullscreen API, only for the workspace's own
+// main frame whose mainFrame.origin equals the workspace origin (never
+// subframes, never /preview/ URLs or leading-slash aliases, never opaque origins).
+function allowFullscreen(permission, url, details, origin, sameOrigin, frameOrigin) {
+  if (permission !== 'fullscreen' || !details || details.isMainFrame !== true) return false;
+  if (typeof origin !== 'string' || !origin || typeof frameOrigin !== 'string' || frameOrigin !== origin) return false;
+  if (!sameOrigin(url || '', origin) || isPreviewPath(url || '')) return false;
+  if (details.requestingUrl && (!sameOrigin(details.requestingUrl, origin) || isPreviewPath(details.requestingUrl))) {
+    return false;
+  }
+  return true;
+}
+
+module.exports = { guardWebContents, guardContents, allowSessionRequest, allowFullscreen };
