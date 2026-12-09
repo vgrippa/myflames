@@ -917,6 +917,13 @@ const remoteExtra = {
   "/api/live/action/progress": () => ({ status: 200, body: { phase: "sending", states: ["sent"], elapsed_s: 1 } }),
 };
 
+// The inspector updates after the map selection: wait for the clicked server's
+// name so a check never reads the previous server's inspector.
+const selectServer3 = async (page, id, name) => {
+  await page.locator(`.connections .cmap [data-ckey='server:${id}']`).click();
+  await page.waitForFunction((n) => (document.querySelector(".connections-inspector")?.textContent || "").includes(n), {}, name);
+  await page.waitForSelector('[data-testid="conn-inspector-service-actions"]');
+};
 const h3 = await open("/api/unused-connections-hub-remote", "connections-hub-remote", remoteExtra, {
   seed: remoteSeed,
   connectionsView: null,
@@ -939,8 +946,7 @@ try {
   await page.waitForSelector(".connections .cmap [data-ckey='topology:GaleraProd']");
   await page.locator(".connections .cmap [data-ckey='topology:GaleraProd']").click();
   await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]');
-  await page.locator(`.connections .cmap [data-ckey='server:${rIds.g1}']`).click();
-  await page.waitForSelector('[data-testid="conn-inspector-service-actions"]');
+  await selectServer3(page, rIds.g1, "Galera 1");
   await pause(120);
   assert.equal(rCalls.check.length, 0, "zero /api/remote/check on open and selection");
   assert.equal(rCalls.plan.length, 0, "zero /api/remote/action/plan on open and selection");
@@ -949,8 +955,7 @@ try {
   // 10b. ServerInspector gating: stale, missing, and Read-only profiles disable buttons with WhyDisabled on click.
   await pick3("Not in a topology");
   await page.waitForSelector(`.connections .cmap [data-ckey='server:${rIds.stale}']`);
-  await page.locator(`.connections .cmap [data-ckey='server:${rIds.stale}']`).click();
-  await page.waitForSelector('[data-testid="conn-inspector-service-actions"]');
+  await selectServer3(page, rIds.stale, "Stale DB");
   const staleButtons = await page.$$eval('[data-testid="conn-inspector-service-actions"] .review-actions button', (els) =>
     els.map((e) => ({ text: e.textContent.trim(), disabled: e.disabled, ariaDisabled: e.getAttribute("aria-disabled") })));
   assert.deepEqual(staleButtons, [
