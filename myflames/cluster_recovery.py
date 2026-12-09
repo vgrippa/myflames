@@ -1617,9 +1617,27 @@ def _pending_rows(node, workspace, connection=None):
             yield row
 
 
+def _remote_pending(node, workspace, connection=None):
+    """A Remote management action still pending on this node (directly, as a
+    member of a rolling restart or bootstrap, or by its communication UUID)
+    blocks a recovery run too: one host command at a time per node. Only the
+    check is shared; Recovery advisor acknowledgement never clears these rows."""
+    from . import remote_actions
+    for row in remote_actions._pending_rows(
+            node['node'], None, None, workspace, connection=connection,
+            gcomm_uuid=node.get('last_proved_gcomm_uuid')):
+        if (row.get('operation') in (remote_actions.OPERATION, remote_actions.CLUSTER_OPERATION)
+                and row.get('status', 'pending') == 'pending'):
+            raise ValueError(
+                'A Remote management action on this node has an unacknowledged pending host-command audit. '
+                'Check its outcome, or acknowledge it in Remote management after its timeout, before another '
+                'run. Nothing was run.')
+
+
 def _pending(node, workspace, connection=None):
     rows = list(_pending_rows(node, workspace, connection))
     if not rows:
+        _remote_pending(node, workspace, connection)
         return
     if any(row.get('status') == 'pending' for row in rows):
         raise ValueError('This node has a pending host-command audit. Check its outcome before another run. Nothing was run.')
@@ -2216,10 +2234,12 @@ def shutdown(workspace=None, join_wait=SHUTDOWN_JOIN_SECONDS):
     still blocking another command on that node until the operator checks.
     """
     # Remote management actions share _RUNS (remote_actions, remote_cluster_actions) with
-    # entries that hold only owner, profile_id, progress_id, event and kind. Quit cancels them
-    # too; each run then finishes its own audit claim (refused before SSH starts, unknown
-    # after), and a run still in flight at the deadline keeps its claim pending, so a restart
-    # keeps the time-limit wait, as a recovery run whose SSH exit is unconfirmed does.
+    # entries that hold only owner, profile_id, progress_id, event and kind. Quit marks them
+    # 'quitting' and cancels them too; each run then finishes its own audit claim when
+    # nothing was sent (refused) or the command is known finished. A command that already
+    # started keeps its claim pending (C2): the app stopped watching, the host job may go on,
+    # and only the time-limit wait or the operator's acknowledge ends it, as for a crash or
+    # a recovery run whose SSH exit is unconfirmed.
     if workspace is not None:
         registry = _registry(workspace)
         store_path = os.path.abspath(str(workspace.store.path))
@@ -2238,6 +2258,8 @@ def shutdown(workspace=None, join_wait=SHUTDOWN_JOIN_SECONDS):
     for _key, run in shared:
         event = run.get('event')
         if event is not None:
+            # Mark before cancelling, so a run that sees its event set also sees why.
+            run['quitting'] = True
             event.set()
     deadline = time.monotonic() + max(0.0, float(join_wait))
     current = threading.current_thread()

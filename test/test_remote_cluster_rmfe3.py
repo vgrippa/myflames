@@ -8,7 +8,8 @@
 - OPUS N4: a direct Phase 3 plan call keeps its request_secrets scope.
 - OPUS N8: Galera rejoin peers are the stopped node's own cluster (grastate.dat UUID),
   so another Galera cluster in the topology is skipped, not a split brain.
-- SEC hardening (c): quit and recovery cancel handle run entries that remote actions share.
+- SEC hardening (c): quit and recovery cancel handle run entries that remote actions share;
+  a started command keeps its claim after a quit (RM-SEC2 C2).
 """
 import threading
 import time
@@ -343,7 +344,7 @@ class SharedRunRegistryTests(B.BootstrapRejoinHarness):
         self.assertIn('Remote management', str(ctx.exception))
         self.assertFalse(entry['event'].is_set())
 
-    def test_quit_during_a_running_rejoin_cancels_it_and_finishes_its_claim(self):
+    def test_quit_during_a_running_rejoin_cancels_it_and_keeps_its_claim(self):
         self.host_sql['db1.example'] = B._galera_sql_state('db1.example', 101, B.GCOMM_1, cluster_size=2,
                                                            cluster_weight=2)
         self.host_sql['db2.example'] = B._galera_sql_state('db2.example', 102, B.GCOMM_2, cluster_size=2,
@@ -373,8 +374,17 @@ class SharedRunRegistryTests(B.BootstrapRejoinHarness):
         worker.join(5)
         self.assertFalse(worker.is_alive())
         self.assertEqual(results[0]['status'], 'unknown')
-        self.assertEqual(self.store.audit_records(status='pending'), [])
+        self.assertEqual(results[0]['message'], remote_actions.QUIT_PENDING_MESSAGE)
+        # RM-SEC2 C2: the quit cancels the watching, not the started command, so its
+        # claim stays pending (with its spawn time) and blocks the node and its cluster.
+        pending = self.store.audit_records(status='pending')
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]['id'], results[0]['audit_id'])
+        self.assertTrue(pending[0]['target'].get('spawned_at'))
         cluster_recovery._registry(self.workspace).closed = False
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
+            remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
+        self.assertEqual(ctx.exception.code, 'pending_audit')
 
 
 if __name__ == '__main__':

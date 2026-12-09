@@ -250,7 +250,7 @@ class R2ServiceStartGaleraMembershipTests(RemoteActionsHarness):
                 self.assertEqual(self.sql_opens, [])
                 self.assertEqual(self.write_cmds, [])
 
-    def test_r2_topology_with_galera_member_spares_only_a_server_saved_as_gr_member(self):
+    def test_r2_saved_galera_member_refuses_a_standalone_open_whatever_the_saved_identity(self):
         self._make_stopped_standalone()
         self.store.save('profile', {
             'name': 'db2', 'host': 'db2.example', 'port': 3306, 'user': 'ops', 'type': 'production',
@@ -268,15 +268,16 @@ class R2ServiceStartGaleraMembershipTests(RemoteActionsHarness):
         with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_replica:
             remote_actions.plan(self._plan_payload('service_start'), self.workspace)
         self.assertEqual(ctx_replica.exception.code, 'galera_use_rejoin')
-        # Its own saved identity names a Group Replication group: Service Start plans, binds that
-        # evidence and keeps a warning that the exemption is a saved claim.
+        # RM-SEC2 H4: its own saved identity names a Group Replication group, but a saved claim
+        # is never a permission. Opened without its topology, no member is read live, so the
+        # saved Galera member still refuses, pointing to opening it through its topology.
         self.store.record_topology_identity('p1', {'cluster_kind': 'group_replication', 'gr_group_name': GR_GROUP_UUID})
-        planned = remote_actions.plan(self._plan_payload('service_start'), self.workspace)
-        self.assertEqual(planned['action'], 'service_start')
-        self.assertFalse(any('could not be confirmed' in w for w in planned['warnings']))
-        self.assertTrue(any('saved claim' in w and 'Start / Rejoin' in w for w in planned['warnings']),
-                        planned['warnings'])
-        self.assertEqual(planned['proof']['mode'], 'last_proved')
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_gr:
+            remote_actions.plan(self._plan_payload('service_start'), self.workspace)
+        self.assertEqual(ctx_gr.exception.code, 'galera_use_rejoin')
+        self.assertIn('db2', str(ctx_gr.exception))
+        self.assertIn('opened without its topology', str(ctx_gr.exception))
+        self.assertIn('through its saved topology', ctx_gr.exception.fix)
         self.assertEqual(self.write_cmds, [])
 
     def test_r2_service_start_unknown_membership_warns_and_binds_plan(self):
@@ -878,3 +879,41 @@ class ShutdownUnknownRecoveryBlocksRemoteActionsTests(unittest.TestCase):
         # An ordinary unknown outcome (not interrupted by quit) never blocks.
         self._insert('unknown', {'exit_code': 1}, node='n3')
         remote_actions._check_no_pending('n3', 'ssh-3', 'mariadb.service', self.workspace)
+
+
+class RemotePendingBlocksRecoveryRunTests(ShutdownUnknownRecoveryBlocksRemoteActionsTests):
+    """The reverse direction: a pending Remote management action blocks a Recovery advisor run."""
+
+    def _insert_remote(self, target):
+        import sqlite3
+        conn = sqlite3.connect(str(self.store.path))
+        try:
+            with conn:
+                conn.execute(
+                    'INSERT INTO audit (id, attempted_at, status, surface, operation, statements, target, after) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (uuid.uuid4().hex, '2026-12-09T06:00:00+00:00', 'pending', 'ui',
+                     remote_actions.OPERATION, '[]', json.dumps(target), None))
+        finally:
+            conn.close()
+
+    def test_unconfirmed_shutdown_unknown_recovery_run_refuses_until_confirmed(self):
+        pass  # covered by the parent class; this class tests the reverse direction only
+
+    def test_pending_remote_action_blocks_a_recovery_run_on_that_node_only(self):
+        self._insert_remote({'profile_id': 'n1', 'action': 'service_restart'})
+        node = {'node': 'n1', 'last_proved_gcomm_uuid': None}
+        for use_connection in (False, True):
+            with self.subTest(use_connection=use_connection):
+                conn = None
+                if use_connection:
+                    import sqlite3
+                    conn = sqlite3.connect(str(self.store.path))
+                    self.addCleanup(conn.close)
+                with self.assertRaisesRegex(ValueError, 'Remote management action'):
+                    cluster_recovery._pending(node, self.workspace, conn)
+        cluster_recovery._pending({'node': 'n2', 'last_proved_gcomm_uuid': None}, self.workspace)
+        # A rolling restart that lists the node among its members blocks it too.
+        self._insert_remote({'member_profile_ids': ['n3', 'n4'], 'action': 'galera_rolling_restart'})
+        with self.assertRaisesRegex(ValueError, 'Remote management action'):
+            cluster_recovery._pending({'node': 'n4', 'last_proved_gcomm_uuid': None}, self.workspace)

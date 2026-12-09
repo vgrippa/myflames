@@ -40,6 +40,7 @@ from . import (
 from .connector import ConnectorError, PartialReadError
 from .remote_actions import (
     ACK_FIELDS,
+    QUIT_PENDING_MESSAGE,
     CANCEL_FIELDS,
     CLUSTER_OPERATION,
     HOST_CLAIM_OPERATIONS,
@@ -83,6 +84,7 @@ from .remote_actions import (
     _refused_result,
     _resolve_target,
     _run_key,
+    _run_quitting,
     _ssh_timeout_seconds,
 )
 from .workspace_store import ENDPOINT_FIELDS, _remote_key, _same_endpoint, remote_unit
@@ -650,6 +652,7 @@ def _read_member_sql(workspace, ctx, member, guard, read_cluster=True, session_p
                     'galera_vars': galera_vars, 'galera_status': galera_status,
                     'gr_vars': {}, 'gr_members': None, 'gr_members_error': None,
                     'password': password,
+                    'galera_read_errors': [ConnectorError(remote_actions.IDENTITY_UNREADABLE)],
                 }
             try:
                 rows = conn.query_rows(remote_service.SQL_UPTIME)
@@ -681,6 +684,7 @@ def _read_member_sql(workspace, ctx, member, guard, read_cluster=True, session_p
     except ConnectorError as exc:
         if galera_peers._server_answered(exc):
             sql['answered'] = True
+        galera_errors.append(exc)
     return {
         'sql': sql, 'pid': main_pid, 'pid_source': pid_source,
         'galera_vars': galera_vars, 'galera_status': galera_status,
@@ -2081,6 +2085,17 @@ def _preflight_rolling_node(workspace, connection, ctx, member, tracked_links, t
             code='galera_peer_unhealthy',
             fix='Ensure every Galera member is running, Primary and Synced before starting a rolling restart.',
         )
+    # C1: every read a guard depends on must have answered. A member kept
+    # through one answer (its status names this cluster) with the other read
+    # failed would skip the live bootstrap-address and desync checks.
+    if sql_data.get('galera_read_errors'):
+        raise RemoteActionRefusal(
+            'The Galera state of member %s could not be read (SHOW GLOBAL VARIABLES or SHOW GLOBAL STATUS '
+            'failed). Refusing rolling restart; nothing was run.' % pname,
+            code='cluster_state_unreadable',
+            fix='Make sure this account can run SHOW GLOBAL VARIABLES and SHOW GLOBAL STATUS on every Galera '
+                'member, then review again.',
+        )
 
     gvars = sql_data['galera_vars']
     gstatus = sql_data['galera_status']
@@ -3253,6 +3268,7 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
 
     progress = None
     spawned = False
+    ssh_finished = False
     pre = None
     command = None
     unit = None
@@ -3498,6 +3514,7 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
         clean_reason = (_redact_text(ssh_result.get('reason'), *all_secrets)
                         if ssh_result.get('reason') else None)
         exit_code = ssh_result.get('exit_code')
+        ssh_finished = ssh_outcome != 'unknown'
 
         if ssh_outcome == 'unknown':
             msg = clean_reason or 'The SSH command outcome is unknown. It may have run.'
@@ -3505,7 +3522,11 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
                 'exit_code': exit_code, 'output_sha256': output_sha256,
                 'output_preview': output_preview, 'verification': None,
             }
-            audit.complete('unknown', outcome='unknown', message=msg, after=after)
+            if _run_quitting(acquired_keys):
+                # C2: a quit ends the watching, not the command: the claim stays pending.
+                msg = QUIT_PENDING_MESSAGE
+            else:
+                audit.complete('unknown', outcome='unknown', message=msg, after=after)
             progress.set('finished', ['unknown'], 'unknown')
             return {
                 'schema': RESULT_SCHEMA,
@@ -3634,7 +3655,10 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
         clean_err = _redact_text(str(exc), *all_secrets)
         if spawned:
             msg = 'The host command outcome is unknown. It may have run. ' + clean_err
-            audit.complete('unknown', outcome='unknown', message=msg)
+            if not ssh_finished and _run_quitting(acquired_keys):
+                msg = QUIT_PENDING_MESSAGE
+            else:
+                audit.complete('unknown', outcome='unknown', message=msg)
             if progress is not None:
                 try:
                     progress.set('finished', ['unknown'], 'unknown')
@@ -3775,6 +3799,7 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
     pre = None
     active_audit = lead_audit
     active_spawned = False
+    active_ssh_finished = False
     active_command = None
     all_secrets = []
     completed_steps = []
@@ -3900,6 +3925,7 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
 
         for idx, planned_node in enumerate(pre['nodes']):
             active_spawned = False
+            active_ssh_finished = False
             active_command = planned_node['command']
             progress.set('checking', step_states)
 
@@ -4091,6 +4117,7 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
             clean_reason = (_redact_text(ssh_result.get('reason'), *all_secrets)
                             if ssh_result.get('reason') else None)
             exit_code = ssh_result.get('exit_code')
+            active_ssh_finished = ssh_outcome != 'unknown'
 
             if ssh_outcome == 'unknown':
                 msg = clean_reason or ('The SSH command outcome on %s is unknown. It may have run.' % node['profile_name'])
@@ -4098,7 +4125,11 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
                     'exit_code': exit_code, 'output_sha256': output_sha256,
                     'output_preview': output_preview, 'verification': None,
                 }
-                node_audit.complete('unknown', outcome='unknown', message=msg, after=after)
+                if _run_quitting(acquired_keys):
+                    # C2: the step's claim stays pending after a quit.
+                    msg = QUIT_PENDING_MESSAGE
+                else:
+                    node_audit.complete('unknown', outcome='unknown', message=msg, after=after)
                 step_states[idx] = 'unknown'
                 completed_steps.append({
                     'profile_id': node['profile_id'], 'unit': node['unit'], 'command': node['command'],
@@ -4233,7 +4264,10 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
         clean_err = _redact_text(str(exc), *all_secrets)
         if active_spawned:
             msg = 'The host command outcome is unknown. It may have run. ' + clean_err
-            active_audit.complete('unknown', outcome='unknown', message=msg)
+            if not active_ssh_finished and _run_quitting(acquired_keys):
+                msg = QUIT_PENDING_MESSAGE
+            else:
+                active_audit.complete('unknown', outcome='unknown', message=msg)
             if progress is not None:
                 try:
                     progress.set('finished', ['unknown' if s == 'sent' else s for s in step_states], 'unknown')

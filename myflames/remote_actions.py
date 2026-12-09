@@ -129,6 +129,14 @@ _WEIGHT_INT = re.compile(r'[0-9]{1,10}')
 _PEER_HOST_RE = re.compile(r'(?:\[([0-9a-fA-F:.]+)\]|([A-Za-z0-9_.-]+))(?::([0-9]{1,5}))?')
 # Engine ground truth: ../mysql-server/plugin/group_replication/src/member_info.cc:835-851.
 _GR_KNOWN_STATES = frozenset({'ONLINE', 'OFFLINE', 'RECOVERING', 'ERROR', 'UNREACHABLE'})
+IDENTITY_UNREADABLE = 'The server identity read returned no usable row.'
+# C2: a quit stops watching a command that already started; it does not end the
+# command. Its pending claim stays until the wait passes and someone acknowledges it.
+QUIT_PENDING_MESSAGE = (
+    'Outcome unknown: myflames quit while this host command was running over SSH, and it may still be '
+    'running. Its claim on this node and its cluster stays: check the node, then acknowledge the unknown '
+    'outcome after the wait.'
+)
 
 
 class RemoteActionRefusal(ValueError):
@@ -575,6 +583,16 @@ def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uu
                 continue
 
 
+def _recovery_unknown_refusal(tail):
+    """The refusal for a Recovery advisor run a quit interrupted: only the Recovery advisor confirms it."""
+    return RemoteActionRefusal(
+        'A Recovery advisor command on this node was interrupted when myflames quit, and its outcome is '
+        'unknown. Check the node and confirm the outcome in Cluster > Recovery advisor ' + tail,
+        code='pending_audit',
+        fix='Open Cluster > Recovery advisor for this topology, check the node, and confirm the outcome.',
+    )
+
+
 def _check_no_pending(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None,
                       galera_cluster_uuid=None, gr_group_name=None):
     for row in _pending_rows(
@@ -582,13 +600,7 @@ def _check_no_pending(profile_id, ssh_id, unit, workspace, connection=None, gcom
         galera_cluster_uuid=galera_cluster_uuid, gr_group_name=gr_group_name,
     ):
         if row.get('status') == 'unknown':
-            raise RemoteActionRefusal(
-                'A Recovery advisor command on this node was interrupted when myflames quit, and its outcome is '
-                'unknown. Check the node and confirm the outcome in Cluster > Recovery advisor before running '
-                'another action. Nothing was run.',
-                code='pending_audit',
-                fix='Open Cluster > Recovery advisor for this topology, check the node, and confirm the outcome.',
-            )
+            raise _recovery_unknown_refusal('before running another action. Nothing was run.')
         where = _pending_row_label(workspace, row)
         raise RemoteActionRefusal(
             'This node or cluster has an unacknowledged pending host-command audit (%s). '
@@ -670,6 +682,13 @@ def _claim_attempt(audit, profile_id, ssh_id, unit, workspace, command, target, 
         audit.store = store
 
 
+def _run_quitting(keys):
+    """True when a workspace quit marked any run entry these keys hold (cluster_recovery.shutdown)."""
+    with cluster_recovery._RUN_LOCK:
+        return any(isinstance(cluster_recovery._RUNS.get(key), dict)
+                   and cluster_recovery._RUNS[key].get('quitting') is True for key in keys)
+
+
 def _record_spawn(audit, operation=OPERATION):
     """Durably stamp spawned_at on the pending audit row right after Popen succeeds."""
     conn = audit.store._transaction()
@@ -740,11 +759,15 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
             except ConnectorError as exc:
                 if galera_peers._server_answered(exc):
                     sql['answered'] = True
+                # C1: the cluster reads never ran, so the guards see a failed
+                # read, never an answer without Galera variables.
                 return {
                     'sql': sql, 'pid': None, 'pid_source': None,
                     'galera_vars': galera_vars, 'galera_status': galera_status,
                     'gr_vars': gr_vars, 'gr_members': gr_members, 'gr_members_error': None,
                     'password': password,
+                    'galera_read_errors': [exc],
+                    'galera_read_failed': ('identity',),
                 }
             if not sql['answered']:
                 return {
@@ -752,6 +775,8 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
                     'galera_vars': galera_vars, 'galera_status': galera_status,
                     'gr_vars': gr_vars, 'gr_members': gr_members, 'gr_members_error': None,
                     'password': password,
+                    'galera_read_errors': [ConnectorError(IDENTITY_UNREADABLE)],
+                    'galera_read_failed': ('identity',),
                 }
             try:
                 rows = conn.query_rows(remote_service.SQL_UPTIME)
@@ -870,6 +895,10 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
     except ConnectorError as exc:
         if galera_peers._server_answered(exc):
             sql['answered'] = True
+        # A login the server refused (1040 Too many connections, 1045) is a
+        # failed read too, never a member without Galera variables (C1).
+        galera_errors.append(exc)
+        galera_failed.append('connect')
     return {
         'sql': sql, 'pid': pid, 'pid_source': pid_source,
         'galera_vars': galera_vars, 'galera_status': galera_status,
@@ -1676,12 +1705,26 @@ def _service_start_membership(store, ctx, profile_id, link, galera_node):
         members, topology_group, topology_generation = [], None, None
 
     own_not_galera = _identity_is_not_galera(identity)
-    if not own_not_galera:
-        for member in members:
-            if (isinstance(store.galera_node_effective(member['id']), dict)
-                    or _identity_is_galera(_saved_identity(member))):
-                raise _galera_use_rejoin('saved Galera evidence on topology member %s'
-                                         % (member.get('name') or member['id']))
+    for member in members:
+        if not (isinstance(store.galera_node_effective(member['id']), dict)
+                or _identity_is_galera(_saved_identity(member))):
+            continue
+        member_name = member.get('name') or member['id']
+        if not own_not_galera:
+            raise _galera_use_rejoin('saved Galera evidence on topology member %s' % member_name)
+        if not ctx['consented_topology']:
+            # H4: a saved claim is never a permission. The saved Group Replication
+            # identity may exempt this server only when the topology is opened and
+            # every member is read live (the sibling probe in _preflight).
+            raise RemoteActionRefusal(
+                'Topology member %s is saved as a Galera node, and this server was opened without its topology, '
+                'so its saved Group Replication identity cannot be checked against live reads. A Galera node '
+                'started with Service Start can bootstrap a second Primary component. Nothing was run.'
+                % member_name,
+                code='galera_use_rejoin',
+                fix='Open this server through its saved topology, so Service Start reads every member live; if '
+                    'it is a Galera node, use Start / Rejoin in Cluster instead.',
+            )
     gr_group = galera_recovery._uuid(identity.get('gr_group_name'))
     return {
         'status': 'not_galera' if own_not_galera else 'unknown',
@@ -2352,6 +2395,25 @@ def _gr_rejoin_problem(sql_state, before_view_fixed, before_member_ids, read_vie
     return None
 
 
+def _start_became_galera_detail(galera_status, wsrep_on=True):
+    """The failed verification of a Service Start that came up as a Galera node (C3): allowlisted words only."""
+    size = _int_val(galera_status.get('wsrep_cluster_size'))
+    status = galera_status.get('wsrep_cluster_status')
+    status = status if status in _GALERA_CLUSTER_STATUSES else 'unknown'
+    if size is not None and size > 0:
+        component = 'a %s component of %d node%s' % (status, size, '' if size == 1 else 's')
+    else:
+        component = 'a %s component of unknown size' % status
+    evidence = ('wsrep_on=ON' if wsrep_on is True else
+                'its wsrep_cluster_status names a component, and SHOW GLOBAL VARIABLES failed')
+    detail = ('The server started as a Galera node (%s) in %s. Service Start was not planned as a '
+              'Galera start, so it did not check for a Primary Synced peer first.' % (evidence, component))
+    if size == 1:
+        detail += ' A one-node component can be a new cluster that bootstrapped alone.'
+    return detail + (' Check this node and its cluster before running another action; for a Galera node, use '
+                     'Start / Rejoin in Cluster.')
+
+
 def _verify_poll_calls():
     """Every bounded call one verification poll can make, with its own bound in seconds.
 
@@ -2624,6 +2686,28 @@ def _verify_after(workspace, pre, cancel_event):
                 'proof_status': proof.get('status'),
             }
 
+            # A failed variables read is never "not Galera" (C1): a component status
+            # with wsrep_on unread counts as a Galera answer here.
+            started_in_component = (
+                wsrep_on_now is True
+                or (wsrep_on_now is None
+                    and g_status_now.get('wsrep_cluster_status') in ('Primary', 'non-Primary'))
+            )
+            if action == 'service_start' and cluster_kind != 'galera' and started_in_component:
+                # C3: Service Start of a server not planned as a Galera node checked no
+                # Primary Synced peer, so a wsrep_on=ON answer is never verified: a
+                # one-node Primary may be a new cluster that bootstrapped alone (an empty
+                # gcomm:// address, ../galera/galera/src/replicator_smm.cpp:337-346).
+                return dict(
+                    last_snapshot,
+                    state='failed',
+                    cluster_status=(g_status_now.get('wsrep_cluster_status')
+                                    if g_status_now.get('wsrep_cluster_status') in _GALERA_CLUSTER_STATUSES
+                                    else None),
+                    cluster_size=_int_val(g_status_now.get('wsrep_cluster_size')),
+                    detail=_start_became_galera_detail(g_status_now, wsrep_on=wsrep_on_now),
+                ), None
+
             if is_galera_now:
                 if 'failed' in g_comment_now.lower():
                     known_comment = cluster_mod._GALERA_STATE_COMMENTS.get(g_comment_now.casefold())
@@ -2882,16 +2966,18 @@ def run(payload, workspace):
             audit.outcome([], 'refused', outcome='busy', message=msg,
                           target={'action': action, 'profile_id': profile_id})
             return _refused_result(action, profile_id, None, None, msg, 'busy', audit.id, progress_id)
-        cluster_recovery._RUNS[run_key] = {
+        run_entry = {
             'owner': owner,
             'profile_id': profile_id,
             'progress_id': progress_id,
             'event': event,
             'kind': OPERATION,
         }
+        cluster_recovery._RUNS[run_key] = run_entry
 
     progress = None
     spawned = False
+    ssh_finished = False
     pre = None
     command = None
     unit = None
@@ -3094,6 +3180,7 @@ def run(payload, workspace):
         clean_reason = (_redact_text(ssh_result.get('reason'), *all_secrets)
                         if ssh_result.get('reason') else None)
         exit_code = ssh_result.get('exit_code')
+        ssh_finished = ssh_outcome != 'unknown'
 
         if ssh_outcome == 'unknown':
             msg = clean_reason or 'The SSH command outcome is unknown. It may have run.'
@@ -3103,7 +3190,11 @@ def run(payload, workspace):
                 'output_preview': output_preview,
                 'verification': None,
             }
-            audit.complete('unknown', outcome='unknown', message=msg, after=after)
+            if run_entry.get('quitting') is True:
+                # C2: leave the claim pending; a restart keeps the time-limit wait.
+                msg = QUIT_PENDING_MESSAGE
+            else:
+                audit.complete('unknown', outcome='unknown', message=msg, after=after)
             progress.set('finished', ['unknown'], 'unknown')
             return {
                 'schema': RESULT_SCHEMA,
@@ -3206,7 +3297,10 @@ def run(payload, workspace):
         clean_err = _redact_text(str(exc), *all_secrets)
         if spawned:
             msg = 'The host command outcome is unknown. It may have run. ' + clean_err
-            audit.complete('unknown', outcome='unknown', message=msg)
+            if run_entry.get('quitting') is True and not ssh_finished:
+                msg = QUIT_PENDING_MESSAGE
+            else:
+                audit.complete('unknown', outcome='unknown', message=msg)
             if progress is not None:
                 try:
                     progress.set('finished', ['unknown'], 'unknown')
@@ -3345,6 +3439,10 @@ def acknowledge(payload, workspace):
                     message += (' Its cluster could not be read, so claims on other members of its cluster '
                                 'were not checked: acknowledge such a claim from the member the refusal names.')
                 raise RemoteActionRefusal(message, code='no_pending')
+            if any(row.get('status') == 'unknown' for row in rows):
+                # H2: a Recovery advisor row a quit interrupted is confirmed only in the
+                # Recovery advisor; never report it acknowledged here.
+                raise _recovery_unknown_refusal('first. Nothing was acknowledged.')
             for row in rows:
                 target = row.get('target') or {}
                 if not isinstance(target, dict):
