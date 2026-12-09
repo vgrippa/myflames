@@ -143,7 +143,7 @@ Switch to the **Versions** tab at the top of **Server** > **Parameters** to brow
 
 ## Maintenance
 
-**Server** > **Maintenance** runs pre-upgrade checks, logical dumps, restores and physical clones through local client tools (`mysqlsh`, `mysqldump`, `mariadb-dump` and `mysql` / `mariadb`).
+**Server** > **Maintenance** runs pre-upgrade checks, logical dumps, restores and physical clones through local client tools (`mysqlsh`, `mysqldump`, `mariadb-dump` and `mysql` / `mariadb`). For a connection through an SSH tunnel, a running upgrade check, dump or restore stops its tool and fails with a message when the tunnel closes; a restore may then have loaded part of the dump.
 
 ### Tools
 

@@ -1,16 +1,14 @@
-"""ssh on Windows computers shared by several user accounts.
+"""ssh on Windows: the tunnel's listener check and the known_hosts files.
 
-Two Windows behaviors matter on a computer shared by several accounts:
-
-- Windows OpenSSH's local forward listener is not exclusive, so another
-  program can also listen on the SSH tunnel's loopback port. ssh_tunnel reads
-  the system's TCP listener table with owner process ids
-  (``windows_listeners``) and uses a tunnel only while its own ssh.exe is the
-  sole listener on that port (the checks themselves run with rows a test
+- myflames checks that the tunnel's own ssh is the only listener on its
+  local port: ssh_tunnel reads the system's TCP listener table with owner
+  process ids (``windows_listeners``, iphlpapi.dll from System32 by its full
+  path) and uses a tunnel only while its own ssh.exe is the sole listener on
+  that port, at any address (the checks themselves run with rows a test
   chooses in test_ssh_tunnel.TestListenerOwner).
-- Windows OpenSSH also reads host keys from the machine-wide
-  %ProgramData%\\ssh\\ssh_known_hosts; every ssh myflames starts that verifies
-  a host key ignores that file.
+- Every ssh myflames starts that verifies a host key reads host keys only
+  from the user's own known_hosts files and myflames' own file, not from
+  %ProgramData%\\ssh\\ssh_known_hosts.
 
 Most tests here run on any system (table parsing, a stand-in for the
 iphlpapi call, command lines under a Windows-shaped ``os.name``); the
@@ -34,6 +32,40 @@ from myflames.ssh_tunnel import Listener, Spec, TunnelError, TunnelManager  # no
 
 AF_INET, AF_INET6 = 2, 23
 LISTEN = 2  # MIB_TCP_STATE_LISTEN
+#: A process id that is not the tunnel's ssh.
+OTHER_PID = 2 ** 31 - 7
+
+
+class RunningProcess(object):
+    """A tunnel's ssh as the listener check sees it: a process id, still running."""
+
+    def __init__(self, pid):
+        self.pid = pid
+
+    def poll(self):
+        return None
+
+
+def tunnel_on(port, pid):
+    """A tunnel whose ssh (process *pid*) listens on local *port*."""
+    tunnel = ssh_tunnel.Tunnel(Spec('bastion', '', 0, '127.0.0.1', 3306))
+    tunnel.port, tunnel.process = port, RunningProcess(pid)
+    return tunnel
+
+
+def system_root(test):
+    """A Windows folder stand-in with System32\\iphlpapi.dll, as SYSTEMROOT
+    for the rest of *test*: its path."""
+    temp = tempfile.TemporaryDirectory()
+    test.addCleanup(temp.cleanup)
+    root = os.path.realpath(temp.name)
+    os.mkdir(os.path.join(root, 'System32'))
+    with open(os.path.join(root, 'System32', 'iphlpapi.dll'), 'wb'):
+        pass
+    patch = mock.patch.dict(os.environ, {'SYSTEMROOT': root})
+    patch.start()
+    test.addCleanup(patch.stop)
+    return root
 
 
 def table_v4(rows):
@@ -97,6 +129,9 @@ class FakeIphlpapi(object):
 class WindowsListenersReaderTest(unittest.TestCase):
     """windows_listeners() through a stand-in for iphlpapi."""
 
+    def setUp(self):
+        self.root = system_root(self)
+
     def read(self, answers):
         fake = FakeIphlpapi(answers)
         library = mock.Mock(GetExtendedTcpTable=fake)
@@ -104,7 +139,33 @@ class WindowsListenersReaderTest(unittest.TestCase):
             try:
                 return ssh_tunnel.windows_listeners(), fake
             finally:
-                load.assert_called_once_with('iphlpapi')
+                # By its full path in System32, never by name.
+                load.assert_called_once_with(os.path.join(self.root, 'System32', 'iphlpapi.dll'))
+
+    def test_iphlpapi_is_loaded_only_from_system32(self):
+        self.assertEqual(ssh_tunnel.iphlpapi_path(), os.path.join(self.root, 'System32', 'iphlpapi.dll'))
+        # A Windows folder that is not an absolute path (even one that has
+        # the file from the current folder), or the file missing there:
+        # nothing is loaded and the tunnel is refused (fail closed).
+        cwd = os.getcwd()
+        os.chdir(os.path.dirname(self.root))
+        self.addCleanup(os.chdir, cwd)
+        self.check_refused(os.path.basename(self.root))
+        os.remove(os.path.join(self.root, 'System32', 'iphlpapi.dll'))
+        self.check_refused(self.root)
+
+    def check_refused(self, *roots):
+        for root in roots:
+            with self.subTest(root=root), mock.patch.dict(os.environ, {'SYSTEMROOT': root}), \
+                    mock.patch.object(ctypes, 'WinDLL', create=True) as load:
+                with self.assertRaises(OSError):
+                    ssh_tunnel.windows_listeners()
+                load.assert_not_called()
+                with self.assertRaises(TunnelError) as caught:
+                    TunnelManager(listeners=ssh_tunnel.windows_listeners)._pick_port()
+                self.assertTrue(str(caught.exception).startswith('Windows did not return its list of listening '
+                                                                 'ports ('), caught.exception)
+                load.assert_not_called()
 
     def test_both_families_listeners_only_and_a_grown_table_is_read_again(self):
         v4 = table_v4([('127.0.0.1', 50000, 10)])
@@ -139,15 +200,20 @@ class WindowsListenerTableTest(unittest.TestCase):
     """The real GetExtendedTcpTable, without administrator rights."""
 
     def listen(self, family, address):
+        return self.listen_on(family, address, 0)
+
+    def listen_on(self, family, address, port, dual_stack=False):
         sock = socket.socket(family, socket.SOCK_STREAM)
         self.addCleanup(sock.close)
-        # A listener that does not hold its port exclusively.
+        # SO_REUSEADDR: a second socket can bind the same port.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((address, 0))
+        if dual_stack:
+            sock.setsockopt(getattr(socket, 'IPPROTO_IPV6', 41), getattr(socket, 'IPV6_V6ONLY', 27), 0)
+        sock.bind((address, port))
         sock.listen(1)
         return sock.getsockname()[1]
 
-    def test_a_shareable_listener_is_reported_with_this_process_id(self):
+    def test_a_listener_is_reported_with_this_process_id(self):
         port = self.listen(socket.AF_INET, '127.0.0.1')
         rows = ssh_tunnel.windows_listeners()
         self.assertIn(Listener('127.0.0.1', port, os.getpid()), rows)
@@ -155,11 +221,19 @@ class WindowsListenerTableTest(unittest.TestCase):
         # own" only for this process id, another id is refused.
         manager = TunnelManager()
         self.assertIs(manager.listeners, ssh_tunnel.windows_listeners)
-        tunnel = mock.Mock(port=port, process=mock.Mock(pid=os.getpid()))
-        manager._check_owner(tunnel)
-        tunnel.process.pid = os.getpid() + 4
+        manager._check_owner(tunnel_on(port, os.getpid()))
         with self.assertRaises(TunnelError) as caught:
-            manager._check_owner(tunnel)
+            manager._check_owner(tunnel_on(port, OTHER_PID))
+        self.assertEqual(str(caught.exception), ssh_tunnel.FOREIGN_LISTENER % port)
+
+    def test_two_listeners_on_one_port_are_both_listed_and_refused(self):
+        port = self.listen(socket.AF_INET, '127.0.0.1')
+        self.listen_on(socket.AF_INET, '127.0.0.1', port)
+        rows = [row for row in ssh_tunnel.windows_listeners() if row.port == port]
+        self.assertEqual(rows, [Listener('127.0.0.1', port, os.getpid())] * 2)
+        # Neither is the (stand-in) tunnel's ssh: refused.
+        with self.assertRaises(TunnelError) as caught:
+            TunnelManager()._check_owner(tunnel_on(port, OTHER_PID))
         self.assertEqual(str(caught.exception), ssh_tunnel.FOREIGN_LISTENER % port)
 
     def test_an_ipv6_listener_is_reported_too(self):
@@ -168,6 +242,16 @@ class WindowsListenerTableTest(unittest.TestCase):
         except OSError:
             self.skipTest('no IPv6 loopback on this computer')
         self.assertIn(Listener('::1', port, os.getpid()), ssh_tunnel.windows_listeners())
+
+    def test_a_dual_stack_listener_is_reported_and_refused(self):
+        try:
+            port = self.listen_on(socket.AF_INET6, '::', 0, dual_stack=True)
+        except OSError:
+            self.skipTest('no IPv6 loopback on this computer')
+        self.assertIn(Listener('::', port, os.getpid()), ssh_tunnel.windows_listeners())
+        with self.assertRaises(TunnelError) as caught:
+            TunnelManager()._check_owner(tunnel_on(port, OTHER_PID))
+        self.assertEqual(str(caught.exception), ssh_tunnel.FOREIGN_LISTENER % port)
 
 
 class WindowsKnownHostsTest(unittest.TestCase):
@@ -213,15 +297,41 @@ class WindowsKnownHostsTest(unittest.TestCase):
         self.assertEqual(self.global_options(posix), [])  # POSIX unchanged: /etc/ssh is root-owned.
 
     def test_known_hosts_config_drops_the_programdata_files_on_windows(self):
-        done = subprocess.CompletedProcess([], 0, self.WINDOWS_G.encode(), b'')
-        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(sftp.subprocess, 'run', return_value=done):
-            user, global_files = sftp.known_hosts_config('ssh.exe', {'ssh_host': 'db.example'})
-        self.assertEqual(global_files, [])
-        self.assertEqual([path.replace('\\', '/').rsplit('/', 1)[-1] for path in user],
-                         ['known_hosts', 'known_hosts2'])
-        # Without an ssh -G answer, still none.
-        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(sftp.subprocess, 'run', side_effect=OSError()):
-            self.assertEqual(sftp.known_hosts_config('ssh.exe', {'ssh_host': 'db.example'})[1], [])
+        with self.subTest('the defaults ssh -G prints'):
+            done = subprocess.CompletedProcess([], 0, self.WINDOWS_G.encode(), b'')
+            with mock.patch.object(os, 'name', 'nt'), mock.patch.object(sftp.subprocess, 'run', return_value=done):
+                user, global_files = sftp.known_hosts_config('ssh.exe', {'ssh_host': 'db.example'})
+            self.assertEqual(global_files, [])
+            self.assertEqual([path.replace('\\', '/').rsplit('/', 1)[-1] for path in user],
+                             ['known_hosts', 'known_hosts2'])
+        with self.subTest('a GlobalKnownHostsFile from ssh_config, no user files printed'):
+            # ssh -G prints a configured file expanded, and only that line:
+            # still no global file, and the user's own files by default.
+            done = subprocess.CompletedProcess(
+                [], 0, b'globalknownhostsfile C:\\ProgramData\\ssh\\ssh_known_hosts\n', b'')
+            with mock.patch.object(os, 'name', 'nt'), mock.patch.object(sftp.subprocess, 'run', return_value=done):
+                user, global_files = sftp.known_hosts_config('ssh.exe', {'ssh_host': 'db.example'})
+            self.assertEqual(global_files, [])
+            self.assertEqual([os.path.basename(path) for path in user], ['known_hosts', 'known_hosts2'])
+            # Without an ssh -G answer, still none.
+            with mock.patch.object(os, 'name', 'nt'), \
+                    mock.patch.object(sftp.subprocess, 'run', side_effect=OSError()):
+                self.assertEqual(sftp.known_hosts_config('ssh.exe', {'ssh_host': 'db.example'})[1], [])
+
+    def test_the_unknown_host_key_advice_uses_the_tunnels_known_hosts_files(self):
+        # Interactive ssh on Windows also trusts the machine-wide file the
+        # tunnel ignores; the advice names the same choice, so the key is
+        # checked and saved where the tunnel looks.
+        unknown = 'Host key verification failed.\r\n'
+        spec = Spec('bastion', 'deploy', 0, 'db.internal', 3306)
+        expected = {('nt', 0): 'ssh -o GlobalKnownHostsFile=NUL bastion',
+                    ('nt', 2222): 'ssh -o GlobalKnownHostsFile=NUL -p 2222 bastion',
+                    ('posix', 0): 'ssh bastion', ('posix', 2222): 'ssh -p 2222 bastion'}
+        for (platform, port), command in expected.items():
+            with self.subTest(platform=platform, port=port), mock.patch.object(os, 'name', platform):
+                self.assertEqual(ssh_tunnel.failure_message(unknown, spec._replace(ssh_port=port)),
+                                 'The SSH host key of bastion is not known yet. Run `%s` once in Terminal to '
+                                 'check and accept it.' % command)
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX paths')
     def test_known_hosts_config_keeps_global_files_on_posix(self):

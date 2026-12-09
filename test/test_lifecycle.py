@@ -686,6 +686,43 @@ class ShellPythonScriptTests(unittest.TestCase):
                 self.assertIn('[redacted]', event)
 
 
+class _FakeLease(object):
+    """An SSH tunnel lease (ssh_tunnel.Lease) whose alive() answers *alive*()."""
+
+    host, port = '127.0.0.1', 40001
+
+    def __init__(self, alive):
+        from myflames.ssh_tunnel import Spec
+        self.spec = Spec('bastion.example', '', 0, '127.0.0.1', 3306)
+        self._alive = alive
+        self.checks = 0
+        self.released = False
+
+    def alive(self):
+        self.checks += 1
+        return self._alive()
+
+    def release(self):
+        self.released = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+class _FakeTunnels(object):
+    """ssh_tunnel.TUNNELS for lifecycle._credentials: hands out one lease."""
+
+    def __init__(self, lease):
+        self.held, self.specs = lease, []
+
+    def lease(self, spec):
+        self.specs.append(spec)
+        return self.held
+
+
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows trust tested separately')
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -4266,6 +4303,98 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(any('KILL QUERY 41' in sql for sql, unused in target.calls))
         self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
         self.assertFalse(job.thread.is_alive())
+
+    def test_restore_through_ssh_stops_its_tool_when_the_tunnel_lease_dies(self):
+        """A restore's client stops, like Cancel, once its tunnel lease is no
+        longer alive; the job fails and nothing else runs after it."""
+        from myflames import ssh_tunnel
+        via_ssh = dict(CONNECTION, ssh_host='bastion.example')
+        self.make_dump()
+        target, tools = self.target(), self.native_tools()
+        plan = lc.prepare_restore(target, via_ssh, self.output, tools=tools)
+        (self.bin/'mode').write_text('slow')  # The fake client ignores SIGTERM.
+        ready, dropped = threading.Event(), threading.Event()
+        lease = _FakeLease(lambda: not dropped.is_set())
+        tunnels = _FakeTunnels(lease)
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05), \
+                mock.patch.object(ssh_tunnel, 'TUNNELS', tunnels):
+            job = lc.restore_job(via_ssh, plan, True, plan['target'], self.audit(connection=via_ssh),
+                                 factory=lambda **kw: target, start=False)
+            self.jobs.append(job)
+            emit = job.emit
+            def received(text, stream='status'):
+                emit(text, stream)
+                if '25%' in text:
+                    ready.set()
+            job.emit = received
+            job.start()
+            self.assertTrue(ready.wait(8), job.snapshot())
+            process = job.process
+            time.sleep(0.2)
+            checked = lease.checks
+            self.assertGreater(checked, 0)  # Asked while the client runs.
+            self.assertFalse(lease.released)
+            with mock.patch.object(lc.os, 'killpg', wraps=os.killpg) as killpg:
+                dropped.set()
+                result = job.wait(10)
+            self.assertIn(mock.call(process.pid, signal.SIGTERM), killpg.call_args_list)
+            self.assertIn(mock.call(process.pid, 9), killpg.call_args_list)  # Ignored SIGTERM: killed.
+        self.assertEqual(result['state'], 'failed', result)
+        self.assertEqual(result['error'],
+                         'The SSH tunnel through bastion.example closed while the job ran, so myflames stopped '
+                         'mysql. Nothing more was sent through the tunnel. The server may hold a partial restore: '
+                         'check it before trying again.')
+        self.assertEqual(result['result']['status'], 'unknown')
+        self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
+        self.assertIsNotNone(process.poll())
+        self.assertFalse(job.cancelled.is_set())
+        self.assertGreater(lease.checks, checked)
+        self.assertTrue(lease.released)
+        self.assertEqual(len(tunnels.specs), 1)
+        # The job's own statement was cancelled, and nothing was sent after it.
+        statements = [sql for sql, unused in target.calls]
+        self.assertEqual(statements[-1], lc.TAG + 'KILL QUERY 41')
+        self.assertEqual([call['name'] for call in self.calls()].count('mysql'), 1)
+        self.assertFalse(any('Verifying' in event['text'] for event in result['events']))
+        self.assertFalse(job.thread.is_alive())
+
+    def test_tool_stops_when_its_tunnel_cannot_be_checked_and_nothing_runs_after(self):
+        first, second = self.root / 'first-started', self.root / 'second-started'
+        program = self.tool_script('import pathlib, sys, time\npathlib.Path(sys.argv[1]).touch()\n'
+                                   'time.sleep(float(sys.argv[2]))\n')
+        def alive():
+            if first.exists():
+                raise OSError('the listener table could not be read')
+            return True
+        lease = _FakeLease(alive)
+        def work(job):
+            job.process_tool([program, str(first), '20'], dict(os.environ), tunnel=lease)
+            job.process_tool([program, str(second), '0'], dict(os.environ))
+            return {'status': 'completed'}
+        job = lc.LifecycleJob('dump', work, CONNECTION)
+        began = time.monotonic()
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05):
+            result = job.run()
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(result['state'], 'failed', result)
+        self.assertEqual(result['error'],
+                         'The SSH tunnel through bastion.example closed while the job ran, so myflames stopped '
+                         'test-tool. Nothing more was sent through the tunnel. Try again.')
+        self.assertEqual(result['result']['status'], 'failed')  # A read: nothing on the server is unknown.
+        self.assertTrue(first.exists())
+        self.assertFalse(second.exists())
+        self.assertFalse(job.cancelled.is_set())
+        self.assertIsNone(job.process)
+
+    def test_tool_runs_to_its_end_while_its_tunnel_lease_stays_alive(self):
+        lease = _FakeLease(lambda: True)
+        program = self.tool_script('import time\ntime.sleep(0.4)\nprint("done")\n')
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05):
+            stdout, unused = job.process_tool([program], dict(os.environ), tunnel=lease)
+        self.assertEqual(stdout.strip(), 'done')
+        self.assertGreater(lease.checks, 0)
 
     def test_connection_values_are_copied_before_background_start(self):
         tools = self.native_tools()
