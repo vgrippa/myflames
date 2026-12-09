@@ -345,14 +345,17 @@ class TestKnownIssueTiming(unittest.TestCase):
         return best
 
     def _assert_linear(self, make, small=1500, fn=None):
-        """Assert ratio-bound linearity on CPU time (>= 50 ms samples): 4n stays within 6x of n."""
+        """Assert ratio-bound linearity on CPU time: the small input grows until one
+        call costs at least 50 ms, and 4n stays within 8x of n (linear is about
+        4x, quadratic about 16x)."""
         run = dbops.redact if fn is None else fn
-        small_text = make(small)
-        large_text = make(small * 4)
-        t_small = self._best_time(run, small_text)
-        t_large = self._best_time(run, large_text)
+        t_small = self._best_time(run, make(small))
+        while t_small < 0.05 and small < 400000:
+            small *= 2
+            t_small = self._best_time(run, make(small))
+        t_large = self._best_time(run, make(small * 4))
         self.assertLess(
-            t_large, 6.0 * t_small,
+            t_large, 8.0 * t_small,
             "non-linear growth: n=%d took %.5fs, 4n=%d took %.5fs (%.2fx)"
             % (small, t_small, small * 4, t_large, t_large / max(t_small, 1e-9)),
         )

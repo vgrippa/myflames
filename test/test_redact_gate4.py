@@ -282,10 +282,13 @@ class TestGate4BackslashRunLinearity(unittest.TestCase):
 
         small = 2000
         t_small = self._best_cpu_time(walk_every_pos, "\\" * small)
+        while t_small < 0.05 and small < 400000:
+            small *= 2
+            t_small = self._best_cpu_time(walk_every_pos, "\\" * small)
         t_large = self._best_cpu_time(walk_every_pos, "\\" * (small * 4))
         ratio = t_large / max(t_small, 1e-9)
         self.assertLess(
-            t_large, 6.0 * t_small,
+            t_large, 8.0 * t_small,
             "backslash_run_end per-position walk non-linear: n=%d took %.5fs, 4n=%d took %.5fs (%.2fx)"
             % (small, t_small, small * 4, t_large, ratio),
         )
