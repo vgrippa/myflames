@@ -59,43 +59,17 @@ import hashlib
 import math
 import os
 import re
-import time
 
-from .dbops import redact
+from .dbops import REDACT_CPU_BUDGET_S, REDACT_OMITTED, RedactBudget, redact, redact_omitted_note
 from .discover import _restore_digest_placeholders
 
-#: CPU-time budget for redacting one slow-log report's shown statements; once
-#: spent (or on an unexpected redaction error), remaining text fails closed.
-REDACT_CPU_BUDGET_S = 0.5
-REDACT_OMITTED = "[redacted] (statement omitted)"
 
 
-class _RedactBudget(object):
-    """Bound CPU time spent projecting statement text through redaction."""
+def _budget():
+    """The redaction budget of one report (dbops.RedactBudget); this module's
+    names are read here so a test can replace them."""
+    return RedactBudget(REDACT_CPU_BUDGET_S, redact)
 
-    def __init__(self, limit_s=None):
-        self.limit_s = REDACT_CPU_BUDGET_S if limit_s is None else limit_s
-        self.used_s = 0.0
-        self.exhausted = self.limit_s <= 0.0
-
-    def redact(self, text):
-        """Return ``(projected_text, changed, omitted)``."""
-        if text is None:
-            return None, False, False
-        if self.exhausted:
-            return REDACT_OMITTED, True, True
-        t0 = time.process_time()
-        try:
-            out = redact(text)
-        except Exception:
-            return REDACT_OMITTED, True, True
-        finally:
-            self.used_s += time.process_time() - t0
-            if self.used_s >= self.limit_s:
-                self.exhausted = True
-        if not isinstance(out, str):
-            return REDACT_OMITTED, True, True
-        return out, out != text, False
 
 SCHEMA_VERSION = "slow-log-1.0"
 #: The largest file read (bytes).
@@ -1277,12 +1251,15 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
     items.sort(key=lambda s: (-_sort_value(s, key), -s["total_ms"], s["digest_text"]))
     shown = items[:limit]
     rest = items[limit:]
-    budget = _RedactBudget()
+    budget = _budget()
+    budget.prime([t for item in shown for t in (item["digest_text"], item["sample_text"])])
+    omitted_rows = 0
     for item in shown:
         raw_digest = item["digest_text"]
         raw_sample = item["sample_text"]
         redacted_sample, sample_changed, sample_omitted = budget.redact(raw_sample)
         redacted_digest, digest_changed, digest_omitted = budget.redact(raw_digest)
+        omitted_rows += 1 if digest_omitted or sample_omitted else 0
         if digest_changed and not digest_omitted:
             redacted_digest = _restore_digest_placeholders(raw_digest, redacted_digest)
             digest_changed = redacted_digest != raw_digest
@@ -1333,6 +1310,8 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
     if clock is None:
         clock = clock_summary(set(stats.zones), sum(stats.zones.values()), stats.local_offset)
     notes = list(extra_notes)
+    if omitted_rows:
+        notes.append(redact_omitted_note(omitted_rows))
     if stats.inferred:
         notes.append("%s %s before the log's first # Time line got %s time from SET timestamp at %s." % (
             _n(stats.inferred), "entry" if stats.inferred == 1 else "entries",

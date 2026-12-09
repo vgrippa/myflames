@@ -675,6 +675,83 @@ class TestSensitiveInnoDBStatus(unittest.TestCase):
         self.assertTrue(report["raw"]["truncated"])
         self.assertIn("[redacted]", report["raw"]["text"])
 
+    def test_innodb_status_raw_redacts_bare_identifier_set_after_header_apostrophe_and_odd_quote(self):
+        tok_jwt = "tokLIVEjwt9f8e7d"
+        tok_api = "tokLIVEapi4c3b2a"
+        tok_odd = "tokLIVEodd7a6b5c"
+        tok_fk = "tokLIVEfk1d2e3f"
+        tok_dl = "tokLIVEdl8g9h0i"
+
+        status_text = (
+            "=====================================\n"
+            "2026-12-09 10:00:00 0x1 INNODB MONITOR OUTPUT\n"
+            "=====================================\n"
+            "Per second averages calculated from the last 10 seconds\n"
+            "------------------------\n"
+            "LATEST FOREIGN KEY ERROR\n"
+            "------------------------\n"
+            "2026-12-09 09:59:50 0x1 Transaction:\n"
+            "TRANSACTION 6001, ACTIVE 1 sec inserting\n"
+            "mysql tables in use 1, locked 1\n"
+            "MySQL thread id 701, OS thread handle 1, query id 8001 localhost app update\n"
+            "SET GLOBAL vsql_rest.jwt_secret = %s\n"
+            "Foreign key constraint fails for table `shop`.`child`:\n"
+            "------------------------\n"
+            "LATEST DETECTED DEADLOCK\n"
+            "------------------------\n"
+            "2026-12-09 09:59:55 0x1\n"
+            "*** (1) TRANSACTION:\n"
+            "TRANSACTION 6002, ACTIVE 5 sec starting index read\n"
+            "mysql tables in use 1, locked 1\n"
+            "MySQL thread id 702, OS thread handle 2, query id 8002 localhost app updating\n"
+            "UPDATE notes SET body = 'unclosed quote cut by server\n"
+            "*** (2) TRANSACTION:\n"
+            "TRANSACTION 6003, ACTIVE 3 sec starting index read\n"
+            "mysql tables in use 1, locked 1\n"
+            "MySQL thread id 703, OS thread handle 3, query id 8003 localhost app updating\n"
+            "SET GLOBAL vsql_rest.jwt_secret = %s\n"
+            "*** WE ROLL BACK TRANSACTION (2)\n"
+            "------------\n"
+            "TRANSACTIONS\n"
+            "------------\n"
+            "Trx id counter 6010\n"
+            "Purge done for trx's n:o < 6000 undo n:o < 0 state: running but idle\n"
+            "History list length 5\n"
+            "LIST OF TRANSACTIONS FOR EACH SESSION:\n"
+            "---TRANSACTION 6004, ACTIVE 15 sec\n"
+            "mysql tables in use 0, locked 0\n"
+            "MySQL thread id 704, OS thread handle 4, query id 8004 localhost dba executing\n"
+            "SET GLOBAL vsql_rest.jwt_secret = %s\n"
+            "---TRANSACTION 6005, ACTIVE 12 sec\n"
+            "mysql tables in use 0, locked 0\n"
+            "MySQL thread id 705, OS thread handle 5, query id 8005 localhost dba executing\n"
+            "SET PERSIST vsql_sys_var_sensitive_test.api_token = %s\n"
+            "---TRANSACTION 6006, ACTIVE 10 sec\n"
+            "mysql tables in use 1, locked 1\n"
+            "MySQL thread id 706, OS thread handle 6, query id 8006 localhost app executing\n"
+            "SELECT 'another session odd quote\n"
+            "---TRANSACTION 6007, ACTIVE 8 sec\n"
+            "mysql tables in use 0, locked 0\n"
+            "MySQL thread id 707, OS thread handle 7, query id 8007 localhost dba executing\n"
+            "SET GLOBAL vsql_rest.jwt_secret = %s\n"
+            "----------------------------\n"
+            "END OF INNODB MONITOR OUTPUT\n"
+            "============================\n"
+        ) % (tok_fk, tok_dl, tok_jwt, tok_api, tok_odd)
+
+        report = innodb_status.compute_report(status_text, {"version": "8.4.11"}, {"Uptime": "1000"}, raw=True)
+        blob = json.dumps(report)
+        for secret in (tok_fk, tok_dl, tok_jwt, tok_api, tok_odd):
+            self.assertNotIn(secret, blob)
+        self.assertIn("SET GLOBAL vsql_rest.jwt_secret = [redacted]", report["raw"]["text"])
+        self.assertIn("SET PERSIST vsql_sys_var_sensitive_test.api_token = [redacted]", report["raw"]["text"])
+        # Also verify the case with NO header apostrophe, only another session's odd quote before the bare SET.
+        no_header_quote = status_text.replace("trx's", "trxs")
+        report2 = innodb_status.compute_report(no_header_quote, {"version": "8.4.11"}, {"Uptime": "1000"}, raw=True)
+        blob2 = json.dumps(report2)
+        for secret in (tok_fk, tok_dl, tok_jwt, tok_api, tok_odd):
+            self.assertNotIn(secret, blob2)
+
 
 if __name__ == "__main__":
     unittest.main()

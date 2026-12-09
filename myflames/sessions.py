@@ -67,11 +67,11 @@ Verified against server source (mysql-server 9.7 "M/", mariadb-server 13.0
   reset (see health.py for both engines' refusal counters).
 """
 import re
-import time
 
 from .server_info import product_name, server_label
 from .connector import ConnectorError
-from .dbops import CREDENTIAL_MESSAGE_OMITTED, _credential_message, redact
+from .dbops import (CREDENTIAL_MESSAGE_OMITTED, REDACT_CPU_BUDGET_S, REDACT_OMITTED, RedactBudget,
+                    _SECRET_VARIABLES, _credential_message, redact, redact_omitted_note)
 from .discover import _processlist_source
 from .health import CONNECTIONS_USED_PCT, _grade
 from .perf_common import _count_text, _duration_text, _number, _round
@@ -79,38 +79,13 @@ from .locks import (transaction_scope, is_mdl_wait_state, is_group_replication_c
                     GROUP_REPLICATION_KILL_REASON, _identity_projection, _identity_row)
 from .perf_common import Reader, Server, base_report, denied, reason, show_variables
 
-#: CPU-time budget for redacting one report's statement text; once spent (or on
-#: an unexpected redaction error), remaining text fails closed to REDACT_OMITTED.
-REDACT_CPU_BUDGET_S = 0.5
-REDACT_OMITTED = "[redacted] (statement omitted)"
 
 
-class _RedactBudget(object):
-    """Bound CPU time spent projecting statement text through redaction."""
+def _budget():
+    """The redaction budget of one report (dbops.RedactBudget); this module's
+    names are read here so a test can replace them."""
+    return RedactBudget(REDACT_CPU_BUDGET_S, redact)
 
-    def __init__(self, limit_s=None):
-        self.limit_s = REDACT_CPU_BUDGET_S if limit_s is None else limit_s
-        self.used_s = 0.0
-        self.exhausted = self.limit_s <= 0.0
-
-    def redact(self, text):
-        """Return ``(projected_text, changed, omitted)``."""
-        if text is None:
-            return None, False, False
-        if self.exhausted:
-            return REDACT_OMITTED, True, True
-        t0 = time.process_time()
-        try:
-            out = redact(text)
-        except Exception:
-            return REDACT_OMITTED, True, True
-        finally:
-            self.used_s += time.process_time() - t0
-            if self.used_s >= self.limit_s:
-                self.exhausted = True
-        if not isinstance(out, str):
-            return REDACT_OMITTED, True, True
-        return out, out != text, False
 
 SCHEMA_VERSION = "sessions-1.0"
 #: Sessions statements carry the myflames prefix so ``top`` excludes them.
@@ -406,6 +381,33 @@ def check_history_id(connection_id):
     return connection_id
 
 
+#: ER_WRONG_VALUE_FOR_VAR and ER_PARSE_ERROR: their message echoes the rejected
+#: value or the statement near the error, in the lc_messages language.
+_ECHO_ERRNOS = (1231, 1064)
+_NAME_FOLD = re.compile(r"[`\s]+")
+
+
+def _names_secret_variable(text):
+    """True when *text* names a variable of the secret inventory (any case,
+    backquoted parts, dashes for underscores)."""
+    folded = _NAME_FOLD.sub("", text.lower()).replace("-", "_")
+    return any(name in folded for name in _SECRET_VARIABLES)
+
+
+def _may_echo_credential(errno, message, raw_sql):
+    """For errors 1231 and 1064: the message names an inventory variable, or
+    the statement text is missing or cut (Performance Schema ends a cut
+    SQL_TEXT with "...", storage/perfschema/table_helper.cc:567-575; this
+    read keeps TEXT_CAP characters), so redaction of the SQL cannot say
+    whether the statement carried a credential."""
+    from .locks import TEXT_CAP
+    if errno not in _ECHO_ERRNOS:
+        return False
+    if not raw_sql or raw_sql.endswith("...") or len(raw_sql) >= TEXT_CAP:
+        return True
+    return _names_secret_variable(message)
+
+
 def sessions_history(conn, connection_id):
     """At most ten completed statement events for one live client thread.
 
@@ -449,9 +451,10 @@ def sessions_history(conn, connection_id):
         if denied(exc) or _needs_process(exc):
             return unavailable("This account cannot read Performance Schema statement history or its setup.")
         raise
-    budget = _RedactBudget()
-    for row in rows[:HISTORY_LIMIT]:
-        row = list(row) + [None] * (8 - len(row))
+    rows = [list(row) + [None] * (8 - len(row)) for row in rows[:HISTORY_LIMIT]]
+    budget = _budget()
+    budget.prime([t for row in rows for t in ((row[1] or "")[:TEXT_CAP], row[7])])
+    for row in rows:
         timer = _number(row[2])
         raw_sql = row[1][:TEXT_CAP] if row[1] else None
         sql_text, sql_changed, _ = budget.redact(raw_sql)
@@ -460,7 +463,7 @@ def sessions_history(conn, connection_id):
         raw_msg = row[7]
         has_error = bool((errors and errors > 0) or (errno and errno > 0))
         if raw_msg:
-            if sql_changed and has_error:
+            if has_error and (sql_changed or _may_echo_credential(errno, raw_msg, row[1])):
                 # Follow AuditTrail.complete: localized ER_WRONG_VALUE_FOR_VAR
                 # and 1064 syntax echoes can carry the rejected credential in
                 # any lc_messages language, so keep only the error number.
@@ -606,23 +609,29 @@ def _assess(session):
 
 def _project_sessions(listed):
     """Project info, info_short and last_statement through budgeted redaction
-    for the rows a report returns."""
-    budget = _RedactBudget()
+    for the rows a report returns, shortest text first; a row whose text the
+    budget omitted carries info_omitted (last_statement_omitted)."""
+    budget = _budget()
+    budget.prime([t for s in listed for t in (s["info"], s["last_statement"])])
     for s in listed:
         raw_info = s["info"]
+        s["info_omitted"] = False
         if raw_info:
-            info, info_changed, _ = budget.redact(raw_info)
+            info, info_changed, info_omitted = budget.redact(raw_info)
             s["info"] = info
             s["info_short"] = _short(info) if info else None
             s["info_redacted"] = info_changed
+            s["info_omitted"] = info_omitted
         else:
             s["info_short"] = None
             s["info_redacted"] = False
         raw_last = s["last_statement"]
+        s["last_statement_omitted"] = False
         if raw_last:
-            last, last_changed, _ = budget.redact(raw_last)
+            last, last_changed, last_omitted = budget.redact(raw_last)
             s["last_statement"] = last
             s["last_statement_redacted"] = last_changed
+            s["last_statement_omitted"] = last_omitted
         else:
             s["last_statement_redacted"] = False
     return listed
@@ -877,6 +886,7 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
     if locked_only:
         matched.sort(key=lambda s: (not s["root_blocker"], -s["blocks_total"]))
     listed = _project_sessions(matched[:limit])
+    omitted_rows = sum(1 for s in listed if s["info_omitted"] or s["last_statement_omitted"])
 
     def ids(flag, seconds):
         chosen = [s for s in matched if flag in s["flags"] and "own_connection" not in s["flags"]]
@@ -898,6 +908,8 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
     if truncated_read:
         notes.append("More than %s sessions; only the %s with the longest time were read, so the summary is "
                      "partial." % ("{:,}".format(READ_CAP), "{:,}".format(READ_CAP)))
+    if omitted_rows:
+        notes.append(redact_omitted_note(omitted_rows))
     if any(s["info_truncated"] for s in sessions):
         if source == "performance_schema.processlist":
             notes.append("Some statements are cut off: performance_schema.processlist keeps only the first %d "

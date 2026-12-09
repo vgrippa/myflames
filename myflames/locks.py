@@ -346,24 +346,43 @@ def _cap(text, limit):
     return text, False
 
 
-def _redact_sql(text, cache=None):
-    """Project SQL text through dbops.redact, preserving None/empty strings."""
+def _redact_sql(text, budget=None):
+    """Project SQL text through the report's dbops.RedactBudget (a fresh one
+    when None), preserving None/empty strings. Past the budget, or on a
+    redaction error, the text is dbops.REDACT_OMITTED."""
     if not text:
         return text
-    if cache is not None:
-        if text not in cache:
-            cache[text] = dbops.redact(text)
-        return cache[text]
-    return dbops.redact(text)
+    return (budget if budget is not None else dbops.RedactBudget()).redact(text)[0]
 
 
-def _redact_cap(text, limit):
-    """Redact *text* and cap it to *limit* characters, preserving raw truncation."""
+def _redact_cap(text, limit, budget=None):
+    """Redact *text* through *budget* (as _redact_sql) and cap it to *limit*
+    characters, preserving raw truncation."""
     if text is None:
         return None, False
     raw_cut = len(text) > limit
-    capped, cut = _cap(dbops.redact(text), limit)
+    capped, cut = _cap(_redact_sql(text, budget), limit)
     return capped, raw_cut or cut
+
+
+_STATEMENT_KEYS = ("statement", "query", "current_statement", "last_statement", "info")
+
+
+def _mark_omitted(*parts):
+    """Set info_omitted on every row (a dict) of *parts* whose statement text
+    the redaction budget omitted; return how many rows that is."""
+    count, seen, stack = 0, set(), list(parts)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict) and id(item) not in seen:
+            seen.add(id(item))
+            if any(item.get(k) == dbops.REDACT_OMITTED for k in _STATEMENT_KEYS):
+                item["info_omitted"] = True
+                count += 1
+            stack.extend(v for v in item.values() if isinstance(v, (dict, list)))
+    return count
 
 
 def innodb_lock_tables(engine, ver):
@@ -646,7 +665,8 @@ def alter_table_preflight(conn, schema, table, engine, version, ps_on, limit=500
     # lower_case_table_names can normalize the user's identifier casing.
     target_locks = list(r.mdl_locks)
     owners = {m["connection_id"] for m in target_locks if m["status"] == "GRANTED"}
-    redacted = {}
+    redacted = dbops.RedactBudget()
+    redacted.prime([t["query"] for t in r.trx])
     result.update(metadata_locks=target_locks,
                   transactions=[dict(t, query=_redact_sql(t["query"], redacted))
                                 for t in r.trx if t["connection_id"] in owners],
@@ -656,10 +676,15 @@ def alter_table_preflight(conn, schema, table, engine, version, ps_on, limit=500
                   truncated=any(r.truncated.values()))
     try:
         _read_sessions(conn, r)
+        redacted.prime([v["info"] for k, v in r.sessions.items() if k in owners])
         result["sessions"] = [dict(v, info=_redact_sql(v["info"], redacted))
                               for k, v in r.sessions.items() if k in owners]
     except (ConnectorError, ValueError) as exc:
         r.note("Current statements could not be read: " + str(exc))
+    omitted = _mark_omitted(result["transactions"], result["unattributed_transactions"],
+                            result.get("sessions") or [])
+    if omitted:
+        r.note(dbops.redact_omitted_note(omitted))
     if not result["metadata_known"] or not result["transactions_known"] or result["truncated"]:
         r.note("The lock snapshot is incomplete; an empty list does not prove the table is free of blockers.")
     if result["unattributed_transactions"]:
@@ -1769,10 +1794,66 @@ def _status_lock(line, engine):
             "mode_label": label, "explain": why, "records": []}
 
 
-def parse_latest_deadlock(status, engine="mysql"):
+#: A line that ends a session's statement in SHOW ENGINE INNODB STATUS: the
+#: server's own lines after it in a transaction, deadlock or foreign key block.
+_STATUS_STATEMENT_END = re.compile(
+    r"^(?:\*\*\* |---TRANSACTION |-{3,}$|={3,}$|Trx read view|------- TRX HAS BEEN WAITING|TABLE LOCK table|"
+    r"RECORD LOCKS |Record lock, heap no|\d+ LOCKS PRINTED FOR THIS TRX|Foreign key constraint fails|"
+    r"Error in foreign key|\.\.\. truncated\.\.\.$|TRANSACTION \d+, |mysql tables in use |"
+    r"(?:LOCK WAIT |ROLLING BACK |COMMITTING )?\d+ lock struct\(s\))")
+
+
+def status_statement_blocks(lines):
+    """``[(start, end)]``: the line ranges of the session statements in
+    SHOW ENGINE INNODB STATUS *lines*, each after a "MySQL thread id" line."""
+    blocks, i = [], 0
+    while i < len(lines):
+        if _THREAD.match(lines[i]):
+            start = i = i + 1
+            while i < len(lines) and not _THREAD.match(lines[i]) and not _STATUS_STATEMENT_END.match(lines[i]):
+                i += 1
+            if i > start:
+                blocks.append((start, i))
+            continue
+        i += 1
+    return blocks
+
+
+def redact_status_text(text, budget=None):
+    """SHOW ENGINE INNODB STATUS text (or a section of it) projected through
+    redaction: each session's statement block (the lines after a "MySQL
+    thread id" line) is redacted on its own and spliced in, then the whole
+    text gets the document pass. Alone, the document pass can read a
+    statement as quoted text after an odd quote earlier in the output (the
+    server's "Purge done for trx's n:o" header, storage/innobase/lock/
+    lock0lock.cc, or another session's statement) and keep a value set with a
+    bare identifier. Returns ``(text, omitted)``."""
+    if text is None:
+        return None, False
+    if budget is None:
+        budget = dbops.RedactBudget()
+    lines = text.split("\n")
+    blocks = status_statement_blocks(lines)
+    bodies = ["\n".join(lines[a:b]) for a, b in blocks]
+    budget.prime([body.strip() for body in bodies])
+    for (a, b), body in reversed(list(zip(blocks, bodies))):
+        core = body.strip()
+        if not core:
+            continue
+        projected, _, _ = budget.redact(core)
+        lead = body[:len(body) - len(body.lstrip())]
+        trail = body[len(body.rstrip()):]
+        lines[a:b] = [lead + projected + trail]
+    out, _, omitted = budget.redact("\n".join(lines))
+    return out, omitted
+
+
+def parse_latest_deadlock(status, engine="mysql", budget=None, with_raw=True):
     """Parse the LATEST DETECTED DEADLOCK section of SHOW ENGINE INNODB STATUS.
 
     Returns None when the server has not recorded a deadlock since it started.
+    Statement text goes through *budget* (dbops.RedactBudget); without
+    *with_raw*, ``raw`` is None and the section's text is not redacted.
     """
     if not status:
         return None
@@ -1785,7 +1866,14 @@ def parse_latest_deadlock(status, engine="mysql"):
     nxt = _SECTION.search("\n" + body)
     if nxt:
         body = body[:max(nxt.start() - 1, 0)]
-    raw, raw_cut = _redact_cap(body.rstrip("\n"), RAW_DEADLOCK_CAP)
+    if budget is None:
+        budget = dbops.RedactBudget()
+    raw, raw_cut = None, False
+    if with_raw:
+        raw_body = body.rstrip("\n")
+        raw, _ = redact_status_text(raw_body, budget)
+        raw, raw_cut = _cap(raw, RAW_DEADLOCK_CAP)
+        raw_cut = raw_cut or len(raw_body) > RAW_DEADLOCK_CAP
     when = re.match(r"\s*(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})", body)
     result = {"detected_at": when.group(1) if when else None, "transactions": [],
               "victim": None, "victim_trx_id": None, "raw": raw, "raw_truncated": raw_cut}
@@ -1808,7 +1896,7 @@ def parse_latest_deadlock(status, engine="mysql"):
                            "conflicts_with": [], "victim": False}
                 result["transactions"].append(current)
                 section = "trx"
-                i = _parse_trx_block(lines, i + 1, current)
+                i = _parse_trx_block(lines, i + 1, current, budget)
                 continue
             current = next((t for t in result["transactions"] if t["n"] == n), current)
             section = "holds" if title.group(2).startswith("HOLDS") else "waiting"
@@ -1879,7 +1967,7 @@ def _signed_int(hex_text):
     return int(hex_text, 16) - (1 << (len(hex_text) * 4 - 1))
 
 
-def _parse_trx_block(lines, i, trx):
+def _parse_trx_block(lines, i, trx, budget=None):
     """Fill *trx* from the TRANSACTION block; return the index after it."""
     statement = []
     after_thread = False
@@ -1916,7 +2004,7 @@ def _parse_trx_block(lines, i, trx):
             statement.append(line)
         i += 1
     text = "\n".join(statement).strip()
-    trx["statement"], _ = _redact_cap(text, TEXT_CAP) if text else (None, False)
+    trx["statement"], _ = _redact_cap(text, TEXT_CAP, budget) if text else (None, False)
     return i
 
 
@@ -2118,7 +2206,11 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements, redacted=None):
 
 def _assemble(r, deadlock, waits_only):
     last = getattr(r, "last_statements", {})
-    redacted = {}
+    # One budget for the report, shortest statement first, so a few long
+    # statements cannot spend what ordinary rows need.
+    redacted = dbops.RedactBudget()
+    redacted.prime([s.get("info") for s in r.sessions.values()] + [t["query"] for t in r.trx]
+                   + list(last.values()))
     tree, roots, nodes = _build_tree(r, r.waits, r.mdl_waits, last, redacted=redacted)
     ddl_waits = _ddl_waits(r, nodes, last, redacted=redacted) if r.scope != "deadlock" else []
     involved = set()
@@ -2194,8 +2286,11 @@ def _assemble(r, deadlock, waits_only):
         })
     mdl = sorted(r.mdl_locks, key=lambda m: (m["status"] != "PENDING", m["object_type"] or "",
                                               m["schema"] or "", m["name"] or ""))
+    omitted = _mark_omitted(tree, ddl_waits, transactions, waits, mdl_waits)
 
     notes = list(r.notes)
+    if omitted:
+        notes.append(dbops.redact_omitted_note(omitted))
     if r.caps["data_locks_global_latch"] and r.ps_on and r.scope != "deadlock":
         notes.insert(0, "Reading performance_schema.data_locks and data_lock_waits on MySQL %s "
                         "holds InnoDB's global lock-system latch while each batch is copied, which "

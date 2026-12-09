@@ -6184,6 +6184,74 @@ def redact(text, password=None, quoted=True):
     return text
 
 
+#: CPU-time budget, in seconds of the calling thread's CPU, for redacting the
+#: statement text of one report (Processlist, Top statements, slow log, Locks,
+#: InnoDB status). Once spent, or on an unexpected redaction error, the
+#: remaining text fails closed to REDACT_OMITTED.
+REDACT_CPU_BUDGET_S = 0.5
+REDACT_OMITTED = "[redacted] (statement omitted)"
+#: The calling thread's CPU clock: other request threads (Refresh all) must not
+#: spend this report's budget, as time.process_time() would.
+_thread_cpu = getattr(time, "thread_time", time.process_time)
+
+
+class RedactBudget(object):
+    """Bound the CPU time one report spends projecting statement text through
+    :func:`redact`. :meth:`prime` redacts the report's texts shortest first,
+    so a few long statements cannot spend the budget ordinary rows need;
+    :meth:`redact` answers ``(projected_text, changed, omitted)`` from that
+    work, or redacts a text it has not seen while the budget lasts."""
+
+    def __init__(self, limit_s=None, redact_fn=None):
+        self.limit_s = REDACT_CPU_BUDGET_S if limit_s is None else limit_s
+        self._redact_fn = redact_fn
+        self.used_s = 0.0
+        self.exhausted = self.limit_s <= 0.0
+        self._done = {}
+
+    def prime(self, texts):
+        """Redact *texts* (None and empty ones skipped) shortest first."""
+        pending = [t for t in dict.fromkeys(texts) if isinstance(t, str) and t and t not in self._done]
+        pending.sort(key=len)
+        for text in pending:
+            self.redact(text)
+
+    def redact(self, text):
+        """Return ``(projected_text, changed, omitted)``; None stays None."""
+        if text is None:
+            return None, False, False
+        done = self._done.get(text)
+        if done is None:
+            done = self._run(text)
+            self._done[text] = done
+        return done
+
+    def _run(self, text):
+        if self.exhausted:
+            return REDACT_OMITTED, True, True
+        fn = self._redact_fn if self._redact_fn is not None else redact
+        t0 = _thread_cpu()
+        try:
+            out = fn(text)
+        except Exception:
+            return REDACT_OMITTED, True, True
+        finally:
+            self.used_s += _thread_cpu() - t0
+            if self.used_s >= self.limit_s:
+                self.exhausted = True
+        if not isinstance(out, str):
+            return REDACT_OMITTED, True, True
+        return out, out != text, False
+
+
+def redact_omitted_note(count):
+    """The report note for *count* rows whose statement text RedactBudget
+    omitted."""
+    return ("Statement text of %d row%s was omitted: redacting it took longer than the report's %s s CPU "
+            "limit. Refresh, or narrow the list, to read it." % (
+                count, "" if count == 1 else "s", ("%.2f" % REDACT_CPU_BUDGET_S).rstrip("0").rstrip(".")))
+
+
 #: The keywords whose next quoted value (after whitespace and comments) is a
 #: credential in the fail-closed last pass: IDENTIFIED [WITH plugin] BY|AS;
 #: USING (IDENTIFIED VIA|WITH plugin [OR plugin] USING; an ordinary USING is

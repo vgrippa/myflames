@@ -103,46 +103,19 @@ mariadb-server checkouts):
 """
 import datetime
 import re
-import time
 
 from .connector import ConnectorError, unescape_mysql
-from .dbops import redact
+from .dbops import REDACT_CPU_BUDGET_S, REDACT_OMITTED, RedactBudget, redact, redact_omitted_note
 # Compatibility exports for one release; these primitives no longer belong to discovery.
 from .perf_common import SERVER_STATE_SQL, _denied, _reason, _server, _version_tuple, conn_identity, text_rows
 
-#: CPU-time budget for redacting one report's statement text; once spent (or on
-#: an unexpected redaction error), remaining text fails closed to REDACT_OMITTED.
-REDACT_CPU_BUDGET_S = 0.5
-REDACT_OMITTED = "[redacted] (statement omitted)"
 _DIGEST_QMARK_TAIL = re.compile(r"[ \t]*(?:[,;]|\Z)")
 
 
-class _RedactBudget(object):
-    """Bound CPU time spent projecting statement text through redaction."""
-
-    def __init__(self, limit_s=None):
-        self.limit_s = REDACT_CPU_BUDGET_S if limit_s is None else limit_s
-        self.used_s = 0.0
-        self.exhausted = self.limit_s <= 0.0
-
-    def redact(self, text):
-        """Return ``(projected_text, changed, omitted)``."""
-        if text is None:
-            return None, False, False
-        if self.exhausted:
-            return REDACT_OMITTED, True, True
-        t0 = time.process_time()
-        try:
-            out = redact(text)
-        except Exception:
-            return REDACT_OMITTED, True, True
-        finally:
-            self.used_s += time.process_time() - t0
-            if self.used_s >= self.limit_s:
-                self.exhausted = True
-        if not isinstance(out, str):
-            return REDACT_OMITTED, True, True
-        return out, out != text, False
+def _budget():
+    """The redaction budget of one report (dbops.RedactBudget); this module's
+    names are read here so a test can replace them."""
+    return RedactBudget(REDACT_CPU_BUDGET_S, redact)
 
 
 def _restore_digest_placeholders(raw, redacted):
@@ -191,7 +164,10 @@ def _project_digest_items(items, engine, version):
     from .analysis_query import prepare
     from .index_hint import no_predicate
 
-    budget = _RedactBudget()
+    budget = _budget()
+    # Shortest first: a few long statements cannot spend the budget that
+    # ordinary rows need.
+    budget.prime([t for item in items for t in (item["digest_text"], item["sample_text"])])
     for item in items:
         raw_digest = item["digest_text"]
         raw_sample = item["sample_text"]
@@ -201,6 +177,11 @@ def _project_digest_items(items, engine, version):
             redacted_digest = _restore_digest_placeholders(raw_digest, redacted_digest)
             digest_changed = redacted_digest != raw_digest
         item["sample_redacted"] = bool(sample_changed)
+        item["info_omitted"] = bool(digest_omitted or sample_omitted)
+        # The server DIGEST hashes the statement's tokens with identifier bytes
+        # (sql/sql_digest.cc), so a value written as a bare identifier could be
+        # tested offline against it: drop it when the digest text was redacted.
+        item["digest_redacted"] = bool(digest_changed)
         if digest_omitted or (sample_omitted and raw_sample is not None):
             item["capture_problem"] = "Statement text was omitted after the redaction time limit."
             item["analysis_sql"] = None
@@ -224,6 +205,8 @@ def _project_digest_items(items, engine, version):
                 item["index_hint"] = hint
         item["digest_text"] = redacted_digest
         item["sample_text"] = redacted_sample
+        if digest_changed:
+            item["digest"] = None
     return items
 
 ORDERS = {
@@ -641,6 +624,9 @@ def _top(conn, limit=20, schema=None, order="total", table=None, extra_metrics=F
             "counts them too." % ("{:,}".format(count), _ms_text(total_ms)))
     text_limits = _text_limits(conn, engine, version, max_text, items) if server_context else None
     _project_digest_items(items, engine, version)
+    omitted = sum(1 for s in items if s["info_omitted"])
+    if omitted:
+        notes.append(redact_omitted_note(omitted))
     report = {"schema_version": "top-1.0", "engine": engine, "server_version": version,
               **conn_identity(conn, engine, version),
               "order": order, "limit": limit, "schema": schema, "notes": notes,
@@ -1139,7 +1125,7 @@ def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=F
             # and _statement_flags on raw text before _project_digest_items redacts.
             "sample_text": sample,
             "sample_truncated": _sample_cut(sample, max_text),
-            "sample_redacted": False,
+            "sample_redacted": False, "info_omitted": False, "digest_redacted": False,
             "first_seen": _null(row[13]),
             "last_seen": _null(row[14]),
         }
@@ -1503,12 +1489,13 @@ def _running(conn, min_seconds=0, connection_id=None):
             raise ValueError("This user cannot read %s: %s" % (source, _reason(exc)))
         raise ValueError("Could not read the process list: " + _reason(exc))
     statements = []
-    budget = _RedactBudget()
+    rows = [list(row) + [""] * (8 - len(row)) for row in rows]
+    budget = _budget()
+    budget.prime([_null(row[7]) for row in rows])
     for row in rows:
-        row = list(row) + [""] * (8 - len(row))
         command = _null(row[4]) or ""
         raw_info = _null(row[7])
-        info = budget.redact(raw_info)[0] if raw_info is not None else None
+        info = budget.redact(raw_info)[0]
         seconds = _float(_null(row[5]))
         statements.append({
             "id": _int(row[0]), "user": _null(row[1]), "host": _null(row[2]),

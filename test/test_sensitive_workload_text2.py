@@ -66,7 +66,12 @@ class TestC1DigestTextRedaction(unittest.TestCase):
         blob = json.dumps(rep)
         self.assertNotIn(secret_jwt, blob)
         self.assertNotIn(secret_api, blob)
-        by = {s["digest"]: s for s in rep["statements"]}
+        # A redacted digest text drops the server DIGEST (H2), so key by the sample.
+        by = dict(("1234"[i] * 64, s) for s in rep["statements"] for i, name in enumerate(
+            ("SET GLOBAL vsql_rest", "SET PERSIST vsql_rest", "SET GLOBAL vsql_sys", "SET PERSIST vsql_sys"))
+            if s["digest"] is None and s["sample_text"].startswith(name))
+        self.assertEqual(len(by), 4)
+        by["5" * 64] = next(s for s in rep["statements"] if s["digest"] == "5" * 64)
         self.assertEqual(by["1" * 64]["digest_text"], "SET GLOBAL `vsql_rest` . `jwt_secret` = [redacted]")
         self.assertEqual(by["2" * 64]["digest_text"], "SET PERSIST `vsql_rest` . `jwt_secret` = [redacted]")
         self.assertEqual(
@@ -374,7 +379,9 @@ class TestC6BoundedRedaction(unittest.TestCase):
         omitted = [s for s in hrep["statements"] if s["sample_text"] == discover.REDACT_OMITTED]
         self.assertGreater(len(omitted), 0)
         for item in omitted:
-            self.assertEqual(item["digest_text"], discover.REDACT_OMITTED)
+            # Short texts are redacted first, so the short digest text is kept.
+            self.assertIn(item["digest_text"], ("SELECT SLEEP ( ? )", discover.REDACT_OMITTED))
+            self.assertTrue(item["info_omitted"])
             self.assertTrue(item["sample_redacted"])
             self.assertIsNotNone(item["capture_problem"])
 
