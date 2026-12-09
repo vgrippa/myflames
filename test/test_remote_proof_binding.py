@@ -576,6 +576,7 @@ class RemoteProofBindingTests(unittest.TestCase):
         res = self._run(planned)
         self.assertEqual(res['status'], 'done')
         self.assertEqual(res['steps'][0]['verification']['state'], 'failed')
+        self.assertIsNone(res['after_report'])
         self.assertIsNone(self.store.remote_access_get('p1')['last_proved'])
 
     def test_f3_verify_after_known_hosts_and_link_edit_never_record_last_proved(self):
@@ -625,10 +626,10 @@ class RemoteProofBindingTests(unittest.TestCase):
             return {'exit_code': 0, 'output': '', 'truncated': False, 'outcome': 'ok', 'reason': None}
 
         self.write_handler = arm_kh_on_spawn
-        with mock.patch.object(remote_actions, '_read_after_report', return_value=None):
-            res = self._run(planned)
+        res = self._run(planned)
         self.assertEqual(res['status'], 'done')
         self.assertEqual(res['steps'][0]['verification']['state'], 'failed')
+        self.assertIsNone(res['after_report'])
         self.assertIsNone(self.store.remote_access_get('p1')['last_proved'])
 
         # 2. remote_access link edited during verification (e.g. unit changed) before record_last_proved.
@@ -667,6 +668,7 @@ class RemoteProofBindingTests(unittest.TestCase):
         res2 = self._run(planned2)
         self.assertEqual(res2['status'], 'done')
         self.assertEqual(res2['steps'][0]['verification']['state'], 'failed')
+        self.assertIsNone(res2['after_report'])
         self.assertIsNone(self.store.remote_access_get('p1')['last_proved'])
 
         # 3. Direct record_last_proved refuses stale host_key_fingerprint if known_hosts already drifted.

@@ -423,7 +423,7 @@ def _policy_decision(ctx):
 
 
 def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None):
-    """Yield pending host-command audits matching this profile, SSH/unit pair, claim or gcomm UUID."""
+    """Yield pending host-command audits matching this profile, SSH/unit pair, claim, gcomm UUID or topology members."""
     placeholders = ','.join('?' for _ in HOST_CLAIM_OPERATIONS)
     if connection is None:
         rows = [row for row in workspace.store.audit_records(status='pending')
@@ -440,7 +440,11 @@ def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uu
         target = row.get('target') or {}
         if not isinstance(target, dict):
             continue
-        if target.get('profile_id') == profile_id or target.get('node') == profile_id:
+        if profile_id and (target.get('profile_id') == profile_id or target.get('node') == profile_id):
+            yield row
+            continue
+        recorded_members = target.get('member_profile_ids')
+        if profile_id and isinstance(recorded_members, list) and profile_id in recorded_members:
             yield row
             continue
         if claim is not None and target.get('host_claim') == claim:
@@ -449,12 +453,27 @@ def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uu
         if ssh_id and unit and target.get('ssh_id') == ssh_id and target.get('unit') == unit:
             yield row
             continue
+        recorded_ssh_units = target.get('member_ssh_units')
+        if ssh_id and unit and isinstance(recorded_ssh_units, list):
+            if any(isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] == ssh_id and pair[1] == unit
+                   for pair in recorded_ssh_units):
+                yield row
+                continue
         if fixed_gcomm:
+            matched_gcomm = False
             for field in ('gcomm_uuid', 'member_uuid'):
                 recorded = target.get(field)
                 if galera_recovery._uuid(recorded) and galera_recovery._fixed_uuid(recorded) == fixed_gcomm:
-                    yield row
+                    matched_gcomm = True
                     break
+            if not matched_gcomm and isinstance(target.get('member_gcomm_uuids'), list):
+                for recorded in target['member_gcomm_uuids']:
+                    if galera_recovery._uuid(recorded) and galera_recovery._fixed_uuid(recorded) == fixed_gcomm:
+                        matched_gcomm = True
+                        break
+            if matched_gcomm:
+                yield row
+                continue
 
 
 def _check_no_pending(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None):
@@ -1809,14 +1828,18 @@ def _verify_after(workspace, pre, cancel_event):
                         try:
                             updated = remote_service.record_last_proved(
                                 workspace.store, profile_id, candidate_proof,
-                                expect_revision=pre['link']['revision'],
+                                expect_revision=expected_link_core['revision'],
                             )
                             if isinstance(updated, dict) and isinstance(updated.get('revision'), int):
                                 expected_link_core['revision'] = updated['revision']
+                                pre['verified_link_core'] = dict(expected_link_core)
                             recorded_proof = candidate_proof
                             proved_record = candidate_proof
                         except ValueError:
-                            pass
+                            try:
+                                poll_guard()
+                            except RemoteActionRefusal as exc:
+                                return refusal_verification(exc)
 
                 # Cluster-specific post-verification when applicable.
                 g_status = sql_state['galera_status']
@@ -1890,17 +1913,44 @@ def _verify_after(workspace, pre, cancel_event):
 def _read_after_report(workspace, pre):
     """Best-effort post-action remote-service-1.1 report; never fails a completed run."""
     try:
-        def endpoint_guard():
-            latest = workspace.store.get('profile', pre['ctx']['profile']['id'])
-            if not isinstance(latest, dict) or not _same_endpoint(latest, pre['ctx']['profile']):
-                raise ValueError('The saved endpoint changed.')
+        profile = pre['ctx']['profile']
+        profile_id = profile['id']
+        expected_link_core = pre.get('verified_link_core') or pre.get('link_core')
+        expected_ssh = pre.get('ssh')
+        expected_ssh_hash = (
+            pre.get('ssh_record_hash')
+            or (pre.get('details') or {}).get('ssh_record_hash')
+            or (cluster_recovery._hash(expected_ssh) if isinstance(expected_ssh, dict) else None)
+        )
+        expected_trust = pre.get('trust')
+        if (not isinstance(expected_link_core, dict)
+                or not isinstance(expected_ssh, dict)
+                or not expected_ssh.get('id')
+                or not isinstance(expected_ssh_hash, str)
+                or not isinstance(expected_trust, dict)):
+            return None
 
-        conn, db_pw = _open_sql(workspace, pre['ctx']['route'], guard=endpoint_guard,
+        def report_guard():
+            latest = workspace.store.get('profile', profile_id)
+            if not isinstance(latest, dict) or not _same_endpoint(latest, profile):
+                raise ValueError('The saved endpoint changed.')
+            latest_link = workspace.store.remote_access_effective(profile_id)
+            if remote_service._link_core(latest_link) != expected_link_core:
+                raise ValueError('Remote management changed.')
+            latest_ssh = ssh_connections.get(workspace.store, expected_ssh['id'])
+            if cluster_recovery._hash(latest_ssh) != expected_ssh_hash:
+                raise ValueError('The SSH connection changed.')
+            latest_trust = cluster_recovery._host_keys(latest_ssh)
+            if latest_trust != expected_trust:
+                raise ValueError('The SSH trusted-key file changed.')
+
+        report_guard()
+        conn, db_pw = _open_sql(workspace, pre['ctx']['route'], guard=report_guard,
                                 session_password=pre.get('session_password'))
         with conn:
             return remote_service.read_service(
-                workspace.store, pre['ctx']['profile']['id'], conn,
-                guard=endpoint_guard,
+                workspace.store, profile_id, conn,
+                guard=report_guard,
                 database_password=db_pw,
                 read_only=pre['ctx']['safety']['read_only'],
             )
@@ -2240,7 +2290,7 @@ def run(payload, workspace):
         # Command exited 0: run bounded cancellable verification.
         progress.set('reading', ['done'])
         verification, _proved = _verify_after(workspace, pre, event)
-        after_report = None if verification.get('state') == 'cancelled' else _read_after_report(workspace, pre)
+        after_report = _read_after_report(workspace, pre) if verification.get('state') == 'verified' else None
         msg = verification.get('detail') or ('%s completed.' % pre['label'])
         after = {
             'exit_code': exit_code,
@@ -2343,13 +2393,19 @@ def acknowledge(payload, workspace):
     ctx = _resolve_target(workspace.store, connection, profile_id)
     link = workspace.store.remote_access_get(profile_id)
     ssh_id = link.get('ssh_connection_id') if isinstance(link, dict) else None
-    unit = link.get('unit') if isinstance(link, dict) else None
+    unit = (link.get('unit') or (link.get('last_proved') or {}).get('unit')) if isinstance(link, dict) else None
     galera_node = workspace.store.galera_node_effective(profile_id)
     gcomm_uuid = ((galera_node or {}).get('install_provenance') or {}).get('gcomm_uuid')
 
-    run_key = _run_key(workspace, profile_id)
+    store_path = os.path.abspath(str(workspace.store.path))
+    busy_keys = [_run_key(workspace, profile_id)]
+    if gcomm_uuid and galera_recovery._uuid(gcomm_uuid):
+        busy_keys.append(cluster_recovery._run_key(
+            workspace, {'node': profile_id, 'last_proved_gcomm_uuid': gcomm_uuid}))
+    if ctx.get('group_name'):
+        busy_keys.append((store_path, 'remote_cluster_topology', ctx['group_name']))
     with cluster_recovery._RUN_LOCK:
-        if run_key in cluster_recovery._RUNS:
+        if any(key in cluster_recovery._RUNS for key in busy_keys):
             raise RemoteActionRefusal(
                 'A service action is still running on this node. Cancel it and wait for its outcome.',
                 code='busy',
@@ -2363,6 +2419,18 @@ def acknowledge(payload, workspace):
                     'This node has no pending host-command audit to acknowledge.',
                     code='no_pending',
                 )
+            for row in rows:
+                target = row.get('target') or {}
+                if not isinstance(target, dict):
+                    continue
+                row_pid = target.get('profile_id')
+                row_group = target.get('group_name')
+                if ((row_pid and _run_key(workspace, row_pid) in cluster_recovery._RUNS)
+                        or (row_group and (store_path, 'remote_cluster_topology', row_group) in cluster_recovery._RUNS)):
+                    raise RemoteActionRefusal(
+                        'A service action is still running on this node or topology. Cancel it and wait for its outcome.',
+                        code='busy',
+                    )
             now = datetime.datetime.now(datetime.timezone.utc)
             for row in rows:
                 spawned_at = (row.get('target') or {}).get('spawned_at')

@@ -2379,6 +2379,26 @@ def _preflight_galera_rolling_restart(workspace, connection, profile_id, opts, c
         raise RemoteActionRefusal(_redact_text(str(exc), *collected_secrets), code='preflight_error') from None
 
 
+# Exact wsrep_local_state_comment values from Galera provider
+# (../galera/galera/src/replicator_smm_stats.cpp:28-65,263-273;
+# MariaDB wsrep-lib delegates status() to the provider at
+# ../mariadb-server/wsrep-lib/src/server_state.cpp:555-558).
+_GALERA_STATE_COMMENTS = {
+    s.casefold(): s for s in (
+        'Destroyed',
+        'Joining: State Transfer request failed',
+        'Joining: State Transfer failed',
+        'Initialized',
+        'Joining: receiving State Transfer',
+        'Joining',
+        'Joined',
+        'Synced',
+        'Donor/Desynced',
+        'Inconsistent',
+    )
+}
+
+
 def _is_galera_joining_state(g_status):
     """True when Galera is actively receiving or catching up from SST/IST (never on SST failure).
 
@@ -2420,15 +2440,34 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
     last_snapshot = {}
     recorded_proof = None
     profile = node_ctx['profile']
+    profile_id = profile['id']
     route = node_ctx['route']
     all_secrets = tuple(node_ctx.get('all_secrets') or (ssh_secret, node_ctx.get('db_password')))
+    expected_link_core = dict(node_ctx.get('link_core') or remote_service._link_core(node_ctx['link']))
+    expected_ssh_hash = node_ctx.get('ssh_record_hash') or cluster_recovery._hash(ssh)
+    expected_trust = node_ctx['trust']
 
     def poll_guard():
         if cancel_event.is_set():
             raise RemoteActionRefusal('Verification cancelled.', code='cancelled')
-        latest_profile = workspace.store.get('profile', profile['id'])
+        latest_profile = workspace.store.get('profile', profile_id)
         if not isinstance(latest_profile, dict) or not _same_endpoint(latest_profile, profile):
             raise RemoteActionRefusal('The saved endpoint changed during verification.', code='endpoint_changed')
+        latest_link = workspace.store.remote_access_effective(profile_id)
+        if remote_service._link_core(latest_link) != expected_link_core:
+            raise RemoteActionRefusal('Remote management changed during verification.', code='link_changed')
+        try:
+            latest_ssh = ssh_connections.get(workspace.store, ssh['id'])
+        except ValueError:
+            raise RemoteActionRefusal('The SSH connection was removed during verification.', code='ssh_missing') from None
+        if cluster_recovery._hash(latest_ssh) != expected_ssh_hash:
+            raise RemoteActionRefusal('The SSH connection changed during verification.', code='ssh_changed')
+        try:
+            latest_trust = cluster_recovery._host_keys(latest_ssh)
+        except ValueError as exc:
+            raise RemoteActionRefusal(str(exc), code='host_key_unknown') from None
+        if latest_trust != expected_trust:
+            raise RemoteActionRefusal('The SSH trusted-key file changed during verification.', code='host_key_changed')
 
     def _stop_on_guard(exc):
         if cancel_event.is_set() or getattr(exc, 'code', None) == 'cancelled':
@@ -2532,6 +2571,10 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                 return _stop_on_guard(exc)
             except Exception:
                 pass
+            try:
+                poll_guard()
+            except RemoteActionRefusal as exc:
+                return _stop_on_guard(exc)
 
         svc_active = svc.get('active_state') if svc else None
         g_status_now = (sql_state.get('galera_status') or {}) if sql_state is not None else {}
@@ -2565,11 +2608,17 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
 
         if cluster_kind == 'galera':
             if 'failed' in g_comment_now.lower():
+                known_comment = _GALERA_STATE_COMMENTS.get(g_comment_now.casefold())
+                detail = (
+                    'Galera state transfer failed (%s).' % known_comment
+                    if known_comment is not None
+                    else 'Galera state transfer failed (unrecognized server state comment).'
+                )
                 return dict(
                     last_snapshot,
                     state='failed',
                     local_state=_int_val(g_status_now.get('wsrep_local_state')),
-                    detail='Galera state transfer failed (%s).' % g_comment_now,
+                    detail=detail,
                 ), None
             if svc is not None and svc_active == 'failed':
                 return dict(
@@ -2589,36 +2638,29 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                 safe_host = (_redact_text(host_hostname, *all_secrets)[:255]
                              if isinstance(host_hostname, str) and host_hostname.strip() else None)
                 if safe_host is not None and not any(ch.isspace() for ch in safe_host):
-                    trust_unchanged = False
+                    candidate_proof = {
+                        'proved_at': _now_iso(),
+                        'endpoint_fingerprint': node_ctx['link']['bound']['endpoint_fingerprint'],
+                        'ssh_connection_id': node_ctx['link']['ssh_connection_id'],
+                        'unit': normal_unit,
+                        'host_key_fingerprint': expected_trust['fingerprint'],
+                        'hostname': safe_host,
+                    }
                     try:
-                        cur_link = workspace.store.remote_access_effective(profile['id'])
-                        cur_ssh = ssh_connections.get(workspace.store, ssh['id'])
-                        cur_trust = cluster_recovery._host_keys(cur_ssh)
-                        trust_unchanged = (
-                            remote_service._link_core(cur_link) == remote_service._link_core(node_ctx['link'])
-                            and cluster_recovery._hash(cur_ssh) == cluster_recovery._hash(ssh)
-                            and cur_trust == node_ctx['trust']
+                        updated = remote_service.record_last_proved(
+                            workspace.store, profile_id, candidate_proof,
+                            expect_revision=expected_link_core['revision'],
                         )
-                    except Exception:
-                        trust_unchanged = False
-                    if trust_unchanged:
-                        candidate_proof = {
-                            'proved_at': _now_iso(),
-                            'endpoint_fingerprint': node_ctx['link']['bound']['endpoint_fingerprint'],
-                            'ssh_connection_id': node_ctx['link']['ssh_connection_id'],
-                            'unit': normal_unit,
-                            'host_key_fingerprint': node_ctx['trust']['fingerprint'],
-                            'hostname': safe_host,
-                        }
+                        if isinstance(updated, dict) and isinstance(updated.get('revision'), int):
+                            expected_link_core['revision'] = updated['revision']
+                            node_ctx['verified_link_core'] = dict(expected_link_core)
+                        recorded_proof = candidate_proof
+                        proved_record = candidate_proof
+                    except ValueError:
                         try:
-                            remote_service.record_last_proved(
-                                workspace.store, profile['id'], candidate_proof,
-                                expect_revision=node_ctx['link']['revision'],
-                            )
-                            recorded_proof = candidate_proof
-                            proved_record = candidate_proof
-                        except ValueError:
-                            pass
+                            poll_guard()
+                        except RemoteActionRefusal as exc:
+                            return _stop_on_guard(exc)
 
             if cluster_kind == 'galera':
                 g_status = sql_state['galera_status']
@@ -3163,10 +3205,14 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
             'profile': pre['ctx']['profile'],
             'route': pre['ctx']['route'],
             'link': pre['link'],
+            'link_core': pre['link_core'],
+            'ssh_record_hash': pre['details']['ssh_record_hash'],
             'trust': pre['trust'],
         }
         verification, _proved = _verify_cluster_node(workspace, verify_ctx, event)
-        after_report = None if verification.get('state') == 'cancelled' else _read_after_report(workspace, pre)
+        if verify_ctx.get('verified_link_core') is not None:
+            pre['verified_link_core'] = verify_ctx['verified_link_core']
+        after_report = _read_after_report(workspace, pre) if verification.get('state') == 'verified' else None
         msg = verification.get('detail') or ('%s completed.' % pre['label'])
         after = {
             'exit_code': exit_code, 'output_sha256': output_sha256,
@@ -3335,6 +3381,7 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
     active_command = None
     all_secrets = []
     completed_steps = []
+    verified_after_ctxs = {}
     step_states = []
     remaining_plan_nodes = []
 
@@ -3703,6 +3750,8 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
                 'profile': node['profile'],
                 'route': node['route'],
                 'link': node['link'],
+                'link_core': node['link_core'],
+                'ssh_record_hash': node['binding']['ssh_record_hash'],
                 'trust': node['trust'],
             }
             verification, _proved = _verify_cluster_node(workspace, verify_ctx, event)
@@ -3743,14 +3792,27 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
                     'Stopped because %s did not verify Primary Synced (%s).' % (node['profile_name'], vstate or 'timeout'),
                 )
             node_audit.complete('ok', outcome='ok', message=verification.get('detail') or 'Restarted and Synced.', after=after)
+            verified_after_ctxs[node['profile_id']] = {
+                'ctx': {'profile': node['profile'], 'route': node['route'], 'safety': effective_safety},
+                'session_password': node['session_password'],
+                'link_core': verify_ctx.get('verified_link_core') or node['link_core'],
+                'ssh': node['ssh'],
+                'ssh_record_hash': node['binding']['ssh_record_hash'],
+                'trust': node['trust'],
+            }
             active_spawned = False
 
         # All nodes restarted and verified Primary + Synced.
         req_node = next((n for n in pre['nodes'] if n['profile_id'] == profile_id), pre['lead'])
-        after_report = _read_after_report(workspace, {
+        after_ctx = verified_after_ctxs.get(req_node['profile_id']) or {
             'ctx': {'profile': req_node['profile'], 'route': req_node['route'], 'safety': effective_safety},
             'session_password': req_node['session_password'],
-        })
+            'link_core': req_node['link_core'],
+            'ssh': req_node['ssh'],
+            'ssh_record_hash': req_node['binding']['ssh_record_hash'],
+            'trust': req_node['trust'],
+        }
+        after_report = _read_after_report(workspace, after_ctx)
         msg = 'Rolling restart completed across all %d Galera members.' % node_count
         progress.set('finished', step_states, 'done')
         return {
