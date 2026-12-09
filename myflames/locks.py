@@ -161,6 +161,17 @@ LOCK_DATA_CAP = 512
 SERVER_LOCK_DATA_MAX = 8192
 SERVER_TRX_QUERY_MAX = 1024
 RAW_DEADLOCK_CAP = 65536
+#: The most characters SHOW ENGINE INNODB STATUS prints for one session's
+#: statement: MySQL prints at most 3,000 bytes of it in a deadlock and 600
+#: elsewhere (storage/innobase/lock/lock0lock.cc:6083, 4460;
+#: handler/ha_innodb.cc:2313-2327), MariaDB a 3,072-byte buffer with the
+#: thread line (storage/innobase/handler/ha_innodb.cc:2238).
+STATUS_STATEMENT_MAX = 4096
+#: Record dumps longer than this are cut at a field line before redaction,
+#: so one pass over a piece of the status text stays short (InnoDB prints 30
+#: bytes of every field of a locked record, storage/innobase/rem/
+#: rem0rec.cc:1542-1547, so one record can print about 100,000 characters).
+STATUS_PIECE_CHARS = 16384
 DEADLOCK_RECORDS_CAP = 5
 
 KILL_NOTE = ("myflames ends a session only when you choose Kill blocker "
@@ -581,10 +592,16 @@ def lock_report(conn, limit=500, waits_only=False, deadlock_only=False, identity
             lambda sql: _q(conn, sql),
             [session.get("ps_thread_id") for session in candidates]) if ps_on else {}
         r.kill_privilege = read_kill_privilege(conn, engine, ver)
+    # One redaction budget for the whole read: the rows' statements first,
+    # shortest first, then the latest deadlock's statements and raw text.
+    budget = _report_budget(r)
     deadlock = None
     if not waits_only:
-        deadlock = _read_deadlock(conn, r)
-    return _assemble(r, deadlock, waits_only)
+        deadlock = _read_deadlock(conn, r, budget)
+        if deadlock is not None and deadlock.get("raw_omitted"):
+            r.note("Part of the latest deadlock's raw text was omitted: redacting it took longer than the "
+                   "report's %s s CPU limit. Refresh to read it." % _budget_seconds())
+    return _assemble(r, deadlock, waits_only, budget)
 
 
 def session_wait_edges(reader, server, sessions, transactions, process):
@@ -1824,15 +1841,67 @@ def status_statement_blocks(lines):
     return blocks
 
 
+_STATUS_RULE = re.compile(r"^(?:-{3,}|={3,})$")
+_STATUS_TITLE = re.compile(r"^[A-Z][A-Z /]+$")
+_STATUS_RECORD = re.compile(r"^Record lock, heap no \d+")
+
+
+def _status_pieces(lines, spliced):
+    """Cut status *lines* into the pieces redaction reads one at a time: a
+    piece ends before a thread line (which is a piece of its own), a section
+    header (a title between two rules) and a record paragraph ("Record lock,
+    heap no"), and a record dump longer than STATUS_PIECE_CHARS ends before a
+    field line. *spliced* maps a statement block's first line index to (end
+    index, its projected text), which stays whole in the piece that follows
+    its thread line."""
+    pieces, current, size = [], [], 0
+    i, n = 0, len(lines)
+    while i < n:
+        if i in spliced:
+            end, unit = spliced[i]
+            current.append(unit)
+            size += len(unit) + 1
+            i = end
+            continue
+        line = lines[i]
+        if _THREAD.match(line):
+            if current:
+                pieces.append("\n".join(current))
+            pieces.append(line)
+            current, size = [], 0
+            i += 1
+            continue
+        header = (_STATUS_RULE.match(line) and i + 2 < n and _STATUS_TITLE.match(lines[i + 1])
+                  and _STATUS_RULE.match(lines[i + 2]))
+        if current and (header or _STATUS_RECORD.match(line)
+                        or (size >= STATUS_PIECE_CHARS and _FIELD.match(line))):
+            pieces.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+        i += 1
+    if current:
+        pieces.append("\n".join(current))
+    return pieces
+
+
 def redact_status_text(text, budget=None):
     """SHOW ENGINE INNODB STATUS text (or a section of it) projected through
     redaction: each session's statement block (the lines after a "MySQL
-    thread id" line) is redacted on its own and spliced in, then the whole
-    text gets the document pass. Alone, the document pass can read a
-    statement as quoted text after an odd quote earlier in the output (the
-    server's "Purge done for trx's n:o" header, storage/innobase/lock/
-    lock0lock.cc, or another session's statement) and keep a value set with a
-    bare identifier. Returns ``(text, omitted)``."""
+    thread id" line) is redacted on its own and spliced in, then every piece
+    of the text (:func:`_status_pieces`: from one thread line, section header
+    or record paragraph to the next) gets its own pass through *budget*.
+
+    Alone, one pass over the whole text can read a statement as quoted text
+    after an odd quote earlier in the output (the server's "Purge done for
+    trx's n:o" header, storage/innobase/lock/lock0lock.cc, or another
+    session's statement) and keep a value set with a bare identifier, and a
+    statement's own line that looks like a server line (dashes, equals signs,
+    "*** ") ends its block early; a piece starts after its thread line, so the
+    rest of that statement is read from its start. Pieces keep each pass
+    short, so the budget can stop between them: a piece past the budget
+    becomes dbops.REDACT_OMITTED (consecutive ones once). Returns ``(text,
+    omitted)``, *omitted* when any piece was."""
     if text is None:
         return None, False
     if budget is None:
@@ -1841,16 +1910,27 @@ def redact_status_text(text, budget=None):
     blocks = status_statement_blocks(lines)
     bodies = ["\n".join(lines[a:b]) for a, b in blocks]
     budget.prime([body.strip() for body in bodies])
-    for (a, b), body in reversed(list(zip(blocks, bodies))):
+    spliced = {}
+    for (a, b), body in zip(blocks, bodies):
         core = body.strip()
         if not core:
             continue
         projected, _, _ = budget.redact(core)
         lead = body[:len(body) - len(body.lstrip())]
         trail = body[len(body.rstrip()):]
-        lines[a:b] = [lead + projected + trail]
-    out, _, omitted = budget.redact("\n".join(lines))
-    return out, omitted
+        spliced[a] = (b, lead + projected + trail)
+    out, omitted, last_omitted = [], False, False
+    for piece in _status_pieces(lines, spliced):
+        projected, _, piece_omitted = budget.redact(piece)
+        if piece_omitted:
+            omitted = True
+            if not last_omitted:
+                out.append(dbops.REDACT_OMITTED)
+            last_omitted = True
+            continue
+        out.append(projected)
+        last_omitted = False
+    return "\n".join(out), omitted
 
 
 def parse_latest_deadlock(status, engine="mysql", budget=None, with_raw=True):
@@ -1873,15 +1953,25 @@ def parse_latest_deadlock(status, engine="mysql", budget=None, with_raw=True):
         body = body[:max(nxt.start() - 1, 0)]
     if budget is None:
         budget = dbops.RedactBudget()
-    raw, raw_cut = None, False
+    raw, raw_cut, raw_omitted = None, False, False
     if with_raw:
         raw_body = body.rstrip("\n")
-        raw, _ = redact_status_text(raw_body, budget)
+        # Only RAW_DEADLOCK_CAP characters are returned: redact them plus one
+        # statement (so a statement that starts before the cap is whole), cut
+        # at a line end, never the whole section (record dumps can fill it).
+        source = raw_body
+        if len(source) > RAW_DEADLOCK_CAP + STATUS_STATEMENT_MAX:
+            source = source[:RAW_DEADLOCK_CAP + STATUS_STATEMENT_MAX]
+            line_end = source.rfind("\n")
+            if line_end > RAW_DEADLOCK_CAP:
+                source = source[:line_end]
+        raw, raw_omitted = redact_status_text(source, budget)
         raw, raw_cut = _cap(raw, RAW_DEADLOCK_CAP)
         raw_cut = raw_cut or len(raw_body) > RAW_DEADLOCK_CAP
     when = re.match(r"\s*(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})", body)
     result = {"detected_at": when.group(1) if when else None, "transactions": [],
-              "victim": None, "victim_trx_id": None, "raw": raw, "raw_truncated": raw_cut}
+              "victim": None, "victim_trx_id": None, "raw": raw, "raw_truncated": raw_cut,
+              "raw_omitted": raw_omitted}
     current = None
     section = None
     lock = None
@@ -2013,7 +2103,7 @@ def _parse_trx_block(lines, i, trx, budget=None):
     return i
 
 
-def _read_deadlock(conn, r):
+def _read_deadlock(conn, r, budget=None):
     if r.caps["process_privilege"] is False:
         return None
     try:
@@ -2027,7 +2117,7 @@ def _read_deadlock(conn, r):
     r.caps["deadlock"] = True
     r.caps["process_privilege"] = True
     status = rows[0][2] if rows and len(rows[0]) > 2 else ""
-    return parse_latest_deadlock(status or "", r.engine)
+    return parse_latest_deadlock(status or "", r.engine, budget)
 
 
 # ---- blocking tree -------------------------------------------------------------
@@ -2210,13 +2300,24 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements, redacted=None):
     return tree, roots, nodes
 
 
-def _assemble(r, deadlock, waits_only):
+def _budget_seconds():
+    return ("%.2f" % dbops.REDACT_CPU_BUDGET_S).rstrip("0").rstrip(".")
+
+
+def _report_budget(r):
+    """The report's redaction budget, primed with the rows' statements
+    shortest first, so a few long statements (or the deadlock's raw text,
+    read after them) cannot spend what ordinary rows need."""
+    budget = dbops.RedactBudget()
+    budget.prime([s.get("info") for s in r.sessions.values()] + [t["query"] for t in r.trx]
+                 + list(getattr(r, "last_statements", {}).values()))
+    return budget
+
+
+def _assemble(r, deadlock, waits_only, redacted=None):
     last = getattr(r, "last_statements", {})
-    # One budget for the report, shortest statement first, so a few long
-    # statements cannot spend what ordinary rows need.
-    redacted = dbops.RedactBudget()
-    redacted.prime([s.get("info") for s in r.sessions.values()] + [t["query"] for t in r.trx]
-                   + list(last.values()))
+    if redacted is None:
+        redacted = _report_budget(r)
     tree, roots, nodes = _build_tree(r, r.waits, r.mdl_waits, last, redacted=redacted)
     ddl_waits = _ddl_waits(r, nodes, last, redacted=redacted) if r.scope != "deadlock" else []
     involved = set()
@@ -2293,7 +2394,8 @@ def _assemble(r, deadlock, waits_only):
         })
     mdl = sorted(r.mdl_locks, key=lambda m: (m["status"] != "PENDING", m["object_type"] or "",
                                               m["schema"] or "", m["name"] or ""))
-    omitted = _mark_omitted(tree, ddl_waits, transactions, waits, mdl_waits)
+    omitted = _mark_omitted(tree, ddl_waits, transactions, waits, mdl_waits,
+                            (deadlock or {}).get("transactions") or [])
 
     notes = list(r.notes)
     if omitted:

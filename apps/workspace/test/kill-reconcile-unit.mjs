@@ -532,4 +532,43 @@ const missingTokenSessions = sessions.reconcileKillNote(p2Note, {
 });
 assert.equal(locks.killStateLine(missingTokenSessions), null, "missing statement_token gives killStateLine null even when text differs");
 
+// V3: Kill sessions tests its query pattern (pt-kill --match-info) only on
+// text the server returned whole. A row whose text is a projection (a value
+// shown as [redacted], or the whole statement omitted by the redaction budget)
+// never matches, so a pattern can neither select it by the placeholder's own
+// words nor miss it silently: the dialog counts it as not tested.
+const massKill = productionFunctions("MassKillDialog.tsx", ["readableText", "patternText", "patternVerdict"]);
+const OMITTED = "[redacted] (statement omitted)";
+const v11Rows = [
+  { id: 1, command: "Query", info: "SELECT SLEEP(3600) /* nightly report */", info_short: "SELECT SLEEP(3600) /* nightly report */",
+    info_redacted: false, info_omitted: false, last_statement: null },
+  { id: 2, command: "Query", info: "SELECT SLEEP(3600) /* /*!SET PASSWORD='[redacted]'\\,SET PASSWORD='[redacted]'\\",
+    info_short: "SELECT SLEEP(3600) /* /*!SET PASSWORD='[redacted]'", info_redacted: true, info_omitted: false, last_statement: null },
+  { id: 3, command: "Query", info: OMITTED, info_short: OMITTED, info_redacted: true, info_omitted: true, last_statement: null },
+  { id: 4, command: "Sleep", info: null, info_short: null, last_statement: OMITTED,
+    last_statement_redacted: true, last_statement_omitted: true },
+  { id: 5, command: "Sleep", info: null, info_short: null, last_statement: "SET PASSWORD = '[redacted]'",
+    last_statement_redacted: true, last_statement_omitted: false },
+  // An older backend without the flags: the marker alone makes the text unreadable.
+  { id: 6, command: "Query", info: "SELECT SLEEP(3600) /* SET PASSWORD='[redacted]' */", info_short: null, last_statement: null },
+  { id: 7, command: "Sleep", info: null, info_short: null, last_statement: "SELECT SLEEP(1)",
+    last_statement_redacted: false, last_statement_omitted: false },
+  { id: 8, command: "Sleep", info: null, info_short: null, last_statement: null },
+];
+const selects = pattern => v11Rows.filter(s => massKill.patternVerdict(new RegExp(pattern, "i"), s) === "match").map(s => s.id);
+const unread = pattern => v11Rows.filter(s => massKill.patternVerdict(new RegExp(pattern, "i"), s) === "unread").map(s => s.id);
+assert.deepEqual(selects("SLEEP"), [1, 7], "SLEEP selects only the rows whose text the server returned whole");
+assert.deepEqual(unread("SLEEP"), [2, 3, 4, 5, 6], "every projected row is counted as not tested");
+for (const pattern of ["state", "statement", "omit", "ment", "act", "red", "\\[redacted\\]", "password", "(statement omitted)"]) {
+  assert.deepEqual(selects(pattern), [], `${pattern} never matches a placeholder or a [redacted] value`);
+}
+assert.deepEqual(selects("^$"), [8], "a row with no text keeps today's empty-string test");
+assert.equal(massKill.patternText(v11Rows[0]), v11Rows[0].info);
+assert.equal(massKill.patternText(v11Rows[6]), "SELECT SLEEP(1)");
+for (const id of [2, 3, 4, 5, 6]) assert.equal(massKill.patternText(v11Rows[id - 1]), null, `row ${id} is a projection`);
+assert.equal(massKill.readableText("ALTER USER u IDENTIFIED BY '[redacted]'", false, false), null);
+assert.equal(massKill.readableText("ALTER TABLE t ADD c INT", false, false), "ALTER TABLE t ADD c INT");
+assert.equal(massKill.readableText("ALTER TABLE t ADD c INT", true, false), null);
+assert.equal(massKill.readableText(OMITTED, true, true), null);
+
 console.log("Kill reconciliation unit tests passed.");

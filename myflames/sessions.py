@@ -395,16 +395,36 @@ def _names_secret_variable(text):
     return any(name in folded for name in _SECRET_VARIABLES)
 
 
+def _echo_outside_sql(message, raw_sql):
+    """For error 1064: the echo in *message* (ER_PARSE_ERROR "%s near
+    '%-.80s' at line %d" in every language, mysql-server share/
+    messages_to_clients.txt:1561-1565; MariaDB "%-.80sT" ends a cut echo
+    with "...", sql/share/errmsg-utf8.txt:1707-1710), taken between the first
+    and the last apostrophe, is not part of *raw_sql*: the statement that
+    failed is another one (PREPARE s FROM @sql), whose text redaction never
+    saw."""
+    first, last = message.find("'"), message.rfind("'")
+    if first < 0 or last <= first:
+        return True
+    echo = message[first + 1:last]
+    if echo.endswith("..."):
+        echo = echo[:-3]
+    return echo not in raw_sql
+
+
 def _may_echo_credential(errno, message, raw_sql):
     """For errors 1231 and 1064: the message names an inventory variable, or
     the statement text is missing or cut (Performance Schema ends a cut
     SQL_TEXT with "...", storage/perfschema/table_helper.cc:567-575; this
-    read keeps TEXT_CAP characters), so redaction of the SQL cannot say
-    whether the statement carried a credential."""
+    read keeps TEXT_CAP characters), or a 1064 echo is not part of the
+    statement text, so redaction of the SQL cannot say whether the statement
+    carried a credential."""
     from .locks import TEXT_CAP
     if errno not in _ECHO_ERRNOS:
         return False
     if not raw_sql or raw_sql.endswith("...") or len(raw_sql) >= TEXT_CAP:
+        return True
+    if errno == 1064 and _echo_outside_sql(message, raw_sql):
         return True
     return _names_secret_variable(message)
 

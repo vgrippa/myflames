@@ -2223,6 +2223,7 @@ export type Session = {
   statement_token?: string | null;
   last_statement: string | null;
   last_statement_redacted?: boolean;
+  last_statement_omitted?: boolean;
   thread_kind: "client" | "daemon" | "replication";
   trx: SessionTrx | null;
   /** innodb: a row lock or an InnoDB table lock (INNODB_TRX LOCK WAIT); metadata; table (table-level lock). */

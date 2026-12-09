@@ -16,7 +16,7 @@ import { isRedactedSql, REDACTED_SQL_NOTICE } from "./placeholders";
 import type { SqlOpenOptions } from "./statementThread";
 import { durationText } from "./duration";
 import { KillDialog, KillResultNote, followKill, useKillReport, killRollingBack, killPollDone, killReportMatches, manualKillRefresh, reconcileTransaction, reconcileKillState, killVia, useKillPrivilege, seconds, sendKill, type KillNote, type KillTarget, type Outcome } from "./Locks";
-import { MassKillDialog } from "./MassKillDialog";
+import { MassKillDialog, readableText } from "./MassKillDialog";
 import { PrivilegeGate, privilegeResult, useLoginUser, usePrivilege, type PrivilegeGateResult } from "./privileges";
 import { useWritePolicy } from "./Connections";
 import {
@@ -52,6 +52,14 @@ const AUTO_INTERVALS = [10, 30, 60];
 const DDL_START = /^\s*(?:(?:\/\*(?:[^*]|\*(?!\/))*\*\/|--[^\n]*(?=\n|$)|#[^\n]*(?=\n|$))\s*)*(?:ALTER|CREATE|DROP|TRUNCATE|RENAME|OPTIMIZE|REPAIR)\b/i;
 export function startsDdl(text: string): boolean {
   return DDL_START.test(text);
+}
+/** The Follow progress hint for a running session, read only from text the
+ * server returned whole (readableText): never a [redacted] value or a
+ * statement the redaction budget omitted. */
+export function sessionStartsDdl(x: Session): boolean {
+  if (x.command === "Sleep") return false;
+  const text = readableText(x.info, x.info_redacted, x.info_omitted);
+  return text !== null && startsDdl(text);
 }
 const FLAGS: Record<SessionFlag, [string, "warn" | "danger" | "neutral" | "info"]> = {
   long_running: ["Long running", "warn"],
@@ -1029,7 +1037,7 @@ export function SessionsView({
                   onChange={(v) => onMinSecondsChange(Math.max(0, Math.round(+v) || 0))}
                 />
               </label>
-              {!auto && !other && report?.sessions.some(x => x.ddl || (x.command !== "Sleep" && startsDdl(x.info || ""))) &&
+              {!auto && !other && report?.sessions.some(x => x.ddl || sessionStartsDdl(x)) &&
                 <button type="button" className="text-button" onClick={() => setAuto(AUTO_INTERVALS[0])}>Follow progress</button>}
               <SearchField label="Filter sessions" value={search} onChange={setSearch} placeholder="Filter" />
             </div>

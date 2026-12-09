@@ -860,7 +860,7 @@ def parse_status(text, engine="mysql", budget=None):
     if "deadlock" in bodies:
         deadlock = parse_latest_deadlock(text, engine, budget, with_raw=False)
         if deadlock is not None:
-            deadlock = {k: v for k, v in deadlock.items() if k not in ("raw", "raw_truncated")}
+            deadlock = {k: v for k, v in deadlock.items() if k not in ("raw", "raw_truncated", "raw_omitted")}
             for trx in deadlock["transactions"]:
                 trx["info_omitted"] = trx.get("statement") == dbops.REDACT_OMITTED
         parsed["deadlock"] = deadlock
@@ -1457,16 +1457,54 @@ def _omitted_rows(sections):
     return count + (1 if (sections.get("foreign_key_error") or {}).get("info_omitted") else 0)
 
 
+_RULE_LINE = re.compile(r"^-{3,}$")
+
+
+def _listed_statements(lines, blocks):
+    """The statement blocks (from locks.status_statement_blocks) the report
+    shows, to redact before the others: the latest deadlock's and foreign key
+    error's, then those of the TOP_TRANSACTIONS started transactions open
+    longest, chosen as _transactions chooses them."""
+    ends = dict(blocks)
+    first, started = [], []
+    key, trx = None, None
+    for i, line in enumerate(lines):
+        if 0 < i < len(lines) - 1 and _RULE_LINE.match(lines[i - 1]) and _RULE_LINE.match(lines[i + 1]) \
+                and line in SECTION_KEYS:
+            key, trx = SECTION_KEYS[line], None
+            continue
+        if key == "transactions":
+            head = _TRX_LINE.match(line)
+            if head:
+                trx = {"state": None, "active_s": None, "text": None}
+                _trx_state(head.group(2), trx)
+                if trx["state"] not in ("not started", None):
+                    started.append(trx)
+                continue
+        if i in ends:
+            text = "\n".join(lines[i:ends[i]]).strip()
+            if key in ("deadlock", "foreign_key_error"):
+                first.append(text)
+            elif key == "transactions" and trx is not None and trx["text"] is None:
+                trx["text"] = text
+    started.sort(key=lambda t: -(t["active_s"] or 0))
+    return first + [t["text"] for t in started[:TOP_TRANSACTIONS] if t["text"]]
+
+
 def compute_report(text, variables, status, extra=None, raw=False):
     """The ``innodb-1.0`` sections from status *text* plus the variables and
     status read beside it. Pure: the server-reading part is innodb_report."""
     from .locks import redact_status_text, status_statement_blocks
     server = Server(variables, status)
-    # One redaction budget for the report: every statement block first,
-    # shortest first, then the raw text's document pass.
+    # One redaction budget for the report: the statements the report shows
+    # (the deadlock, the foreign key error, the listed transactions) first,
+    # then every other statement block, each group shortest first, then the
+    # raw text in pieces.
     budget = dbops.RedactBudget()
     lines = (text or "").split("\n")
-    budget.prime(["\n".join(lines[a:b]).strip() for a, b in status_statement_blocks(lines)])
+    blocks = status_statement_blocks(lines)
+    budget.prime(_listed_statements(lines, blocks))
+    budget.prime(["\n".join(lines[a:b]).strip() for a, b in blocks])
     parsed = parse_status(text, server.engine, budget)
     window = parsed["header"]["window_s"]
     if window is not None and window < 1:
@@ -1526,7 +1564,8 @@ def compute_report(text, variables, status, extra=None, raw=False):
         raw_text, cut = _cap(raw_text, RAW_CAP)
         report["raw"] = {"text": raw_text, "truncated": cut or len(text or "") > RAW_CAP, "omitted": raw_omitted}
         if raw_omitted:
-            notes.append("The raw output was omitted: redacting it took longer than the report's CPU limit.")
+            notes.append("Part of the raw output was omitted: redacting it took longer than the report's CPU "
+                         "limit. Refresh to read it.")
     omitted = _omitted_rows(parsed["sections"])
     if omitted:
         notes.append(dbops.redact_omitted_note(omitted))
