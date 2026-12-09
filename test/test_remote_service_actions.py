@@ -123,6 +123,13 @@ def _ssh_g_output(host='db1.example', port=22, user='ops', known_hosts='/tmp/kh'
     return ('\n'.join(lines) + '\n').encode('utf-8')
 
 
+# Thread handshakes: an Event wait returns as soon as the other side sets it, so a
+# long limit costs nothing when the machine is fast and keeps a loaded CI runner
+# from failing the handshake itself.
+_HANDSHAKE_S = 30.0
+_JOIN_S = 60.0
+
+
 class _FakeSqlConn(object):
     def __init__(self, owner, options):
         self.owner = owner
@@ -1328,7 +1335,7 @@ class Phase2LifecycleAndAbuseTests(RemoteActionsHarness):
         def pause_before_spawn(*args, **kwargs):
             ret = orig_claim(*args, **kwargs)
             started_pre.set()
-            proceed_pre.wait(2.0)
+            proceed_pre.wait(_HANDSHAKE_S)
             return ret
 
         holder = {}
@@ -1339,19 +1346,23 @@ class Phase2LifecycleAndAbuseTests(RemoteActionsHarness):
 
         t = threading.Thread(target=worker_pre, daemon=True)
         t.start()
-        self.assertTrue(started_pre.wait(2.0))
-        # Wrong progress_id cannot cancel.
-        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_own:
-            remote_actions.cancel({'connection': self._conn_dict(), 'profile_id': 'p1', 'progress_id': 'b' * 32}, self.workspace)
-        self.assertEqual(ctx_own.exception.code, 'not_owner')
-        # Owner cancels cleanly.
-        self.assertEqual(
-            remote_actions.cancel({'connection': self._conn_dict(), 'profile_id': 'p1',
-                                   'progress_id': p_cancel_pre['progress_id']}, self.workspace),
-            {'cancelled': True},
-        )
-        proceed_pre.set()
-        t.join(3.0)
+        try:
+            self.assertTrue(started_pre.wait(_HANDSHAKE_S), 'the run never claimed its attempt')
+            # Wrong progress_id cannot cancel.
+            with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_own:
+                remote_actions.cancel({'connection': self._conn_dict(), 'profile_id': 'p1', 'progress_id': 'b' * 32}, self.workspace)
+            self.assertEqual(ctx_own.exception.code, 'not_owner')
+            # Owner cancels cleanly.
+            self.assertEqual(
+                remote_actions.cancel({'connection': self._conn_dict(), 'profile_id': 'p1',
+                                       'progress_id': p_cancel_pre['progress_id']}, self.workspace),
+                {'cancelled': True},
+            )
+        finally:
+            proceed_pre.set()
+        t.join(_JOIN_S)
+        self.assertFalse(t.is_alive(), 'the run did not finish after the release')
+        self.assertIn('res', holder, 'the run thread raised')
         self.assertEqual(holder['res']['status'], 'refused')
         self.assertEqual(holder['res']['outcome'], 'cancelled')
 
