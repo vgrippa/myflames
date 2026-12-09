@@ -5124,7 +5124,7 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   marker is stored in `settings` under `_AUDIT_REDACTION_SETTING`
   (`audit.redaction_inventory`, the SHA-256 `_secret_inventory_hash()` of
   sorted `dbops._SECRET_VARIABLES`) together with a scrub version
-  (`_AUDIT_SCRUB_VERSION`, currently 4), so adding a secret variable later or
+  (`_AUDIT_SCRUB_VERSION`, currently 5: 3.7.1 scrubs copies stored by 3.7.0 again with the wider redaction), so adding a secret variable later or
   bumping the version scans stores already scrubbed once more without changing
   `STORE_VERSION`
   (`PRAGMA user_version`), allowing older myflames versions to keep reading

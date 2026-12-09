@@ -354,7 +354,7 @@ class TestAuditSecretScrub(unittest.TestCase):
                 self._assert_pw34_secrets_gone(store, ids)
                 marker = self._scrub_marker()
                 self.assertEqual(marker['version'], workspace_store._AUDIT_SCRUB_VERSION)
-                self.assertEqual(marker['version'], 4)
+                self.assertEqual(marker['version'], 5)
                 self.assertTrue(marker['done'])
                 self.assertEqual(marker['phase'], 'done')
                 self.assertIn('saved_scrubbed_rowid', marker)
@@ -363,12 +363,12 @@ class TestAuditSecretScrub(unittest.TestCase):
                     holder.close()
                 self._assert_pw34_secrets_off_disk(sub_path, wal)
 
-    def test_version4_done_store_is_not_rescanned(self):
+    def test_current_version_done_store_is_not_rescanned(self):
         self._seed_pw34_legacy_db()
         store = WorkspaceStore(self.path)
         store._connect().close()
         marker = self._scrub_marker()
-        self.assertEqual(marker['version'], 4)
+        self.assertEqual(marker['version'], 5)
         self.assertTrue(marker['done'])
 
         with mock.patch.object(workspace_store, '_scrub_audit_row',
@@ -379,6 +379,40 @@ class TestAuditSecretScrub(unittest.TestCase):
         self.assertEqual(scrub_row.call_count, 0)
         self.assertEqual(scrub_saved.call_count, 0)
         self.assertEqual(self._scrub_marker(), marker)
+
+    def test_version4_store_from_3_7_0_is_rescrubbed_once(self):
+        # Copies 3.7.0 stored and marked scrubbed (version 4) are scrubbed
+        # again with the wider 3.7.1 redaction, in the log and on disk.
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        secrets = ('PwSource371a', '5077486578417267', 'PwSslKey371c')
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            ids = [
+                _insert_raw_audit(conn, operation='editor_run', statements=[
+                    "CALL mysql.rds_set_external_source('db1', 3306, 'repl', '%s', 'bin.000001', 4, 0)"
+                    % secrets[0]]),
+                _insert_raw_audit(conn, operation='editor_run', statements=[
+                    "CALL mysql.rds_set_external_master('db1', 3306, 'repl', 0x%s, 'bin.000001', 4, 0)"
+                    % secrets[1]]),
+                _insert_raw_audit(conn, operation='editor_run', statements=[
+                    "CALL mysql.rds_import_binlog_ssl_material('{\"ssl_key\":\"%s\"}')" % secrets[2]]),
+            ]
+            row = conn.execute('SELECT value FROM settings WHERE key = ?',
+                               (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()
+            marker = json.loads(row[0])
+            # As 3.7.0 left it: these rows were scanned at version 4.
+            top = conn.execute('SELECT MAX(rowid) FROM audit').fetchone()[0]
+            marker.update(version=4, done=True, phase='done', scrubbed_rowid=top)
+            conn.execute('UPDATE settings SET value = ? WHERE key = ?',
+                         (json.dumps(marker), workspace_store._AUDIT_REDACTION_SETTING))
+            conn.commit()
+        WorkspaceStore(self.path)._connect().close()
+        self.assertEqual(self._scrub_marker()['version'], workspace_store._AUDIT_SCRUB_VERSION)
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            stored = ' '.join(r[0] or '' for r in conn.execute('SELECT statements FROM audit'))
+        for secret in secrets:
+            self.assertNotIn(secret, stored, secret)
+        self.assertEqual(len(ids), 3)
 
     def test_saved_query_delete_resets_saved_scrub_source(self):
         store = WorkspaceStore(self.path)
