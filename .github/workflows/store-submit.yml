@@ -1,5 +1,5 @@
 name: Microsoft Store
-run-name: "Microsoft Store ${{ inputs.action }} ${{ inputs.version }} (${{ inputs.commit }}, ${{ inputs.publish_mode }}${{ inputs.dry_run && ', dry run' || '' }})"
+run-name: "Microsoft Store ${{ inputs.action }} ${{ inputs.version }} (${{ inputs.commit }}, ${{ inputs.publish_mode }}${{ inputs.replace_pending && ', replace pending' || '' }}${{ inputs.dry_run && ', dry run' || '' }})"
 
 # Submits a released Windows x64 Store package (.appx) to the Microsoft Store
 # or checks the current Store submission status via scripts/store_submit.py.

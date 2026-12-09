@@ -72,7 +72,8 @@ def check_on_master(api_json, commit):
     ref = api_json("repos/%s/git/ref/heads/master" % REPOSITORY)
     obj = ref.get("object") if isinstance(ref, dict) else None
     master_sha = obj.get("sha") if isinstance(obj, dict) else None
-    if (not isinstance(ref, dict) or ref.get("ref") != MASTER_REF or obj.get("type") != "commit"
+    if (not isinstance(ref, dict) or ref.get("ref") != MASTER_REF
+            or not isinstance(obj, dict) or obj.get("type") != "commit"
             or not isinstance(master_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", master_sha)):
         raise Refused("cannot read %s of %s" % (MASTER_REF, REPOSITORY))
     compare = api_json("repos/%s/compare/%s...%s" % (REPOSITORY, commit, master_sha))

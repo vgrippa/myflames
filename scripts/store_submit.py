@@ -98,6 +98,7 @@ PACKAGE_DEFAULTS = {
 
 # Source: https://learn.microsoft.com/en-us/windows/uwp/monetize/get-status-for-an-app-submission
 STATUS_COMMIT_STARTED = "CommitStarted"
+CLEANUP_NONE_COMMIT_SENT = "none (commit sent)"
 ACCEPTED_SUBMISSION_STATUSES = frozenset((
     "PreProcessing",
     "Certification",
@@ -324,14 +325,19 @@ class UrllibTransport:
         except Refused:
             raise
         except urllib.error.HTTPError as err:
-            if 300 <= err.code < 400:
-                raise Refused("HTTP redirect (%d) refused" % err.code) from None
-            resp_headers = dict(err.headers.items()) if err.headers else {}
             try:
-                err_body = err.read()
+                if 300 <= err.code < 400:
+                    raise Refused("HTTP redirect (%d) refused" % err.code) from None
+                resp_headers = dict(err.headers.items()) if err.headers else {}
+                try:
+                    err_body = err.read()
+                except http.client.HTTPException as read_err:
+                    raise TransportError("%s: %s" % (type(read_err).__name__, read_err)) from read_err
+                except (urllib.error.URLError, TimeoutError, OSError) as read_err:
+                    raise TransportError(str(read_err)) from read_err
+                return HttpResponse(status=err.code, headers=resp_headers, body=err_body)
             finally:
                 err.close()
-            return HttpResponse(status=err.code, headers=resp_headers, body=err_body)
         except (urllib.error.URLError, TimeoutError, OSError) as err:
             raise TransportError(str(err)) from err
         except http.client.HTTPException as err:
@@ -899,7 +905,8 @@ def _store_api_request(
     """Send a JSON request to the Microsoft Store submission API.
 
     retry=False (create, commit) makes one attempt and raises RequestLost on a
-    transport error or 5xx; allow_not_found returns None on 404.
+    transport error, 5xx, or unreadable/non-object 2xx JSON body;
+    allow_not_found returns None on 404.
     """
     url = STORE_API_BASE + relative_path.lstrip("/")
     headers = {
@@ -927,11 +934,21 @@ def _store_api_request(
             raise RequestLost(message, details=details)
         raise Refused(message, details=details)
     if not resp.body or not resp.body.strip():
+        if not retry:
+            raise RequestLost(
+                "Store API %s %s returned an empty body (HTTP %d)" % (method, relative_path, resp.status)
+            )
         return None
     try:
-        return json.loads(resp.body.decode("utf-8"))
+        payload = json.loads(resp.body.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as err:
-        raise Refused("Store API %s %s returned invalid JSON: %s" % (method, relative_path, err)) from None
+        message = "Store API %s %s returned invalid JSON: %s" % (method, relative_path, err)
+        if not retry:
+            raise RequestLost(message) from None
+        raise Refused(message) from None
+    if not retry and not isinstance(payload, dict):
+        raise RequestLost("Store API %s %s returned a non-object JSON body" % (method, relative_path))
+    return payload
 
 
 def _require_en_us_base_listing(submission, label):
@@ -1205,10 +1222,10 @@ def _create_submission(client, token, redactor, record_base, record_path):
     )
 
 
-def _commit_submission(client, token, redactor, submission_id):
+def _commit_submission(client, token, redactor, submission_id, known_status):
     """POST commit once (never retried); after a lost answer, continue only if the commit started."""
     try:
-        _store_api_request(
+        payload = _store_api_request(
             client,
             token,
             redactor,
@@ -1216,23 +1233,41 @@ def _commit_submission(client, token, redactor, submission_id):
             "applications/%s/submissions/%s/commit" % (STORE_APP_ID, submission_id),
             retry=False,
         )
-        return
+        raw_status = payload.get("status") if isinstance(payload, dict) else None
+        if isinstance(raw_status, str):
+            clean = sanitize_line(redactor.scrub(raw_status))
+            if clean:
+                return clean
+        return known_status
     except RequestLost as err:
         lost_reason = sanitize_line(redactor.scrub(str(err)))
-    payload = _store_api_request(
-        client,
-        token,
-        redactor,
-        "GET",
-        "applications/%s/submissions/%s/status" % (STORE_APP_ID, submission_id),
-    )
-    status = sanitize_line(redactor.scrub(str(payload.get("status", "")))) if isinstance(payload, dict) else ""
-    if status not in COMMIT_REACHED_STATUSES:
+    try:
+        payload = _store_api_request(
+            client,
+            token,
+            redactor,
+            "GET",
+            "applications/%s/submissions/%s/status" % (STORE_APP_ID, submission_id),
+        )
+    except Refused as status_err:
         raise Refused(
-            "commit of submission %s got no usable answer (%s) and its status is %s"
+            "commit of submission %s may have started; check Partner Center; nothing was deleted "
+            "(%s; status check failed: %s)"
+            % (submission_id, lost_reason, sanitize_line(redactor.scrub(str(status_err))))
+        ) from None
+    raw_status = payload.get("status") if isinstance(payload, dict) else None
+    status = sanitize_line(redactor.scrub(raw_status)) if isinstance(raw_status, str) else ""
+    if status not in COMMIT_REACHED_STATUSES:
+        err = Refused(
+            "commit of submission %s may have started; check Partner Center; nothing was deleted "
+            "(%s; status is %s)"
             % (submission_id, lost_reason, status or "unknown")
         )
+        if status:
+            err.observed_status = status
+        raise err
     print("commit answer lost; submission %s is %s, continuing" % (submission_id, status), flush=True)
+    return status
 
 
 def _cleanup_created_submission(client, token, redactor, submission_id):
@@ -1422,8 +1457,6 @@ def run_submit(
         )
         step = "upload"
         upload_package_zip(client, redactor, file_upload_url, package_path, block_size=block_size)
-        step = "commit"
-        _commit_submission(client, token, redactor, submission_id)
     except Exception as err:
         cleanup = _cleanup_created_submission(client, token, redactor, submission_id)
         failure = (
@@ -1442,32 +1475,68 @@ def run_submit(
         _write_partial_record(record_path, partial, redactor)
         raise
 
-    start_time = monotonic()
-    last_status = None
-    current_status = ""
+    # Once the commit POST is sent, never DELETE the submission.
     status_details = {"errors": [], "warnings": []}
-    timed_out = False
-    while True:
-        status_payload = _store_api_request(
-            client,
-            token,
-            redactor,
-            "GET",
-            "applications/%s/submissions/%s/status" % (STORE_APP_ID, submission_id),
+    step = "commit"
+    try:
+        known_status = _commit_submission(client, token, redactor, submission_id, known_status)
+
+        step = "poll"
+        start_time = monotonic()
+        last_status = None
+        current_status = ""
+        while True:
+            status_payload = _store_api_request(
+                client,
+                token,
+                redactor,
+                "GET",
+                "applications/%s/submissions/%s/status" % (STORE_APP_ID, submission_id),
+            )
+            if not isinstance(status_payload, dict):
+                raise Refused("Store API returned an invalid status payload")
+            raw_status = status_payload.get("status")
+            current_status = sanitize_line(redactor.scrub(raw_status)) if isinstance(raw_status, str) else ""
+            status_details = sanitize_status_details(status_payload.get("statusDetails"), redactor)
+            if current_status:
+                known_status = current_status
+            if current_status != last_status:
+                print("submission %s status: %s" % (submission_id, current_status), flush=True)
+                last_status = current_status
+            if current_status != STATUS_COMMIT_STARTED:
+                break
+            if monotonic() - start_time >= poll_timeout:
+                raise Refused(
+                    "timed out waiting for submission %s to finish committing (still %s)"
+                    % (submission_id, current_status),
+                    details=_format_status_error_lines(status_details),
+                )
+            sleep(poll_interval)
+
+        if current_status.endswith("Failed") or current_status not in ACCEPTED_SUBMISSION_STATUSES:
+            raise Refused(
+                "submission %s failed with status %s" % (submission_id, current_status or "unknown"),
+                details=_format_status_error_lines(status_details),
+            )
+    except Exception as err:
+        if isinstance(err, Refused) and getattr(err, "observed_status", None):
+            known_status = err.observed_status
+        failure = (
+            sanitize_line(redactor.scrub(str(err))) if isinstance(err, Refused)
+            else "unexpected error (%s)" % type(err).__name__
         )
-        if not isinstance(status_payload, dict):
-            raise Refused("Store API returned an invalid status payload")
-        current_status = sanitize_line(redactor.scrub(str(status_payload.get("status", ""))))
-        status_details = sanitize_status_details(status_payload.get("statusDetails"), redactor)
-        if current_status != last_status:
-            print("submission %s status: %s" % (submission_id, current_status), flush=True)
-            last_status = current_status
-        if current_status != STATUS_COMMIT_STARTED:
-            break
-        if monotonic() - start_time >= poll_timeout:
-            timed_out = True
-            break
-        sleep(poll_interval)
+        partial = dict(
+            record_base,
+            submission_id=submission_id,
+            status=known_status,
+            status_details=status_details,
+            failed_step=step,
+            error=failure,
+            cleanup=CLEANUP_NONE_COMMIT_SENT,
+            finished_at=utc_now_iso(),
+        )
+        _write_partial_record(record_path, partial, redactor)
+        raise
 
     finished_at = utc_now_iso()
     record = dict(
@@ -1478,18 +1547,6 @@ def run_submit(
         finished_at=finished_at,
     )
     _write_json(record_path, record, redactor)
-
-    if timed_out:
-        raise Refused(
-            "timed out waiting for submission %s to finish committing (still %s)"
-            % (submission_id, current_status),
-            details=_format_status_error_lines(status_details),
-        )
-    if current_status.endswith("Failed") or current_status not in ACCEPTED_SUBMISSION_STATUSES:
-        raise Refused(
-            "submission %s failed with status %s" % (submission_id, current_status or "unknown"),
-            details=_format_status_error_lines(status_details),
-        )
 
     print("in certification; Microsoft emails the result")
     return 0

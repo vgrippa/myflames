@@ -185,6 +185,19 @@ class MainTest(unittest.TestCase):
                 code, downloads, _, err = self.drive([run(id=8)], {}, compare_status=status)
                 self.assertEqual((code, downloads), (0, ["8"]), err)
 
+    def test_check_on_master_refuses_null_or_non_object_ref_object(self):
+        bad_refs = (
+            {"ref": "refs/heads/master", "object": None},
+            {"ref": "refs/heads/master", "object": "not-an-object"},
+            {"ref": "refs/heads/master", "object": []},
+            {"ref": "refs/heads/master"},
+            None,
+        )
+        for bad_ref in bad_refs:
+            with self.subTest(ref=bad_ref), self.assertRaises(store.Refused) as ctx:
+                store.check_on_master(lambda endpoint, r=bad_ref: r, COMMIT)
+            self.assertIn("cannot read refs/heads/master", str(ctx.exception))
+
     def test_a_missing_tool_is_a_refusal_not_a_traceback(self):
         for tool in ("gh", "git"):
             code, downloads, folder, err = self.drive([run(id=8)], {}, missing_tool=tool)

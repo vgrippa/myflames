@@ -1616,10 +1616,15 @@ so the client secret stays in reviewed stdlib code.
        details; `PreProcessing`, `Certification` or later exits 0
        (`"in certification; Microsoft emails the result"`).
   8. *Failure cleanup and output*: if a failure happens after the draft
-     submission is created (during edit, upload, commit or polling),
-     `store_submit.py` deletes that draft submission on a best-effort basis and
-     writes a partial submission record to
-     `<out>/store-submission-<version>.json` before exiting 1. On completion it
+     submission is created and before the commit `POST` is sent (upload URL
+     check, edit, `PUT` or blob upload), `store_submit.py` deletes that draft
+     submission on a best-effort basis and writes a partial submission record to
+     `<out>/store-submission-<version>.json` before exiting 1. Once the commit
+     `POST` is sent, `store_submit.py` never deletes the submission (commit
+     failures, lost commit answers, status polling errors, non-object status
+     payloads and timeouts write `<out>/store-submission-<version>.json` with
+     `submission_id`, the last known status, `failed_step` and
+     `"cleanup": "none (commit sent)"` before exiting 1). On completion it
      writes `<out>/store-submission-<version>.json` (`version`, `commit`,
      `package` `{file, sha256}`, `store_id`, `submission_id`, `publish_mode`,
      `status`, `status_details` with codes and details only,
