@@ -409,6 +409,16 @@ def _reveal_argv(path):
     raise ValueError('No file manager was found on this computer (xdg-open is missing).')
 
 
+def _reveal_environment():
+    """File Explorer resolves shell folders from USERPROFILE: on Windows it
+    gets the real profile, never the desktop backend's isolated one
+    (folder_picker.chooser_environment); elsewhere None (inherited)."""
+    if os.name != 'nt':
+        return None
+    from . import folder_picker
+    return folder_picker.chooser_environment()
+
+
 def _trim_separators(path, module=os.path):
     """A folder given with a trailing separator is that folder, not a child;
     a root (``/``, ``C:\\``, ``\\\\server\\share\\``) stays a root, never the
@@ -429,7 +439,7 @@ def api_local_reveal(path):
         raise ValueError('There is nothing at this path on this computer any more.')
     try:
         subprocess.run(_reveal_argv(resolved), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=10, check=False)
+                       stderr=subprocess.DEVNULL, timeout=10, check=False, env=_reveal_environment())
     except (OSError, subprocess.SubprocessError):
         raise ValueError('The file manager could not be opened.') from None
     return {'revealed': resolved}

@@ -887,6 +887,34 @@ def _mark_downloaded_from_internet(path, source_url, platform=None, runner=None)
                          "operating system's checks (%s).\n" % exc)
 
 
+def _desktop_shell_opens_links():
+    """True on Windows under the desktop app: the packaged (frozen) backend,
+    which ships only inside it, or a development backend the desktop started
+    (MYFLAMES_DESKTOP_PARENT, set by main.cjs for every launch). webbrowser.open
+    runs os.startfile in this process, so a browser it starts would inherit
+    the backend's isolated USERPROFILE; the update dialog shows html_url as a
+    link instead, which the desktop shell opens with the real environment.
+    This holds whatever the real profile is, a network share included."""
+    if sys.platform != "win32":
+        return False
+    # The marker alone is not enough: the packaged entry
+    # (apps/desktop/scripts/backend-entry.py) pops it before main() runs.
+    return bool(getattr(sys, "frozen", False) or os.environ.get("MYFLAMES_DESKTOP_PARENT"))
+
+
+def _open_release_page(url):
+    """Open *url* in the default browser and answer True, or answer False
+    when the user opens it from the update dialog's link instead."""
+    if _desktop_shell_opens_links():
+        return False
+    import webbrowser
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    return True
+
+
 def download_binary_update(asset_url=None, release_url=None):
     """Download update asset or return release page url for user."""
     if release_url:
@@ -897,14 +925,15 @@ def download_binary_update(asset_url=None, release_url=None):
     expected_size = _checked_asset(asset_url, checked) if asset_url else None
     target_url = release_url or GITHUB_RELEASES_URL + "/latest"
     if not asset_url:
-        import webbrowser
-        try:
-            webbrowser.open(target_url)
-        except Exception:
-            pass
+        if _open_release_page(target_url):
+            message = "Opened release page: %s" % target_url
+        else:
+            version = checked.get("latest_version") if checked.get("html_url") == target_url else None
+            message = ("Open the release page to download myflames %s." % version if version
+                       else "Open the release page to download the update.")
         return {
             "status": "release_page",
-            "message": "Opened release page: %s" % target_url,
+            "message": message,
             "html_url": target_url,
         }
 
@@ -990,14 +1019,11 @@ def download_binary_update(asset_url=None, release_url=None):
         if watchdog.expired:
             exc = socket.timeout("The update download took too long.")
         watchdog.stop()
-        import webbrowser
-        try:
-            webbrowser.open(target_url)
-        except Exception:
-            pass
+        opened = _open_release_page(target_url)
         return {
             "status": "fallback_browser",
-            "message": "Could not download directly (%s). Opened release page." % exc,
+            "message": "Could not download directly (%s). %s" % (
+                exc, "Opened release page." if opened else "Open the release page to download it."),
             "html_url": target_url,
         }
     finally:

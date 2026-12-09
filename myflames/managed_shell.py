@@ -252,22 +252,35 @@ def _directories(workspace_directory=None, create=False):
     return parent
 
 
+# Paths inside a Shell tree (stage, installed, retired or stale folder) can
+# pass the Windows path limit: under a Microsoft Store copy's tools folder
+# the deepest Shell file is about 310 characters. Every OS call that names a
+# tree or a path inside one therefore gets connector.extended_path; guards,
+# trust checks of the tools and install folders, comparisons, messages,
+# records and returned values keep the logical path. The install folder's
+# own entries (install lock, installed.json, download and manifest
+# temporaries) sit one level down, at most 45 characters below the tools
+# folder, and stay logical.
+
+
 def _remove(path):
     if path is None:
         return
+    # rmtree carries the extended prefix to every child it lists.
+    native = connector.extended_path(path)
     try:
-        info = os.lstat(path)
+        info = os.lstat(native)
         if stat.S_ISDIR(info.st_mode) and not _is_link(info):
-            shutil.rmtree(path)
+            shutil.rmtree(native)
         else:
-            os.unlink(path)
+            os.unlink(native)
     except FileNotFoundError:
         pass
 
 
 def _clean_stale(directory):
     # Only the install worker holding .install.lock may clean these entries.
-    for name in os.listdir(directory):
+    for name in os.listdir(connector.extended_path(directory)):
         if _TEMP.fullmatch(name):
             _remove(os.path.join(directory, name))
 
@@ -513,8 +526,9 @@ def _member_path(name, root, zip_name=False):
     return parts[1:]
 
 
-def _parents(stage, parts, seen):
-    current = stage
+def _parents(native_stage, parts, seen):
+    """Create the parent folders under the stage's extended (native) spelling."""
+    current = native_stage
     for depth, part in enumerate(parts, 1):
         relative = '/'.join(parts[:depth])
         identity = unicodedata.normalize('NFC', relative).casefold()
@@ -533,6 +547,16 @@ def _parents(stage, parts, seen):
 def _extract(handle, stage, entry, key, job):
     """Write regular files/dirs, create sibling links, then validate all targets."""
     stage = os.path.realpath(stage)
+    # Given an ordinary path, realpath (3.8+) drops the \\?\ prefix only when
+    # the plain spelling opens the same folder again, else keeps it, and
+    # extended_path leaves a prefixed path unchanged; so a trailing period or
+    # space cannot make the stage name its twin here (connector's tree walk
+    # applies the same round-trip rule itself, as it resolves prefixed paths).
+    # OS calls below use this extended spelling on Windows. Member names were
+    # refused unless they are plain names (no separators, drive letters, dot
+    # segments, trailing dots or spaces, or device names), so joining them
+    # onto it keeps the path valid. Link checks compare the logical stage.
+    native = connector.extended_path(stage)
     seen, explicit = {}, set()
     links = []
     count, total = 0, 0
@@ -566,8 +590,8 @@ def _extract(handle, stage, entry, key, job):
                 raise Refused('The MySQL Shell archive contains an unsupported file type.')
             if not parts:
                 continue
-            destination = os.path.join(stage, *parts)
-            _parents(stage, parts[:-1], seen)
+            destination = os.path.join(native, *parts)
+            _parents(native, parts[:-1], seen)
             if symlink:
                 target = member.linkname
                 # Only a bare sibling name. Oracle uses forward sibling chains.
@@ -578,7 +602,7 @@ def _extract(handle, stage, entry, key, job):
                 links.append((parts, target))
                 continue
             if directory:
-                _parents(stage, parts, seen)
+                _parents(native, parts, seen)
                 continue
             size = member.file_size if zipped else member.size
             if size < 0 or total + size > MAX_EXTRACTED_BYTES:
@@ -609,18 +633,21 @@ def _extract(handle, stage, entry, key, job):
         # final sibling exists. Parents always remain real directories.
         for parts, target in links:
             job.check_cancel()
-            folder = _parents(stage, parts[:-1], seen)
+            folder = _parents(native, parts[:-1], seen)
             destination = os.path.join(folder, parts[-1])
             try:
                 os.symlink(target, destination)
             except FileExistsError:
                 raise Refused('The MySQL Shell archive contains conflicting file paths.') from None
+        # Only the macOS tarballs carry links (zip links are refused), so
+        # realpath and commonpath stay on the logical stage.
         for parts, target in links:
             job.check_cancel()
             destination = os.path.join(stage, *parts)
             resolved = os.path.realpath(destination)
             try:
-                info = os.stat(destination)  # Also rejects dangling and cyclic chains.
+                # Also rejects dangling and cyclic chains.
+                info = os.stat(os.path.join(native, *parts))
             except OSError:
                 raise Refused('The MySQL Shell archive contains an unsafe symbolic link.') from None
             if (os.path.commonpath((stage, resolved)) != stage or
@@ -640,7 +667,7 @@ def _structure(stage, key):
                 (license_file, False)]
     for path, directory in required:
         try:
-            info = os.lstat(path)
+            info = os.lstat(connector.extended_path(path))
             if _is_link(info) or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
                 raise OSError()
         except OSError:
@@ -649,7 +676,7 @@ def _structure(stage, key):
 
 
 def _check_pe(path):
-    with open(path, 'rb') as handle:
+    with open(connector.extended_path(path), 'rb') as handle:
         _check_pe_handle(handle)
 
 
@@ -672,14 +699,14 @@ def _check_pe_handle(handle):
 def _check_binary(binary, key):
     """Always enabled in production; tests replace this function, never a flag."""
     if key == 'win32-x64':
-        for name in os.listdir(os.path.dirname(binary)):
+        for name in os.listdir(connector.extended_path(os.path.dirname(binary))):
             if name.lower().endswith('.dll') or name.lower() == 'mysqlsh.exe':
                 path = os.path.join(os.path.dirname(binary), name)
-                if not stat.S_ISREG(os.lstat(path).st_mode):
+                if not stat.S_ISREG(os.lstat(connector.extended_path(path)).st_mode):
                     raise Refused('The MySQL Shell archive contains an invalid Windows library.')
                 _check_pe(path)
         return
-    with open(binary, 'rb') as handle:
+    with open(connector.extended_path(binary), 'rb') as handle:
         header = handle.read(32)
     expected = 0x0100000c if key == 'darwin-arm64' else 0x01000007
     if len(header) < 32 or struct.unpack_from('<II', header) != (0xfeedfacf, expected):
@@ -705,7 +732,9 @@ def _copy_windows_runtime(binary, key):
         with contextlib.ExitStack() as stack:
             verified = []
             for name in VC_RUNTIME:
-                destination = os.path.join(os.path.dirname(binary), name)
+                # The bundle is outside the tools folder; only the stage side
+                # gets the extended spelling.
+                destination = connector.extended_path(os.path.join(os.path.dirname(binary), name))
                 if os.path.lexists(destination):
                     continue  # A pinned archive may already carry the runtime.
                 records = [item for item in files if item.get('path') == 'bin/' + name]
@@ -833,7 +862,8 @@ def _publish(stage, job):
     retired = os.path.join(job.directory, '.retire-' + uuid.uuid4().hex)
     temporary = None
     moved_old, moved_new = False, False
-    _write_json(os.path.join(stage, 'myflames-shell.json'), _record(job, folder), 0o644)
+    native_stage, native_target, native_retired = (connector.extended_path(path) for path in (stage, target, retired))
+    _write_json(os.path.join(native_stage, 'myflames-shell.json'), _record(job, folder), 0o644)
     try:
         fd, temporary = tempfile.mkstemp(prefix='.mysqlsh-manifest-', suffix='.part', dir=job.directory)
         os.close(fd)
@@ -843,12 +873,12 @@ def _publish(stage, job):
         # cannot report success halfway through moving directories/pointer.
         with _LOCK:
             job.check_cancel()
-            if os.path.lexists(target):
+            if os.path.lexists(native_target):
                 _trusted_directory(target)
-                os.replace(target, retired)
+                os.replace(native_target, native_retired)
                 moved_old = True
             try:
-                os.replace(stage, target)
+                os.replace(native_stage, native_target)
                 moved_new = True
                 os.replace(temporary, os.path.join(job.directory, 'installed.json'))
                 temporary = None
@@ -856,7 +886,7 @@ def _publish(stage, job):
                 if moved_new:
                     _remove(target)
                 if moved_old:
-                    os.replace(retired, target)
+                    os.replace(native_retired, native_target)
                 raise
             job.state = 'done'
             job.finished = time.monotonic()
@@ -866,12 +896,77 @@ def _publish(stage, job):
         _remove(temporary)
 
 
-def _error_text(exc):
+# Win32 ERROR_FILENAME_EXCED_RANGE and ERROR_PATH_NOT_FOUND. Without
+# LongPathsEnabled an ordinary path fails at 260 characters (a new folder at
+# 248), usually as "path not found" rather than "too long".
+_WINERROR_TOO_LONG = 206
+_WINERROR_PATH_NOT_FOUND = 3
+_WINDOWS_MAX_PATH = 260
+_WINDOWS_MAX_DIRECTORY = 248
+
+
+def _path_too_long(exc, nt=None):
+    """Return the logical length of the path a Windows OSError failed on for
+    being longer than Windows allows, or None.
+
+    A path given in the extended form has no 260-character limit, so only
+    Windows' own "too long" code counts for it.
+    """
+    if nt is None:
+        nt = connector._NT_HOST
+    if not nt or not isinstance(exc, OSError):
+        return None
+    winerror = getattr(exc, 'winerror', None)
+    for name in (exc.filename, exc.filename2):
+        if not isinstance(name, str):
+            continue
+        length = len(connector.logical_path(name, nt=True))
+        if winerror == _WINERROR_TOO_LONG:
+            return length
+        if name.startswith(connector._EXTENDED_PREFIX):
+            continue
+        if length >= _WINDOWS_MAX_PATH or (winerror == _WINERROR_PATH_NOT_FOUND and
+                                            length >= _WINDOWS_MAX_DIRECTORY):
+            return length
+    return None
+
+
+def _error_text(exc, nt=None):
     if isinstance(exc, Refused):
         return str(exc)
     if isinstance(exc, (tarfile.TarError, zipfile.BadZipFile, EOFError, RuntimeError)):
         return 'The MySQL Shell archive could not be read safely.'
+    length = _path_too_long(exc, nt)
+    if length is not None:
+        return ('MySQL Shell could not be installed: a file path inside the tools folder is longer '
+                'than Windows allows (%d characters). Nothing was installed.' % length)
     return 'MySQL Shell could not be installed. Check the tools folder and available disk space.'
+
+
+def _log_failure(exc, nt=None):
+    """One stderr line (the backend's log) naming the cause of a generic failure.
+
+    Only the exception type, errno, Windows error code and path length:
+    never the exception text or path, which can hold file system detail.
+    """
+    try:
+        detail = [type(exc).__name__]
+        if isinstance(exc, OSError):
+            # OSError('text', 'more text') puts the first argument in errno:
+            # print each code only when it really is a number.
+            for label, code in (('errno', exc.errno), ('winerror', getattr(exc, 'winerror', None))):
+                if isinstance(code, int) and not isinstance(code, bool):
+                    detail.append('%s %d' % (label, code))
+            lengths = [len(connector.logical_path(name, nt)) for name in (exc.filename, exc.filename2)
+                       if isinstance(name, str)]
+            if lengths:
+                detail.append('path of %d characters' % max(lengths))
+            if _path_too_long(exc, nt) is not None:
+                detail.append('longer than Windows allows')
+        sys.stderr.write('myflames: MySQL Shell install failed (%s).\n' % ', '.join(detail))
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def _install(job):
@@ -909,11 +1004,15 @@ def _install(job):
     except BaseException as exc:
         if isinstance(exc, urllib.error.HTTPError):
             exc.close()
+        failed = False
         with _LOCK:
             if job.state != 'done':
                 job.state = 'cancelled' if isinstance(exc, _Cancelled) or job.cancel_event.is_set() else 'failed'
                 job.error = None if job.state == 'cancelled' else _error_text(exc)
                 job.finished = time.monotonic()
+                failed = job.state == 'failed'
+        if failed and not isinstance(exc, Refused):
+            _log_failure(exc)  # Outside _LOCK: status polls must not wait on stderr.
     finally:
         try:
             _remove(partial)
@@ -966,7 +1065,7 @@ def _installed_bin_dir(workspace_directory, cache=False):
         if (target_real == parent_real or os.path.commonpath((parent_real, target_real)) != parent_real):
             return None
         _trusted_directory(target)
-        if _read_record(os.path.join(target, 'myflames-shell.json')) != expected:
+        if _read_record(connector.extended_path(os.path.join(target, 'myflames-shell.json'))) != expected:
             return None
         binary = _structure(target, key)
         _check_binary(binary, key)

@@ -235,5 +235,72 @@ class FilePickerTest(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 5, 'opening the FIFO waited for a writer')
 
 
+class WindowsChooserEnvironmentTest(unittest.TestCase):
+    """Every Windows dialog here (CSV, SQL file, Save as) runs with
+    folder_picker.chooser_environment(): USERPROFILE is the real profile from
+    MYFLAMES_USER_PROFILE, never the desktop backend's isolated home, and
+    only when that is a plain local drive path."""
+    REAL = 'C:\\Users\\name'
+    UNUSABLE = (None, 'Users\\name', '\\\\server\\share\\x', '\\\\?\\C:\\x', '\\\\.\\C:\\x',
+                'C:\\Users\\na\x07me', '\\\\attacker\\share')
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        env = mock.patch.dict(os.environ, {'HOME': self.home.name, 'USERPROFILE': self.home.name,
+                                          'MYFLAMES_SECRET_BACKEND': 'vault', 'SystemRoot': 'C:\\Windows'})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
+        os.environ.pop('MYFLAMES_USER_PROFILE', None)
+
+    DIALOGS = (('csv', lambda: file_picker.choose_file()), ('sql', lambda: file_picker.choose_sql_file()),
+               ('save', lambda: file_picker.choose_save_file('q.sql')))
+
+    def open_dialog(self, launch, profile, platform='win32'):
+        """(the dialog's env, this process's env) for a cancelled dialog."""
+        run = recording_run('')
+        with mock.patch.dict(os.environ, {} if profile is None else {'MYFLAMES_USER_PROFILE': profile}), \
+                mock.patch('sys.platform', platform), mock.patch('myflames.file_picker.subprocess.run', side_effect=run):
+            backend = dict(os.environ)
+            self.assertEqual(launch(), {'path': None, 'cancelled': True})
+        return run.calls[0]['kwargs'].get('env'), backend
+
+    def test_every_windows_dialog_gets_the_real_profile(self):
+        for name, launch in self.DIALOGS:
+            with self.subTest(dialog=name):
+                env, backend = self.open_dialog(launch, self.REAL)
+                self.assertEqual(env['USERPROFILE'], self.REAL)
+                self.assertEqual(env['HOME'], self.home.name)
+                if name == 'save':
+                    # The suggested name still travels as data, never as script.
+                    self.assertEqual(env.pop('MYFLAMES_SAVE_NAME'), 'q.sql')
+                self.assertEqual(env, dict(backend, USERPROFILE=self.REAL))
+                self.assertEqual(os.environ['USERPROFILE'], self.home.name)
+
+    def test_unusable_profiles_leave_every_windows_dialog_unchanged(self):
+        # Absent, relative, UNC, device paths and control characters; a
+        # \\attacker\share profile must never reach a dialog.
+        for value in self.UNUSABLE:
+            for name, launch in self.DIALOGS:
+                with self.subTest(dialog=name, value=value):
+                    env, backend = self.open_dialog(launch, value)
+                    self.assertEqual(env['USERPROFILE'], self.home.name)
+                    self.assertEqual(env['HOME'], self.home.name)
+                    if name == 'save':
+                        self.assertEqual(env.pop('MYFLAMES_SAVE_NAME'), 'q.sql')
+                    self.assertEqual(env, backend)
+
+    def test_macos_dialogs_keep_their_environment(self):
+        for name, launch in self.DIALOGS:
+            with self.subTest(dialog=name):
+                env, _ = self.open_dialog(launch, self.REAL, platform='darwin')
+                if name == 'save':
+                    self.assertEqual(env['USERPROFILE'], self.home.name)
+                    self.assertEqual(env['MYFLAMES_SAVE_NAME'], 'q.sql')
+                else:
+                    self.assertIsNone(env)
+
+
 if __name__ == '__main__':
     unittest.main()

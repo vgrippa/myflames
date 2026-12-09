@@ -375,6 +375,24 @@ class TestMessages(unittest.TestCase):
                 self.assertIn(expected, ssh_tunnel.failure_message(text, self.spec))
         self.assertIn('never a password', ssh_tunnel.failure_message('Permission denied (publickey).', self.spec))
 
+    def test_a_silent_exit_names_the_exit_status(self):
+        # Windows OpenSSH without ProgramData exits 255 before it logs anything.
+        self.assertIn('did not open: ssh stopped (exit status 255) without a message',
+                      ssh_tunnel.failure_message('', self.spec, 255))
+        self.assertIn('ssh stopped (exit status 255) without a message',
+                      ssh_tunnel.failure_message('debug1: Reading configuration data x\r\n', self.spec, 255))
+        self.assertIn('ssh stopped (signal 9) without a message', ssh_tunnel.failure_message('', self.spec, -9))
+        # A Windows NTSTATUS reads in hex (a missing DLL is 0xC0000135, not 3221225781).
+        self.assertIn('ssh stopped (exit status 0xC0000135) without a message',
+                      ssh_tunnel.failure_message('', self.spec, 0xC0000135))
+        # What ssh said wins over the status; an unknown status is not invented.
+        message = ssh_tunnel.failure_message('kex_exchange_identification: read: Connection reset\n', self.spec, 255)
+        self.assertNotIn('exit status', message)
+        for unknown in (None, True, mock.Mock()):
+            with self.subTest(returncode=unknown):
+                self.assertIn('did not open: ssh stopped without a message',
+                              ssh_tunnel.failure_message('', self.spec, unknown))
+
     def test_the_host_key_hint_names_a_non_default_port(self):
         unknown = 'Host key verification failed.\r\n'
         self.assertIn('Run `ssh -p 2222 bastion` once in Terminal',
@@ -550,6 +568,12 @@ class TestStartFailures(ManagerCase):
         with self.manager.acquire(self.spec()):
             pass
         self.assertEqual(len(self.fake.starts()), 2)
+
+    def test_a_silent_ssh_exit_names_its_exit_status(self):
+        self.fake.configure(mode='fail', stderr='')
+        with self.assertRaisesRegex(TunnelError, r'did not open: ssh stopped \(exit status 255\) without a message'):
+            self.manager.acquire(self.spec())
+        self.assertEqual(self.manager.snapshot(), [])
 
     def test_a_forward_that_keeps_failing_is_tried_twice_only(self):
         self.fake.configure(mode='fail', stderr='bind [127.0.0.1]:4000: Address already in use\n'

@@ -18,6 +18,7 @@ on:
       - "apps/workspace/**"
       - "docs/brand/myflames-app-logo.png"
       - "scripts/check_ui_assets.py"
+      - "test/test_windows_*.py"
       - ".github/workflows/windows-desktop.yml"
   pull_request:
     branches: [master]
@@ -27,6 +28,7 @@ on:
       - "apps/workspace/**"
       - "docs/brand/myflames-app-logo.png"
       - "scripts/check_ui_assets.py"
+      - "test/test_windows_*.py"
       - ".github/workflows/windows-desktop.yml"
 
 permissions:
@@ -50,6 +52,15 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
+      # Windows-only checks of the desktop backend's environment (ssh and the
+      # file choosers), with a throwaway profile, never the runner's own.
+      - name: Windows environment tests
+        env:
+          MYFLAMES_SECRET_BACKEND: vault
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          test_home="$(cygpath -w "$(mktemp -d)")"
+          HOME="$test_home" USERPROFILE="$test_home" python -m unittest discover -s test -p "test_windows_*.py" -v
       - uses: actions/setup-node@v7
         with:
           node-version: "22"

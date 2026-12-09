@@ -315,6 +315,67 @@ class TestUpdateDownloadRegression(unittest.TestCase):
                 self.browser.assert_called_once_with(expected)
                 self.assertEqual(list(self.downloads.iterdir()), [])
 
+    def release_pages(self, platform, profile, parent=None, frozen=False):
+        """(release_page answer, fallback_browser answer) on *platform* with
+        MYFLAMES_USER_PROFILE set to *profile* and MYFLAMES_DESKTOP_PARENT to
+        *parent* (None: unset), in a frozen (packaged) backend or not."""
+        release = app_update.GITHUB_RELEASES_URL + '/tag/v3.1.0'
+        self.browser.reset_mock()
+        with patch.dict(os.environ, {}):
+            for key, value in (('MYFLAMES_USER_PROFILE', profile), ('MYFLAMES_DESKTOP_PARENT', parent)):
+                os.environ.pop(key, None)
+                if value is not None:
+                    os.environ[key] = value
+            frozen_patch = (patch.object(app_update.sys, 'frozen', True, create=True) if frozen
+                            else patch.object(app_update.sys, 'frozen', False, create=True))
+            with patch.object(app_update.sys, 'platform', platform), frozen_patch:
+                page = download_binary_update(None, release_url=release)
+                self.response([b'partial', OSError('connection lost')])
+                failed = download_binary_update(self.URL, release_url=release)
+        for answer in (page, failed):
+            self.assertEqual(answer['html_url'], release)
+        self.assertEqual((page['status'], failed['status']), ('release_page', 'fallback_browser'))
+        return page, failed
+
+    def test_windows_desktop_leaves_the_release_page_to_the_dialog_link(self):
+        # A browser started from the backend (os.startfile) would inherit its
+        # isolated USERPROFILE; the dialog's link opens through the desktop
+        # shell with the real environment.
+        page, failed = self.release_pages('win32', 'C:\\Users\\name', parent='4242')
+        self.browser.assert_not_called()
+        self.assertEqual(page['message'], 'Open the release page to download the update.')
+        self.assertTrue(failed['message'].startswith('Could not download directly ('), failed['message'])
+        self.assertTrue(failed['message'].endswith('). Open the release page to download it.'), failed['message'])
+        # A checked release names its version.
+        release = app_update.GITHUB_RELEASES_URL + '/tag/v3.1.0'
+        with patch.dict(app_update._CACHE, {'result': {'html_url': release, 'latest_version': '3.1.0'}}):
+            page, _ = self.release_pages('win32', 'C:\\Users\\name', parent='4242')
+        self.browser.assert_not_called()
+        self.assertEqual(page['message'], 'Open the release page to download myflames 3.1.0.')
+        # The packaged backend: backend-entry.py pops the marker before main(),
+        # and sys.frozen still names the desktop app.
+        self.release_pages('win32', 'C:\\Users\\name', frozen=True)
+        self.browser.assert_not_called()
+        # A desktop copy whose real profile is a network share (which the
+        # chooser rule refuses) still leaves the link to the desktop shell.
+        for parent, frozen in (('4242', False), (None, True)):
+            with self.subTest(parent=parent, frozen=frozen):
+                self.release_pages('win32', '\\\\attacker\\share', parent=parent, frozen=frozen)
+                self.browser.assert_not_called()
+
+    def test_release_page_opens_in_the_browser_outside_the_windows_desktop_app(self):
+        # macOS and Linux (even with the desktop marker or a frozen backend),
+        # and the Windows CLI (no marker, not frozen, whatever the profile).
+        for platform, profile, parent, frozen in (
+                ('darwin', 'C:\\Users\\name', '4242', True), ('linux', None, '4242', False),
+                ('win32', None, None, False), ('win32', 'C:\\Users\\name', None, False),
+                ('win32', '\\\\attacker\\share', None, False), ('win32', 'C:\\Users\\name', '', False)):
+            with self.subTest(platform=platform, profile=profile, parent=parent, frozen=frozen):
+                page, failed = self.release_pages(platform, profile, parent=parent, frozen=frozen)
+                self.assertEqual(self.browser.call_count, 2)
+                self.assertTrue(page['message'].startswith('Opened release page: '))
+                self.assertTrue(failed['message'].endswith('Opened release page.'))
+
     def test_download_cut_at_eof_is_not_published(self):
         response = self.response([])
         with patch.object(app_update, 'Watchdog') as watchdog:

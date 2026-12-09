@@ -270,6 +270,35 @@ owns before its own group (see [SSH tunnels](#ssh-tunnels)).
 POSIX, `MYFLAMES_SSH_AUTH_SOCK` (the inherited agent socket); `main.cjs` sets
 `MYFLAMES_SSH_HOME` from `os.homedir()`. The backend's own HOME stays isolated,
 and database clients never see either variable.
+On Windows `backendEnvironment` also keeps `ProgramData`: Windows OpenSSH (ssh,
+ssh-keygen) exits 255 at start without it, before it logs anything. It is
+passed only as a drive-letter absolute path (`C:\ProgramData` or `C:/...`,
+`path.win32.isAbsolute`, no control characters); a UNC share, a `\\?\` or
+`\\.\` path, a drive-relative or relative value is dropped, since ssh reads its
+system configuration there. `ssh_tunnel.ssh_environment()` passes it on to ssh and ssh-keygen (tunnels,
+File transfer, the host-key scan, Recovery advisor); database client
+environments come from their own allowlists and never get it, nor
+`ALLUSERSPROFILE`, `MYFLAMES_USER_PROFILE` or the real profile (Windows option
+file lookup does not read it: mysql-server `mysys/my_default.cc`,
+mariadb-server `mysys/my_default.c`; pinned by `test/test_windows_env.py`
+`DatabaseClientEnvironmentTest`). Windows choosers (`folder_picker`;
+`file_picker` CSV, SQL open and Save as; `connection_import`; `slowlog_api`)
+and **Show in File Explorer** (`sftp_api`) run with
+`folder_picker.chooser_environment()`: the backend environment with only
+USERPROFILE replaced by `MYFLAMES_USER_PROFILE` when `real_user_profile()`
+accepts it (a drive-letter absolute path without control characters; a UNC
+share, a `\\?\` or `\\.\` path or a relative path leaves the environment
+unchanged, so a chooser never browses a network share as the profile). Shell
+folders such as the Desktop expand `%USERPROFILE%`, so a chooser started with
+the isolated profile failed with "Unable to retrieve the root folder". On
+Windows under the desktop app the update download fallback does not call
+`webbrowser.open`, which would start a browser with the isolated profile: it
+returns `html_url` and the update dialog's link opens the page through the
+desktop shell. The signal is a frozen (packaged) backend or
+`MYFLAMES_DESKTOP_PARENT` (set by `main.cjs` for every launch; the packaged
+`backend-entry.py` pops it before `main()`, so the marker alone is not
+enough), not `real_user_profile()`: a desktop copy whose profile is a network
+share also leaves the link to the shell, and the Windows CLI opens the browser.
 Development and tests use separate app data, never the real user data.
 Client discovery (`backendEnvironment` in `backend.cjs`) builds the backend PATH
 without shell startup scripts, in this order. macOS: the inherited PATH (Finder's
@@ -822,6 +851,8 @@ files and symlinks already present are preserved. The temporary file is removed
 after success or failure. If the filesystem cannot publish a hard link, the
 download opens the validated release page (or the official latest-release page)
 in the browser, never the binary asset URL, and returns that page as `html_url`.
+On Windows under the desktop app it opens nothing and the message asks the user
+to open the release page from the dialog's link (see [Local UI](#local-ui)).
 The TLS, headers and body read have a 300-second `tls.Watchdog` deadline, checked even after
 an EOF so an interrupted response cannot be published. DNS, TCP connection
 establishment and TLS-context construction precede socket registration and
@@ -3477,7 +3508,8 @@ desktop launcher.
   its own process group (a POSIX session; on Windows a new process group
   without a window), so a terminal Ctrl+C cannot cut the tunnel under the KILL
   QUERY that cancels a statement. ssh gets an allowlisted environment (PATH,
-  locale, temp and system roots) plus the real home (`MYFLAMES_SSH_HOME`) and
+  locale, temp and system roots, `PROGRAMDATA`, which Windows OpenSSH needs to
+  start) plus the real home (`MYFLAMES_SSH_HOME`) and
   agent socket (`MYFLAMES_SSH_AUTH_SOCK`, else `SSH_AUTH_SOCK`), no `DISPLAY`
   or `SSH_ASKPASS`, and never a database password (that stays in the 0600
   client option file). Keys and the agent only: SSH passwords are never
@@ -8508,6 +8540,47 @@ exactly one trailing slash before segment validation. Case and Unicode aliases
 and filesystem `EEXIST` at file or symlink creation refuse the whole stage.
 Implicit ancestors use the same NFC and casefold identities as explicit entries;
 an exact-spelling implicit directory may be declared once later in the archive.
+On Windows the OS calls that reach inside a Shell tree (extract, the
+structure, binary and PE checks, VC++ runtime copy targets, publish renames,
+remove, stale cleanup, the record read and `connector._check_shell_tree_trust`)
+uses `connector.extended_path` (`\\?\C:\...`, `\\?\UNC\...`): under a
+Microsoft Store copy's tools folder (about 122 characters) 1,722 files of the
+9.7 Windows archive reach 260 characters or more (the deepest about 310, most
+in the bundled OCI Python SDK), which Windows refuses without LongPathsEnabled.
+Guards, commonpath checks, records, messages and returned values keep the
+logical path (`connector.logical_path` strips the prefix after `realpath`; a
+volume path keeps it and stays refused as not local). The tree walk strips the
+prefix from a `realpath` result only when the result round-trips
+(`ntpath.normcase(extended_path(logical)) == ntpath.normcase(final)`): Windows
+trims trailing periods and spaces from an ordinary path, so a link resolving
+to `...\foo.`, `...\foo ` or `...\bar.\sub` would otherwise be read as its
+twin `foo`; such a result keeps its prefix and is refused as not local. On
+Windows the walk also refuses any entry whose name ends in a period or a space
+("A MySQL Shell file name ends in a period or a space, which Windows cannot
+check safely."); POSIX names are literal and stay allowed. `_extract` and
+`_installed_bin_dir` need no such check: `realpath` gets an ordinary path
+there, which CPython 3.8+ unprefixes only when it round-trips, and
+`_installed_bin_dir` only compares its `realpath` results. The install lock,
+`installed.json` and the download and manifest temporaries stay logical (at
+most about 45 characters below the tools folder). A Windows failure on a path
+of 260 or more characters, Windows error 206, or error 3 on a path of 248 or
+more characters reads "MySQL Shell could not be installed: a file path inside
+the tools folder is longer than Windows allows (N characters). Nothing was
+installed." Any other failed install (not a refusal) writes one line to the
+backend's stderr with the exception type, errno, Windows error and path
+length, never the path or exception text (errno and Windows error appear only
+when each is an int and not a bool: `OSError('text', 'more')` stores its first
+argument as errno). `mysqlsh.exe` is not long-path
+aware. myflames runs 9.x with `--disable-plugins` (and
+`--disable-builtin-plugins` from 9.6) and passes no OCI option, so its runs
+are not expected to load the deep plugin or OCI SDK files; the Windows lab
+checks Upgrade check, dump and restore in a Store copy with
+LongPathsEnabled=0. Running that copy by hand with plugins on may show plugin
+load errors. Tests: `test/test_managed_shell.py` (`ExtendedPathTests`,
+`LongPathErrorTests`, `ShellTreeWalkLongPathTests`,
+`ShellTreeWalkTrailingAliasTests`) and `test/test_windows_long_paths.py`
+(`WindowsShellLinkTests` on Windows: real junctions and links, skipped with
+an allowlisted reason where the runner cannot create one).
 The Settings > Client tools dialog shows the MySQL Shell section
 (`ManagedShell` in `apps/workspace/src/ClientTools.tsx`, helpers `shellStatus`
 / `shellInstall` / `shellCancel` in `api.ts`): with no usable MySQL Shell on
@@ -13543,8 +13616,11 @@ evaluates each completed desktop run separately.
   installer silently (`/S`), asserts the installed executable, the
   uninstaller and the Start menu shortcut, runs the packaged smoke against
   the installed app, uninstalls silently (`/currentuser /S`) and asserts the
-  install folder and the shortcut are gone. `windows-install-evidence.json`
-  records the commit, the installer name and SHA-256 and each step's outcome,
+  install folder and the shortcut are gone. Right after Python setup it runs
+  the Windows-only Python tests (`test/test_windows_*.py`: OpenSSH and the
+  chooser environment under a backend-like environment, deep Shell paths) with
+  a throwaway HOME/USERPROFILE and the vault backend.
+  `windows-install-evidence.json` records the commit, the installer name and SHA-256 and each step's outcome,
   failing the job when any step did not pass; the installer, its `.sha256`
   and the evidence upload as the `myflames-windows-x64` artifact. It also
   builds the unsigned Store `.appx` (`package:win:store`), checks it and

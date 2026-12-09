@@ -184,6 +184,69 @@ class FolderPickerTest(unittest.TestCase):
             self.choose('win32', run)
         self.assertIn('manual', str(ctx.exception))
 
+    # -- Windows chooser environment ------------------------------------------
+    # The desktop backend's USERPROFILE is its isolated home (no Desktop, the
+    # FolderBrowserDialog root); the real profile is MYFLAMES_USER_PROFILE.
+
+    REAL_PROFILE = 'C:\\Users\\name'
+    UNUSABLE_PROFILES = ('', 'Users\\name', 'C:Users\\name', '\\Users\\name', '1:\\x', '\u00e9:\\x',
+                         '\\\\server\\share\\x', '//server/share/x', '\\\\?\\C:\\x', '\\\\.\\C:\\x',
+                         '\\\\?\\UNC\\server\\share', 'C:\\Users\\na\x07me', 'C:\\Users\\name\n',
+                         'C:\\Users\\na\x7fme')
+
+    def choose_windows_with_profile(self, profile):
+        """Run the Windows chooser (cancelled) with MYFLAMES_USER_PROFILE set
+        to *profile* (None: unset); answer (its env, this process's env)."""
+        run = recording_run(stdout='')
+        with mock.patch.dict(os.environ, {'SystemRoot': 'C:\\Windows'}):
+            os.environ.pop('MYFLAMES_USER_PROFILE', None)
+            if profile is not None:
+                os.environ['MYFLAMES_USER_PROFILE'] = profile
+            backend = dict(os.environ)
+            self.assertEqual(self.choose('win32', run), {'path': None, 'cancelled': True})
+        return run.calls[0]['kwargs']['env'], backend
+
+    def test_real_user_profile_accepts_only_a_local_drive_path(self):
+        for value in (self.REAL_PROFILE, 'd:/Users/name', 'C:\\'):
+            with self.subTest(value=value):
+                self.assertEqual(folder_picker.real_user_profile({'MYFLAMES_USER_PROFILE': value}), value)
+        self.assertIsNone(folder_picker.real_user_profile({}))
+        for value in self.UNUSABLE_PROFILES:
+            with self.subTest(value=value):
+                self.assertIsNone(folder_picker.real_user_profile({'MYFLAMES_USER_PROFILE': value}))
+
+    def test_windows_chooser_gets_the_real_profile_and_keeps_home(self):
+        env, backend = self.choose_windows_with_profile(self.REAL_PROFILE)
+        self.assertEqual(env['USERPROFILE'], self.REAL_PROFILE)
+        self.assertEqual(env['HOME'], self.home.name)
+        # Only USERPROFILE changes; this process's own environment is untouched.
+        self.assertEqual(env, dict(backend, USERPROFILE=self.REAL_PROFILE))
+        self.assertEqual(os.environ['USERPROFILE'], self.home.name)
+
+    def test_windows_chooser_environment_is_unchanged_without_a_usable_profile(self):
+        for value in (None,) + self.UNUSABLE_PROFILES:
+            with self.subTest(value=value):
+                env, backend = self.choose_windows_with_profile(value)
+                self.assertEqual(env, backend)
+                self.assertEqual(env['USERPROFILE'], self.home.name)
+                self.assertEqual(env['HOME'], self.home.name)
+
+    def test_a_network_share_profile_never_reaches_the_chooser(self):
+        # A chooser rooted on a share would send the user's credentials to it.
+        for share in ('\\\\attacker\\share', '\\\\attacker\\share\\Users\\name', '//attacker/share'):
+            with self.subTest(share=share):
+                env, backend = self.choose_windows_with_profile(share)
+                self.assertEqual(env['USERPROFILE'], self.home.name)
+                self.assertEqual(env, backend)
+
+    def test_macos_and_linux_choosers_keep_the_inherited_environment(self):
+        with mock.patch.dict(os.environ, {'MYFLAMES_USER_PROFILE': self.REAL_PROFILE}):
+            for platform in ('darwin', 'linux'):
+                with self.subTest(platform=platform):
+                    run = recording_run(stdout='', returncode=1 if platform == 'linux' else 0)
+                    self.choose(platform, run)
+                    self.assertIsNone(run.calls[0]['kwargs'].get('env'))
+
     # -- Linux ----------------------------------------------------------------
 
     def test_linux_zenity_success(self):
