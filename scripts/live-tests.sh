@@ -140,10 +140,10 @@ case "$selection" in
             pxc_lane="live_topology_pxc"; pxc_labs="pxc" ;;
   ga)       labs="";                    ga_lane="live_writes_ga" ;;
   kill)     labs="galera pxc";          kill_lane="live_kill"; kill_labs="galera pxc" ;;
-  remote)          labs="";             remote_need=1; remote_lane="live_remote_service" ;;
-  remote-galera)   labs="";             remote_cluster_labs="galera"; remote_cluster_lane="live_remote_cluster_lab" ;;
-  remote-ic)       labs="";             remote_cluster_labs="ic"; remote_cluster_lane="live_remote_cluster_lab" ;;
-  remote-clusters) labs="";             remote_cluster_labs="galera ic"; remote_cluster_lane="live_remote_cluster_lab" ;;
+  remote)          labs="";             remote_need=1; remote_lane="live_remote_service live_remote_service_actions" ;;
+  remote-galera)   labs="";             remote_cluster_labs="galera"; remote_cluster_lane="live_remote_cluster_lab live_remote_cluster_actions" ;;
+  remote-ic)       labs="";             remote_cluster_labs="ic"; remote_cluster_lane="live_remote_cluster_lab live_remote_cluster_actions" ;;
+  remote-clusters) labs="";             remote_cluster_labs="galera ic"; remote_cluster_lane="live_remote_cluster_lab live_remote_cluster_actions" ;;
   all)      labs="ic galera pxc proxysql"
             ic_lane="live_ic_group_routing live_topology_ic live_shell"
             ic_labs="ic proxysql"
@@ -154,7 +154,7 @@ case "$selection" in
             pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
             writes_lane="live_writes"; writes_labs="ic galera"
             kill_lane="live_kill"; kill_labs="galera pxc"
-            remote_need=1; remote_lane="live_remote_service"
+            remote_need=1; remote_lane="live_remote_service live_remote_service_actions"
             ga_up && ga_lane="live_writes_ga" ;;
 esac
 
