@@ -12,7 +12,7 @@ import { connectionTarget } from "./Connections";
 import { ActionStatus, ConfirmSheet, errorText, SearchField, Select, useAction, type InspectorContent } from "./kit";
 import { sshConnectionDelete, sshConnections, type SshConnection } from "./filesApi";
 import { remoteAccessDelete, remoteAccessGet, remoteAccessList, type GaleraNodeLink, type RemoteLink } from "./remoteApi";
-import { cleanIdentity, clusterSuggestions, serversOf } from "./connectionsIdentity";
+import { cleanIdentity, clusterSuggestions, serversOf, type ClusterSuggestion } from "./connectionsIdentity";
 export { serversOf };
 import { targetLabel } from "./SshConnections";
 import { ServerConnectionsSection, SshConnectionsSection } from "./ConnectionsSections";
@@ -76,8 +76,8 @@ export type ConnectionsHost = {
   openTopology(name: string): void;
   editTopology(name: string): void;
   deleteTopology(name: string): void;
-  /** Open the topology editor in create mode with these members ticked (and this name, when given). */
-  newTopology(profileIds: string[], sshIds: string[], name?: string): void;
+  /** Open the topology editor in create mode with these members ticked (and this name and cluster evidence, when given). */
+  newTopology(profileIds: string[], sshIds: string[], name?: string, suggestion?: ClusterSuggestion): void;
   openFiles(): void;
   /** The inspector for the selected item (null: none selected). */
   setInspector(content: InspectorContent | null): void;
@@ -308,7 +308,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
       else if (member.kind === "server") hostRef.current.newTopology([member.profile_id], []);
     },
     onDeleteTopology: (name) => hostRef.current.deleteTopology(name),
-    onCreateTopologyFrom: (s) => hostRef.current.newTopology(s.profile_ids, [], s.suggested_name),
+    onCreateTopologyFrom: (s) => hostRef.current.newTopology(s.profile_ids, [], s.suggested_name, s),
     onSelect: choose,
   }), [sshRead.items, choose]);
 
@@ -485,7 +485,9 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
       {removingLink && (
         <ConfirmSheet
           title={`Remove the link of ${nameOf(removingLink)}?`}
-          description="Only the link is removed. The database connection and the SSH connection stay."
+          description={data.servers.find((s) => s.profile_id === removingLink)?.galera
+            ? "Removes the Remote management link and also clears this Galera node's SSH connection and sudo opt-in. The database connection and the SSH connection stay."
+            : "Removes the Remote management link and also clears any saved Galera node SSH connection and sudo opt-in. The database connection and the SSH connection stay."}
           confirmLabel="Remove link"
           busy={delLink.pending}
           busyLabel="Removing…"

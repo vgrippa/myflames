@@ -240,6 +240,15 @@ def _record(workspace, profile_id):
     return workspace.store.galera_node_effective(profile_id) if profile_id is not None else None
 
 
+def _ssh_stale(stored):
+    """True while the stored node record was marked stale by an SSH host or port edit.
+
+    Only the Node access form may clear that mark: Cluster keeps what it reads
+    in the session and saves nothing over the record."""
+    bound = (stored or {}).get('bound')
+    return isinstance(bound, dict) and bound.get('stale_reason') == 'ssh_target_changed'
+
+
 def _save_record(workspace, profile_id, value, guard):
     """Reuse the store writer with consent checked under its write lock.
 
@@ -579,8 +588,13 @@ def _access(profile_id, name, workspace, record=None):
         limits.append(NO_DB)
     if record is None and profile_id:
         record = _record(workspace, profile_id)
-        if record is None and workspace.store.galera_node_get(profile_id) is not None:
-            limits.append('Link it again: this node access belongs to an earlier topology or endpoint.')
+        stored = workspace.store.galera_node_get(profile_id) if record is None else None
+        if stored is not None:
+            if _ssh_stale(stored):
+                limits.append("Link it again: the SSH connection's host or port changed, so this node access "
+                              "no longer reaches the machine it was saved for.")
+            else:
+                limits.append('Link it again: this node access belongs to an earlier topology or endpoint.')
     if record:
         for key in ('ssh_connection_id', 'sftp_state_dir', 'sudo', 'revision'):
             result[key] = record[key]
@@ -714,7 +728,7 @@ def _save_sql_install(session, node, facts, workspace):
     old_provenance = dict((record or {}).get('install_provenance') or {})
     changed = install != (record or {}).get('install') or provenance != old_provenance
     _guard(session, workspace)
-    if changed:
+    if changed and not _ssh_stale(workspace.store.galera_node_get(node['profile_id'])):
         record = _save_record(workspace, node['profile_id'], value, lambda: _guard(session, workspace))
     node.update(install=install, provenance=(record or {}).get('install_provenance', provenance),
                 revision=(record or {}).get('revision', 0), pc_recovery=provider.get('pc.recovery'))
@@ -1291,7 +1305,12 @@ def _install_evidence(session, node, facts, workspace):
     provenance.update(at=_now(), gcomm_uuid=node.get('last_proved_gcomm_uuid'))
     value.update(install=install, install_provenance=provenance,
                  bound=workspace.store._galera_profile_bound(workspace.store.get('profile', node['profile_id'])))
-    record = _save_record(workspace, node['profile_id'], value, lambda: _guard(session, workspace))
+    if _ssh_stale(workspace.store.galera_node_get(node['profile_id'])):
+        # The entered facts stay in this session: a save would replace the
+        # stale record with a fresh binding and relink the edited SSH target.
+        record = {'revision': node['revision']}
+    else:
+        record = _save_record(workspace, node['profile_id'], value, lambda: _guard(session, workspace))
     node.update(install=install, provenance=provenance, revision=record['revision'],
                 engine=install.get('engine'), product=install.get('product'),
                 pc_recovery=(install.get('config') or {}).get('pc.recovery'))
@@ -1387,7 +1406,8 @@ def _command_rows(session, node, workspace):
     record = _node_record(session, node, workspace)
     plan = _rank(session)
     if (node.get('engine'), node.get('product')) not in (('mariadb', 'galera'), ('mysql', 'pxc')):
-        reason = ('Not checked against Galera Cluster for MySQL 8 sources yet.'
+        reason = ('Recovery commands are not supported for Galera Cluster for MySQL: its packaging and systemd '
+                  'bootstrap helpers have not been verified in a live recovery lab.'
                   if (node.get('engine'), node.get('product')) == ('mysql', 'galera') else
                   'Read this node over SQL or enter its engine and product in the installation facts.')
         return [{'id': 'need-engine', 'purpose': reason,

@@ -137,12 +137,12 @@ Use this for a planned switchover before maintenance, or to change between singl
 
 ![In Cluster, view cluster-wide actions under Changes · the whole cluster on the overview and member actions in a member's inspector, and click a disabled action to open its reason and fix in plain words.](../screenshots/howto-cluster-reasons.gif)
 
-What you see: every action for the cluster kind stays visible under **Changes · the whole cluster** (and **Changes · the ClusterSet** at the ClusterSet level) or in each member's or node's inspector (**Make primary…**, **Stop Group Replication…**, **Start Group Replication…** and **Rejoin to the cluster…**, or on MariaDB Galera and PXC **Desync this node…**, **Resync this node…** and **Bootstrap a Primary component…**, plus **Start maintenance…** and **End maintenance…** on PXC). Any action that cannot run now stays visible and disabled; click it to open a message with the reason and the fix in plain words. After a confirmed change runs, the **What changed** table shows the state before and after, explaining in plain words why any value was not reported instead of saying "Not readable".
+What you see: every action for the cluster kind stays visible under **Changes · the whole cluster** (and **Changes · the ClusterSet** at the ClusterSet level) or in each member's or node's inspector (**Make primary…**, **Stop Group Replication…**, **Start Group Replication…** and **Rejoin to the cluster…**, or on MariaDB Galera, PXC and Galera Cluster for MySQL 8.0+ **Desync this node…**, **Resync this node…** and **Bootstrap a Primary component…**, plus **Start maintenance…** and **End maintenance…** on PXC). Any action that cannot run now stays visible and disabled; click it to open a message with the reason and the fix in plain words. After a confirmed change runs, the **What changed** table shows the state before and after, explaining in plain words why any value was not reported instead of saying "Not readable".
 
 Good to know:
 
 - InnoDB Cluster mode switches and member rejoin (**Rejoin to the cluster…**) run through MySQL Shell installed on this computer (use **Get MySQL Shell** in **Settings** > **Client tools** > **Client tools…** if needed; see [Get MySQL Shell](howto-server.md#get-mysql-shell)) and stay disabled over an SSH connection, because MySQL Shell connects to the other members directly outside the tunnel.
-- Mode switches are refused inside an InnoDB ClusterSet, on an InnoDB Cluster unless every member is `ONLINE`, on a read replica, or for **Switch to multi-primary…** while `group_replication_preemptive_garbage_collection` is `ON`. On MariaDB Galera and PXC there is no primary to switch. Use the node actions described below. Galera Cluster for MySQL keeps its read-only view; its actions stay listed disabled with the reason.
+- Mode switches are refused inside an InnoDB ClusterSet, on an InnoDB Cluster unless every member is `ONLINE`, on a read replica, or for **Switch to multi-primary…** while `group_replication_preemptive_garbage_collection` is `ON`. On MariaDB Galera, PXC and Galera Cluster for MySQL there is no primary to switch. Use the node actions described below; Galera Cluster for MySQL outside 8.0 and 8.4 keeps a read-only view with actions listed disabled.
 
 Related: [Manage an InnoDB ClusterSet](howto-topology.md#manage-an-innodb-clusterset), [Run a cluster action on another member](howto-topology.md#run-a-cluster-action-on-another-member), [Cluster](server.md#cluster) and [Reviewed changes](safety.md#reviewed-changes).
 
@@ -222,7 +222,7 @@ Related: [Cluster](server.md#cluster) and [Open a topology and work on any serve
 
 ## Desync, resync or maintain a Galera node
 
-Use this before a backup or maintenance task on MariaDB Galera or PXC.
+Use this before a backup or maintenance task on MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4; Desync, Resync and Bootstrap only) or PXC.
 
 1. In **Cluster**, select the node in **Nodes** or **Topology** to open its inspector.
 2. Choose **Desync this node…** to let the cluster keep committing if this node falls behind. Check the target and statement, then confirm. The node keeps receiving and applying writes, but its reads can be stale. A proxy that routes by state can take it out of traffic.
@@ -261,7 +261,7 @@ Good to know:
 - If a provider file reports permission denied, add the SSH user to the group that owns the data directory, often `mysql`, then read again. The sudo opt-in applies to host commands, not SFTP reads.
 - A clean shutdown can remove the saved Primary view. The review then warns that host identity is proved only by the saved history and still asks for the node name.
 - Foreground server starts and manual file edits remain steps to do yourself. Run mode is verified on MariaDB 10.11 systemd hosts (normal starts use `systemctl start --no-block <unit>` so starting one node does not wait on the other stopped nodes); PXC systemd hosts remain unproved.
-- PXC 5.7 (Galera 3) actions are checked against the server side only. Galera Cluster for MySQL actions are not offered.
+- PXC 5.7 (Galera 3) actions are checked against the server side only. Galera Cluster for MySQL outside 8.0 and 8.4 stays read-only, and Recovery advisor host commands are not yet supported for Galera Cluster for MySQL.
 
 Related: [Cluster](server.md#cluster), [File transfer](files.md) and [Reviewed changes](safety.md#reviewed-changes).
 

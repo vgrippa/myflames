@@ -1447,7 +1447,24 @@ class WindowSchemaTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(AssertionError):
                 validate(invalid, self.schema)
 
-
+    def test_partial_completed_prefix_matches_detached_wsrep_marker(self):
+        import types
+        from myflames import dbops
+        from myflames.connector import PartialReadError
+        marker = "myflames_evidence_" + "b" * 32
+        sql = (
+            "DELIMITER __mf__\n"
+            "/*myflames:cluster*/ SELECT '%s'%s;\n"
+            "/*myflames:cluster*/ SHOW GLOBAL STATUS;\n__mf__\n"
+        ) % (marker, dbops._DETACHED_WSREP_FROM)
+        probe = types.SimpleNamespace(last_sql=sql)
+        err = PartialReadError(
+            "mysql client exited 1: ERROR 1047 (08S01) at line 2: WSREP has not yet prepared node for application use",
+            "server_uuid\t11111111-2222-3333-4444-555555555555\n%s\n" % marker,
+        )
+        self.assertTrue(galera_window._partial_completed_prefix(probe, err))
+        err_no_marker = PartialReadError(str(err), "server_uuid\t11111111-2222-3333-4444-555555555555\n")
+        self.assertFalse(galera_window._partial_completed_prefix(probe, err_no_marker))
 
 
 if __name__ == "__main__":

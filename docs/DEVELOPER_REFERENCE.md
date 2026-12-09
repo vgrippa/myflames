@@ -8451,7 +8451,7 @@ ids and labels as eligibility changes:
 - InnoDB Cluster: the same two overview actions, plus the `clusterset`-scope families below; each member keeps `switchover`, `stop_member`, `start_member`, `rejoin_instance`. Read replicas keep their disabled member actions. Every ClusterSet family remains listed, with a disabled bare id when there is no qualifying target.
 - MariaDB Galera: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`.
 - PXC: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`.
-- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` stay listed disabled, with `Not checked against Galera Cluster for MySQL 8 sources yet.` No actions on servers outside a cluster.
+- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` are enabled on MySQL 8.0 and 8.4 only, `(8, 0, 0) <= version < (8, 5, 0)` in `cluster._codership_actions_supported` (checked against `mysql-wsrep-8.0.43-26.24` and `8.4.6-26.24`, Galera 4 `release_26.4.29`, and live on `codership/mysql-galera:8.0.42`, Galera 4.23); other versions stay listed disabled with `Galera Cluster for MySQL actions require MySQL 8.0 or 8.4.` Recovery advisor host commands stay disabled for Galera Cluster for MySQL because its packaging and systemd bootstrap helpers have not been verified in a live recovery lab. No actions on servers outside a cluster.
 
 Each `cluster-action-1.1` entry has `schema_version, id, label, scope, kind,
 via, danger, description, member_key, member_name, member_uuid, cluster_name,
@@ -8637,9 +8637,9 @@ recorded with the tables, separate from fixture or live-test evidence.
 | `desync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `resync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `bootstrap_pc`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_provider_options` | `myflames/cluster.py:3635`; `myflames/dbops.py:3294` |
-| `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`, SQL | PXC 8.0 and 8.4 | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_action_privileges`; `myflames/dbops.py` variable requirements |
-| Same five actions, SQL | PXC 5.7 | `SUPER` | Same variable requirements; server-side checks only for Galera 3 |
-| All listed Galera actions | Galera Cluster for MySQL | Disabled; no privilege list inferred | `myflames/cluster.py` `_evaluate_action` |
+| `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`, SQL | PXC 8.0 and 8.4 | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_action_privileges`; `myflames/dbops.py` variable requirements; peer keys upgrade from `pxc_cluster_view` on PXC whenever the member list comes from `wsrep_incoming_addresses` |
+| Same five actions, SQL | PXC 5.7 | `SUPER` | Verified live on PXC 5.7.44-48-57 (Galera 3.65); peer keys upgrade from `pxc_cluster_view` on PXC whenever the member list comes from `wsrep_incoming_addresses`, and detached-WSREP reads/writes anchor marker `SELECT`s to `information_schema.SCHEMATA` on `ERROR 1047` (or when `non-Primary` or `wsrep_ready` is OFF on `mysql` below 8.0) |
+| `desync_node`, `resync_node`, `bootstrap_pc`, SQL | Galera Cluster for MySQL 8.0 and 8.4 (`(8, 0, 0) <= version < (8, 5, 0)`) | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_codership_actions_supported`, `_tool_issue`, `_privilege_requirements`, `_action_privileges`; live on `codership/mysql-galera:8.0.42` (earlier versions and 8.5+ disabled; `maint_on`/`maint_off` remain PXC-only) |
 
 For the three Shell topology actions, the global list is cumulative by
 **server** version, with `WITH GRANT OPTION` for every required privilege:
@@ -8789,9 +8789,9 @@ actions" comment in `cluster.py`:
 | `stop_member` Stop Group Replication… | `STOP GROUP_REPLICATION;` | the connected member (or in a topology a member with a confirmed saved connection in the topology), ONLINE, RECOVERING or ERROR | when it is the primary or the last ONLINE member (`target.profile_name` on a routed topology member plan) |
 | `start_member` Start Group Replication… | `START GROUP_REPLICATION;` | the connected member (or in a topology a member with a confirmed saved connection in the topology), OFFLINE, and `@@global.group_replication_bootstrap_group` OFF (read in preflight and again at plan and send time; ON or unreadable refuses); ERROR requires stopping Group Replication first | no |
 | `switch_to_multi_primary`, `switch_to_single_primary` | `SELECT group_replication_switch_to_multi_primary_mode();` / `..._single_primary_mode();` | plain Group Replication (InnoDB Cluster uses MySQL Shell below), from the connected member, group ready as for switchover; the other mode is active; multi-primary is disabled while `group_replication_preemptive_garbage_collection` is ON (read in preflight when present, absent variables tolerated) | the connected member's name |
-| `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` OFF and Synced, and on MariaDB global `wsrep_on` ON | no |
-| `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` ON | no |
-| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (on MariaDB when the bound read exposes `wsrep_provider_pc_bootstrap`: `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`) | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), component `non-Primary`, `wsrep_connected` ON, not joining, and on MariaDB global `wsrep_on` ON; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed topology member plan) |
+| `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` OFF and Synced, and global `wsrep_on` ON for every kind except PXC | no |
+| `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` ON, and global `wsrep_on` ON for every kind except PXC | no |
+| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (on MariaDB when the bound read exposes `wsrep_provider_pc_bootstrap`: `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`) | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), component `non-Primary`, `wsrep_connected` ON, not joining, and global `wsrep_on` ON for every kind except PXC; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed topology member plan) |
 | `maint_on` Start maintenance… | `SET GLOBAL pxc_maint_mode = 'MAINTENANCE';` | PXC, local or confirmed saved topology route, current mode DISABLED, readable nonnegative `pxc_maint_transition_period` at most 600 s | no |
 | `maint_off` End maintenance… | `SET GLOBAL pxc_maint_mode = 'DISABLED';` | PXC, local or confirmed saved topology route, current mode MAINTENANCE | no |
 
@@ -8836,8 +8836,12 @@ compared and warns that nodes outside this component without a saved
 connection here were not checked. Outside a topology, it warns that
 other nodes were not compared. Peers never select the write target.
 
-The Galera-side action behavior was checked against Galera 4.x. PXC 5.7
-uses Galera 3 and its actions are checked on the server side only.
+Galera 4.x action behavior was checked against Galera 4 (`release_26.4.29`)
+and live on MariaDB Galera, PXC 8.4 and Codership `codership/mysql-galera:8.0.42`
+(Galera 4.23; `wsrep_sync_server_uuid=ON` shares `server_uuid` across nodes,
+while `wsrep_gcomm_uuid` uniquely pins each node). PXC 5.7 (`5.7.44-48-57`,
+Galera 3.65) was verified live for all five PXC actions through
+`scripts/cluster-matrix.sh up pxc --version 5.7`.
 
 MySQL Shell actions stay in the catalog when `mysqlsh` is missing, too old,
 or the connection uses SSH; each condition has its own reason and fix.
@@ -9273,7 +9277,9 @@ cannot establish an internal precondition stage.
 Use "write-set cache" in user-facing text. There are no catalog actions for
 `SET GLOBAL wsrep_on` (sessions opened later stop replicating their writes)
 or direct SQL mode switches on InnoDB Cluster. Galera Cluster for MySQL
-actions remain listed disabled until checked against Codership 8.x sources.
+enables `desync_node`, `resync_node` and `bootstrap_pc` on 8.0 and later;
+versions earlier than 8.0 and Recovery advisor host commands stay disabled
+until verified in a live lab.
 Start remains visible but disabled on an ERROR Group Replication member
 because the plugin still runs.
 
@@ -11876,7 +11882,7 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     management link), `ServerInspector` checks the Remote management state
     before claiming Remote management applies, notes when a stale node is
     outside a topology, and offers the matching fix (`Link SSH connection
-    again…` or `Open <topology>…`, keeping `Link SSH connection…` whenever no
+    again…` or `Open topology <name>` (opens at once, so no ellipsis), keeping `Link SSH connection…` whenever no
     link-fix button renders).
   - **Topology** (`ConnTopology`: `{name, type, read_only, profile_ids,
     ssh_ids}`): a named set of members (formerly "group connection"), with
@@ -12058,7 +12064,12 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     around it) and the inspector shows a **Same cluster** section, each with a
     **Create topology from this cluster** button that opens `GroupEditorSheet`
     pre-filled with those members and the cluster's suggested name
-    (`initialName`). Tests: `connections-filter.mjs`, `connections-hub.mjs`,
+    (`initialName`). Each identity is the server's own report, so the hint
+    says the connections "reported the same" cluster, the suggestion is named
+    only when every member reports the same cluster name (otherwise the kind
+    label), the name is cleaned with the store's rule (no Cc, Cf or Cs
+    characters, trimmed, 80) before the taken-name check, and the editor shows
+    the evidence (kind, identifier and each member's own claim). Tests: `connections-filter.mjs`, `connections-hub.mjs`,
     `test/test_connection_groups.py`, `test/test_connections_area.py`.
 - **Lazy loading and entry-chunk boundary**: `ConnectionsHub`, `ConnectionsMap`,
   `ServerConnectionsSection`, `SshConnectionsSection` and `ConnectionsInspector`
@@ -13648,8 +13659,37 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
   display until saved again), clears `last_proved` and bumps `revision`.
   Deleting a profile removes its `remote_access` row in the same commit;
   deleting an SSH connection clears `ssh_connection_id`, clears `last_proved`
-  and bumps `revision` in the same commit. Record-kind guards refuse collisions
-  on both Remote management and Galera-side writes.
+  and bumps `revision` in the same commit. Any change to an SSH connection's
+  transport (`host`, `user`, `port`, `auth` or `key_path`, `_ssh_transport_tuple`)
+  also clears `last_proved` on every link that uses it
+  (`_clear_remote_proofs_for_ssh`, with the cascade's fail-closed revision rule).
+  Editing an SSH connection's `host` or `port`
+  (`_ssh_target_changed` answers `machine`) marks every Remote management
+  and Galera node link that uses it stale in the same commit (stale
+  endpoint binding, `bound.stale_reason: ssh_target_changed`, Galera
+  `sudo: false`, `revision` bumped): the link may now reach another
+  machine, so nothing reads that host until the link is saved again, and
+  saving Galera node access again clears its install facts. Editing only
+  `user` (`user`) keeps the links valid, resets the Galera `sudo` opt-in
+  and bumps every `revision`, so reviews and recovery reports collected for
+  the old login refuse with "collect again". The link lists return
+  `stale_reason`, and the Connections inspector says "The SSH connection's
+  host or port changed. Link it again." `remote_service.access` returns
+  the same `stale_reason` (null for an endpoint change); the connection
+  form's Remote management section starts with no SSH connection chosen
+  whenever `valid` is false, keeps Save link disabled until one is chosen
+  and shows the sentence of the recorded reason, and Cluster's node limit
+  names the SSH change. The cascade never skips a link whose revision
+  clock cannot be read: it marks the link stale and turns sudo off with
+  the record's own revision plus one. While a node record carries
+  `stale_reason`, Cluster keeps SQL and entered install facts in the
+  session and saves nothing over it, so only the Node access form clears
+  the mark (one Remote management save does not relink the node). Per-view
+  identity times (`cluster_recorded_at`, `replication_recorded_at`,
+  `server_recorded_at`) survive `cleanIdentity`, and a card's role shows
+  the time of the view its role came from. Tests: `test/test_ssh_connections.py`,
+  `test/test_remote_access_store.py`, `test/test_cluster_recovery_api.py`. Record-kind
+  guards refuse collisions on both Remote management and Galera-side writes.
 - **`last_proved` persistence and validation (`myflames/workspace_store.py`, `myflames/remote_service.py`)**:
   - Shape on `remote_access`: `{endpoint_fingerprint (24-char hex), ssh_connection_id, unit (validated by remote_unit), host_key_fingerprint (SHA256:..., 1..2048 chars), hostname (non-empty <=255, no whitespace), proved_at (tz-aware ISO-8601)}`.
   - Written only through `workspace_store.remote_access_record_proof(profile_id, proof, expect_revision)`; `remote_access_save` rejects client-supplied `last_proved` and preserves an existing `last_proved` only when both `endpoint_fingerprint` and `ssh_connection_id` still match. `remote_service.record_last_proved` verifies live `cluster_recovery._host_keys(latest_ssh)['fingerprint']` before calling the store and bumps `revision` (`RemoteAccessConflict` on concurrent change returns HTTP 409 or is noted safely in `read_service`).

@@ -286,13 +286,19 @@ class RemoteAccessLastProvedTests(unittest.TestCase):
         raw_ssh = ssh_connections.get(self.store, ssh['id'])
         ssh_draft = {key: raw_ssh[key] for key in ssh_connections._FIELDS}
         ssh_connections.save(self.store, {'connection': dict(ssh_draft, id=ssh['id'], host='moved-ssh.example')})
-        after_ssh_edit = self.store.remote_access_effective('p1')
+        # A host change also marks the link stale (the SSH edit rule): it is no
+        # longer effective until saved again, and its proof is gone.
+        self.assertIsNone(self.store.remote_access_effective('p1'))
+        after_ssh_edit = self.store.remote_access_get('p1')
         self.assertIsNone(after_ssh_edit['last_proved'])
+        self.assertEqual(after_ssh_edit['bound'].get('stale_reason'), 'ssh_target_changed')
         self.assertGreater(after_ssh_edit['revision'], p1_on_ssh['revision'])
         self.assertEqual(self.store.remote_access_effective('p2'), neighbor)
+        relinked = self.link(ssh['id'], unit='mariadb.service', previous=after_ssh_edit)
+        self.assertIsNotNone(self.store.remote_access_effective('p1'))
 
         # 8. Deleting SSH connection clears ssh_connection_id and last_proved and bumps revision.
-        p1_proved_again = self.prove(after_ssh_edit, unit='mariadb.service')
+        p1_proved_again = self.prove(relinked, unit='mariadb.service')
         self.store.delete('ssh_connection', ssh['id'])
         after_ssh_delete = self.store.remote_access_get('p1')
         self.assertIsNone(after_ssh_delete['ssh_connection_id'])

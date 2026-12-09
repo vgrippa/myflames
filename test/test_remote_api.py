@@ -227,7 +227,8 @@ class RemoteAPITests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(result['access'], {'profile_id': 'p1', 'ssh_connection_id': self.ssh['id'],
                                                 'ssh_name': 'Database host', 'unit': 'mysql.service',
-                                                'revision': link['revision'], 'valid': True})
+                                                'revision': link['revision'], 'valid': True,
+                                                'stale_reason': None})
             secrets.assert_not_called()
         self.assertEqual(self.databases, [])
         self.assertEqual(self.commands, [])

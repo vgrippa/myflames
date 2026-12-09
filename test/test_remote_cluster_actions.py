@@ -379,7 +379,7 @@ class ClusterActionsHarness(unittest.TestCase):
                 unit='mysql@bootstrap.service', active='inactive', sub='dead', pid=0, started='')
             self.host_sudo_ok[host] = {'restart', 'start', 'stop', 'restart_all', 'galera_new_cluster'}
 
-        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'])
+        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'], previous_name=self.GROUP_NAME)
         for pid in ('n1', 'n2', 'n3'):
             self.nodes[pid]['profile'] = self.store.get('profile', pid)
             self._save_galera_node(pid)
@@ -1197,7 +1197,7 @@ class Phase3AbuseTests(ClusterActionsHarness):
 
         p_gen = remote_cluster_actions.plan(self._plan_payload('ic_restart_member', pid='n2'), self.workspace)
         self.store.delete_connection_group(self.GROUP_NAME)
-        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'])
+        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'], previous_name=self.GROUP_NAME)
         res_gen = remote_cluster_actions.run(self._run_payload(p_gen, typed='galera-2'), self.workspace)
         self.assertEqual(res_gen['status'], 'refused')
         self.assertEqual(res_gen['outcome'], 'review')
@@ -1557,7 +1557,7 @@ class Phase3AbuseTests(ClusterActionsHarness):
         self.assertEqual(ctx.exception.code, 'galera_quorum_loss')
 
         # 3b. galera_rolling_restart: 3-node weighted (2, 1, 1) -> stopping weight-2 node loses majority -> galera_quorum_loss.
-        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'])
+        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'], previous_name=self.GROUP_NAME)
         self.host_sql['db1.example'] = _galera_sql_state('db1.example', 101, GCOMM_1, cluster_size=3, cluster_weight=4, pc_weight=2)
         self.host_sql['db2.example'] = _galera_sql_state('db2.example', 102, GCOMM_2, cluster_size=3, cluster_weight=4, pc_weight=1)
         self.host_sql['db3.example'] = _galera_sql_state('db3.example', 103, GCOMM_3, cluster_size=3, cluster_weight=4, pc_weight=1)
@@ -1567,7 +1567,7 @@ class Phase3AbuseTests(ClusterActionsHarness):
         self.assertEqual(ctx.exception.code, 'galera_quorum_loss')
 
         # 4. galera_rolling_restart: 3-node with unlinked member -> unlinked_member.
-        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'])
+        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'], previous_name=self.GROUP_NAME)
         self.host_sql['db1.example'] = _galera_sql_state('db1.example', 101, GCOMM_1, cluster_size=3, cluster_weight=3)
         self.host_sql['db2.example'] = _galera_sql_state('db2.example', 102, GCOMM_2, cluster_size=3, cluster_weight=3)
         self.host_sql['db3.example'] = _galera_sql_state('db3.example', 103, GCOMM_3, cluster_size=3, cluster_weight=3)

@@ -45,7 +45,8 @@ import {
   type RemoteServiceReport,
 } from "./remoteApi";
 import {
-  CLUSTER_LABEL, clusterText, galeraNote, lastRead, memberCluster, memberRole, membersOf, sshMemberLabel, topologyCluster,
+  CLUSTER_LABEL, SSH_STALE_TEXT, clusterText, galeraNote, lastRead, memberCluster, memberRole, membersOf,
+  sshMemberLabel, staleReason, topologyCluster,
   type ClusterSuggestion,
 } from "./connectionsIdentity";
 export { galeraNote };
@@ -107,11 +108,14 @@ function linkStatePill(state: LinkState): { tone: Tone; label: string } {
   }
 }
 
-function linkStateExplanation(state: LinkState): string {
-  if (state === "stale") {
+function linkStateExplanation(server: ConnServer): string {
+  if (server.state === "stale") {
+    if (staleReason(server) === "ssh_target_changed") {
+      return SSH_STALE_TEXT;
+    }
     return "The database connection's address changed after this link was saved; link it again.";
   }
-  if (state === "missing") {
+  if (server.state === "missing") {
     return "The SSH connection was deleted.";
   }
   return "";
@@ -449,7 +453,7 @@ function ClusterSuggestionSection({
   return (
     <InspectorSection title="Same cluster">
       <p className="hint" data-testid="conn-inspector-suggestion">
-        {suggestion.profile_ids.length} saved database connections were read in the same {suggestion.label}
+        {suggestion.profile_ids.length} saved database connections reported the same {suggestion.label}
         {suggestion.name ? <> (<bdi>{suggestion.name}</bdi>)</> : ""} but are not in one topology together.
       </p>
       <div className="button-row">
@@ -754,7 +758,7 @@ function ServerInspector({
   const topologyName = db?.topology.trim() || "";
   const topology = topologyName ? data.topologies.find((t) => t.name === topologyName) : undefined;
   const fromGalera = server.source === "galera";
-  const explanation = fromGalera ? "" : linkStateExplanation(server.state);
+  const explanation = fromGalera ? "" : linkStateExplanation(server);
   const statePill = linkStatePill(server.state);
   const galera = galeraNote(server, data);
   const serviceActions = serverServiceActions(server, db, ssh);
@@ -975,7 +979,7 @@ function ServerInspector({
             {galera.fix === "cluster" && topologyName && (
               <button type="button" className="text-button" data-action="fix-galera-cluster" disabled={busy}
                 onClick={() => actions.onOpenTopology(topologyName)}>
-                Open {topologyName}…
+                Open topology <bdi>{topologyName}</bdi>
               </button>
             )}
           </div>

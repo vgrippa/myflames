@@ -20,6 +20,10 @@ export type TopologyIdentity = {
   source_uuids?: string[];
   router_hosts?: string[];
   recorded_at?: string;
+  /** When each view last read its own facts; recorded_at is only the headline time. */
+  cluster_recorded_at?: string;
+  replication_recorded_at?: string;
+  server_recorded_at?: string;
 };
 
 export type ClusterKind = "galera" | "pxc" | "innodb_cluster" | "group_replication" | "clusterset" | "replication";
@@ -53,7 +57,8 @@ export function cleanIdentity(raw: unknown): TopologyIdentity | null {
   const r = raw as Record<string, unknown>;
   const out: TopologyIdentity = {};
   for (const key of ["server_uuid", "gr_group_name", "cluster_kind", "cluster_name", "cluster_id", "clusterset_id",
-    "clusterset_name", "wsrep_cluster_uuid", "wsrep_node_uuid", "member_role", "recorded_at"] as const) {
+    "clusterset_name", "wsrep_cluster_uuid", "wsrep_node_uuid", "member_role", "recorded_at",
+    "cluster_recorded_at", "replication_recorded_at", "server_recorded_at"] as const) {
     if (text(r[key])) out[key] = text(r[key]);
   }
   if (Array.isArray(r.source_uuids)) out.source_uuids = list(r.source_uuids);
@@ -154,16 +159,20 @@ export type MemberRole = { role: string | null; at: string | null };
 /** A member's last known role from saved identities (null when none is recorded)
  * and the time of its last recorded read. */
 export function memberRole(db: ConnDatabase, members: ConnDatabase[]): MemberRole {
-  const at = db.identity?.recorded_at || null;
-  const fact = memberCluster(db.identity);
-  if (fact && (fact.kind === "galera" || fact.kind === "pxc")) return { role: "node", at };
+  const id = db.identity;
+  const headline = id?.recorded_at || null;
+  // The time beside a role is the time of the view the role came from.
+  const clusterAt = id?.cluster_recorded_at || headline;
+  const fact = memberCluster(id);
+  if (fact && (fact.kind === "galera" || fact.kind === "pxc")) return { role: "node", at: clusterAt };
   if (fact && (fact.kind === "innodb_cluster" || fact.kind === "group_replication" || fact.kind === "clusterset")) {
-    const recorded = db.identity?.member_role?.toLowerCase();
-    if (recorded === "primary" || recorded === "secondary") return { role: recorded, at };
+    const recorded = id?.member_role?.toLowerCase();
+    if (recorded === "primary" || recorded === "secondary") return { role: recorded, at: clusterAt };
   }
   const source = isSourceOf(db, members);
   const replica = isReplica(db);
-  return { role: source && replica ? "source and replica" : source ? "source" : replica ? "replica" : null, at };
+  const role = source && replica ? "source and replica" : source ? "source" : replica ? "replica" : null;
+  return { role, at: replica ? id?.replication_recorded_at || headline : headline };
 }
 
 /** "Last read <date time>" in the viewer's locale; null when nothing was recorded or the time is not valid. */
@@ -210,9 +219,22 @@ export type ClusterSuggestion = ClusterFact & {
   suggested_name: string;
 };
 
+const sliceTopologyName = (value: string, max: number): string => {
+  const cut = value.slice(0, max);
+  const last = cut.length > 0 ? cut.charCodeAt(cut.length - 1) : 0;
+  // Never end on an unpaired high surrogate when max cuts a surrogate pair.
+  return (last >= 0xd800 && last <= 0xdbff && value.length > max ? cut.slice(0, -1) : cut).trim();
+};
+
+/** Clean a cluster name with the store's validate_group / suggested_name rule
+ * (no Cc, Cf or Cs characters, trimmed, max 80 UTF-16 units). */
+export function cleanTopologyName(raw: string): string {
+  return sliceTopologyName(raw.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "").trim(), 80);
+}
+
 /** Saved database connections that one cluster holds but that are not all in one topology. */
 export function clusterSuggestions(databases: ConnDatabase[], topologies: ConnTopology[] = []): ClusterSuggestion[] {
-  const groups = new Map<string, { fact: ClusterFact; ids: string[] }>();
+  const groups = new Map<string, { fact: ClusterFact; names: Set<string>; ids: string[] }>();
   for (const db of databases) {
     const fact = memberCluster(db.identity);
     if (!fact) continue;
@@ -220,20 +242,25 @@ export function clusterSuggestions(databases: ConnDatabase[], topologies: ConnTo
     const g = groups.get(key);
     if (g) {
       g.ids.push(db.id);
-      if (!g.fact.name && fact.name) g.fact = fact;
-    } else groups.set(key, { fact, ids: [db.id] });
+      g.names.add(fact.name);
+    } else groups.set(key, { fact, names: new Set([fact.name]), ids: [db.id] });
   }
   const taken = new Set(topologies.map((t) => t.name));
   const out: ClusterSuggestion[] = [];
-  for (const { fact, ids } of groups.values()) {
+  for (const { fact, names, ids } of groups.values()) {
     if (ids.length < 2) continue;
     const homes = new Set(ids.map((id) => databases.find((d) => d.id === id)?.topology ?? ""));
     if (homes.size === 1 && !homes.has("")) continue;
     const label = CLUSTER_LABEL[fact.kind];
-    const base = (fact.name || label).slice(0, 80).trim() || label;
+    // Name the suggestion only when every member's recorded name agrees (topologyCluster's rule).
+    const agreedName = names.size === 1 ? fact.name : "";
+    const base = cleanTopologyName(agreedName) || label;
     let name = base;
-    for (let n = 2; taken.has(name); n += 1) name = `${base.slice(0, 75)} ${n}`;
-    out.push({ ...fact, label, profile_ids: [...ids].sort(), suggested_name: name });
+    for (let n = 2; taken.has(name); n += 1) {
+      const suffix = ` ${n}`;
+      name = `${sliceTopologyName(base, Math.min(75, 80 - suffix.length))}${suffix}`;
+    }
+    out.push({ ...fact, name: agreedName, label, profile_ids: [...ids].sort(), suggested_name: name });
   }
   return out.sort((a, b) => a.suggested_name.localeCompare(b.suggested_name));
 }
@@ -249,31 +276,48 @@ export function membersOf(topology: ConnTopology, databases: ConnDatabase[]): Co
   return topology.profile_ids.map((id) => byId.get(id)).filter((d): d is ConnDatabase => d !== undefined);
 }
 
+export type StaleReason = "ssh_target_changed";
+
+export const SSH_STALE_TEXT = "The SSH connection's host or port changed. Link it again.";
+
+/** The explicit stale reason recorded on a stale link, or null for endpoint/topology changes. */
+export function staleReason(item: { state: LinkState } | null | undefined): StaleReason | null {
+  if (!item || item.state !== "stale") return null;
+  const reason = (item as { stale_reason?: unknown }).stale_reason;
+  return reason === "ssh_target_changed" ? "ssh_target_changed" : null;
+}
+
 /** Server connections: every Remote management link, with the Galera node SSH
  * settings of the same database connection attached, plus a server connection
  * for Galera node SSH settings that have an SSH connection but no Remote
  * management link. Saved metadata only. */
 export function serversOf(
   profiles: ReadonlyArray<{ id: string }>,
-  links: ReadonlyArray<{ profile_id: string; ssh_connection_id: string; unit: string | null; state: LinkState }>,
-  nodes: ReadonlyArray<{ profile_id: string; ssh_connection_id: string | null; state: LinkState }>,
+  links: ReadonlyArray<{ profile_id: string; ssh_connection_id: string; unit: string | null; state: LinkState; stale_reason?: string | null }>,
+  nodes: ReadonlyArray<{ profile_id: string; ssh_connection_id: string | null; state: LinkState; stale_reason?: string | null }>,
 ): ConnServer[] {
   const known = new Set(profiles.map((p) => p.id));
   const galera = new Map(nodes.filter((n) => known.has(n.profile_id)).map((n) => [n.profile_id, n]));
+  const withReason = <T extends object>(obj: T, reason: string | null | undefined): T =>
+    reason === "ssh_target_changed" ? ({ ...obj, stale_reason: reason } as T) : obj;
   const out: ConnServer[] = links.filter((l) => known.has(l.profile_id)).map((l) => {
     const node = galera.get(l.profile_id);
-    return { ...l, source: "remote", galera: node ? { ssh_connection_id: node.ssh_connection_id, state: node.state } : null };
+    const galeraEntry = node
+      ? withReason({ ssh_connection_id: node.ssh_connection_id, state: node.state }, node.stale_reason)
+      : null;
+    return withReason({ ...l, source: "remote", galera: galeraEntry }, l.stale_reason);
   });
   for (const node of galera.values()) {
     if (!node.ssh_connection_id || out.some((s) => s.profile_id === node.profile_id)) continue;
-    out.push({
+    const galeraEntry = withReason({ ssh_connection_id: node.ssh_connection_id, state: node.state }, node.stale_reason);
+    out.push(withReason({
       profile_id: node.profile_id,
       ssh_connection_id: node.ssh_connection_id,
       unit: null,
       state: node.state,
       source: "galera",
-      galera: { ssh_connection_id: node.ssh_connection_id, state: node.state },
-    });
+      galera: galeraEntry,
+    }, node.stale_reason));
   }
   return out.sort((a, b) => a.profile_id.localeCompare(b.profile_id));
 }
@@ -296,15 +340,19 @@ export function galeraNote(
   if (!g) return null;
   const db = data.databases.find((d) => d.id === server.profile_id);
   const topologyName = db?.topology.trim() || "";
+  const gSshChanged = staleReason(g) === "ssh_target_changed";
+  const serverSshChanged = staleReason(server) === "ssh_target_changed";
   const name = (id: string | null) => {
     const ssh = id ? data.ssh.find((s) => s.id === id) : undefined;
     return ssh ? (ssh.name || ssh.target || ssh.id) : id ? "a deleted SSH connection" : "no SSH connection";
   };
   if (server.source === "galera") {
     const extra = g.state === "stale"
-      ? topologyName
-        ? " The node settings also belong to an earlier address or topology, so Cluster node operations do not use them."
-        : " This database connection is outside a topology and the node settings belong to an earlier address or topology, so Cluster node operations do not use them."
+      ? gSshChanged
+        ? ` ${SSH_STALE_TEXT}`
+        : topologyName
+          ? " The node settings also belong to an earlier address or topology, so Cluster node operations do not use them."
+          : " This database connection is outside a topology and the node settings belong to an earlier address or topology, so Cluster node operations do not use them."
       : g.state === "missing"
         ? " The SSH connection was deleted, so Cluster node operations do not use it."
         : "";
@@ -314,21 +362,32 @@ export function galeraNote(
     };
   }
   if (server.state !== "linked") {
-    const remoteReason = server.state === "stale"
-      ? "the Remote management link is stale because the database connection's address changed, so Remote management does not apply"
-      : "the Remote management SSH connection was deleted, so Remote management does not apply";
-    if (g.state === "stale") {
-      const galeraPart = topologyName
-        ? "The Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them"
-        : "This database connection is outside a topology and its Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them";
+    if (g.state === "stale" && gSshChanged && serverSshChanged) {
       return {
-        text: `${galeraPart}; ${remoteReason}. Link the SSH connection again.`,
+        text: `${SSH_STALE_TEXT} Cluster node operations do not use the Galera node SSH settings and Remote management does not apply.`,
+        fix: "link",
+      };
+    }
+    const remoteReason = server.state === "stale"
+      ? serverSshChanged
+        ? "Remote management does not apply"
+        : "the Remote management link is stale because the database connection's address changed, so Remote management does not apply"
+      : "the Remote management SSH connection was deleted, so Remote management does not apply";
+    const suffix = serverSshChanged || gSshChanged ? ` ${SSH_STALE_TEXT}` : " Link the SSH connection again.";
+    if (g.state === "stale") {
+      const galeraPart = gSshChanged
+        ? "Cluster node operations do not use the Galera node SSH settings"
+        : topologyName
+          ? "The Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them"
+          : "This database connection is outside a topology and its Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them";
+      return {
+        text: `${galeraPart}; ${remoteReason}.${suffix}`,
         fix: "link",
       };
     }
     if (g.state === "missing") {
       return {
-        text: `The Galera node SSH connection was deleted, so Cluster node operations do not use it; ${remoteReason}. Link the SSH connection again.`,
+        text: `The Galera node SSH connection was deleted, so Cluster node operations do not use it; ${remoteReason}.${suffix}`,
         fix: "link",
       };
     }
@@ -336,11 +395,23 @@ export function galeraNote(
       ? "Cluster node operations have no SSH connection (Galera node SSH settings)"
       : `Cluster node operations use ${name(g.ssh_connection_id)} (Galera node SSH settings)`;
     return {
-      text: `${galeraPart}; ${remoteReason}. Link the SSH connection again.`,
+      text: `${galeraPart}; ${remoteReason}.${suffix}`,
       fix: "link",
     };
   }
   if (g.state === "stale") {
+    if (gSshChanged) {
+      if (!topologyName) {
+        return {
+          text: `This database connection is outside a topology. ${SSH_STALE_TEXT} Cluster node operations do not use the Galera node SSH settings; Remote management uses ${name(server.ssh_connection_id)}.`,
+          fix: null,
+        };
+      }
+      return {
+        text: `${SSH_STALE_TEXT} Cluster node operations do not use the Galera node SSH settings; Remote management uses ${name(server.ssh_connection_id)}. Save Node access again in the Cluster place.`,
+        fix: "cluster",
+      };
+    }
     if (!topologyName) {
       return {
         text: `This database connection is outside a topology and its Galera node SSH settings belong to an earlier address or topology, so Cluster node operations do not use them; Remote management uses ${name(server.ssh_connection_id)}.`,

@@ -12,6 +12,8 @@ export type RemoteAccess = {
   unit: string | null;
   revision: number;
   valid: boolean;
+  /** Why an invalid link is stale when the SSH connection's host or port was edited; null otherwise. */
+  stale_reason?: string | null;
 };
 
 export type RemoteAccessSuggestion = {

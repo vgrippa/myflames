@@ -1212,7 +1212,16 @@ class MySQLConnection:
             for attempt in range(2):
                 try:
                     binary = self._checked_client(used, keys)
-                    text = self._run_with_binary('SELECT @@version, @@version_comment', binary, used=used)
+                    try:
+                        text = self._run_with_binary('SELECT @@version, @@version_comment', binary, used=used)
+                    except ConnectorError as exc:
+                        if 'ERROR 1047' in str(exc) and 'WSREP has not yet prepared node for application use' in str(exc):
+                            text = self._run_with_binary(
+                                "SELECT @@version, @@version_comment "
+                                "FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'",
+                                binary, used=used)
+                        else:
+                            raise
                     break
                 except ClientAuthPluginError:
                     if attempt:
@@ -2042,7 +2051,14 @@ class MySQLConnection:
     def server_version(self):
         """Return ``@@version`` string; cached after the first call."""
         if self._version_cache is None:
-            rows = self.query_rows("SELECT @@version")
+            try:
+                rows = self.query_rows("SELECT @@version")
+            except ConnectorError as exc:
+                if 'ERROR 1047' in str(exc) and 'WSREP has not yet prepared node for application use' in str(exc):
+                    rows = self.query_rows(
+                        "SELECT @@version FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'")
+                else:
+                    raise
             self._version_cache = rows[0][0] if rows and rows[0] else ""
         from . import client_tools
         client_tools.remember_server(self._endpoint_key(), detect_flavor(
@@ -2052,7 +2068,14 @@ class MySQLConnection:
     def server_version_comment(self):
         """Return ``@@version_comment``; cached independently of the version."""
         if self._version_comment_cache is None:
-            rows = self.query_rows("SELECT @@version_comment")
+            try:
+                rows = self.query_rows("SELECT @@version_comment")
+            except ConnectorError as exc:
+                if 'ERROR 1047' in str(exc) and 'WSREP has not yet prepared node for application use' in str(exc):
+                    rows = self.query_rows(
+                        "SELECT @@version_comment FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'")
+                else:
+                    raise
             self._version_comment_cache = rows[0][0] if rows and rows[0] else ""
         return self._version_comment_cache
 

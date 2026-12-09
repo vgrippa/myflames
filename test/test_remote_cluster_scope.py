@@ -312,7 +312,7 @@ class R3GaleraMixedTopologyPeerTests(ClusterActionsHarness):
         }, pid, password=password if remember else None, remember=remember)
 
     def _set_mixed_topology(self, extra_ids):
-        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'] + list(extra_ids))
+        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'] + list(extra_ids), previous_name=self.GROUP_NAME)
         for pid in ('n1', 'n2', 'n3'):
             self.nodes[pid]['profile'] = self.store.get('profile', pid)
 

@@ -201,7 +201,17 @@ _REMOTE_LAST_PROVED_FIELDS = frozenset((
 ))
 _REMOTE_PROOF_REQUIRED_FIELDS = frozenset(('ssh_connection_id', 'unit', 'host_key_fingerprint', 'hostname'))
 _HOST_KEY_FINGERPRINT = re.compile(r'SHA256:[A-Za-z0-9+/]+={0,2}(?:, SHA256:[A-Za-z0-9+/]+={0,2})*')
+_STALE_REASONS = frozenset(('ssh_target_changed',))
 REMOTE_UNIT = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\.service')
+
+
+def _stale_reason(bound, current):
+    """Return the recorded stale reason when only that reason makes bound stale."""
+    reason = bound.get('stale_reason') if isinstance(bound, dict) else None
+    if not isinstance(reason, str) or reason not in _STALE_REASONS or current is None:
+        return None
+    base = {key: value for key, value in bound.items() if key != 'stale_reason'}
+    return reason if base == current else None
 
 
 class RemoteAccessConflict(ValueError):
@@ -279,9 +289,14 @@ def _remote_value(profile_id, value, stored=False):
     clean = {'profile_id': profile_id, 'ssh_connection_id': ssh_id, 'unit': remote_unit(value.get('unit'))}
     if 'bound' in value or stored:
         bound = value.get('bound')
-        if (not isinstance(bound, dict) or set(bound) != {'endpoint_fingerprint'}
+        if (not isinstance(bound, dict)
+                or 'endpoint_fingerprint' not in bound
+                or set(bound) - {'endpoint_fingerprint', 'stale_reason'}
                 or not isinstance(bound['endpoint_fingerprint'], str)
-                or re.fullmatch(r'[0-9a-f]{24}', bound['endpoint_fingerprint']) is None):
+                or re.fullmatch(r'[0-9a-f]{24}', bound['endpoint_fingerprint']) is None
+                or ('stale_reason' in bound
+                    and (not isinstance(bound['stale_reason'], str)
+                         or bound['stale_reason'] not in _STALE_REASONS))):
             raise ValueError('Remote management must be bound to a saved endpoint.')
         clean['bound'] = dict(bound)
     if 'revision' in value or stored:
@@ -394,12 +409,17 @@ def _galera_provenance(value):
 
 def _galera_bound(value):
     from .connection_groups import validate_group
-    if not isinstance(value, dict) or set(value) != {'endpoint_fingerprint', 'group', 'group_generation'}:
+    if (not isinstance(value, dict)
+            or not {'endpoint_fingerprint', 'group', 'group_generation'} <= set(value)
+            or set(value) - {'endpoint_fingerprint', 'group', 'group_generation', 'stale_reason'}):
         raise ValueError('Node access must be bound to a saved endpoint and topology.')
     fingerprint, generation = value['endpoint_fingerprint'], value['group_generation']
     if (not isinstance(fingerprint, str) or re.fullmatch(r'[0-9a-f]{24}', fingerprint) is None
             or not isinstance(generation, str) or re.fullmatch(r'[0-9a-f]{32}', generation) is None):
         raise ValueError('Node access has an invalid endpoint fingerprint or topology generation.')
+    if 'stale_reason' in value and (not isinstance(value['stale_reason'], str)
+                                    or value['stale_reason'] not in _STALE_REASONS):
+        raise ValueError('Node access has an invalid stale reason.')
     group = validate_group(value['group'])
     if not group or group != value['group']:
         raise ValueError('Node access requires a named topology.')
@@ -1276,6 +1296,48 @@ class WorkspaceStore:
                 _save_investigation_summary(conn, key, updated, value)
         return _present(kind, dict(id=key, updated_at=updated, **value))
 
+    @staticmethod
+    def _ssh_target_changed(existing, value):
+        """Return 'machine' when the host or port changed (the link may now reach
+        another machine), 'user' when only the login user changed, else None."""
+        if (existing.get('host'), existing.get('port')) != (value.get('host'), value.get('port')):
+            return 'machine'
+        if existing.get('user', '') != value.get('user', ''):
+            return 'user'
+        return None
+
+    def _invalidate_links_for_ssh(self, conn, ssh_connection_id, change='machine'):
+        """React to an SSH connection's login change. A host or port change
+        ('machine') marks its Remote management and Galera node links stale
+        with bound.stale_reason='ssh_target_changed' and resets sudo: the link
+        may now reach another machine. A user change ('user') keeps the links,
+        resets the Galera node sudo opt-in and bumps every revision, so reviews
+        made for the old login are refused."""
+        stale = change == 'machine'
+        for key, value in self._remote_access_for_ssh(conn, ssh_connection_id):
+            revision = self._cascade_revision(conn, key, value)
+            if stale:
+                value['bound'] = dict(value['bound'], stale_reason='ssh_target_changed')
+            value['revision'] = revision
+            self._write_remote_access(conn, value)
+        for key, value in self._galera_nodes_for_ssh(conn, ssh_connection_id):
+            revision = self._cascade_revision(conn, key, value)
+            if stale:
+                value['bound'] = dict(value['bound'], stale_reason='ssh_target_changed')
+            value['sudo'] = False
+            value['revision'] = revision
+            self._write_galera_node(conn, key, value)
+
+    def _cascade_revision(self, conn, key, value):
+        """The next revision for a cascade write. An unreadable clock never
+        skips the link (that would leave it effective): fall back to the
+        record's own revision plus one."""
+        try:
+            return self._galera_revision(conn, key, value) + 1
+        except (ValueError, TypeError):
+            prior = value.get('revision')
+            return (prior if type(prior) is int and prior >= 1 else 0) + 1
+
     def _write_ssh_connection(self, value, key):
         """Write an SSH connection's own fields and keep its stored topology.
 
@@ -1294,8 +1356,15 @@ class WorkspaceStore:
             updated = _now()
             conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
                          (key, 'ssh_connection', updated, json.dumps(value, allow_nan=False)))
-            if isinstance(existing, dict) and self._ssh_transport_tuple(existing) != self._ssh_transport_tuple(value):
-                self._clear_remote_proofs_for_ssh(conn, key)
+            if isinstance(existing, dict):
+                # Any transport change clears saved same-machine proofs; a host,
+                # port or user change also invalidates the links (stale for host
+                # or port, sudo off and revisions bumped for both).
+                if self._ssh_transport_tuple(existing) != self._ssh_transport_tuple(value):
+                    self._clear_remote_proofs_for_ssh(conn, key)
+                change = self._ssh_target_changed(existing, value)
+                if change:
+                    self._invalidate_links_for_ssh(conn, key, change)
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1665,7 +1734,10 @@ class WorkspaceStore:
                     raise ValueError('A topology named %r already exists.' % name)
                 clear_groups = {previous_name, name}
             else:
-                if existing_in_name and not (existing_in_name & id_set):
+                if existing_in_name and (
+                        existing_in_name != id_set or
+                        (ssh_ids is not None and
+                         set(ssh_ids) != {key for key, value in self._ssh_members(conn) if value['group'] == name})):
                     raise ValueError('A topology named %r already exists.' % name)
                 clear_groups = {name}
             # The group keeps the generation its staying members carry (a
@@ -1793,12 +1865,15 @@ class WorkspaceStore:
         An endpoint edit or a newer observation invalidates the evidence. The
         profile timestamp stays unchanged: this is not a credential edit.
         """
-        from .connection_groups import IDENTITY_FIELDS
+        from .connection_groups import CLUSTER_IDENTITY_FIELDS, IDENTITY_FIELDS
         if not isinstance(identity, dict) or not identity:
             return
         # Refuse oversized values instead of truncating: shared prefixes must
         # never turn unrelated servers into an apparent topology match.
         inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids', 'router_hosts', 'member_role'})
+        cluster_view_fields = (set(CLUSTER_IDENTITY_FIELDS) - {'wsrep_node_uuid'}) | {'member_role', 'router_hosts'}
+        cluster_evidence_fields = ('clusterset_id', 'wsrep_cluster_uuid', 'cluster_id', 'gr_group_name',
+                                   'cluster_kind', 'member_role', 'router_hosts')
         clean = {key: identity[key] for key in IDENTITY_FIELDS
                  if isinstance(identity.get(key), str) and 0 < len(identity[key]) <= 128}
         sources = identity.get('source_uuids')
@@ -1819,7 +1894,7 @@ class WorkspaceStore:
             observation = self.begin_topology_observation()
         if not isinstance(observation, _TopologyObservation) or observation.epoch != _TOPOLOGY_EPOCH:
             return
-        clean['recorded_at'] = _now()
+        now = _now()
         conn = self._transaction()
         try:
             kind, value = self._record(conn, profile_id)
@@ -1862,7 +1937,28 @@ class WorkspaceStore:
                 # absent or refused value clears its evidence, not other views.
                 for field in inspected:
                     previous.pop(field, None)
-                value['topology_identity'] = dict(previous, **clean)
+                merged = dict(previous, **clean)
+                if inspected & cluster_view_fields:
+                    if any(merged.get(field) for field in cluster_evidence_fields):
+                        merged['cluster_recorded_at'] = now
+                    else:
+                        merged.pop('cluster_recorded_at', None)
+                elif ('cluster_recorded_at' not in merged and previous.get('recorded_at') and
+                      any(merged.get(field) for field in cluster_evidence_fields)):
+                    merged['cluster_recorded_at'] = previous['recorded_at']
+                if 'source_uuids' in inspected:
+                    merged['replication_recorded_at'] = now
+                if inspected & {'server_uuid', 'wsrep_node_uuid'}:
+                    merged['server_recorded_at'] = now
+                if any(merged.get(field) for field in ('clusterset_id', 'wsrep_cluster_uuid', 'cluster_id', 'gr_group_name')):
+                    merged['recorded_at'] = merged.get('cluster_recorded_at') or now
+                elif merged.get('source_uuids'):
+                    merged['recorded_at'] = merged.get('replication_recorded_at') or now
+                else:
+                    merged['recorded_at'] = (
+                        merged.get('replication_recorded_at') or merged.get('server_recorded_at') or now
+                    )
+                value['topology_identity'] = merged
                 conn.execute('UPDATE records SET payload=? WHERE id=? AND kind=?',
                              (json.dumps(value, allow_nan=False), profile_id, 'profile'))
             conn.execute('COMMIT')
@@ -1998,21 +2094,27 @@ class WorkspaceStore:
                     if key != _remote_key(profile_id):
                         continue
                     value = _remote_value(profile_id, value, stored=True)
+                    if value['ssh_connection_id'] is None:
+                        continue
+                    kind, profile = self._record(conn, profile_id)
+                    if kind != 'profile' or not isinstance(profile, dict):
+                        continue
+                    bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
                 except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                     continue
-                if value['ssh_connection_id'] is None:
-                    continue
-                kind, profile = self._record(conn, profile_id)
-                if kind != 'profile' or not isinstance(profile, dict):
-                    continue
-                if value['bound'] != {'endpoint_fingerprint': _endpoint_fingerprint(profile)}:
+                stale_reason = None
+                if value['bound'] != bound:
                     state = 'stale'
+                    stale_reason = _stale_reason(value['bound'], bound)
                 elif value['ssh_connection_id'] not in ssh_ids:
                     state = 'missing'
                 else:
                     state = 'linked'
-                links.append({'profile_id': profile_id, 'ssh_connection_id': value['ssh_connection_id'],
-                              'unit': value['unit'], 'state': state})
+                row = {'profile_id': profile_id, 'ssh_connection_id': value['ssh_connection_id'],
+                       'unit': value['unit'], 'state': state}
+                if stale_reason is not None:
+                    row['stale_reason'] = stale_reason
+                links.append(row)
         return sorted(links, key=lambda link: link['profile_id'])
 
     def galera_node_links(self):
@@ -2039,23 +2141,28 @@ class WorkspaceStore:
                     if key != _galera_key(profile_id):
                         continue
                     value = _galera_stored(profile_id, value)
+                    kind, profile = self._record(conn, profile_id)
+                    if kind != 'profile' or not isinstance(profile, dict):
+                        continue
                 except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
-                    continue
-                kind, profile = self._record(conn, profile_id)
-                if kind != 'profile' or not isinstance(profile, dict):
                     continue
                 try:
                     current = self._galera_profile_bound(profile)
                 except (ValueError, TypeError):
                     current = None
                 ssh_id = value['ssh_connection_id']
+                stale_reason = None
                 if value['bound'] != current:
                     state = 'stale'
+                    stale_reason = _stale_reason(value['bound'], current)
                 elif ssh_id is not None and ssh_id not in ssh_ids:
                     state = 'missing'
                 else:
                     state = 'linked'
-                nodes.append({'profile_id': profile_id, 'ssh_connection_id': ssh_id, 'state': state})
+                row = {'profile_id': profile_id, 'ssh_connection_id': ssh_id, 'state': state}
+                if stale_reason is not None:
+                    row['stale_reason'] = stale_reason
+                nodes.append(row)
         return sorted(nodes, key=lambda node: node['profile_id'])
 
     @staticmethod
@@ -2100,7 +2207,8 @@ class WorkspaceStore:
                 value = _remote_value(profile_id, value, stored=True)
                 if value.get('last_proved') is None:
                     continue
-                revision = self._galera_revision(conn, key, value) + 1
+                # An unreadable revision clock never keeps the proof.
+                revision = self._cascade_revision(conn, key, value)
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 continue
             value.update(last_proved=None, revision=revision)
@@ -2153,11 +2261,14 @@ class WorkspaceStore:
                         continue
                     # Keep the Galera node's own endpoint binding so a link that
                     # was already stale before the upgrade stays invalid_link.
+                    migrated_bound = {'endpoint_fingerprint': node['bound']['endpoint_fingerprint']}
+                    if 'stale_reason' in node['bound']:
+                        migrated_bound['stale_reason'] = node['bound']['stale_reason']
                     value = _remote_value(profile_id, {
                         'profile_id': profile_id,
                         'ssh_connection_id': node['ssh_connection_id'],
                         'unit': None,
-                        'bound': {'endpoint_fingerprint': node['bound']['endpoint_fingerprint']},
+                        'bound': migrated_bound,
                         'revision': self._galera_revision(conn, remote_key, None) + 1,
                     }, stored=True)
                     self._write_remote_access(conn, value)
@@ -2425,6 +2536,8 @@ class WorkspaceStore:
                 clean['ssh_connection_id'] = shared['ssh_connection_id']
             ssh_id = clean['ssh_connection_id']
             if shared_stale and ssh_id is not None:
+                if _stale_reason(shared['bound'], remote_bound) == 'ssh_target_changed':
+                    raise ValueError("The SSH connection's host or port changed. Link it again.")
                 raise ValueError('The Remote management endpoint changed; save the SSH link again.')
             if ssh_id is not None:
                 ssh_kind, _ssh_record = self._record(conn, ssh_id)
@@ -2473,6 +2586,22 @@ class WorkspaceStore:
         return {'deleted': True, 'revision': revision}
 
     @staticmethod
+    def _remote_access_for_ssh(conn, ssh_connection_id):
+        result = []
+        for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (REMOTE_ACCESS_KIND,)).fetchall():
+            try:
+                value = json.loads(payload)
+                if not isinstance(value, dict) or value.get('ssh_connection_id') != ssh_connection_id:
+                    continue
+                profile_id = value['profile_id']
+                if key != _remote_key(profile_id):
+                    continue
+                result.append((key, _remote_value(profile_id, value, stored=True)))
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                continue
+        return result
+
+    @staticmethod
     def _galera_nodes_for_ssh(conn, ssh_connection_id):
         result = []
         for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (GALERA_NODE_KIND,)).fetchall():
@@ -2507,17 +2636,10 @@ class WorkspaceStore:
         conn = self._transaction()
         try:
             conn.execute("DELETE FROM records WHERE id=? AND kind='ssh_connection'", (ssh_connection_id,))
-            for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (REMOTE_ACCESS_KIND,)).fetchall():
+            for key, value in self._remote_access_for_ssh(conn, ssh_connection_id):
                 try:
-                    value = json.loads(payload)
-                    if not isinstance(value, dict) or value.get('ssh_connection_id') != ssh_connection_id:
-                        continue
-                    profile_id = value['profile_id']
-                    if key != _remote_key(profile_id):
-                        continue
-                    value = _remote_value(profile_id, value, stored=True)
                     revision = self._galera_revision(conn, key, value) + 1
-                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                except (ValueError, TypeError):
                     continue
                 value.update(ssh_connection_id=None, last_proved=None, revision=revision)
                 self._write_remote_access(conn, value)

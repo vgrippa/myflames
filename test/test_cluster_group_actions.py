@@ -1077,6 +1077,154 @@ class GroupActionTests(unittest.TestCase):
         self.assertTrue(stop['enabled'], stop)
         self.assertEqual(stop['target']['profile_id'], active['id'])
 
+    def _pxc_non_primary_group(self, version='8.4.11-11.1', peer_states=None):
+        """Two-node non-Primary PXC group whose member list comes from
+        wsrep_incoming_addresses (no mysql.wsrep_cluster_members) and whose keys
+        upgrade to node:<uuid> via performance_schema.pxc_cluster_view."""
+        peer_states = peer_states or {}
+        base_members = F.report('pxc-8.4-healthy')['members']
+        nodes = [next(m for m in base_members if m['name'] == 'pxc-%d' % i) for i in (1, 2)]
+        incoming = ','.join(m['address'] for m in nodes)
+        pxc_view_rows = '\n'.join(
+            '%s\t%s\tNON_PRIMARY\t%d\t0' % (m['name'], m['uuid'], idx)
+            for idx, m in enumerate(nodes)
+        ) + '\n'
+        self.clients = {}
+        profiles = []
+        for index, node in enumerate(nodes):
+            profile = self.profiles[index]
+            override = peer_states.get(node['name']) or {}
+
+            def node_read(sql, text, count, node=node, index=index, override=override):
+                if sql.startswith(cluster.CLUSTER_TAG + 'SHOW GLOBAL VARIABLES WHERE'):
+                    return F.set_pairs(text, {
+                        'version': version, 'hostname': node['host'], 'report_host': node['host'],
+                        'server_uuid': F.SERVER_UUIDS[index], 'wsrep_node_name': node['name'],
+                        'wsrep_node_incoming_address': node['address'],
+                        'pxc_maint_transition_period': '10',
+                    })
+                if sql.startswith(cluster.CLUSTER_TAG + 'SHOW GLOBAL STATUS WHERE Variable_name LIKE'):
+                    updates = {
+                        'wsrep_gcomm_uuid': node['uuid'],
+                        'wsrep_local_index': str(index),
+                        'wsrep_cluster_status': override.get('component', 'non-Primary'),
+                        'wsrep_cluster_size': str(override.get('size', 2)),
+                        'wsrep_ready': override.get('ready', 'OFF'),
+                        'wsrep_local_state_comment': override.get('comment', 'Initialized'),
+                        'wsrep_incoming_addresses': incoming,
+                        'wsrep_last_committed': str(override.get('seqno', 42)),
+                    }
+                    return F.set_pairs(text, updates)
+                if 'mysql.wsrep_cluster_members' in sql:
+                    raise ConnectorError("ERROR 1146 (42S02): Table 'mysql.wsrep_cluster_members' doesn't exist")
+                if 'performance_schema.pxc_cluster_view' in sql:
+                    return pxc_view_rows
+                return text
+
+            recorded = F.recorded('pxc-8.4-healthy', edit=node_read)[0]
+            orig_recorded_run = recorded.run
+
+            def peers_aware_run(sql, extra_flags=None, timeout=None,
+                                orig=orig_recorded_run, node=node, index=index, override=override, **kwargs):
+                if "SHOW GLOBAL STATUS LIKE 'wsrep%'" in sql and 'SHOW GLOBAL VARIABLES WHERE' in sql:
+                    # galera_peers.READ_SQL combines both SHOWs in one body.
+                    if sql.startswith('DELIMITER '):
+                        from test_topology_links import answer_evidence
+                        v_text = orig(cluster.CLUSTER_TAG + cluster._preflight_variables_sql(),
+                                      extra_flags=['--comments'], timeout=timeout)
+                        s_text = orig(cluster.CLUSTER_TAG + cluster.WSREP_STATUS_SQL,
+                                      extra_flags=['--comments'], timeout=timeout)
+                        v_lines = [line for line in v_text.splitlines()
+                                   if not line.startswith('myflames_current_user\t')]
+                        pairs = {}
+                        for line in v_lines + s_text.splitlines():
+                            if '\t' in line:
+                                k, v = line.split('\t', 1)
+                                pairs[k] = v
+                        ev_vars = {k: pairs[k] for k in dbops._EVIDENCE_VARIABLES + dbops._EVIDENCE_STATUS if k in pairs}
+                        return answer_evidence(sql, extra_flags, timeout,
+                                               lambda inner, flags, to: '\n'.join(v_lines) + '\n' + s_text, ev_vars)
+                return orig(sql, extra_flags=extra_flags, timeout=timeout, **kwargs)
+
+            recorded.run = peers_aware_run
+            client = MemberClient(recorded)
+            orig_write = client.run_write
+
+            def detached_aware_write(sql, extra_flags=None, timeout=None, orig=orig_write, c=client):
+                if dbops._DETACHED_WSREP_FROM in sql:
+                    c.writes.append(sql)
+                    return orig(sql.replace(dbops._DETACHED_WSREP_FROM, ''), extra_flags=extra_flags, timeout=timeout)
+                return orig(sql, extra_flags=extra_flags, timeout=timeout)
+
+            if version.startswith('5.7'):
+                def _write_57(sql, extra_flags=None, timeout=None, orig=orig_write, c=client):
+                    out = orig(sql.replace(dbops._DETACHED_WSREP_FROM, ''), extra_flags=extra_flags, timeout=timeout)
+                    c.writes[-1] = sql
+                    return out
+                client.run_write = _write_57
+            self.clients[node['host']] = client
+            self.store.save('profile', dict(profile, host=node['host']), profile['id'],
+                            password='secret-db-%d' % (index + 1), remember=True)
+            self.store.record_topology_identity(profile['id'], {'wsrep_node_uuid': node['uuid']})
+            profiles.append(self.store.get('profile', profile['id']))
+        # Remove the 3rd profile from this topology so only the 2-node group is read.
+        if len(self.profiles) > 2:
+            self.store.save('profile', dict(self.profiles[2], group=''), self.profiles[2]['id'],
+                            password='secret-db-3', remember=True)
+        self.profiles = profiles
+        self.active, self.target = profiles[0], profiles[1]
+        self.connection = dict({k: self.active.get(k) for k in ENDPOINT_FIELDS},
+                               profile_id=self.active['id'], group_name='G', password='active-request-secret')
+        report = cluster.read_status(self.clients[self.active['host']])
+        self.assertEqual(report['galera']['members_source'], 'wsrep_incoming_addresses')
+        return report
+
+    def test_pxc_non_primary_routed_bootstrap_writes_one_packet_to_target_only(self):
+        for version in ('8.4.11-11.1', '8.0.43-34.1', '5.7.44-48-57'):
+            with self.subTest(version=version):
+                report = self._pxc_non_primary_group(version=version)
+                target_member = next(m for m in report['members'] if m['name'] == 'pxc-2')
+                self.assertEqual(target_member['key'], 'node:' + target_member['uuid'])
+                self.opened.clear()
+                plan = self.plan(action='bootstrap_pc', member_key=target_member['key'])
+                self.assertEqual(plan['expect']['target']['profile_id'], self.target['id'])
+                self.assertEqual(plan['statements'],
+                                 [cluster.CLUSTER_ACTION_TAG + "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"])
+                self.assertEqual(plan['typed_guard'], self.target['name'])
+                result = self.apply(plan, action='bootstrap_pc', member_key=target_member['key'])
+                self.assertEqual(result['status'], 'done', result)
+                self.assertEqual(len(self.clients[self.target['host']].writes), 1)
+                self.assertEqual(self.clients[self.active['host']].writes, [])
+
+    def test_pxc_non_primary_routed_bootstrap_refuses_when_peer_primary_or_ahead(self):
+        for case, peer_states, reason_rx in (
+            ('peer_primary', {'pxc-1': {'component': 'Primary', 'ready': 'ON', 'comment': 'Synced'}}, 'Primary'),
+            ('peer_ahead', {'pxc-1': {'seqno': 99}, 'pxc-2': {'seqno': 42}}, 'ahead|42|99'),
+        ):
+            with self.subTest(case=case):
+                report = self._pxc_non_primary_group(peer_states=peer_states)
+                target_member = next(m for m in report['members'] if m['name'] == 'pxc-2')
+                with self.assertRaisesRegex(ValueError, reason_rx):
+                    self.plan(action='bootstrap_pc', member_key=target_member['key'])
+                self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+                self.assert_no_writes()
+
+    def test_pxc_non_primary_outside_topology_profile_with_same_uuid_is_never_opened(self):
+        report = self._pxc_non_primary_group()
+        target_member = next(m for m in report['members'] if m['name'] == 'pxc-2')
+        # Move target out of group G and create an outside-topology profile with the exact same node UUID.
+        self.store.save('profile', dict(self.target, group='OTHER'), self.target['id'],
+                        password='secret-outside', remember=True)
+        self.store.record_topology_identity(self.target['id'], {'wsrep_node_uuid': target_member['uuid']})
+        outside_host = self.target['host']
+        self.opened.clear()
+        with self.assertRaises(ValueError):
+            self.plan(action='bootstrap_pc', member_key=target_member['key'],
+                      target_profile_id=self.target['id'])
+        self.assertFalse(any(o['host'] == outside_host for o in self.opened),
+                         'outside-topology profile must never be opened: %r' % (self.opened,))
+        self.assert_no_writes()
+
 
 if __name__ == '__main__':
     unittest.main()

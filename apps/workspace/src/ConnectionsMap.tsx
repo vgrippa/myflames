@@ -386,7 +386,7 @@ export default function ConnectionsMap(props: ConnViewProps) {
               <p key={`${s.field}:${s.value}`} className="cmap-suggestion" data-testid="cmap-cluster-suggestion">
                 <Icon name="topology" size={14} />
                 <span className="cmap-suggestion-text">
-                  <bdi>{names.join(", ")}</bdi> were read in the same{" "}
+                  <bdi>{names.join(", ")}</bdi> reported the same{" "}
                   {s.name ? <>{s.label} (<bdi>{s.name}</bdi>)</> : s.label}, but are not in one topology together.
                 </span>
                 {onCreateTopologyFrom && (

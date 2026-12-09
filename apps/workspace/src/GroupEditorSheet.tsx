@@ -11,6 +11,7 @@ import {
   type Profile,
 } from "./api";
 import { connectionTarget, SafetyTags } from "./Connections";
+import { cleanIdentity, CLUSTER_LABEL, memberCluster, type ClusterSuggestion } from "./connectionsIdentity";
 import { ActionStatus, Checkbox, ConfirmSheet, errorText, useAction } from "./kit";
 import { sshConnections, type SshConnection } from "./filesApi";
 import { targetLabel } from "./SshConnections";
@@ -22,6 +23,7 @@ export function GroupEditorSheet({
   initialName,
   initialMembers,
   initialSshMembers,
+  initialSuggestion,
   startDeleting = false,
   profiles,
   onSaved,
@@ -36,6 +38,8 @@ export function GroupEditorSheet({
   initialMembers?: string[];
   /** Create mode: the SSH connections ticked when the sheet opens. */
   initialSshMembers?: string[];
+  /** Create mode: cluster suggestion evidence explaining why members were pre-selected. */
+  initialSuggestion?: ClusterSuggestion;
   /** Open on the delete confirmation (Delete topology… elsewhere). */
   startDeleting?: boolean;
   /** Every saved connection (the checklist, with type and address). */
@@ -190,6 +194,13 @@ export function GroupEditorSheet({
       onCancel={onClose}
       onConfirm={save}
     >
+      {creating && initialSuggestion && (
+        <p className="sheet-lead" data-testid="group-editor-evidence">
+          Pre-selected from saved reads: {initialSuggestion.profile_ids.length} connections reported the same{" "}
+          {initialSuggestion.label} identifier (<code><bdi>{initialSuggestion.field}</bdi></code>:{" "}
+          <code><bdi>{initialSuggestion.value}</bdi></code>). Review each server's own claim below before creating the topology.
+        </p>
+      )}
       <label className="field group-editor-name">
         Topology name
         <input
@@ -206,6 +217,10 @@ export function GroupEditorSheet({
       <ul className="group-editor-list" aria-label="Database connections in this topology">
         {profiles.map((p) => {
           const other = (p.group || "").trim();
+          const claim = creating && initialSuggestion ? memberCluster(cleanIdentity(p.topology_identity)) : null;
+          const matchesSuggestion = Boolean(
+            claim && initialSuggestion && claim.field === initialSuggestion.field && claim.value === initialSuggestion.value,
+          );
           return (
             <li key={p.id} className="group-editor-item" data-profile-id={p.id}>
               <Checkbox
@@ -219,6 +234,17 @@ export function GroupEditorSheet({
               <code className="group-editor-addr">{connectionTarget(p)}</code>
               {other && other !== group && (
                 <span className="group-editor-move">Moves it from topology {other}</span>
+              )}
+              {matchesSuggestion && claim && (
+                <div
+                  className="connection-group-evidence group-editor-claim"
+                  data-testid="group-editor-claim"
+                  style={{ flexBasis: "100%" }}
+                >
+                  Reported {CLUSTER_LABEL[claim.kind]} (<code><bdi>{claim.field}</bdi></code>:{" "}
+                  <code><bdi>{claim.value}</bdi></code>), cluster name:{" "}
+                  {claim.name ? <bdi>{claim.name}</bdi> : "none"}
+                </div>
               )}
             </li>
           );

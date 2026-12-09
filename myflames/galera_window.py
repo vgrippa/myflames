@@ -928,7 +928,8 @@ _PRIVILEGE_ERROR_CODES = frozenset((1044, 1142, 1143, 1227, 1370))
 _LOST_CONNECTION_CODES = frozenset((2006, 2013, 2055))
 _CONNECT_ERROR_CODES = frozenset((2001, 2002, 2003, 2004))
 _TIMEOUT_ERROR_CODES = frozenset((1969, 3024))
-_MARKER_RE = re.compile(r"SELECT '(myflames_evidence_[0-9a-f]{32})';\n")
+_MARKER_RE = re.compile(
+    r"SELECT '(myflames_evidence_[0-9a-f]{32})'(?:" + re.escape(dbops._DETACHED_WSREP_FROM) + r")?;\n")
 
 
 class _TransportProbe(object):

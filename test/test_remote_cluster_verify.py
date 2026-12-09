@@ -118,7 +118,7 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             unit='mysql@bootstrap.service', active='inactive', sub='dead', pid=0, started='')
         self.host_sudo_ok[host] = {'restart', 'start', 'stop', 'galera_new_cluster'}
         if group_name and group_members:
-            self.store.save_connection_group(group_name, group_members)
+            self.store.save_connection_group(group_name, group_members, previous_name=group_name)
             for mpid in group_members:
                 self.nodes[mpid]['profile'] = self.store.get('profile', mpid)
                 self._save_galera_node(mpid)
@@ -535,7 +535,7 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
         self.assertEqual(ctx.exception.code, 'galera_quorum_loss')
 
         # 3. 4-node cluster (cluster_size=4, weight=4), topology has 3 members -> verified remaining = 2 of 4 -> refuse!
-        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'])
+        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'], previous_name=self.GROUP_NAME)
         for pid, os_pid, gcomm in (('n1', 101, GCOMM_1), ('n2', 102, GCOMM_2), ('n3', 103, GCOMM_3)):
             self.host_sql[self.nodes[pid]['host']] = _galera_sql_state(
                 self.nodes[pid]['host'], os_pid, gcomm, cluster_size=4, cluster_weight=4)
@@ -613,7 +613,7 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
 
         # 2. local_weight / total_pc_weight drift between steps (still has quorum on its own) -> cluster_changed!
         self.write_cmds.clear()
-        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'])
+        self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'], previous_name=self.GROUP_NAME)
         for pid, os_pid, gcomm in (('n1', 101, GCOMM_1), ('n2', 102, GCOMM_2), ('n3', 103, GCOMM_3)):
             h = self.nodes[pid]['host']
             self.host_show[h] = _show_block(unit='mariadb.service', pid=os_pid, started='@1700000000')
