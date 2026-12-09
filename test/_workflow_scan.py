@@ -52,3 +52,28 @@ def job_names(text):
         if match:
             names.append(match.group(1))
     return names
+
+
+# Whole-text checks. A line scanner can miss a YAML spelling of a shell step
+# (a value on the next line, `run: |2`, `"run":`, `run :`, a flow mapping, an
+# explicit `? run` key), so the invariant tests also pin facts about the whole
+# file that hold whatever the spelling.
+
+def expression_lines(text):
+    """Every line holding a `${{` expression, stripped, in file order."""
+    return [line.strip() for line in text.splitlines() if "${{" in line]
+
+
+def python3_problems(text):
+    """Each `python3` occurrence that is not `python3 -I ` (with up to 20 characters of context)."""
+    return [text[index:index + 20] for index in (match.start() for match in re.finditer(r"python3", text))
+            if not text.startswith("python3 -I ", index)]
+
+
+def job_section_lines(text):
+    """Every non-blank line after `jobs:` indented by fewer than 4 spaces, stripped: the job ids, in
+    whatever spelling, and anything that would start a new top-level key."""
+    lines = text.splitlines()
+    start = lines.index("jobs:")
+    return [line.strip() for line in lines[start + 1:]
+            if line.strip() and len(line) - len(line.lstrip(" ")) < 4]

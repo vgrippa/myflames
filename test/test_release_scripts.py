@@ -1412,10 +1412,58 @@ class ReleaseSourceArchiveWorkflowTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assert_single_attach_job(second)
 
+    # Whole-text pins (security confirmation R1): they hold whatever YAML spelling a step uses.
+
+    EXPRESSION_LINES = [
+        'run-name: "Release source archive for ${{ inputs.release }}"',
+        "GH_TOKEN: ${{ github.token }}",
+        "RELEASE: ${{ inputs.release }}",
+        "path: ${{ runner.temp }}/release-source/*.json",
+    ]
+
+    def assert_whole_text(self, text):
+        self.assertEqual(workflow_scan.expression_lines(text), self.EXPRESSION_LINES)
+        self.assertEqual(workflow_scan.python3_problems(text), [])
+        self.assertEqual(workflow_scan.job_section_lines(text), ["attach:"])
+
+    def test_whole_text_pins_expressions_python_and_jobs(self):
+        self.assert_whole_text(self.text)
+
+    def test_whole_text_pins_catch_every_step_spelling(self):
+        injected = "${{ inputs.release }}"
+        anchor = "      - uses: actions/upload-artifact@"
+        steps = {
+            "value on the next line": "      - name: x\n        run:\n          echo %s\n",
+            "continued value": "      - name: x\n        run: echo a\n          %s\n",
+            "indent indicator": "      - name: x\n        run: |2\n          echo %s\n",
+            "header comment": "      - name: x\n        run: | # note\n          echo %s\n",
+            "quoted key": "      - name: x\n        \"run\": echo %s\n",
+            "space before colon": "      - name: x\n        run : echo %s\n",
+            "flow mapping": "      - {run: \"echo %s\"}\n",
+            "explicit key": "      - name: x\n        ? run\n        : echo %s\n",
+            "python3 without -I": "      - name: x\n        run:\n          python3 scripts/release_source_archive.py%s\n",
+        }
+        for label, step in steps.items():
+            with self.subTest(label):
+                body = step % ("" if label == "python3 without -I" else injected)
+                modified = self.text.replace(anchor, body + anchor, 1)
+                self.assertNotEqual(modified, self.text)
+                with self.assertRaises(AssertionError):
+                    self.assert_whole_text(modified)
+        run_line = '--out "$RUNNER_TEMP/release-source"\n'
+        continued = self.text.replace(run_line, run_line.rstrip("\n") + "\n          && echo %s\n" % injected, 1)
+        quoted_job = self.text + '\n  "other":\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: x/y@v1\n'
+        for label, modified in (("continued && echo", continued), ("quoted second job", quoted_job)):
+            with self.subTest(label):
+                self.assertNotEqual(modified, self.text)
+                with self.assertRaises(AssertionError):
+                    self.assert_whole_text(modified)
+
     def test_the_job_timeout_holds_the_scripts_own_bounds(self):
         minutes = re.findall(r"(?m)^    timeout-minutes: (\d+)$", self.jobs)
         self.assertEqual(minutes, ["60"])
-        budget = (2 * source_archive.TRANSFER_TIMEOUT + source_archive.MAX_API_CALLS * source_archive.API_TIMEOUT
+        budget = (2 * source_archive.TRANSFER_TIMEOUT + source_archive.CDN_TIMEOUT
+                  + source_archive.MAX_API_CALLS * source_archive.API_TIMEOUT
                   + (source_archive.REREAD_ATTEMPTS - 1) * source_archive.REREAD_DELAY)
         self.assertLess(budget, int(minutes[0]) * 60)
 

@@ -2085,6 +2085,70 @@ class StoreSubmitWorkflowInvariantsTest(unittest.TestCase):
     def _assert_jobs(self, text):
         self.assertEqual(workflow_scan.job_names(text), ["rehearse", "store"])
 
+    # Whole-text pins (security confirmation R1): they hold whatever YAML spelling a step uses.
+
+    EXPRESSION_LINES = [
+        "run-name: \"Microsoft Store ${{ inputs.action }} ${{ inputs.version }} (${{ inputs.commit }}, "
+        "${{ inputs.publish_mode }}${{ inputs.replace_pending && ', replace pending' || '' }}"
+        "${{ inputs.dry_run && ', dry run' || '' }})\"",
+        "GH_TOKEN: ${{ github.token }}",
+        "STORE_ACTION: ${{ inputs.action }}",
+        "STORE_VERSION: ${{ inputs.version }}",
+        "STORE_COMMIT: ${{ inputs.commit }}",
+        "STORE_PUBLISH_MODE: ${{ inputs.publish_mode }}",
+        "STORE_REPLACE_PENDING: ${{ inputs.replace_pending }}",
+        "name: store-plan-${{ inputs.version }}",
+        "path: ${{ runner.temp }}/store-out/*.json",
+        "GH_TOKEN: ${{ github.token }}",
+        "MYFLAMES_STORE_TENANT_ID: ${{ secrets.MYFLAMES_STORE_TENANT_ID }}",
+        "MYFLAMES_STORE_CLIENT_ID: ${{ secrets.MYFLAMES_STORE_CLIENT_ID }}",
+        "MYFLAMES_STORE_CLIENT_SECRET: ${{ secrets.MYFLAMES_STORE_CLIENT_SECRET }}",
+        "STORE_ACTION: ${{ inputs.action }}",
+        "STORE_VERSION: ${{ inputs.version }}",
+        "STORE_COMMIT: ${{ inputs.commit }}",
+        "STORE_PUBLISH_MODE: ${{ inputs.publish_mode }}",
+        "STORE_REPLACE_PENDING: ${{ inputs.replace_pending }}",
+        "name: store-${{ inputs.action }}-${{ inputs.version }}",
+        "path: ${{ runner.temp }}/store-out/*.json",
+    ]
+
+    def _assert_whole_text(self, text):
+        self.assertEqual(workflow_scan.expression_lines(text), self.EXPRESSION_LINES)
+        self.assertEqual(workflow_scan.python3_problems(text), [])
+        self.assertEqual(workflow_scan.job_section_lines(text), ["rehearse:", "store:"])
+
+    def test_whole_text_pins_expressions_python_and_jobs(self):
+        self._assert_whole_text(self.text)
+
+    def test_whole_text_pins_catch_every_step_spelling(self):
+        injected = "${{ inputs.version }}"
+        # Insert into the store job, before its artifact upload (the second one in the file).
+        anchor = "      - uses: actions/upload-artifact@"
+        at = self.text.index(anchor, self.text.index(anchor) + 1)
+        steps = {
+            "value on the next line": "      - name: x\n        run:\n          echo %s\n",
+            "continued value": "      - name: x\n        run: echo a\n          %s\n",
+            "indent indicator": "      - name: x\n        run: |2\n          echo %s\n",
+            "header comment": "      - name: x\n        run: | # note\n          echo %s\n",
+            "quoted key": "      - name: x\n        \"run\": echo %s\n",
+            "space before colon": "      - name: x\n        run : echo %s\n",
+            "flow mapping": "      - {run: \"echo %s\"}\n",
+            "explicit key": "      - name: x\n        ? run\n        : echo %s\n",
+        }
+        cases = {label: self.text[:at] + step % injected + self.text[at:] for label, step in steps.items()}
+        status = '              python3 -I scripts/store_submit.py status --out "$out_dir"\n'
+        cases["continued && echo"] = self.text.replace(
+            status, status + "              && echo %s\n" % injected, 1)
+        cases["secret in a run line"] = self.text.replace(
+            status, status + "              echo ${{ secrets.MYFLAMES_STORE_CLIENT_SECRET }}\n", 1)
+        cases["python3 without -I"] = self.text.replace(status, status.replace("python3 -I ", "python3 "), 1)
+        cases["quoted third job"] = self.text + '\n  "other":\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: x/y@v1\n'
+        for label, modified in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(modified, self.text)
+                with self.assertRaises(AssertionError):
+                    self._assert_whole_text(modified)
+
     def test_jobs_are_exactly_rehearse_and_store(self):
         self._assert_jobs(self.text)
 

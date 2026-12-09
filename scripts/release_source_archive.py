@@ -68,9 +68,12 @@ ARCHIVE_URL_RE = re.compile(r"https://cdn\.mysql\.com/[A-Za-z0-9._/-]+")
 # Time budget. Every bound below ends inside the workflow's timeout-minutes
 # (60), so a stuck call is stopped by this script, which then writes its
 # record, and not by the runner: at most two transfers (download, upload) of
-# TRANSFER_TIMEOUT each, at most MAX_API_CALLS gh api calls of API_TIMEOUT
-# each, and the re-read pauses: 2 * 1200 + 13 * 60 + 3 * 5 = 3195 s, under
-# 3600 s. A 480 MB transfer at 1 MB/s takes 8 minutes.
+# TRANSFER_TIMEOUT each, plus one CDN read that stalls past the CDN deadline
+# (each socket read ends after CDN_TIMEOUT; the deadline is checked after every
+# read, which returns whatever has arrived), at most MAX_API_CALLS gh api calls
+# of API_TIMEOUT each, and the re-read pauses:
+# 2 * 1200 + 60 + 13 * 60 + 3 * 5 = 3255 s, under 3600 s. A 480 MB transfer
+# at 1 MB/s takes 8 minutes.
 API_TIMEOUT = 60
 TRANSFER_TIMEOUT = 1200
 CDN_TIMEOUT = 60
@@ -492,7 +495,8 @@ def download_from_cdn(open_url, pin, folder, clock=time.monotonic):
     path = os.path.join(folder, pin.name)
     deadline = clock() + TRANSFER_TIMEOUT
     try:
-        response = open_url(pin.url, CDN_TIMEOUT)
+        # The socket timeout: a read that receives nothing ends after this.
+        response = open_url(pin.url, min(CDN_TIMEOUT, TRANSFER_TIMEOUT))
     except Refused:
         raise
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as err:
@@ -509,10 +513,13 @@ def download_from_cdn(open_url, pin, folder, clock=time.monotonic):
         if length is not None and length.strip() != str(pin.size):
             raise Refused("%s announced %s bytes for %s, not the pinned %d; nothing was uploaded"
                           % (CDN_HOST, one_line(length), pin.name, pin.size))
+        # read1 returns what has arrived (one socket read) instead of waiting
+        # for a full chunk, so a drip-fed answer meets the deadline check.
+        read = getattr(response, "read1", None) or response.read
         total = 0
         with open(path, "xb") as out:
             while total <= pin.size:
-                block = response.read(min(CHUNK, pin.size + 1 - total))
+                block = read(min(CHUNK, pin.size + 1 - total))
                 if not block:
                     break
                 total += len(block)

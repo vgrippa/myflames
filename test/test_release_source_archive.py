@@ -15,12 +15,16 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("release_source_archive",
@@ -104,6 +108,8 @@ class FakeGh:
         self.upload_digest = upload_digest or {}
         self.upload_state = upload_state or {}
         self.pages = pages
+        # Answers that replace the fake's own for an exact API path (under repos/vgrippa/myflames/).
+        self.answers = {}
         self.calls = []
         self.next_id = 9000
 
@@ -123,6 +129,8 @@ class FakeGh:
         prefix = "repos/vgrippa/myflames/"
         assert endpoint.startswith(prefix), endpoint
         path = endpoint[len(prefix):]
+        if path in self.answers:
+            return self.answers[path]
         if path.startswith("git/ref/tags/"):
             tag = path[len("git/ref/tags/"):]
             if tag not in self.tags:
@@ -487,6 +495,61 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
                 self.assertEqual(gh.uploads(), [])
                 self.assertEqual(gh.downloads_made(), [])
 
+    def test_a_tag_answer_for_another_ref_is_refused(self):
+        gh = self.published(attached(2))
+        gh.answers["git/ref/tags/v3.7.1"] = gh.ok(json.dumps(
+            {"ref": "refs/tags/v3.7.10", "object": {"type": "commit", "sha": commit_of("v3.7.1")}}))
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("cannot read the tag v3.7.1", stderr)
+        self.assertEqual(gh.lock_reads(), [])
+
+    def test_an_annotated_tag_with_a_bad_object_sha_is_refused(self):
+        for sha in ("../../x", "a" * 39, "A" * 40):
+            with self.subTest(sha=sha):
+                gh = self.published(attached(2))
+                gh.tags["v3.7.1"] = {"type": "tag", "sha": sha}
+                code, printed, stderr, record = self.run_script(gh)
+                self.assertEqual(code, 1)
+                self.assertIn("invalid object SHA", stderr)
+                self.assertFalse(any("/git/tags/" in call[-1] for call in gh.api_calls()))
+
+    def test_a_target_commitish_with_dot_dot_is_refused_before_the_commits_api(self):
+        gh = FakeGh([release(1, "v3.7.1", draft=True, target="release..x")], refs={"release..x": DRAFT_COMMIT},
+                    locks={DRAFT_COMMIT: lock()})
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("no usable target_commitish", stderr)
+        self.assertFalse(any("/commits/" in call[-1] for call in gh.api_calls()))
+
+    def test_a_commits_answer_that_is_not_a_full_sha_is_refused(self):
+        for answer in ("abc1234", "D" * 40, None):
+            with self.subTest(answer=answer):
+                gh = FakeGh([release(1, "v3.7.1", attached(1), draft=True, target="topic")],
+                            refs={"topic": answer}, locks={"topic": lock()})
+                code, printed, stderr, record = self.run_script(gh)
+                self.assertEqual(code, 1)
+                self.assertIn("does not resolve to a commit", stderr)
+                self.assertEqual(gh.lock_reads(), [])
+
+    def test_a_tag_lookup_failure_other_than_404_never_falls_back_to_the_target(self):
+        for stderr_text in ("gh: Server Error (HTTP 502)", "gh: Forbidden (HTTP 403)", "error connecting to api.github.com"):
+            with self.subTest(stderr_text):
+                gh = FakeGh([release(1, "v3.7.1", attached(1), draft=True, target=DRAFT_COMMIT)],
+                            locks={DRAFT_COMMIT: lock()})
+                gh.answers["git/ref/tags/v3.7.1"] = gh.fail(stderr_text)
+                code, printed, stderr, record = self.run_script(gh)
+                self.assertEqual(code, 1)
+                self.assertIn("git/ref/tags/v3.7.1 failed", stderr)
+                self.assertFalse(any("/commits/" in call[-1] for call in gh.api_calls()))
+                self.assertEqual(gh.lock_reads(), [])
+        # A 404 means the tag does not exist yet: the draft's target is used.
+        gh = FakeGh([release(1, "v3.7.1", attached(1), draft=True, target=DRAFT_COMMIT)], locks={DRAFT_COMMIT: lock()})
+        gh.answers["git/ref/tags/v3.7.1"] = gh.fail("gh: Not Found (HTTP 404)")
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(record["lock"]["commit"], DRAFT_COMMIT)
+
     def test_a_published_release_without_its_tag_is_refused(self):
         gh = self.published(attached(2))
         del gh.tags["v3.7.1"]
@@ -816,6 +879,87 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
 
     def test_paginated_answers_are_joined(self):
         self.assertEqual(rsa.json_values('[1]\n[2, 3]  []'), [[1], [2, 3], []])
+
+
+class CdnDeadlineLoopbackTest(unittest.TestCase):
+    """The CDN transfer deadline against a real socket on 127.0.0.1 (security
+    confirmation, hardening): a drip-fed answer must end near the deadline,
+    and a stalled one after the socket timeout. Bounds are scaled to 1 s."""
+
+    SIZE = 4096
+    SERVER_CAP = 3.0  # the loopback server closes after this, whatever the client does
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.stop = threading.Event()
+        self.addCleanup(self.stop.set)
+        for name, value in (("CDN_TIMEOUT", 1), ("TRANSFER_TIMEOUT", 1)):
+            patch = mock.patch.object(rsa, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def serve(self, first, then_drip):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+
+        def run():
+            conn, _ = listener.accept()
+            try:
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % self.SIZE)
+                conn.sendall(first)
+                started = time.monotonic()
+                while not self.stop.is_set() and time.monotonic() - started < self.SERVER_CAP:
+                    if then_drip:
+                        conn.sendall(b"x")
+                    time.sleep(0.05)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+        threading.Thread(target=run, daemon=True).start()
+        port = listener.getsockname()[1]
+
+        class AsCdn:
+            """The loopback answer under the pinned address, so only the timing is under test."""
+
+            def __init__(self, response):
+                self.response = response
+                self.status, self.headers = response.status, response.headers
+
+            def read(self, size=-1):
+                return self.response.read(size)
+
+            def read1(self, size=-1):
+                return self.response.read1(size)
+
+            def geturl(self):
+                return URL
+
+            def close(self):
+                self.response.close()
+
+        return lambda url, timeout: AsCdn(urllib.request.urlopen("http://127.0.0.1:%d/x" % port, timeout=timeout))
+
+    def download(self, open_url):
+        pin = rsa.Pin(NAME, URL, "8.4.13", "0" * 64, self.SIZE)
+        started = time.monotonic()
+        with self.assertRaises(rsa.Refused) as caught:
+            rsa.download_from_cdn(open_url, pin, os.path.join(self.tmp, "from-cdn"))
+        return str(caught.exception), time.monotonic() - started
+
+    def test_a_drip_fed_answer_is_refused_near_the_deadline(self):
+        message, elapsed = self.download(self.serve(b"x", then_drip=True))
+        self.assertIn("did not finish within 1 s", message)
+        self.assertLess(elapsed, 2.0)
+
+    def test_a_stalled_answer_ends_at_the_socket_timeout(self):
+        message, elapsed = self.download(self.serve(b"x" * 10, then_drip=False))
+        self.assertIn("download from cdn.mysql.com failed", message)
+        self.assertLess(elapsed, 2.5)
 
 
 class ShippedLockPinTest(unittest.TestCase):
