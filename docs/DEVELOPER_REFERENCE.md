@@ -9317,6 +9317,40 @@ wait up to 120 s; ordinary MySQL Shell sends wait up to 600 s, and clone replica
 creation uses its reviewed 3,600 s no-output limit and 86,400 s overall limit. The workspace's `POST /api/live/cluster` returns the catalog in
 `report.actions` (`overview` and `clusterset` scopes) and `member.actions`
 (`member` scope).
+
+Remote management Phase 3 cluster host actions over SSH (`galera_bootstrap`,
+`galera_rejoin`, `galera_rolling_restart`, `ic_restart_member`) live in
+`myflames/remote_cluster_actions.py`, share `POST /api/remote/action/{plan,run,cancel,acknowledge}`
+and `docs/schemas/remote-action-1.0.json`, and are wired in **Home > Connections > Topologies**
+(`apps/workspace/src/ConnectionsInspector.tsx`, `connectionsModel.ts`) and in the **Cluster**
+place (`ClusterPlace.tsx`, `clusterApi.ts`: a **Host service** group on each member, **Rolling
+restart…** and **Bootstrap Primary…** on the Galera overview; tests
+`cluster-remote-actions-unit.mjs`, `cluster.mjs`):
+- `galera_bootstrap`: requires a consented saved topology, valid Remote management links and
+  `galera_node` `state_dir` inventory for every member, all members stopped over SQL and
+  `systemd` (plus `mysql@bootstrap.service` inactive and `systemctl is-enabled -- mysql@bootstrap.service`
+  reporting `disabled` when any member is PXC), saved `last_proved` on the target (and validated
+  on peers when present), no `restart_all` primary view, reconciled `grastate.dat` (`seqno != -1`),
+  the target holding highest `seqno` and `safe_to_bootstrap == True`, and `options.ack == "no_separate_bootstrap"`
+  at `run` (`plan` succeeds without `ack` and reports `cluster_impact.requires_ack`). Executes
+  `sudo -n -- galera_new_cluster` (MariaDB `mariadb.service` only) or
+  `sudo -n -- systemctl start mysql@bootstrap.service` (PXC) under an atomic topology-plus-members
+  run lock and `topology_claim=True`.
+- `galera_rejoin`: requires a consented topology, stopped SQL/`systemd`, saved `last_proved`,
+  `state_dir` with `grastate.dat`/`gvwstate.dat` cluster UUID matching at least one Primary Synced
+  topology peer (refusing split brain or persistent bootstrap config), and `sudo -n -- systemctl start <unit>`.
+- `galera_rolling_restart`: requires a consented topology with at least two writable, linked members,
+  unified cluster UUID/size/weight, live `proved` proof and `Primary` `Synced` on all members,
+  strict majority Synced weight (`remaining * 2 > total_pc_weight`) at every step, `options.order`
+  or non-active members sorted by name/id then active last, full multi-member `_recheck_rolling_step`
+  drift checks before each step `i >= 1`, and per-node `sudo -n -- systemctl restart <unit>`.
+- `ic_restart_member`: requires live `proved` proof, active service, `sudo -n -- systemctl restart <unit>`,
+  and `_check_gr_quorum` (GR configured/active, `bootstrap_group` OFF, `start_on_boot` ON, majority
+  quorum, all members `ONLINE`, `(online - 1) > total // 2`), emitting a primary-failover warning
+  only for single-primary `PRIMARY` members.
+See `### Remote management` for the complete action contracts, allowlists, token binding, refusal
+codes, verification, timeouts, audit records and test coverage.
+
 Tests: `test/test_cluster.py` (complete catalogs, eligibility, versions,
 optional variables and identical refusals), `test/test_cluster_actions.py`
 and `test/test_cluster_shell.py` (plans, statements, typed names, review-token
@@ -13586,25 +13620,37 @@ those lines (identical lines once) and consumes the token.
 
 ### Remote management
 
-Phase 1 and Phase 2 pair one saved database profile with one saved SSH
-connection for on-demand, read-only Linux `systemd` service inspection,
-same-machine proof, per-verb noninteractive `sudo` permission checks and
-reviewed service actions (`myflames/remote_service.py`,
-`myflames/remote_actions.py`, `docs/schemas/remote-service-1.1.json`,
-backward-compatible with `docs/schemas/remote-service-1.0.json`).
+Phases 1, 2 and 3 pair saved database profiles with saved SSH logins for on-demand,
+read-only Linux `systemd` service inspection, same-machine proof, per-verb
+noninteractive `sudo` permission checks, persisted `last_proved` state, and
+reviewed service and cluster host actions (`myflames/remote_service.py`,
+`myflames/remote_actions.py`, `myflames/remote_cluster_actions.py`,
+`myflames/galera_host.py`, `myflames/workspace_store.py`,
+`docs/schemas/remote-service-1.1.json`, backward-compatible with
+`docs/schemas/remote-service-1.0.json`, and `docs/schemas/remote-action-1.0.json`).
+Workspace UI: `apps/workspace/src/ServiceView.tsx`,
+`ConnectionsInspector.tsx`, `connectionsModel.ts`, `RemoteSettings.tsx`,
+`RemoteActionSheet.tsx`, `remoteApi.ts`, `ClusterPlace.tsx` and `clusterApi.ts`.
 
 - **Record and lifecycle (`myflames/workspace_store.py`)**: stored in `records`
   with kind `remote_access` and key `remote_access.<sha256(profile_id)>`, shape
-  `{profile_id, ssh_connection_id, unit, bound: {endpoint_fingerprint}, revision}`.
+  `{profile_id, ssh_connection_id, unit, bound: {endpoint_fingerprint}, revision, last_proved}`.
   `unit` is `null` or a literal systemd service name matching
   `^[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\.service$` (no escapes). `revision` is a
   monotonic integer stored under `<key>.revision` in `settings` so deleting and
   recreating a link never makes an earlier revision reusable. Editing a
   profile's `ENDPOINT_FIELDS` invalidates the link (`valid: false`, kept for
-  display until saved again). Deleting a profile removes its `remote_access`
-  row in the same commit; deleting an SSH connection clears
-  `ssh_connection_id` and bumps `revision` in the same commit. Record-kind
-  guards refuse collisions on both Remote management and Galera-side writes.
+  display until saved again), clears `last_proved` and bumps `revision`.
+  Deleting a profile removes its `remote_access` row in the same commit;
+  deleting an SSH connection clears `ssh_connection_id`, clears `last_proved`
+  and bumps `revision` in the same commit. Record-kind guards refuse collisions
+  on both Remote management and Galera-side writes.
+- **`last_proved` persistence and validation (`myflames/workspace_store.py`, `myflames/remote_service.py`)**:
+  - Shape on `remote_access`: `{endpoint_fingerprint (24-char hex), ssh_connection_id, unit (validated by remote_unit), host_key_fingerprint (SHA256:..., 1..2048 chars), hostname (non-empty <=255, no whitespace), proved_at (tz-aware ISO-8601)}`.
+  - Written only through `workspace_store.remote_access_record_proof(profile_id, proof, expect_revision)`; `remote_access_save` rejects client-supplied `last_proved` and preserves an existing `last_proved` only when both `endpoint_fingerprint` and `ssh_connection_id` still match. `remote_service.record_last_proved` verifies live `cluster_recovery._host_keys(latest_ssh)['fingerprint']` before calling the store and bumps `revision` (`RemoteAccessConflict` on concurrent change returns HTTP 409 or is noted safely in `read_service`).
+  - Recorded automatically when `read_service` or post-action verification (`_verify_after`, `_verify_cluster_node`, never storing `mysql@bootstrap.service`) reaches `proof.status == 'proved'` with non-whitespace `/etc/hostname` and unchanged `trust` and `transport_trust`.
+  - `validate_last_proved` checks `endpoint_fingerprint`, `ssh_connection_id`, `unit`, pinned `host_key_fingerprint` (`require_host_key=True` in `read_service`; always checked against pinned `trust['fingerprint']` in `plan`/`run`), and case-insensitive first-label `hostname` (`require_hostname=True` in `service_start`, `galera_rejoin`, `galera_bootstrap` target, and `galera_bootstrap` peers when `last_proved.hostname` is recorded).
+  - `read_service` uses a validated `last_proved.unit` as a fallback unit selector when SQL did not answer and `choose_unit` returns `None`, and emits `last_proved` (`{proved_at, unit, ssh_connection_id, host_key_fingerprint, hostname, valid}`) and `actions[]` (`service_restart`, `service_stop`, `service_start` `CatalogAction` entries) in `remote-service-1.1`.
 - **Migration and Galera sync**: on store open, `_migrate_remote_access`
   idempotently creates a `remote_access` record (`unit: null`) for each
   `galera_node` with a non-null `ssh_connection_id` and no existing
@@ -13727,26 +13773,31 @@ backward-compatible with `docs/schemas/remote-service-1.0.json`).
      - Step 2 (older sudo that exits 0 printing only the resolved command path): `["sudo", "-n", "-l", "-l"]`.
   3. Bounded SFTP reads (`sftp.SftpSession.read_small`, pinned known hosts, 20 s packet timeout): `@@pid_file` (regular file, max 64 bytes, decimal digits plus optional newline, read only when `performance_schema` did not yield a PID) and `/etc/hostname` (regular file, max 255 bytes). Per-file refusals (`missing`, `permission`, `not_regular`, `too_large`, `changed`) and unsafe SQL `@@pid_file` paths append notes and leave the value unavailable; protocol or transport failures (`io`, `None`, host key or auth errors) abort the report to `state: "ssh_error"`.
   4. SQL reads on the active session: `SELECT @@pid_file, @@hostname, UNIX_TIMESTAMP(), @@version`, `SHOW GLOBAL STATUS LIKE 'Uptime'`, and `SELECT THREAD_OS_ID FROM performance_schema.threads WHERE NAME = 'thread/sql/main'` (a failed or empty read is not an error).
-- **Read-only and write runner shapes (`myflames/galera_host.py`)**: `_command(argv, read_only=True)`
-  runs before `sftp.find_ssh()`, `sftp.ssh_options()` or `subprocess.Popen()`.
-  It accepts only the `systemctl show` shape above (exact `SERVICE_PROPERTIES`,
-  optional `--timestamp=unix`, `--`, and either one valid unit or exact
-  `SERVICE_CANDIDATES`), `("sudo", "-n", "-l", "-l")`, and
-  `("sudo", "-n", "-l", "-l", "--", <tail>)` where `<tail>` passes
-  `_validate_service_action`: `systemctl restart|stop|start <unit>` (or
-  `start`/`stop` on `mysql@bootstrap.service`),
-  `systemctl start --no-block <unit>` (excluding `mysql@bootstrap.service`),
-  and `galera_new_cluster`. The single `-l` shape is removed. Every unit
-  must satisfy `remote_unit`; `-ll`, single `-l`, `-U`, `-u`, `-h`, `-S`, `-A`,
-  `-k`, `-K`, `-v`, a trailing `--`, extra elements, `status`/`enable`,
-  `start --no-block -- <unit>`, `restart` or `start --no-block` on
-  `mysql@bootstrap.service`, an absolute `systemctl` or `galera_new_cluster`
-  path, shell metacharacters, spaces, leading `-`, `\x2d`, names over 200
-  characters before `.service`, multiple saved units, reordered candidates, or
-  `restart -- <unit>` raise `ValueError` before SSH is resolved. In write mode
-  (`remote_action=True`, requiring `sudo -n --`, and default mode for
-  `systemctl`/`galera_new_cluster`), `_validate_service_action` enforces the
-  same exact service-action allowlist (no `--` after verbs or options).
+- **Read-only and write runner shapes (`myflames/galera_host.py`)**: `_command(argv, read_only=False, remote_action=False)`
+  enforces `RUNNABLE` (`(?![=])[A-Za-z0-9_./=:,@+-]{1,4096}`), refuses
+  `read_only and remote_action`, and runs before `sftp.find_ssh()`,
+  `sftp.ssh_options()` or `subprocess.Popen()`.
+  - `read_only=True`: accepts only the `systemctl show` shape above (exact
+    `SERVICE_PROPERTIES`, optional `--timestamp=unix`, `--`, and either one valid
+    unit or exact `SERVICE_CANDIDATES`), `("systemctl", "is-enabled", "--", "mysql@bootstrap.service")`,
+    `("sudo", "-n", "-l", "-l")`, and `("sudo", "-n", "-l", "-l", "--", <tail>)`
+    where `<tail>` passes `_validate_service_action`: `systemctl restart|stop|start <unit>`
+    (or `start`/`stop` on `mysql@bootstrap.service`),
+    `systemctl start --no-block <unit>` (excluding `mysql@bootstrap.service`),
+    and `galera_new_cluster`. The single `-l` shape is removed. Every unit
+    must satisfy `remote_unit`; `-ll`, single `-l`, `-U`, `-u`, `-h`, `-S`, `-A`,
+    `-k`, `-K`, `-v`, a trailing `--`, extra elements, `status`/`enable`,
+    `start --no-block -- <unit>`, `restart` or `start --no-block` on
+    `mysql@bootstrap.service`, an absolute `systemctl` or `galera_new_cluster`
+    path, shell metacharacters, spaces, leading `-`, `\x2d`, names over 200
+    characters before `.service`, multiple saved units, reordered candidates, or
+    `restart -- <unit>` raise `ValueError` before SSH is resolved.
+  - Write mode (`remote_action=True`): requires exact prefix `("sudo", "-n", "--")`
+    followed by `<tail>` passing `_validate_service_action` (never bare `mysqld`,
+    `mariadbd` or non-sudo calls, and never `--` after verbs or options). General
+    Galera recovery mode (`read_only=False, remote_action=False`) accepts optional
+    `("sudo", "-n", "--")` before `_validate_service_action` or
+    `ALLOWED_PROGRAMS = ('mysqld', 'mariadbd', 'systemctl', 'galera_new_cluster')`.
 - **Unit selection, proof sources and matrix (revision 3)**: `choose_unit` picks
   the saved unit (or the single canonical `Id` returned for a saved alias),
   else the unique candidate whose `MainPID` matches the resolved PID, else the
@@ -13860,11 +13911,27 @@ backward-compatible with `docs/schemas/remote-service-1.0.json`).
   read or a truncated sudo listing), `not_systemd`
   (`systemctl` missing or host not booted with systemd PID 1; skips SFTP and
   sudo), and `ready` (service read; proof and sudo populated).
-- **Never run in phase 1**: no `systemctl restart`, `start` or `stop` (nor any
-  other host write or `sudo -n --` command), no shell-expanded or
-  client-supplied argv, no polling or background probes, no sudo fallback for
-  SFTP reads, no automatic host-key trusting, and no SQL, SSH or secret access
-  on `access/list`, `access/get`, `access/save`, `access/delete`, `no_link` or `invalid_link`.
+- **Action contracts (`myflames/remote_actions.py`, `myflames/remote_cluster_actions.py`, `docs/schemas/remote-action-1.0.json`)**:
+  - **Actions (7 fixed ids)**: `service_restart`, `service_stop`, `service_start` (`remote_actions.ACTIONS`, `OPERATION = 'remote_service_action'`); `galera_bootstrap`, `galera_rejoin`, `galera_rolling_restart`, `ic_restart_member` (`remote_cluster_actions.ACTIONS`, `OPERATION = 'remote_cluster_action'`, imported lazily via `_remote_action_cluster_module()` so a missing module returns HTTP 400 `unavailable`).
+  - **Options allowlists (`_check_options`, `_check_cluster_options`)**: `{}` for `service_restart`, `service_stop`, `service_start`, `galera_rejoin`, `ic_restart_member`; `{ack?}` (`true | 'no_separate_bootstrap' | false | null`) for `galera_bootstrap` (`plan` accepts missing/false `ack` and returns `cluster_impact.requires_ack = 'no_separate_bootstrap'`, while `run` requires `ack == 'no_separate_bootstrap'`); `{order?}` (non-empty unique valid `profile_id` list covering every topology member) for `galera_rolling_restart`.
+  - **Single-use review token binding**: `tokens.issue(OPERATION, identity, details)` binds `identity` (`database` `dbops.connection_identity`, `ssh_fingerprint`, `requesting_endpoint`, plus per-member identities and `ssh_fingerprints[]` on `galera_rolling_restart`) and `details` (`action`, `argv`, `unit`, `ssh_id`, `ssh_record_hash`, `host_key_fingerprint`, `known_hosts_hash`, `ssh_known_hosts_path`, `transport`, `remote_access_revision`, `galera_node_revision`, `proof_facts` including `grastate_uuid`/`grastate_seqno`/`safe_to_bootstrap`/`gvwstate_my_uuid`/`gvwstate_view`/`active_state` on `galera_rejoin` and `galera_bootstrap`, `sudo_matched_command`, `cluster_snapshot_hash`, `order`, `ack`/`requires_ack`). At `run`, `typed` must match `typed_guard` on Production (profile name for single-node actions; topology name for `galera_rolling_restart`), full preflight re-runs, the token is consumed atomically right before step 0 spawn, and `final_check()` inside `cluster_recovery._SpawnGuard` re-checks consent, policy, `remote_access` link core, `galera_node_revision`, SSH hash, host keys, transport trust, `identity` and `PRE_SPAWN_TIMEOUT` right before `Popen`. `galera_rolling_restart` also runs `_recheck_rolling_step` across all topology members before every step `i >= 1` (checking cluster UUID, size, weight, per-node weight, `member_uuid`, `binding` and `trust`). `progress_id` matches `reviewed_writes._PROGRESS_ID` (`^[A-Za-z0-9_-]{16,64}$`, `fullmatch` in both modules).
+  - **Cluster and service guards**: `_check_galera_quorum` (requires `Primary`, `cluster_size > 1`, `wsrep_local_state == 4`, `wsrep_ready=ON`, no empty/wildcard `gcomm://` or persistent `--wsrep-new-cluster`, readable `pc.weight` if weights differ, consenting topology peers all `Primary` + `Synced` + `wsrep_ready=ON` + `wsrep_desync=OFF` sharing `wsrep_cluster_state_uuid`, and `remaining_weight * 2 > total_pc_weight`); `_check_gr_quorum` (requires `group_replication_bootstrap_group` OFF, readable `replication_group_members`, majority reachable, local and all members `ONLINE`, `online > 1`, `(online - 1) > total // 2`, `group_replication_start_on_boot` ON for `service_restart`/`ic_restart_member`, and emits `primary_failover` warning only on single-primary `PRIMARY`); `service_start` requires `inactive`/`failed` with `MainPID == 0`, SQL not answering, valid `last_proved`, and checks `gvwstate.dat` UUID if linked as a Galera node; `galera_bootstrap` requires full-topology links and `state_dir` inventory, all members stopped over SQL/`systemd` (plus `mysql@bootstrap.service` inactive and live `systemctl is-enabled -- mysql@bootstrap.service` == `'disabled'` on PXC), `galera_recovery.rank` not `restart_all`/`refuse`, highest `seqno` and `safe_to_bootstrap == True`; `galera_rejoin` requires topology consent, `state_dir`, Primary Synced peer with matching `grastate`/`gvwstate` UUID and no split brain.
+  - **Refusal codes (`RemoteActionRefusal` -> HTTP 400 before claim, or 200 `status: "refused"` after claim)**:
+    - Request/routing: `invalid_request`, `invalid_action`, `no_workspace`, `unavailable`, `invalid_order`, `not_owner`.
+    - Consent/policy/link/SSH: `unsaved_profile`, `outside_topology`, `topology_required`, `endpoint_mismatch`, `read_only`, `no_link`, `invalid_link`, `unlinked_member`, `ssh_missing`, `ssh_changed`, `ssh_auth`, `host_key_unknown`, `host_key_changed`, `transport_untrusted`, `transport_changed`.
+    - Host/unit/proof/sudo: `not_systemd`, `no_unit`, `invalid_unit`, `bootstrap_unit`, `invalid_command`, `already_running`, `not_active`, `not_stopped`, `proof_failed`, `proof_warning`, `proof_unknown`, `proof_missing`, `proof_mismatch`, `sudo_denied`, `sudo_missing`, `sudo_unknown`.
+    - Cluster/inventory: `not_galera`, `not_group_replication`, `incomplete_inventory`, `duplicate_host_target`, `galera_non_primary`, `galera_sole_primary`, `galera_not_synced`, `galera_bootstrap_config`, `galera_weight_unknown`, `galera_peer_unverified`, `galera_peer_unhealthy`, `galera_quorum_loss`, `galera_state_unreadable`, `galera_uuid_mismatch`, `galera_split_brain`, `galera_no_primary_peer`, `galera_primary_alive`, `galera_node_running`, `galera_use_restart_all`, `galera_divergent_history`, `galera_seqno_unreconciled`, `galera_bootstrap_refused`, `galera_not_highest_seqno`, `galera_safe_to_bootstrap_zero`, `galera_engine_unknown`, `galera_bootstrap_unit`, `galera_view_mismatch`, `pxc_bootstrap_enabled`, `pxc_bootstrap_unit_invalid`, `gr_bootstrap_on`, `gr_unreadable`, `gr_no_quorum`, `gr_member_not_online`, `gr_unhealthy_member`, `gr_sole_member`, `gr_quorum_loss`, `gr_start_on_boot_off`.
+    - Guards/concurrency/drift: `typed_guard`, `missing_ack`, `review`, `progress_reused`, `secret_in_argv`, `pending_audit`, `busy`, `too_soon`, `no_pending`, `cancelled`, `timeout`, `endpoint_changed`, `link_changed`, `topology_changed`, `policy_changed`, `identity_changed`, `galera_node_changed`, `cluster_changed`, `node_drifted`, `preflight_error`, `refused`.
+  - **Verification and timeouts**:
+    - Timeouts and caps: `SQL_TIMEOUT = 20` s, `SSH_READ_TIMEOUT = 20` s, `VERIFY_POLL_S = 2.0` s, `VERIFY_TIMEOUT_S = 120` s (`VERIFY_GALERA_TIMEOUT_S = 300` s for Galera/PXC), `MIN_RUN_TIMEOUT = 120` s, `MAX_RUN_TIMEOUT = cluster_recovery.RUN_TIMEOUT = 900` s, `PENDING_MARGIN = 60` s, `cluster_recovery.PRE_SPAWN_TIMEOUT`, `OUTPUT_CAP = 1 MiB` (1,048,576 bytes), `PREVIEW_CAP = 4096` bytes, `_ssh_timeout_seconds(service) = max(120, min(900, ceil((timeout_stop_s or 90) + (timeout_start_s or 90) + 60)))`.
+    - Post-exit-0 poll (`_verify_after`, `_verify_cluster_node`): for `service_stop`, verifies `active_state in ('inactive', 'failed')`, `main_pid == 0` and SQL `SELECT 1` fails -> `verified`. For `service_start`, `service_restart` and Phase 3 actions, verifies `active_state == 'active'`, `sub_state == 'running'`, `main_pid > 0`, changed PID/`started_at` when `require_pid_change=True` (`service_restart`, `ic_restart_member`, `galera_rolling_restart`), SQL `SELECT 1`, and live `proof.status == 'proved'` (updating `last_proved` once except `mysql@bootstrap.service`); Galera also checks `Primary`, `wsrep_ready=ON`, `wsrep_local_state == 4`, cluster UUID and minimum size (returning `joining` on timeout while actively Joining/Joined, or `failed` immediately on SST failure / `failed` systemd state); Group Replication checks local `ONLINE` and majority quorum against `max(len(members), before_total)` and `min_members = max(2, before_total // 2 + 1)`. A `poll_guard()` cancel or endpoint drift during verification returns `verification.state` `cancelled` or `failed` (never `RunOutcomeUnknown`). Best-effort `_read_after_report` returns updated `remote-service-1.1` when verification was not cancelled.
+  - **Audit and concurrency claims**:
+    - `AuditTrail` records under `remote_service_action` (Phase 2) or `remote_cluster_action` (Phase 3). `_claim_attempt` / `_claim_cluster_attempt` acquire a `BEGIN IMMEDIATE` transaction checking `_check_no_pending` (and `_check_no_topology_pending` for `galera_bootstrap`/`galera_rejoin`, stamping `host_claim` and for `galera_bootstrap` `topology_claim`, `group_name`, `member_profile_ids`, `member_ssh_units`, `member_gcomm_uuids`) across `HOST_CLAIM_OPERATIONS`; `_record_spawn` stamps `spawned_at` inside `on_spawn`. Post-spawn stdout/stderr is redacted (`ssh_secret`, `db_password`, `peer_passwords`) across truncation boundaries before `output_sha256` and `output_preview` are recorded; `galera_rolling_restart` records one audit row per node step (`step_index`, `step_total`).
+- **Command boundaries**: read-only host checks never modify the host, never execute shell-expanded or client-supplied argv, never poll in the background, never fall back to `sudo` for SFTP reads, never auto-trust host keys, and never open SQL, SSH or secrets on `access/list`, `access/get`, `access/save`, `access/delete`, `no_link` or `invalid_link`. Write host actions require `remote_action=True` (`sudo -n --` allowlist), `Read-only` off, same-server proof (`proved` or validated `last_proved`), single-use review tokens, and `_SpawnGuard` pre-spawn verification.
+- **Tests**:
+  - Python unit, store and route suites: `test/test_galera_host.py`, `test/test_remote_service.py`, `test/test_remote_service_actions.py`, `test/test_remote_cluster_actions.py`, `test/test_remote_cluster_bootstrap.py`, `test/test_remote_cluster_verify.py`, `test/test_remote_gr_guards.py`, `test/test_remote_proof_binding.py`, `test/test_remote_api.py`, `test/test_ui_remote_actions.py`, `test/test_remote_access_store.py`, `test/test_workspace_store_remote.py`.
+  - Workspace unit and browser suites: `apps/workspace/test/remote-service.mjs`, `apps/workspace/test/remote-service-actions-unit.mjs`, `apps/workspace/test/connections-remote-actions-unit.mjs`.
+  - Live `systemd` container/cluster lab suites (opt-in `MYFLAMES_LIVE_LABS=1` / `scripts/live-tests.sh`): `test/live/live_remote_service.py`, `test/live/live_remote_service_actions.py`, `test/live/live_remote_cluster_lab.py`, `test/live/live_remote_cluster_actions.py` (covers standalone MySQL 8.0 / MariaDB 10.11, MariaDB 10.11 3-node Galera and MySQL 8.4 3-node InnoDB Cluster; no live PXC `systemd` lab run has been executed yet).
 
 ### Listings and file operations
 

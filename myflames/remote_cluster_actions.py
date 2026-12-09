@@ -3831,7 +3831,7 @@ def run(payload, workspace):
     if typed is not None and (not isinstance(typed, str) or len(typed) > 512):
         raise RemoteActionRefusal('typed must be a string or null.', code='invalid_request')
     progress_id = payload['progress_id']
-    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.match(progress_id):
+    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.fullmatch(progress_id):
         raise RemoteActionRefusal('Send a valid progress_id.', code='invalid_request')
 
     if action == 'galera_rolling_restart':
@@ -3848,7 +3848,7 @@ def cancel(payload, workspace):
     connection = _check_connection_dict(payload['connection'])
     profile_id = _check_profile_id(payload['profile_id'])
     progress_id = payload['progress_id']
-    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.match(progress_id):
+    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.fullmatch(progress_id):
         raise RemoteActionRefusal('Send a valid progress_id.', code='invalid_request')
 
     caller_owner = _owner_key(connection, profile_id, connection.get('group_name'))

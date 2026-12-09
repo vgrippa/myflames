@@ -10,6 +10,7 @@ Task guides for the Topology, Replication, Cluster, ProxySQL and Readyset places
 - [Switch the primary or mode of a cluster](howto-topology.md#switch-the-primary-or-mode-of-a-cluster)
 - [Manage an InnoDB ClusterSet](howto-topology.md#manage-an-innodb-clusterset)
 - [Run a cluster action on another member](howto-topology.md#run-a-cluster-action-on-another-member)
+- [Restart, rejoin or bootstrap cluster nodes over SSH](howto-topology.md#restart-rejoin-or-bootstrap-cluster-nodes-over-ssh)
 - [Give an account a missing privilege for a cluster action](howto-topology.md#give-an-account-a-missing-privilege-for-a-cluster-action)
 - [Take a ProxySQL backend out of traffic](howto-topology.md#take-a-proxysql-backend-out-of-traffic)
 - [Create a Readyset cache for a query](howto-topology.md#create-a-readyset-cache-for-a-query)
@@ -263,6 +264,28 @@ Good to know:
 - PXC 5.7 (Galera 3) actions are checked against the server side only. Galera Cluster for MySQL actions are not offered.
 
 Related: [Cluster](server.md#cluster), [File transfer](files.md) and [Reviewed changes](safety.md#reviewed-changes).
+
+## Restart, rejoin or bootstrap cluster nodes over SSH
+
+Use this when every node in a Galera, Percona XtraDB Cluster or InnoDB Cluster topology has a saved **Remote management** SSH link (see [Set up Remote management](howto-connections.md#set-up-remote-management)) and you want to restart, stop, rejoin or bootstrap nodes over SSH with quorum, proof and `grastate.dat` checks.
+
+1. Open **Home** in the sidebar and select the cluster's topology under **Topologies**. (The **Cluster** place does not wire host action buttons in this build; use **Home** > **Connections** > **Topologies** instead.)
+2. To run an action on one member, expand its buttons under **Database connections (`<N>`)** in the topology inspector:
+   - **Galera / PXC**: **Restart…** (`systemctl restart <unit>`), **Stop…** (`systemctl stop <unit>`), or **Start / Rejoin…** (`systemctl start <unit>` on a stopped node after checking saved `last_proved`, `grastate.dat` / `gvwstate.dat` cluster UUID and at least one Primary Synced peer).
+   - **InnoDB Cluster / Group Replication / ClusterSet**: **Restart…** (`systemctl restart <unit>`), **Stop…** (`systemctl stop <unit>`), or **Start…** (`systemctl start <unit>`). Stopping or restarting checks `group_replication_bootstrap_group` OFF, majority quorum across `ONLINE` members and `group_replication_start_on_boot` ON (for restarts), and warns when restarting a single-primary `PRIMARY` triggers a primary failover.
+3. To restart every node of a Galera or PXC cluster one at a time, click **Rolling restart…** under **Cluster actions** in the topology inspector. myflames requires at least two writable, linked members covering a strict majority weight at every step, verifies live same-server proof and `Primary` `Synced` state on all members before starting (restarting non-active members in alphabetical order first and the active member last), re-checks cluster state and drift before each node, and waits up to 300 seconds per node for `Primary` `Synced` before advancing.
+4. To bootstrap a stopped Galera or PXC cluster, click **Bootstrap Primary…** under **Cluster actions** after collecting node facts (`state_dir`) in **Recovery advisor**. Every topology member must be linked, stopped over SQL and `systemd` (plus `mysql@bootstrap.service` inactive and `systemctl is-enabled -- mysql@bootstrap.service` reporting `disabled` on PXC), with reconciled `grastate.dat` (`seqno` not `-1`), no `restart_all` Primary view, saved `last_proved` matching the target, and the target holding the highest `seqno` and `safe_to_bootstrap: 1`.
+5. In the review sheet, verify the exact host commands, SSH targets, pinned host-key fingerprints, same-server proof and **Cluster impact** (including the **Cluster node positions (`grastate.dat`)** table for bootstrap). For **Bootstrap Primary…**, tick the acknowledgement checkbox confirming no node or partition was bootstrapped separately and `pc.ignore_sb` and `pc.ignore_quorum` remained OFF. On **Production** connections, type the connection name (or topology name for **Rolling restart…**) to confirm.
+
+What you see: each command runs through `sudo -n --`, followed by post-command verification (`Verified`, `Joining`, `Timed out`, `Cancelled` or `Failed`) and a **Before and after verification** table. On PXC, bootstrapping runs `systemctl start mysql@bootstrap.service` and notes that once peers rejoin and reach `Synced`, you should run a separate reviewed transition to stop `mysql@bootstrap.service` and start the normal service unit.
+
+Good to know:
+
+- **MariaDB vs PXC bootstrap `sudoers`**: MariaDB Galera bootstrap requires passwordless `sudo` for `galera_new_cluster` on `mariadb.service`; PXC bootstrap requires passwordless `sudo` for `systemctl start mysql@bootstrap.service` and `systemctl stop mysql@bootstrap.service` (and live PXC `systemd` lab verification is still pending).
+- **Bootstrap refusals**: **Bootstrap Primary…** refuses when a `Primary` or running node still exists, when `grastate.dat` has `seqno: -1` (run position recovery in **Recovery advisor** first), when `safe_to_bootstrap` is `0` (edit `grastate.dat` on the host manually only after confirming no peer is ahead), when another node has a higher `seqno`, when a complete `gvwstate.dat` Primary view with `pc.recovery` calls for normal `restart_all`, or when `wsrep_cluster_address` is empty (`gcomm://`) or persistent `--wsrep-new-cluster` is set.
+- **Partial rolling restart and Outcome unknown**: if a node fails verification or is cancelled between steps during **Rolling restart…**, later nodes stay **Not sent** and the outcome reads **Partial**. If an SSH command times out, drops or is cancelled after starting on the host, the result reads **Outcome unknown** (and blocks new actions until cleared with **Acknowledge unknown outcome** after timeout).
+
+Related: [Control a database service over SSH](howto-connections.md#control-a-database-service-over-ssh), [Recover a Galera or PXC cluster](howto-topology.md#recover-a-galera-or-pxc-cluster), [Service](server.md#service) and [Remote management over SSH](safety.md#remote-management-over-ssh).
 
 ## Give an account a missing privilege for a cluster action
 

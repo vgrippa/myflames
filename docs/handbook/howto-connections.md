@@ -8,6 +8,7 @@ Task guides for saved connections, topologies and moving files over SSH. A saved
 - [Edit a topology](howto-connections.md#edit-a-topology)
 - [Move files between your computer and a server](howto-connections.md#move-files-between-your-computer-and-a-server)
 - [Set up Remote management](howto-connections.md#set-up-remote-management)
+- [Control a database service over SSH](howto-connections.md#control-a-database-service-over-ssh)
 - [Import saved connections from MySQL Workbench or DBeaver](howto-connections.md#import-saved-connections-from-mysql-workbench-or-dbeaver)
 
 ## See all your connections
@@ -27,8 +28,8 @@ Use **Home** to view, organize and edit your **Topologies**, **Server connection
 4. Click any map card or list row (plain click above 1040 px in the list) to open it in the inspector with its details, clickable related items and actions:
    - **Database connection**: **Use**, **Edit…**, **Link SSH connection…**, **Topology…** and **Delete…**.
    - **SSH connection**: **Edit…**, **Open in File transfer**, **Topology…** and **Delete…**.
-   - **Server connection** (a database connection linked to an SSH connection on the same host): **Use**, **Edit database connection…**, **Edit SSH connection…** and **Remove link…**.
-   - **Topology**: **Open**, **Edit topology…** and **Delete topology…**.
+   - **Server connection** (a database connection linked to an SSH connection on the same host): **Use**, **Edit database connection…**, **Edit SSH connection…**, **Link SSH connection…** (when stale, missing or Galera-only), **Remove link…**, and **Service actions** (**Check service**, **Restart…**, **Stop…** and **Start…**).
+   - **Topology**: **Open**, **Edit topology…** and **Delete topology…**, plus **Cluster actions** (**Rolling restart…** and **Bootstrap Primary…** on Galera and PXC topologies) and per-member **Node actions** (**Restart…**, **Stop…** and **Start / Rejoin…** on Galera and PXC, or **Restart…**, **Stop…** and **Start…** on InnoDB Cluster, Group Replication and InnoDB ClusterSet).
 5. Double-click a database or server connection (or press Enter on its list row) to use it, double-click a topology to open it, or double-click an SSH connection to edit it.
 6. Use each area's own add button to create or link items: **New topology…** under **Topologies**, **Link SSH connection…** under **Server connections**, **Add connection** under **Database connections**, and **Add SSH connection…** under **SSH connections**.
 
@@ -133,27 +134,53 @@ Related: [File transfer and SSH](files.md).
 
 ## Set up Remote management
 
-Use this to pair a saved MySQL or MariaDB connection with a saved SSH login to the same Linux `systemd` host, so **Server** > **Setup** > **Service** can inspect the database service and check same-server proof and `sudo` readiness.
+Use this to pair a saved MySQL or MariaDB connection with a saved SSH login to the same Linux `systemd` host, so **Server** > **Setup** > **Service** and **Home** > **Connections** can inspect the database service, verify same-server proof and run reviewed service or cluster host actions.
 
-1. Add and test the host's SSH connection in **File transfer** first so its host key is trusted in `~/.myflames/ssh_known_hosts` (see [Move files between your computer and a server](howto-connections.md#move-files-between-your-computer-and-a-server)). Remote management never trusts an unknown host key automatically.
+1. Add and test the host's SSH connection in **File transfer** first so its host key is trusted in `~/.myflames/ssh_known_hosts` (see [Move files between your computer and a server](howto-connections.md#move-files-between-your-computer-and-a-server)). Remote management never trusts an unknown host key automatically and refuses `@cert-authority` entries or SSH proxy and local-command overrides. Use an SSH user name other than `ALL` (any case), because `ALL` conflicts with the `sudoers` `ALL` keyword.
 2. Open **Home**, select the database connection and click **Edit…** (or fill in a new connection and click **Save connection** first; until the connection is saved, **Remote management** shows `Save the connection first.`).
 3. Expand **Remote management** below **Connect through SSH**.
 4. Under **SSH connection**, keep the suggested SSH connection if one matches the database host (`Suggested: Same host as this connection. Not saved until you click Save link.`) or SSH tunnel host (`Suggested: The SSH tunnel's host. Not saved until you click Save link.`), or pick another saved SSH connection. Click **Open File transfer** at the bottom of the section if you need to add or trust an SSH connection first.
-5. Leave **Service unit** empty to auto-detect (`mysqld.service`, `mysql.service`, `mariadb.service`), or enter a specific unit name ending in `.service` (such as `mysqld.service`).
+5. Leave **Service unit** empty to auto-detect (`mysqld.service`, `mysql.service`, `mariadb.service`), or enter a specific unit name ending in `.service` (such as `mysqld.service`). Always enter the normal database unit, never `mysql@bootstrap.service` (which is a Percona XtraDB Cluster bootstrap unit and cannot be managed with normal **Restart…**, **Stop…** or **Start…** actions).
 6. Click **Save link** to store the link locally (**Check** stays disabled until a link is saved, and always tests the saved link).
-7. Click **Check** to read the host once over SQL and SSH, verify the same-server proof and check passwordless `sudo` readiness. If the host uses a custom unit or multiple units are installed, pick a detected unit in **Service unit**, then click **Save link** and **Check** again.
+7. Click **Check** while SQL is running to read the host once over SQL and SSH, establish live same-server proof, save `last_proved` locally and check per-verb passwordless `sudo` readiness. Saving `last_proved` while the server is healthy is required before you can run **Start…**, **Start / Rejoin…** or **Bootstrap Primary…** later while SQL is stopped. If the host uses a custom unit or multiple units are installed, pick a detected unit in **Service unit**, then click **Save link** and **Check** again.
+8. Add passwordless `sudo` (`NOPASSWD:`) on the host for the verbs you want to run, using the exact `sudoers` line shown when unavailable (non-lowercase SSH usernames such as `"DBA"` are quoted automatically):
+   - **Normal service units** (**Restart…**, **Stop…**, **Start…**, **Start / Rejoin…**, **Rolling restart…** and **Recovery advisor** normal starts):
+     `<user> ALL=(root) NOPASSWD: /usr/bin/systemctl restart <unit>, /usr/bin/systemctl start <unit>, /usr/bin/systemctl stop <unit>, /usr/bin/systemctl start --no-block <unit>` (using `/bin/systemctl` if the host reports `/bin/systemctl`).
+   - **MariaDB Galera bootstrap** (**Bootstrap Primary…** on `mariadb.service`):
+     `<user> ALL=(root) NOPASSWD: /usr/bin/galera_new_cluster` (or `/bin/galera_new_cluster`).
+   - **Percona XtraDB Cluster bootstrap** (**Bootstrap Primary…** via `mysql@bootstrap.service`):
+     `<user> ALL=(root) NOPASSWD: /usr/bin/systemctl start mysql@bootstrap.service, /usr/bin/systemctl stop mysql@bootstrap.service` (using `/bin/systemctl` if reported). Also ensure `mysql@bootstrap.service` is disabled (`systemctl disable -- mysql@bootstrap.service`) so `systemctl is-enabled -- mysql@bootstrap.service` (run without `sudo`) reports `disabled`.
 
-What you see: the form shows **Same server: Proved** (or **Same server: Warning**, **Same server: Failed** or **Same server: Unknown**) with the unit name and reason, plus **Sudo ready**, **Sudo denied**, **sudo missing** or **Sudo unknown** (or **SSH error**, **Not systemd**, **Link needs review** or **Not linked**). Opening **Server** > **Setup** > **Service** shows the full service details, **Same-server checks**, and the exact `sudoers` line with **Copy** whenever passwordless `sudo` is unavailable.
+What you see: the form shows **Same server: Proved** (or **Same server: Warning**, **Same server: Failed** or **Same server: Unknown**) with the unit name and reason, plus **Sudo ready**, **Sudo denied**, **sudo missing** or **Sudo unknown** (or **SSH error**, **Not systemd**, **Link needs review** or **Not linked**). Opening **Server** > **Setup** > **Service** or clicking **Check service** under **Server connections** on **Home** shows the service details, **Same-server checks**, per-verb `sudo` readiness (`restart`, `start`, `stop`), and the exact `sudoers` line with **Copy** whenever passwordless `sudo` is unavailable.
 
 Good to know:
 
 - As a second way to link, click **Link SSH connection…** in the **Server connections** area on **Home** (or in a database connection's inspector): choose the database connection, the SSH connection and an optional `systemd` unit, then click **Save** (if the database connection already has a link, saving replaces it). Saved links appear under **Server connections** on **Home**.
-- Phase 1 is read-only and supports Linux hosts running `systemd` only. Nothing changes on the host; **Save link** and **Remove link** never open SQL or SSH.
-- Saving or removing a link is permitted on **Read-only** connections (local metadata only) and is recorded in the **Audit log** without secrets.
-- Editing the saved connection's host, port, user, TLS or SSH tunnel settings invalidates the link (`needs review`) until you review it and click **Save link** again. Deleting the linked SSH connection clears the link; deleting the database connection removes it.
+- Remote management supports Linux hosts running `systemd` only. **Save link** and **Remove link** change only local metadata (never opening SQL or SSH), are permitted on **Read-only** connections and are recorded in the **Audit log** without secrets; host service actions (**Restart…**, **Stop…**, **Start…**, cluster actions) require a writable connection (`Read-only` off) and live or saved same-machine proof.
+- If Performance Schema is off and `Same server` reports **Warning**, add the SSH user to the group that can read `@@pid_file` on the host and run **Check** (or **Refresh** in **Service**) again so `Same server` reaches **Proved** and saves `last_proved`.
+- Editing the saved connection's host, port, user, TLS or SSH tunnel settings invalidates the link (`needs review`), clears saved `last_proved` and bumps the link revision until you review it and click **Save link** again. Deleting the linked SSH connection clears the link and `last_proved`; deleting the database connection removes the link.
 - **Remote management** and Galera's Node access share the same saved SSH link.
 
-Related: [Service](server.md#service), [Move files between your computer and a server](howto-connections.md#move-files-between-your-computer-and-a-server), [File transfer and SSH](files.md) and [Remote management over SSH](safety.md#remote-management-over-ssh).
+Related: [Control a database service over SSH](howto-connections.md#control-a-database-service-over-ssh), [Service](server.md#service), [Move files between your computer and a server](howto-connections.md#move-files-between-your-computer-and-a-server), [File transfer and SSH](files.md) and [Remote management over SSH](safety.md#remote-management-over-ssh).
+
+## Control a database service over SSH
+
+Use this to restart, stop or start a linked Linux `systemd` database service from **Server** > **Setup** > **Service** or **Home** > **Connections** with exact command review, quorum protection and verification.
+
+1. Open **Server** > **Setup** > **Service** for the connection in use, or select the linked entry under **Server connections** in **Home** > **Connections** (or expand a member under **Topologies**; the **Cluster** place buttons for host actions are not wired in this build).
+2. In **Service actions**, click **Restart…**, **Stop…** or **Start…**. myflames checks the database, `systemd` state, same-server proof, passwordless `sudo` for that verb and Galera or Group Replication quorum before opening the review sheet; if anything blocks the action, an inline message explains why, how to fix it and any `sudoers` line to copy.
+3. In the review sheet, verify **Exact host command to run** (`sudo -n -- systemctl restart|stop|start <unit>`), **SSH target**, **Host key fingerprint**, **Unit** and **Unit file (FragmentPath)**, **Sudo rule matched**, **Systemd timeouts**, **Same-server proof** (**Proved (live)** for **Restart…** and **Stop…**, or **Last proved (stopped)** for **Start…**) and **Cluster impact** when the server belongs to a Galera or Group Replication cluster.
+4. On a **Production** connection, type the exact connection name under **Type `<connection>` to confirm**, then click **Restart service**, **Stop service** or **Start service**.
+5. Follow progress in the sheet (**Cancel** revokes the review token before SSH starts, or kills the local SSH client if already running) and read the **Before and after verification** table, step exit code and **Audit log** link when it finishes.
+
+What you see: after **Restart service** or **Start service** exits 0, myflames polls `systemd`, SQL `SELECT 1`, same-server proof (updating `last_proved`) and cluster membership until the service is verified (`Done`) or reaches the verification timeout (`Done (not fully verified)` or `Done (still syncing)` while Galera is Joining or Joined). After **Stop service** exits 0, myflames confirms `inactive` or `failed` state with `MainPID` 0 and SQL no longer answering.
+
+Good to know:
+
+- **Outcome unknown**: if SSH times out, drops with status 255, exceeds the 1 MiB output limit, is cancelled after SSH starts, or loses contact with the backend after the command spawned, the command may have run on the host. myflames marks the result **Outcome unknown** (and records it in **Settings** > **Audit log**) and never retries automatically. Check `systemctl status` on the host, SQL status and the **Audit log** before running another action.
+- **Pending host claim**: while a host command is running or left `pending` after an interrupted run, new actions on that node refuse with a pending-claim notice. If an abandoned command timed out without finishing its audit record, wait out the timeout window (at least 960 seconds after the command started, or 960 seconds plus pre-spawn margin if SSH never spawned) and click **Acknowledge unknown outcome** to clear the claim and record **Outcome unknown** in the Audit log.
+
+Related: [Set up Remote management](howto-connections.md#set-up-remote-management), [Restart, rejoin or bootstrap cluster nodes over SSH](howto-topology.md#restart-rejoin-or-bootstrap-cluster-nodes-over-ssh), [Service](server.md#service) and [Remote management over SSH](safety.md#remote-management-over-ssh).
 
 ## Import saved connections from MySQL Workbench or DBeaver
 
