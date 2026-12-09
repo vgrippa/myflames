@@ -138,6 +138,9 @@
     "test:report-teach-abuse": "node test/report-teach-abuse.mjs",
     "test:safe-frames": "node test/safe-frames.mjs",
     "test:csp": "npm run build && node test/csp.mjs",
+    "test:cluster-remote-actions-unit": "node test/cluster-remote-actions-unit.mjs",
+    "test:connections-remote-actions-unit": "node test/connections-remote-actions-unit.mjs",
+    "test:remote-service-actions-unit": "node test/remote-service-actions-unit.mjs",
     "test:redacted-sample-unit": "node test/redacted-sample-unit.mjs"
   },
   "dependencies": {

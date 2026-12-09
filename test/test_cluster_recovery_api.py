@@ -1536,8 +1536,8 @@ class ClusterRecoveryAPITests(GroupCase):
             rows = self.command_rows(report, name)
             self.assertTrue(any(row['id'] == 'need-engine' for row in rows))
 
-    def prepare_start_plan(self, restart_all=False):
-        report = self.prepare_stopped(missing_view=True)
+    def prepare_start_plan(self, restart_all=False, user='dbadmin', sudo=False):
+        report = self.prepare_stopped(missing_view=True, user=user, sudo=sudo)
         members = [self.answers[name + '.example']['status']['wsrep_gcomm_uuid'] for name in self.names]
         for index, name in enumerate(self.names):
             host = self.ssh_records[name]['host']
@@ -2058,6 +2058,9 @@ class ClusterRecoveryAPITests(GroupCase):
         report = self.prepare_start_plan(restart_all=True)
         with self.transport():
             reviews = {name: self.review(report, name, 'start') for name in self.names}
+            for review in reviews.values():
+                self.assertEqual(review['argv'], ['systemctl', 'start', '--no-block', 'mariadb.service'])
+                self.assertEqual(review['command'], 'systemctl start --no-block mariadb.service')
             for index, name in enumerate(self.names):
                 with self.host_run(return_value=dict(
                         exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
@@ -2072,6 +2075,33 @@ class ClusterRecoveryAPITests(GroupCase):
                     self.assertIs(pending['running'], False)
                     session = cluster_recovery._registry(self.workspace).sessions[report['session']]
                     self.assertIn(reviews[remaining]['token'], session['reviews'])
+
+    def test_restart_all_with_sudo_binds_no_block_argv_command_and_sudoers_guidance(self):
+        report = self.prepare_start_plan(restart_all=True, user='operator', sudo=True)
+        expected_argv = ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'mariadb.service']
+        expected_cmd = 'sudo -n -- systemctl start --no-block mariadb.service'
+        rows = self.command_rows(report, self.names[0])
+        start = next(row for row in rows if row['id'] == 'start')
+        self.assertEqual(start['argv'], expected_argv)
+        self.assertEqual(start['command'], expected_cmd)
+        self.assertIn('systemctl start --no-block mariadb.service', start['purpose'])
+        with self.transport():
+            review = self.review(report, self.names[0], 'start')
+            self.assertEqual(review['argv'], expected_argv)
+            self.assertEqual(review['command'], expected_cmd)
+            self.assertEqual(review['runs_as'], 'as root through sudo -n')
+            self.assertTrue(any(
+                '/usr/bin/systemctl start --no-block mariadb.service' in warning
+                for warning in review['warnings']
+            ), review['warnings'])
+            with self.host_run(return_value=dict(
+                    exit_code=0, outcome='ok', output='', truncated=False, reason=None)) as runner:
+                result = self.run_review(report, self.names[0], review)
+            runner.assert_called_once()
+            self.assertEqual(runner.call_args[0][0], expected_argv)
+            self.assertEqual(result['outcome'], 'ok')
+        audits = [row for row in self.store.audit_records() if row.get('operation') == cluster_recovery.OPERATION]
+        self.assertEqual(audits[0]['statements'], [expected_cmd])
 
     def test_post_send_parsing_error_reports_unknown_with_audit(self):
         report = self.prepare_stopped()

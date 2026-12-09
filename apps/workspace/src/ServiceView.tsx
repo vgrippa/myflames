@@ -1,12 +1,14 @@
-// Server > Setup > Service (Remote management phase 1, read-only).
+// Server > Setup > Service (Remote management phases 1-2).
 // Reads /api/remote/service once when opened on screen per connection and on
 // Refresh (never polled, never in Refresh all). Shows systemd unit state,
-// facts, same-server proof (with checks on demand), sudo readiness with a
-// copyable sudoers line when unavailable, and guided empty/error states.
-import type { ReactNode } from "react";
-import type { Connection } from "./api";
+// facts, same-server proof (with checks on demand), per-verb sudo readiness
+// with copyable sudoers lines, and the Service actions group (Restart, Stop,
+// Start) backed by the shared lazy RemoteActionSheet.
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { revokeReview, type Connection } from "./api";
 import { useConnectionReads, type Bound } from "./binding";
 import { Commands } from "./Commands";
+import { useWritePolicy } from "./Connections";
 import {
   Disclosure,
   EmptyState,
@@ -17,14 +19,21 @@ import {
   ViewStatus,
   type Tone,
 } from "./kit";
+import { lazyComponent } from "./lazy";
 import {
   decidingProofDetail,
   proofCheckLabel,
+  remoteActionAcknowledge,
+  remoteActionErrorInfo,
+  remoteActionPlan,
   remoteService,
   remoteStateReason,
   sudoDetailSentence,
+  type RemoteActionPlan,
+  type RemoteActionResult,
   type RemoteProofCheck,
   type RemoteProofStatus,
+  type RemoteServiceAction,
   type RemoteServiceDetails,
   type RemoteServiceReport,
   type RemoteSudoStatus,
@@ -32,7 +41,38 @@ import {
 import { useOpenRead } from "./viewOnScreen";
 import "./service.css";
 
+// Loaded lazily: CatalogActions imports WhyDisabled, and the Server place
+// keeps WhyDisabled out of its static imports so a failed chunk never
+// blocks Workload or Setup (why-disabled-chunk.mjs).
+const ActionGroup = lazyComponent(() => import("./CatalogActions").then((m) => m.ActionGroup));
+
+const RemoteActionSheet = lazyComponent(() =>
+  import("./RemoteActionSheet").then((m) => m.RemoteActionSheet),
+);
+
 export { decidingProofDetail, proofCheckLabel, sudoDetailSentence };
+
+/** Client-side block precedence for Service actions (stale report, Read-only, write policy). */
+export function serviceActionsBlockedReason({
+  other,
+  readOnly,
+  policyBlocked,
+}: {
+  other: string | null;
+  readOnly: boolean;
+  policyBlocked?: string;
+}): string {
+  if (other) {
+    return `This report was read on ${other}. Refresh before running service actions.`;
+  }
+  if (readOnly) {
+    return "This database connection is Read-only. Turn off Read-only in its settings.";
+  }
+  if (policyBlocked) {
+    return policyBlocked;
+  }
+  return "";
+}
 
 function capitalize(text: string): string {
   return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
@@ -95,6 +135,22 @@ export function sudoMark(status: RemoteSudoStatus | undefined): { tone: Tone; la
 }
 
 /** Local time for display, keeping the raw timestamp for hover tooltip. */
+/** The status mark kept after the review sheet closes, in the order the sheet's
+ * outcome summary uses: a failed verification is checked before any Done label
+ * (the command exited 0, but the action failed). */
+export function serviceOutcomeMark(result: RemoteActionResult): { tone: Tone; label: string } {
+  if (result.status === "unknown") return { tone: "watch", label: "Outcome unknown" };
+  if (result.status === "partial") return { tone: "problem", label: "Partial" };
+  if (result.status === "refused") return { tone: "unknown", label: "Nothing sent" };
+  const states = result.steps.map((s) => s.verification?.state);
+  if (result.status !== "done" || states.includes("failed")) return { tone: "problem", label: "Failed" };
+  if (states.includes("joining")) return { tone: "watch", label: "Done (still syncing)" };
+  if (result.steps.some((s) => s.verification && s.verification.state !== "verified")) {
+    return { tone: "watch", label: "Done (not fully verified)" };
+  }
+  return { tone: "ok", label: "Done" };
+}
+
 export function formatStartedAt(raw: string | null | undefined): { text: string; raw: string } | null {
   const trimmed = (raw || "").trim();
   if (!trimmed) return null;
@@ -177,8 +233,46 @@ export function ServiceView({
   onOpenFiles?: () => void;
 }) {
   const reads = useConnectionReads(connection);
+  const policy = useWritePolicy();
   const report = bound?.report ?? null;
   const other = bound && bound.key !== reads.key ? bound.label : null;
+  const [planning, setPlanning] = useState("");
+  const [activePlan, setActivePlan] = useState<{
+    key: string;
+    connection: Connection;
+    plan: RemoteActionPlan;
+  } | null>(null);
+  const [planError, setPlanError] = useState<{
+    key: string;
+    message: string;
+    code: string;
+    fix: string | null;
+    sudoers_line: string | null;
+  } | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<{
+    key: string;
+    result: RemoteActionResult;
+  } | null>(null);
+  const [ackBusy, setAckBusy] = useState(false);
+  const [ackNotice, setAckNotice] = useState("");
+  const currentKeyRef = useRef(reads.key);
+  currentKeyRef.current = reads.key;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Close an unconfirmed sheet and clear stale inline errors if the active connection changes.
+  // RemoteActionSheet's unmount cleanup revokes any unconsumed token once.
+  useEffect(() => {
+    setActivePlan((cur) => (cur && cur.key !== reads.key ? null : cur));
+    setPlanError((cur) => (cur && cur.key !== reads.key ? null : cur));
+    setAckNotice("");
+  }, [reads.key]);
 
   async function load() {
     await reads.run(
@@ -187,6 +281,83 @@ export function ServiceView({
       (c, signal) => remoteService(c, signal),
       onReport,
     );
+  }
+
+  async function startAction(action: RemoteServiceAction, r: RemoteServiceReport) {
+    if (planning || activePlan || reads.loading || other) return;
+    const targetProfileId = connection.profile_id || r.profile_id || "";
+    if (!targetProfileId) {
+      setPlanError({
+        key: reads.key,
+        message: "Save this database connection before running service actions.",
+        code: "unsaved_profile",
+        fix: "Save the connection and link an SSH connection in Remote management.",
+        sudoers_line: null,
+      });
+      return;
+    }
+    const reqKey = reads.key;
+    const reqConn = { ...connection };
+    setPlanning(action.id);
+    setPlanError(null);
+    setAckNotice("");
+    try {
+      const plan = await remoteActionPlan({
+        connection: reqConn,
+        profile_id: targetProfileId,
+        action: action.id,
+        options: {},
+      });
+      if (!mountedRef.current || currentKeyRef.current !== reqKey) {
+        revokeReview(plan.review_token);
+        return;
+      }
+      setActivePlan({ key: reqKey, connection: reqConn, plan });
+    } catch (err) {
+      if (!mountedRef.current || currentKeyRef.current !== reqKey) return;
+      const info = remoteActionErrorInfo(err);
+      setPlanError({
+        key: reqKey,
+        message: info.message,
+        code: info.code,
+        fix: info.fix,
+        sudoers_line: info.sudoers_line,
+      });
+    } finally {
+      if (mountedRef.current && currentKeyRef.current === reqKey) {
+        setPlanning("");
+      }
+    }
+  }
+
+  async function acknowledgePending(r: RemoteServiceReport) {
+    const targetProfileId = connection.profile_id || r.profile_id || "";
+    if (!targetProfileId || ackBusy) return;
+    const reqKey = reads.key;
+    setAckBusy(true);
+    setAckNotice("");
+    try {
+      const ack = await remoteActionAcknowledge({
+        connection,
+        profile_id: targetProfileId,
+      });
+      if (!mountedRef.current || currentKeyRef.current !== reqKey) return;
+      setPlanError(null);
+      setAckNotice(`Recorded unknown outcome for audit ${String(ack.audit_id)}. You can plan an action again.`);
+      void load();
+    } catch (err) {
+      if (!mountedRef.current || currentKeyRef.current !== reqKey) return;
+      const info = remoteActionErrorInfo(err);
+      setPlanError({
+        key: reqKey,
+        message: info.message,
+        code: info.code,
+        fix: info.fix,
+        sudoers_line: info.sudoers_line,
+      });
+    } finally {
+      if (mountedRef.current) setAckBusy(false);
+    }
   }
 
   useOpenRead({
@@ -229,6 +400,10 @@ export function ServiceView({
       : "Not reported";
     const loadedUnits = r.units.filter((u) => u.load_state !== "not-found");
 
+    const lastProved = r.last_proved?.proved_at
+      ? formatStartedAt(r.last_proved.proved_at)
+      : null;
+
     const rows: [ReactNode, ReactNode][] = [
       ["Since", started ? <span className="service-since" title={started.raw}>{started.text}</span> : "Unknown"],
       ["Main PID", mainPid],
@@ -242,12 +417,29 @@ export function ServiceView({
           {proofDetail && <span className="service-proof-detail">{proofDetail}</span>}
         </span>,
       ],
+      ...(lastProved
+        ? [[
+            "Last proved",
+            <span className="service-since" title={lastProved.raw}>
+              {lastProved.text}
+              {r.last_proved?.valid ? " (matches host)" : " (needs refresh)"}
+            </span>,
+          ] as [ReactNode, ReactNode]]
+        : []),
     ];
 
     const showSudoWarning = r.sudo && r.sudo.status !== "ok";
     const noUnitNote = r.reason
       || r.notes.find((n) => /service unit/i.test(n))
       || "No single service unit could be selected. Save the service unit in Remote management.";
+    const actionsList = Array.isArray(r.actions) ? r.actions : [];
+    const actionBlocked = serviceActionsBlockedReason({
+      other,
+      readOnly: connection.read_only === true,
+      policyBlocked: policy?.blocked,
+    });
+    const activeError = planError && planError.key === reads.key ? planError : null;
+    const shownOutcome = lastOutcome && lastOutcome.key === reads.key ? lastOutcome.result : null;
 
     return (
       <div className="service-ready" data-service-state={r.state}>
@@ -258,6 +450,74 @@ export function ServiceView({
           </div>
           {r.notes && r.notes.length > 0 && <NotesButton notes={r.notes} />}
         </div>
+
+        {actionsList.length > 0 && (
+          <section className="service-section service-actions-section" aria-label="Service actions">
+            <ActionGroup
+              list={actionsList}
+              label="Service actions"
+              blocked={actionBlocked}
+              planning={planning}
+              busy={!!reads.loading || !!planning || !!activePlan}
+              onStart={(a) => void startAction(a, r)}
+              slot={(a) =>
+                a.sudoers_line
+                  ? {
+                      hasReason: true,
+                      content: (
+                        <Commands
+                          text={a.sudoers_line}
+                          label={`sudoers entry for ${a.label.replace(/[….]+$/, "")}`}
+                        />
+                      ),
+                    }
+                  : null
+              }
+            />
+            {activeError && (
+              <div className="service-action-refusal" role="alert" data-error-code={activeError.code || undefined}>
+                <p className="form-error">{activeError.message}</p>
+                {activeError.fix && <p className="hint">{activeError.fix}</p>}
+                {activeError.sudoers_line && (
+                  <Commands text={activeError.sudoers_line} label="sudoers entry for service action" />
+                )}
+                {activeError.code === "pending_audit" && (
+                  <div className="service-section-actions">
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={ackBusy}
+                      onClick={() => void acknowledgePending(r)}
+                    >
+                      {ackBusy ? "Acknowledging…" : "Acknowledge unknown outcome"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            {ackNotice && (
+              <p className="hint service-action-notice" role="status">
+                {ackNotice}
+              </p>
+            )}
+            {shownOutcome && !activeError && (
+              <div className="service-action-outcome" role="status" data-action-status={shownOutcome.status}>
+                <StatusPill
+                  tone={serviceOutcomeMark(shownOutcome).tone}
+                  label={serviceOutcomeMark(shownOutcome).label}
+                />
+                <span className="service-action-outcome-text">{shownOutcome.message}</span>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setLastOutcome(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+          </section>
+        )}
 
         <section className="service-section" aria-label="Service details">
           <Fields label="Service details" rows={rows} />
@@ -316,7 +576,7 @@ export function ServiceView({
             same server answering SQL, and checks whether passwordless sudo for systemctl is configured.
           </p>
           <p>
-            Runs only when this view opens or when you click Refresh. Phase 1 is read-only.
+            Runs only when this view opens, when you click Refresh, or when you confirm a reviewed service action.
           </p>
         </>
       }
@@ -385,6 +645,29 @@ export function ServiceView({
         </div>
       )}
       {report && report.state === "ready" && renderReady(report)}
+      {activePlan && (
+        <RemoteActionSheet
+          plan={activePlan.plan}
+          connection={activePlan.connection}
+          blocked={serviceActionsBlockedReason({
+            other: activePlan.key !== reads.key ? "another connection" : null,
+            readOnly: connection.read_only === true,
+            policyBlocked: policy?.blocked,
+          })}
+          onDone={(result) => {
+            if (currentKeyRef.current === activePlan.key) {
+              setLastOutcome({ key: activePlan.key, result });
+              void load();
+            }
+          }}
+          onAcknowledged={() => {
+            if (currentKeyRef.current === activePlan.key) {
+              void load();
+            }
+          }}
+          onClose={() => setActivePlan(null)}
+        />
+      )}
     </ViewLayout>
   );
 }

@@ -42,6 +42,8 @@ const secShots = fileURLToPath(new URL("../../../local/galera/int2/shots-sec/", 
 mkdirSync(secShots, { recursive: true });
 const sec2Shots = fileURLToPath(new URL("../../../local/galera/int2/shots-sec2/", import.meta.url));
 mkdirSync(sec2Shots, { recursive: true });
+const rmUiclShots = fileURLToPath(new URL("../../../local/rel371/shots-rmuicl/", import.meta.url));
+mkdirSync(rmUiclShots, { recursive: true });
 
 const R = {};
 for (const name of ["galera-11.8-healthy", "galera-11.8-donor", "galera-11.8-two-of-three", "galera-11.8-non-primary", "pxc-8.4-healthy",
@@ -107,6 +109,14 @@ const galeraIds = {};
 // Filled with the saved ids of the recovery group profiles before they connect.
 const recoveryIds = {};
 let planDelay = 0;
+const remoteCalls = { accessList: 0, plan: [], run: [], cancel: [], acknowledge: [] };
+const remoteMock = {
+  links: [],
+  planReply: null,
+  runHandler: null,
+  ackReply: { status: 200, body: { acknowledged: true, audit_id: 901 } },
+  progressReply: null,
+};
 const h = await open("/api/live/cluster", "cluster", {
   "/api/live/cluster/plan": (body) => {
     plans.push(body);
@@ -208,7 +218,37 @@ const h = await open("/api/live/cluster", "cluster", {
       { id: "ssh-1", name: "galera-1 ssh", host: "192.168.80.12", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-11-28T10:00:00Z" },
       { id: "ssh-2", name: "galera-2 ssh", host: "192.168.80.13", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-11-28T10:00:00Z" },
     ], known_hosts_file: "/tmp/known_hosts" } }),
-  "/api/live/action/progress": () => ({ status: 200, body: R["progress-sending"] }),
+  "/api/remote/access/list": () => {
+    remoteCalls.accessList += 1;
+    return { status: 200, body: { links: remoteMock.links } };
+  },
+  "/api/remote/action/plan": (body) => {
+    remoteCalls.plan.push(body);
+    return remoteMock.planReply
+      ? remoteMock.planReply(body)
+      : { status: 400, body: { error: "No remote plan mock armed.", code: "not_mocked" } };
+  },
+  "/api/remote/action/run": (body, request) => {
+    remoteCalls.run.push(body);
+    if (!remoteMock.runHandler) {
+      return { status: 400, body: { error: "No remote run mock armed.", code: "not_mocked" } };
+    }
+    return typeof remoteMock.runHandler === "function"
+      ? remoteMock.runHandler(body, request)
+      : remoteMock.runHandler;
+  },
+  "/api/remote/action/cancel": (body) => {
+    remoteCalls.cancel.push(body);
+    return { status: 200, body: { cancelled: true, progress_id: body.progress_id } };
+  },
+  "/api/remote/action/acknowledge": (body) => {
+    remoteCalls.acknowledge.push(body);
+    return typeof remoteMock.ackReply === "function" ? remoteMock.ackReply(body) : remoteMock.ackReply;
+  },
+  "/api/live/action/progress": (body) =>
+    remoteMock.progressReply
+      ? (typeof remoteMock.progressReply === "function" ? remoteMock.progressReply(body) : remoteMock.progressReply)
+      : ({ status: 200, body: R["progress-sending"] }),
   "/api/audit/declined": (body) => { declined.push(body); return { status: 200, body: { audit_id: "x", status: "declined" } }; },
   // The ClusterSet fixture's routes name the members of group "production":
   // "local" (Local member, mf-ic-1) and "remote" (DR member, mf-dr-1). The
@@ -595,7 +635,8 @@ try {
   // while a disabled message is open closes the message, and Escape closes
   // About Cluster; opening a disabled message while About Cluster is open
   // closes About Cluster.
-  await page.focus(thirdWhyButton);
+  // Focus can move to an opening dialog on a slow runner: focus until it sticks.
+  await page.waitForFunction((sel) => { const b = document.querySelector(sel); b?.focus(); return !!b && document.activeElement === b; }, {}, thirdWhyButton);
   await page.keyboard.press("Enter");
   await page.waitForSelector(openWhy, { visible: true });
   await page.click(`${view} button[aria-label="About Cluster"]`);
@@ -607,7 +648,8 @@ try {
     "Escape closes About Cluster and returns focus to its button");
   await page.click(`${view} button[aria-label="About Cluster"]`);
   await page.waitForSelector('[role=dialog][aria-label="About Cluster"]', { visible: true });
-  await page.focus(thirdWhyButton);
+  // Focus can move to an opening dialog on a slow runner: focus until it sticks.
+  await page.waitForFunction((sel) => { const b = document.querySelector(sel); b?.focus(); return !!b && document.activeElement === b; }, {}, thirdWhyButton);
   await page.keyboard.press("Enter");
   await page.waitForSelector(openWhy, { visible: true });
   await page.waitForFunction(() => !document.querySelector('[role=dialog][aria-label="About Cluster"]'));
@@ -751,13 +793,13 @@ try {
   await tab("Members");
   const secondary = R["ic-8.4-healthy"].members.find((m) => m.key === R["plan-switchover"].member_key);
   await h.select(`${view} tr[data-row-key="${secondary.key}"]`);
-  const memberButtons = await page.$$eval(".view-inspector .review-actions > button", (els) => els.map((e) => e.textContent.trim()));
+  const memberButtons = await page.$$eval(".view-inspector .inspector-actions-bar .review-actions > button", (els) => els.map((e) => e.textContent.trim()));
   assert.deepEqual(memberButtons, secondary.actions.map((a) => a.label));
   assert.ok(memberButtons.includes("Make primary…"), memberButtons.join());
   // The member page lists every member action the backend offers, always: on
   // this secondary connection Make primary is enabled, Start Group Replication
   // stays visible, focusable and disabled with its reason as its description.
-  const onSecondary = await page.$$eval(".view-inspector .review-actions > button", (els) => els.map((e) => ({
+  const onSecondary = await page.$$eval(".view-inspector .inspector-actions-bar .review-actions > button", (els) => els.map((e) => ({
     label: e.textContent.trim(), disabled: e.getAttribute("aria-disabled") === "true", tab: e.tabIndex,
     reason: (document.getElementById(e.getAttribute("aria-describedby") || "")?.textContent || "").replace(/\s+/g, " ").trim() })));
   const secondaryEnabled = Object.fromEntries(onSecondary.map((a) => [a.label, !a.disabled]));
@@ -1071,7 +1113,7 @@ try {
   // the secondary connection, with different enabled states and visible reasons.
   const primaryMember = R["ic-8.4-degraded"].members.find((m) => m.local);
   await h.select(`${view} tr[data-row-key="${primaryMember.key}"]`);
-  const onPrimary = await page.$$eval(".view-inspector .review-actions > button", (els) => els.map((e) => ({
+  const onPrimary = await page.$$eval(".view-inspector .inspector-actions-bar .review-actions > button", (els) => els.map((e) => ({
     label: e.textContent.trim(), disabled: e.getAttribute("aria-disabled") === "true", tab: e.tabIndex,
     reason: (document.getElementById(e.getAttribute("aria-describedby") || "")?.textContent || "").replace(/\s+/g, " ").trim() })));
   assert.deepEqual(onPrimary.map((a) => a.label), Object.keys(secondaryEnabled), "primary and secondary connections list the same member actions");
@@ -4314,6 +4356,520 @@ try {
     "no horizontal page scroll at 720 px with the window block");
   await page.setViewport({ width: 1440, height: 1000 });
   await pause(250);
+
+  // ---- Remote management phases 2-3: Cluster host actions -----------------
+  const soloIdRemote = await connectionOption(page, "Solo");
+  const reloadClusterLinks = async (links, report = galeraGroupReport) => {
+    remoteMock.links = links;
+    await h.server();
+    await answer(report);
+    await page.click(nav);
+    await page.waitForSelector(`${view} .cluster-topology`);
+    await pause(250);
+  };
+  const makeRemotePlan = ({
+    action,
+    label,
+    profileId,
+    profileName,
+    unit = "mariadb.service",
+    command = `sudo -n -- systemctl restart ${unit}`,
+    commands = null,
+    typedGuard = profileName,
+    policyKind = "production",
+    policyText = "Type the connection name to confirm.",
+    warnings = ["This restarts the database server on the host."],
+    clusterImpact = { kind: "galera", action, quorum_before: true, quorum_after: true },
+    token = `tok-${action}-1`,
+    progressId = "d".repeat(32),
+  }) => ({
+    schema: "remote-action-plan-1.0",
+    action,
+    label,
+    profile_id: profileId,
+    profile_name: profileName,
+    ssh_connection_id: "ssh-1",
+    ssh_target: "ops@192.168.80.12:22",
+    host_key_fingerprint: "SHA256:ClusterRemoteTestKey",
+    runs_as: "root via sudo -n",
+    unit,
+    sudo: {
+      ok: true,
+      matched_command: command,
+      line: `ops ALL=(root) NOPASSWD: /usr/bin/${command.replace(/^sudo -n -- /, "")}`,
+    },
+    proof: {
+      mode: "live",
+      status: "proved",
+      detail: "Matched live node identity and systemd unit.",
+      fragment_path: `/usr/lib/systemd/system/${unit}`,
+      timeout_stop_s: 90,
+      timeout_start_s: 90,
+    },
+    commands: commands || [{ profile_id: profileId, profile_name: profileName, unit, argv: command.split(" "), command }],
+    cluster_impact: clusterImpact,
+    typed_guard: typedGuard,
+    review_token: token,
+    progress_id: progressId,
+    warnings,
+    policy: {
+      action: typedGuard ? "confirm" : "review",
+      kind: policyKind,
+      requires_typed_confirmation: Boolean(typedGuard),
+      text: policyText,
+    },
+  });
+  const hostInspectorSel = ".view-inspector .inspector-block .review-actions > button";
+  const hostOverviewSel = `${view} .cluster-host-overview-actions .review-actions > button`;
+  const clickHostButton = async (sel, label) => {
+    await page.evaluate((s, lbl) => {
+      const btn = [...document.querySelectorAll(s)].find((b) => b.textContent.trim() === lbl);
+      if (!btn) throw new Error(`Missing host button ${lbl} in ${s}`);
+      btn.click();
+    }, sel, label);
+  };
+  const remoteSheetSel = "dialog.remote-action-sheet[open]";
+
+  // 1. Unlinked Galera topology: Host service buttons remain visible with aria-disabled="true"
+  //    and clicking shows clear reasons (never calls /api/remote/action/plan).
+  await reloadClusterLinks([], galeraGroupReport);
+  await page.waitForSelector(hostOverviewSel);
+  const overviewStatesUnlinked = await page.$$eval(hostOverviewSel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(overviewStatesUnlinked, [
+    { label: "Rolling restart…", disabled: "true" },
+    { label: "Bootstrap Primary…", disabled: "true" },
+  ]);
+  const plansBeforeHostDisabled = remoteCalls.plan.length;
+  await clickHostButton(hostOverviewSel, "Rolling restart…");
+  await page.waitForSelector(`${view} .cluster-host-overview-actions .cluster-action-why:popover-open`, { visible: true });
+  const unlinkedRollWhy = await h.text(`${view} .cluster-host-overview-actions .cluster-action-why:popover-open`);
+  assert.match(unlinkedRollWhy, /missing on galera-1/);
+  assert.match(unlinkedRollWhy, /missing on galera-2/);
+  assert.match(unlinkedRollWhy, /missing on galera-3/);
+  await clickHostButton(hostOverviewSel, "Rolling restart…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+
+  await clickHostButton(hostOverviewSel, "Bootstrap Primary…");
+  await page.waitForSelector(`${view} .cluster-host-overview-actions .cluster-action-why:popover-open`, { visible: true });
+  assert.match(
+    await h.text(`${view} .cluster-host-overview-actions .cluster-action-why:popover-open`),
+    /already has a Primary component/,
+  );
+  await clickHostButton(hostOverviewSel, "Bootstrap Primary…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+
+  // Unlinked member galera-1 explains how to link Remote management; unresolved galera-3 names topology matching.
+  await h.select(`${view} .cluster-card[data-row-key="${m1.key}"]`);
+  await page.waitForSelector(hostInspectorSel);
+  const unlinkedM1 = await page.$$eval(hostInspectorSel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(unlinkedM1, [
+    { label: "Restart service…", disabled: "true" },
+    { label: "Stop service…", disabled: "true" },
+    { label: "Start / Rejoin…", disabled: "true" },
+  ]);
+  await clickHostButton(hostInspectorSel, "Restart service…");
+  await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
+  assert.match(
+    await h.text(".view-inspector .cluster-action-why:popover-open"),
+    /No SSH connection is linked to galera-1.*Open Connections, select galera-1, and link an SSH connection under Remote management/,
+  );
+  assert.equal(remoteCalls.plan.length, plansBeforeHostDisabled, "disabled host buttons never call /plan");
+  await clickHostButton(hostInspectorSel, "Restart service…");
+  await page.waitForFunction(() => !document.querySelector(".view-inspector .cluster-action-why:popover-open"));
+
+  // Stale SSH link on galera-1 explains that the saved endpoint changed.
+  await reloadClusterLinks([
+    { profile_id: galeraIds["galera-1"], ssh_connection_id: "ssh-1", ssh_name: "galera-1 ssh", host_key_fingerprint: "SHA256:g1", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "stale" },
+  ], galeraGroupReport);
+  await h.select(`${view} .cluster-card[data-row-key="${m1.key}"]`);
+  await page.waitForSelector(hostInspectorSel);
+  await clickHostButton(hostInspectorSel, "Stop service…");
+  await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
+  assert.match(
+    await h.text(".view-inspector .cluster-action-why:popover-open"),
+    /saved database endpoint for galera-1 changed after its SSH link was saved/,
+  );
+  await clickHostButton(hostInspectorSel, "Stop service…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+  await backToList();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".view-inspector"));
+
+  // 2. Non-local member on standalone connection & InnoDB Cluster Restart member… + Read replica gating.
+  remoteMock.links = [
+    { profile_id: soloIdRemote, ssh_connection_id: "ssh-1", ssh_name: "solo ssh", host_key_fingerprint: "SHA256:solo", unit: "mysql.service", proved_at: "2026-12-08T10:00:00Z", state: "ok" },
+  ];
+  await chooseConnection(page, soloIdRemote);
+  await refreshTo(R["galera-11.8-healthy"]);
+  await h.select(`${view} .cluster-card[data-row-key="${m2.key}"]`);
+  await page.waitForSelector(hostInspectorSel);
+  await clickHostButton(hostInspectorSel, "Restart service…");
+  await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
+  const nonLocalText = await h.text(".view-inspector .cluster-action-why:popover-open");
+  assert.match(nonLocalText, /This connection is to galera-1, not galera-2/);
+  assert.match(nonLocalText, /Use cluster-galera-2/);
+  await clickHostButton(hostInspectorSel, "Restart service…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+
+  // Local member Start / Rejoin… on standalone Galera is disabled with the reason:
+  // Service Start refuses a Galera member and rejoin needs the node's topology.
+  const plansBeforeStandaloneRejoin = remoteCalls.plan.length;
+  await h.select(`${view} .cluster-card[data-row-key="${m1.key}"]`);
+  await page.waitForSelector(hostInspectorSel);
+  const standaloneM1 = await page.$$eval(hostInspectorSel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(standaloneM1.map((b) => b.label), ["Restart service…", "Stop service…", "Start / Rejoin…"]);
+  assert.equal(standaloneM1[2].disabled, "true", "standalone Start / Rejoin is disabled");
+  await clickHostButton(hostInspectorSel, "Start / Rejoin…");
+  await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
+  assert.match(
+    await h.text(".view-inspector .cluster-action-why:popover-open"),
+    /not opened as a topology.*Open the node through its saved topology/,
+  );
+  assert.equal(remoteCalls.plan.length, plansBeforeStandaloneRejoin, "disabled Start / Rejoin never calls /plan");
+  await clickHostButton(hostInspectorSel, "Start / Rejoin…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+
+  // InnoDB Cluster member inspector: Restart member… plans ic_restart_member; read replica is disabled.
+  await refreshTo(R["ic-8.4-healthy"]);
+  const icPrimary = R["ic-8.4-healthy"].members.find((m) => m.local);
+  remoteMock.planReply = (body) => ({
+    status: 200,
+    body: makeRemotePlan({
+      action: body.action,
+      label: "Restart InnoDB Cluster member",
+      profileId: body.profile_id,
+      profileName: "Solo",
+      unit: "mysql.service",
+      command: "sudo -n -- systemctl restart mysql.service",
+      clusterImpact: { kind: "innodb_cluster", action: "ic_restart_member", member_role: "PRIMARY", quorum_before: true, quorum_after: true, primary_failover: true },
+      typedGuard: "Solo",
+    }),
+  });
+  await h.select(`${view} .cluster-card[data-row-key="${icPrimary.key}"]`);
+  await page.waitForSelector(hostInspectorSel);
+  assert.deepEqual(
+    await page.$$eval(hostInspectorSel, (els) => els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") }))),
+    [{ label: "Restart member…", disabled: "false" }],
+  );
+  await clickHostButton(hostInspectorSel, "Restart member…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(remoteCalls.plan.at(-1).action, "ic_restart_member");
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+
+  await refreshTo(R["ic-8.4-read-replica"]);
+  const icReplica = R["ic-8.4-read-replica"].members.find((m) => m.role === "READ_REPLICA");
+  await h.select(`${view} .cluster-card[data-row-key="${icReplica.key}"]`);
+  await page.waitForSelector(hostInspectorSel);
+  assert.equal(await page.$eval(hostInspectorSel, (b) => b.getAttribute("aria-disabled")), "true");
+  await clickHostButton(hostInspectorSel, "Restart member…");
+  await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
+  assert.match(await h.text(".view-inspector .cluster-action-why:popover-open"), /read replica/i);
+  await clickHostButton(hostInspectorSel, "Restart member…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+  await backToList();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".view-inspector"));
+
+  // 3. Linked Galera topology: member inspector screenshots (1440 & 720, light & dark),
+  //    Stop service…, Start / Rejoin… (galera_rejoin), refusal & pending_audit acknowledge.
+  const allGaleraLinks = [
+    { profile_id: galeraIds["galera-1"], ssh_connection_id: "ssh-1", ssh_name: "galera-1 ssh", host_key_fingerprint: "SHA256:g1", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "ok" },
+    { profile_id: galeraIds["galera-2"], ssh_connection_id: "ssh-2", ssh_name: "galera-2 ssh", host_key_fingerprint: "SHA256:g2", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "ok" },
+    { profile_id: galeraIds["galera-3"], ssh_connection_id: "ssh-3", ssh_name: "galera-3 ssh", host_key_fingerprint: "SHA256:g3", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "ok" },
+  ];
+  remoteMock.links = allGaleraLinks;
+  peersMock.body = peersAnswer();
+  windowMock.body = R["window-galera-ok"];
+  await openGaleraGroup();
+  await refreshTo(galeraGroupReport);
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await h.select(`${view} .cluster-card[data-row-key="${m2.key}"]`);
+  await page.waitForSelector(hostInspectorSel);
+  const linkedM2 = await page.$$eval(hostInspectorSel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(linkedM2, [
+    { label: "Restart service…", disabled: "false" },
+    { label: "Stop service…", disabled: "false" },
+    { label: "Start / Rejoin…", disabled: "false" },
+  ]);
+
+  // Screenshots of the member inspector at 1440 and 720 px, light and dark.
+  await layoutMatrix(page, rmUiclShots, "member-inspector", { frame: ".view-inspector" });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "light";
+    try { localStorage.setItem("myflames.theme", "light"); } catch {}
+  });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(200);
+
+  // Stop service… confirms and completes on galera-2.
+  remoteMock.planReply = (body) => ({
+    status: 200,
+    body: makeRemotePlan({
+      action: body.action,
+      label: "Stop Galera service",
+      profileId: body.profile_id,
+      profileName: "galera-2",
+      command: "sudo -n -- systemctl stop mariadb.service",
+      typedGuard: "galera-2",
+    }),
+  });
+  remoteMock.runHandler = (body) => ({
+    status: 200,
+    body: {
+      schema: "remote-action-result-1.0",
+      action: "service_stop",
+      status: "done",
+      outcome: "ok",
+      message: "Stopped mariadb.service on galera-2 while Primary keeps quorum.",
+      audit_id: 501,
+      progress_id: body.progress_id,
+      steps: [{ profile_id: galeraIds["galera-2"], unit: "mariadb.service", command: "sudo -n -- systemctl stop mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", main_pid: null, sql_answered: false, proof_status: "proved" } }],
+      after_report: null,
+    },
+  });
+  await clickHostButton(hostInspectorSel, "Stop service…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(remoteCalls.plan.at(-1).action, "service_stop");
+  assert.equal(remoteCalls.plan.at(-1).profile_id, galeraIds["galera-2"]);
+  await page.type(`${remoteSheetSel} .action-typed input`, "galera-2");
+  await page.click(`${remoteSheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${remoteSheetSel} .action-outcome[data-status="done"]`, { visible: true });
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+
+  // Start / Rejoin… in a Galera topology plans galera_rejoin.
+  remoteMock.planReply = (body) => ({
+    status: 200,
+    body: makeRemotePlan({
+      action: body.action,
+      label: "Start and rejoin Galera node",
+      profileId: body.profile_id,
+      profileName: "galera-2",
+      command: "sudo -n -- systemctl start mariadb.service",
+      typedGuard: "galera-2",
+    }),
+  });
+  await clickHostButton(hostInspectorSel, "Start / Rejoin…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(remoteCalls.plan.at(-1).action, "galera_rejoin");
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+
+  // Plan refusal (pending_audit) renders inline error + Acknowledge unknown outcome button.
+  remoteMock.planReply = () => ({
+    status: 400,
+    body: {
+      error: "A previous host action on galera-2 has an unknown outcome.",
+      code: "pending_audit",
+      fix: "Confirm whether the command finished, then click Acknowledge unknown outcome.",
+      sudoers_line: null,
+    },
+  });
+  await clickHostButton(hostInspectorSel, "Restart service…");
+  await page.waitForSelector(".view-inspector .service-action-refusal", { visible: true });
+  assert.match(await h.text(".view-inspector .service-action-refusal"), /unknown outcome/i);
+  await page.click(".view-inspector .service-action-refusal button");
+  await page.waitForFunction(() => !!document.querySelector(".view-inspector .service-action-notice"));
+  assert.equal(remoteCalls.acknowledge.at(-1).profile_id, galeraIds["galera-2"]);
+  await backToList();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".view-inspector"));
+
+  // 4. Galera overview: Bootstrap Primary… opens Recovery advisor on Non-Primary,
+  //    and Rolling restart… sheet polish + screenshots + partial / unknown / development runs.
+  const nonPrimaryReport = {
+    ...galeraGroupReport,
+    cluster: { ...galeraGroupReport.cluster, component: "Non-Primary" },
+  };
+  await refreshTo(nonPrimaryReport);
+  await page.waitForSelector(hostOverviewSel);
+  const nonPrimaryOverviewStates = await page.$$eval(hostOverviewSel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(nonPrimaryOverviewStates, [
+    { label: "Rolling restart…", disabled: "true" },
+    { label: "Bootstrap Primary…", disabled: "false" },
+  ]);
+  await clickHostButton(hostOverviewSel, "Bootstrap Primary…");
+  await page.waitForSelector("dialog.cluster-recovery[open]", { visible: true });
+  await closeRecovery();
+
+  // Restore Primary healthy Galera group for Rolling restart….
+  await refreshTo(galeraGroupReport);
+  await page.waitForSelector(hostOverviewSel);
+  const rollingPlanBody = ({ typedGuard = "galera", policyKind = "production" } = {}) =>
+    makeRemotePlan({
+      action: "galera_rolling_restart",
+      label: "Rolling restart Galera cluster",
+      profileId: galeraIds["galera-1"],
+      profileName: "galera-1",
+      unit: "mariadb.service",
+      commands: [
+        { profile_id: galeraIds["galera-1"], profile_name: "galera-1", unit: "mariadb.service", argv: ["sudo", "-n", "--", "systemctl", "restart", "mariadb.service"], command: "sudo -n -- systemctl restart mariadb.service" },
+        { profile_id: galeraIds["galera-2"], profile_name: "galera-2", unit: "mariadb.service", argv: ["sudo", "-n", "--", "systemctl", "restart", "mariadb.service"], command: "sudo -n -- systemctl restart mariadb.service" },
+        { profile_id: galeraIds["galera-3"], profile_name: "galera-3", unit: "mariadb.service", argv: ["sudo", "-n", "--", "systemctl", "restart", "mariadb.service"], command: "sudo -n -- systemctl restart mariadb.service" },
+      ],
+      clusterImpact: {
+        kind: "galera",
+        action: "galera_rolling_restart",
+        quorum_before: true,
+        quorum_after: true,
+        nodes: [
+          { profile_id: galeraIds["galera-1"], profile_name: "galera-1", unit: "mariadb.service", ssh_target: "ops@192.168.80.12:22", host_key_fingerprint: "SHA256:g1" },
+          { profile_id: galeraIds["galera-2"], profile_name: "galera-2", unit: "mariadb.service", ssh_target: "ops@192.168.80.13:22", host_key_fingerprint: "SHA256:g2" },
+          { profile_id: galeraIds["galera-3"], profile_name: "galera-3", unit: "mariadb.service", ssh_target: "ops@192.168.80.14:22", host_key_fingerprint: "SHA256:g3" },
+        ],
+      },
+      warnings: ["Restarts one node at a time; wait for Primary Synced before moving to the next."],
+      typedGuard,
+      policyKind,
+      policyText: "Type the connection name to confirm.",
+    });
+
+  remoteMock.planReply = () => ({ status: 200, body: rollingPlanBody() });
+  await clickHostButton(hostOverviewSel, "Rolling restart…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(remoteCalls.plan.at(-1).action, "galera_rolling_restart");
+  assert.deepEqual(remoteCalls.plan.at(-1).options, {});
+
+  // Verify sheet polish: warnings appear before typed guard, and duplicate guard text is omitted.
+  const rollingLayout = await page.$eval(remoteSheetSel, (dlg) => {
+    const bodyText = dlg.textContent || "";
+    const warns = [...dlg.querySelectorAll(".ops-warning")];
+    const typed = dlg.querySelector(".action-typed");
+    const lastWarn = warns[warns.length - 1];
+    return {
+      hasDuplicateText: bodyText.includes("Type the connection name to confirm."),
+      hasSingleGuard: bodyText.includes("Type galera to confirm"),
+      warnBottom: lastWarn ? lastWarn.getBoundingClientRect().bottom : 0,
+      typedTop: typed ? typed.getBoundingClientRect().top : 0,
+      typedLabelCount: [...dlg.querySelectorAll(".action-typed > span")].length,
+    };
+  });
+  assert.equal(rollingLayout.hasDuplicateText, false, "duplicate policy.text is suppressed");
+  assert.equal(rollingLayout.hasSingleGuard, true, "single topology typed guard shown");
+  assert.equal(rollingLayout.typedLabelCount, 1);
+  assert.ok(rollingLayout.warnBottom <= rollingLayout.typedTop, "warnings sit above the typed guard");
+
+  // Screenshots of the rolling restart sheet at 1440 and 720 px, light and dark.
+  await layoutMatrix(page, rmUiclShots, "rolling-restart-sheet", { frame: remoteSheetSel });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "light";
+    try { localStorage.setItem("myflames.theme", "light"); } catch {}
+  });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(200);
+
+  // Topology name is required as the typed guard on Production; partial or node name stays disabled.
+  await page.type(`${remoteSheetSel} .action-typed input`, "galera");
+  assert.equal(await page.$eval(`${remoteSheetSel} .sheet-buttons button.danger-solid`, (b) => b.disabled), false);
+  await page.type(`${remoteSheetSel} .action-typed input`, "-1");
+  assert.equal(await page.$eval(`${remoteSheetSel} .sheet-buttons button.danger-solid`, (b) => b.disabled), true);
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  assert.equal(await page.$eval(`${remoteSheetSel} .sheet-buttons button.danger-solid`, (b) => b.disabled), false);
+
+  // Confirm rolling restart -> partial result (galera-1 ok, galera-2 error, galera-3 not_sent).
+  remoteMock.runHandler = (body) => ({
+    status: 200,
+    body: {
+      schema: "remote-action-result-1.0",
+      action: "galera_rolling_restart",
+      status: "partial",
+      outcome: "partial",
+      message: "galera-2 failed to rejoin Primary; stopped before galera-3.",
+      audit_id: 601,
+      progress_id: body.progress_id,
+      steps: [
+        { profile_id: galeraIds["galera-1"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", detail: "Primary Synced", cluster_status: "Primary", local_state: 4 } },
+        { profile_id: galeraIds["galera-2"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 1, outcome: "error", output: "", truncated: false, reason: "systemctl exited 1", verification: null },
+        { profile_id: galeraIds["galera-3"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: null, outcome: "not_sent", output: "", truncated: false, reason: "Stopped after galera-2 failed.", verification: null },
+      ],
+      after_report: null,
+    },
+  });
+  await page.click(`${remoteSheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${remoteSheetSel} .action-outcome[data-status="partial"]`, { visible: true });
+  const partialSheetText = await h.text(remoteSheetSel);
+  assert.match(partialSheetText, /Rolling restart summary/);
+  assert.match(partialSheetText, /galera-1 \(Ran and verified: Primary Synced\)/);
+  assert.match(partialSheetText, /galera-2 \(Ran, failed \(exit 1\): systemctl exited 1\)/);
+  assert.match(partialSheetText, /galera-3 \(Stopped after galera-2 failed\.\)/);
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+
+  const inlineOutcome = await h.text(`${view} .cluster-host-overview-actions .service-action-outcome`);
+  assert.match(inlineOutcome, /Partial/);
+  assert.match(inlineOutcome, /Ran: galera-1 \(verified\), galera-2 \(failed: systemctl exited 1\)/);
+  assert.match(inlineOutcome, /Did not run: galera-3 \(Stopped after galera-2 failed\.\)/);
+
+  // Rolling restart HTTP 500 RunOutcomeUnknown queries progress and distinguishes ran / unknown / did not run.
+  remoteMock.planReply = () => ({ status: 200, body: rollingPlanBody() });
+  remoteMock.progressReply = () => ({
+    status: 200,
+    body: { found: true, phase: "finished", states: ["done", "unknown", "not_sent"], outcome: "unknown" },
+  });
+  remoteMock.runHandler = (body) => ({
+    status: 500,
+    body: {
+      error: "SSH channel closed while restarting galera-2",
+      status: "unknown",
+      outcome: "unknown",
+      audit_id: 602,
+      progress_id: body.progress_id,
+    },
+  });
+  await clickHostButton(hostOverviewSel, "Rolling restart…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  await page.type(`${remoteSheetSel} .action-typed input`, "galera");
+  await page.click(`${remoteSheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${remoteSheetSel} .action-outcome[data-status="unknown"]`, { visible: true });
+  const unknownSheetText = await h.text(remoteSheetSel);
+  assert.match(unknownSheetText, /Rolling restart summary/);
+  assert.match(unknownSheetText, /galera-1 \(Ran: Completed before the later unknown outcome\.\)/);
+  assert.match(unknownSheetText, /Outcome unknown.*galera-2/);
+  assert.match(unknownSheetText, /Did not run.*galera-3 \(Stopped before this node after an unknown outcome on an earlier node\.\)/);
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+
+  // Rolling restart on Development omits typed guard (confirm immediately enabled).
+  remoteMock.progressReply = null;
+  remoteMock.planReply = () => ({ status: 200, body: rollingPlanBody({ typedGuard: null, policyKind: "development" }) });
+  remoteMock.runHandler = (body) => ({
+    status: 200,
+    body: {
+      schema: "remote-action-result-1.0",
+      action: "galera_rolling_restart",
+      status: "done",
+      outcome: "ok",
+      message: "Restarted every Galera node cleanly.",
+      audit_id: 603,
+      progress_id: body.progress_id,
+      steps: [
+        { profile_id: galeraIds["galera-1"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", cluster_status: "Primary", local_state: 4 } },
+        { profile_id: galeraIds["galera-2"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", cluster_status: "Primary", local_state: 4 } },
+        { profile_id: galeraIds["galera-3"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", cluster_status: "Primary", local_state: 4 } },
+      ],
+      after_report: null,
+    },
+  });
+  await clickHostButton(hostOverviewSel, "Rolling restart…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(await page.$(`${remoteSheetSel} .action-typed`), null, "Development rolling restart has no typed guard");
+  assert.equal(await page.$eval(`${remoteSheetSel} .sheet-buttons button.danger-solid`, (b) => b.disabled), false);
+  await page.click(`${remoteSheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${remoteSheetSel} .action-outcome[data-status="done"]`, { visible: true });
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
 
   assert.deepEqual(h.errors, []);
   console.log("cluster: ok");

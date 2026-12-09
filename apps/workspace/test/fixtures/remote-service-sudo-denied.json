@@ -63,7 +63,7 @@
  "sudo": {
   "status": "denied",
   "detail": "operator cannot run systemctl restart mysql.service through sudo without a password on this host.",
-  "sudoers_line": "operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mysql.service, /usr/bin/systemctl start mysql.service, /usr/bin/systemctl stop mysql.service"
+  "sudoers_line": "operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mysql.service, /usr/bin/systemctl start mysql.service, /usr/bin/systemctl stop mysql.service, /usr/bin/systemctl start --no-block mysql.service"
  },
  "systemd": true,
  "state": "ready",

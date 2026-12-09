@@ -1617,9 +1617,27 @@ def _pending_rows(node, workspace, connection=None):
             yield row
 
 
+def _remote_pending(node, workspace, connection=None):
+    """A Remote management action still pending on this node (directly, as a
+    member of a rolling restart or bootstrap, or by its communication UUID)
+    blocks a recovery run too: one host command at a time per node. Only the
+    check is shared; Recovery advisor acknowledgement never clears these rows."""
+    from . import remote_actions
+    for row in remote_actions._pending_rows(
+            node['node'], None, None, workspace, connection=connection,
+            gcomm_uuid=node.get('last_proved_gcomm_uuid')):
+        if (row.get('operation') in (remote_actions.OPERATION, remote_actions.CLUSTER_OPERATION)
+                and row.get('status', 'pending') == 'pending'):
+            raise ValueError(
+                'A Remote management action on this node has an unacknowledged pending host-command audit. '
+                'Check its outcome, or acknowledge it in Remote management after its timeout, before another '
+                'run. Nothing was run.')
+
+
 def _pending(node, workspace, connection=None):
     rows = list(_pending_rows(node, workspace, connection))
     if not rows:
+        _remote_pending(node, workspace, connection)
         return
     if any(row.get('status') == 'pending' for row in rows):
         raise ValueError('This node has a pending host-command audit. Check its outcome before another run. Nothing was run.')
@@ -1795,6 +1813,13 @@ def _review(payload, workspace):
         if node.get('sftp_state_dir') and node['sftp_state_dir'] != node['install'].get('state_dir'):
             warnings.append('Read over SSH at %s (this node\'s files are at %s).' %
                             (node['sftp_state_dir'], node['install'].get('state_dir') or 'an unknown directory'))
+        if (details['sudo'] and row['id'] == 'start' and len(row['argv']) == 7
+                and row['argv'][:6] == ['sudo', '-n', '--', 'systemctl', 'start', '--no-block']):
+            from . import remote_service
+            sudoers = remote_service._sudoers_line(trust['transport']['user'], row['argv'][6])
+            if sudoers:
+                warnings.append('Requires passwordless sudo for systemctl start --no-block %s '
+                                '(suggested sudoers: %s).' % (row['argv'][6], sudoers))
         return {'schema': SCHEMA, 'session': session['id'], 'node': node['node'], 'row_id': row['id'],
                 'token': token, 'command': row['command'], 'argv': row['argv'],
                 'ssh_target': '%s@%s:%s' % (trust['transport']['user'], ssh['host'], ssh.get('port') or 22),
@@ -2208,23 +2233,46 @@ def shutdown(workspace=None, join_wait=SHUTDOWN_JOIN_SECONDS):
     ``interrupted_by_shutdown=True`` so a restart sees it immediately while
     still blocking another command on that node until the operator checks.
     """
+    # Remote management actions share _RUNS (remote_actions, remote_cluster_actions) with
+    # entries that hold only owner, profile_id, progress_id, event and kind. Quit marks them
+    # 'quitting' and cancels them too; each run then finishes its own audit claim when
+    # nothing was sent (refused) or the command is known finished. A command that already
+    # started keeps its claim pending (C2): the app stopped watching, the host job may go on,
+    # and only the time-limit wait or the operator's acknowledge ends it, as for a crash or
+    # a recovery run whose SSH exit is unconfirmed.
     if workspace is not None:
         registry = _registry(workspace)
+        store_path = os.path.abspath(str(workspace.store.path))
         with _RUN_LOCK:
             registry.closed = True
             runs = [run for run in _RUNS.values() if run.get('workspace') is workspace]
+            shared = [(key, run) for key, run in _RUNS.items()
+                      if 'shutdown' not in run and isinstance(key, tuple) and key and key[0] == store_path]
     else:
         with _RUN_LOCK:
-            runs = list(_RUNS.values())
+            runs = [run for run in _RUNS.values() if 'shutdown' in run]
+            shared = [(key, run) for key, run in _RUNS.items() if 'shutdown' not in run]
     for run in runs:
         run['shutdown'].set()
         run['event'].set()
+    for _key, run in shared:
+        event = run.get('event')
+        if event is not None:
+            # Mark before cancelling, so a run that sees its event set also sees why.
+            run['quitting'] = True
+            event.set()
     deadline = time.monotonic() + max(0.0, float(join_wait))
     current = threading.current_thread()
     for run in runs:
         thread = run.get('thread')
         if thread is not None and thread is not current and thread.is_alive():
             thread.join(max(0.0, deadline - time.monotonic()))
+    while shared:
+        with _RUN_LOCK:
+            shared = [(key, run) for key, run in shared if _RUNS.get(key) is run]
+        if not shared or time.monotonic() >= deadline:
+            break
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
     for run in runs:
         with run['lock']:
             audit = run.get('audit')
@@ -2291,6 +2339,9 @@ def _cancel(payload, workspace):
         run = _RUNS.get(_run_key(workspace, node))
         if run is None:
             return {'schema': SCHEMA, 'session': session['id'], 'node': node['node'], 'cancelled': False}
+        if 'session' not in run:
+            raise ValueError('A Remote management action is running on this node. '
+                             'Cancel it from its action sheet in Remote management.')
         if run['session'] != session['id']:
             raise ValueError('This run belongs to another recovery session.')
         run['event'].set()
