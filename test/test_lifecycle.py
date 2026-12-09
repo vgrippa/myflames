@@ -723,6 +723,31 @@ class _FakeTunnels(object):
         return self.held
 
 
+class _KillConnection(object):
+    """A LifecycleJob factory's connection for KILL QUERY: records each
+    statement in *events* as ('kill', sql), waits *seconds*, then answers
+    or raises *error*."""
+
+    def __init__(self, events, seconds=0.0, error=None):
+        self.events, self.seconds, self.error = events, seconds, error
+
+    def __call__(self, **options):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def run(self, sql, extra_flags=None, timeout=None):
+        self.events.append(('kill', sql))
+        time.sleep(self.seconds)
+        if self.error is not None:
+            raise ConnectorError(self.error)
+        return ''
+
+
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows trust tested separately')
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -4342,9 +4367,9 @@ class LifecycleTests(unittest.TestCase):
             self.assertIn(mock.call(process.pid, 9), killpg.call_args_list)  # Ignored SIGTERM: killed.
         self.assertEqual(result['state'], 'failed', result)
         self.assertEqual(result['error'],
-                         'The SSH tunnel through bastion.example closed while the job ran, so myflames stopped '
-                         'mysql. Nothing more was sent through the tunnel. The server may hold a partial restore: '
-                         'check it before trying again.')
+                         'The SSH tunnel through bastion.example could no longer be used while the job ran, so '
+                         'myflames stopped mysql. Nothing more was sent through the tunnel. The server may hold a '
+                         'partial restore: check it before trying again.')
         self.assertEqual(result['result']['status'], 'unknown')
         self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
         self.assertIsNotNone(process.poll())
@@ -4379,8 +4404,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 10)
         self.assertEqual(result['state'], 'failed', result)
         self.assertEqual(result['error'],
-                         'The SSH tunnel through bastion.example closed while the job ran, so myflames stopped '
-                         'test-tool. Nothing more was sent through the tunnel. Try again.')
+                         'The SSH tunnel through bastion.example could no longer be used while the job ran, so '
+                         'myflames stopped test-tool. Nothing more was sent through the tunnel. Try again.')
         self.assertEqual(result['result']['status'], 'failed')  # A read: nothing on the server is unknown.
         self.assertTrue(first.exists())
         self.assertFalse(second.exists())
@@ -4395,6 +4420,118 @@ class LifecycleTests(unittest.TestCase):
             stdout, unused = job.process_tool([program], dict(os.environ), tunnel=lease)
         self.assertEqual(stdout.strip(), 'done')
         self.assertGreater(lease.checks, 0)
+
+    def tunnel_watch_trips(self, kill, ignore_sigterm, operation='dump'):
+        """Run a tool through a lease that stops being alive once the tool
+        runs (session 41 known), KILL QUERY going to *kill*. Returns (job,
+        error text, events, seconds from SIGTERM to SIGKILL or None).
+        events: ('signal', sig) to the tool's group, ('start kill',) when
+        the watch starts KILL QUERY, and the kill connection's own."""
+        ready = self.root / ('ready-%s' % uuid.uuid4().hex)
+        program = self.tool_script(
+            'import pathlib, signal, sys, time\n'
+            'if sys.argv[2] == "ignore":\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'pathlib.Path(sys.argv[1]).touch()\ntime.sleep(30)\n')
+        events, lost = kill.events, threading.Event()
+        job = lc.LifecycleJob(operation, lambda job: None, CONNECTION, kill)
+        lease = _FakeLease(lambda: not lost.is_set())
+        start_kill = job._start_kill_query
+
+        def started_kill():
+            events.append(('start kill',))
+            return start_kill()
+        job._start_kill_query = started_kill
+        sent = {}
+        real_killpg = os.killpg
+
+        def killpg(pgid, sig):
+            process = job.process
+            if sig and process is not None and pgid == process.pid:
+                events.append(('signal', sig))
+                sent.setdefault(sig, time.monotonic())
+            return real_killpg(pgid, sig)
+        errors = []
+
+        def run():
+            try:
+                job.process_tool([program, str(ready), 'ignore' if ignore_sigterm else 'stop'],
+                                 dict(os.environ), tunnel=lease)
+            except lc.LifecycleError as exc:
+                errors.append(exc)
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05), \
+                mock.patch.object(lc.os, 'killpg', side_effect=killpg):
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            job.connection_id = 41  # As after the job's marker line.
+            lost.set()
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        error, = errors
+        kill_after = sent[9] - sent[signal.SIGTERM] if 9 in sent else None
+        return job, error, events, kill_after
+
+    def test_a_lost_tunnel_signals_the_tool_before_it_cancels_the_statement(self):
+        """SIGTERM first, so the tool opens no new connection to the
+        tunnel's port, then KILL QUERY on the job's own session."""
+        job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False)
+        self.assertEqual(events[0], ('signal', signal.SIGTERM))
+        self.assertEqual(events.count(('start kill',)), 1)
+        self.assertLess(events.index(('start kill',)), events.index(('kill', lc.TAG + 'KILL QUERY 41')))
+        self.assertEqual(str(error), 'The SSH tunnel through bastion.example could no longer be used while the job '
+                                     'ran, so myflames stopped test-tool. Nothing more was sent through the tunnel. '
+                                     'Try again.')
+        self.assertEqual(job.cancel_error, '')
+
+    def test_a_lost_tunnel_kills_the_tool_2_s_after_sigterm_however_long_kill_query_takes(self):
+        """KILL QUERY runs on a thread of its own (it may wait for a new SSH
+        tunnel): a tool that ignores SIGTERM is killed 2 s after it, and the
+        job fails once KILL QUERY has answered."""
+        kill = _KillConnection([], seconds=4.0)
+        began = time.monotonic()
+        job, error, events, kill_after = self.tunnel_watch_trips(kill, ignore_sigterm=True)
+        self.assertIsNotNone(kill_after)
+        self.assertGreaterEqual(kill_after, 1.9)
+        self.assertLess(kill_after, 3.0)  # Not after the 4 s KILL QUERY.
+        self.assertGreaterEqual(time.monotonic() - began, 4.0)  # The job waited for its answer.
+        self.assertIn(('kill', lc.TAG + 'KILL QUERY 41'), events)
+        self.assertNotIn('may still be running', str(error))
+
+    def test_a_lost_tunnel_without_a_confirmed_kill_query_says_the_statement_may_still_run(self):
+        expected = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                    "stopped test-tool. Nothing more was sent through the tunnel. Cancelling the job's statement on "
+                    'the server could not be confirmed, so it may still be running. ')
+        refused = _KillConnection([], error="The SSH tunnel through bastion.example did not open within 15 seconds.")
+        job, error, unused, unused = self.tunnel_watch_trips(refused, ignore_sigterm=False)
+        self.assertEqual(str(error), expected + 'Check the server before trying again.')
+        self.assertIn('did not open within 15 seconds', job.cancel_error)
+        # No answer within TUNNEL_KILL_WAIT_SECONDS counts the same.
+        with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 0.2):
+            job, error, unused, unused = self.tunnel_watch_trips(_KillConnection([], seconds=4.0),
+                                                                 ignore_sigterm=False, operation='restore')
+        self.assertIsNone(job.restore_started_state)
+        self.assertEqual(str(error), expected + 'Check the server before trying again.')
+
+    def test_a_lost_tunnel_says_partial_restore_only_once_the_load_began(self):
+        """A restore's preflight runs MySQL Shell's dryRun in the same job:
+        a tunnel lost there leaves nothing on the server to check."""
+        program = self.tool_script('import time\ntime.sleep(20)\n')
+        stopped = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                   'stopped test-tool. Nothing more was sent through the tunnel. ')
+        for started, tail in ((None, 'Try again.'),
+                              ('Part of the dump may be loaded on recipient.',
+                               'The server may hold a partial restore: check it before trying again.')):
+            with self.subTest(load_began=bool(started)):
+                job = lc.LifecycleJob('restore', lambda job: None, CONNECTION)
+                job.restore_started_state = started
+                with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05), \
+                        self.assertRaises(lc.LifecycleError) as caught:
+                    job.process_tool([program], dict(os.environ), tunnel=_FakeLease(lambda: False))
+                self.assertEqual(str(caught.exception), stopped + tail)
+                self.assertEqual(dbops.may_have_run(caught.exception), bool(started))
 
     def test_connection_values_are_copied_before_background_start(self):
         tools = self.native_tools()

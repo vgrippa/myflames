@@ -140,6 +140,17 @@ _SSH_ENV = ('PATH', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 
 class TunnelError(ConnectorError):
     """An SSH tunnel could not be opened (the message says why in plain words)."""
 
+    #: True when this use was refused because the tunnel it found is retired
+    #: (check (c)): the next acquire() for the spec opens a new tunnel on a
+    #: new port, so a caller may try once more.
+    retired = False
+
+
+def _retired_error(error):
+    error = TunnelError(str(error))
+    error.retired = True
+    return error
+
 
 Spec = collections.namedtuple('Spec', 'ssh_host ssh_user ssh_port db_host db_port')
 
@@ -865,13 +876,13 @@ class TunnelManager(object):
                 self._check_owner(tunnel)
             except TunnelError as exc:
                 self._retire(tunnel, exc)
-                raise TunnelError(str(tunnel.error)) from None
+                raise _retired_error(tunnel.error) from None
             with self.lock:
                 error = tunnel.error
             if error is not None:
                 # Retired by another use while this one checked it.
                 self._release(tunnel)
-                raise TunnelError(str(error))
+                raise _retired_error(error)
         return Lease(self, tunnel)
 
     def lease(self, spec):
