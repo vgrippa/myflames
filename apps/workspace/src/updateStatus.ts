@@ -1,7 +1,8 @@
 // Application updates, shared by the badge beside the logo, Settings >
 // Updates and news, About myflames and the Software update dialog. GitHub is asked by
 // checkForUpdates: from a click, or from the automatic check (at start and
-// once a day) while "Check for updates automatically" is on. Update downloads
+// once a day) while "Check for updates automatically" is on (never in a
+// Microsoft Store copy, which the Store updates). Update downloads
 // the release's update file through the backend (checked against its
 // published SHA-256) and hands it to the desktop app (window.myflamesDesktop
 // .update, desktop/updater.cjs), which installs it at restart or quit.
@@ -90,6 +91,7 @@ let state: UpdateState = {
 };
 const listeners = new Set<() => void>();
 let loading = false;
+let supportInFlight: Promise<DesktopUpdateSupport | null> | null = null;
 let inFlight: Promise<AppUpdateInfo | null> | null = null;
 let installing: Promise<void> | null = null;
 let returnFocus: HTMLElement | null = null;
@@ -111,9 +113,17 @@ export function useUpdateStatus(): UpdateState {
 const plain = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 const delay = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
+/** Read desktop update support once if it has not been read yet (no network). */
+function ensureUpdateSupport(): Promise<DesktopUpdateSupport | null> {
+  if (!desktopUpdate()) return Promise.resolve(null);
+  if (state.support !== null) return Promise.resolve(state.support);
+  return readUpdateSupport();
+}
+
 /** Read the stored last check, the setting and any download once per page
  * (again after a failed read). Local only: no GitHub request. */
 export function loadUpdateStatus() {
+  void ensureUpdateSupport();
   if (loading || state.loaded) return;
   loading = true;
   appUpdateStatus()
@@ -131,24 +141,38 @@ export function loadUpdateStatus() {
 async function resumeInstall(staging: AppUpdateStaging | null, staged: boolean) {
   const bridge = desktopUpdate();
   if (!bridge) return;
-  let support: DesktopUpdateSupport;
-  try { support = await bridge.support(); } catch { return; }
-  set({ support, ready: state.ready ?? support.ready ?? null });
-  if (!support.supported || state.ready || installing) return;
+  const support = await ensureUpdateSupport();
+  if (!support || !support.supported || state.ready || installing) return;
   if (staging?.state === "running" || staged) void run(() => finishInstall(bridge, staging));
 }
 
 /** Ask the desktop app whether this copy can update in place (no network).
  * A failed answer reads as "no", so Download update stays available. */
-export async function readUpdateSupport() {
+export function readUpdateSupport(): Promise<DesktopUpdateSupport | null> {
   const bridge = desktopUpdate();
-  if (!bridge) return;
+  if (!bridge) return Promise.resolve(null);
+  if (supportInFlight) return supportInFlight;
+  let request: Promise<DesktopUpdateSupport>;
   try {
-    const support = await bridge.support();
-    set({ support, ready: state.ready ?? support.ready ?? null });
-  } catch {
-    set({ support: { ok: false, supported: false, reason: null, ready: null } });
+    request = Promise.resolve(bridge.support());
+  } catch (e) {
+    request = Promise.reject(e);
   }
+  supportInFlight = request
+    .then((support) => {
+      const resolved: DesktopUpdateSupport = support && typeof support === "object"
+        ? support
+        : { ok: false, supported: false, reason: null, ready: null };
+      set({ support: resolved, ready: state.ready ?? resolved.ready ?? null });
+      return resolved;
+    })
+    .catch(() => {
+      const fallback: DesktopUpdateSupport = state.support ?? { ok: false, supported: false, reason: null, ready: null };
+      set({ support: fallback });
+      return fallback;
+    })
+    .finally(() => { supportInFlight = null; });
+  return supportInFlight;
 }
 
 /** Ask GitHub for the latest release: a click, or the automatic check. */
@@ -192,14 +216,31 @@ export function automaticCheckDue(last: AppUpdateLastCheck | null, now = Date.no
 }
 
 let automatic: number | null = null;
-/** At start (after 10 s) and every hour, check when due and the setting is on. */
+let waitingForSupport = false;
+function runAutomaticCheck() {
+  // Never in a Microsoft Store copy (the Store updates it), and never while
+  // Software update is open (the release it shows stays the one Update installs).
+  if (state.support?.store === true) return;
+  if (state.autoCheck === true && state.loaded && !state.checking && !state.installing && !state.ready
+      && !state.dialog && automaticCheckDue(state.last)) void checkForUpdates();
+}
+/** At start (after 10 s) and every hour, check when due and the setting is on.
+ * When the desktop bridge is present, the first automatic check waits for
+ * update-support so a Microsoft Store copy never races that answer. */
 export function startAutomaticChecks() {
   if (automatic !== null) return;
   loadUpdateStatus();
   const tick = () => {
-    // Never while Software update is open: the release it shows stays the one Update installs.
-    if (state.autoCheck === true && state.loaded && !state.checking && !state.installing && !state.ready
-        && !state.dialog && automaticCheckDue(state.last)) void checkForUpdates();
+    if (waitingForSupport) return;
+    if (desktopUpdate() && state.support === null) {
+      waitingForSupport = true;
+      void ensureUpdateSupport().finally(() => {
+        waitingForSupport = false;
+        runAutomaticCheck();
+      });
+      return;
+    }
+    runAutomaticCheck();
   };
   window.setTimeout(tick, 10_000);
   automatic = window.setInterval(tick, 60 * 60 * 1000);

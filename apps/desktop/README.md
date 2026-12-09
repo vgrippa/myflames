@@ -8,7 +8,9 @@ its `ui` mode) itself.
 The implementation and verification target is macOS on Apple Silicon. The
 `.app` bundles Electron, Python and the workspace, and opens directly from
 Finder. Releases are signed with a Developer ID and notarized; local builds are
-not. Releases also attach an unsigned Windows x64 installer as a preview
+not. Windows x64 ships as a preview in the Microsoft Store (signed by Microsoft;
+[Build the Microsoft Store package](#build-the-microsoft-store-package)) and as
+an unsigned GitHub installer for PCs without the Store
 ([Build the Windows installer](#build-the-windows-installer-preview)); Linux is
 deferred.
 The window opens at 1440 by 960 pixels and cannot be smaller than 720 by 520.
@@ -411,9 +413,10 @@ Releases attach this installer and its `.sha256` from the workflow run of the re
 
 Windows signing goes through the Microsoft Store: the Store signs every
 package it certifies, so the package is built unsigned and no certificate is
-needed. The product is reserved in Partner Center as an "MSIX or PWA app"
-(Store ID `9NS0NZGL63LF`); `electron-builder.json` holds its identity in the
-`appx` block (`ViniciusGrippa.myflames`, publisher
+needed. The app is live in Partner Center as an "MSIX or PWA app" (Store ID
+`9NS0NZGL63LF`, Windows 10 version 1809 / build 17763 or later, Package Family
+Name `ViniciusGrippa.myflames_y4hxs55rx2ny4`); `electron-builder.json` holds its
+identity in the `appx` block (`ViniciusGrippa.myflames`, publisher
 `CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E`), and the Store rejects an upload
 with any other identity.
 
@@ -422,9 +425,20 @@ After the installer steps, the `Windows desktop` workflow runs
 package (identity, publisher, version `<version>.0`, the `runFullTrust`
 capability, no signature, and tile images identical to `build/appx`) and
 uploads `myflames-<version>-windows-x64-store.appx` with its `.sha256` as the
-`myflames-windows-x64-store` artifact. The package needs `makeappx.exe`, so it
-builds only on Windows, after the same steps as the installer. It is for Store
-submission and lab sideloading only: releases never attach it
+`myflames-windows-x64-store` artifact. On `push` to `master` and
+`workflow_dispatch` (never on `pull_request`), a separate `store-wack` job
+downloads that artifact, signs a copy with a throwaway self-signed code-signing
+EKU certificate matching the Publisher CN, installs it, runs `appcert.exe`,
+passes only when `OVERALL_RESULT` is `PASS` or `WARNING` (failing the job on
+`FAIL`, missing, `UNKNOWN` or any other value), uploads
+`windows-store-wack-report` with `if: always()` (without uploading the signed
+copy), and removes the package (if the hosted runner cannot run `appcert.exe`,
+the job prints one clear line). The job sets `continue-on-error: true`, so WACK
+is advisory in CI (keeping the `Windows desktop` run green for GitHub releases
+and `fetch_store_package.py`) and instead gates Store submission through
+`scripts/store_submit.py`. The package needs `makeappx.exe`,
+so it builds only on Windows, after the same steps as the installer. It is for
+Store submission and lab sideloading only: releases never attach it
 (`check_release_assets.py` refuses `.appx` and `.msix`).
 
 The tile images in `build/appx` (the one tracked folder under `build/`) are
@@ -441,7 +455,9 @@ A copy installed from the Store differs from the NSIS install:
 - A Store copy keeps its data in its own folder, `myflames-desktop-store`
   (under `%APPDATA%` and, for updates, tools and runtime files,
   `%LOCALAPPDATA%`), and Windows creates both in the package's private
-  `LocalCache`. It never opens an NSIS install's `myflames-desktop` folder:
+  `LocalCache` (user data sits at
+  `%LOCALAPPDATA%\Packages\ViniciusGrippa.myflames_y4hxs55rx2ny4\LocalCache\Roaming\myflames-desktop-store`).
+  It never opens an NSIS install's `myflames-desktop` folder:
   Windows would change existing files there in place but put new ones (a
   SQLite journal, the vault's temporary file) in the package folder. So a
   Store copy does not share saved connections with an NSIS install, and
@@ -469,7 +485,25 @@ downloaded tool runs, and Software update offers no download.
 
 The Store signs whatever is uploaded, so a release submits the package built
 for the release commit itself, never one from a pull request run or another
-commit:
+commit. After the GitHub release `v<version>` is published, run the `Microsoft
+Store` workflow (`.github/workflows/store-submit.yml` via `workflow_dispatch`;
+`dry_run: true` runs `rehearse` without secrets and writes `plan.json`, and
+`dry_run: false` requires `vgrippa` approval in the `microsoft-store`
+environment on `master`). The workflow invokes `scripts/store_submit.py`, which
+reuses `scripts/fetch_store_package.py` to download and verify the package from
+the release commit's successful `master` push run of `Windows desktop`,
+downloads `windows-store-wack-report` from that same run and refuses to submit
+unless `wack-report.xml` reports `PASS` or `WARNING` (so WACK is advisory in CI
+and gates submission through `store_submit.py`), builds
+release notes from `docs/release-notes/<version>.md` and certification notes
+from `apps/desktop/store/notes-for-certification.txt`, uploads the `.appx`
+inside a zip via Azure Blob REST, commits the submission with `Manual` or
+`Immediate` publish mode, and polls status. API-created submissions must be
+updated and committed through the API rather than Partner Center, and each
+submission needs a higher `<version>.0` than the last; see
+[Microsoft Store submission](../../docs/DEVELOPER_REFERENCE.md#microsoft-store-submission)
+for the full CLI, workflow, redaction and refusal contract. To download and
+verify the Store package manually instead:
 
 ```sh
 python3 scripts/fetch_store_package.py <release commit, full SHA> local/store-<version>
@@ -478,8 +512,4 @@ python3 scripts/fetch_store_package.py <release commit, full SHA> local/store-<v
 It picks the successful push run of `Windows desktop` on master for that
 commit, downloads its `myflames-windows-x64-store` artifact into the new
 folder and checks the package against its `.sha256`, the identity above and
-the commit's version; when any check fails it deletes the download. Upload that `.appx` in Partner Center (Product >
-Packages), together with the store listing, a privacy policy URL that covers
-the app, the age rating and a justification for the `runFullTrust` restricted
-capability, which every Electron app needs. Each submission needs a higher
-version than the last.
+the commit's version; when any check fails it deletes the download.
