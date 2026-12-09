@@ -23,7 +23,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 - Fixed an issue where upgrade-check results hid the name of a recommended variable, such as `authentication_policy`, as `[redacted]`.
 - Fixed an issue where **Replication** could show the wrong table and reason for a row-event error when a database or table name contained a semicolon followed by a space (the relay log settles the name when it names the table), ordered binary logs wrongly past number 999,999, and showed error times in two formats. Error text that the server may have cut now says so.
 - Server text now keeps carriage returns instead of turning them into line breaks, so names and statements read exactly as the server stores them.
-- Improves Query editor history, saved queries, restored editor tabs and the **Audit log**: they keep the text after a string that ends in a password word followed by an operator, such as `'identified by'||x`, or by a comment, such as `SELECT 'my password /* temp */', 'keep'`. A comment or operator case near dynamic-SQL words such as `SET`, `ALTER`, `CONCAT` or `CHAR` still hides the following secret.
+- Improves Query editor history, saved queries, restored editor tabs and the **Audit log**: in query statements (`SELECT`, `WITH`, `VALUES`, `TABLE`, `DO` or `RETURN`), they keep the text after a string that ends in a password word followed by an operator, such as `SELECT 'identified by'||x`, or by a comment, such as `SELECT 'my password /* temp */', 'keep'`. Non-query text, server syntax-error echoes in any language, and statements with dynamic-SQL words such as `SET`, `ALTER`, `CONCAT` or `CHAR` still hide the following secret.
 
 ### Security fixes
 

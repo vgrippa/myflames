@@ -5697,28 +5697,110 @@ _OPERATOR_RULE_VERBS = re.compile(
     r"CONCAT|CONCAT_WS|MAKE_SET|GROUP_CONCAT|QUOTE|CHAR)\b")
 
 
-def _is_localized_echo_open(text, quote_at):
-    """True when *quote_at* opens a server syntax-error echo in English or any
-    other lc_messages locale (near '...', bei '...', 附近'...', ('...')."""
-    if quote_at <= 0 or quote_at >= len(text):
+#: Statement heads allowed to use the K2 comment and K3 operator rules (3.7.1, G4-1).
+_QUERY_HEAD_WORDS = frozenset(("SELECT", "WITH", "VALUES", "TABLE", "DO", "RETURN"))
+
+
+def _statement_has_query_head(text, start):
+    """True when the statement holding offset *start* starts with a query head
+    (SELECT, WITH, VALUES, TABLE, DO, RETURN) after the last semicolon in the
+    512-character lookback window. Unknown heads (server syntax-error echoes in
+    any lc_messages language, prose without echo wording, or text cut by the
+    512-character window) fail closed. Linear scan, no regex backtracking."""
+    if start <= 0 or start > len(text):
         return False
+    low = max(0, start - 512)
+    cut = text.rfind(";", low, start) + 1
+    if cut == 0:
+        if low > 0:
+            return False
+    else:
+        # Fail closed when the semicolon sits inside a block or line comment.
+        close_blk = text.find("*/", cut, start)
+        if close_blk >= 0:
+            open_blk = text.find("/*", cut, start)
+            if open_blk < 0 or close_blk < open_blk:
+                return False
+        line_start = max(low, text.rfind("\n", low, cut - 1) + 1)
+        prefix = text[line_start:cut - 1]
+        in_q = ""
+        i = 0
+        plen = len(prefix)
+        while i < plen:
+            c = prefix[i]
+            if in_q:
+                if c == "\\" and i + 1 < plen:
+                    i += 2
+                    continue
+                if c == in_q:
+                    in_q = ""
+            elif c in "'\"`":
+                in_q = c
+            elif c == "#" or (c == "-" and i + 1 < plen and prefix[i + 1] == "-"):
+                return False
+            i += 1
+    pos = cut
+    while pos < start:
+        ch = text[pos]
+        if ch.isspace():
+            pos += 1
+        elif ch == "/" and pos + 1 < start and text[pos + 1] == "*":
+            end = text.find("*/", pos + 2, start)
+            if end < 0:
+                return False
+            pos = end + 2
+        elif ch == "-" and pos + 1 < start and text[pos + 1] == "-":
+            nl = text.find("\n", pos + 2, start)
+            if nl < 0:
+                return False
+            pos = nl + 1
+        elif ch == "#":
+            nl = text.find("\n", pos + 1, start)
+            if nl < 0:
+                return False
+            pos = nl + 1
+        else:
+            break
+    end = pos
+    while end < start and (text[end].isalnum() or text[end] == "_"):
+        end += 1
+    if end == pos:
+        return False
+    if end < len(text) and (text[end].isalnum() or text[end] == "_"):
+        return False
+    return text[pos:end].upper() in _QUERY_HEAD_WORDS
+
+
+def _is_localized_echo_open(text, quote_at):
+    """True when *quote_at* opens a server syntax-error echo or sits outside a
+    query-headed statement (SELECT, WITH, VALUES, TABLE, DO, RETURN), so the K2
+    comment and K3 operator rules fail closed in every lc_messages locale and
+    on non-query prose (3.7.1, G4-1)."""
+    if quote_at < 0 or quote_at >= len(text):
+        return False
+    if not _statement_has_query_head(text, quote_at):
+        return True
     if text[max(0, quote_at - 5):quote_at].lower() == "near ":
         return True
     if not _clause_echo_quote_opener(text, quote_at):
         return False
-    win = text[max(0, quote_at - 120):quote_at].lower()
+    low = max(0, quote_at - 512)
+    cut = text.rfind(";", low, quote_at) + 1
+    win = text[max(low, cut):quote_at].lower()
     return ("1064" in win or "error" in win or "fehler" in win or "syntax" in win
             or " bei " in win or win.endswith("bei "))
 
 
 def _literal_then_operator(text, quote_at, literal_start=None, next_quote_fn=None):
     """True when the quote at *quote_at* reads as the end of a literal that an
-    expression continues ('identified by'||x, 'keep'): an ASCII operator
-    follows the quote, no dynamic-SQL verb appears before or between quotes,
-    and the next quote of the same kind opens a new literal (white space, a
-    comma, '(' or '=' before it) with a top-level comma, semicolon or ')' in
-    between (ignoring ')' that closes a '(' opened inside *between*, such as
-    CHAR(39); 3.7.1, K3 / R115a-F3)."""
+    expression continues ('identified by'||x, 'keep'): the statement starts with
+    a query head (SELECT, WITH, VALUES, TABLE, DO, RETURN) after the last ';' in
+    its 512-char window (unknown heads fail closed across all lc_messages
+    locales; 3.7.1, G4-1), an ASCII operator follows the quote, no dynamic-SQL
+    verb appears before or between quotes, and the next quote of the same kind
+    opens a new literal (white space, a comma, '(' or '=' before it) with a
+    top-level comma, semicolon or ')' in between (ignoring ')' that closes a '('
+    opened inside *between*, such as CHAR(39); 3.7.1, K3 / R115a-F3)."""
     after = quote_at + 1
     if after >= len(text) or text[after] not in _LITERAL_OPERATOR_CHARS:
         return False
@@ -5727,7 +5809,10 @@ def _literal_then_operator(text, quote_at, literal_start=None, next_quote_fn=Non
     before = text[quote_at - 1] if quote_at else ""
     if not (before.isalnum() or before in "_=("):
         return False
-    lookback = max(0, (literal_start if literal_start is not None else quote_at) - 512)
+    start = quote_at if literal_start is None else literal_start
+    if not _statement_has_query_head(text, start):
+        return False
+    lookback = max(0, start - 512)
     if _OPERATOR_RULE_VERBS.search(text, lookback, quote_at):
         return False
     quote = text[quote_at]
@@ -5873,11 +5958,11 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
                 glued = before.isalnum() or before == "_"
                 separated = (start + 1 >= text_len or text[start + 1].isspace()
                              or text[start + 1] in _CLAUSE_VALUE_SEPARATORS)
-                echo = _is_localized_echo_open(raw if raw is not None else text, e_start)
-                if ((glued and separated)
-                        or (not echo and _literal_then_operator(text, start, e_start))
-                        or (not echo and raw is not None and separated and comment_rule
-                            and _comment_closes_literal(raw, text, start, e_start))):
+                if (glued and separated) or (
+                        not _is_localized_echo_open(raw if raw is not None else text, e_start)
+                        and (_literal_then_operator(text, start, e_start)
+                             or (raw is not None and separated and comment_rule
+                                 and _comment_closes_literal(raw, text, start, e_start)))):
                     if not was_forced:
                         cursor = start + 1
                     continue
@@ -6754,18 +6839,24 @@ class _ClauseGaps(object):
         return known
 
     def backslash_run_end(self, at):
-        """First index >= *at* that is not a backslash, memoized across skips."""
-        known = self.bs_ends.get(at)
+        """First index >= *at* that is not a backslash, memoized for every
+        position walked (3.7.1, G4-2)."""
+        ends = self.bs_ends
+        known = ends.get(at)
         if known is not None:
             return known
-        pos = at
-        text, size = self.text, self.size
+        text, size, pos = self.text, self.size, at
         while pos < size and text[pos] == "\\":
-            if pos in self.bs_ends:
-                pos = self.bs_ends[pos]
+            known = ends.get(pos)
+            if known is not None:
+                pos = known
                 break
             pos += 1
-        self.bs_ends[at] = pos
+        for passed in range(at, pos):
+            if passed in ends:
+                break
+            ends[passed] = pos
+        ends[at] = pos
         return pos
 
     def active_delimiter(self, at):
@@ -7702,6 +7793,11 @@ def _clause_execute_parens(gaps, kw_start, open_at, value_ends, visited_parens, 
             at = gaps.skip(_clause_after_value(text, end, quote))
             continue
         visited_parens.add(at)
+        if ch == "\\":
+            run_end = gaps.backslash_run_end(at)
+            step = max(at + 1, run_end - 1) if run_end < gaps.size and text[run_end] in "ntr" else run_end
+            at = gaps.skip(step)
+            continue
         hex_m = _CLAUSE_HEX_BIT.match(text, at)
         if hex_m is not None:
             found.append((hex_m.start(), hex_m.end()))

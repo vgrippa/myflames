@@ -4776,7 +4776,8 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   `OPTIONS (... PASSWORD ...)`, and secret variables including backticked names,
   exempting `RANDOM`, `DEFAULT` and 2-character mysql client commands such as
   `\G` and `\#`), accepts single or multi-backslash escaped quote openers
-  (`\'`, `\\'`, `\\\'`) via memoized `_ClauseGaps.backslash_run_end`, and also
+  (`\'`, `\\'`, `\\\'`) via `_ClauseGaps.backslash_run_end` (memoized for every
+  walked backslash position), and also
   hides a run glued after a `[redacted]` marker up to its quote (including
   punctuation, non-ASCII letters to line end except on a line with
   `ERROR 1231` outside comments and strings, opposite quotes followed by text, and backticks followed by
@@ -4798,11 +4799,17 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   non-doubled literal opener (`_literal_then_operator`), or when a block
   comment sits between bare `PASSWORD` and the closing quote of a prose literal
   with no `_COMMENT_RULE_VERBS` in the prior 512 characters
-  (`_comment_closes_literal` / `_comment_closes_literal_clause`); neither rule
-  applies inside a server echo (`near '` or localized syntax echoes). The main
+  (`_comment_closes_literal` / `_comment_closes_literal_clause`); both rules
+  apply only when the statement holding the literal starts with a query head
+  (`SELECT`, `WITH`, `VALUES`, `TABLE`, `DO`, `RETURN`) after the last `;` in
+  the prior 512 characters (unknown heads, server syntax-error echoes in every
+  `lc_messages` language, and prose without echo wording fail closed via
+  `_statement_has_query_head` and `_is_localized_echo_open`). The main
   pass uses the same rule for a literal ending in a credential word (PW5), so
   `'dev-password'$$` still cuts the tail. Gaps, quote positions, backslash
-  runs, active delimiters, operator checks, bare-token runs, value-end scans
+  runs (every walked position in `backslash_run_end`, with
+  `_clause_execute_parens` advancing past non-quote runs in one step), active
+  delimiters, operator checks, bare-token runs, value-end scans
   per `(reading, quote, position)`, `OR` continuations, adjacent-literal walks,
   concatenation walks, dynamic-expression scans, parameter-list positions and
   parenthesized scans are memoized pass-wide, the comma-list `USING` echo walk

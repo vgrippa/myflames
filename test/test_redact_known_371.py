@@ -145,8 +145,28 @@ LEAKS = {
     "spaced echo, comment then value": ("near 'IDENTIFIED BY /* c */ ',Zq7WmKx4Pv'' at line 1", "Zq7WmKx4Pv"),
     "comment rule, dynamic SQL in pieces": ("SELECT CONCAT('CREATE SERVER s OPTIONS (USER ', QUOTE(u), "
                                             "', PASSWORD /* c */ ', QUOTE('Zq7WmKx4Pv'), ')')", "Zq7WmKx4Pv"),
-    "operator rule, localized echo": ("Fehler in der SQL-Syntax bei 'IDENTIFIED BY'-Zq7Wm,Kx4Pv='' in Zeile 1",
-                                      "Kx4Pv"),
+    "operator rule, localized echo (de)": ("Fehler in der SQL-Syntax bei 'IDENTIFIED BY'-Zq7Wm,Kx4Pv='' in Zeile 1",
+                                           "Kx4Pv"),
+    "operator rule, localized echo (ru)": (
+        "У вас ошибка в запросе. Изучите документацию по используемой версии MySQL на предмет корректного "
+        "синтаксиса около 'PASSWORD('+Zq7Wm,Kx4Pv=')' на строке 1", "Kx4Pv"),
+    "operator rule, localized echo (ja)": (
+        "SQL構文エラーです。バージョンに対応するマニュアルを参照して正しい構文を確認してください。"
+        " : 'SOURCE_PASSWORD='/Zq7Wm,Kx4Pv,', SOURCE_SSL=1' 付近 1 行目", "Kx4Pv"),
+    "operator rule, localized echo (ko)": (
+        "'SQL 구문에 오류가 있습니다.' 에러 같읍니다. ('IDENTIFIED BY'-Zq7Wm;Kx4Pv ' REQUIRE SSL' 명령어 라인 1)",
+        "Kx4Pv"),
+    "operator rule, localized echo (es)": (
+        "Algo está equivocado en su sintax cerca 'PASSWORD('+Zq7Wm,Kx4Pv=')' en la linea 1", "Kx4Pv"),
+    "operator rule, localized echo (pt)": (
+        "Você tem um erro de sintaxe no seu SQL próximo a 'SOURCE_PASSWORD='/Zq7Wm,Kx4Pv,', SOURCE_SSL=1' na linha 1",
+        "Kx4Pv"),
+    "operator rule, localized echo (da)": (
+        "Der er en fejl i SQL syntaksen nær 'IDENTIFIED BY'-Zq7Wm;Kx4Pv ' REQUIRE SSL' på linje 1", "Kx4Pv"),
+    "operator rule, localized echo (hi)": (
+        "आपके SQL सिंटेक्स मैं गलती है; सही सिंटेक्स के लिए अपने MariaDB सर्वर संस्करण के मैन्युअल की सहायता लें "
+        "के पास 'PASSWORD('+Zq7Wm,Kx4Pv=')' लाइन 1 में", "Kx4Pv"),
+    "operator rule, prose without echo wording": ("x 'IDENTIFIED BY'+Zq7Wm,Kx4Pv' y'", "Kx4Pv"),
     "1231 echo, text after the last quote": ("ERROR 1231 (42000): Variable 's3_secret_key' can't be set to the "
                                              "value of 'Zq7Wm' Kx4Pv", "Kx4Pv"),
 }
@@ -303,18 +323,29 @@ class TestReadysetExportKnown371(unittest.TestCase):
 
 
 class TestKnownIssueTiming(unittest.TestCase):
-    def _best_time(self, fn, text):
+    def _best_time(self, fn, text, min_sample=0.05):
+        """Best per-call CPU time over two samples, each lasting at least *min_sample* s."""
+        started = time.process_time()
+        fn(text)
+        probe = time.process_time() - started
+        reps = max(1, int(min_sample / max(probe, 1e-4)) + 1)
         best = float("inf")
-        for _ in range(3):
-            started = time.perf_counter()
-            fn(text)
-            elapsed = time.perf_counter() - started
-            if elapsed < best:
-                best = elapsed
+        for _ in range(2):
+            while True:
+                started = time.process_time()
+                for _ in range(reps):
+                    fn(text)
+                elapsed = time.process_time() - started
+                if elapsed >= min_sample or reps >= 100000:
+                    break
+                reps = max(reps * 2, int(min_sample / max(elapsed / reps, 1e-6)) + 1)
+            per_call = elapsed / reps
+            if per_call < best:
+                best = per_call
         return best
 
     def _assert_linear(self, make, small=1500, fn=None):
-        """Assert ratio-bound linearity: 4n stays within 6x of n (no absolute floor)."""
+        """Assert ratio-bound linearity on CPU time (>= 50 ms samples): 4n stays within 6x of n."""
         run = dbops.redact if fn is None else fn
         small_text = make(small)
         large_text = make(small * 4)
@@ -322,7 +353,7 @@ class TestKnownIssueTiming(unittest.TestCase):
         t_large = self._best_time(run, large_text)
         self.assertLess(
             t_large, 6.0 * t_small,
-            "non-linear growth: n=%d took %.4fs, 4n=%d took %.4fs (%.2fx)"
+            "non-linear growth: n=%d took %.5fs, 4n=%d took %.5fs (%.2fx)"
             % (small, t_small, small * 4, t_large, t_large / max(t_small, 1e-9)),
         )
 
