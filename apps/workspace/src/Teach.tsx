@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, download, safePreview } from "./api";
+import { api, createPreview, download, safePreview } from "./api";
 import { Icon } from "./components";
 import { bindFrameAppearance, themeFrame } from "./charts/core/appearance";
 import { withFrameCopySanitizer } from "./clipboard";
@@ -54,7 +54,7 @@ export function Teach({
   const [family, setFamily] = useState("");
   // Keep the page with its lesson key so navigation never shows the previous
   // lesson under the new title.
-  const [loaded, setLoaded] = useState({ key: "", html: "" });
+  const [loaded, setLoaded] = useState({ key: "", html: "", previewUrl: "" });
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const lessonFrame = useRef<HTMLIFrameElement>(null);
@@ -104,9 +104,10 @@ export function Teach({
   }, [active, catalog, retry]);
 
   const html = loaded.key === lessonKey ? loaded.html : "";
+  const previewUrl = loaded.key === lessonKey ? loaded.previewUrl : "";
   useEffect(() => {
     if (lessonFrame.current) return bindFrameAppearance(lessonFrame.current);
-  }, [active, html, lessonKey]);
+  }, [active, previewUrl, lessonKey]);
   useEffect(() => {
     if (!active || !lessonKey) return;
     const controller = new AbortController();
@@ -116,8 +117,11 @@ export function Teach({
       { lesson: lessonKey },
       controller.signal,
     )
-      .then((result) => {
-        if (!controller.signal.aborted) setLoaded({ key: lessonKey, html: result.html });
+      .then(async (result) => {
+        if (controller.signal.aborted) return;
+        const doc = safePreview(withFrameCopySanitizer(themeFrame(markEmbedded(result.html))));
+        const url = await createPreview(doc, "interactive", controller.signal);
+        if (!controller.signal.aborted) setLoaded({ key: lessonKey, html: result.html, previewUrl: url });
       })
       .catch((error) => {
         if (!controller.signal.aborted) setError(error.message);
@@ -339,7 +343,7 @@ export function Teach({
               Loading lesson…
             </div>
           )}
-          {html && (
+          {previewUrl && (
             <div
               ref={lessonHost}
               className={`lesson-host${focused ? " is-focus" : ""}${focusMode === "overlay" ? " is-overlay" : ""}`}
@@ -369,10 +373,9 @@ export function Teach({
                 title={`Lesson: ${lesson.title}`}
                 className="lesson-frame"
                 sandbox="allow-scripts allow-downloads allow-modals"
-                allow="fullscreen"
                 tabIndex={0}
                 onLoad={() => tellLesson(focusNow.current !== "")}
-                srcDoc={safePreview(withFrameCopySanitizer(themeFrame(markEmbedded(html))))}
+                src={previewUrl}
               />
               {focused && (
                 // Tab past the lesson's last control wraps to Exit; Shift+Tab

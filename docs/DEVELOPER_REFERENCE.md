@@ -227,10 +227,16 @@ and isolated, with no Node integration or broad IPC bridge; the one bridge is
 the updater's (`preload.cjs` exposes `window.myflamesDesktop.update` with
 `support()`, `prepare()` and `restart()`, over the IPC channels
 `myflames:update-support`, `myflames:update-prepare` and
-`myflames:update-restart`, with no arguments; the main process answers only the
-workspace origin's top frame and refuses anything else). Its session refuses
-every permission request except the Fullscreen API for the workspace origin
-(Learn's Full screen). A packaged build refuses to start when
+`myflames:update-restart`, with no arguments; `updater.isWorkspaceSender`
+answers only the workspace origin's top frame whose `senderFrame.origin` equals
+the workspace origin, refusing opaque `"null"` origins and anything else). Its
+session refuses every permission request except the Fullscreen API for the
+workspace's main frame (`allowFullscreen` in `apps/desktop/web-contents-guard.cjs`,
+requiring `contents.mainFrame.origin === origin` and refusing subframes,
+`/preview/` URLs including leading-slash aliases, and opaque `"null"` origins,
+for Learn's Full screen). Its `webRequest.onBeforeRequest` origin filter (`allowSessionRequest`)
+permits only the workspace origin, same-origin `blob:` URLs and non-main-frame
+`data:`/`about:blank` loads. A packaged build refuses to start when
 `--remote-debugging-port` or `--remote-debugging-pipe` is present (an
 unauthenticated loopback DevTools endpoint), unless the launch sets
 `MYFLAMES_DESKTOP_AUTOMATION=1`, the explicit opt-in the editor-settings and
@@ -1260,7 +1266,7 @@ the window-open handler always denies a new app window. Tests:
   `--no-restore` skips restore and autosave for one launch without deleting the
   session. Test with `test/test_session.py` and `npm run test:session`.
   Its Learn catalog and lesson player use the existing `LESSONS` registry
-  and `CURRICULUM` order. The Learn place uses a view toolbar (Search lessons, Family filter, Start learning), a one-line summary ("23 lessons, 16 in the learning path") and grouped rows by family, ordered by the learning path, each with its summary and "Lesson n of 16" ("Additional topic" off the path; never "Step", which is a beat of a lesson's own step bar). An open lesson has one thin toolbar, one control high (`.teach-toolbar.is-lesson`: All lessons, Previous lesson, Lesson n of 16, Next lesson, Download lesson, Full screen; it stays out of the top bar, which has no room for them at the 720 px minimum) and fills exactly the remaining height; the top bar shows the lesson title. `render_page` orders every lesson through `arrange_lesson(controls_html, stage_html)`: the banner, `section.controls` (parameters), `section.stage` (toolbar, scrubber, step bar, drawing and simplified code), `section.about-example#about-example` ("About this example": the `query_card`, then the `explainer`, side by side when there is room; lessons keep writing both cards in their stage HTML and `arrange_lesson` moves them by the exact markup the two helpers write), then the readout and Learn more; DOM order is the visual order. It also turns each control's `div.hint` into a `span.help-tip` (?) in a `.control-head` beside, never inside, its label, and appends its id to the control's `aria-describedby` (a hint keeps its own id, else `hint-<control id>`, never colliding with an id on the page); the tip opens on hover of the (?) or while the control has keyboard focus, and the controls heading gets `a.about-link` to `#about-example`. In-page `#` links are handled by the runtime (`teachFocus`: scrollIntoView, smooth unless reduced motion, focus to the section's h2) because an srcdoc frame resolves them against the workspace's address. Stage drawings fit the frame through the shared fit rule in `_BASE_CSS` (`max-height: max(160px, calc(100vh - var(--stage-chrome, 96px)))`); `teachFocus.fit()` measures `--stage-chrome` from the stage toolbar to the drawing plus captions and 24 px, and also counts what sits above the toolbar (page margin, banner, the one-row parameters) while that is at most a quarter of the window height and costs every stage drawing at most 15% of its scale; otherwise (wrapped parameters, a short window) the drawing fits under its toolbar as before. `test_teach.TestLessonPageOrder` checks the order for all 23 lessons. Full screen: `Teach.tsx` requests the browser's full screen on the lesson host (the desktop app grants only this permission, `fullscreenOnly` in `apps/desktop/main.cjs`; a refused request falls back to an overlay over the window, and one that settles after the lesson was left changes nothing) and posts `{type: "myflames-lesson-focus", focus}` to the frame; `teachFocus` in `myflames/teach/_html.py` accepts it only from its parent and switches to `html[data-focus="true"]`, moving the stage toolbar, scrubber, stage, phase label and readout grid into a fixed shell and back to their exact places on exit (lesson code keeps its element references); `main#lesson-main` becomes the Details panel. Escape in the lesson posts `focus: false`, which the workspace accepts only from that frame. A standalone page uses its own `#btn-fullscreen`. Covered by `test/learn-fullscreen.mjs` and `test_teach.TestLessonFitAndFullScreen`. The workspace adds `data-embedded="true"` to the lesson page, which hides its own header and footer. Lesson pages and the standalone catalog page (`teach.render_catalog_html`, which includes a lesson filter) use the workspace's light and dark tokens (`prefers-color-scheme`, `data-theme` overrides, and `?theme=` / `?embedded=1` URL parameters), restyled controls, and semantic `--svg-*` drawing colors resolved by `anim.cssVar` and `anim.palette`, so drawings redraw when the appearance changes and keep their meaning (descent path, arrival pulse, PK hop, build vs probe, hit, spill). Lesson titles use a colon ("B+tree lookup: how InnoDB finds a row"). See `docs/LOCAL_UI.md` and `docs/QUERY_WORKSPACE.md`. Test with `test/test_ui.py`.
+  and `CURRICULUM` order. The Learn place uses a view toolbar (Search lessons, Family filter, Start learning), a one-line summary ("23 lessons, 16 in the learning path") and grouped rows by family, ordered by the learning path, each with its summary and "Lesson n of 16" ("Additional topic" off the path; never "Step", which is a beat of a lesson's own step bar). An open lesson has one thin toolbar, one control high (`.teach-toolbar.is-lesson`: All lessons, Previous lesson, Lesson n of 16, Next lesson, Download lesson, Full screen; it stays out of the top bar, which has no room for them at the 720 px minimum) and fills exactly the remaining height; the top bar shows the lesson title. `render_page` orders every lesson through `arrange_lesson(controls_html, stage_html)`: the banner, `section.controls` (parameters), `section.stage` (toolbar, scrubber, step bar, drawing and simplified code), `section.about-example#about-example` ("About this example": the `query_card`, then the `explainer`, side by side when there is room; lessons keep writing both cards in their stage HTML and `arrange_lesson` moves them by the exact markup the two helpers write), then the readout and Learn more; DOM order is the visual order. It also turns each control's `div.hint` into a `span.help-tip` (?) in a `.control-head` beside, never inside, its label, and appends its id to the control's `aria-describedby` (a hint keeps its own id, else `hint-<control id>`, never colliding with an id on the page); the tip opens on hover of the (?) or while the control has keyboard focus, and the controls heading gets `a.about-link` to `#about-example`. In-page `#` links are handled by the runtime (`teachFocus`: scrollIntoView, smooth unless reduced motion, focus to the section's h2) because an srcdoc frame resolves them against the workspace's address. Stage drawings fit the frame through the shared fit rule in `_BASE_CSS` (`max-height: max(160px, calc(100vh - var(--stage-chrome, 96px)))`); `teachFocus.fit()` measures `--stage-chrome` from the stage toolbar to the drawing plus captions and 24 px, and also counts what sits above the toolbar (page margin, banner, the one-row parameters) while that is at most a quarter of the window height and costs every stage drawing at most 15% of its scale; otherwise (wrapped parameters, a short window) the drawing fits under its toolbar as before. `test_teach.TestLessonPageOrder` checks the order for all 23 lessons. Full screen: `Teach.tsx` requests the browser's full screen on the lesson host in the parent page (the lesson `<iframe>` omits `allow="fullscreen"`, and the desktop app grants only this permission to the workspace main frame via `fullscreenOnly` / `allowFullscreen` in `apps/desktop/web-contents-guard.cjs`, requiring `contents.mainFrame.origin === origin` and refusing subframes, `/preview/` URLs including leading-slash aliases, and opaque `"null"` origins; a refused request falls back to an overlay over the window, and one that settles after the lesson was left changes nothing) and posts `{type: "myflames-lesson-focus", focus}` to the frame; `teachFocus` in `myflames/teach/_html.py` accepts it only from its parent and switches to `html[data-focus="true"]`, moving the stage toolbar, scrubber, stage, phase label and readout grid into a fixed shell and back to their exact places on exit (lesson code keeps its element references); `main#lesson-main` becomes the Details panel. Escape in the lesson posts `focus: false`, which the workspace accepts only from that frame. A standalone page uses its own `#btn-fullscreen`. Covered by `test/learn-fullscreen.mjs` and `test_teach.TestLessonFitAndFullScreen`. The workspace adds `data-embedded="true"` to the lesson page, which hides its own header and footer. Lesson pages and the standalone catalog page (`teach.render_catalog_html`, which includes a lesson filter) use the workspace's light and dark tokens (`prefers-color-scheme`, `data-theme` overrides, and `?theme=` / `?embedded=1` URL parameters), restyled controls, and semantic `--svg-*` drawing colors resolved by `anim.cssVar` and `anim.palette`, so drawings redraw when the appearance changes and keep their meaning (descent path, arrival pulse, PK hop, build vs probe, hit, spill). Lesson titles use a colon ("B+tree lookup: how InnoDB finds a row"). See `docs/LOCAL_UI.md` and `docs/QUERY_WORKSPACE.md`. Test with `test/test_ui.py`.
   Lessons use SVG only. The catalog exposes each lesson's key, title, summary
   and family; the workspace requests a lesson by key. The lesson API accepts
   an omitted `view` or `"2d"` for older clients and rejects any other value with
@@ -2095,6 +2101,61 @@ insufficient without that origin's proof. A new server instance invalidates the
 old pair and requires its new launch URL. If browser storage is unavailable,
 the authenticated current tab still works; a reload requires a fresh launch.
 There is no CORS access. Responses use no-store and no-referrer policies.
+
+The workspace HTML page (`GET /`) sends a strict `Content-Security-Policy`
+(`ui.CONTENT_SECURITY_POLICY`):
+`default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
+together with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `Cache-Control: no-store` and
+`Cross-Origin-Resource-Policy: same-origin` (`end_headers` adds the baseline
+security headers to stdlib error responses as well). `/assets/find-worker.js`
+sends `Content-Security-Policy: default-src 'none'`
+(`ui.WORKER_CONTENT_SECURITY_POLICY`); other non-HTML API and asset responses
+omit `Content-Security-Policy`. `script-src 'self'` allows neither
+`'unsafe-inline'` nor `'unsafe-eval'`: the pre-paint theme script is emitted by
+`apps/workspace/vite.config.ts` as `/assets/theme-boot.js` (loaded via
+`<script src="/assets/theme-boot.js">`), and the Query editor's regex find
+worker is emitted as `/assets/find-worker.js` so `worker-src 'self'` needs no
+`blob:` exception. `style-src` retains `'unsafe-inline'` because the
+launch-refusal `<style>` fallback, CodeMirror's runtime `style-mod` sheets,
+Mermaid diagrams and native SVG charts inject dynamic styles at runtime that
+static hashes cannot cover; external CSS exfiltration remains blocked by
+`default-src 'none'`, `img-src 'self' data:`, `font-src 'self'` and
+`connect-src 'self'` (and by Electron's `onBeforeRequest` origin filter).
+
+Sandboxed previews inside the workspace (Learn lessons, fallback `FrameChart`
+pages and Library baseline comparisons) need their own inline scripts, which an
+`srcdoc` iframe would inherit from the workspace's `script-src 'self'` and
+block. Instead, authenticated sessions register preview HTML through
+`POST /api/preview` (`{html, mode}`, bounded to `MAX_PREVIEW_BYTES = 4 MiB` per
+preview, `MAX_PREVIEW_TOTAL_BYTES = 16 MiB` total and `MAX_PREVIEWS = 16`
+entries in a FIFO ring cleared on shutdown) and load the returned
+`/preview/<token>` URL inside a sandboxed `<iframe>`. `GET /preview/<token>` is
+a token-only `GET` exception (no session cookie or `X-Myflames-Token` header:
+256-bit random token, loopback only, frames only): `do_GET` checks
+`_local_request()` and requires both `Sec-Fetch-Dest: iframe` and
+`Sec-Fetch-Site: same-origin` (returning `403` otherwise, including direct
+top-level navigation), validates the 256-bit random token with constant-time
+comparison, and answers with `X-Frame-Options: SAMEORIGIN` and
+`ui.PREVIEW_CSP_MODES[mode]` (`sandbox allow-scripts` for `comparison` or
+`sandbox allow-scripts allow-downloads allow-modals` for `interactive`, never
+`allow-same-origin`, plus `default-src 'none'; script-src 'unsafe-inline';
+style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none';
+form-action 'none'; base-uri 'none'; frame-ancestors 'self'`). Direct top-level
+navigation to `/preview/<token>` is refused with `403`, and because the HTTP
+response itself carries `sandbox` without `allow-same-origin`, even an `<iframe>`
+without an HTML `sandbox` attribute stays in an opaque `"null"` origin with no
+access to storage, cookies or `/api/`. Workspace `<iframe>` elements never carry
+`allow` or `allowfullscreen` attributes so fullscreen requests stay owned by the
+workspace main frame (`apps/workspace/test/iframe-attributes-unit.mjs`).
+Exported standalone HTML reports
+(`output_html_report.REPORT_CSP` and `reportTableExport.htmlReport`) keep their
+own self-contained `<meta http-equiv="Content-Security-Policy">` policies so
+offline files continue working unchanged. Tests: `test/test_ui.py`,
+`test/test_workspace_api.py`, `apps/desktop/test/web-contents-guard.test.cjs`,
+`apps/desktop/test/permissions.test.cjs`, `apps/desktop/test/updater.test.cjs`,
+`apps/workspace/test/csp.mjs`, `apps/workspace/test/themes.mjs` and
+`apps/workspace/test/iframe-attributes-unit.mjs`.
 
 The server admits at most 32 request workers and listens with a backlog of 128
 to absorb bursts of parallel connections. When every worker is busy, it

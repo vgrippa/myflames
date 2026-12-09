@@ -193,7 +193,8 @@ export const DEFAULTS = {
 // The real server answers these (session, connections, plans, investigations, Learn, audit, kill reviews).
 const REAL = [/^\/api\/auth\//, /^\/api\/session\//, /^\/api\/profiles\//, /^\/api\/(analyze|render|report|compare)$/,
   /^\/api\/investigations\//, /^\/api\/teach\//, /^\/api\/audit\/(list|export|settings)$/, /^\/api\/news\/settings$/,
-  /^\/api\/app\/update\/status$/, /^\/api\/report\/export$/, /^\/api\/analysis\//, /^\/api\/live\/kill\/(bulk\/)?prepare$/];
+  /^\/api\/app\/update\/status$/, /^\/api\/report\/export$/, /^\/api\/analysis\//, /^\/api\/live\/kill\/(bulk\/)?prepare$/,
+  /^\/api\/preview$/];
 
 // ---- In-page probe: the click, the first visible change, the page clock ----------------
 
