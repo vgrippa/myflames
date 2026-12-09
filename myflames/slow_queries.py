@@ -136,12 +136,14 @@ def slow_log_table_report(conn, range_from=None, range_to=None, user=None, datab
         offset_minutes = int(offset) if offset is not None else None
     except ValueError:
         offset_minutes = None
-    where = ["LOCATE('/*myflames:', sql_text) = 0"]
+    # No text filter: a /*myflames: comment is ordinary statement text that
+    # any client can write, so it never leaves a row out.
+    where = []
     if low:
         where.append("start_time >= '%s'" % low)
     if high:
         where.append("start_time <= '%s'" % high)
-    condition = " AND ".join(where)
+    condition = " AND ".join(where) or "TRUE"
     try:
         span = text_rows(conn, _SPAN_SQL, TAG)
         span_rows = _null((list(span[0]) + [None] * 3)[2]) if span else None
@@ -168,7 +170,7 @@ def slow_log_table_report(conn, range_from=None, range_to=None, user=None, datab
     capped = len(rows) > fit
     rows = rows[:fit]
     stats = slowlog.ParseStats()
-    aggregator = slowlog.Aggregator(low, high, user, database, keep_own=True)
+    aggregator = slowlog.Aggregator(low, high, user, database)
     for number, cells in enumerate(reversed(rows), 1):
         cells = list(cells) + [None] * (10 - len(cells))
         start, user_host, query_time, lock_time, sent, examined, db, thread, length, text = \

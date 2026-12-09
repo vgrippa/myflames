@@ -123,7 +123,10 @@ Verified against server source (mysql-server 9.7 trunk "M/", mariadb-server
   privilege check (Ma/plugin/metadata_lock_info/metadata_lock_info.cc).
 """
 import datetime
+import hashlib
+import hmac
 import re
+import secrets
 import time
 
 from . import dbops
@@ -158,6 +161,17 @@ LOCK_DATA_CAP = 512
 SERVER_LOCK_DATA_MAX = 8192
 SERVER_TRX_QUERY_MAX = 1024
 RAW_DEADLOCK_CAP = 65536
+#: The most characters SHOW ENGINE INNODB STATUS prints for one session's
+#: statement: MySQL prints at most 3,000 bytes of it in a deadlock and 600
+#: elsewhere (storage/innobase/lock/lock0lock.cc:6083, 4460;
+#: handler/ha_innodb.cc:2313-2327), MariaDB a 3,072-byte buffer with the
+#: thread line (storage/innobase/handler/ha_innodb.cc:2238).
+STATUS_STATEMENT_MAX = 4096
+#: Record dumps longer than this are cut at a field line before redaction,
+#: so one pass over a piece of the status text stays short (InnoDB prints 30
+#: bytes of every field of a locked record, storage/innobase/rem/
+#: rem0rec.cc:1542-1547, so one record can print about 100,000 characters).
+STATUS_PIECE_CHARS = 16384
 DEADLOCK_RECORDS_CAP = 5
 
 KILL_NOTE = ("myflames ends a session only when you choose Kill blocker "
@@ -344,6 +358,45 @@ def _cap(text, limit):
     if len(text) > limit:
         return text[:limit - 1] + "…", True
     return text, False
+
+
+def _redact_sql(text, budget=None):
+    """Project SQL text through the report's dbops.RedactBudget (a fresh one
+    when None), preserving None/empty strings. Past the budget, or on a
+    redaction error, the text is dbops.REDACT_OMITTED."""
+    if not text:
+        return text
+    return (budget if budget is not None else dbops.RedactBudget()).redact(text)[0]
+
+
+def _redact_cap(text, limit, budget=None):
+    """Redact *text* through *budget* (as _redact_sql) and cap it to *limit*
+    characters, preserving raw truncation."""
+    if text is None:
+        return None, False
+    raw_cut = len(text) > limit
+    capped, cut = _cap(_redact_sql(text, budget), limit)
+    return capped, raw_cut or cut
+
+
+_STATEMENT_KEYS = ("statement", "query", "current_statement", "last_statement", "info")
+
+
+def _mark_omitted(*parts):
+    """Set info_omitted on every row (a dict) of *parts* whose statement text
+    the redaction budget omitted; return how many rows that is."""
+    count, seen, stack = 0, set(), list(parts)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict) and id(item) not in seen:
+            seen.add(id(item))
+            if any(item.get(k) == dbops.REDACT_OMITTED for k in _STATEMENT_KEYS):
+                item["info_omitted"] = True
+                count += 1
+            stack.extend(v for v in item.values() if isinstance(v, (dict, list)))
+    return count
 
 
 def innodb_lock_tables(engine, ver):
@@ -539,10 +592,16 @@ def lock_report(conn, limit=500, waits_only=False, deadlock_only=False, identity
             lambda sql: _q(conn, sql),
             [session.get("ps_thread_id") for session in candidates]) if ps_on else {}
         r.kill_privilege = read_kill_privilege(conn, engine, ver)
+    # One redaction budget for the whole read: the rows' statements first,
+    # shortest first, then the latest deadlock's statements and raw text.
+    budget = _report_budget(r)
     deadlock = None
     if not waits_only:
-        deadlock = _read_deadlock(conn, r)
-    return _assemble(r, deadlock, waits_only)
+        deadlock = _read_deadlock(conn, r, budget)
+        if deadlock is not None and deadlock.get("raw_omitted"):
+            r.note("Part of the latest deadlock's raw text was omitted: redacting it took longer than the "
+                   "report's %s s CPU limit. Refresh to read it." % _budget_seconds())
+    return _assemble(r, deadlock, waits_only, budget)
 
 
 def session_wait_edges(reader, server, sessions, transactions, process):
@@ -626,16 +685,26 @@ def alter_table_preflight(conn, schema, table, engine, version, ps_on, limit=500
     # lower_case_table_names can normalize the user's identifier casing.
     target_locks = list(r.mdl_locks)
     owners = {m["connection_id"] for m in target_locks if m["status"] == "GRANTED"}
+    redacted = dbops.RedactBudget()
+    redacted.prime([t["query"] for t in r.trx])
     result.update(metadata_locks=target_locks,
-                  transactions=[t for t in r.trx if t["connection_id"] in owners],
-                  unattributed_transactions=[t for t in r.trx if t["connection_id"] not in owners],
+                  transactions=[dict(t, query=_redact_sql(t["query"], redacted))
+                                for t in r.trx if t["connection_id"] in owners],
+                  unattributed_transactions=[dict(t, query=_redact_sql(t["query"], redacted))
+                                             for t in r.trx if t["connection_id"] not in owners],
                   metadata_known=r.caps["metadata_locks"], transactions_known=r.caps["transactions"],
                   truncated=any(r.truncated.values()))
     try:
         _read_sessions(conn, r)
-        result["sessions"] = [v for k, v in r.sessions.items() if k in owners]
+        redacted.prime([v["info"] for k, v in r.sessions.items() if k in owners])
+        result["sessions"] = [dict(v, info=_redact_sql(v["info"], redacted))
+                              for k, v in r.sessions.items() if k in owners]
     except (ConnectorError, ValueError) as exc:
         r.note("Current statements could not be read: " + str(exc))
+    omitted = _mark_omitted(result["transactions"], result["unattributed_transactions"],
+                            result.get("sessions") or [])
+    if omitted:
+        r.note(dbops.redact_omitted_note(omitted))
     if not result["metadata_known"] or not result["transactions_known"] or result["truncated"]:
         r.note("The lock snapshot is incomplete; an empty list does not prove the table is free of blockers.")
     if result["unattributed_transactions"]:
@@ -1085,7 +1154,7 @@ def _session_from_row(row):
         seconds = None
     return {"connection_id": _int(row[1]) or None, "ps_thread_id": _int(row[0]), "user": row[2],
             "host": row[3], "db": row[4], "command": row[5], "time_s": seconds,
-            "state": row[7], "info": row[8],
+            "state": row[7], "info": row[8], "statement_token": statement_token(row[8]),
             "info_truncated": bool(row[0] is not None and row[8] and
                                    len(row[8].encode("utf-8")) >= PS_INFO_BYTES)}
 
@@ -1442,7 +1511,7 @@ def _mentions(sql, table):
     return re.search(r"(?<![\w$])`?%s`?(?![\w$])" % re.escape(table), sql, re.I) is not None
 
 
-def _view(r, cid, last, trx_by_conn, holds_trx_lock=False):
+def _view(r, cid, last, trx_by_conn, holds_trx_lock=False, redacted=None):
     """One session as the DDL section and the Kill dialog show it."""
     session = r.sessions.get(cid) or {}
     trx = trx_by_conn.get(cid) or {}
@@ -1453,8 +1522,9 @@ def _view(r, cid, last, trx_by_conn, holds_trx_lock=False):
         "trx_scope": scope, "trx_scope_source": scope_source,
         "connection_id": cid, "user": session.get("user"), "host": session.get("host"),
         "db": session.get("db"), "command": command, "state": session.get("state"),
-        "time_s": session.get("time_s"), "statement": info,
-        "last_statement": last.get(cid) if not info else None,
+        "time_s": session.get("time_s"), "statement": _redact_sql(info, redacted),
+        "statement_token": statement_token(info),
+        "last_statement": _redact_sql(last.get(cid), redacted) if not info else None,
         "ps_thread_id": session.get("ps_thread_id"),
         "trx_id": trx.get("trx_id"), "trx_state": trx.get("state"), "trx_started": trx.get("started"),
         "trx_age_s": trx.get("age_s"), "rows_locked": trx.get("rows_locked"),
@@ -1481,7 +1551,7 @@ def _upstream_roots(nodes, key):
     return roots
 
 
-def _ddl_waits(r, nodes, last):
+def _ddl_waits(r, nodes, last, redacted=None):
     trx_by_conn = {t["connection_id"]: t for t in r.trx if t["connection_id"]}
     pending = {}
     for w in r.mdl_waits:
@@ -1502,7 +1572,7 @@ def _ddl_waits(r, nodes, last):
         kind, schema, table = ddl_statement(session["info"])
         entry = {
             "connection_id": cid, "user": session.get("user"), "host": session.get("host"),
-            "db": session.get("db"), "statement": session.get("info"), "kind": kind,
+            "db": session.get("db"), "statement": _redact_sql(session.get("info"), redacted), "kind": kind,
             "state": session.get("state"), "wait_s": session.get("time_s"),
             "object_type": "TABLE" if table else None, "schema": schema or (session.get("db") if table else None),
             "table": table, "statement_schema": schema or (session.get("db") if table else None),
@@ -1511,17 +1581,17 @@ def _ddl_waits(r, nodes, last):
         }
         exact = [w for w in pending.get(cid, []) if w["blocked_by"]] or pending.get(cid, [])
         if exact:
-            _ddl_exact(r, nodes, last, trx_by_conn, entry, exact)
+            _ddl_exact(r, nodes, last, trx_by_conn, entry, exact, redacted=redacted)
         elif r.mli_locks and table:
-            _ddl_granted(r, last, trx_by_conn, entry)
+            _ddl_granted(r, last, trx_by_conn, entry, redacted=redacted)
         if not entry["blockers"] and entry["precision"] != "exact":
-            _ddl_likely(r, last, trx_by_conn, entry, waiter_ids)
-        _ddl_queued(r, entry, pending, len(candidates))
+            _ddl_likely(r, last, trx_by_conn, entry, waiter_ids, redacted=redacted)
+        _ddl_queued(r, entry, pending, len(candidates), redacted=redacted)
         out.append(entry)
     return out
 
 
-def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
+def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits, redacted=None):
     entry["precision"] = "exact"
     w = next((w for w in waits if w["waiting"]["object_type"] == "TABLE"), waits[0])
     entry["blockers_total"] = w.get("blockers_total", len(w["blocked_by"]))
@@ -1544,6 +1614,7 @@ def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
             threads[lock["ps_thread_id"]] = {
                 "connection_id": None, "ps_thread_id": lock["ps_thread_id"], "user": None, "host": None,
                 "db": None, "command": None, "state": None, "time_s": None, "statement": None,
+                "statement_token": None,
                 "last_statement": None, "trx_id": None, "trx_state": None, "trx_started": None,
                 "trx_age_s": None, "rows_locked": None, "rows_modified": None,
                 "idle_in_transaction": False, "running": False, "kill_allowed": None, "xa_prepared": None,
@@ -1555,7 +1626,7 @@ def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
             seen[bcid]["locks"].append({"lock_type": lock["lock_type"], "short": lock["short"],
                                         "duration": lock["duration"], "status": lock["status"]})
             continue
-        view = _view(r, bcid, last, trx_by_conn, lock["duration"] == "TRANSACTION")
+        view = _view(r, bcid, last, trx_by_conn, lock["duration"] == "TRANSACTION", redacted=redacted)
         view.update({"reason": "holds" if b["reason"] == "granted" else "queued", "certain": w["certain"],
                      "locks": [{"lock_type": lock["lock_type"], "short": lock["short"],
                                 "duration": lock["duration"], "status": lock["status"]}],
@@ -1572,7 +1643,7 @@ def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
             root_cid = nodes[key]["connection_id"]
             if not root_cid or root_cid in seen or root_cid == entry["connection_id"]:
                 continue
-            up = _view(r, root_cid, last, trx_by_conn, nodes[key]["_in_trx"])
+            up = _view(r, root_cid, last, trx_by_conn, nodes[key]["_in_trx"], redacted=redacted)
             up.update({"reason": "chain", "certain": True, "locks": [], "started_before_ddl": None,
                        "via": view["connection_id"], "waits_for": []})
             seen[root_cid] = up
@@ -1581,7 +1652,7 @@ def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
         view["culprit"] = view["idle_in_transaction"]
 
 
-def _ddl_granted(r, last, trx_by_conn, entry):
+def _ddl_granted(r, last, trx_by_conn, entry, redacted=None):
     """METADATA_LOCK_INFO: the sessions holding any lock on the table the DDL names."""
     seen = {}
     for m in r.mli_locks:
@@ -1594,7 +1665,7 @@ def _ddl_granted(r, last, trx_by_conn, entry):
         if mcid in seen:
             seen[mcid]["locks"].append(lock)
             continue
-        view = _view(r, mcid, last, trx_by_conn)
+        view = _view(r, mcid, last, trx_by_conn, redacted=redacted)
         view.update({"reason": "holds", "certain": False, "locks": [lock], "started_before_ddl": None,
                      "via": None, "waits_for": [], "culprit": view["idle_in_transaction"]})
         seen[mcid] = view
@@ -1607,7 +1678,7 @@ def _ddl_granted(r, last, trx_by_conn, entry):
 DDL_LIKELY_MAX = 20
 
 
-def _ddl_likely(r, last, trx_by_conn, entry, waiter_ids):
+def _ddl_likely(r, last, trx_by_conn, entry, waiter_ids, redacted=None):
     """Without metadata lock data: open transactions, idle ones and older ones first."""
     entry["precision"] = "likely"
     wait = entry["wait_s"]
@@ -1616,7 +1687,7 @@ def _ddl_likely(r, last, trx_by_conn, entry, waiter_ids):
         tcid = t["connection_id"]
         if not tcid or tcid == entry["connection_id"] or tcid in waiter_ids:
             continue
-        view = _view(r, tcid, last, trx_by_conn)
+        view = _view(r, tcid, last, trx_by_conn, redacted=redacted)
         before = None if t["age_s"] is None or wait is None else t["age_s"] >= wait - 1
         view.update({"reason": "open_transaction", "certain": False, "locks": [],
                      "started_before_ddl": before, "via": None, "waits_for": [],
@@ -1628,7 +1699,7 @@ def _ddl_likely(r, last, trx_by_conn, entry, waiter_ids):
     entry["blockers_truncated"] = len(found) > DDL_LIKELY_MAX
 
 
-def _ddl_queued(r, entry, pending, ddl_count):
+def _ddl_queued(r, entry, pending, ddl_count, redacted=None):
     """Sessions waiting because the DDL waits: exact from metadata_locks, else by state and statement."""
     cid = entry["connection_id"]
     queued = []
@@ -1640,7 +1711,7 @@ def _ddl_queued(r, entry, pending, ddl_count):
             if any(b["lock"]["connection_id"] == cid for b in w["blocked_by"]):
                 session = r.sessions.get(wcid) or {}
                 queued.append({"connection_id": wcid, "user": session.get("user"),
-                               "host": session.get("host"), "statement": session.get("info"),
+                               "host": session.get("host"), "statement": _redact_sql(session.get("info"), redacted),
                                "wait_s": session.get("time_s"), "lock_type": w["waiting"]["lock_type"],
                                "short": w["waiting"]["short"], "certain": True})
     else:
@@ -1653,8 +1724,8 @@ def _ddl_queued(r, entry, pending, ddl_count):
             if not (_mentions(s["info"], entry["table"]) or (ddl_count == 1 and not entry["table"])):
                 continue
             queued.append({"connection_id": scid, "user": s.get("user"), "host": s.get("host"),
-                           "statement": s.get("info"), "wait_s": s.get("time_s"), "lock_type": None,
-                           "short": None, "certain": False})
+                           "statement": _redact_sql(s.get("info"), redacted), "wait_s": s.get("time_s"),
+                           "lock_type": None, "short": None, "certain": False})
     queued.sort(key=lambda q: (-(q["wait_s"] or 0), q["connection_id"]))
     entry["queued"] = queued
 
@@ -1745,10 +1816,129 @@ def _status_lock(line, engine):
             "mode_label": label, "explain": why, "records": []}
 
 
-def parse_latest_deadlock(status, engine="mysql"):
+#: A line that ends a session's statement in SHOW ENGINE INNODB STATUS: the
+#: server's own lines after it in a transaction, deadlock or foreign key block.
+_STATUS_STATEMENT_END = re.compile(
+    r"^(?:\*\*\* |---TRANSACTION |-{3,}$|={3,}$|Trx read view|------- TRX HAS BEEN WAITING|TABLE LOCK table|"
+    r"RECORD LOCKS |Record lock, heap no|\d+ LOCKS PRINTED FOR THIS TRX|Foreign key constraint fails|"
+    r"Error in foreign key|\.\.\. truncated\.\.\.$|TRANSACTION \d+, |mysql tables in use |"
+    r"(?:LOCK WAIT |ROLLING BACK |COMMITTING )?\d+ lock struct\(s\))")
+
+
+def status_statement_blocks(lines):
+    """``[(start, end)]``: the line ranges of the session statements in
+    SHOW ENGINE INNODB STATUS *lines*, each after a "MySQL thread id" line."""
+    blocks, i = [], 0
+    while i < len(lines):
+        if _THREAD.match(lines[i]):
+            start = i = i + 1
+            while i < len(lines) and not _THREAD.match(lines[i]) and not _STATUS_STATEMENT_END.match(lines[i]):
+                i += 1
+            if i > start:
+                blocks.append((start, i))
+            continue
+        i += 1
+    return blocks
+
+
+_STATUS_RULE = re.compile(r"^(?:-{3,}|={3,})$")
+_STATUS_TITLE = re.compile(r"^[A-Z][A-Z /]+$")
+_STATUS_RECORD = re.compile(r"^Record lock, heap no \d+")
+
+
+def _status_pieces(lines, spliced):
+    """Cut status *lines* into the pieces redaction reads one at a time: a
+    piece ends before a thread line (which is a piece of its own), a section
+    header (a title between two rules) and a record paragraph ("Record lock,
+    heap no"), and a record dump longer than STATUS_PIECE_CHARS ends before a
+    field line. *spliced* maps a statement block's first line index to (end
+    index, its projected text), which stays whole in the piece that follows
+    its thread line."""
+    pieces, current, size = [], [], 0
+    i, n = 0, len(lines)
+    while i < n:
+        if i in spliced:
+            end, unit = spliced[i]
+            current.append(unit)
+            size += len(unit) + 1
+            i = end
+            continue
+        line = lines[i]
+        if _THREAD.match(line):
+            if current:
+                pieces.append("\n".join(current))
+            pieces.append(line)
+            current, size = [], 0
+            i += 1
+            continue
+        header = (_STATUS_RULE.match(line) and i + 2 < n and _STATUS_TITLE.match(lines[i + 1])
+                  and _STATUS_RULE.match(lines[i + 2]))
+        if current and (header or _STATUS_RECORD.match(line)
+                        or (size >= STATUS_PIECE_CHARS and _FIELD.match(line))):
+            pieces.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+        i += 1
+    if current:
+        pieces.append("\n".join(current))
+    return pieces
+
+
+def redact_status_text(text, budget=None):
+    """SHOW ENGINE INNODB STATUS text (or a section of it) projected through
+    redaction: each session's statement block (the lines after a "MySQL
+    thread id" line) is redacted on its own and spliced in, then every piece
+    of the text (:func:`_status_pieces`: from one thread line, section header
+    or record paragraph to the next) gets its own pass through *budget*.
+
+    Alone, one pass over the whole text can read a statement as quoted text
+    after an odd quote earlier in the output (the server's "Purge done for
+    trx's n:o" header, storage/innobase/lock/lock0lock.cc, or another
+    session's statement) and keep a value set with a bare identifier, and a
+    statement's own line that looks like a server line (dashes, equals signs,
+    "*** ") ends its block early; a piece starts after its thread line, so the
+    rest of that statement is read from its start. Pieces keep each pass
+    short, so the budget can stop between them: a piece past the budget
+    becomes dbops.REDACT_OMITTED (consecutive ones once). Returns ``(text,
+    omitted)``, *omitted* when any piece was."""
+    if text is None:
+        return None, False
+    if budget is None:
+        budget = dbops.RedactBudget()
+    lines = text.split("\n")
+    blocks = status_statement_blocks(lines)
+    bodies = ["\n".join(lines[a:b]) for a, b in blocks]
+    budget.prime([body.strip() for body in bodies])
+    spliced = {}
+    for (a, b), body in zip(blocks, bodies):
+        core = body.strip()
+        if not core:
+            continue
+        projected, _, _ = budget.redact(core)
+        lead = body[:len(body) - len(body.lstrip())]
+        trail = body[len(body.rstrip()):]
+        spliced[a] = (b, lead + projected + trail)
+    out, omitted, last_omitted = [], False, False
+    for piece in _status_pieces(lines, spliced):
+        projected, _, piece_omitted = budget.redact(piece)
+        if piece_omitted:
+            omitted = True
+            if not last_omitted:
+                out.append(dbops.REDACT_OMITTED)
+            last_omitted = True
+            continue
+        out.append(projected)
+        last_omitted = False
+    return "\n".join(out), omitted
+
+
+def parse_latest_deadlock(status, engine="mysql", budget=None, with_raw=True):
     """Parse the LATEST DETECTED DEADLOCK section of SHOW ENGINE INNODB STATUS.
 
     Returns None when the server has not recorded a deadlock since it started.
+    Statement text goes through *budget* (dbops.RedactBudget); without
+    *with_raw*, ``raw`` is None and the section's text is not redacted.
     """
     if not status:
         return None
@@ -1761,10 +1951,27 @@ def parse_latest_deadlock(status, engine="mysql"):
     nxt = _SECTION.search("\n" + body)
     if nxt:
         body = body[:max(nxt.start() - 1, 0)]
-    raw, raw_cut = _cap(body.rstrip("\n"), RAW_DEADLOCK_CAP)
+    if budget is None:
+        budget = dbops.RedactBudget()
+    raw, raw_cut, raw_omitted = None, False, False
+    if with_raw:
+        raw_body = body.rstrip("\n")
+        # Only RAW_DEADLOCK_CAP characters are returned: redact them plus one
+        # statement (so a statement that starts before the cap is whole), cut
+        # at a line end, never the whole section (record dumps can fill it).
+        source = raw_body
+        if len(source) > RAW_DEADLOCK_CAP + STATUS_STATEMENT_MAX:
+            source = source[:RAW_DEADLOCK_CAP + STATUS_STATEMENT_MAX]
+            line_end = source.rfind("\n")
+            if line_end > RAW_DEADLOCK_CAP:
+                source = source[:line_end]
+        raw, raw_omitted = redact_status_text(source, budget)
+        raw, raw_cut = _cap(raw, RAW_DEADLOCK_CAP)
+        raw_cut = raw_cut or len(raw_body) > RAW_DEADLOCK_CAP
     when = re.match(r"\s*(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})", body)
     result = {"detected_at": when.group(1) if when else None, "transactions": [],
-              "victim": None, "victim_trx_id": None, "raw": raw, "raw_truncated": raw_cut}
+              "victim": None, "victim_trx_id": None, "raw": raw, "raw_truncated": raw_cut,
+              "raw_omitted": raw_omitted}
     current = None
     section = None
     lock = None
@@ -1784,7 +1991,7 @@ def parse_latest_deadlock(status, engine="mysql"):
                            "conflicts_with": [], "victim": False}
                 result["transactions"].append(current)
                 section = "trx"
-                i = _parse_trx_block(lines, i + 1, current)
+                i = _parse_trx_block(lines, i + 1, current, budget)
                 continue
             current = next((t for t in result["transactions"] if t["n"] == n), current)
             section = "holds" if title.group(2).startswith("HOLDS") else "waiting"
@@ -1855,7 +2062,7 @@ def _signed_int(hex_text):
     return int(hex_text, 16) - (1 << (len(hex_text) * 4 - 1))
 
 
-def _parse_trx_block(lines, i, trx):
+def _parse_trx_block(lines, i, trx, budget=None):
     """Fill *trx* from the TRANSACTION block; return the index after it."""
     statement = []
     after_thread = False
@@ -1892,11 +2099,11 @@ def _parse_trx_block(lines, i, trx):
             statement.append(line)
         i += 1
     text = "\n".join(statement).strip()
-    trx["statement"], _ = _cap(text, TEXT_CAP) if text else (None, False)
+    trx["statement"], _ = _redact_cap(text, TEXT_CAP, budget) if text else (None, False)
     return i
 
 
-def _read_deadlock(conn, r):
+def _read_deadlock(conn, r, budget=None):
     if r.caps["process_privilege"] is False:
         return None
     try:
@@ -1910,7 +2117,7 @@ def _read_deadlock(conn, r):
     r.caps["deadlock"] = True
     r.caps["process_privilege"] = True
     status = rows[0][2] if rows and len(rows[0]) > 2 else ""
-    return parse_latest_deadlock(status or "", r.engine)
+    return parse_latest_deadlock(status or "", r.engine, budget)
 
 
 # ---- blocking tree -------------------------------------------------------------
@@ -1931,7 +2138,7 @@ def _edge_wait(edge):
     return edge.get("wait_s") if edge.get("wait_s") is not None else edge.get("statement_s")
 
 
-def _build_tree(r, rows_waits, mdl_waits, last_statements):
+def _build_tree(r, rows_waits, mdl_waits, last_statements, redacted=None):
     nodes = {}
     trx_by_conn = {t["connection_id"]: t for t in r.trx if t["connection_id"]}
 
@@ -1951,7 +2158,9 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
                 "key": key, "connection_id": cid, "trx_id": (trx or {}).get("trx_id") or trx_id,
                 "user": session.get("user"), "host": session.get("host"), "db": session.get("db"),
                 "command": command, "state": session.get("state"), "time_s": session.get("time_s"),
-                "query": query, "last_statement": last_statements.get(cid) if not query else None,
+                "query": _redact_sql(query, redacted),
+                "statement_token": statement_token(query),
+                "last_statement": _redact_sql(last_statements.get(cid), redacted) if not query else None,
                 "idle_in_transaction": False,
                 "trx_scope": scope, "trx_scope_source": scope_source,
                 "trx_state": (trx or {}).get("state"), "trx_age_s": (trx or {}).get("age_s"),
@@ -1962,7 +2171,7 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
                 "kill_allowed": kill_allowed(r.kill_privilege, session.get("user")) if cid else None,
                 "xa_prepared": r.xa.get(cid) if cid else None,
                 "root": False, "cycle": False, "blocked_count": 0, "kill": None,
-                "_edges": [], "_parents": set(), "_in_trx": bool(trx or trx_id),
+                "_edges": [], "_parents": set(), "_in_trx": bool(trx or trx_id), "_has_query": bool(query),
             }
         return nodes[key]
 
@@ -2000,7 +2209,7 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
 
     for n in nodes.values():
         # Sleep with an open transaction: it waits for its client, not the server.
-        n["idle_in_transaction"] = n["_in_trx"] and n["command"] == "Sleep" and not n["query"]
+        n["idle_in_transaction"] = n["_in_trx"] and n["command"] == "Sleep" and not n["_has_query"]
 
     # Roots: blockers that wait for nobody. A cycle (deadlock detection off) has
     # no such node, so its oldest transaction stands in as the root.
@@ -2035,7 +2244,7 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
         root["blocked_count"] = len(walk(root["key"])) - 1
         cid = root["connection_id"]
         if cid:
-            running = root["command"] not in (None, "Sleep") and bool(root["query"])
+            running = root["command"] not in (None, "Sleep") and root["_has_query"]
             root["kill"] = {"query": "KILL QUERY %d" % cid if running else None,
                             "connection": "KILL %d" % cid}
     roots.sort(key=lambda n: (-n["blocked_count"], -(n["trx_age_s"] or 0)))
@@ -2091,10 +2300,26 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
     return tree, roots, nodes
 
 
-def _assemble(r, deadlock, waits_only):
+def _budget_seconds():
+    return ("%.2f" % dbops.REDACT_CPU_BUDGET_S).rstrip("0").rstrip(".")
+
+
+def _report_budget(r):
+    """The report's redaction budget, primed with the rows' statements
+    shortest first, so a few long statements (or the deadlock's raw text,
+    read after them) cannot spend what ordinary rows need."""
+    budget = dbops.RedactBudget()
+    budget.prime([s.get("info") for s in r.sessions.values()] + [t["query"] for t in r.trx]
+                 + list(getattr(r, "last_statements", {}).values()))
+    return budget
+
+
+def _assemble(r, deadlock, waits_only, redacted=None):
     last = getattr(r, "last_statements", {})
-    tree, roots, nodes = _build_tree(r, r.waits, r.mdl_waits, last)
-    ddl_waits = _ddl_waits(r, nodes, last) if r.scope != "deadlock" else []
+    if redacted is None:
+        redacted = _report_budget(r)
+    tree, roots, nodes = _build_tree(r, r.waits, r.mdl_waits, last, redacted=redacted)
+    ddl_waits = _ddl_waits(r, nodes, last, redacted=redacted) if r.scope != "deadlock" else []
     involved = set()
     for n in nodes.values():
         if n["_edges"] or n["_parents"]:
@@ -2112,19 +2337,22 @@ def _assemble(r, deadlock, waits_only):
         scope, scope_source = transaction_scope(session, t, r.trx_autocommit.get(session.get("ps_thread_id")))
         item.update({"trx_scope": scope, "trx_scope_source": scope_source})
         command = session.get("command")
+        raw_stmt = session.get("info") or t["query"]
         item.update({
+            "query": _redact_sql(t["query"], redacted),
             "user": session.get("user"), "host": session.get("host"), "db": session.get("db"),
             "command": command, "time_s": session.get("time_s"), "session_state": session.get("state"),
-            "current_statement": session.get("info") or t["query"],
-            "last_statement": last.get(t["connection_id"]) if not (session.get("info") or t["query"]) else None,
-            "idle_in_transaction": command == "Sleep" and not (session.get("info") or t["query"]),
+            "current_statement": _redact_sql(raw_stmt, redacted),
+            "statement_token": statement_token(raw_stmt),
+            "last_statement": _redact_sql(last.get(t["connection_id"]), redacted) if not raw_stmt else None,
+            "idle_in_transaction": command == "Sleep" and not raw_stmt,
             "blocking": sorted(e["to"] for e in (nodes.get(key) or {}).get("_edges", [])),
             "blocked_by": sorted((nodes.get(key) or {}).get("_parents", set())),
             "kill": None, "ps_thread_id": session.get("ps_thread_id"),
             "kill_allowed": kill_allowed(r.kill_privilege, session.get("user")) if t["connection_id"] else None,
         })
         if t["connection_id"]:
-            running = command not in (None, "Sleep") and bool(item["current_statement"])
+            running = command not in (None, "Sleep") and bool(raw_stmt)
             item["kill"] = {"query": "KILL QUERY %d" % t["connection_id"] if running else None,
                             "connection": "KILL %d" % t["connection_id"]}
         transactions.append(item)
@@ -2146,26 +2374,32 @@ def _assemble(r, deadlock, waits_only):
         session = r.sessions.get(w["requesting"]["connection_id"]) or {}
         waits.append({"requesting": w["requesting"], "blocking": w["blocking"],
                       "wait_s": trx.get("wait_s"), "wait_started": trx.get("wait_started"),
-                      "statement": session.get("info"), "statement_s": session.get("time_s")})
+                      "statement": _redact_sql(session.get("info"), redacted),
+                      "statement_s": session.get("time_s")})
     waits.sort(key=lambda w: -(w["wait_s"] if w["wait_s"] is not None else w["statement_s"] or 0))
     mdl_waits = []
     for w in r.mdl_waits:
         p = w["waiting"]
         session = r.sessions.get(p["connection_id"]) or {}
         mdl_waits.append({
-            "waiting": p, "statement": session.get("info"), "state": session.get("state"),
+            "waiting": p, "statement": _redact_sql(session.get("info"), redacted), "state": session.get("state"),
             "statement_s": session.get("time_s"), "certain": w["certain"],
             "blocker_groups": w.get("blocker_groups", []),
             "blockers_total": w.get("blockers_total", len(w["blocked_by"])),
             "blockers_omitted": w.get("blockers_omitted", 0), "truncated": w.get("truncated", False),
             "blocked_by": [{"reason": b["reason"], "lock": b["lock"],
-                            "statement": (r.sessions.get(b["lock"]["connection_id"]) or {}).get("info")}
+                            "statement": _redact_sql(
+                                (r.sessions.get(b["lock"]["connection_id"]) or {}).get("info"), redacted)}
                            for b in w["blocked_by"]],
         })
     mdl = sorted(r.mdl_locks, key=lambda m: (m["status"] != "PENDING", m["object_type"] or "",
                                               m["schema"] or "", m["name"] or ""))
+    omitted = _mark_omitted(tree, ddl_waits, transactions, waits, mdl_waits,
+                            (deadlock or {}).get("transactions") or [])
 
     notes = list(r.notes)
+    if omitted:
+        notes.append(dbops.redact_omitted_note(omitted))
     if r.caps["data_locks_global_latch"] and r.ps_on and r.scope != "deadlock":
         notes.insert(0, "Reading performance_schema.data_locks and data_lock_waits on MySQL %s "
                         "holds InnoDB's global lock-system latch while each batch is copied, which "
@@ -2750,8 +2984,14 @@ def read_target(conn, engine, ps_on, connection_id, server_identity=False):
     return session, own
 
 
-def _kill_problem(target, own, cid, mode, expect):
-    """(status, message) when myflames must not send the KILL, else None."""
+def _kill_problem(target, own, cid, mode, expect, own_ids=frozenset()):
+    """(status, message) when myflames must not send the KILL, else None.
+
+    *own* is CONNECTION_ID() of the connection that read the target; *own_ids*
+    are the sessions myflames holds open on this endpoint (own_sessions.ids).
+    Both are connection ids the server gave; the statement text never decides
+    (any client can start its SQL with a /*myflames: comment).
+    """
     if target is None:
         return "gone", ("Connection %d is no longer connected, so there is nothing to end. Refresh the "
                         "lock report." % cid)
@@ -2759,9 +2999,9 @@ def _kill_problem(target, own, cid, mode, expect):
         return "refused", GROUP_REPLICATION_KILL_REASON
     if own is not None and own == cid:
         return "refused", "Connection %d is the session myflames is using; it never ends itself." % cid
-    if (target.get("info") or "").lstrip().startswith("/*myflames:"):
-        return "refused", ("Connection %d is running a myflames statement. Stop it from the myflames "
-                           "workspace or command that started it." % cid)
+    if cid in own_ids:
+        return "refused", ("Connection %d is a session myflames opened (a Query editor tab or a Run "
+                           "analysis). Stop it from the place that started it." % cid)
     user, command = target.get("user"), target.get("command") or ""
     if not user or user in _SERVER_THREAD_USERS or command == "Daemon" or command.startswith("Binlog Dump"):
         return "refused", ("Connection %d is a server thread (%s), not a client session; myflames does "
@@ -2832,7 +3072,51 @@ def _kill_error(engine, exc, cid, ver=None):
     raise ValueError("Could not end connection %d: %s" % (cid, _reason(exc)))
 
 
-def _after_view(session, target=None):
+# Prefix length hashed by statement_token(): under P_S's 1,024-byte cap so
+# P_S threads and SHOW FULL PROCESSLIST hash identical bytes even past multi-byte boundaries.
+STATEMENT_TOKEN_BYTES = 1000
+_STATEMENT_TOKEN_KEY = secrets.token_bytes(32)
+
+
+def statement_token(text):
+    """Keyed token (HMAC-SHA256, first 16 bytes in hex) of the first 1,000 raw UTF-8 bytes.
+
+    Built from the raw server text before any redaction or cut, so two reads
+    of one statement match even when one source cut it at 1,024 bytes and
+    the other did not. The key lives only in this process: a token proves
+    equality within one backend run and cannot be tested offline.
+    """
+    if not isinstance(text, str) or not text:
+        return None
+    # surrogatepass: text decoded from JSON may hold a lone surrogate.
+    raw = text.encode("utf-8", "surrogatepass")[:STATEMENT_TOKEN_BYTES]
+    return hmac.new(_STATEMENT_TOKEN_KEY, raw, hashlib.sha256).digest()[:16].hex()
+
+
+def _same_statement(target, after):
+    """Compare statement tokens built from raw text, never redacted copies."""
+    if not target or not after:
+        return False
+    before_tok = target["statement_token"] if "statement_token" in target else statement_token(target.get("info"))
+    after_tok = after["statement_token"] if "statement_token" in after else statement_token(after.get("statement"))
+    return bool(before_tok and after_tok) and hmac.compare_digest(before_tok, after_tok)
+
+
+def _redact_target(target):
+    if target is None:
+        return None
+    raw_info = target.get("info")
+    tok = target["statement_token"] if "statement_token" in target else statement_token(raw_info)
+    return dict(target, info=_redact_sql(raw_info), statement_token=tok)
+
+
+def _redact_after(after):
+    if after is None or "statement" not in after:
+        return after
+    return dict(after, statement=_redact_sql(after.get("statement")))
+
+
+def _after_view(session, target=None, redact=True):
     """Describe only observed transaction state; a batch may lack a trx read."""
     trx = (session or {}).get("trx") or {}
     checked = bool((session or {}).get("trx_checked"))
@@ -2852,8 +3136,11 @@ def _after_view(session, target=None):
               "trx_started": trx.get("started"), "rows_locked": trx.get("rows_locked"),
               "same_trx": same, "trx_survived": None}
     if session is not None:
+        raw_info = session.get("info")
+        tok = session["statement_token"] if "statement_token" in session else statement_token(raw_info)
+        statement = _redact_sql(raw_info) if redact else raw_info
         fields.update({"command": session.get("command"), "state": session.get("state"),
-                       "statement": session.get("info"), "trx_state": trx.get("state"),
+                       "statement": statement, "statement_token": tok, "trx_state": trx.get("state"),
                        "rows_modified": trx.get("rows_modified")})
     return fields
 
@@ -2903,7 +3190,7 @@ def _kill_message(mode, cid, target, after):
                 "transaction; otherwise it was rolled back and its locks were released." % cid)
     if mode == "query":
         if after.get("present") and _running(_after_session(after)) and \
-                after.get("statement") == (target or {}).get("info"):
+                _same_statement(target, after):
             return ("Sent KILL QUERY %d. The statement is still stopping (it rolls back its own changes "
                     "first). If it ran inside a transaction, that transaction stays open with its locks."
                     % cid)
@@ -3062,7 +3349,7 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
     and version, all text). ``confirmed`` must be literally True. Policy and
     identity gates also apply to direct callers. The session is re-read; myflames refuses when it
     is gone, is now a different session (an id reused, or COM_CHANGE_USER),
-    its transaction changed, it is this session or a myflames statement, it
+    its transaction changed, it is this session or one myflames opened (by id), it
     is a server thread, it holds a prepared XA transaction (MySQL: ending the
     session releases nothing), or KILL QUERY would
     not help (an idle session). A "Killed" command alone does not refuse KILL
@@ -3150,7 +3437,7 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
         # Bind the target row, transaction and optional XA reads to one
         # node. A routing change or an unreadable prefix invalidates the
         # entire recheck, even when an optional reader catches that error.
-        target, own = dbops.target_evidence(read_target)(conn, engine, ps_on, connection_id, server_identity=True)
+        raw_target, own = dbops.target_evidence(read_target)(conn, engine, ps_on, connection_id, server_identity=True)
     except ConnectorError as exc:
         password = getattr(conn, "password", None) or getattr(audit, "password", None)
         reason = dbops.redact(dbops.target_error_text(exc), password)
@@ -3158,16 +3445,17 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
             return refuse(reason, "identity_unavailable", error=reason)
         return refuse("The identity check could not run: %s. Nothing was sent. Refresh and review again."
                       % reason.rstrip("."), "identity_unavailable", error=reason)
-    result["target"] = target
+    result["target"] = _redact_target(raw_target)
     # Each run opens a new client connection. Keep the server check in the
     # existing target SELECT so routing changes cannot reuse another server's
     # matching process id, even though batch metadata is read only once.
-    if target is not None and not target.get("server_identity"):
+    if raw_target is not None and not raw_target.get("server_identity"):
         return refuse("The identity check could not run: the target row has no complete server identity. "
                       "Nothing was sent. Refresh and review again.", "identity_unavailable")
-    if target is not None and not same_reviewed_value(target.get("server_identity"), identity):
+    if raw_target is not None and not same_reviewed_value(raw_target.get("server_identity"), identity):
         return refuse("The server identity is missing or changed after confirmation; nothing was sent.")
-    problem = _kill_problem(target, own, connection_id, mode, expect)
+    from .own_sessions import ids as own_session_ids
+    problem = _kill_problem(raw_target, own, connection_id, mode, expect, own_session_ids(conn))
     if problem:
         result["status"], result["message"] = problem
         if audit is not None:
@@ -3175,9 +3463,9 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
                                                message=problem[1], target=confirmed_target)
         return result
     verified = ["connection", "server identity", "user", "host", "not this session"]
-    if expect["ps_thread_id"] is not None and target.get("ps_thread_id") is not None:
+    if expect["ps_thread_id"] is not None and raw_target.get("ps_thread_id") is not None:
         verified.append("server thread")
-    if expect["trx_started"] is not None and target.get("trx_checked"):
+    if expect["trx_started"] is not None and raw_target.get("trx_checked"):
         verified.append("transaction")
     result["verified"] = verified
     result["statement"] = statement
@@ -3232,17 +3520,20 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
     result["sent"] = [statement]
     if _defer_after:
         # The batch owner completes the pending audit after its shared snapshot.
-        result["message"] = _kill_message(mode, connection_id, target, None)
+        result["message"] = _kill_message(mode, connection_id, raw_target, None)
         return result
+    raw_after = None
     try:
         if settle_s:
             time.sleep(settle_s)
         try:
             after, _ = read_target(conn, engine, ps_on, connection_id)
-            result["after"] = _after_view(after, target)
+            raw_after = _after_view(after, raw_target, redact=False)
             if after is None:
-                _check_trx_survived(conn, target, result["after"])
+                _check_trx_survived(conn, raw_target, raw_after)
+            result["after"] = _redact_after(raw_after)
         except (ConnectorError, ValueError):
+            raw_after = None
             result["after"] = None
     except KeyboardInterrupt:
         # The KILL was sent and accepted; only the check afterwards was cut short.
@@ -3250,7 +3541,7 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
             audit.complete("ok", outcome="killed", message="Sent %s; interrupted before checking the session again."
                            % statement)
         raise
-    result["message"] = _kill_message(mode, connection_id, target, result["after"])
+    result["message"] = _kill_message(mode, connection_id, raw_target, raw_after)
     if audit is not None:
         audit.complete("ok", outcome="killed", message=result["message"], after=result["after"])
     return result

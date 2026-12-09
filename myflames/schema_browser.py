@@ -6,8 +6,9 @@ the command palette's object search across schemas (``object-search-1.0``).
 The schema list itself comes from :func:`myflames.perf_common.schema_catalog`
 (``/api/live/schemas``, shared with the Server views' schema picker). This
 module adds the levels below it, each one small read of
-``information_schema`` tagged ``/*myflames:editor*/`` so Top statements leaves
-it out. It only reads; names are passed as hex literals
+``information_schema`` tagged ``/*myflames:editor*/``; Top statements leaves
+it out because it reads information_schema (digest shape), not because of
+the tag. It only reads; names are passed as hex literals
 (:func:`perf_common.literal`), never spliced into the SQL.
 
 Engine notes (mysql-server 9.7 "M/", mariadb-server 13.0 "Ma/"):

@@ -70,18 +70,29 @@ import re
 
 from .server_info import product_name, server_label
 from .connector import ConnectorError
+from .dbops import (CREDENTIAL_MESSAGE_OMITTED, REDACT_CPU_BUDGET_S, REDACT_OMITTED, RedactBudget,
+                    _SECRET_VARIABLES, _credential_message, redact, redact_omitted_note)
 from .discover import _processlist_source
 from .health import CONNECTIONS_USED_PCT, _grade
 from .perf_common import _count_text, _duration_text, _number, _round
 from .locks import (transaction_scope, is_mdl_wait_state, is_group_replication_command,
-                    GROUP_REPLICATION_KILL_REASON, _identity_projection, _identity_row)
+                    GROUP_REPLICATION_KILL_REASON, _identity_projection, _identity_row,
+                    statement_token)
 from .perf_common import Reader, Server, base_report, denied, reason, show_variables
 
+
+
+def _budget():
+    """The redaction budget of one report (dbops.RedactBudget); this module's
+    names are read here so a test can replace them."""
+    return RedactBudget(REDACT_CPU_BUDGET_S, redact)
+
+
 SCHEMA_VERSION = "sessions-1.0"
-#: Sessions statements carry the myflames prefix so ``top`` excludes them.
+#: Sessions statements carry the myflames prefix. It names them for a reader
+#: of the server's lists; it never decides what is myflames' own (any client
+#: can write the same comment): see own_sessions and _assess.
 SESSIONS_TAG = "/*myflames:sessions*/ "
-#: Statements tagged by any myflames tool (capture, discovery, server views).
-MYFLAMES_TAG = "/*myflames:"
 #: Long-running statement and open-transaction ages, in seconds (watch, problem).
 LONG_RUNNING_S = (10, 60)
 TRX_AGE_S = (10, 60)
@@ -371,6 +382,53 @@ def check_history_id(connection_id):
     return connection_id
 
 
+#: ER_WRONG_VALUE_FOR_VAR and ER_PARSE_ERROR: their message echoes the rejected
+#: value or the statement near the error, in the lc_messages language.
+_ECHO_ERRNOS = (1231, 1064)
+_NAME_FOLD = re.compile(r"[`\s]+")
+
+
+def _names_secret_variable(text):
+    """True when *text* names a variable of the secret inventory (any case,
+    backquoted parts, dashes for underscores)."""
+    folded = _NAME_FOLD.sub("", text.lower()).replace("-", "_")
+    return any(name in folded for name in _SECRET_VARIABLES)
+
+
+def _echo_outside_sql(message, raw_sql):
+    """For error 1064: the echo in *message* (ER_PARSE_ERROR "%s near
+    '%-.80s' at line %d" in every language, mysql-server share/
+    messages_to_clients.txt:1561-1565; MariaDB "%-.80sT" ends a cut echo
+    with "...", sql/share/errmsg-utf8.txt:1707-1710), taken between the first
+    and the last apostrophe, is not part of *raw_sql*: the statement that
+    failed is another one (PREPARE s FROM @sql), whose text redaction never
+    saw."""
+    first, last = message.find("'"), message.rfind("'")
+    if first < 0 or last <= first:
+        return True
+    echo = message[first + 1:last]
+    if echo.endswith("..."):
+        echo = echo[:-3]
+    return echo not in raw_sql
+
+
+def _may_echo_credential(errno, message, raw_sql):
+    """For errors 1231 and 1064: the message names an inventory variable, or
+    the statement text is missing or cut (Performance Schema ends a cut
+    SQL_TEXT with "...", storage/perfschema/table_helper.cc:567-575; this
+    read keeps TEXT_CAP characters), or a 1064 echo is not part of the
+    statement text, so redaction of the SQL cannot say whether the statement
+    carried a credential."""
+    from .locks import TEXT_CAP
+    if errno not in _ECHO_ERRNOS:
+        return False
+    if not raw_sql or raw_sql.endswith("...") or len(raw_sql) >= TEXT_CAP:
+        return True
+    if errno == 1064 and _echo_outside_sql(message, raw_sql):
+        return True
+    return _names_secret_variable(message)
+
+
 def sessions_history(conn, connection_id):
     """At most ten completed statement events for one live client thread.
 
@@ -414,13 +472,32 @@ def sessions_history(conn, connection_id):
         if denied(exc) or _needs_process(exc):
             return unavailable("This account cannot read Performance Schema statement history or its setup.")
         raise
-    for row in rows[:HISTORY_LIMIT]:
-        row = list(row) + [None] * (8 - len(row))
+    rows = [list(row) + [None] * (8 - len(row)) for row in rows[:HISTORY_LIMIT]]
+    budget = _budget()
+    budget.prime([t for row in rows for t in ((row[1] or "")[:TEXT_CAP], row[7])])
+    for row in rows:
         timer = _number(row[2])
-        result["statements"].append({"event_id": row[0], "sql": row[1][:TEXT_CAP] if row[1] else None,
+        raw_sql = row[1][:TEXT_CAP] if row[1] else None
+        sql_text, sql_changed, _ = budget.redact(raw_sql)
+        errors = _int(row[5])
+        errno = _int(row[6])
+        raw_msg = row[7]
+        has_error = bool((errors and errors > 0) or (errno and errno > 0))
+        if raw_msg:
+            if has_error and (sql_changed or _may_echo_credential(errno, raw_msg, row[1])):
+                # Follow AuditTrail.complete: localized ER_WRONG_VALUE_FOR_VAR
+                # and 1064 syntax echoes can carry the rejected credential in
+                # any lc_messages language, so keep only the error number.
+                message = _credential_message(raw_msg, errno)
+            else:
+                message, _, _ = budget.redact(raw_msg)
+        else:
+            message = raw_msg
+        result["statements"].append({"event_id": row[0], "sql": sql_text,
                                      "duration_ms": timer / 1000000000.0 if timer is not None else None,
                                      "rows_examined": _int(row[3]), "rows_sent": _int(row[4]),
-                                     "errors": _int(row[5]), "errno": _int(row[6]), "message": row[7]})
+                                     "errors": errors, "errno": errno,
+                                     "message": message})
     result["available"] = True
     if not rows:
         result["reason"] = "No completed statements are retained for this session."
@@ -434,21 +511,24 @@ def _session(row, engine, source, trx):
         row = list(row) + [None] * (9 - len(row))
     user, host, command, state = row[1], row[2], row[4] or "", row[6] or None
     seconds = _number(row[5])
-    info = row[7]
+    raw_info = row[7]
     length = _int(row[8])
     client_host, client_port = split_host(host)
     kind = thread_kind(user, command, state)
-    truncated = bool(info and length is not None and length > len(info.encode("utf-8"))) or bool(
-        info and source == "performance_schema.processlist" and len(info.encode("utf-8")) >= PS_INFO_BYTES)
+    # Keep raw_info here so transaction_scope and own_connection run on raw
+    # text; _project_sessions redacts only the rows the report returns.
+    truncated = bool(raw_info and length is not None and length > len(raw_info.encode("utf-8"))) or bool(
+        raw_info and source == "performance_schema.processlist" and len(raw_info.encode("utf-8")) >= PS_INFO_BYTES)
     session = {
         "id": _int(row[0]), "user": user, "host": host, "client_host": client_host,
         "client_port": client_port, "db": row[3], "command": command,
         "time_s": _round(float(seconds), 3) if seconds is not None else None, "state": state,
-        "info": info, "info_short": _short(info) if info else None, "info_truncated": truncated,
+        "info": raw_info, "info_short": None, "info_truncated": truncated,
+        "statement_token": statement_token(raw_info),
         "thread_kind": kind, "trx": None, "lock_wait": None, "last_statement": None, "progress": None,
         "memory_used": None, "rows_examined": None, "ddl": None,
         "kill_blocked_reason": GROUP_REPLICATION_KILL_REASON if is_group_replication_command(command) else None,
-        "explainable": command == "Query" and bool(info) and kind == "client",
+        "explainable": command == "Query" and bool(raw_info) and kind == "client",
     }
     if engine == "mariadb":
         max_stage = _int(row[10])
@@ -466,13 +546,18 @@ def _session(row, engine, source, trx):
     return session
 
 
-def _assess(session):
-    """Flags, status and why for one session (see RULES)."""
+def _assess(session, own_ids=frozenset()):
+    """Flags, status and why for one session (see RULES).
+
+    ``own_connection`` comes only from *own_ids*, the connection ids myflames
+    read with CONNECTION_ID() on its own open sessions (own_sessions.ids),
+    never from the statement text.
+    """
     flags, statuses, why = [], [], []
     trx = session["trx"]
     seconds = session["time_s"]
     system = session["thread_kind"] != "client"
-    own = bool(session["info"] and MYFLAMES_TAG in session["info"])
+    own = session["id"] in own_ids
     if system:
         flags.append("system_thread")
     if own:
@@ -547,6 +632,36 @@ def _assess(session):
         session["lock_status"] = None
         session["lock_detail"] = None
     return session
+
+
+def _project_sessions(listed):
+    """Project info, info_short and last_statement through budgeted redaction
+    for the rows a report returns, shortest text first; a row whose text the
+    budget omitted carries info_omitted (last_statement_omitted)."""
+    budget = _budget()
+    budget.prime([t for s in listed for t in (s["info"], s["last_statement"])])
+    for s in listed:
+        raw_info = s["info"]
+        s["info_omitted"] = False
+        if raw_info:
+            info, info_changed, info_omitted = budget.redact(raw_info)
+            s["info"] = info
+            s["info_short"] = _short(info) if info else None
+            s["info_redacted"] = info_changed
+            s["info_omitted"] = info_omitted
+        else:
+            s["info_short"] = None
+            s["info_redacted"] = False
+        raw_last = s["last_statement"]
+        s["last_statement_omitted"] = False
+        if raw_last:
+            last, last_changed, last_omitted = budget.redact(raw_last)
+            s["last_statement"] = last
+            s["last_statement_redacted"] = last_changed
+            s["last_statement_omitted"] = last_omitted
+        else:
+            s["last_statement_redacted"] = False
+    return listed
 
 
 def _matches(session, filters):
@@ -675,19 +790,26 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
             except ConnectorError:
                 pass
         try:
-            raw_rows = reader.rows("SHOW FULL PROCESSLIST")
+            # SHOW has no WHERE: read this connection's id in the same client
+            # invocation and drop that row, the way the other sources filter
+            # ID <> CONNECTION_ID(). The id row is the only one-cell row.
+            raw_rows = reader.rows("SELECT CONNECTION_ID(); " + SESSIONS_TAG + "SHOW FULL PROCESSLIST")
         except ConnectorError as exc:
             if denied(exc):
                 raise ValueError("This user cannot run SHOW FULL PROCESSLIST: %s" % reason(exc))
             raise ValueError("Could not read SHOW FULL PROCESSLIST: %s" % reason(exc))
+        reading_id = None
+        if raw_rows and len(raw_rows[0]) == 1:
+            reading_id = _int(raw_rows[0][0])
+            raw_rows = raw_rows[1:]
         rows = []
         for r in raw_rows:
             if not r:
                 continue
             info_val = r[7] if len(r) > 7 else None
-            if info_val and SESSIONS_TAG.strip() in info_val:
-                continue
             id_val = _int(r[0])
+            if reading_id is not None and id_val == reading_id:
+                continue
             user_val = r[1] if len(r) > 1 else None
             host_val = r[2] if len(r) > 2 else None
             db_val = r[3] if len(r) > 3 else None
@@ -721,7 +843,9 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
     by_conn, every, process, trx_checked = _read_transactions(reader, notes)
     history = _history_list(reader, server, status, notes, process)
 
-    sessions = [_assess(_session(row, server.engine, source, by_conn.get(_int(row[0]))))
+    from .own_sessions import ids as own_session_ids
+    own_ids = own_session_ids(conn)
+    sessions = [_assess(_session(row, server.engine, source, by_conn.get(_int(row[0]))), own_ids)
                 for row in rows if row]
     by_id = {s["id"]: s for s in sessions}
     from .ddl_progress import read_progress, session_native_rows
@@ -797,7 +921,8 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
     matched.sort(key=lambda s: (-SEVERITY.get(s["status"], 0), -(s["time_s"] or 0), s["id"] or 0))
     if locked_only:
         matched.sort(key=lambda s: (not s["root_blocker"], -s["blocks_total"]))
-    listed = matched[:limit]
+    listed = _project_sessions(matched[:limit])
+    omitted_rows = sum(1 for s in listed if s["info_omitted"] or s["last_statement_omitted"])
 
     def ids(flag, seconds):
         chosen = [s for s in matched if flag in s["flags"] and "own_connection" not in s["flags"]]
@@ -819,6 +944,8 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
     if truncated_read:
         notes.append("More than %s sessions; only the %s with the longest time were read, so the summary is "
                      "partial." % ("{:,}".format(READ_CAP), "{:,}".format(READ_CAP)))
+    if omitted_rows:
+        notes.append(redact_omitted_note(omitted_rows))
     if any(s["info_truncated"] for s in sessions):
         if source == "performance_schema.processlist":
             notes.append("Some statements are cut off: performance_schema.processlist keeps only the first %d "

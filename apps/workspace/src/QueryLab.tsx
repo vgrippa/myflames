@@ -47,7 +47,9 @@ import { durationText } from "./duration";
 import { delimiterAt, describeTarget, insertDefaults, runTarget, selectColumnReferences, sqlRun, type RunTarget } from "./sqlSelection";
 import {
   digestName,
-  digestQuery,
+  planDigestOpen,
+  isRedactedSql,
+  REDACTED_SQL_NOTICE,
   fillNotice,
   shortDigest,
   skeleton,
@@ -1002,7 +1004,7 @@ export const QueryLab = forwardRef<
     },
     openSql: (sql: string, options?: SqlOpenOptions) =>
       options?.append && !options.indexOrigin && (!options.from || options.from === connectionKey(tabConnection))
-        ? appendStatement(sql) : openStatement(sql, options?.indexOrigin, options?.from),
+        ? appendStatement(sql) : openStatement(sql, options?.indexOrigin, options?.from, options?.notice),
     openShowCreate: (kind: "procedure" | "function" | "trigger" | "event", schema: string, name: string) =>
       openStatement(showCreateSql(kind, schema, name)),
     closeTab: (id: string) => {
@@ -1109,9 +1111,10 @@ export const QueryLab = forwardRef<
       return;
     }
     // A statement capture refuses (not a SELECT) opens as recorded: there is
-    // nothing to fill in for a run that cannot happen.
-    const refused = action === "explain" ? "" : row.capture_problem || "";
-    const q = digestQuery(row);
+    // nothing to fill in for a run that cannot happen. SQL that holds
+    // [redacted] loads with the notice and never runs, Explain included.
+    const plan = planDigestOpen(row, action);
+    const { q, refused } = plan;
     const source = normalizeSource({
       kind: "digest",
       digest: row.digest,
@@ -1120,7 +1123,7 @@ export const QueryLab = forwardRef<
     const next: Tab = {
       id: crypto.randomUUID(),
       name: digestName(rank, row),
-      sql: refused ? q.text.trim() : q.sql,
+      sql: plan.sql,
       parameters: refused ? "{}" : skeleton(q.names),
       ...opened.binding,
     };
@@ -1130,12 +1133,12 @@ export const QueryLab = forwardRef<
       // a run deferred until its parameters are filled in, and after restore.
       next.target = { key: connectionKey(opened.connection), label: connectionLabel(opened.connection) };
     }
-    if (q.names.length && !refused) {
+    if (plan.mode !== "load_redacted" && q.names.length && !refused) {
       next.fill = q.names;
       next.fill_note = fillNotice(q);
       if (q.lists.length) next.fill_lists = q.lists;
     }
-    if (measureBefore) {
+    if (measureBefore && plan.mode !== "load_redacted") {
       patchRuntime(next.id, { measureBefore, measureSql: next.sql });
       next.target = { ...measureBefore.target };
     }
@@ -1143,6 +1146,14 @@ export const QueryLab = forwardRef<
     setTabId(next.id);
     setError("");
     setStatus("");
+    if (plan.mode === "load_redacted") {
+      setStatus(`Loaded the statement into a new tab${action === "open" ? "" : "; nothing ran"}. ${REDACTED_SQL_NOTICE} It is never run as is.`);
+      window.setTimeout(() => {
+        editor.current?.focus();
+        editor.current?.revealInPage();
+      });
+      return;
+    }
     if (refused) {
       setStatus(`Loaded the statement into a new tab. Run analysis cannot run it: ${refused}. Explain can ask the server for its plan.`);
       window.setTimeout(() => editor.current?.focus());
@@ -2485,7 +2496,7 @@ export const QueryLab = forwardRef<
     if (narrow) setSheet("");
   }
   /** Open *statement* in a new tab, selected, without running it. */
-  function openStatement(statement: string, indexOrigin?: SuggestedIndexOrigin, from?: string) {
+  function openStatement(statement: string, indexOrigin?: SuggestedIndexOrigin, from?: string, notice?: string) {
     const opened = openingTarget(indexOrigin?.target.key || from);
     if (!opened) {
       setError("The connection changed. Refresh the statements before opening the suggested index.");
@@ -2508,6 +2519,8 @@ export const QueryLab = forwardRef<
       },
     ]);
     setTabId(id);
+    // Text that holds [redacted] is not what the server ran: say so, run nothing.
+    if (notice || isRedactedSql(body)) setStatus(`Opened in a new tab. ${notice || REDACTED_SQL_NOTICE} Review it before running.`);
     window.requestAnimationFrame(() => {
       editor.current?.setSelection(0, normalizeEol(body).length, { focus: true });
     });

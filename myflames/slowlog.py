@@ -60,6 +60,17 @@ import math
 import os
 import re
 
+from .dbops import REDACT_CPU_BUDGET_S, REDACT_OMITTED, RedactBudget, redact, redact_omitted_note
+from .discover import _restore_digest_placeholders
+
+
+
+def _budget():
+    """The redaction budget of one report (dbops.RedactBudget); this module's
+    names are read here so a test can replace them."""
+    return RedactBudget(REDACT_CPU_BUDGET_S, redact)
+
+
 SCHEMA_VERSION = "slow-log-1.0"
 #: The largest file read (bytes).
 MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024
@@ -90,9 +101,6 @@ ORDERS = collections.OrderedDict([
     ("total", "total_ms"), ("count", "count"), ("avg", "avg_ms"), ("max", "max_ms"), ("p95", "p95_ms"),
     ("lock", "lock_time_ms"), ("examined", "rows_examined"), ("sent", "rows_sent"),
 ])
-#: Statements myflames sends carry this tag; they are left out and counted.
-OWN_TAG = "/*myflames:"
-
 # Performance Schema's histogram (storage/perfschema/pfs_histogram.cc):
 # bucket 0 below 10 microseconds, then bounds growing by 10^(1/50), 450
 # buckets, the last one open-ended.
@@ -628,7 +636,6 @@ class ParseStats(object):
         self.long_lines = 0
         self.truncated = 0
         self.admin = 0
-        self.own = 0
         self.no_time = 0
         self.inferred = 0
         self.local_offset = None
@@ -648,7 +655,9 @@ class ParseStats(object):
         return {"bytes": self.bytes, "lines": self.lines, "entries": self.entries,
                 "malformed": self.malformed, "problems": list(self.problems),
                 "long_lines": self.long_lines, "truncated_statements": self.truncated,
-                "admin_commands": self.admin, "excluded_own": self.own, "no_time": self.no_time,
+                # Always 0: statement text (a /*myflames: comment included)
+                # never leaves a statement out. Kept for the slow-log-1.0 schema.
+                "admin_commands": self.admin, "excluded_own": 0, "no_time": self.no_time,
                 "inferred_times": self.inferred}
 
 
@@ -1017,12 +1026,11 @@ class Aggregator(object):
     """Sums entries by (database, fingerprint) within an optional range and
     user and database filters."""
 
-    def __init__(self, range_from=None, range_to=None, user=None, database=None, keep_own=False):
+    def __init__(self, range_from=None, range_to=None, user=None, database=None):
         self.range_from = range_from
         self.range_to = range_to
         self.user = user
         self.database = database
-        self.keep_own = keep_own
         self.groups = collections.OrderedDict()
         self.overflow = {"statements": 0, "executions": 0, "total_us": 0}
         self.overflow_keys = set()
@@ -1031,7 +1039,6 @@ class Aggregator(object):
         self.matched = 0
         self.out_of_range = 0
         self.untimed_skipped = 0
-        self.own = 0
         self.users = collections.Counter()
         self.databases = collections.Counter()
         self.span_first = None
@@ -1039,9 +1046,6 @@ class Aggregator(object):
         self.fingerprint = Fingerprints()
 
     def add(self, entry):
-        if not self.keep_own and OWN_TAG in entry.text:
-            self.own += 1
-            return
         if self.range_from or self.range_to:
             if entry.time is None:
                 self.untimed_skipped += 1
@@ -1240,18 +1244,50 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
     items.sort(key=lambda s: (-_sort_value(s, key), -s["total_ms"], s["digest_text"]))
     shown = items[:limit]
     rest = items[limit:]
+    budget = _budget()
+    budget.prime([t for item in shown for t in (item["digest_text"], item["sample_text"])])
+    omitted_rows = 0
     for item in shown:
-        text = item["sample_text"] or item["digest_text"]
+        raw_digest = item["digest_text"]
+        raw_sample = item["sample_text"]
+        redacted_sample, sample_changed, sample_omitted = budget.redact(raw_sample)
+        redacted_digest, digest_changed, digest_omitted = budget.redact(raw_digest)
+        omitted_rows += 1 if digest_omitted or sample_omitted else 0
+        if digest_changed and not digest_omitted:
+            redacted_digest = _restore_digest_placeholders(raw_digest, redacted_digest)
+            digest_changed = redacted_digest != raw_digest
         if item["admin"]:
             item["capture_problem"] = "Administrator commands are not statements a plan can be read for."
             item["analysis_sql"] = None
             item["analysis_warning"] = ""
+        elif digest_omitted or (sample_omitted and raw_sample is not None):
+            item["capture_problem"] = "Statement text was omitted after the redaction time limit."
+            item["analysis_sql"] = None
+            item["analysis_warning"] = ""
         else:
-            projection = prepare(text if not item["sample_truncated"] else item["digest_text"],
-                                 engine=engine, server_version=server_version)
+            # Check raw text; when the sample was redacted, prepare() uses the
+            # normalized raw fingerprint so secrets or '[redacted]' never enter
+            # analysis_sql.
+            source_sql = (
+                raw_sample if raw_sample and not item["sample_truncated"] and not sample_changed
+                else raw_digest
+            )
+            projection = prepare(source_sql, engine=engine, server_version=server_version)
             item["capture_problem"] = projection["problem"] or None
-            item["analysis_sql"] = projection["sql"] if projection["converted"] else None
+            analysis_sql = projection["sql"] if projection["converted"] else None
+            if analysis_sql is not None and (digest_changed or sample_changed):
+                analysis_sql, _, analysis_omitted = budget.redact(analysis_sql)
+                if analysis_omitted:
+                    analysis_sql = None
+                    item["capture_problem"] = "Statement text was omitted after the redaction time limit."
+            item["analysis_sql"] = analysis_sql
             item["analysis_warning"] = projection["warning"]
+        item["digest_text"] = redacted_digest
+        if digest_changed:
+            item["fingerprint_id"] = fingerprint_id(redacted_digest)
+        item["sample_text"] = redacted_sample
+        if item["sample"] is not None:
+            item["sample"]["text"] = redacted_sample
         item["source"] = source.get("kind_name")
     total_us = sum(g.total for g in aggregator.groups.values()) + aggregator.overflow["total_us"]
     executions = aggregator.matched
@@ -1267,6 +1303,8 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
     if clock is None:
         clock = clock_summary(set(stats.zones), sum(stats.zones.values()), stats.local_offset)
     notes = list(extra_notes)
+    if omitted_rows:
+        notes.append(redact_omitted_note(omitted_rows))
     if stats.inferred:
         notes.append("%s %s before the log's first # Time line got %s time from SET timestamp at %s." % (
             _n(stats.inferred), "entry" if stats.inferred == 1 else "entries",
@@ -1289,10 +1327,6 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
         notes.append("%s %s cut at %s characters; their fingerprint is of the part kept." % (
             _n(stats.truncated), "statement was" if stats.truncated == 1 else "statements were",
             _n(MAX_TEXT_CHARS)))
-    if aggregator.own:
-        notes.append("%s %s myflames sent %s left out." % (
-            _n(aggregator.own), "statement" if aggregator.own == 1 else "statements",
-            "is" if aggregator.own == 1 else "are"))
     if aggregator.overflow["statements"]:
         notes.append("More than %s different statements: %s%s more were summed apart and are counted under other "
                      "statements." % (_n(MAX_FINGERPRINTS), "at least " if aggregator.overflow_more else "",
@@ -1323,7 +1357,6 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
         "notes": notes,
         "statements": shown,
     }
-    report["parse"]["excluded_own"] = aggregator.own
     return report
 
 

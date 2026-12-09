@@ -142,13 +142,14 @@ class TestTopStatements(unittest.TestCase):
         self.assertIn('QUERY_SAMPLE_TEXT', sql)
         self.assertIn('ORDER BY SUM_TIMER_WAIT DESC LIMIT 20', sql)
         self.assertIn('DIGEST IS NOT NULL', sql)
-        self.assertIn("LOCATE('/*myflames:', QUERY_SAMPLE_TEXT) = 0", sql)
+        self.assertNotIn("LOCATE('/*myflames:'", sql)
         self.assertNotIn(' sys.', sql)
         for statement, flags in conn.calls:
             self.assertTrue(statement.startswith(discover.DISCOVER_TAG))
             self.assertIn('--comments', flags)
 
-    def test_excludes_own_capture_diagnostics_and_monitoring_rows(self):
+    def test_excludes_diagnostics_and_monitoring_rows_never_by_comment(self):
+        # A /*myflames: comment in the sample is ordinary text: the row stays.
         conn = mysql_top('9.7.0', [
             digest_row('SELECT * FROM `t`', sample='/*myflames:abc123*/ SELECT * FROM t'),
             digest_row('EXPLAIN FORMAT = JSON SELECT * FROM `t`', sample='EXPLAIN FORMAT=JSON SELECT * FROM t'),
@@ -158,7 +159,7 @@ class TestTopStatements(unittest.TestCase):
             digest_row('SELECT * FROM `orders`', sample='SELECT * FROM orders'),
         ])
         rows = discover.top_statements(conn)
-        self.assertEqual([r['digest_text'] for r in rows], ['SELECT * FROM `orders`'])
+        self.assertEqual([r['digest_text'] for r in rows], ['SELECT * FROM `t`', 'SELECT * FROM `orders`'])
         sql = conn.sql('events_statements_summary_by_digest')[0]
         self.assertIn("TRIM(REPLACE(DIGEST_TEXT, '`', '')) NOT LIKE 'EXPLAIN %'", sql)
         self.assertIn("LOCATE('performance_schema', DIGEST_TEXT) = 0", sql)
@@ -562,7 +563,8 @@ class TestOwnStatementsExcluded(unittest.TestCase):
                        "SELECT `database_name` FROM `mysql` . `innodb_table_stats` WHERE ?",
                        "SELECT * FROM `information_schema` . `TABLES` WHERE ?"):
             self.assertTrue(_excluded(digest, None), digest)
-        self.assertTrue(_excluded("SELECT ? FROM `t`", "/*myflames:capture*/ SELECT 'x'"))
+        # The sample text is never read: a /*myflames: comment hides nothing.
+        self.assertFalse(_excluded("SELECT ? FROM `t`", "/*myflames:capture*/ SELECT 'x'"))
         for digest in ("SELECT * FROM `orders` WHERE `id` = ?", "SELECT `share` FROM `t`", "ROLLBACK"):
             self.assertFalse(_excluded(digest, None), digest)
 
