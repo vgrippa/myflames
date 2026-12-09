@@ -10,6 +10,7 @@ import importlib.util
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,10 @@ def _load(name):
 notes = _load("release_notes")
 sync = _load("check_release_sync")
 assets = _load("check_release_assets")
+source_archive = _load("release_source_archive")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _workflow_scan as workflow_scan  # noqa: E402
 
 CHANGELOG = textwrap.dedent("""\
     # Changelog
@@ -857,6 +862,93 @@ class CheckReleaseAssetsTest(unittest.TestCase):
             self.assertEqual(old.returncode, 0, old.stderr)
             self.assertNotIn("evidence", old.stdout)
 
+    # The lock pins the source archive's bytes (source.sha256, source.size).
+
+    SOURCE_BYTES = b"unmodified MySQL source"
+    SOURCE_SHA256 = hashlib.sha256(SOURCE_BYTES).hexdigest()
+    SOURCE_LINE = ("%s  mysql-8.4.13.tar.gz\n" % hashlib.sha256(b"unmodified MySQL source").hexdigest()).encode()
+
+    def write_pinned_lock(self, **source):
+        body = {"archive": "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.tar.gz",
+                "sha256": self.SOURCE_SHA256, "size": len(self.SOURCE_BYTES)}
+        body.update(source)
+        self.lock.write_text(json.dumps({"version": "8.4.13", "source": body}), encoding="utf-8")
+
+    def pinned_release(self, archive=None, line=None):
+        payload = release(*FULL)
+        for item in payload["assets"]:
+            if item["name"] == SOURCE[0]:
+                data = self.SOURCE_BYTES if archive is None else archive
+            elif item["name"] == SOURCE[1]:
+                data = self.SOURCE_LINE if line is None else line
+            else:
+                continue
+            item["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+            item["size"] = len(data)
+        return payload
+
+    def source_asset(self, payload, name):
+        return next(item for item in payload["assets"] if item["name"] == name)
+
+    def test_pinned_source_archive_digest_must_match_the_lock(self):
+        self.write_pinned_lock()
+        self.assertEqual(len(self.SOURCE_LINE), 86)
+        self.assertEqual(assets.check(self.pinned_release(), "3.4.0", evidence=evidence(), commit=TAG_COMMIT), [])
+        problems = assets.check(self.pinned_release(archive=b"another archive"), "3.4.0",
+                                evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("is not the lock's source.sha256 " + self.SOURCE_SHA256, problems[0])
+        self.assertIn("NOTICE", problems[0])
+
+    def test_pinned_source_archive_without_a_digest_fails(self):
+        self.write_pinned_lock()
+        for name in SOURCE:
+            with self.subTest(name=name):
+                payload = self.pinned_release()
+                self.source_asset(payload, name).pop("digest")
+                problems = assets.check(payload, "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("carries no sha256 digest for " + name, problems[0])
+
+    def test_pinned_source_checksum_file_must_hold_the_pinned_line(self):
+        self.write_pinned_lock()
+        problems = assets.check(self.pinned_release(line=self.SOURCE_LINE.replace(b"  ", b" *")), "3.4.0",
+                                evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("mysql-8.4.13.tar.gz.sha256 does not hold", problems[0])
+
+    def test_pinned_source_archive_size_must_match_the_lock(self):
+        self.write_pinned_lock()
+        payload = self.pinned_release()
+        self.source_asset(payload, SOURCE[0])["size"] = len(self.SOURCE_BYTES) + 1
+        problems = assets.check(payload, "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("not the lock's source.size", problems[0])
+
+    def test_unfinished_pinned_source_is_reported_once(self):
+        self.write_pinned_lock()
+        payload = self.pinned_release()
+        item = self.source_asset(payload, SOURCE[0])
+        item["state"], item["digest"] = "starter", None
+        problems = assets.check(payload, "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("is not fully uploaded", problems[0])
+
+    def test_a_malformed_source_pin_is_a_lock_problem(self):
+        for source in ({"sha256": self.SOURCE_SHA256.upper()}, {"sha256": None}, {"size": 0}, {"size": True},
+                       {"size": "479316148"}):
+            with self.subTest(source=source):
+                self.write_pinned_lock(**source)
+                problems = assets.check(self.pinned_release(), "3.4.0", evidence=evidence(), commit=TAG_COMMIT)
+                self.assertTrue(any("apps/desktop/mysql-client.lock.json" in p and "source." in p for p in problems),
+                                problems)
+
+    def test_the_shipped_lock_pins_the_source_digest(self):
+        pin = assets.bundled_source_pin(REPO)
+        self.assertEqual(pin.name, "mysql-8.4.13.tar.gz")
+        self.assertRegex(pin.sha256, r"^[0-9a-f]{64}$")
+        self.assertGreater(pin.size, 0)
+
 def workflow_step(path, name):
     """The run: block of the step called *name* in a workflow file (no YAML parser in the stdlib)."""
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -1243,6 +1335,155 @@ class MacosRetryWorkflowTest(unittest.TestCase):
     def test_failed_rerun_is_reported(self):
         done, calls = self.run_retry(GH_SHIM_RERUN_EXIT="1")
         self.assert_result(done, calls, 1, rerun=True)
+
+
+class ReleaseSourceArchiveWorkflowTest(unittest.TestCase):
+    """.github/workflows/release-source-archive.yml writes to releases: its guards are pinned here."""
+
+    WORKFLOW = REPO / ".github/workflows/release-source-archive.yml"
+
+    def setUp(self):
+        self.text = self.WORKFLOW.read_text(encoding="utf-8")
+        self.header, self.jobs = self.text.split("\njobs:\n", 1)
+
+    def run_blocks(self, text=None):
+        return workflow_scan.run_blocks(self.text if text is None else text)
+
+    def assert_single_attach_job(self, text):
+        self.assertEqual(workflow_scan.job_names(text), ["attach"])
+        self.assertEqual(workflow_scan.run_key_count(text), 1)
+
+    def assert_no_expressions_in_shell(self, text):
+        for block in self.run_blocks(text):
+            self.assertNotIn("${{", block)
+
+    def test_only_a_manual_dispatch_with_a_required_release_input_starts_it(self):
+        self.assertTrue(self.text.startswith("name: Release source archive\n"))
+        trigger = self.header.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertEqual([line for line in trigger.splitlines() if line.strip() and not line.startswith("        ")],
+                         ["  workflow_dispatch:", "    inputs:", "      release:"])
+        self.assertIn("        type: string\n        required: true\n", trigger)
+        for name in ("push", "pull_request", "pull_request_target", "schedule", "workflow_run", "workflow_call",
+                     "repository_dispatch", "release"):
+            self.assertIsNone(re.search(r"(?m)^\s{2}%s:" % name, self.header), name)
+
+    def test_runs_only_from_master(self):
+        job_if = [line.strip() for line in self.jobs.splitlines() if line.startswith("    if:")]
+        self.assertEqual(job_if, ["if: github.repository == 'vgrippa/myflames' && github.ref == 'refs/heads/master'"])
+
+    def test_write_permission_only_on_the_job(self):
+        top = self.header.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(top.splitlines(), ["  contents: read"])
+        self.assertEqual(self.text.count("permissions:"), 2)
+        self.assertIn("\n    permissions:\n      contents: write\n    steps:\n", self.jobs)
+        self.assertEqual(self.text.count("write"), 1)
+        self.assertIn("\n    runs-on: ubuntu-24.04\n", self.jobs)
+        self.assertIn("concurrency:\n  group: release-source-archive\n", self.header)
+
+    def test_actions_are_pinned_by_sha_like_the_store_workflow(self):
+        store = (REPO / ".github/workflows/store-submit.yml").read_text(encoding="utf-8")
+        pins = dict(re.findall(r"uses:\s*(actions/[a-z-]+)@([0-9a-f]{40})", store))
+        uses = re.findall(r"uses:\s*(\S+)", self.text)
+        self.assertEqual(sorted(ref.split("@")[0] for ref in uses), ["actions/checkout", "actions/upload-artifact"])
+        for ref in uses:
+            self.assertRegex(ref, r"^actions/[a-z-]+@[0-9a-f]{40}$")
+            action, sha = ref.split("@")
+            self.assertEqual(sha, pins[action], action)
+        self.assertEqual(self.text.count("uses: actions/checkout@"), self.text.count("persist-credentials: false"))
+
+    def test_one_job_with_one_run_step(self):
+        self.assert_single_attach_job(self.text)
+
+    def test_the_scanner_sees_dash_run_steps_and_extra_jobs(self):
+        # Abuse cases for the checks above, on modified copies of the workflow.
+        step = "      - run: echo ${{ inputs.release }}\n"
+        dashed = self.text.replace("      - uses: actions/upload-artifact@", step + "      - uses: actions/upload-artifact@")
+        self.assertIn("echo ${{ inputs.release }}", self.run_blocks(dashed))
+        with self.assertRaises(AssertionError):
+            self.assert_no_expressions_in_shell(dashed)
+        with self.assertRaises(AssertionError):
+            self.assert_single_attach_job(dashed)
+        block = self.text.replace("      - uses: actions/upload-artifact@",
+                                  "      - run: |\n          echo ${{ inputs.release }}\n"
+                                  "      - uses: actions/upload-artifact@")
+        self.assertIn("          echo ${{ inputs.release }}", self.run_blocks(block))
+        second = self.text + "\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"
+        self.assertEqual(workflow_scan.job_names(second), ["attach", "other"])
+        with self.assertRaises(AssertionError):
+            self.assert_single_attach_job(second)
+
+    # Whole-text pins (security confirmation R1): they hold whatever YAML spelling a step uses.
+
+    EXPRESSION_LINES = [
+        'run-name: "Release source archive for ${{ inputs.release }}"',
+        "GH_TOKEN: ${{ github.token }}",
+        "RELEASE: ${{ inputs.release }}",
+        "path: ${{ runner.temp }}/release-source/*.json",
+    ]
+
+    def assert_whole_text(self, text):
+        self.assertEqual(workflow_scan.expression_lines(text), self.EXPRESSION_LINES)
+        self.assertEqual(workflow_scan.python3_problems(text), [])
+        self.assertEqual(workflow_scan.job_section_lines(text), ["attach:"])
+
+    def test_whole_text_pins_expressions_python_and_jobs(self):
+        self.assert_whole_text(self.text)
+
+    def test_whole_text_pins_catch_every_step_spelling(self):
+        injected = "${{ inputs.release }}"
+        anchor = "      - uses: actions/upload-artifact@"
+        steps = {
+            "value on the next line": "      - name: x\n        run:\n          echo %s\n",
+            "continued value": "      - name: x\n        run: echo a\n          %s\n",
+            "indent indicator": "      - name: x\n        run: |2\n          echo %s\n",
+            "header comment": "      - name: x\n        run: | # note\n          echo %s\n",
+            "quoted key": "      - name: x\n        \"run\": echo %s\n",
+            "space before colon": "      - name: x\n        run : echo %s\n",
+            "flow mapping": "      - {run: \"echo %s\"}\n",
+            "explicit key": "      - name: x\n        ? run\n        : echo %s\n",
+            "python3 without -I": "      - name: x\n        run:\n          python3 scripts/release_source_archive.py%s\n",
+        }
+        for label, step in steps.items():
+            with self.subTest(label):
+                body = step % ("" if label == "python3 without -I" else injected)
+                modified = self.text.replace(anchor, body + anchor, 1)
+                self.assertNotEqual(modified, self.text)
+                with self.assertRaises(AssertionError):
+                    self.assert_whole_text(modified)
+        run_line = '--out "$RUNNER_TEMP/release-source"\n'
+        continued = self.text.replace(run_line, run_line.rstrip("\n") + "\n          && echo %s\n" % injected, 1)
+        quoted_job = self.text + '\n  "other":\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: x/y@v1\n'
+        for label, modified in (("continued && echo", continued), ("quoted second job", quoted_job)):
+            with self.subTest(label):
+                self.assertNotEqual(modified, self.text)
+                with self.assertRaises(AssertionError):
+                    self.assert_whole_text(modified)
+
+    def test_the_job_timeout_holds_the_scripts_own_bounds(self):
+        minutes = re.findall(r"(?m)^    timeout-minutes: (\d+)$", self.jobs)
+        self.assertEqual(minutes, ["60"])
+        budget = (2 * source_archive.TRANSFER_TIMEOUT + source_archive.CDN_TIMEOUT
+                  + source_archive.MAX_API_CALLS * source_archive.API_TIMEOUT
+                  + (source_archive.REREAD_ATTEMPTS - 1) * source_archive.REREAD_DELAY)
+        self.assertLess(budget, int(minutes[0]) * 60)
+
+    def test_inputs_reach_the_script_only_through_env(self):
+        self.assert_no_expressions_in_shell(self.text)
+        blocks = self.run_blocks()
+        self.assertEqual([block.strip() for block in blocks],
+                         ['python3 -I scripts/release_source_archive.py --release "$RELEASE" '
+                          '--out "$RUNNER_TEMP/release-source"'])
+        for block in blocks:
+            self.assertNotIn("${{", block)
+            for call in re.findall(r"\bpython3?\b[^\n]*", block):
+                self.assertRegex(call, r"^python3 -I ")
+        self.assertIn("          RELEASE: ${{ inputs.release }}\n", self.jobs)
+        self.assertIn("          GH_TOKEN: ${{ github.token }}\n", self.jobs)
+        self.assertNotIn("secrets.", self.text)
+
+    def test_artifact_holds_only_the_json_record(self):
+        paths = [p.strip() for p in re.findall(r"^\s+path:\s*(.+)$", self.text, re.M)]
+        self.assertEqual(paths, ["${{ runner.temp }}/release-source/*.json"])
 
 
 if __name__ == "__main__":

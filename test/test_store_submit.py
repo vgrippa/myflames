@@ -22,6 +22,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _workflow_scan as workflow_scan  # noqa: E402
 _spec = importlib.util.spec_from_file_location("store_submit", str(ROOT / "scripts" / "store_submit.py"))
 submit = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(submit)
@@ -1942,23 +1944,12 @@ class StoreWorkflowTest(unittest.TestCase):
         self.assertIn("inputs.replace_pending", run_name_lines[0])
         self.assertIn("replace pending", run_name_lines[0])
 
-        lines = workflow_text.splitlines()
-        in_run_block = False
-        run_indent = 0
-        for line in lines:
-            stripped = line.lstrip()
-            indent = len(line) - len(stripped)
-            if in_run_block:
-                if stripped and indent <= run_indent:
-                    in_run_block = False
-                else:
-                    self.assertNotIn("${{ inputs.", line)
-                    continue
-            if stripped.startswith("run:"):
-                self.assertNotIn("${{ inputs.", line)
-                if stripped.endswith("|") or stripped.endswith(">"):
-                    in_run_block = True
-                    run_indent = indent
+        # Both `run:` and `- run:` steps (shared scanner, test/_workflow_scan.py).
+        blocks = workflow_scan.run_blocks(workflow_text)
+        self.assertEqual(len(blocks), workflow_scan.run_key_count(workflow_text))
+        self.assertTrue(blocks)
+        for block in blocks:
+            self.assertNotIn("${{ inputs.", block)
 
 
 class MasterAncestryTest(StoreSubmitTestBase):
@@ -2080,26 +2071,97 @@ class StoreSubmitWorkflowInvariantsTest(unittest.TestCase):
                 break
         return "\n".join(self.lines[start:end])
 
-    def _run_blocks(self):
-        blocks, current, indent = [], None, 0
-        for line in self.lines:
-            stripped = line.lstrip()
-            depth = len(line) - len(stripped)
-            if current is not None:
-                if stripped and depth <= indent:
-                    blocks.append("\n".join(current))
-                    current = None
-                else:
-                    current.append(line)
-                    continue
-            if stripped.startswith("run:"):
-                if stripped.rstrip().endswith(("|", ">")):
-                    current, indent = [], depth
-                else:
-                    blocks.append(stripped[len("run:"):])
-        if current is not None:
-            blocks.append("\n".join(current))
-        return blocks
+    def _run_blocks(self, text=None):
+        return workflow_scan.run_blocks(self.text if text is None else text)
+
+    def _assert_scripts_clean(self, text):
+        blocks = self._run_blocks(text)
+        self.assertTrue(blocks)
+        for block in blocks:
+            self.assertNotIn("${{", block)
+            for call in re.findall(r"\bpython3?\b[^\n]*", block):
+                self.assertRegex(call, r"^python3 -I ")
+
+    def _assert_jobs(self, text):
+        self.assertEqual(workflow_scan.job_names(text), ["rehearse", "store"])
+
+    # Whole-text pins (security confirmation R1): they hold whatever YAML spelling a step uses.
+
+    EXPRESSION_LINES = [
+        "run-name: \"Microsoft Store ${{ inputs.action }} ${{ inputs.version }} (${{ inputs.commit }}, "
+        "${{ inputs.publish_mode }}${{ inputs.replace_pending && ', replace pending' || '' }}"
+        "${{ inputs.dry_run && ', dry run' || '' }})\"",
+        "GH_TOKEN: ${{ github.token }}",
+        "STORE_ACTION: ${{ inputs.action }}",
+        "STORE_VERSION: ${{ inputs.version }}",
+        "STORE_COMMIT: ${{ inputs.commit }}",
+        "STORE_PUBLISH_MODE: ${{ inputs.publish_mode }}",
+        "STORE_REPLACE_PENDING: ${{ inputs.replace_pending }}",
+        "name: store-plan-${{ inputs.version }}",
+        "path: ${{ runner.temp }}/store-out/*.json",
+        "GH_TOKEN: ${{ github.token }}",
+        "MYFLAMES_STORE_TENANT_ID: ${{ secrets.MYFLAMES_STORE_TENANT_ID }}",
+        "MYFLAMES_STORE_CLIENT_ID: ${{ secrets.MYFLAMES_STORE_CLIENT_ID }}",
+        "MYFLAMES_STORE_CLIENT_SECRET: ${{ secrets.MYFLAMES_STORE_CLIENT_SECRET }}",
+        "STORE_ACTION: ${{ inputs.action }}",
+        "STORE_VERSION: ${{ inputs.version }}",
+        "STORE_COMMIT: ${{ inputs.commit }}",
+        "STORE_PUBLISH_MODE: ${{ inputs.publish_mode }}",
+        "STORE_REPLACE_PENDING: ${{ inputs.replace_pending }}",
+        "name: store-${{ inputs.action }}-${{ inputs.version }}",
+        "path: ${{ runner.temp }}/store-out/*.json",
+    ]
+
+    def _assert_whole_text(self, text):
+        self.assertEqual(workflow_scan.expression_lines(text), self.EXPRESSION_LINES)
+        self.assertEqual(workflow_scan.python3_problems(text), [])
+        self.assertEqual(workflow_scan.job_section_lines(text), ["rehearse:", "store:"])
+
+    def test_whole_text_pins_expressions_python_and_jobs(self):
+        self._assert_whole_text(self.text)
+
+    def test_whole_text_pins_catch_every_step_spelling(self):
+        injected = "${{ inputs.version }}"
+        # Insert into the store job, before its artifact upload (the second one in the file).
+        anchor = "      - uses: actions/upload-artifact@"
+        at = self.text.index(anchor, self.text.index(anchor) + 1)
+        steps = {
+            "value on the next line": "      - name: x\n        run:\n          echo %s\n",
+            "continued value": "      - name: x\n        run: echo a\n          %s\n",
+            "indent indicator": "      - name: x\n        run: |2\n          echo %s\n",
+            "header comment": "      - name: x\n        run: | # note\n          echo %s\n",
+            "quoted key": "      - name: x\n        \"run\": echo %s\n",
+            "space before colon": "      - name: x\n        run : echo %s\n",
+            "flow mapping": "      - {run: \"echo %s\"}\n",
+            "explicit key": "      - name: x\n        ? run\n        : echo %s\n",
+        }
+        cases = {label: self.text[:at] + step % injected + self.text[at:] for label, step in steps.items()}
+        status = '              python3 -I scripts/store_submit.py status --out "$out_dir"\n'
+        cases["continued && echo"] = self.text.replace(
+            status, status + "              && echo %s\n" % injected, 1)
+        cases["secret in a run line"] = self.text.replace(
+            status, status + "              echo ${{ secrets.MYFLAMES_STORE_CLIENT_SECRET }}\n", 1)
+        cases["python3 without -I"] = self.text.replace(status, status.replace("python3 -I ", "python3 "), 1)
+        cases["quoted third job"] = self.text + '\n  "other":\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: x/y@v1\n'
+        for label, modified in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(modified, self.text)
+                with self.assertRaises(AssertionError):
+                    self._assert_whole_text(modified)
+
+    def test_jobs_are_exactly_rehearse_and_store(self):
+        self._assert_jobs(self.text)
+
+    def test_the_scanner_sees_dash_run_steps_and_extra_jobs(self):
+        # Abuse cases on modified copies of the workflow text.
+        dashed = self.text.replace("      - uses: actions/upload-artifact@",
+                                   "      - run: echo ${{ inputs.version }}\n      - uses: actions/upload-artifact@", 1)
+        self.assertIn("echo ${{ inputs.version }}", self._run_blocks(dashed))
+        with self.assertRaises(AssertionError):
+            self._assert_scripts_clean(dashed)
+        extra = self.text + "\n  leak:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"
+        with self.assertRaises(AssertionError):
+            self._assert_jobs(extra)
 
     def test_only_manual_dispatch_triggers_it(self):
         on_index = self.lines.index("on:")
@@ -2138,12 +2200,7 @@ class StoreSubmitWorkflowInvariantsTest(unittest.TestCase):
         self.assertNotIn("environment:", rehearse)
 
     def test_scripts_use_isolated_python_and_no_expressions(self):
-        blocks = self._run_blocks()
-        self.assertTrue(blocks)
-        for block in blocks:
-            self.assertNotIn("${{", block)
-            for call in re.findall(r"\bpython3?\b[^\n]*", block):
-                self.assertRegex(call, r"^python3 -I ")
+        self._assert_scripts_clean(self.text)
 
     def test_artifacts_hold_only_top_level_json(self):
         paths = [p.strip() for p in re.findall(r"^\s+path:\s*(.+)$", self.text, re.M)]

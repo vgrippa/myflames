@@ -59,6 +59,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Packaging notes
 
+- Releases now attach the bundled MySQL client's source archive from a single reviewed workflow that checks it against a pinned SHA-256.
 - myflames is now available as a Windows x64 preview in the [Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID `9NS0NZGL63LF`, Windows 10 version 1809 or later). Microsoft signs the Store copy, so SmartScreen does not prompt, and delivers its updates through the Store while keeping its data in `myflames-desktop-store` separate from the unsigned GitHub installer (which stays available for PCs without the Store).
 - Releases now submit the verified Microsoft Store package from the release commit through a reviewed Store submission workflow, keeping credentials out of logs and outputs and checking Store package certification readiness in the Windows build.
 

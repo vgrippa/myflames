@@ -3,7 +3,8 @@
   "comment": [
     "The MySQL command-line client the desktop app bundles: mysql and mysqldump with the shared libraries they load, taken unmodified from Oracle's MySQL Community Server archives by scripts/fetch-mysql-client.py.",
     "Verified on 2026-11-09 before the SHA-256 values were recorded: each archive's size matched cdn.mysql.com's Content-Length; its MD5 matched Oracle's published <archive>.md5 file on cdn.mysql.com; and gpg --verify accepted Oracle's detached <archive>.asc signature (VALIDSIG BCA43417C3B485DD128EC6D4B7B3B788A8D3785C, made 2026-10-01) with the MySQL Release Engineering key <mysql-build@oss.oracle.com> imported from the MySQL 8.4 manual (Signature Checking Using GnuPG), whose fingerprint matches the same key on keyserver.ubuntu.com. The SHA-256 values were computed only after those checks passed.",
-    "8.4.13 was the newest MySQL 8.4 LTS release on cdn.mysql.com for both archives on that date (HEAD requests: 8.4.12 and 8.4.14 return 404). To move to another release, repeat every check above and replace version, url, size, md5 and sha256 together."
+    "8.4.13 was the newest MySQL 8.4 LTS release on cdn.mysql.com for both archives on that date (HEAD requests: 8.4.12 and 8.4.14 return 404). To move to another release, repeat every check above and replace version, url, size, md5 and sha256 together.",
+    "Verified on 2026-12-09 before source.size and source.sha256 were recorded: the source archive mysql-8.4.13.tar.gz downloaded from cdn.mysql.com was 479316148 bytes, matching cdn.mysql.com's Content-Length; its MD5 (a6edcc422fcdfca29f6d48a5116acbdf) matched Oracle's published mysql-8.4.13.tar.gz.md5 on cdn.mysql.com; and gpg --verify accepted Oracle's detached mysql-8.4.13.tar.gz.asc signature (VALIDSIG BCA43417C3B485DD128EC6D4B7B3B788A8D3785C, made 2026-10-01) with the key imported by that full fingerprint from keyserver.ubuntu.com. Its SHA-256, computed only after those checks passed, equals the digest GitHub reports for the mysql-8.4.13.tar.gz asset already attached to the v3.7.0 release (same size). scripts/release_source_archive.py attaches the archive to a release only when its bytes match source.size and source.sha256; replace them with version and source.archive when the client moves to another release."
   ],
   "product": "MySQL Community Server",
   "version": "8.4.13",
@@ -11,6 +12,8 @@
   "source": {
     "tag": "https://github.com/mysql/mysql-server/tree/mysql-8.4.13",
     "archive": "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.tar.gz",
+    "size": 479316148,
+    "sha256": "f6ddc7f7fb6462bab8b533b13c06af3fff57fa9ca12259b81ab13cd9930b9d58",
     "downloads": "https://dev.mysql.com/downloads/mysql/8.4.html"
   },
   "signing_key": "BCA43417C3B485DD128EC6D4B7B3B788A8D3785C",
