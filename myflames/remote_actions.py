@@ -489,15 +489,32 @@ def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uu
                   galera_cluster_uuid=None, gr_group_name=None):
     """Yield pending host-command audits matching this profile, SSH/unit pair, claim, gcomm UUID, cluster scope or topology members."""
     placeholders = ','.join('?' for _ in HOST_CLAIM_OPERATIONS)
+    # A Recovery advisor command interrupted by a clean quit is recorded with
+    # status 'unknown' and blocks its node until someone confirms it there
+    # (cluster_recovery._is_unacknowledged_shutdown_unknown); a remote action
+    # on the same node or cluster waits for that confirmation too.
     if connection is None:
         rows = [row for row in workspace.store.audit_records(status='pending')
                 if row.get('operation') in HOST_CLAIM_OPERATIONS]
+        rows += [row for row in workspace.store.audit_records(status='unknown')
+                 if row.get('operation') == cluster_recovery.OPERATION
+                 and cluster_recovery._is_unacknowledged_shutdown_unknown(row)]
     else:
-        query = 'SELECT id, attempted_at, operation, target FROM audit WHERE status = ? AND operation IN (%s)' % placeholders
-        rows = [
-            {'id': key, 'attempted_at': attempted_at, 'operation': operation, 'target': json.loads(target or '{}')}
-            for key, attempted_at, operation, target in connection.execute(query, ('pending',) + HOST_CLAIM_OPERATIONS)
-        ]
+        query = ('SELECT id, attempted_at, operation, target, status, after FROM audit '
+                 "WHERE status IN ('pending', 'unknown') AND operation IN (%s)" % placeholders)
+        rows = []
+        for key, attempted_at, operation, target, status, after in connection.execute(query, HOST_CLAIM_OPERATIONS):
+            row = {'id': key, 'attempted_at': attempted_at, 'operation': operation,
+                   'target': json.loads(target or '{}'), 'status': status}
+            if status == 'unknown':
+                try:
+                    row['after'] = json.loads(after or '{}')
+                except ValueError:
+                    continue
+                if (operation != cluster_recovery.OPERATION
+                        or not cluster_recovery._is_unacknowledged_shutdown_unknown(row)):
+                    continue
+            rows.append(row)
     claim = _host_claim_id(workspace, profile_id, ssh_id, unit) if ssh_id and unit else None
     fixed_gcomm = galera_recovery._fixed_uuid(gcomm_uuid) if galera_recovery._uuid(gcomm_uuid) else None
     norm_galera_uuid = galera_recovery._uuid(galera_cluster_uuid)
@@ -564,6 +581,14 @@ def _check_no_pending(profile_id, ssh_id, unit, workspace, connection=None, gcom
         profile_id, ssh_id, unit, workspace, connection=connection, gcomm_uuid=gcomm_uuid,
         galera_cluster_uuid=galera_cluster_uuid, gr_group_name=gr_group_name,
     ):
+        if row.get('status') == 'unknown':
+            raise RemoteActionRefusal(
+                'A Recovery advisor command on this node was interrupted when myflames quit, and its outcome is '
+                'unknown. Check the node and confirm the outcome in Cluster > Recovery advisor before running '
+                'another action. Nothing was run.',
+                code='pending_audit',
+                fix='Open Cluster > Recovery advisor for this topology, check the node, and confirm the outcome.',
+            )
         where = _pending_row_label(workspace, row)
         raise RemoteActionRefusal(
             'This node or cluster has an unacknowledged pending host-command audit (%s). '

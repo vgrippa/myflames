@@ -24,6 +24,7 @@ import copy
 import datetime
 import json
 import os
+import uuid
 import sys
 import threading
 import types
@@ -813,3 +814,67 @@ class NonGaleraStatementErrorTests(unittest.TestCase):
             with self.subTest(code=code):
                 exc = ConnectorError('ERROR %d (42000) at line 1: not supported here' % code)
                 self.assertTrue(remote_actions._is_non_galera_statement_error(exc))
+
+
+class ShutdownUnknownRecoveryBlocksRemoteActionsTests(unittest.TestCase):
+    """A Recovery advisor run interrupted by a clean quit blocks remote actions on its node."""
+
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+        from pathlib import Path
+        from myflames.workspace_store import WorkspaceStore
+        self.tmp = tempfile.TemporaryDirectory(prefix='myflames-shutdown-unknown-')
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, HOME=self.tmp.name, USERPROFILE=self.tmp.name,
+                              MYFLAMES_SECRET_BACKEND='vault')
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = WorkspaceStore(Path(self.tmp.name) / 'workspace.sqlite3')
+        # A first write creates the schema (audit table included).
+        self.store.save('profile', dict(name='n1', host='n1.example', port=3306, user='ops'), 'n1')
+        self.workspace = type('W', (), {'store': self.store})()
+        self.ids = {}
+
+    def _insert(self, status, after, node='n1'):
+        import sqlite3
+        conn = sqlite3.connect(str(self.store.path))
+        try:
+            with conn:
+                conn.execute(
+                    'INSERT INTO audit (id, attempted_at, status, surface, operation, statements, target, after) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (self.ids.setdefault(node, uuid.uuid4().hex), '2026-12-09T03:00:00+00:00', status, 'ui',
+                     cluster_recovery.OPERATION, '[]', json.dumps({'node': node}), json.dumps(after)))
+        finally:
+            conn.close()
+
+    def test_unconfirmed_shutdown_unknown_recovery_run_refuses_until_confirmed(self):
+        after = {'interrupted_by_shutdown': True, 'acknowledged_outcome_unknown': False}
+        self._insert('unknown', after)
+        for use_connection in (False, True):
+            with self.subTest(use_connection=use_connection):
+                conn = None
+                if use_connection:
+                    import sqlite3
+                    conn = sqlite3.connect(str(self.store.path))
+                    self.addCleanup(conn.close)
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
+                    remote_actions._check_no_pending('n1', 'ssh-1', 'mariadb.service', self.workspace,
+                                                     connection=conn)
+                self.assertEqual(ctx.exception.code, 'pending_audit')
+                self.assertIn('Recovery advisor', str(ctx.exception))
+        # Another node is not blocked, and a confirmed run no longer blocks.
+        remote_actions._check_no_pending('n2', 'ssh-2', 'mariadb.service', self.workspace)
+        import sqlite3
+        conn = sqlite3.connect(str(self.store.path))
+        try:
+            with conn:
+                conn.execute('UPDATE audit SET after=? WHERE id=?',
+                             (json.dumps(dict(after, acknowledged_outcome_unknown=True)), self.ids['n1']))
+        finally:
+            conn.close()
+        remote_actions._check_no_pending('n1', 'ssh-1', 'mariadb.service', self.workspace)
+        # An ordinary unknown outcome (not interrupted by quit) never blocks.
+        self._insert('unknown', {'exit_code': 1}, node='n3')
+        remote_actions._check_no_pending('n3', 'ssh-3', 'mariadb.service', self.workspace)
