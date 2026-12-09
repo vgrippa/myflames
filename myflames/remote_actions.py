@@ -953,7 +953,7 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
             fix='Ensure enough ONLINE members exist so at least a strict majority remains while this member is down.',
         )
 
-    if action == 'service_restart' and start_on_boot is not True:
+    if action in ('service_restart', 'ic_restart_member') and start_on_boot is not True:
         raise RemoteActionRefusal(
             'group_replication_start_on_boot is OFF (or unknown). Restarting the service would boot this server '
             'with Group Replication OFFLINE.',
@@ -2229,7 +2229,7 @@ def cancel(payload, workspace):
     run_key = _run_key(workspace, profile_id)
     with cluster_recovery._RUN_LOCK:
         active = cluster_recovery._RUNS.get(run_key)
-        if active is None or active.get('kind') != OPERATION:
+        if active is None or active.get('kind') not in (OPERATION, CLUSTER_OPERATION):
             return {'cancelled': False}
         if active.get('progress_id') != progress_id or active.get('owner') != caller_owner:
             raise RemoteActionRefusal(
