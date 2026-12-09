@@ -59,6 +59,18 @@
   margin-top: 2px;
 }
 
+.conn-inspector-warning-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.conn-inspector-warning-body .text-button {
+  padding: 0;
+}
+
 .conn-inspector-warning.is-missing {
   border-color: var(--danger-line);
   background: var(--danger-soft);

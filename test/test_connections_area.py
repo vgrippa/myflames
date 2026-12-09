@@ -387,8 +387,8 @@ class RemoteAccessListTests(ConnectionsAreaBase):
 
     def test_empty_workspace_lists_no_links(self):
         self.assertFalse(self.store.path.exists())
-        self.assertEqual(self.call(LINKS, {}), {'links': []})
-        self.assertEqual(self.request(LINKS, {}), (200, {'links': []}))
+        self.assertEqual(self.call(LINKS, {}), {'links': [], 'galera_nodes': []})
+        self.assertEqual(self.request(LINKS, {}), (200, {'links': [], 'galera_nodes': []}))
 
     def test_linked_stale_and_missing_states_sorted_by_profile_id(self):
         for key in ('p3', 'p1', 'p2', 'p4', 'p5'):
@@ -412,7 +412,7 @@ class RemoteAccessListTests(ConnectionsAreaBase):
             {'profile_id': 'p2', 'ssh_connection_id': other['id'], 'unit': 'mariadb.service', 'state': 'missing'},
             {'profile_id': 'p3', 'ssh_connection_id': host['id'], 'unit': 'mysql.service', 'state': 'linked'},
             {'profile_id': 'p4', 'ssh_connection_id': host['id'], 'unit': None, 'state': 'stale'},
-        ]})
+        ], 'galera_nodes': []})
         for entry in result['links']:
             self.assertEqual(set(entry), {'profile_id', 'ssh_connection_id', 'unit', 'state'})
         self.assert_secret_free(result)
@@ -460,8 +460,64 @@ class RemoteAccessListTests(ConnectionsAreaBase):
         with closing(sqlite3.connect(str(self.store.path))) as conn, conn:
             conn.execute("DELETE FROM records WHERE id='gone' AND kind='profile'")
         self.assertEqual(self.call(LINKS, {}), {'links': [
-            {'profile_id': 'p2', 'ssh_connection_id': kept['id'], 'unit': None, 'state': 'linked'}]})
+            {'profile_id': 'p2', 'ssh_connection_id': kept['id'], 'unit': None, 'state': 'linked'}], 'galera_nodes': []})
         self.assertIsNotNone(self.store.remote_access_get('p1'))
+
+    def test_galera_node_ssh_settings_are_listed_with_their_own_state(self):
+        for key in ('g1', 'g2', 'g3', 'g4'):
+            self.profile(key, group='galera')
+        host = self.ssh('Host')
+        other = self.ssh('Other')
+        # A Node access save links Remote management too (one SSH ID for both).
+        self.store.galera_node_save('g1', {'ssh_connection_id': host['id']})
+        # g2's node access was saved for another topology: Cluster no longer uses it.
+        self.store.galera_node_save('g2', {'ssh_connection_id': host['id']})
+        self.call('/api/profiles/group', {'profile_ids': ['g2'], 'group': 'moved'})
+        # g3 has node access without SSH; g4 has a Remote management link only.
+        self.store.galera_node_save('g3', {})
+        self.link('g4', other['id'])
+        result = self.call(LINKS, {})
+        self.assertEqual(result['galera_nodes'], [
+            {'profile_id': 'g1', 'ssh_connection_id': host['id'], 'state': 'linked'},
+            {'profile_id': 'g2', 'ssh_connection_id': host['id'], 'state': 'stale'},
+            {'profile_id': 'g3', 'ssh_connection_id': None, 'state': 'linked'},
+        ])
+        self.assertEqual([(l['profile_id'], l['state']) for l in result['links']],
+                         [('g1', 'linked'), ('g2', 'linked'), ('g4', 'linked')])
+        self.assert_secret_free(result)
+        self.assertNotIn('sudo', json.dumps(result))
+        self.assertNotIn('revision', json.dumps(result))
+        # Listing changes nothing: the store's sync rules stay as they were.
+        self.assertEqual(self.store.galera_node_get('g2')['ssh_connection_id'], host['id'])
+        self.assertIsNone(self.store.galera_node_effective('g2'))
+        # Editing the DB endpoint makes both Remote management and Galera node access stale.
+        self.profile('g_edit', group='galera')
+        self.store.galera_node_save('g_edit', {'ssh_connection_id': other['id']})
+        self.profile('g_edit', group='galera', host='g-edit-new.example')
+        listed_after_edit = self.call(LINKS, {})
+        link_states = {l['profile_id']: l['state'] for l in listed_after_edit['links']}
+        node_states = {n['profile_id']: n['state'] for n in listed_after_edit['galera_nodes']}
+        self.assertEqual(link_states['g_edit'], 'stale')
+        self.assertEqual(node_states['g_edit'], 'stale')
+        self.assertIsNone(self.store.remote_access_effective('g_edit'))
+        self.assertIsNone(self.store.galera_node_effective('g_edit'))
+        # Removing a node from its topology makes Galera node access stale while Remote stays linked.
+        self.profile('g_out', group='galera')
+        self.store.galera_node_save('g_out', {'ssh_connection_id': other['id']})
+        self.call('/api/profiles/group', {'profile_ids': ['g_out'], 'group': ''})
+        listed_after_remove = self.call(LINKS, {})
+        self.assertEqual({l['profile_id']: l['state'] for l in listed_after_remove['links']}['g_out'], 'linked')
+        self.assertEqual({n['profile_id']: n['state'] for n in listed_after_remove['galera_nodes']}['g_out'], 'stale')
+        # A missing SSH connection, as an older version could leave it.
+        with closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+            conn.execute("DELETE FROM records WHERE id=? AND kind='ssh_connection'", (host['id'],))
+        states = {n['profile_id']: n['state'] for n in self.call(LINKS, {})['galera_nodes']}
+        self.assertEqual(states, {'g1': 'missing', 'g2': 'stale', 'g3': 'linked', 'g_edit': 'stale', 'g_out': 'stale'})
+        # A damaged or orphan node record is skipped, never an error.
+        with closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+            conn.execute("INSERT INTO records VALUES ('galera_node.broken', 'galera_node', '2026-01-01', 'nope')")
+            conn.execute("DELETE FROM records WHERE id='g3' AND kind='profile'")
+        self.assertEqual([n['profile_id'] for n in self.call(LINKS, {})['galera_nodes']], ['g1', 'g2', 'g_edit', 'g_out'])
 
     def test_abuse_fields_authentication_and_content_type(self):
         self.profile('p1')

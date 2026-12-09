@@ -460,6 +460,8 @@ export type Profile = Connection & {
   has_saved_password?: boolean;
   secret_backend?: string;
   secret_backend_label?: string;
+  /** Evidence from earlier reads (server and cluster identity, recorded_at); never a secret. */
+  topology_identity?: Record<string, unknown>;
 };
 
 export type ConnectionGroupReadOutcome = "read" | "failed" | "not_reached";

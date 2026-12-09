@@ -12,6 +12,7 @@ import type { IconName } from "./components";
 import { SafetyTags } from "./Connections";
 import { sameRef } from "./connectionsModel";
 import type { ConnDatabase, ConnKind, ConnRef, ConnServer, ConnSsh, ConnTopology, ConnViewProps } from "./connectionsModel";
+import { clusterText, galeraDiffers, lastRead, memberRole, membersOf, sshMemberLabel, topologyCluster } from "./connectionsIdentity";
 import { NARROW_PX, buildGraph, orderData, refKey, relatedKeys, routeLink, topologyMembers, visibleLinks } from "./connectionsMapLayout";
 import type { Box } from "./connectionsMapLayout";
 import { ServerGlyph } from "./TopologyPresentation";
@@ -37,6 +38,7 @@ function Chip({ children, tone, title }: { children: ReactNode; tone?: "warn" | 
 
 type CardProps = {
   refItem: ConnRef;
+  roleWord?: string;
   name: string;
   metas: string[];
   label: string;
@@ -49,7 +51,7 @@ type CardProps = {
   children?: ReactNode;
 };
 
-function Card({ refItem, name, metas, label, selected, dimmed, related, onSelect, onOpen, onFocusKey, children }: CardProps) {
+function Card({ refItem, roleWord, name, metas, label, selected, dimmed, related, onSelect, onOpen, onFocusKey, children }: CardProps) {
   const key = refKey(refItem);
   return (
     <li className="cmap-node">
@@ -68,7 +70,7 @@ function Card({ refItem, name, metas, label, selected, dimmed, related, onSelect
       >
         <span className="cluster-card-head">
           <Glyph kind={refItem.kind} />
-          <span className="cluster-role is-node">{ROLE_WORD[refItem.kind]}</span>
+          <span className="cluster-role is-node">{roleWord || ROLE_WORD[refItem.kind]}</span>
         </span>
         <strong className="cluster-name" title={name}><bdi>{name}</bdi></strong>
         {metas.map((meta, i) => (
@@ -115,7 +117,7 @@ type Line = { id: string; d: string; state: string; emphasized: boolean };
 
 export default function ConnectionsMap(props: ConnViewProps) {
   const { selected, activeProfileId, activeTopology, onSelect, onOpen, onAdd, busy, totals, filter } = props;
-  const { databases, ssh, servers, topologies } = props;
+  const { databases, ssh, servers, topologies, suggestions = [], onCreateTopologyFrom } = props;
   const [hover, setHover] = useState<string | null>(null);
   const [narrow, setNarrow] = useState(false);
   const [lines, setLines] = useState<Line[]>([]);
@@ -128,6 +130,8 @@ export default function ConnectionsMap(props: ConnViewProps) {
   const { lookup } = props;
   const dbById = useMemo(() => lookup?.databases ?? new Map(databases.map((d) => [d.id, d])), [lookup, databases]);
   const sshById = useMemo(() => lookup?.ssh ?? new Map(ssh.map((s) => [s.id, s])), [lookup, ssh]);
+  const topoByName = useMemo(() => lookup?.topologies ?? new Map(topologies.map((t) => [t.name, t])), [lookup, topologies]);
+  const allDatabases = useMemo(() => [...dbById.values()], [dbById]);
   // Count topology members from the unfiltered lookup (or the topology's own IDs)
   // while keeping ordered and graph on the filtered data so links stay on shown cards.
   const members = useMemo(
@@ -239,14 +243,16 @@ export default function ConnectionsMap(props: ConnViewProps) {
     const dbCount = m ? m.databases.length : new Set(t.profile_ids).size;
     const sshCount = m ? m.ssh.length : new Set(t.ssh_ids).size;
     const counts = `${dbCount} database · ${sshCount} SSH`;
+    const cluster = topologyCluster(membersOf(t, allDatabases));
+    const kindText = clusterText(cluster);
     const inUse = activeTopology === t.name;
     return (
       <Card
         key={`topology:${t.name}`}
         {...cardBase({ kind: "topology", name: t.name })}
         name={t.name}
-        metas={[counts]}
-        label={`${KIND_WORD.topology} ${t.name}, ${dbCount} database ${dbCount === 1 ? "connection" : "connections"}, ${sshCount} SSH ${sshCount === 1 ? "connection" : "connections"}${inUse ? ", in use" : ""}`}
+        metas={[counts, kindText]}
+        label={`${KIND_WORD.topology} ${t.name}, ${kindText}, ${dbCount} database ${dbCount === 1 ? "connection" : "connections"}, ${sshCount} SSH ${sshCount === 1 ? "connection" : "connections"}${inUse ? ", in use" : ""}`}
       >
         {t.type && <SafetyTags type={t.type} readOnly={t.read_only} />}
         {inUse && <Chip tone="use">In use</Chip>}
@@ -263,7 +269,10 @@ export default function ConnectionsMap(props: ConnViewProps) {
     const metas: string[] = [];
     if (db?.target) metas.push(db.target);
     if (s.unit) metas.push(`Unit: ${s.unit}`);
-    const warn = s.state === "stale" ? "Address changed" : s.state === "missing" ? "SSH connection deleted" : null;
+    const warn = s.state === "stale"
+      ? (s.source === "galera" ? "Needs review" : "Address changed")
+      : s.state === "missing" ? "SSH connection deleted" : null;
+    const nodeDiffers = galeraDiffers(s);
     const inUse = db !== undefined && db.id === activeProfileId;
     return (
       <Card
@@ -271,9 +280,11 @@ export default function ConnectionsMap(props: ConnViewProps) {
         {...cardBase({ kind: "server", profile_id: s.profile_id })}
         name={title}
         metas={metas}
-        label={`${KIND_WORD.server} ${dbName} with ${sshName ?? "a deleted SSH connection"}${warn ? `, ${warn.toLowerCase()}` : ""}${inUse ? ", in use" : ""}`}
+        label={`${KIND_WORD.server} ${dbName} with ${sshName ?? "a deleted SSH connection"}${warn ? `, ${warn.toLowerCase()}` : ""}${nodeDiffers ? ", Galera node settings differ" : ""}${s.source === "galera" ? ", from Galera node SSH settings" : ""}${inUse ? ", in use" : ""}`}
       >
         {warn && <Chip tone="warn">{warn}</Chip>}
+        {!warn && nodeDiffers && <Chip tone="warn">Node access differs</Chip>}
+        {s.source === "galera" && <Chip title="From Cluster place Galera node SSH settings">Galera node SSH</Chip>}
         {db?.type && <SafetyTags type={db.type} readOnly={db.read_only} />}
         {inUse && <Chip tone="use">In use</Chip>}
         {db && topologyChip(db.topology)}
@@ -285,13 +296,18 @@ export default function ConnectionsMap(props: ConnViewProps) {
     const inUse = d.id === activeProfileId;
     const server = serverByProfile.get(d.id);
     const link = server ? sshById.get(server.ssh_connection_id) : undefined;
+    const topo = d.topology ? topoByName.get(d.topology) : undefined;
+    const role = memberRole(d, topo ? membersOf(topo, allDatabases) : [d]);
+    const readText = lastRead(role.at);
+    const roleLine = [role.role, readText].filter(Boolean).join(" · ");
+    const metas = roleLine ? [d.target, roleLine] : [d.target];
     return (
       <Card
         key={`database:${d.id}`}
         {...cardBase({ kind: "database", id: d.id })}
         name={d.name}
-        metas={[d.target]}
-        label={`${KIND_WORD.database} ${d.name}, ${d.target}${d.topology ? `, in topology ${d.topology}` : ""}${link ? `, linked to ${link.name}` : ""}${inUse ? ", in use" : ""}`}
+        metas={metas}
+        label={`${KIND_WORD.database} ${d.name}, ${d.target}${role.role ? `, ${role.role}` : ""}${readText ? `, ${readText}` : ""}${d.topology ? `, in topology ${d.topology}` : ""}${link ? `, linked to ${link.name}` : ""}${inUse ? ", in use" : ""}`}
       >
         {d.type && <SafetyTags type={d.type} readOnly={d.read_only} />}
         {inUse && <Chip tone="use">In use</Chip>}
@@ -303,13 +319,18 @@ export default function ConnectionsMap(props: ConnViewProps) {
 
   const renderSsh = (c: ConnSsh) => {
     const n = sshUse.get(c.id) ?? 0;
+    const topo = c.topology ? topoByName.get(c.topology) : undefined;
+    const topoMembers = topo ? membersOf(topo, allDatabases) : [];
+    const cluster = topo ? topologyCluster(topoMembers) : null;
+    const hostLabel = sshMemberLabel(c, cluster?.kind ?? null, topoMembers);
     return (
       <Card
         key={`ssh:${c.id}`}
         {...cardBase({ kind: "ssh", id: c.id })}
+        roleWord={hostLabel ?? undefined}
         name={c.name}
         metas={[c.target]}
-        label={`${KIND_WORD.ssh} ${c.name}, ${c.target}, ${authWord(c.auth)}${c.topology ? `, in topology ${c.topology}` : ""}${n ? `, used by ${n} server ${n === 1 ? "connection" : "connections"}` : ""}`}
+        label={`${hostLabel || KIND_WORD.ssh} ${c.name}, ${c.target}, ${authWord(c.auth)}${c.topology ? `, in topology ${c.topology}` : ""}${n ? `, used by ${n} server ${n === 1 ? "connection" : "connections"}` : ""}`}
       >
         <Chip>{authWord(c.auth)}</Chip>
         {topologyChip(c.topology)}
@@ -356,6 +377,35 @@ export default function ConnectionsMap(props: ConnViewProps) {
           />
         ))}
       </svg>
+      {suggestions.length > 0 && (
+        <div className="cmap-suggestions" role="region" aria-label="Cluster topology suggestions" data-testid="cmap-cluster-suggestions" data-cobs="">
+          {suggestions.map((s) => {
+            const names = s.profile_ids.map((id) => dbById.get(id)?.name ?? id);
+            const title = s.name ? `${s.label} (${s.name})` : s.label;
+            return (
+              <p key={`${s.field}:${s.value}`} className="cmap-suggestion" data-testid="cmap-cluster-suggestion">
+                <Icon name="topology" size={14} />
+                <span className="cmap-suggestion-text">
+                  <bdi>{names.join(", ")}</bdi> were read in the same{" "}
+                  {s.name ? <>{s.label} (<bdi>{s.name}</bdi>)</> : s.label}, but are not in one topology together.
+                </span>
+                {onCreateTopologyFrom && (
+                  <button
+                    type="button"
+                    className="button small"
+                    data-action="create-topology-from-cluster"
+                    aria-label={`Create topology from this cluster: ${title}`}
+                    disabled={busy}
+                    onClick={() => onCreateTopologyFrom(s)}
+                  >
+                    Create topology from this cluster
+                  </button>
+                )}
+              </p>
+            );
+          })}
+        </div>
+      )}
       <Tier id="topologies" title="Topologies" areaLabel="topologies" kind="topology"
         count={ordered.topologies.length} total={areaTotals.topologies}
         addLabel="New topology…" busy={busy} onAdd={onAdd}
