@@ -18,7 +18,8 @@ import type {
 import type { SshAuth } from "./filesApi";
 import { Fields, InspectorSection, StatusPill, type Tone } from "./kit";
 import {
-  CLUSTER_LABEL, clusterText, galeraNote, lastRead, memberCluster, memberRole, membersOf, sshMemberLabel, topologyCluster,
+  CLUSTER_LABEL, SSH_STALE_TEXT, clusterText, galeraNote, lastRead, memberCluster, memberRole, membersOf,
+  sshMemberLabel, staleReason, topologyCluster,
   type ClusterSuggestion,
 } from "./connectionsIdentity";
 export { galeraNote };
@@ -76,11 +77,14 @@ function linkStatePill(state: LinkState): { tone: Tone; label: string } {
   }
 }
 
-function linkStateExplanation(state: LinkState): string {
-  if (state === "stale") {
+function linkStateExplanation(server: ConnServer): string {
+  if (server.state === "stale") {
+    if (staleReason(server) === "ssh_target_changed") {
+      return SSH_STALE_TEXT;
+    }
     return "The database connection's address changed after this link was saved; link it again.";
   }
-  if (state === "missing") {
+  if (server.state === "missing") {
     return "The SSH connection was deleted.";
   }
   return "";
@@ -475,7 +479,7 @@ function ServerInspector({
   const topologyName = db?.topology.trim() || "";
   const topology = topologyName ? data.topologies.find((t) => t.name === topologyName) : undefined;
   const fromGalera = server.source === "galera";
-  const explanation = fromGalera ? "" : linkStateExplanation(server.state);
+  const explanation = fromGalera ? "" : linkStateExplanation(server);
   const statePill = linkStatePill(server.state);
   const galera = galeraNote(server, data);
 

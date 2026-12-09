@@ -204,7 +204,7 @@ class TopologySaveTests(ConnectionsAreaBase):
                                         'ssh_ids': [self.b['id']]})
         self.assertEqual(self.groups(), {self.a['id']: '', self.b['id']: 'Prod', self.c['id']: ''})
         # An empty list removes every SSH member.
-        self.call(GROUP_SAVE, {'name': 'Prod', 'profile_ids': ['db1'], 'ssh_ids': []})
+        self.call(GROUP_SAVE, {'name': 'Prod', 'previous_name': 'Prod', 'profile_ids': ['db1'], 'ssh_ids': []})
         self.assertEqual(set(self.groups().values()), {''})
         # The SSH secret survived every membership change.
         record = ssh_connections.get(self.store, self.c['id'])
@@ -232,7 +232,7 @@ class TopologySaveTests(ConnectionsAreaBase):
         self.call(GROUP_SAVE, {'name': 'Staging', 'profile_ids': ['db2'], 'ssh_ids': [self.a['id']]})
         self.assertEqual(self.groups(), {self.a['id']: 'Staging', self.b['id']: 'Prod', self.c['id']: ''})
         # Other topologies' SSH members are never touched by an edit.
-        self.call(GROUP_SAVE, {'name': 'Staging', 'profile_ids': ['db2'], 'ssh_ids': []})
+        self.call(GROUP_SAVE, {'name': 'Staging', 'previous_name': 'Staging', 'profile_ids': ['db2'], 'ssh_ids': []})
         self.assertEqual(self.groups(), {self.a['id']: '', self.b['id']: 'Prod', self.c['id']: ''})
 
     def test_sixteen_ssh_members_are_accepted_and_seventeen_refused(self):
@@ -303,7 +303,8 @@ class TopologySaveTests(ConnectionsAreaBase):
         calls[:] = []
         with mock.patch.object(WorkspaceStore, '_write_ssh_group', side_effect=fail_on_second):
             with self.assertRaises(OSError):
-                self.call(GROUP_SAVE, {'name': 'Prod', 'profile_ids': ['db1', 'db2'], 'ssh_ids': [self.b['id']]})
+                self.call(GROUP_SAVE, {'name': 'Prod', 'previous_name': 'Prod', 'profile_ids': ['db1', 'db2'],
+                                       'ssh_ids': [self.b['id']]})
         self.assertEqual(calls, [self.b['id'], self.a['id']])
         self.assertEqual(self.snapshot(), before)
         # A failure in the delete leaves both kinds too.
@@ -364,11 +365,11 @@ class LoneSshMemberTests(ConnectionsAreaBase):
         self.assertEqual(self.groups(), {self.a['id']: 'Prod', self.b['id']: ''})
 
     def test_moving_the_last_database_member_into_another_topology(self):
-        self.call(GROUP_SAVE, {'name': 'Prod', 'profile_ids': ['db1', 'db2']})
+        self.call(GROUP_SAVE, {'name': 'Prod', 'previous_name': 'Prod', 'profile_ids': ['db1', 'db2']})
         self.assertEqual(self.groups(), {self.a['id']: 'Prod', self.b['id']: ''})
 
     def test_a_staying_database_member_keeps_ssh_members(self):
-        self.call(GROUP_SAVE, {'name': 'Prod', 'profile_ids': ['db1', 'db2']})
+        self.call(GROUP_SAVE, {'name': 'Prod', 'previous_name': 'Prod', 'profile_ids': ['db1', 'db2']})
         self.profile('db3', group='Prod')
         self.call('/api/profiles/delete', {'id': 'db1'})
         self.assertEqual(self.groups()[self.a['id']], 'Prod')
@@ -518,6 +519,14 @@ class RemoteAccessListTests(ConnectionsAreaBase):
             conn.execute("INSERT INTO records VALUES ('galera_node.broken', 'galera_node', '2026-01-01', 'nope')")
             conn.execute("DELETE FROM records WHERE id='g3' AND kind='profile'")
         self.assertEqual([n['profile_id'] for n in self.call(LINKS, {})['galera_nodes']], ['g1', 'g2', 'g_edit', 'g_out'])
+        # A damaged profile row named by a remote_access or galera_node link is skipped, never an error.
+        self.profile('g_damaged_profile', group='galera')
+        self.store.galera_node_save('g_damaged_profile', {'ssh_connection_id': other['id']})
+        with closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+            conn.execute("UPDATE records SET payload='{not json' WHERE id='g_damaged_profile' AND kind='profile'")
+        after_damaged = self.call(LINKS, {})
+        self.assertEqual([n['profile_id'] for n in after_damaged['galera_nodes']], ['g1', 'g2', 'g_edit', 'g_out'])
+        self.assertNotIn('g_damaged_profile', [l['profile_id'] for l in after_damaged['links']])
 
     def test_abuse_fields_authentication_and_content_type(self):
         self.profile('p1')

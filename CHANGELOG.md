@@ -15,6 +15,8 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Changes
 
 - Renamed **Group connection** to **Topology** everywhere in the workspace and documentation; saved groups, their members and settings are unchanged.
+- Editing a saved SSH connection's host or port now marks the **Remote management** and Galera node links that use it as stale, says why in **Connections**, and turns off **Use sudo -n**: link it again before the next check or action. Editing only its user keeps the links, turns off **Use sudo -n** and asks for a fresh review or recovery report.
+- Saving a new topology under the name of an existing topology is refused instead of changing that topology.
 
 ### Bug fixes
 

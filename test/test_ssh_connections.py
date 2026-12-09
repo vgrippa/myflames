@@ -346,6 +346,101 @@ class TestGaleraLinks(Isolated):
             read.assert_not_called()
             opened.assert_not_called()
 
+    def test_editing_ssh_user_keeps_links_resets_sudo_and_bumps_revisions(self):
+        # Same machine, another login: the links stay, the Galera sudo opt-in
+        # resets and every revision moves so reviews for the old login refuse.
+        self.profile('p_user')
+        base = dict(self.draft, name='node-user', auth='password')
+        saved = self.save(base, secret='ssh-secret')
+        node = self.store.galera_node_save('p_user', {
+            'ssh_connection_id': saved['id'], 'sudo': True, 'sftp_state_dir': '/data/p_user'})
+        access = self.store.remote_access_get('p_user')
+        ssh.save(self.store, {'connection': dict(base, id=saved['id'], user='other')})
+        self.assertIsNotNone(self.store.remote_access_effective('p_user'))
+        self.assertIsNotNone(self.store.galera_node_effective('p_user'))
+        after_node = self.store.galera_node_get('p_user')
+        self.assertIs(after_node['sudo'], False)
+        self.assertGreater(after_node['revision'], node['revision'])
+        self.assertGreater(self.store.remote_access_get('p_user')['revision'], access['revision'])
+
+    def test_editing_ssh_host_or_port_makes_links_stale_and_resets_sudo(self):
+        from myflames import remote_service, workspace_store
+        for index, (field, replacement) in enumerate((('host', 'other.test'), ('port', 2222))):
+            with self.subTest(field=field):
+                profile_id = 'p_%d' % index
+                self.profile(profile_id)
+                base = dict(self.draft, name='node-%d' % index, auth='password')
+                saved = self.save(base, secret='ssh-secret')
+                node = self.store.galera_node_save(profile_id, {
+                    'ssh_connection_id': saved['id'], 'sudo': True, 'sftp_state_dir': '/data/' + profile_id})
+                access = self.store.remote_access_get(profile_id)
+                edited = dict(base, id=saved['id'])
+                edited[field] = replacement
+                ssh.save(self.store, {'connection': edited})
+                self.assertIsNone(self.store.remote_access_effective(profile_id))
+                self.assertIsNone(self.store.galera_node_effective(profile_id))
+                links = {row['profile_id']: row for row in self.store.remote_access_links()}
+                nodes = {row['profile_id']: row for row in self.store.galera_node_links()}
+                self.assertEqual(links[profile_id]['state'], 'stale')
+                self.assertEqual(links[profile_id]['stale_reason'], 'ssh_target_changed')
+                self.assertEqual(links[profile_id]['ssh_connection_id'], saved['id'])
+                self.assertEqual(nodes[profile_id]['state'], 'stale')
+                self.assertEqual(nodes[profile_id]['stale_reason'], 'ssh_target_changed')
+                self.assertEqual(nodes[profile_id]['ssh_connection_id'], saved['id'])
+                after_node = self.store.galera_node_get(profile_id)
+                after_access = self.store.remote_access_get(profile_id)
+                expected_fp = workspace_store._endpoint_fingerprint(self.store.get('profile', profile_id))
+                self.assertEqual(after_access['bound'],
+                                 {'endpoint_fingerprint': expected_fp, 'stale_reason': 'ssh_target_changed'})
+                self.assertEqual(after_node['bound']['endpoint_fingerprint'], node['bound']['endpoint_fingerprint'])
+                self.assertEqual(after_node['bound']['stale_reason'], 'ssh_target_changed')
+                self.assertIs(after_node['sudo'], False)
+                self.assertEqual(after_node['sftp_state_dir'], '/data/' + profile_id)
+                self.assertGreater(after_node['revision'], node['revision'])
+                self.assertGreater(after_access['revision'], access['revision'])
+                self.assertFalse(remote_service.access(self.store, profile_id)['valid'])
+                report = remote_service.base_report(self.store, profile_id)
+                self.assertEqual(report['state'], 'invalid_link')
+                self.assertEqual(report['reason'], "The SSH connection's host or port changed. Link it again.")
+                # Reverting the SSH target back to its old host/user/port never makes the stale link valid again.
+                ssh.save(self.store, {'connection': dict(base, id=saved['id'])})
+                self.assertIsNone(self.store.remote_access_effective(profile_id))
+                self.assertIsNone(self.store.galera_node_effective(profile_id))
+                self.assertIs(self.store.galera_node_get(profile_id)['sudo'], False)
+                reverted_links = {row['profile_id']: row for row in self.store.remote_access_links()}
+                reverted_nodes = {row['profile_id']: row for row in self.store.galera_node_links()}
+                self.assertEqual(reverted_links[profile_id]['stale_reason'], 'ssh_target_changed')
+                self.assertEqual(reverted_nodes[profile_id]['stale_reason'], 'ssh_target_changed')
+        # A real database endpoint change keeps the endpoint stale text and omits ssh_target_changed.
+        self.profile('p_db')
+        db_ssh = self.save(dict(self.draft, name='node-db', auth='password'), secret='ssh-secret')
+        self.store.galera_node_save('p_db', {'ssh_connection_id': db_ssh['id']})
+        profile = self.store.get('profile', 'p_db')
+        self.store.save('profile', dict(profile, host='moved-db.example'), 'p_db')
+        db_links = {row['profile_id']: row for row in self.store.remote_access_links()}
+        db_nodes = {row['profile_id']: row for row in self.store.galera_node_links()}
+        self.assertEqual(db_links['p_db']['state'], 'stale')
+        self.assertNotIn('stale_reason', db_links['p_db'])
+        self.assertEqual(db_nodes['p_db']['state'], 'stale')
+        self.assertNotIn('stale_reason', db_nodes['p_db'])
+        db_report = remote_service.base_report(self.store, 'p_db')
+        self.assertEqual(db_report['state'], 'invalid_link')
+        self.assertEqual(db_report['reason'], 'The saved database endpoint changed. Save the SSH link again.')
+
+    def test_editing_non_target_ssh_fields_keeps_links_and_sudo(self):
+        key_file = self.local('id_key')
+        self.profile('p1')
+        base = dict(self.draft, name='node', host='same.example', user='ops', port=2222, auth='password')
+        saved = self.save(base, secret='ssh-secret')
+        node = self.store.galera_node_save('p1', {'ssh_connection_id': saved['id'], 'sudo': True})
+        access = self.store.remote_access_get('p1')
+        edited = dict(base, id=saved['id'], name='Renamed', auth='key', key_path=key_file,
+                      remote_dir='/var/log', local_dir=self.root)
+        ssh.save(self.store, {'connection': edited})
+        self.assertEqual(self.store.remote_access_effective('p1'), access)
+        self.assertEqual(self.store.galera_node_effective('p1'), node)
+        self.assertIs(self.store.galera_node_get('p1')['sudo'], True)
+
 
 class TestHostKeys(Isolated):
     LINE = 'example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'

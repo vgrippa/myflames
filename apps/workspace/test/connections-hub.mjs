@@ -598,21 +598,38 @@ add("evil", "Dev impostor", "evil.example", "", dict(ic, server_uuid="u-evil", c
 
 add("g1", "Galera 1", "g1.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="wsrep-shop", cluster_name="shop", server_uuid="u-g1"))
 add("g2", "Galera 2", "g2.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="wsrep-shop", cluster_name="shop", server_uuid="u-g2"))
+add("g3", "Galera 3", "g3.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="wsrep-shop", cluster_name="shop", server_uuid="u-g3"))
 bastion = ssh_connections.save(s, {"connection": dict(name="Bastion", host="bastion.example", user="ops", auth="agent")})["connection"]
 ghost = ssh_connections.save(s, {"connection": dict(name="Galera host", host="g1.example", user="ops", auth="agent")})["connection"]
+g2_ssh = ssh_connections.save(s, {"connection": dict(name="Galera host 2", host="g2-old.example", user="ops", auth="agent")})["connection"]
+g3_ssh = ssh_connections.save(s, {"connection": dict(name="Galera host 3", host="g3-old.example", user="ops", auth="agent")})["connection"]
 s.save_connection_group("Ledger", [ids["ic1"], ids["ic2"]])
-s.save_connection_group("ShopGalera", [ids["g1"], ids["g2"]], ssh_ids=[ghost["id"]])
+s.save_connection_group("ShopGalera", [ids["g1"], ids["g2"], ids["g3"]], previous_name="ShopGalera", ssh_ids=[ghost["id"], g2_ssh["id"], g3_ssh["id"]])
 s.galera_node_save(ids["g1"], {"ssh_connection_id": ghost["id"], "sudo": True})
 s.delete_connection_group("ShopGalera")
-s.save_connection_group("ShopGalera", [ids["g1"], ids["g2"]], ssh_ids=[ghost["id"]])
-# g1 now has linked Remote management and stale Galera node SSH settings.
+s.save_connection_group("ShopGalera", [ids["g1"], ids["g2"], ids["g3"]], previous_name="ShopGalera", ssh_ids=[ghost["id"], g2_ssh["id"], g3_ssh["id"]])
+# g1 now has linked Remote management and stale Galera node SSH settings (from topology change).
 rev_g1 = (s.remote_access_get(ids["g1"]) or {}).get("revision")
 s.remote_access_save(ids["g1"], {"ssh_connection_id": ghost["id"], "unit": None}, expect_revision=rev_g1)
+# g2 has both Remote management and Galera node access stale after its SSH host changed.
+s.galera_node_save(ids["g2"], {"ssh_connection_id": g2_ssh["id"], "sudo": True})
+ssh_connections.save(s, {"connection": dict(id=g2_ssh["id"], name="Galera host 2", host="g2-moved.example", user="ops", auth="agent")})
+# g3 had its SSH host changed, then Remote management re-linked while Galera node access stays stale.
+s.galera_node_save(ids["g3"], {"ssh_connection_id": g3_ssh["id"], "sudo": True})
+ssh_connections.save(s, {"connection": dict(id=g3_ssh["id"], name="Galera host 3", host="g3-new.example", user="ops", auth="agent")})
+g3_re = s.remote_access_get(ids["g3"])
+s.remote_access_save(ids["g3"], {"ssh_connection_id": g3_ssh["id"], "unit": None}, expect_revision=g3_re["revision"])
 
 # Moved DB has a stale Remote management link after its host changed.
 add("mv", "Moved DB", "old-host.example")
 s.remote_access_save(ids["mv"], {"ssh_connection_id": bastion["id"], "unit": None})
 s.save("profile", dict(name="Moved DB", host="new-host.example", port=3306, user="dba", database="shop", ssl_mode="REQUIRED", type="production", read_only=False), ids["mv"])
+
+# SSH Moved DB has a stale Remote management link after its SSH port changed.
+add("ssh_mv", "SSH Moved DB", "ssh-mv.example")
+moved_ssh = ssh_connections.save(s, {"connection": dict(name="Moved SSH", host="moved-ssh.example", user="ops", port=22, auth="agent")})["connection"]
+s.remote_access_save(ids["ssh_mv"], {"ssh_connection_id": moved_ssh["id"], "unit": None})
+ssh_connections.save(s, {"connection": dict(id=moved_ssh["id"], name="Moved SSH", host="moved-ssh.example", user="ops", port=2222, auth="agent")})
 print(json.dumps(dict(ids=ids, bastion=bastion["id"], ghost=ghost["id"])))`;
 
 const h3 = await open("/api/unused-connections-hub-gate", "connections-hub-gate", {}, { seed: gateSeed, connectionsView: null });
@@ -666,6 +683,9 @@ try {
 
   // H3: stale Remote management link opens ServerLinkSheet with no SSH connection chosen and Save disabled.
   await page.locator(`.connections .cmap [data-ckey='server:${ids.mv}']`).click();
+  await page.waitForSelector(".conn-inspector-warning.is-stale");
+  const mvWarning = await page.$eval("p.conn-inspector-warning.is-stale", (e) => e.textContent.trim());
+  assert.equal(mvWarning, "The database connection's address changed after this link was saved; link it again.");
   await page.waitForSelector('.conn-inspector-actions [data-action="link-ssh"]');
   await page.locator('.conn-inspector-actions [data-action="link-ssh"]').click();
   await page.waitForSelector(".server-link-sheet select");
@@ -691,15 +711,42 @@ try {
   await page.locator(".server-link-sheet button ::-p-text(Cancel)").click();
   await page.waitForFunction(() => !document.querySelector(".server-link-sheet"));
 
+  // CLRG-D: stale link after SSH host/port change explains the SSH change, not a database address change.
+  await page.locator(`.connections .cmap [data-ckey='server:${ids.ssh_mv}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("SSH Moved DB"));
+  const sshMvWarning = await page.$eval("p.conn-inspector-warning.is-stale", (e) => e.textContent.trim());
+  assert.equal(sshMvWarning, "The SSH connection's host or port changed. Link it again.");
+
   // H5: Open topology has no ellipsis; Remove link confirmation warns about clearing the Galera node's SSH connection and sudo opt-in.
   await pick3("ShopGalera");
   await page.waitForSelector(`.connections .cmap [data-ckey='server:${ids.g1}']`);
   await page.locator(`.connections .cmap [data-ckey='server:${ids.g1}']`).click();
   await page.waitForSelector('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-cluster"]');
+  const g1Note = await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent);
+  assert.match(g1Note, /belong to an earlier address or topology/, `Real topology/endpoint stale note kept: ${g1Note}`);
   const openTopoLabel = await page.$eval('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-cluster"]', (e) => e.textContent.trim());
   assert.equal(openTopoLabel, "Open topology ShopGalera");
   assert.ok(!openTopoLabel.includes("…"));
 
+  // CLRG-D Galera both-stale after SSH host change: both inspector warning and Galera note cite SSH host/port change.
+  await page.locator(`.connections .cmap [data-ckey='server:${ids.g2}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 2"));
+  const g2Warning = await page.$eval("p.conn-inspector-warning.is-stale", (e) => e.textContent.trim());
+  assert.equal(g2Warning, "The SSH connection's host or port changed. Link it again.");
+  const g2Note = await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent);
+  assert.ok(g2Note.includes("The SSH connection's host or port changed. Link it again."), `Both-stale SSH note: ${g2Note}`);
+  assert.doesNotMatch(g2Note, /database connection's address changed|earlier address or topology|Remote management uses/, `Both-stale SSH note must not blame DB address or claim Remote management applies: ${g2Note}`);
+
+  // CLRG-D Galera stale after SSH host change with Remote management already re-linked: Galera note cites SSH change and offers Open topology.
+  await page.locator(`.connections .cmap [data-ckey='server:${ids.g3}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 3"));
+  const g3SshNote = await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent);
+  assert.ok(g3SshNote.includes("The SSH connection's host or port changed. Link it again."), `Galera-only stale SSH note: ${g3SshNote}`);
+  assert.doesNotMatch(g3SshNote, /earlier address or topology/, `Galera-only stale SSH note must not blame DB address/topology: ${g3SshNote}`);
+  assert.ok(await page.$('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-cluster"]'), "Galera-only stale SSH note offers Open topology");
+
+  await page.locator(`.connections .cmap [data-ckey='server:${ids.g1}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 1"));
   await page.locator('.conn-inspector-actions [data-action="remove-link"]').click();
   await page.waitForSelector("dialog.confirm-sheet[open]");
   const removeDesc = await page.$eval("dialog.confirm-sheet .sheet-lead", (e) => e.textContent);

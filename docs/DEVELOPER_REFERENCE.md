@@ -13592,7 +13592,20 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
   profile's `ENDPOINT_FIELDS` invalidates the link (`valid: false`, kept for
   display until saved again). Deleting a profile removes its `remote_access`
   row in the same commit; deleting an SSH connection clears
-  `ssh_connection_id` and bumps `revision` in the same commit. Record-kind
+  `ssh_connection_id` and bumps `revision` in the same commit.
+  Editing an SSH connection's `host` or `port`
+  (`_ssh_target_changed` answers `machine`) marks every Remote management
+  and Galera node link that uses it stale in the same commit (stale
+  endpoint binding, `bound.stale_reason: ssh_target_changed`, Galera
+  `sudo: false`, `revision` bumped): the link may now reach another
+  machine, so nothing reads that host until the link is saved again, and
+  saving Galera node access again clears its install facts. Editing only
+  `user` (`user`) keeps the links valid, resets the Galera `sudo` opt-in
+  and bumps every `revision`, so reviews and recovery reports collected for
+  the old login refuse with "collect again". The link lists return
+  `stale_reason`, and the Connections inspector says "The SSH connection's
+  host or port changed. Link it again." Tests: `test/test_ssh_connections.py`,
+  `test/test_remote_access_store.py`, `test/test_cluster_recovery_api.py`. Record-kind
   guards refuse collisions on both Remote management and Galera-side writes.
 - **Migration and Galera sync**: on store open, `_migrate_remote_access`
   idempotently creates a `remote_access` record (`unit: null`) for each

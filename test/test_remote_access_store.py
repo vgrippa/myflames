@@ -648,6 +648,125 @@ class RemoteAccessStoreTests(unittest.TestCase):
         self.assertEqual(self.store.galera_node_get('p2'), neighbor)
         self.assertEqual(self.store.remote_access_get('p2'), neighbor_access)
 
+    def test_ssh_host_or_port_edit_invalidates_links_user_edit_resets_sudo_and_is_atomic(self):
+        self.profile('p1', host='p1.example', group='cluster')
+        self.profile('p2', host='p2.example', group='cluster')
+        edited = self.ssh('Edited', 'edited.example')
+        neighbor = self.ssh('Neighbor', 'neighbor.example')
+        node = self.store.galera_node_save('p1', {'ssh_connection_id': edited['id'], 'sudo': True})
+        access = self.save_access(edited['id'], 'mariadb.service', previous=self.store.remote_access_get('p1'))
+        neighbor_node = self.store.galera_node_save('p2', {'ssh_connection_id': neighbor['id'], 'sudo': True})
+        neighbor_access = self.store.remote_access_get('p2')
+
+        # A host change marks both Remote management and Galera node links stale,
+        # resets sudo, bumps revisions, and leaves neighbors untouched.
+        ssh_connections.save(self.store, {'connection': {
+            'id': edited['id'], 'name': 'Edited', 'host': 'moved.example', 'user': 'operator', 'auth': 'agent'}})
+        self.assertIsNone(self.store.remote_access_effective('p1'))
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        after_access = self.store.remote_access_get('p1')
+        after_node = self.store.galera_node_get('p1')
+        self.assertEqual(after_access['ssh_connection_id'], edited['id'])
+        self.assertEqual(after_access['unit'], 'mariadb.service')
+        self.assertGreater(after_access['revision'], access['revision'])
+        self.assertEqual(after_node['ssh_connection_id'], edited['id'])
+        self.assertIs(after_node['sudo'], False)
+        self.assertGreater(after_node['revision'], node['revision'])
+        self.assertEqual(after_access['bound'].get('stale_reason'), 'ssh_target_changed')
+        self.assertEqual(after_node['bound'].get('stale_reason'), 'ssh_target_changed')
+        links = {row['profile_id']: row for row in self.store.remote_access_links()}
+        nodes = {row['profile_id']: row for row in self.store.galera_node_links()}
+        self.assertEqual({pid: row['state'] for pid, row in links.items()}, {'p1': 'stale', 'p2': 'linked'})
+        self.assertEqual(links['p1'].get('stale_reason'), 'ssh_target_changed')
+        self.assertNotIn('stale_reason', links['p2'])
+        self.assertEqual({pid: row['state'] for pid, row in nodes.items()}, {'p1': 'stale', 'p2': 'linked'})
+        self.assertEqual(nodes['p1'].get('stale_reason'), 'ssh_target_changed')
+        self.assertNotIn('stale_reason', nodes['p2'])
+        self.assertEqual(self.store.remote_access_effective('p2'), neighbor_access)
+        self.assertEqual(self.store.galera_node_effective('p2'), neighbor_node)
+        # Galera node save before re-linking Remote management reports the SSH change.
+        with self.assertRaisesRegex(ValueError, "The SSH connection's host or port changed\\. Link it again\\."):
+            self.store.galera_node_save('p1', {'ssh_connection_id': edited['id']})
+        # A stale compare-and-save bound guard is rejected by both saves, and unknown stale reasons fail validation.
+        with self.assertRaises(ValueError):
+            self.store.remote_access_save('p1', {'ssh_connection_id': edited['id'], 'bound': after_access['bound']},
+                                          expect_revision=after_access['revision'])
+        with self.assertRaises(ValueError):
+            self.store.galera_node_save('p1', {'ssh_connection_id': edited['id'], 'bound': after_node['bound']})
+        for bad_reason in ('bogus', '', None, 1, ['ssh_target_changed']):
+            with self.subTest(bad_reason=bad_reason):
+                with self.assertRaises(ValueError):
+                    self.store.remote_access_save(
+                        'p1', {'ssh_connection_id': edited['id'],
+                               'bound': dict(access['bound'], stale_reason=bad_reason)},
+                        expect_revision=after_access['revision'])
+                with self.assertRaises(ValueError):
+                    self.store.galera_node_save(
+                        'p1', {'ssh_connection_id': edited['id'],
+                               'bound': dict(node['bound'], stale_reason=bad_reason)})
+
+        # Re-linking Remote management restores Remote management and clears its
+        # stale_reason; Galera node access stays stale with sudo False until Cluster saves it again.
+        relinked = self.save_access(edited['id'], 'mariadb.service', previous=after_access)
+        self.assertEqual(self.store.remote_access_effective('p1'), relinked)
+        self.assertNotIn('stale_reason', relinked['bound'])
+        links_after_remote = {row['profile_id']: row for row in self.store.remote_access_links()}
+        nodes_after_remote = {row['profile_id']: row for row in self.store.galera_node_links()}
+        self.assertEqual(links_after_remote['p1']['state'], 'linked')
+        self.assertNotIn('stale_reason', links_after_remote['p1'])
+        self.assertEqual(nodes_after_remote['p1']['state'], 'stale')
+        self.assertEqual(nodes_after_remote['p1'].get('stale_reason'), 'ssh_target_changed')
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        self.assertIs(self.store.galera_node_get('p1')['sudo'], False)
+
+        # Re-linking Galera node access clears its stale_reason; editing only the user
+        # (same machine, another login) keeps both links, resets sudo and bumps both revisions.
+        rebound_node = self.store.galera_node_save('p1', dict(
+            self.store.galera_node_get('p1'), ssh_connection_id=edited['id'], sudo=True,
+            bound=self.store._galera_profile_bound(self.store.get('profile', 'p1'))))
+        self.assertNotIn('stale_reason', rebound_node['bound'])
+        nodes_after_galera = {row['profile_id']: row for row in self.store.galera_node_links()}
+        self.assertEqual(nodes_after_galera['p1']['state'], 'linked')
+        self.assertNotIn('stale_reason', nodes_after_galera['p1'])
+        ssh_connections.save(self.store, {'connection': {
+            'id': edited['id'], 'name': 'Edited', 'host': 'moved.example', 'user': 'other', 'auth': 'agent'}})
+        self.assertIsNotNone(self.store.remote_access_effective('p1'))
+        self.assertGreater(self.store.remote_access_get('p1')['revision'], relinked['revision'])
+        self.assertIsNotNone(self.store.galera_node_effective('p1'))
+        self.assertIs(self.store.galera_node_get('p1')['sudo'], False)
+        self.assertGreater(self.store.galera_node_get('p1')['revision'], rebound_node['revision'])
+
+        self.save_access(edited['id'], 'mariadb.service', previous=self.store.remote_access_get('p1'))
+        rebound_node = self.store.galera_node_save('p1', dict(
+            self.store.galera_node_get('p1'), ssh_connection_id=edited['id'], sudo=True,
+            bound=self.store._galera_profile_bound(self.store.get('profile', 'p1'))))
+        rebound_access = self.store.remote_access_get('p1')
+        ssh_connections.save(self.store, {'connection': {
+            'id': edited['id'], 'name': 'Edited', 'host': 'moved.example', 'user': 'other', 'port': 2222,
+            'auth': 'agent'}})
+        self.assertIsNone(self.store.remote_access_effective('p1'))
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        self.assertIs(self.store.galera_node_get('p1')['sudo'], False)
+        self.assertGreater(self.store.remote_access_get('p1')['revision'], rebound_access['revision'])
+        self.assertGreater(self.store.galera_node_get('p1')['revision'], rebound_node['revision'])
+        links_after_port = {row['profile_id']: row for row in self.store.remote_access_links()}
+        nodes_after_port = {row['profile_id']: row for row in self.store.galera_node_links()}
+        self.assertEqual(links_after_port['p1'].get('stale_reason'), 'ssh_target_changed')
+        self.assertEqual(nodes_after_port['p1'].get('stale_reason'), 'ssh_target_changed')
+
+        # Failure inside the invalidation cascade rolls back the SSH edit too.
+        self.save_access(edited['id'], 'mariadb.service', previous=self.store.remote_access_get('p1'))
+        before_ssh = self.store.get('ssh_connection', edited['id'])
+        before_access = self.store.remote_access_get('p1')
+        with patch.object(self.store, '_write_galera_node', side_effect=RuntimeError('cascade failed')), \
+                self.assertRaisesRegex(RuntimeError, 'cascade failed'):
+            ssh_connections.save(self.store, {'connection': {
+                'id': edited['id'], 'name': 'Edited', 'host': 'rolled-back.example',
+                'user': 'other', 'port': 2222, 'auth': 'agent'}})
+        self.assertEqual(self.store.get('ssh_connection', edited['id'])['host'], before_ssh['host'])
+        self.assertEqual(self.store.remote_access_get('p1'), before_access)
+        self.assertEqual(self.store.remote_access_effective('p1'), before_access)
+
 
 if __name__ == '__main__':
     unittest.main()

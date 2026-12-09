@@ -14,7 +14,7 @@ import re
 
 from . import dbops, galera_host, read_cancel, request_secrets, secret_store, sftp, ssh_connections, ssh_tunnel
 from .connector import ConnectorError, terminal_text
-from .workspace_store import ENDPOINT_FIELDS, _endpoint_fingerprint, _remote_key, remote_unit
+from .workspace_store import ENDPOINT_FIELDS, _endpoint_fingerprint, _remote_key, _stale_reason, remote_unit
 
 SCHEMA = 'remote-service-1.0'
 PATHS = tuple('/api/remote/' + suffix for suffix in
@@ -747,7 +747,12 @@ def base_report(store, profile_id):
     if value is None:
         return report
     if store.remote_access_effective(profile_id) is None:
-        report.update(state='invalid_link', reason='The saved database endpoint changed. Save the SSH link again.')
+        profile = store.get('profile', profile_id)
+        current = {'endpoint_fingerprint': _endpoint_fingerprint(profile)} if isinstance(profile, dict) else None
+        reason = ("The SSH connection's host or port changed. Link it again."
+                  if _stale_reason(value['bound'], current) == 'ssh_target_changed'
+                  else 'The saved database endpoint changed. Save the SSH link again.')
+        report.update(state='invalid_link', reason=reason)
     elif value['ssh_connection_id']:
         report.update(state='ready', reason=None)
     return report

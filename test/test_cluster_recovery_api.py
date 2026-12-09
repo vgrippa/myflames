@@ -533,9 +533,17 @@ class ClusterRecoveryAPITests(GroupCase):
         self.enable_runs()
         current = self.ssh_records[self.names[0]]
         draft = {key: current[key] for key in ssh_connections._FIELDS}
-        for user in ('dbadmin', 'operator', '', 'root'):
+        for user in ('operator', '', 'root', 'dbadmin'):
             with self.subTest(user=user):
                 ssh_connections.save(self.store, {'connection': dict(draft, id=current['id'], user=user)})
+                # A login change bumps the node access revision: a report
+                # collected before it refuses until collected again.
+                with self.assertRaisesRegex(
+                        ValueError, r'Node access or installation changed\. Collect again; nothing was run\.'):
+                    self.command_rows(report, self.names[0])
+                with self.transport():
+                    report = self.collect(report['session'])
+                report = self.evidence(report, self.names[0], 'stopped')
                 with mock.patch.object(connector, 'MySQLConnection') as sql, \
                         mock.patch.object(sftp, 'SftpSession') as files, \
                         self.host_run() as runner:
@@ -915,7 +923,8 @@ class ClusterRecoveryAPITests(GroupCase):
         new_host = 'replacement.ssh.example'
         draft = {key: ssh[key] for key in ssh_connections._FIELDS}
         ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host=new_host)})
-        # A copied grastate alone must not transfer authority to another host.
+        # A host change marks the node link stale, so collect reads nothing from
+        # the new host and drops the recovered position.
         self.files[new_host] = copy.deepcopy(self.files[ssh['host']])
         key_file = ssh_connections.known_hosts_file(self.store)
         line = next(line for line in Path(key_file).read_text(encoding='ascii').splitlines()
@@ -924,10 +933,11 @@ class ClusterRecoveryAPITests(GroupCase):
             output.write(line.replace(ssh['host'], new_host, 1) + '\n')
         with self.transport():
             report = self.collect(report['session'])
-        self.assertTrue(any(session.record['host'] == new_host for session in self.file_sessions))
+        self.assertFalse(any(session.record['host'] == new_host for session in self.file_sessions))
         node = next(row for row in report['nodes'] if row['node'] == self.names[0])
-        self.assertEqual(node['evidence']['source'], 'grastate')
-        self.assertEqual(node['evidence']['seqno'], '-1')
+        self.assertEqual(node['ssh'], 'none')
+        self.assertIsNone(node['evidence']['source'])
+        self.assertIsNone(node['evidence']['seqno'])
         self.assertIsNone(node['running'])
 
     def test_plain_collect_drops_recovered_position_when_sql_answers(self):
@@ -2637,6 +2647,36 @@ class ClusterRecoveryAPITests(GroupCase):
         path.write_text(path.read_text(encoding='ascii').replace(
             saved['host'] + ' ', '[%s]:2222 ' % saved['host']), encoding='ascii')
         self.enable_runs()
+        # Before re-linking, the port change left both links stale and nothing is read from the host.
+        self.assertIsNone(self.store.remote_access_effective(self.names[0]))
+        self.assertIsNone(self.store.galera_node_effective(self.names[0]))
+        before_relink = []
+        def files_before(**kwargs):
+            before_relink.append(kwargs)
+            return FileTransport(self, {'host': kwargs['spec']['ssh_host']})
+        with self.transport(), mock.patch.object(sftp, 'SftpSession', side_effect=files_before):
+            report = self.collect(report['session'])
+        self.assertFalse([kw for kw in before_relink if kw['spec']['ssh_host'] == saved['host']])
+        stale_node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+        self.assertEqual(stale_node['ssh'], 'none')
+        # Re-link in the required order: save Remote management, save Galera node access
+        # (which clears old install facts), then detect the engine again before recovery.
+        stale_access = self.store.remote_access_get(self.names[0])
+        self.store.remote_access_save(
+            self.names[0], {'ssh_connection_id': saved['id'], 'unit': stale_access['unit']},
+            expect_revision=stale_access['revision'])
+        self.request_api('node', dict(
+            connection=self.connection, profile_id=self.names[0],
+            ssh_connection_id=saved['id'], sftp_state_dir='/data', sudo=False))
+        self.assertIsNone(self.store.galera_node_effective(self.names[0])['install'])
+        with self.transport():
+            report = self.collect(report['session'])
+        self.assertTrue(any(row['id'] == 'need-engine' for row in self.command_rows(report, self.names[0])))
+        self.clients.failures.pop(self.names[0] + '.example')
+        with self.transport():
+            report = self.collect(report['session'])
+        report = self.evidence(report, self.names[0], 'install', facts=recovery_fixtures.installation())
+        self.clients.failures[self.names[0] + '.example'] = connector.ConnectorError('Connection refused')
         seen = []
         def files(**kwargs):
             seen.append(kwargs)
@@ -2650,6 +2690,9 @@ class ClusterRecoveryAPITests(GroupCase):
                                                 truncated=False, reason=None)) as runner:
                 self.run_review(report, self.names[0], review)
         self.assertTrue(seen)
+        self.assertTrue(any(
+            kw['spec']['ssh_host'] == saved['host'] and kw['spec'].get('ssh_port') == 2222
+            for kw in seen))
         for kwargs in seen:
             host = kwargs['spec']['ssh_host']
             port = kwargs['spec'].get('ssh_port') or 22
