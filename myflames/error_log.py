@@ -123,10 +123,22 @@ _BANNER = re.compile(r"^Version: '([^'\n]{1,128})'(?: as '([^'\n]{1,128})')?\s+s
 # replica status shows, then the server's suffix with the error number.
 _MYSQL_APPLIER = re.compile(r"\A((?:Replica|Slave) SQL(?: for channel '[^'\n]{0,64}')?: )")
 _MYSQL_APPLIER_END = re.compile(r",? (Error_code: MY-(\d{1,6}))\Z")
-# ER_MASTER_LOG_PREFIX is translated (Ma/sql/share/errmsg-utf8.txt:10326-10331);
+# ER_MASTER_LOG_PREFIX is translated (Ma/sql/share/errmsg-utf8.txt:10326-10331)
+# and starts every line a named connection's thread logs (Ma/sql/log.cc:11924-11934);
 # " SQL: " without "Slave" is a client's BINLOG statement (rgi_fake).
-_MARIA_APPLIER = re.compile(r"\A((?:[^'\n]{1,40}'[^'\n]{0,64}'(?:: |：))?(?:Slave SQL: | SQL: ))")
+_MARIA_TAG = r"(?:[^'\n]{1,40}'[^'\n]{0,64}'(?:: |：))?"
+_MARIA_APPLIER = re.compile(r"\A(" + _MARIA_TAG + r"(?:Slave SQL: | SQL: ))")
 _MARIA_APPLIER_END = re.compile(r",? ((?:Gtid \d+-\d+-\d+, )?Internal MariaDB error code: (\d+))\Z")
+# After that line a stopped applier prints every condition of its diagnostics
+# area, the error text again without the statement (Ma/sql/slave.cc:5111
+# "Slave: %s Error_code: %d"; M/sql/rpl_replica.cc:7055 "Replica: %s
+# Error_code: MY-%06d", M/share/messages_to_error_log.txt:1812-1813), and the
+# applier's text under another number when the two differ ("(additional
+# info)", Ma/sql/slave.cc:5093, M/sql/rpl_replica.cc:7039, :1809-1810).
+_MYSQL_CONDITION = re.compile(r"\A((?:Replica|Slave)(?: \(additional info\))?: )")
+_MYSQL_CONDITION_END = re.compile(r" (Error_code: MY-(\d{1,6}))\Z")
+_MARIA_CONDITION = re.compile(r"\A(" + _MARIA_TAG + r"Slave(?: \(additional info\))?: )")
+_MARIA_CONDITION_END = re.compile(r" (Error_code: (\d{1,10}))\Z")
 #: ER_PARSE_ERROR stands in for an applier error whose number the line lost
 #: (cut at 1,023 bytes): the echo rule for 1064 and 1231 applies.
 _UNKNOWN_ERRNO = 1064
@@ -167,14 +179,25 @@ def display_message(message, engine):
     An applier line keeps the server's prefix and suffix (error number,
     MariaDB's GTID) and shows its text as the Replication view does
     (replication.display_error, for the line's error number; a line cut
-    before its number is held to the echo rule). The suffix is cut off first:
+    before its number is held to the echo rule). So does a condition line
+    the applier logs after it ("Slave: <text> Error_code: N", "Replica:
+    <text> Error_code: MY-N", their "(additional info)" forms), for the
+    number in its suffix. The suffix is cut off first:
     dbops.redact reads the quote after a password as doubled and would hide
     the rest of the line. Every other message goes through dbops.redact.
     Unchanged text comes back as read."""
     from .replication import TEXT_HIDDEN, display_error
     prefix = (_MARIA_APPLIER if engine == 'mariadb' else _MYSQL_APPLIER).match(message)
     if prefix is None:
-        return dbops.redact(message)
+        # A condition line: an applier error text and its number.
+        prefix = (_MARIA_CONDITION if engine == 'mariadb' else _MYSQL_CONDITION).match(message)
+        end = prefix and (_MARIA_CONDITION_END if engine == 'mariadb' else _MYSQL_CONDITION_END).search(
+            message, prefix.end())
+        if not end:
+            return dbops.redact(message)
+        body = message[prefix.end():end.start()]
+        shown = display_error(body, int(end.group(2)))
+        return message if shown == body else prefix.group(1) + shown + ' ' + end.group(1)
     end = (_MARIA_APPLIER_END if engine == 'mariadb' else _MYSQL_APPLIER_END).search(message, prefix.end())
     body = message[prefix.end():end.start() if end else len(message)]
     if end is not None:

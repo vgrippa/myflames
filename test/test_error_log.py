@@ -1190,6 +1190,76 @@ class TestCredentialProjection(LogCase):
         for code in report['codes']:
             self.assertNotIn(SECRET, code['sample'])
 
+    def test_mariadb_condition_lines_hide_the_password(self):
+        # FXSEC-R2 R3: after the applier line a stopped applier logs every
+        # condition of its diagnostics area, the text again without its
+        # statement: "Slave: %s Error_code: %d" (Ma/sql/slave.cc:5111) and
+        # "Slave (additional info): %s Error_code: %d" (:5093), after
+        # "Master '<name>': " for a named connection (Ma/sql/log.cc:11924-11934).
+        wrong = "Variable 'default_password_lifetime' can't be set to the value of '" + SECRET + "'"
+        echo = ECHO_1064 % 'MariaDB'
+        applier = mariadb_applier(query_error(echo, 'shop', "ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK"),
+                                  1064, 43)
+        aborted = ("Error running query, slave SQL thread aborted. Fix the problem, and restart the slave SQL "
+                   "thread with \"SLAVE START\". We stopped at log 'mariadb-bin.000001' position 1234; GTID "
+                   "position '0-1-41'")
+        ordinary = "Slave: Duplicate entry '5' for key 'PRIMARY' Error_code: 1062"
+        lines = [('ERROR', applier), ('Warning', 'Slave: %s Error_code: 1064' % echo), ('ERROR', aborted),
+                 ('Warning', 'Slave: %s Error_code: 1231' % wrong),
+                 ('ERROR', 'Slave (additional info): %s Error_code: 1064' % echo),
+                 ('Warning', "Master 'east': Slave: %s Error_code: 1064" % echo),
+                 ('Warning', ordinary),
+                 ('Note', "Slave: connected to master 'repl@src:3306',replication resumed in log 'mariadb-bin.000001' "
+                          "at position 4")]
+        report = self.maria_report(''.join('2026-10-19 20:27:%02d 12 [%s] %s\n' % (n, level, line)
+                                           for n, (level, line) in enumerate(lines)))
+        self.assert_no_secret(report)
+        shown = {entry['logged'][-2:]: entry['message'] for entry in report['entries']
+                 if entry['logged'].startswith('2026-10-19 20:27:')}
+        self.assertEqual(shown['01'], 'Slave: ERROR 1064: %s Error_code: 1064' % TEXT_HIDDEN)
+        self.assertEqual(shown['03'], 'Slave: ERROR 1231: %s Error_code: 1231' % TEXT_HIDDEN)
+        self.assertEqual(shown['04'], 'Slave (additional info): ERROR 1064: %s Error_code: 1064' % TEXT_HIDDEN)
+        self.assertEqual(shown['05'], "Master 'east': Slave: ERROR 1064: %s Error_code: 1064" % TEXT_HIDDEN)
+        # Ordinary condition and replication lines read back unchanged.
+        self.assertEqual(shown['02'], aborted)
+        self.assertEqual(shown['06'], ordinary)
+        self.assertEqual(shown['07'], lines[7][1])
+        for code in report['codes']:
+            self.assertNotIn(SECRET, code['sample'])
+
+    def test_mysql_condition_lines_hide_the_password(self):
+        # FXSEC-R2 R3: MySQL's pair, "Replica: %s Error_code: MY-%06d"
+        # (ER_RPL_REPLICA_ERROR_INFO_FROM_DA, M/sql/rpl_replica.cc:7055,
+        # M/share/messages_to_error_log.txt:1812-1813; "Slave: " before
+        # 8.0.26) and "Replica (additional info): ..." (:7039, :1809-1810).
+        wrong = "Variable 'default_password_lifetime' can't be set to the value of '" + SECRET + "'"
+        echo = ECHO_1064 % 'MySQL'
+        statement = query_error(echo, 'shop', "ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK")
+        ordinary = "Replica: Duplicate entry '5' for key 't.PRIMARY' Error_code: MY-001062"
+        conn = LogConn()
+        conn.rows += [
+            ['2026-10-19 20:27:01.000000', 9, 'Error', 'MY-010584', 'Repl', mysql_applier(statement, 1064)],
+            ['2026-10-19 20:27:02.000000', 9, 'Warning', 'MY-010584', 'Repl', 'Replica: %s Error_code: MY-001064' % echo],
+            ['2026-10-19 20:27:03.000000', 9, 'Warning', 'MY-010584', 'Repl', 'Replica: %s Error_code: MY-001231' % wrong],
+            ['2026-10-19 20:27:04.000000', 9, 'Error', 'MY-010583', 'Repl',
+             'Replica (additional info): %s Error_code: MY-001064' % statement],
+            ['2026-10-19 20:27:05.000000', 9, 'Warning', 'MY-010584', 'Repl', 'Slave: %s Error_code: MY-001064' % echo],
+            ['2026-10-19 20:27:06.000000', 9, 'Warning', 'MY-010584', 'Repl', ordinary],
+        ]
+        report = self.report(conn)
+        self.assert_no_secret(report)
+        shown = {entry['logged'][17:19]: entry['message'] for entry in report['entries']
+                 if entry['logged'].startswith('2026-10-19 20:27:')}
+        self.assertEqual(shown['02'], 'Replica: ERROR 1064: %s Error_code: MY-001064' % TEXT_HIDDEN)
+        self.assertEqual(shown['03'], 'Replica: ERROR 1231: %s Error_code: MY-001231' % TEXT_HIDDEN)
+        self.assertEqual(shown['04'], 'Replica (additional info): ERROR 1064: %s Error_code: MY-001064' % TEXT_HIDDEN)
+        self.assertEqual(shown['05'], 'Slave: ERROR 1064: %s Error_code: MY-001064' % TEXT_HIDDEN)
+        self.assertEqual(shown['06'], ordinary)
+        samples = [code['sample'] for code in report['codes'] if code['error_code'] in ('MY-010584', 'MY-010583')]
+        self.assertTrue(samples)
+        for sample in samples:
+            self.assertNotIn(SECRET, sample)
+
 
 if __name__ == '__main__':
     unittest.main()

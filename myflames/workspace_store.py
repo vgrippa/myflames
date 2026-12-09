@@ -1115,12 +1115,12 @@ class WorkspaceStore:
         """True when the at-rest pass of this version has rewritten the row
         *rowid* of the source *prefix* (done, at or below its watermark; or
         scanned by the pass under way)."""
-        state = _load_scrub_state(conn, self)
-        if not _scrub_current(state, _secret_inventory_hash()):
-            return False
-        if state.get('phase') == 'done' and state.get('done') is True:
-            return rowid <= state[prefix + 'scrubbed_rowid']
-        return rowid <= state[prefix + 'last_rowid']
+        return rowid <= self._scrub_certified_to(conn, prefix)
+
+    def _scrub_certified_to(self, conn, prefix):
+        """The highest rowid of the source *prefix* the pass of this version
+        has rewritten (0: none yet)."""
+        return _scrub_certified_rowid(_load_scrub_state(conn, self), prefix)
 
     def save_session(self, state, revision, client_id='', seq=None):
         """Replace the stored state when *revision* is current. Returns the new
@@ -3004,16 +3004,20 @@ class WorkspaceStore:
             conn.set_progress_handler(stop, 1000)
             try:
                 rows = conn.execute(
-                    "SELECT %s FROM audit WHERE lower(host || ':' || port) = ? "
+                    # The scrub marker in the same statement: a row the pass
+                    # has not rewritten yet is shown as it would store it.
+                    "SELECT %s, rowid, (SELECT value FROM settings WHERE key = ?) FROM audit "
+                    "WHERE lower(host || ':' || port) = ? "
                     "AND COALESCE(ssh, '') = ? AND status IN ('ok', 'unknown') "
                     "AND audit_object_match(operation, target, engine) "
                     "ORDER BY attempted_at DESC, rowid DESC LIMIT 5" % ', '.join(AUDIT_COLUMNS),
-                    (server.lower(), ssh or '')).fetchall()
+                    (_AUDIT_REDACTION_SETTING, server.lower(), ssh or '')).fetchall()
             except sqlite3.OperationalError as exc:
                 if str(exc) == 'interrupted':
                     raise ValueError('Local change history took too long to read. Open the Audit log.')
                 raise
-        return [_audit_record(dict(zip(AUDIT_COLUMNS, row))) for row in rows]
+        scrubbed_to = _scrub_certified_rowid(_scrub_state_of(rows[0][-1], self), '') if rows else 0
+        return [_audit_record(dict(zip(AUDIT_COLUMNS, row)), uncertified=row[-2] > scrubbed_to) for row in rows]
 
     def audit_records(self, since_days=None, server=None, limit=None, status=None, before=None, record_id=None):
         """Audit records, newest first (audit-1.0 shape). *server* matches the
@@ -3058,12 +3062,17 @@ class WorkspaceStore:
                     raise ValueError('That audit record is no longer kept. Refresh the list.')
                 where.append('(attempted_at < ? OR (attempted_at = ? AND rowid < ?))')
                 args.extend([mark[0], mark[0], mark[1]])
-            sql = 'SELECT %s FROM audit%s ORDER BY attempted_at DESC, rowid DESC' % (
+            sql = 'SELECT %s, rowid FROM audit%s ORDER BY attempted_at DESC, rowid DESC' % (
                 ', '.join(AUDIT_COLUMNS), ' WHERE ' + ' AND '.join(where) if where else '')
             if limit:
                 sql += ' LIMIT %d' % limit
+            # A row the at-rest pass has not rewritten yet is shown as the pass
+            # would store it: the audit source is scanned after the small ones
+            # (FXSEC-R2 R4). The marker is read first: a row it certifies was
+            # rewritten before the rows are read.
+            scrubbed_to = self._scrub_certified_to(conn, '')
             rows = conn.execute(sql, args).fetchall()
-        return [_audit_record(dict(zip(AUDIT_COLUMNS, row))) for row in rows]
+        return [_audit_record(dict(zip(AUDIT_COLUMNS, row)), uncertified=row[-1] > scrubbed_to) for row in rows]
 
     def audit_purge(self, older_than_days):
         """Delete audit records older than *older_than_days* (0 deletes all). Returns the count."""
@@ -3726,10 +3735,14 @@ _AUDIT_SCRUB_BUDGET_SECONDS = 0.5
 # Version 7 (3.7.1) projects the applier texts of replication skip rows as
 # the Replication view does (_project_skip_audit): 3.7.0 stored them through
 # dbops.redact only. It also reaches stores a 3.7.1 pre-release left at 6.
+# Version 8 (3.7.1) also projects the skip messages 3.7.0 stored without
+# their closing mark (a statement that ends at the password: the text runs to
+# the end of the message), and rescans stores a 3.7.1 pre-release marked
+# done at 7 before its scan projected skip rows (FXSEC-R2 R1, R2).
 # SQL fragments here are constants, never data loaded from the marker. A
 # source other than the audit table names exactly one column: the one the
 # scrub rewrites.
-_AUDIT_SCRUB_VERSION = 7
+_AUDIT_SCRUB_VERSION = 8
 # Scan order: the small sources first, so one open cleans them even behind a
 # large audit log (FXSEC-AB L2); parameter snapshots, the largest, last.
 _AUDIT_SCRUB_SOURCES = (
@@ -3758,7 +3771,12 @@ def _secret_inventory_hash():
 def _load_scrub_state(conn, store=None):
     """Read the marker every time, reusing only an unchanged raw value's parse."""
     row = conn.execute('SELECT value FROM settings WHERE key = ?', (_AUDIT_REDACTION_SETTING,)).fetchone()
-    raw = row[0] if row else None
+    return _scrub_state_of(row[0] if row else None, store)
+
+
+def _scrub_state_of(raw, store=None):
+    """A copy of the marker text *raw* parsed, reusing *store*'s parse of
+    the same text."""
     cached = getattr(store, '_audit_secret_scrub_state', None)
     if cached is not None and cached[0] == raw:
         value = cached[1]
@@ -3804,6 +3822,17 @@ def _parse_scrub_state(raw):
 def _scrub_current(state, inventory):
     return (state is not None and state.get('inventory') == inventory
             and state.get('version') == _AUDIT_SCRUB_VERSION)
+
+
+def _scrub_certified_rowid(state, prefix):
+    """The highest rowid of the source *prefix* the pass of this version has
+    rewritten, by the marker *state* (done: its watermark; under way: the
+    scan's last_rowid; another version or inventory: 0)."""
+    if not _scrub_current(state, _secret_inventory_hash()):
+        return 0
+    if state.get('phase') == 'done' and state.get('done') is True:
+        return state[prefix + 'scrubbed_rowid']
+    return state[prefix + 'last_rowid']
 
 
 def _scrub_done(state, inventory):
@@ -4220,6 +4249,9 @@ _SKIP_OPERATIONS = ('replication_skip', 'replication_skip_loop')
 _SKIP_RESULT_TEXT = re.compile(r"(?:Skipped|The skip script completed for) .*? \(error (\d+): ", re.S)
 _SKIP_LOOP_TEXT = re.compile(r"Error (\d+): ")
 _SKIP_REFUSAL_END = '): someone may have fixed or skipped it already.'
+#: The last sentence of a 3.7.0 skip result (replication._skip_message at v3.7.0, :2406-2407).
+_SKIP_RESULT_ENDS = (' The skipped transaction is missing on this replica now; verify the affected tables.',
+                     ' Inspect replication and the counter before retrying; no progress was verified.')
 _SKIP_REFUSAL_NEXT = re.compile(
     r"; the (?:error time|worker error (?:number|message|time|table)|failing GTID|relay log (?:file|position)|"
     r"applied source (?:log file|position)|source (?:host|port|UUID|server ID)) is now ")
@@ -4257,11 +4289,20 @@ def _skip_message_spans(message, operation, target):
     result = _SKIP_RESULT_TEXT.match(message)
     if operation == 'replication_skip_loop' and loop:
         spans.append((loop.end(), len(message), int(loop.group(1))))
-    elif result and message.rfind(').') > result.end():
+    elif result:
         # The sentences after the text hold no ")."; a later one only hides more.
-        spans.append((result.end(), message.rfind(').'), int(result.group(1))))
-    elif ' changed since you confirmed (' in message and message.rfind(_SKIP_REFUSAL_END) > 0:
+        # 3.7.0 stored the message through redact, which hides the rest of a
+        # message whose statement ends at the credential (the server's closing
+        # quote reads as a doubled one), the ")." and the closing sentences
+        # included: without them the text runs to the end of the message.
+        end = message.rfind(').')
+        if end <= result.end() or not message.endswith(_SKIP_RESULT_ENDS):
+            end = len(message)
+        spans.append((result.end(), end, int(result.group(1))))
+    elif ' changed since you confirmed (' in message:
         tail, start = message.rfind(_SKIP_REFUSAL_END), 0
+        if tail <= 0:
+            tail = len(message)  # The closing sentence was hidden with the text (see above).
         for label, number_label, number in (
                 ('the error message is now ', 'the error number is now ', target.get('last_sql_errno')),
                 ('the worker error message is now ', 'the worker error number is now ', worker.get('errno'))):
@@ -4360,9 +4401,11 @@ def _loads(text):
     return _audit_loads(text)[0]
 
 
-def _audit_record(row):
+def _audit_record(row, uncertified=False):
     """One audit row in the audit-1.0 record shape; ``connection.ssh`` (the
-    SSH target) only for a connection through SSH."""
+    SSH target) only for a connection through SSH. An *uncertified* row (the
+    at-rest pass has not rewritten it yet) is shown as _scrub_audit_row would
+    store it."""
     record = {
         'id': row['id'], 'attempted_at': row['attempted_at'], 'finished_at': row['finished_at'],
         'status': row['status'], 'outcome': row['outcome'],
@@ -4385,6 +4428,10 @@ def _audit_record(row):
         record['connection']['ssh'] = row['ssh']
     try:
         raw_fields = tuple(row[column] for column in _AUDIT_DETAIL_COLUMNS)
+        if uncertified:
+            changes = _scrub_audit_row(*raw_fields, operation=row['operation'], status=row['status'],
+                                       error_code=row['error_code'])
+            raw_fields = tuple(changes.get(column, raw) for column, raw in zip(_AUDIT_DETAIL_COLUMNS, raw_fields))
         _fields, clean, _unreadable = _audit_details(raw_fields, operation=row['operation'])
         record.update(zip(_AUDIT_DETAIL_COLUMNS, clean))
         if record['statements'] is None:

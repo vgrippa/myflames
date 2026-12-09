@@ -666,19 +666,30 @@ try {
     // during the scroll window.
     await page.waitForNetworkIdle({ idleTime: 150, timeout: 5000 }).catch(() => {});
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
-    // Under load CodeMirror can measure the 300 lines after this point; set
-    // scrollTop only once there is room to scroll, or it stays 0.
-    await until(async () => page.$eval(".cm-scroller", (el) => el.scrollHeight - el.clientHeight > 1200),
-      "step 9: the editor measured enough lines to scroll");
+    // The visible Query editor's scroller (the parent of its .sql-editor
+    // content): another editor, such as a hidden tab or step 6's hidden
+    // mount, can come first in the DOM. Under load CodeMirror can measure the
+    // 300 lines after this point, so scroll only once there is room.
+    const roomToScroll = () => page.evaluate(() => {
+      const content = [...document.querySelectorAll(".query-lab .sql-editor")].find((el) => el.offsetParent !== null);
+      const el = content && content.closest(".cm-scroller");
+      return el ? el.scrollHeight - el.clientHeight : -1;
+    });
+    await until(async () => (await roomToScroll()) > 1200, "step 9: the visible editor measured enough lines to scroll");
     const settled = await commits();
-    await page.$eval(".cm-scroller", (el) => {
+    await page.evaluate(() => {
+      const content = [...document.querySelectorAll(".query-lab .sql-editor")].find((el) => el.offsetParent !== null);
+      const el = content.closest(".cm-scroller");
       el.scrollTop = 1200;
       el.scrollLeft = 40;
     });
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
     await pause(60);
     assert.equal(await commits(), settled, "step 9: scrolling .cm-scroller caused no React commit");
-    const scrolled = await page.$eval(".cm-scroller", (el) => el.scrollTop > 0);
+    const scrolled = await page.evaluate(() => {
+      const content = [...document.querySelectorAll(".query-lab .sql-editor")].find((el) => el.offsetParent !== null);
+      return content.closest(".cm-scroller").scrollTop > 0;
+    });
     assert.ok(scrolled, "step 9: the editor actually scrolled");
     stepDone("9. Scrolling the editor causes no React commit");
   }

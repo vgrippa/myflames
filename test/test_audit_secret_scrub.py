@@ -354,7 +354,7 @@ class TestAuditSecretScrub(unittest.TestCase):
                 self._assert_pw34_secrets_gone(store, ids)
                 marker = self._scrub_marker()
                 self.assertEqual(marker['version'], workspace_store._AUDIT_SCRUB_VERSION)
-                self.assertEqual(marker['version'], 7)
+                self.assertEqual(marker['version'], 8)
                 self.assertTrue(marker['done'])
                 self.assertEqual(marker['phase'], 'done')
                 self.assertIn('saved_scrubbed_rowid', marker)
@@ -368,7 +368,7 @@ class TestAuditSecretScrub(unittest.TestCase):
         store = WorkspaceStore(self.path)
         store._connect().close()
         marker = self._scrub_marker()
-        self.assertEqual(marker['version'], 7)
+        self.assertEqual(marker['version'], 8)
         self.assertTrue(marker['done'])
 
         with mock.patch.object(workspace_store, '_scrub_audit_row',
@@ -1560,6 +1560,23 @@ _SKIP_WORKER = ("Worker 1 failed executing transaction 'ANONYMOUS' at source log
                 + _SKIP_ECHO)
 _SKIP_CLEAN = ("Error 'Duplicate entry '5' for key 't.PRIMARY'' on query. Default database: 'shop'. "
                "Query: 'INSERT INTO t VALUES (5)'")
+_SKIP_GTID = 'aaaaaaaa-0000-0000-0000-000000000001:5'
+# FXSEC-R2 R2: a failed statement that ends at the password, as 3.7.0 stored
+# its applier text (dbops.redact read the server's closing quote as a doubled
+# one and hid the rest). Checked against rows the real v3.7.0 package wrote
+# (replication._skip_message, verify_identity, AuditTrail): the messages
+# byte for byte, target and after value for value.
+_SKIP_NEAR = ("Error 'You have an error in your SQL syntax; check the manual that corresponds to your MySQL server "
+              "version for the right syntax to use near %s at line 1' on query. Default database: 'shop'. Query: '%s'")
+_SKIP_AT_END = {
+    'create': (1064, _SKIP_NEAR % ("''%s''" % SKIP_PW, "CREATE USER 'u'@'%' IDENTIFIED BY '[redacted]")),
+    'alter': (1064, _SKIP_NEAR % ("'%s''" % SKIP_PW, "ALTER USER u IDENTIFIED BY '[redacted]")),
+    'grant': (1064, _SKIP_NEAR % ("''%s''" % SKIP_PW, "GRANT ALL ON *.* TO u IDENTIFIED BY '[redacted]")),
+    '1231': (1231, "Error 'Variable 'default_password_lifetime' can't be set to the value of '%s'' on query. "
+                   "Default database: 'shop'. Query: 'ALTER USER u IDENTIFIED BY '[redacted]'" % SKIP_PW),
+}
+_SKIP_WORKER_PREFIX = ("Worker 1 failed executing transaction '%s' at source log binlog.000002, end_log_pos 1189; "
+                       % _SKIP_GTID)
 
 
 class TestReplicationSkipAuditScrub(unittest.TestCase):
@@ -1584,7 +1601,6 @@ class TestReplicationSkipAuditScrub(unittest.TestCase):
         _skip_message :2390-2392, check_expect diffs :2268-2282, loop
         unselected_error :3316): target and after through redact_value,
         the message through redact (dbops._json, _finish_fields)."""
-        WorkspaceStore(self.path)._connect().close()
         redact = dbops.redact
         identity = {'channel': '', 'method': 'empty_gtid_transaction', 'server_identity': {'server_uuid': 'u1'},
                     'last_sql_errno': 3030, 'last_sql_error': 'Worker 1 stopped: an earlier failure.',
@@ -1615,16 +1631,24 @@ class TestReplicationSkipAuditScrub(unittest.TestCase):
                           message="Skipped transaction %s on channel '' (error 1062: %s).%s"
                                   % (clean['gtid'], _SKIP_CLEAN, tail)),
         }
+        for row in rows.values():
+            row.update(target=dbops.redact_value(row['target']), message=redact(row['message']),
+                       after=dbops.redact_value(row['after']) if row.get('after') else None)
+        return self._store(rows, version)
+
+    def _store(self, rows, version):
+        """Insert *rows* (target, after and message as 3.7.0 stored them)
+        under a done marker of scrub *version*."""
+        WorkspaceStore(self.path)._connect().close()
         ids = {}
         with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
             for name, row in rows.items():
                 ids[name] = _insert_raw_audit(
                     conn, operation=row['operation'], status=row.get('status', 'ok'), engine='mysql',
-                    statements=['/*myflames:replication-skip*/ SET GTID_NEXT = \'%s\'' % identity['gtid']],
-                    target=json.dumps(dbops.redact_value(row['target']), ensure_ascii=False),
-                    after=(json.dumps(dbops.redact_value(row['after']), ensure_ascii=False)
-                           if row.get('after') else None),
-                    message=redact(row['message']))
+                    statements=['/*myflames:replication-skip*/ SET GTID_NEXT = \'%s\'' % _SKIP_GTID],
+                    target=json.dumps(row['target'], ensure_ascii=False),
+                    after=json.dumps(row['after'], ensure_ascii=False) if row.get('after') else None,
+                    message=row['message'])
             marker = {'inventory': workspace_store._secret_inventory_hash(), 'version': version,
                       'phase': 'done', 'done': True}
             for prefix, table, _columns, predicate, args in workspace_store._AUDIT_SCRUB_SOURCES:
@@ -1675,8 +1699,10 @@ class TestReplicationSkipAuditScrub(unittest.TestCase):
             self.assertIn(SKIP_PW, ' '.join(text or '' for text in before[ids[name]]), name)
         self._assert_scrubbed(ids, before)
 
-    def test_prerelease_stores_at_5_and_6_are_scrubbed_once(self):
-        for version in (5, 6):
+    def test_prerelease_stores_at_5_to_7_are_scrubbed_once(self):
+        # 7: a 3.7.1 pre-release marked the store done before its scan
+        # projected skip rows (FXSEC-R2 R1, R2).
+        for version in (5, 6, 7):
             with self.subTest(version=version):
                 if self.path.exists():
                     self.path.unlink()
@@ -1687,6 +1713,70 @@ class TestReplicationSkipAuditScrub(unittest.TestCase):
                     WorkspaceStore(self.path)._connect().close()
                 self.assertEqual(redact.call_count, 0)
                 self.assertEqual(self._rows(), after)
+
+    def _seed_ending_at_the_password(self, version):
+        """The skip result (single-threaded and worker) and refusal rows
+        3.7.0 stored for a failed statement that ends at the password: the
+        stored message stops at the statement's '[redacted]', without the
+        ")." and the closing sentences (the 1231 refusal too)."""
+        identity = {'channel': '', 'method': 'empty_gtid_transaction', 'server_identity': {'server_uuid': 'u1'},
+                    'last_sql_error_timestamp': '2026-11-30 10:00:00', 'gtid': _SKIP_GTID,
+                    'position': {'relay_log_file': 'r.1', 'relay_log_pos': 4, 'exec_file': 'b.1', 'exec_pos': 4},
+                    'source': {'host': 'src', 'port': 3306, 'uuid': None, 'server_id': 1}}
+        after = {'present': True, 'io_running': 'Yes', 'sql_running': 'No', 'lag_s': None, 'status': 'problem'}
+        rows = {}
+        for name, (errno, text) in _SKIP_AT_END.items():
+            refused = dict(identity, last_sql_errno=1062, last_sql_error='old text',
+                           worker_error={'errno': 1062, 'message': 'old worker text',
+                                         'timestamp': '2026-11-30 10:00:00', 'table': None})
+            rows[name + '/refused'] = dict(
+                operation='replication_skip', status='refused', target=refused,
+                message="Channel '' changed since you confirmed (the error number is now %d; the error message is "
+                        "now %s[redacted]' at source log binlog.000002, end_log_pos 1189; %s" % (errno, text, text))
+            if name == '1231':
+                continue  # 3.7.0 hid its skip results from the value's quote on (no password left).
+            rows[name + '/skip'] = dict(
+                operation='replication_skip', status='error',
+                target=dict(identity, last_sql_errno=errno, last_sql_error=text),
+                after=dict(after, last_sql_errno=errno, last_sql_error=text, passed=False),
+                message="The skip script completed for transaction %s on channel '' (error %d: %s"
+                        % (_SKIP_GTID, errno, text))
+            rows[name + '/worker'] = dict(
+                operation='replication_skip', status='ok',
+                target=dict(identity, last_sql_errno=3030, last_sql_error='Worker 2 stopped: an earlier failure.',
+                            worker_error={'errno': errno, 'message': _SKIP_WORKER_PREFIX + text,
+                                          'timestamp': '2026-11-30 10:00:00', 'table': None}),
+                after=dict(after, last_sql_errno=0, last_sql_error=None, passed=True),
+                message="Skipped transaction %s on channel '' (error %d: %s%s"
+                        % (_SKIP_GTID, errno, _SKIP_WORKER_PREFIX, text))
+        return self._store(rows, version)
+
+    def test_3_7_0_messages_that_end_at_the_password_are_hidden(self):
+        # FXSEC-R2 R2: without the closing mark the quoted text runs to the
+        # end of the message. 7: a pre-release store marked done before this.
+        from myflames.replication import TEXT_HIDDEN
+        for version in (4, 7):
+            with self.subTest(version=version):
+                if self.path.exists():
+                    self.path.unlink()
+                ids, before = self._seed_ending_at_the_password(version)
+                self.assertEqual(len(ids), 10)
+                for name, row_id in ids.items():
+                    self.assertIn(SKIP_PW, ' '.join(text or '' for text in before[row_id]), name)
+                records = {record['id']: record for record in WorkspaceStore(self.path).audit_records()}
+                rows = self._rows()
+                for name, row_id in ids.items():
+                    for label, text in zip(('target', 'after', 'message', 'record'),
+                                           rows[row_id] + (json.dumps(records[row_id], ensure_ascii=False),)):
+                        self.assertNotIn(SKIP_PW, text or '', '%s %s' % (name, label))
+                    self.assertIn(TEXT_HIDDEN, records[row_id]['message'], name)
+                self.assertNotIn(SKIP_PW.encode('utf-8'), self.path.read_bytes())
+                self.assertEqual(records[ids['create/skip']]['message'],
+                                 "The skip script completed for transaction %s on channel '' (error 1064: "
+                                 "ERROR 1064: %s" % (_SKIP_GTID, TEXT_HIDDEN))
+                self.assertEqual(records[ids['1231/refused']]['message'],
+                                 "Channel '' changed since you confirmed (the error number is now 1231; the error "
+                                 "message is now ERROR 1231: %s" % TEXT_HIDDEN)
 
 
 
@@ -1864,6 +1954,44 @@ class TestInvestigationScrubFollowUp(unittest.TestCase):
             store.load_session()
         self.assertEqual(redact.call_count, 0)
         self.assertEqual(certified['evidence'], json.loads(self._payload('inv'))['evidence'])
+
+    def test_r4_audit_reads_project_rows_behind_an_unfinished_pass(self):
+        # FXSEC-R2 R4: the audit source is scanned after the investigations.
+        # A 3.7.0 row the first open cannot reach reads as the pass would
+        # store it, in the Audit log and in an object's change history.
+        rds_pw = 'RdsPw-audit'
+        rds_call = "CALL mysql.rds_set_external_source('h', 3306, 'repl', '%s', 'f', 4, 1)" % rds_pw
+        index = {'schema': 's', 'table': 't', 'index': 'i'}
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            listed = _insert_raw_audit(conn, operation='editor_run', statements=[rds_call])
+            changed = _insert_raw_audit(conn, operation='editor_run', target={'alter_table': index},
+                                        statements=['ALTER TABLE s.t ADD INDEX i (a)', rds_call])
+            conn.commit()
+        self._insert('a', self._bundle('a'))
+        self._insert('b', self._bundle('b'))
+        # Each investigation costs a whole 0.5 s budget: every open stops
+        # in that source, before the audit table.
+        clock = [0.0]
+        real = workspace_store._scrub_investigation_row
+
+        def slow(payload):
+            clock[0] += 1.0
+            return real(payload)
+        with mock.patch('time.monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(workspace_store, '_scrub_investigation_row', side_effect=slow):
+            store = WorkspaceStore(self.path)
+            records = store.audit_records()
+            history = store.audit_object_records('db.local:3306', 'index', index)
+        self.assertEqual(sorted(record['id'] for record in records), sorted([listed, changed]))
+        self.assertEqual([record['id'] for record in history], [changed])
+        for label, value in (('audit_records', records), ('audit_object_records', history)):
+            self.assertNotIn(rds_pw, json.dumps(value, ensure_ascii=False), label)
+        self.assertIn('[redacted]', ' '.join(records[0]['statements']))
+        # The pass has not reached the audit rows: the read projected them.
+        stored = self._sql('SELECT statements FROM audit')
+        self.assertTrue(all(rds_pw in row[0] for row in stored))
+        self.assertFalse(json.loads(self._sql('SELECT value FROM settings WHERE key = ?', (
+            workspace_store._AUDIT_REDACTION_SETTING,))[0][0])['done'])
 
 if __name__ == '__main__':
     unittest.main()
