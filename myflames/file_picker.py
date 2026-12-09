@@ -9,7 +9,8 @@ Public API:
 choose_file() takes no arguments: the helper executable, the script, the
 prompt and the file types are fixed constants, never caller input (the same
 rules as folder_picker.choose_directory, whose process-wide lock it shares,
-so only one native dialog is open at a time). The dialog offers .csv, .tsv
+so only one native dialog is open at a time; every Windows dialog here runs
+with folder_picker.chooser_environment()). The dialog offers .csv, .tsv
 and .txt files; the user can still pick another file where the platform
 allows it, and check_file decides.
 
@@ -494,7 +495,8 @@ def _launch_sql(platform):
     if platform == 'win32':
         system_root = os.environ.get('SystemRoot') or os.environ.get('SYSTEMROOT') or r'C:\Windows'
         powershell = os.path.join(system_root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-        return _run_dialog([powershell] + list(_WINDOWS_FLAGS) + [_WINDOWS_SQL_SCRIPT])
+        return _run_dialog([powershell] + list(_WINDOWS_FLAGS) + [_WINDOWS_SQL_SCRIPT],
+                           env=folder_picker.chooser_environment())
     if platform.startswith('linux'):
         return _run_dialog([_ZENITY] + list(_ZENITY_SQL_ARGS), cancel_codes=(1,))
     raise ValueError('No native file chooser is available on this platform (%s).%s' % (platform, _MANUAL_FALLBACK))
@@ -509,7 +511,8 @@ def _launch_save(platform, suggested):
     if platform == 'win32':
         system_root = os.environ.get('SystemRoot') or os.environ.get('SYSTEMROOT') or r'C:\Windows'
         powershell = os.path.join(system_root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-        return _run_dialog([powershell] + list(_WINDOWS_FLAGS) + [_WINDOWS_SAVE_SCRIPT], env=env)
+        return _run_dialog([powershell] + list(_WINDOWS_FLAGS) + [_WINDOWS_SAVE_SCRIPT],
+                           env=dict(folder_picker.chooser_environment(), MYFLAMES_SAVE_NAME=suggested))
     if platform.startswith('linux'):
         # zenity cancels with exit code 1 and empty stdout; when neither
         # zenity nor kdialog exists there is no save dialog (writing has no
@@ -592,7 +595,8 @@ def _launch(platform):
     if platform == 'win32':
         system_root = os.environ.get('SystemRoot') or os.environ.get('SYSTEMROOT') or r'C:\Windows'
         powershell = os.path.join(system_root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-        return _run_dialog([powershell] + list(_WINDOWS_FLAGS) + [_WINDOWS_SCRIPT])
+        return _run_dialog([powershell] + list(_WINDOWS_FLAGS) + [_WINDOWS_SCRIPT],
+                           env=folder_picker.chooser_environment())
     if platform.startswith('linux'):
         # zenity cancels with exit code 1 and empty stdout.
         return _run_dialog([_ZENITY] + list(_ZENITY_ARGS), cancel_codes=(1,))

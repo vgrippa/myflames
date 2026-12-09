@@ -3,6 +3,7 @@
 All transports are patched build_opener transports, as in test_app_update:
 no sockets, Oracle downloads, gpg, or archive executables are needed.
 """
+import contextlib
 import copy
 from email.message import Message
 import hashlib
@@ -11,6 +12,8 @@ import json
 import ntpath
 import os
 from pathlib import Path
+import re
+import shutil
 import socket
 import ssl
 import stat
@@ -21,8 +24,9 @@ import tarfile
 import tempfile
 import threading
 import time
+import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call as mock_call, patch
 import urllib.error
 import urllib.request
 import zipfile
@@ -1159,6 +1163,39 @@ class ManagedShellTests(unittest.TestCase):
         self.assertEqual(response.read_count, 0)
         self.assertEqual(handler.parent.open.call_args[1]['timeout'], 15)
 
+    def test_extract_and_publish_give_tree_os_calls_the_extended_path(self):
+        # Fails if any OS call inside a stage, installed or retired tree skips
+        # connector.extended_path (a Store copy's paths pass 260 characters).
+        mark, spelling = marked_spelling()
+        calls = []
+        self.configure('win32-x64', extras=[('dir', 'lib/Python3.13/Lib', b''),
+                                            ('file', 'lib/Python3.13/Lib/deep.py', b'deep')])
+        with patch.object(shell.connector, 'extended_path', side_effect=spelling), \
+                record_os_paths(calls, 'open', 'mkdir', 'chmod', 'lstat', 'stat', 'replace', 'listdir', 'unlink'):
+            self.assertEqual(self.finish()['state'], 'done')
+            # A new pin retires the first tree, then removes it.
+            self.configure('win32-x64', extras=[('file', 'newfile', b'new')])
+            self.assertEqual(self.finish()['state'], 'done')
+        inside_stage = [(name, path) for name, path in calls if re.search(r'\.mysqlsh-stage-[^/\\]+[/\\]', path)]
+        self.assertTrue({'open', 'mkdir', 'chmod', 'lstat'} <= {name for name, path in inside_stage}, inside_stage)
+        opened = [path for name, path in inside_stage if name == 'open']
+        self.assertTrue(any(path.endswith('deep.py') for path in opened), opened)
+        self.assertTrue(any(path.endswith('myflames-shell.json') for path in opened), opened)
+        self.assertEqual([call for call in inside_stage if not call[1].startswith(mark)], [])
+        trees = [(name, path) for name, path in calls if name in ('replace', 'rmtree') and re.search(
+            r'(?:\.mysqlsh-stage-[^/\\]+|\.retire-[0-9a-f]{32}|mysqlsh-[0-9.]+-win32-x64)$', path)]
+        self.assertTrue(any('.retire-' in path for name, path in trees if name == 'rmtree'), trees)
+        self.assertTrue(any('.mysqlsh-stage-' in path for name, path in trees if name == 'replace'), trees)
+        self.assertEqual([call for call in trees if not call[1].startswith(mark)], [])
+        listings = [path for name, path in calls if name == 'listdir']
+        self.assertTrue(listings and all(path.startswith(mark) for path in listings), listings)
+        removed = [path for name, path in calls if name == 'unlink' and '.mysqlsh-download-' in path]
+        self.assertTrue(removed and all(path.startswith(mark) for path in removed), removed)
+        target = Path(shell.installed_bin_dir()).parent
+        self.assertEqual((target / 'newfile').read_bytes(), b'new')
+        self.assertFalse(any(self.directory.glob('.retire-*')))
+        self.assertFalse(any(self.directory.glob('.mysqlsh-*')))
+
 
 class WindowsToolsDirectoryTests(unittest.TestCase):
     """Exercise Windows folder policy without a Windows filesystem or sockets."""
@@ -1546,6 +1583,455 @@ class LockAndBinaryTests(unittest.TestCase):
                 exe.write_bytes(broken)
                 with self.assertRaises(shell.Refused):
                     shell._check_pe(str(exe))
+
+
+# A Microsoft Store copy's tools folder (122 characters) and the path that
+# failed there with LongPathsEnabled=0: 263 characters, one of 1,722 Shell
+# 9.7.0 members at or over 260 under that folder (win11-2 lab, 2026-12-09).
+STORE_TOOLS = (r'C:\Users\tester\AppData\Local\Packages\ViniciusGrippa.myflames_y4hxs55rx2ny4'
+               r'\LocalCache\Local\myflames-desktop-store\tools')
+STORE_DEEP_RELATIVE = (r'lib\mysqlsh\plugins\gui_plugin\debugger\scripts\regression\sql_editor'
+                       r'\columns_ordered_by_ordinal_position.js')
+STORE_DEEP_FILE = STORE_TOOLS + r'\mysqlsh\.mysqlsh-stage-gpjwm_uq' + '\\' + STORE_DEEP_RELATIVE
+
+
+def marked_spelling():
+    """A stand-in for connector.extended_path that this host's OS accepts.
+
+    POSIX cannot open extended-length Windows paths, so the stand-in adds a
+    leading '/.' (the same file); Windows uses the real extended form. A call
+    site that skips the helper reaches the OS without the mark.
+    """
+    real = shell.connector.extended_path
+    if os.name == 'nt':
+        return '\\\\?\\', lambda path, nt=None: real(path, nt=True)
+    return '/./', lambda path, nt=None: (os.fspath(path) if os.fspath(path).startswith('/./')
+                                         else '/.' + os.fspath(path))
+
+
+@contextlib.contextmanager
+def record_os_paths(calls, *names):
+    """Record the path arguments the named os functions, rmtree and (when
+    named) os.path.realpath receive. realpath's own lstat calls build their
+    paths from the argument it got, so they are not recorded.
+    """
+    inside_realpath = threading.local()
+    with contextlib.ExitStack() as stack:
+        for name in names:
+            module = os.path if name == 'realpath' else os
+
+            def call(*args, _original=getattr(module, name), _name=name, **kwargs):
+                if not getattr(inside_realpath, 'value', False):
+                    calls.extend((_name, os.fspath(arg)) for arg in args[:2] if isinstance(arg, (str, os.PathLike)))
+                if _name != 'realpath':
+                    return _original(*args, **kwargs)
+                inside_realpath.value = True
+                try:
+                    return _original(*args, **kwargs)
+                finally:
+                    inside_realpath.value = False
+            stack.enter_context(patch.object(module, name, side_effect=call))
+
+        def rmtree(path, *args, _original=shutil.rmtree, **kwargs):
+            calls.append(('rmtree', os.fspath(path)))
+            return _original(path, *args, **kwargs)
+        stack.enter_context(patch.object(shell.shutil, 'rmtree', side_effect=rmtree))
+        yield calls
+
+
+class ExtendedPathTests(unittest.TestCase):
+    """The one spelling rule for OS calls inside a MySQL Shell tree."""
+
+    def test_windows_form_is_absolute_normalized_and_prefixed(self):
+        extended = shell.connector.extended_path
+        self.assertEqual(extended(r'C:\a\..\b', nt=True), r'\\?\C:\b')
+        self.assertEqual(extended('C:/a/b', nt=True), r'\\?\C:\a\b')
+        self.assertEqual(extended(r'\\server\share\x\..\y', nt=True), r'\\?\UNC\server\share\y')
+        with patch.object(os, 'getcwd', return_value=r'C:\work'):
+            self.assertEqual(extended(r'tools\mysqlsh', nt=True), r'\\?\C:\work\tools\mysqlsh')
+        self.assertEqual(len(STORE_DEEP_FILE), 263)
+        self.assertEqual(extended(STORE_DEEP_FILE, nt=True), '\\\\?\\' + STORE_DEEP_FILE)
+
+    def test_already_extended_and_posix_paths_are_unchanged(self):
+        extended = shell.connector.extended_path
+        for path in (r'\\?\C:\x\..\y', r'\\?\UNC\server\share\x', r'\\.\pipe\x'):
+            with self.subTest(path=path):
+                self.assertEqual(extended(path, nt=True), path)
+        for path in ('/tmp/x/../y', r'C:\a\..\b', 'relative/x', r'\\server\share', r'\\?\C:\x'):
+            with self.subTest(path=path):
+                self.assertEqual(extended(path, nt=False), path)
+                self.assertEqual(shell.connector.logical_path(path, nt=False), path)
+        if os.name != 'nt':
+            self.assertEqual(extended('/tmp/x'), '/tmp/x')
+            self.assertEqual(extended(Path('/tmp/x')), '/tmp/x')
+
+    def test_logical_path_undoes_only_drive_and_unc_forms(self):
+        logical = shell.connector.logical_path
+        self.assertEqual(logical(r'\\?\C:\Users\x', nt=True), r'C:\Users\x')
+        self.assertEqual(logical(r'\\?\C:', nt=True), 'C:')
+        self.assertEqual(logical(r'\\?\UNC\server\share\x', nt=True), r'\\server\share\x')
+        # A volume path keeps its prefix, so "must be local" checks refuse it.
+        self.assertEqual(logical(r'\\?\Volume{0}\x', nt=True), r'\\?\Volume{0}\x')
+        self.assertEqual(logical(r'C:\x', nt=True), r'C:\x')
+        for path in (r'C:\a\..\b', r'\\server\share\x'):
+            with self.subTest(path=path):
+                self.assertEqual(logical(shell.connector.extended_path(path, nt=True), nt=True),
+                                 ntpath.normpath(path))
+
+
+class LongPathErrorTests(unittest.TestCase):
+    GENERIC = 'MySQL Shell could not be installed. Check the tools folder and available disk space.'
+
+    def store_error(self, name=STORE_DEEP_FILE, winerror=None):
+        error = FileNotFoundError(2, 'No such file or directory', name)
+        if winerror is not None:
+            error.winerror = winerror  # Only Windows fills it in.
+        return error
+
+    def test_windows_long_path_names_the_length_and_that_nothing_was_installed(self):
+        text = shell._error_text(self.store_error(), nt=True)
+        self.assertEqual(text, 'MySQL Shell could not be installed: a file path inside the tools folder '
+                               'is longer than Windows allows (263 characters). Nothing was installed.')
+        # Windows' own codes: "too long" at any length, "path not found" for a
+        # folder past CreateDirectory's 248-character limit.
+        short = STORE_TOOLS + r'\mysqlsh\x'
+        self.assertIn('(%d characters). Nothing' % len(short), shell._error_text(self.store_error(short, 206), nt=True))
+        folder = (STORE_TOOLS + '\\' + 'f' * 200)[:250]
+        self.assertIn('(250 characters). Nothing', shell._error_text(self.store_error(folder, 3), nt=True))
+
+    def test_other_failures_keep_their_messages(self):
+        self.assertEqual(shell._error_text(self.store_error(), nt=False), self.GENERIC)
+        self.assertEqual(shell._error_text(self.store_error(STORE_TOOLS + r'\mysqlsh\x'), nt=True), self.GENERIC)
+        self.assertEqual(shell._error_text(self.store_error(STORE_TOOLS + r'\mysqlsh\x', 3), nt=True), self.GENERIC)
+        # An extended path has no 260 limit: a missing file there is not a length problem.
+        self.assertEqual(shell._error_text(self.store_error('\\\\?\\' + STORE_DEEP_FILE), nt=True), self.GENERIC)
+        self.assertEqual(shell._error_text(OSError('secret detail'), nt=True), self.GENERIC)
+        self.assertEqual(shell._error_text(shell.Refused('A plain refusal.'), nt=True), 'A plain refusal.')
+        self.assertEqual(shell._error_text(zipfile.BadZipFile('x'), nt=True),
+                         'The MySQL Shell archive could not be read safely.')
+
+    def test_log_line_names_type_errno_and_length_but_never_the_path(self):
+        stream = io.StringIO()
+        with patch.object(shell.sys, 'stderr', stream):
+            shell._log_failure(self.store_error(winerror=3), nt=True)
+            shell._log_failure(OSError('secret detail'), nt=True)
+            shell._log_failure(zipfile.BadZipFile('secret detail'), nt=True)
+        self.assertEqual(stream.getvalue().splitlines(), [
+            'myflames: MySQL Shell install failed (FileNotFoundError, errno 2, winerror 3, '
+            'path of 263 characters, longer than Windows allows).',
+            'myflames: MySQL Shell install failed (OSError).',
+            'myflames: MySQL Shell install failed (BadZipFile).'])
+
+    def test_log_line_prints_only_numeric_codes_never_exception_text(self):
+        # OSError('a', 'b') stores its first argument as errno and the second
+        # as strerror; a winerror can be anything a caller assigned.
+        odd = OSError(2, 'x')
+        odd.winerror = 'secret three'
+        flag = OSError(True, 'secret four')
+        flag.winerror = False
+        for nt in (True, False):
+            with self.subTest(nt=nt):
+                stream = io.StringIO()
+                with patch.object(shell.sys, 'stderr', stream):
+                    shell._log_failure(OSError('secret one C:\\Users\\jane', 'secret two'), nt=nt)
+                    shell._log_failure(odd, nt=nt)
+                    shell._log_failure(flag, nt=nt)
+                text = stream.getvalue()
+                for leak in ('secret', 'jane', 'True', 'False'):
+                    self.assertNotIn(leak, text)
+                self.assertEqual(text.splitlines(), [
+                    'myflames: MySQL Shell install failed (OSError).',
+                    'myflames: MySQL Shell install failed (FileNotFoundError, errno 2).',
+                    'myflames: MySQL Shell install failed (PermissionError).'])
+
+    def test_failed_worker_reports_the_long_path_and_logs_its_cause(self):
+        with tempfile.TemporaryDirectory() as temp:
+            job = shell.InstallJob('win32-x64', shell.load_lock()['archives']['win32-x64'], temp)
+            stream = io.StringIO()
+            # The guard is the first call; nothing below it may run or write.
+            with patch.object(shell.connector, '_NT_HOST', True), patch.object(shell.sys, 'stderr', stream), \
+                    patch.object(shell, '_windows_guard', side_effect=self.store_error()), \
+                    patch.object(shell, '_download', side_effect=AssertionError('No download')):
+                shell._install(job)
+        self.assertEqual(job.state, 'failed')
+        self.assertTrue(job.error.endswith('(263 characters). Nothing was installed.'), job.error)
+        self.assertEqual(stream.getvalue(), 'myflames: MySQL Shell install failed (FileNotFoundError, errno 2, '
+                                            'path of 263 characters, longer than Windows allows).\n')
+
+
+class ShellTreeWalkLongPathTests(unittest.TestCase):
+    """connector._check_shell_tree_trust reads deep trees through extended paths."""
+
+    def test_walk_gives_each_os_call_the_extended_path(self):
+        mark, spelling = marked_spelling()
+        with tempfile.TemporaryDirectory(prefix='myflames-shell-walk-') as temp:
+            root = os.path.realpath(temp)
+            prefix = os.path.join(root, 'mysqlsh-9.7.0-win32-x64')
+            deep = os.path.join(prefix, *STORE_DEEP_RELATIVE.split('\\'))
+            os.makedirs(os.path.dirname(deep), 0o755)
+            for path in (deep, os.path.join(prefix, 'bin', 'mysqlsh.exe')):
+                os.makedirs(os.path.dirname(path), 0o755, exist_ok=True)
+                with open(path, 'wb') as handle:
+                    handle.write(b'x')
+            os.makedirs(os.path.join(prefix, 'share', 'mysqlsh'), 0o755)
+            binary = os.path.join(prefix, 'bin', 'mysqlsh.exe')
+            calls = []
+            with patch.dict(os.environ, {'MYFLAMES_USER_PROFILE': root}), \
+                    patch.object(shell.connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', os.path.join(root, 'etc-mysql')), \
+                    patch.object(shell.connector, 'extended_path', side_effect=spelling), \
+                    record_os_paths(calls, 'lstat', 'scandir', 'realpath'):
+                shell.connector._check_shell_tree_trust(binary)
+        tree = [(name, path) for name, path in calls if os.path.basename(root) in path]
+        self.assertIn(('lstat', spelling(deep)), tree)
+        self.assertTrue({'lstat', 'scandir', 'realpath'} <= {name for name, path in tree}, tree)
+        self.assertEqual([call for call in tree if not call[1].startswith(mark)], [])
+
+    def test_windows_walk_reads_deep_files_and_compares_logical_paths(self):
+        program = STORE_TOOLS + r'\mysqlsh\mysqlsh-9.7.0-win32-x64\bin\mysqlsh.exe'
+        prefix = ntpath.dirname(ntpath.dirname(program))
+        oci = prefix + r'\lib\Python3.13\Lib\site-packages\oci\distributed_database\models'
+        deep_python = oci + r'\upload_distributed_autonomous_database_signed_certificate_and_generate_wallet_details.py'
+        deep_plugin = prefix + '\\' + STORE_DEEP_RELATIVE
+        # A folder past the limit too, so listing it needs the extended form.
+        deep_folder = oci + '\\' + 'n' * 40
+        self.assertGreater(len(deep_python), 300)
+        self.assertEqual(len(deep_plugin), 263)
+        self.assertGreaterEqual(len(deep_folder), 260)
+        files = {program, prefix + r'\bin\python313.dll', deep_python, deep_plugin, deep_folder + r'\__init__.py'}
+        folders = {prefix, prefix + r'\share\mysqlsh'}
+        for path in files | set(folders):
+            while len(path) > len(prefix):
+                path = ntpath.dirname(path)
+                folders.add(path)
+        folders -= files
+        directory = os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        regular = os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        resolved = {}
+
+        def native(path):
+            # Windows without LongPathsEnabled: an ordinary path of 260 or more
+            # characters is "not found"; the extended form always works.
+            if not path.startswith('\\\\?\\') and len(path) >= 260:
+                raise FileNotFoundError(2, 'No such file or directory', path)
+            return path[4:] if path.startswith('\\\\?\\') else path
+
+        def lstat(path):
+            logical = native(path)
+            if logical in files:
+                return regular
+            if logical in folders:
+                return directory
+            raise FileNotFoundError(2, 'No such file or directory', path)
+
+        def scandir(path):
+            logical = native(path)
+            children = sorted(child for child in files | folders if ntpath.dirname(child) == logical)
+            context = Mock()
+            context.__enter__ = Mock(return_value=iter(
+                type('Entry', (), {'name': ntpath.basename(child), 'path': ntpath.join(path, ntpath.basename(child))})()
+                for child in children))
+            context.__exit__ = Mock(return_value=False)
+            return context
+
+        def realpath(path):
+            logical = native(path)
+            return resolved.get(logical, path)  # _getfinalpathname keeps a given prefix.
+
+        windows = Mock(wraps=os)
+        windows.name = 'nt'
+        windows.path = Mock(wraps=ntpath)
+        windows.path.realpath.side_effect = realpath
+        windows.path.isdir.side_effect = lambda path: native(path) in folders
+        windows.lstat.side_effect = lstat
+        windows.scandir.side_effect = scandir
+        windows.environ = {'LOCALAPPDATA': r'C:\Users\tester\AppData\Local'}
+        with patch.object(shell.connector, 'os', windows), patch.object(shell.connector, '_NT_HOST', True):
+            shell.connector._check_shell_tree_trust(program)
+            checked = [call[0][0] for call in windows.lstat.call_args_list]
+            self.assertIn('\\\\?\\' + deep_python, checked)
+            self.assertIn('\\\\?\\' + deep_plugin, checked)
+            self.assertIn('\\\\?\\' + deep_folder + r'\__init__.py', checked)
+            self.assertTrue(all(path.startswith('\\\\?\\') for path in checked), checked)
+            self.assertIn(mock_call('\\\\?\\' + deep_folder), windows.scandir.call_args_list)
+            for target, reason in ((r'\\?\D:\outside', 'outside'), (r'\\?\UNC\server\share\oci', 'local'),
+                                   (r'\\?\C:\Users\tester\AppData\Roaming\oci', 'outside')):
+                resolved[oci] = target
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, reason):
+                    shell.connector._check_shell_tree_trust(program)
+
+
+
+def win32_normalized(path):
+    r"""What Windows makes of an ordinary drive path: dot segments resolved, a
+    middle segment's single trailing period and the last segment's trailing
+    periods and spaces dropped. A \\?\ path is never normalized."""
+    drive, parts, out = path[:2], [part for part in path[2:].replace('/', '\\').split('\\') if part], []
+    for index, part in enumerate(parts):
+        if part == '.':
+            continue
+        if part == '..':
+            if out:
+                out.pop()
+            continue
+        if index == len(parts) - 1:
+            part = part.rstrip('. ')
+        elif part.endswith('.') and not part.endswith('..'):
+            part = part[:-1]
+        if part:
+            out.append(part)
+    return drive + '\\' + '\\'.join(out)
+
+
+class WindowsTreeModel(object):
+    r"""A small Windows file system: folders, files and junctions, ordinary
+    paths normalized as Win32 does, \\?\ paths literal, realpath keeping a
+    given prefix (ntpath.realpath 3.8+)."""
+
+    ROOT = r'C:\Users\tester\AppData\Local'
+    PROGRAM = ROOT + r'\tools\mysqlsh\mysqlsh-9.7.0-win32-x64\bin\mysqlsh.exe'
+    OUTSIDE = r'C:\Users\Public\evil'
+
+    def __init__(self):
+        self.folders, self.files, self.links = {'C:\\'}, set(), {}
+        prefix = ntpath.dirname(ntpath.dirname(self.PROGRAM))
+        for folder in (prefix + r'\bin', prefix + r'\lib\mysqlsh', prefix + r'\share\mysqlsh', self.OUTSIDE):
+            self.folder(folder)
+        self.files.update({self.PROGRAM, self.OUTSIDE + r'\evil.py'})
+
+    def folder(self, path):
+        while len(path) > 3:
+            self.folders.add(path)
+            path = ntpath.dirname(path)
+
+    def literal(self, path):
+        return path[4:] if path.startswith('\\\\?\\') else win32_normalized(path)
+
+    def follow(self, literal, last=True):
+        for unused in range(40):
+            parts = [part for part in literal[3:].split('\\') if part]
+            current = literal[:2]
+            for index, part in enumerate(parts):
+                current += '\\' + part
+                if current in self.links and (last or index < len(parts) - 1):
+                    literal = self.links[current] + ''.join('\\' + rest for rest in parts[index + 1:])
+                    break
+            else:
+                return literal
+        raise OSError(1921, 'The name of the file cannot be resolved by the system.', literal)
+
+    def missing(self, path):
+        error = FileNotFoundError(2, 'No such file or directory', path)
+        error.winerror = 2
+        return error
+
+    def lstat(self, path):
+        literal = self.follow(self.literal(path), last=False)
+        if literal in self.links:
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o777, st_file_attributes=0x410, st_uid=0)
+        if literal in self.folders:
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x10, st_uid=0)
+        if literal in self.files:
+            return types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_file_attributes=0x20, st_uid=0)
+        raise self.missing(path)
+
+    def realpath(self, path):
+        literal = self.follow(self.literal(path))
+        if literal not in self.folders | self.files:
+            return path
+        # An ordinary path round-trips here: the model only builds real names.
+        return '\\\\?\\' + literal if path.startswith('\\\\?\\') else literal
+
+    def scandir(self, path):
+        literal = self.follow(self.literal(path))
+        names = sorted({ntpath.basename(child) for child in self.folders | self.files | set(self.links)
+                        if ntpath.dirname(child) == literal and child != literal})
+        context = Mock()
+        context.__enter__ = Mock(return_value=iter(
+            types.SimpleNamespace(name=name, path=ntpath.join(path, name)) for name in names))
+        context.__exit__ = Mock(return_value=False)
+        return context
+
+    def isdir(self, path):
+        return self.follow(self.literal(path)) in self.folders
+
+    def check(self):
+        windows = Mock(wraps=os)
+        windows.name = 'nt'
+        windows.path = Mock(wraps=ntpath)
+        windows.path.realpath.side_effect = self.realpath
+        windows.path.isdir.side_effect = self.isdir
+        windows.lstat.side_effect = self.lstat
+        windows.scandir.side_effect = self.scandir
+        windows.environ = {'LOCALAPPDATA': self.ROOT}
+        real_abspath = ntpath.abspath
+
+        def abspath(path):
+            return win32_normalized(path) if re.match(r'[A-Za-z]:\\', path) else real_abspath(path)
+        with patch.object(shell.connector, 'os', windows), patch.object(shell.connector, '_NT_HOST', True), \
+                patch.object(ntpath, 'abspath', side_effect=abspath):
+            shell.connector._check_shell_tree_trust(self.PROGRAM)
+
+
+class ShellTreeWalkTrailingAliasTests(unittest.TestCase):
+    r"""Windows drops trailing periods and spaces from an ordinary path, so a
+    name "foo." (creatable only through \\?\) reads as its twin "foo". The walk
+    must never check the twin in place of what Shell loads."""
+
+    PLUG = ntpath.dirname(ntpath.dirname(WindowsTreeModel.PROGRAM)) + r'\lib\mysqlsh\plug'
+    STASH = WindowsTreeModel.ROOT + r'\stash'
+
+    def layout(self, dotted, clean):
+        """*dotted* holds a junction out of the trusted root; its twin *clean* does not."""
+        model = WindowsTreeModel()
+        model.folder(dotted)
+        model.folder(clean)
+        model.links[dotted + r'\inner'] = WindowsTreeModel.OUTSIDE
+        return model
+
+    def test_a_link_to_a_dotted_or_spaced_folder_with_a_twin_is_refused(self):
+        for dotted, clean in ((self.STASH + r'\foo.', self.STASH + r'\foo'),
+                              (self.STASH + '\\foo ', self.STASH + r'\foo'),
+                              (self.STASH + r'\bar.\sub', self.STASH + r'\bar\sub')):
+            with self.subTest(target=dotted):
+                model = self.layout(dotted, clean)
+                model.links[self.PLUG] = dotted
+                self.assertEqual(model.realpath('\\\\?\\' + self.PLUG), '\\\\?\\' + dotted)
+                with self.assertRaisesRegex(ValueError, 'must be local'):
+                    model.check()
+                # The same link to the twin itself is an ordinary, trusted folder.
+                model.links[self.PLUG] = clean
+                model.check()
+
+    def test_a_plain_entry_ending_in_a_period_or_space_is_refused(self):
+        folder = ntpath.dirname(self.PLUG)
+        lib = ntpath.dirname(folder)
+        for dotted, clean in ((folder + r'\foo.', folder + r'\foo'), (folder + '\\foo ', folder + r'\foo'),
+                              (lib + r'\Python3.13.', lib + r'\Python3.13')):
+            with self.subTest(entry=dotted):
+                model = self.layout(dotted, clean)
+                with self.assertRaisesRegex(ValueError, 'ends in a period or a space'):
+                    model.check()
+                # Without the dotted twin the tree passes.
+                model = WindowsTreeModel()
+                model.folder(clean)
+                model.check()
+
+    def test_posix_names_ending_in_a_period_or_space_stay_allowed(self):
+        with tempfile.TemporaryDirectory(prefix='myflames-shell-walk-') as temp:
+            root = os.path.realpath(temp)
+            prefix = os.path.join(root, 'mysqlsh')
+            for folder in ('bin', os.path.join('lib', 'mysqlsh', 'foo.'), os.path.join('lib', 'mysqlsh', 'foo '),
+                           os.path.join('share', 'mysqlsh')):
+                os.makedirs(os.path.join(prefix, folder), 0o755)
+            for folder, unused, names in os.walk(root):
+                os.chmod(folder, 0o755)
+            binary = os.path.join(prefix, 'bin', 'mysqlsh')
+            with open(binary, 'wb') as handle:
+                handle.write(b'x')
+            if os.name == 'nt':
+                self.skipTest('POSIX names are literal; Windows refuses them')
+            with patch.object(shell.connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', os.path.join(root, 'etc-mysql')):
+                shell.connector._check_shell_tree_trust(binary)
 
 
 if __name__ == '__main__':

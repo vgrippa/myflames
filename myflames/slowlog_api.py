@@ -78,7 +78,8 @@ def choose_file(platform=None):
         elif platform == "win32":
             root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
             powershell = os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-            raw = file_picker._run_dialog([powershell] + list(file_picker._WINDOWS_FLAGS) + [_WINDOWS_SCRIPT])
+            raw = file_picker._run_dialog([powershell] + list(file_picker._WINDOWS_FLAGS) + [_WINDOWS_SCRIPT],
+                                          env=folder_picker.chooser_environment())
         elif platform.startswith("linux"):
             raw = file_picker._run_dialog([file_picker._ZENITY] + list(_ZENITY_ARGS), cancel_codes=(1,))
         else:

@@ -871,6 +871,21 @@ class TestEndpoints(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'No native file chooser'):
             slowlog_api.choose_file('plan9')
 
+    def test_windows_chooser_gets_the_real_profile_not_the_isolated_one(self):
+        from myflames import file_picker
+        isolated = os.path.dirname(self.path)
+        for value, expected in (('C:\\Users\\name', 'C:\\Users\\name'), (None, isolated),
+                                ('\\\\attacker\\share', isolated), ('\\\\?\\C:\\x', isolated)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {'HOME': isolated, 'USERPROFILE': isolated}):
+                os.environ.pop('MYFLAMES_USER_PROFILE', None)
+                if value is not None:
+                    os.environ['MYFLAMES_USER_PROFILE'] = value
+                backend = dict(os.environ)
+                with mock.patch.object(file_picker, '_run_dialog', return_value=None) as run:
+                    self.assertEqual(slowlog_api.choose_file('win32'), {'path': None, 'cancelled': True})
+                self.assertIn('OpenFileDialog', run.call_args[0][0][-1])
+                self.assertEqual(run.call_args[1]['env'], dict(backend, USERPROFILE=expected))
+
     def test_table_endpoint_validates_before_connecting(self):
         with mock.patch('myflames.connector.MySQLConnection', side_effect=AssertionError('connected')):
             with self.assertRaisesRegex(ValueError, 'From must be'):

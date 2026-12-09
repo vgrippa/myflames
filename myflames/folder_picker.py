@@ -20,8 +20,18 @@ path are preserved; only the trailing newline terminator is stripped.
 
 No directory is created, nothing is written, and no backup is started here.
 This module only asks the user to pick an existing directory.
+
+Windows choosers (this one, file_picker, connection_import, slowlog_api) and
+File Explorer (sftp_api) run with chooser_environment(): the desktop app gives
+the backend an isolated USERPROFILE, and shell folders such as the Desktop,
+FolderBrowserDialog's root, expand %USERPROFILE%, so a chooser started with
+the isolated one fails ("Unable to retrieve the root folder"). The real
+profile comes from MYFLAMES_USER_PROFILE, and only when it is a plain local
+drive path (real_user_profile).
 """
+import ntpath
 import os
+import string
 import subprocess
 import sys
 import threading
@@ -66,6 +76,45 @@ _ZENITY_ARGS = ('--file-selection', '--directory', '--title=' + PROMPT)
 # One dialog per process; a second caller while a dialog is up gets ValueError.
 _DIALOG_LOCK = threading.Lock()
 
+#: The real profile folder, named by the desktop app (apps/desktop/main.cjs)
+#: because the backend's own USERPROFILE is its isolated home.
+USER_PROFILE_ENV = 'MYFLAMES_USER_PROFILE'
+
+
+def real_user_profile(environ=None):
+    """The user's real profile folder from MYFLAMES_USER_PROFILE, or None.
+
+    Only a plain local drive path is used (C:\\Users\\name): never a UNC
+    share (\\\\server\\share), where a chooser browsing the profile would send
+    the user's credentials to that host, nor a \\\\?\\ or \\\\.\\ device path, a
+    relative path or text with control characters.
+    """
+    environ = os.environ if environ is None else environ
+    value = environ.get(USER_PROFILE_ENV)
+    if not isinstance(value, str) or not value:
+        return None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        return None
+    if value[:2].replace('/', '\\') == '\\\\':
+        return None  # A UNC share, or a \\?\ or \\.\ device path.
+    drive = ntpath.splitdrive(value)[0]
+    if len(drive) != 2 or drive[1] != ':' or drive[0] not in string.ascii_letters or not ntpath.isabs(value):
+        return None
+    return value
+
+
+def chooser_environment(environ=None):
+    """The environment of a Windows chooser or File Explorer window: this
+    process's environment with USERPROFILE set to real_user_profile() when
+    there is one, else unchanged (a CLI or development run already has the
+    real USERPROFILE). HOME and every other variable stay as they are, and
+    nothing else (database clients, ssh) ever gets this environment."""
+    env = dict(os.environ if environ is None else environ)
+    profile = real_user_profile(env)
+    if profile is not None:
+        env['USERPROFILE'] = profile
+    return env
+
 
 def choose_directory():
     """Show the native directory chooser and return {'path', 'cancelled'}.
@@ -103,7 +152,8 @@ def _run_windows():
     system_root = os.environ.get('SystemRoot') or os.environ.get('SYSTEMROOT') or r'C:\Windows'
     powershell = os.path.join(system_root, 'System32', 'WindowsPowerShell',
                               'v1.0', 'powershell.exe')
-    return _run_dialog([powershell] + list(_WINDOWS_FLAGS) + [_WINDOWS_SCRIPT])
+    return _run_dialog([powershell] + list(_WINDOWS_FLAGS) + [_WINDOWS_SCRIPT],
+                       env=chooser_environment())
 
 
 def _run_linux():
@@ -111,11 +161,11 @@ def _run_linux():
     return _run_dialog([_ZENITY] + list(_ZENITY_ARGS), cancel_codes=(1,))
 
 
-def _run_dialog(argv, input_text=None, cancel_codes=()):
+def _run_dialog(argv, input_text=None, cancel_codes=(), env=None):
     try:
         proc = subprocess.run(argv, input=input_text, capture_output=True,
                               text=True, encoding='utf-8', errors='strict',
-                              timeout=TIMEOUT)
+                              timeout=TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
         raise ValueError('The directory chooser timed out after %d s.%s'
                          % (TIMEOUT, _MANUAL_FALLBACK))

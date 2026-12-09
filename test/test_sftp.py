@@ -1537,6 +1537,21 @@ class TestApi(Isolated):
                 mock.patch.dict(api.os.environ, {'SystemRoot': 'C:\\Windows'}):
             self.assertEqual(api._reveal_argv('C:\\data\\a b.sql'),
                              [os.path.join('C:\\Windows', 'explorer.exe'), '/select,C:\\data\\a b.sql'])
+        # File Explorer gets the real profile (MYFLAMES_USER_PROFILE), never the
+        # desktop backend's isolated USERPROFILE, and never a network share.
+        self.assertIsNone(run.call_args[1]['env'])
+        for value, expected in (('C:\\Users\\name', 'C:\\Users\\name'), ('\\\\attacker\\share', self.root),
+                                ('relative', self.root)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {'MYFLAMES_USER_PROFILE': value}):
+                backend = dict(os.environ)
+                with mock.patch.object(api.os, 'name', 'nt'):
+                    env = api._reveal_environment()
+                self.assertEqual(env, dict(backend, USERPROFILE=expected))
+                self.assertEqual(env['HOME'], self.root)
+        with mock.patch.object(api, '_reveal_environment', return_value={'USERPROFILE': 'C:\\Users\\name'}), \
+                mock.patch.object(api.subprocess, 'run') as run, mock.patch.object(api.sys, 'platform', 'darwin'):
+            api.api_local_reveal(target)
+        self.assertEqual(run.call_args[1]['env'], {'USERPROFILE': 'C:\\Users\\name'})
         for bad in ('relative/file', '', os.path.join(self.root, 'missing.sql'), 'x\x00y'):
             with self.subTest(bad=bad), mock.patch.object(api.subprocess, 'run') as run:
                 with self.assertRaises(ValueError):

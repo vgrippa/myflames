@@ -2198,6 +2198,11 @@ class TestWindowsClientTrust(unittest.TestCase):
         patch = mock.patch.object(connector, 'os', windows_os)
         patch.start()
         self.addCleanup(patch.stop)
+        # The mocks recognise ordinary C:\ paths; on a real Windows host the
+        # walk would hand them \\?\ forms (connector._NT_HOST is fixed at import).
+        nt_host = mock.patch.object(connector, '_NT_HOST', False)
+        nt_host.start()
+        self.addCleanup(nt_host.stop)
         self.real_run_bounded = connector._run_bounded
         run = mock.patch.object(connector, '_run_bounded', return_value=_fake_completed(b'MySQL 8.4'))
         self.run = run.start()
