@@ -6,7 +6,7 @@
 # durations, non-zero on any failure.
 #
 # Usage:
-#   scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|all] [--record]
+#   scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|charset|all] [--record]
 #
 # Brings up only the labs the chosen suites need (idempotent
 # cluster-matrix.sh up, then check, or remote-lab.sh up for remote) and leaves
@@ -59,7 +59,7 @@ selection="all"
 record=0
 for arg in "$@"; do
   case "$arg" in
-    ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|all) selection="$arg" ;;
+    ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|charset|all) selection="$arg" ;;
     --record) record=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 2 ;;
@@ -83,7 +83,7 @@ export MYFLAMES_LIVE_LABS=1
 ga_up() {
   [ -r "$GA_CREDS_FILE" ] || return 1
   CREDS_FILE="$GA_CREDS_FILE" bash scripts/ga-matrix.sh status 2>/dev/null | \
-    awk '$3 == "running" && $1 ~ /^(mysql-5.7|mysql-8.0|mysql-8.4|mysql-9.7|percona-8.0|percona-8.4|mariadb-10.11|mariadb-11.4|mariadb-11.8)$/ { found=1 } END { exit !found }'
+    awk '$3 == "running" && $1 ~ /^(mysql-5.7|mysql-8.0|mysql-8.4|mysql-9.7|mysql-26.7|percona-8.0|percona-8.4|villagesql-8.4|villagesql-percona-8.4|villagesql-9.7|mariadb-10.6|mariadb-10.11|mariadb-11.4|mariadb-11.8|mariadb-12.3|mariadb-13.0)$/ { found=1 } END { exit !found }'
 }
 
 # Labs and lanes per selection, with the labs each lane may rely on (the lane's
@@ -120,14 +120,19 @@ case "$selection" in
   ic)       labs="ic";                  ic_lane="live_ic_group_routing live_topology_ic"; ic_labs="ic" ;;
   galera)   labs="galera";              galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera"; galera_labs="galera" ;;
   pxc)      labs="pxc";                 pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc" ;;
-  proxysql) labs="ic galera proxysql";  ic_lane="live_editor_proxysql"; ic_labs="ic proxysql" ;;
+  proxysql) labs="ic galera proxysql";  ic_lane="live_editor_proxysql live_charset_guard"; ic_labs="ic proxysql" ;;
   shell)    labs="ic";                  ic_lane="live_shell"; ic_labs="ic" ;;
   writes)   labs="ic galera";           writes_lane="live_writes"; writes_labs="ic galera" ;;
   topology) labs="ic galera pxc proxysql"
             ic_lane="live_topology_ic"; ic_labs="ic"
             galera_lane="live_topology_galera"; galera_labs="galera"
             pxc_lane="live_topology_pxc"; pxc_labs="pxc" ;;
-  ga)       labs="";                    ga_lane="live_writes_ga" ;;
+  ga)       labs="";                    ga_lane="live_writes_ga live_charset_guard" ;;
+  charset)  if [ -r "$CREDS" ]; then
+              labs="ic galera proxysql"
+              proxysql_lane="live_charset_guard"; proxysql_labs="ic galera proxysql"
+            fi
+            ga_lane="live_charset_guard" ;;
   kill)     labs="galera pxc";          kill_lane="live_kill"; kill_labs="galera pxc" ;;
   remote)   labs="";                    remote_need=1; remote_lane="live_remote_service" ;;
   all)      labs="ic galera pxc proxysql"
@@ -135,13 +140,13 @@ case "$selection" in
             ic_labs="ic proxysql"
             # ProxySQL fronts Galera: its health gate needs the Galera nodes the
             # galera lane crashes and recovers, so it runs after that lane (B1).
-            proxysql_lane="live_editor_proxysql"; proxysql_labs="ic galera proxysql"
+            proxysql_lane="live_editor_proxysql live_charset_guard"; proxysql_labs="ic galera proxysql"
             galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera"; galera_labs="galera"
             pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
             writes_lane="live_writes"; writes_labs="ic galera"
             kill_lane="live_kill"; kill_labs="galera pxc"
             remote_need=1; remote_lane="live_remote_service"
-            ga_up && ga_lane="live_writes_ga" ;;
+            ga_up && ga_lane="live_writes_ga live_charset_guard" ;;
 esac
 
 [ -z "$labs" ] || [ -r "$CREDS" ] || { echo "no lab credentials at $CREDS (set CLUSTER_LAB)"; exit 2; }
@@ -216,6 +221,11 @@ run_lane() {  # NAME LABS MODULES...
     # sick lab outside the selection never fails this lane's profile smoke.
     if [ -n "$lane_labs" ]; then
       export CLUSTER_LAB="$tmp/cluster-lab-$name" MYFLAMES_LIVE_LABS_ONLY="$lane_labs"
+    fi
+    if [ "$name" = ga ]; then
+      export MYFLAMES_LIVE_CHARSET_SCOPE="ga"
+    elif [ "$name" = proxysql ] || [ "$selection" = proxysql ]; then
+      export MYFLAMES_LIVE_CHARSET_SCOPE="proxysql"
     fi
     MYFLAMES_LIVE_HOME="$tmp/home-$name" \
       python3 test/live/_runner.py --json-out "$tmp/$name.json" "$@"
