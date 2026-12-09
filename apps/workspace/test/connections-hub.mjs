@@ -9,7 +9,12 @@
 // Saved metadata only: no database or SSH session is opened. Run after
 // npm run build: node test/connections-hub.mjs
 import assert from "node:assert/strict";
-import { open } from "./perf-harness.mjs";
+import fs from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { layoutMatrix } from "./chrome-helpers.mjs";
+import { open, pause } from "./perf-harness.mjs";
+
+const RMUICN_SHOTS_DIR = fileURLToPath(new URL("../../../local/rel371/shots-rmuicn", import.meta.url));
 
 const seed = `from myflames.workspace_store import WorkspaceStore
 import json,sys
@@ -573,4 +578,576 @@ try {
   console.log("Connections hub browser checks passed.");
 } finally {
   await h2.close();
+}
+
+// 10. Connections area remote management actions (ServerInspector, TopologyInspector,
+// RemoteSettings revision refresh after Check, metadata-only no-request-on-open,
+// and 1440/720 light/dark layout screenshots under local/rel371/shots-rmuicn/).
+const remoteSeed = `from myflames.workspace_store import WorkspaceStore
+import json, sys
+s = WorkspaceStore(sys.argv[1]); ids = {}
+def add(key, name, host, group, read_only=False, identity=None):
+    p = s.save('profile', dict(name=name, host=host, port=3306, user='dba', database='shop', ssl_mode='REQUIRED', type='production', read_only=read_only, group=group))
+    if identity:
+        s.record_topology_identity(p['id'], identity)
+    ids[key] = p['id']
+
+add('g1', 'Galera 1', 'g1.example', 'GaleraProd', False, {
+    'server_uuid': 'u-g1', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-gprod', 'cluster_name': 'shop'})
+add('g2', 'Galera 2', 'g2.example', 'GaleraProd', False, {
+    'server_uuid': 'u-g2', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-gprod', 'cluster_name': 'shop'})
+add('g3', 'Galera 3', 'g3.example', 'GaleraProd', False, {
+    'server_uuid': 'u-g3', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-gprod', 'cluster_name': 'shop'})
+add('ic1', 'IC Primary', 'ic1.example', 'IcProd', False, {
+    'server_uuid': 'u-ic1', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': 'gr-prod',
+    'cluster_name': 'icprod', 'member_role': 'primary'})
+add('ic2', 'IC Secondary', 'ic2.example', 'IcProd', True, {
+    'server_uuid': 'u-ic2', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': 'gr-prod',
+    'cluster_name': 'icprod', 'member_role': 'secondary'})
+add('stale', 'Stale DB', 'stale.example', '', False, None)
+add('miss', 'Missing SSH DB', 'miss.example', '', False, None)
+print(json.dumps(ids))`;
+
+const remoteSsh = [
+  { id: "ssh-g1", name: "Galera Host 1", host: "g1.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-08T00:00:00Z", group: "GaleraProd" },
+  { id: "ssh-g2", name: "Galera Host 2", host: "g2.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-08T00:00:00Z", group: "GaleraProd" },
+  { id: "ssh-g3", name: "Galera Host 3", host: "g3.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-08T00:00:00Z", group: "GaleraProd" },
+  { id: "ssh-ic1", name: "IC Host 1", host: "ic1.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-08T00:00:00Z", group: "IcProd" },
+  { id: "ssh-ic2", name: "IC Host 2", host: "ic2.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-08T00:00:00Z", group: "IcProd" },
+  { id: "ssh-stale", name: "Stale Host", host: "stale.example", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-12-08T00:00:00Z", group: "" },
+];
+
+let rIds = {};
+const rRevisions = new Map();
+const rCalls = { check: [], plan: [], run: [], revoke: [], accessSave: [] };
+let planRefusalNext = null;
+
+function makeCheckReport(profileId, unit = "mariadb.service") {
+  const nextRev = (rRevisions.get(profileId) || 1) + 1;
+  rRevisions.set(profileId, nextRev);
+  return {
+    schema: "remote-service-1.1",
+    profile_id: profileId,
+    revision: nextRev,
+    read_at: "2026-12-08T21:10:00+00:00",
+    ssh: { id: "ssh-g1", name: "Galera Host 1", target: "ops@g1.example", host_key: "trusted" },
+    unit,
+    units: [{ unit, load_state: "loaded", active_state: "active" }],
+    service: {
+      unit,
+      load_state: "loaded",
+      active_state: "active",
+      sub_state: "running",
+      main_pid: 412,
+      started_at: "2026-12-08T19:00:00+00:00",
+      restarts: 1,
+      fragment_path: `/usr/lib/systemd/system/${unit}`,
+      timeout_stop_s: 90,
+      timeout_start_s: 90,
+    },
+    proof: {
+      status: "proved",
+      detail: "The process ID and service start time identify the SQL server on this host.",
+      checks: [
+        { id: "pid", ok: true, detail: "PID 412 (performance_schema); service MainPID 412." },
+        { id: "start_time", ok: true, detail: "Service start matches SQL Uptime." },
+        { id: "hostname", ok: true, detail: "SSH /etc/hostname matches SQL @@hostname." },
+      ],
+    },
+    sudo: {
+      status: "ok",
+      detail: `ops can run systemctl restart ${unit} through sudo without a password on this host.`,
+      sudoers_line: `ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${unit}, /usr/bin/systemctl start ${unit}, /usr/bin/systemctl stop ${unit}, /usr/bin/systemctl start --no-block ${unit}`,
+    },
+    systemd: true,
+    state: "ready",
+    reason: null,
+    notes: [],
+  };
+}
+
+function makeRemotePlan(body) {
+  const action = body.action;
+  const profileId = body.profile_id;
+  const isRolling = action === "galera_rolling_restart";
+  const isBootstrap = action === "galera_bootstrap";
+  const isIc = action === "ic_restart_member";
+  const unit = isIc ? "mysql.service" : "mariadb.service";
+  const profileName = Object.entries(rIds).find(([, v]) => v === profileId)?.[0] === "g1"
+    ? "Galera 1"
+    : Object.entries(rIds).find(([, v]) => v === profileId)?.[0] === "g2"
+      ? "Galera 2"
+      : Object.entries(rIds).find(([, v]) => v === profileId)?.[0] === "ic1"
+        ? "IC Primary"
+        : profileId;
+  const cmdStr = isBootstrap
+    ? "sudo -n -- galera_new_cluster"
+    : action === "galera_rejoin" || action === "service_start"
+      ? `sudo -n -- systemctl start ${unit}`
+      : action === "service_stop"
+        ? `sudo -n -- systemctl stop ${unit}`
+        : `sudo -n -- systemctl restart ${unit}`;
+  const commands = isRolling
+    ? [
+        { profile_id: rIds.g1, profile_name: "Galera 1", unit, argv: ["sudo", "-n", "--", "systemctl", "restart", unit], command: cmdStr },
+        { profile_id: rIds.g2, profile_name: "Galera 2", unit, argv: ["sudo", "-n", "--", "systemctl", "restart", unit], command: cmdStr },
+        { profile_id: rIds.g3, profile_name: "Galera 3", unit, argv: ["sudo", "-n", "--", "systemctl", "restart", unit], command: cmdStr },
+      ]
+    : [{ profile_id: profileId, profile_name: profileName, unit, argv: cmdStr.split(" "), command: cmdStr }];
+  return {
+    schema: "remote-action-plan-1.0",
+    action,
+    label: isRolling
+      ? "Rolling restart Galera cluster"
+      : isBootstrap
+        ? "Bootstrap Galera Primary"
+        : isIc
+          ? "Restart InnoDB Cluster member"
+          : action === "galera_rejoin"
+            ? "Rejoin Galera cluster"
+            : "Restart service",
+    danger: true,
+    profile_id: profileId,
+    profile_name: profileName,
+    unit,
+    ssh_target: "ops@g1.example:22",
+    host_key_fingerprint: "SHA256:ConnectionsHubTestFingerprint",
+    runs_as: "root via sudo -n",
+    commands,
+    proof: {
+      mode: isBootstrap || action === "galera_rejoin" ? "last_proved" : "live",
+      status: "proved",
+      detail: "Same-server proof matched.",
+      main_pid: isBootstrap || action === "galera_rejoin" ? 0 : 412,
+      started_at: "2026-12-08T19:00:00+00:00",
+      fragment_path: `/usr/lib/systemd/system/${unit}`,
+      timeout_stop_s: 90,
+      timeout_start_s: 90,
+      ...(isRolling
+        ? {
+            nodes: [
+              { profile_id: rIds.g1, profile_name: "Galera 1", proof: { mode: "live", status: "proved", main_pid: 412 } },
+              { profile_id: rIds.g2, profile_name: "Galera 2", proof: { mode: "live", status: "proved", main_pid: 413 } },
+              { profile_id: rIds.g3, profile_name: "Galera 3", proof: { mode: "live", status: "proved", main_pid: 414 } },
+            ],
+          }
+        : {}),
+    },
+    sudo: {
+      status: "ok",
+      verb: isBootstrap ? "galera_new_cluster" : "restart",
+      detail: "Passwordless sudo verified.",
+      sudoers_line: `ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${unit}`,
+      matched_command: isBootstrap ? "/usr/bin/galera_new_cluster" : `/usr/bin/systemctl restart ${unit}`,
+    },
+    cluster_impact: isBootstrap
+      ? {
+          kind: "galera",
+          action: "galera_bootstrap",
+          flavor: "mariadb",
+          seqno: 500,
+          safe_to_bootstrap: true,
+          quorum_before: false,
+          quorum_after: true,
+          requires_ack: "no_separate_bootstrap",
+          acknowledgement: "Confirm no node or partition was bootstrapped separately and pc.ignore_sb/pc.ignore_quorum stayed OFF.",
+        }
+      : isRolling
+        ? {
+            kind: "galera",
+            action: "galera_rolling_restart",
+            topology: "GaleraProd",
+            cluster_size: 3,
+            weight_before: 3,
+            weight_after: 2,
+            quorum_before: true,
+            quorum_after: true,
+          }
+        : isIc
+          ? {
+              kind: "group_replication",
+              total_members: 2,
+              online_before: 2,
+              online_after: 1,
+              member_role: "PRIMARY",
+              quorum_before: true,
+              quorum_after: true,
+              primary_failover: true,
+            }
+          : null,
+    warnings: [],
+    typed_guard: isRolling ? "GaleraProd" : profileName,
+    progress_id: "c".repeat(32),
+    review_token: `tok-hub-${rCalls.plan.length}`,
+    expires_in: 300,
+    policy: {
+      action: "confirm",
+      kind: "risky",
+      connection_type: "production",
+      read_only: false,
+      title: "Production",
+      text: "Type the name to confirm.",
+    },
+  };
+}
+
+const remoteExtra = {
+  "/api/ssh/connections/list": () => ({ status: 200, body: { connections: remoteSsh, known_hosts_file: "" } }),
+  "/api/remote/access/list": () => ({
+    status: 200,
+    body: {
+      links: rIds.g1
+        ? [
+            { profile_id: rIds.g1, ssh_connection_id: "ssh-g1", unit: "mariadb.service", state: "linked" },
+            { profile_id: rIds.g2, ssh_connection_id: "ssh-g2", unit: "mariadb.service", state: "linked" },
+            { profile_id: rIds.g3, ssh_connection_id: "ssh-g3", unit: "mariadb.service", state: "linked" },
+            { profile_id: rIds.ic1, ssh_connection_id: "ssh-ic1", unit: "mysql.service", state: "linked" },
+            { profile_id: rIds.ic2, ssh_connection_id: "ssh-ic2", unit: "mysql.service", state: "linked" },
+            { profile_id: rIds.stale, ssh_connection_id: "ssh-stale", unit: "mysql.service", state: "stale" },
+            { profile_id: rIds.miss, ssh_connection_id: "ssh-deleted", unit: "mysql.service", state: "missing" },
+          ]
+        : [],
+      galera_nodes: [],
+    },
+  }),
+  "/api/remote/access/get": (body) => {
+    const rev = rRevisions.get(body.profile_id) || 1;
+    rRevisions.set(body.profile_id, rev);
+    return {
+      status: 200,
+      body: {
+        access: {
+          profile_id: body.profile_id,
+          ssh_connection_id: "ssh-g1",
+          ssh_name: "Galera Host 1",
+          unit: "mariadb.service",
+          revision: rev,
+          valid: true,
+        },
+        suggestions: [],
+      },
+    };
+  },
+  "/api/remote/access/save": (body) => {
+    rCalls.accessSave.push(body);
+    const current = rRevisions.get(body.profile_id) || 1;
+    if (body.expect_revision !== current) {
+      return {
+        status: 409,
+        body: { error: "The remote management link changed elsewhere.", code: "revision_changed" },
+      };
+    }
+    const next = current + 1;
+    rRevisions.set(body.profile_id, next);
+    return {
+      status: 200,
+      body: {
+        access: {
+          profile_id: body.profile_id,
+          ssh_connection_id: body.ssh_connection_id,
+          ssh_name: "Galera Host 1",
+          unit: body.unit,
+          revision: next,
+          valid: true,
+        },
+      },
+    };
+  },
+  "/api/remote/check": (body) => {
+    assert.deepEqual(Object.keys(body).sort(), ["profile_id"]);
+    rCalls.check.push(body);
+    return { status: 200, body: makeCheckReport(body.profile_id) };
+  },
+  "/api/remote/action/plan": (body) => {
+    assert.deepEqual(Object.keys(body).sort(), ["action", "connection", "options", "profile_id"]);
+    rCalls.plan.push(body);
+    if (planRefusalNext) {
+      const refusal = planRefusalNext;
+      planRefusalNext = null;
+      return { status: 400, body: refusal };
+    }
+    return { status: 200, body: makeRemotePlan(body) };
+  },
+  "/api/remote/action/run": (body) => {
+    assert.deepEqual(Object.keys(body).sort(), ["action", "connection", "options", "profile_id", "progress_id", "review_token", "typed"]);
+    rCalls.run.push(body);
+    const afterReport = makeCheckReport(body.profile_id);
+    afterReport.service.main_pid = 918;
+    return {
+      status: 200,
+      body: {
+        schema: "remote-action-result-1.0",
+        action: body.action,
+        status: "done",
+        outcome: "ok",
+        message: "Restarted mariadb.service and re-proved.",
+        audit_id: "hub-audit-1",
+        progress_id: body.progress_id,
+        steps: [
+          {
+            profile_id: body.profile_id,
+            unit: "mariadb.service",
+            command: "sudo -n -- systemctl restart mariadb.service",
+            exit_code: 0,
+            outcome: "ok",
+            output: "",
+            truncated: false,
+            reason: null,
+            verification: {
+              state: "verified",
+              active_state: "active",
+              sub_state: "running",
+              main_pid: 918,
+              started_at: "2026-12-08T21:11:00+00:00",
+              sql_answered: true,
+              proof_status: "proved",
+            },
+          },
+        ],
+        after_report: afterReport,
+      },
+    };
+  },
+  "/api/remote/action/cancel": () => ({ status: 200, body: { cancelled: true } }),
+  "/api/remote/action/acknowledge": () => ({ status: 200, body: { acknowledged: true, audit_id: "ack-1" } }),
+  "/api/review/revoke": (body) => {
+    rCalls.revoke.push(body);
+    return { status: 200, body: { revoked: true } };
+  },
+  "/api/live/action/progress": () => ({ status: 200, body: { phase: "sending", states: ["sent"], elapsed_s: 1 } }),
+};
+
+const h3 = await open("/api/unused-connections-hub-remote", "connections-hub-remote", remoteExtra, {
+  seed: remoteSeed,
+  connectionsView: null,
+});
+try {
+  const { page } = h3;
+  rIds = h3.seeded;
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".connections .cmap [data-ckey]");
+  await fs.mkdir(RMUICN_SHOTS_DIR, { recursive: true });
+
+  const pick3 = async (label) => {
+    const value = await page.$$eval(".connections-filter select option", (os, l) => os.find((o) => o.textContent.startsWith(l + " ("))?.value, label);
+    assert.ok(value, `scope option ${label}`);
+    await page.select(".connections-filter select", value);
+  };
+
+  // 10a. Metadata-only on open and selection: select topologies and servers, assert zero check/plan/run calls.
+  await pick3("GaleraProd");
+  await page.waitForSelector(".connections .cmap [data-ckey='topology:GaleraProd']");
+  await page.locator(".connections .cmap [data-ckey='topology:GaleraProd']").click();
+  await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]');
+  await page.locator(`.connections .cmap [data-ckey='server:${rIds.g1}']`).click();
+  await page.waitForSelector('[data-testid="conn-inspector-service-actions"]');
+  await pause(120);
+  assert.equal(rCalls.check.length, 0, "zero /api/remote/check on open and selection");
+  assert.equal(rCalls.plan.length, 0, "zero /api/remote/action/plan on open and selection");
+  assert.equal(rCalls.run.length, 0, "zero /api/remote/action/run on open and selection");
+
+  // 10b. ServerInspector gating: stale, missing, and Read-only profiles disable buttons with WhyDisabled on click.
+  await pick3("Not in a topology");
+  await page.waitForSelector(`.connections .cmap [data-ckey='server:${rIds.stale}']`);
+  await page.locator(`.connections .cmap [data-ckey='server:${rIds.stale}']`).click();
+  await page.waitForSelector('[data-testid="conn-inspector-service-actions"]');
+  const staleButtons = await page.$$eval('[data-testid="conn-inspector-service-actions"] .review-actions button', (els) =>
+    els.map((e) => ({ text: e.textContent.trim(), disabled: e.disabled, ariaDisabled: e.getAttribute("aria-disabled") })));
+  assert.deepEqual(staleButtons, [
+    { text: "Check service", disabled: false, ariaDisabled: "true" },
+    { text: "Restart…", disabled: false, ariaDisabled: "true" },
+    { text: "Stop…", disabled: false, ariaDisabled: "true" },
+    { text: "Start…", disabled: false, ariaDisabled: "true" },
+  ]);
+  await page.locator('[data-testid="conn-inspector-service-actions"] button ::-p-text(Restart…)').click();
+  await page.waitForSelector(".why-disabled:popover-open", { visible: true });
+  assert.match(await page.$eval(".why-disabled:popover-open", (e) => e.textContent), /stale/i);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".why-disabled:popover-open"));
+
+  await page.locator(`.connections .cmap [data-ckey='server:${rIds.miss}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Missing SSH DB"));
+  await page.locator('[data-testid="conn-inspector-service-actions"] button ::-p-text(Check service)').click();
+  await page.waitForSelector(".why-disabled:popover-open", { visible: true });
+  assert.match(await page.$eval(".why-disabled:popover-open", (e) => e.textContent), /deleted/i);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".why-disabled:popover-open"));
+
+  await pick3("IcProd");
+  await page.waitForSelector(`.connections .cmap [data-ckey='server:${rIds.ic2}']`);
+  await page.locator(`.connections .cmap [data-ckey='server:${rIds.ic2}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("IC Secondary"));
+  const roButtons = await page.$$eval('[data-testid="conn-inspector-service-actions"] .review-actions button', (els) =>
+    els.map((e) => ({ text: e.textContent.trim(), ariaDisabled: e.getAttribute("aria-disabled") })));
+  assert.deepEqual(roButtons, [
+    { text: "Check service", ariaDisabled: "false" },
+    { text: "Restart…", ariaDisabled: "true" },
+    { text: "Stop…", ariaDisabled: "true" },
+    { text: "Start…", ariaDisabled: "true" },
+  ]);
+  await page.locator('[data-testid="conn-inspector-service-actions"] button ::-p-text(Restart…)').click();
+  await page.waitForSelector(".why-disabled:popover-open", { visible: true });
+  assert.match(await page.$eval(".why-disabled:popover-open", (e) => e.textContent), /Read-only/);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".why-disabled:popover-open"));
+  assert.equal(rCalls.check.length, 0, "clicking disabled buttons sent no check");
+  assert.equal(rCalls.plan.length, 0, "clicking disabled buttons sent no plan");
+
+  // 10c. ServerInspector valid writable link: Check service, refusal with sudoers_line, and Restart… sheet + revision bump.
+  await pick3("GaleraProd");
+  await page.waitForSelector(`.connections .cmap [data-ckey='server:${rIds.g1}']`);
+  await page.locator(`.connections .cmap [data-ckey='server:${rIds.g1}']`).click();
+  await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 1"));
+
+  await page.locator('[data-testid="conn-inspector-service-actions"] button ::-p-text(Check service)').click();
+  await page.waitForSelector('[data-testid="conn-inspector-check-result"][data-check-state="ready"]', { visible: true });
+  assert.equal(rCalls.check.length, 1);
+  assert.equal(rCalls.check[0].profile_id, rIds.g1);
+  assert.equal(
+    await page.$eval('[data-testid="conn-inspector-service-actions"]', (e) => e.getAttribute("data-remote-revision")),
+    "2",
+    "Check service updates stored revision from response",
+  );
+  assert.equal((await page.$eval(".connections-inspector", (e) => e.textContent)).includes("\u2014"), false, "no em dashes in ServerInspector");
+
+  // Capture ServerInspector screenshots at 1440 and 720 px, light and dark.
+  await layoutMatrix(page, RMUICN_SHOTS_DIR, "connections-server-inspector", { frame: ".connections-inspector" });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+
+  // Refusal on Stop… shows error + fix + copyable sudoers_line inline.
+  planRefusalNext = {
+    error: "ops cannot run systemctl stop mariadb.service through sudo without a password on this host.",
+    code: "sudo_denied",
+    fix: "Add this sudoers entry on g1.example and retry.",
+    sudoers_line: "ops ALL=(root) NOPASSWD: /usr/bin/systemctl stop mariadb.service",
+  };
+  await page.locator('[data-testid="conn-inspector-service-actions"] button ::-p-text(Stop…)').click();
+  await page.waitForSelector('[data-testid="conn-inspector-refusal"][data-error-code="sudo_denied"]', { visible: true });
+  assert.match(await page.$eval('[data-testid="conn-inspector-refusal"] .ops-pre code', (e) => e.textContent), /systemctl stop mariadb\.service/);
+
+  // Plan + execute Restart… through shared RemoteActionSheet; after_report bumps revision to 3.
+  await page.locator('[data-testid="conn-inspector-service-actions"] button ::-p-text(Restart…)').click();
+  const sheetSel = "dialog.remote-action-sheet[open]";
+  await page.waitForSelector(sheetSel, { visible: true });
+  assert.equal(rCalls.plan.at(-1).action, "service_restart");
+  assert.equal(rCalls.plan.at(-1).profile_id, rIds.g1);
+  await page.type(`${sheetSel} .action-typed input`, "Galera 1");
+  await page.click(`${sheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${sheetSel} .action-outcome[data-status="done"]`, { visible: true });
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
+  await page.waitForSelector('[data-testid="conn-inspector-outcome"][data-action-status="done"]', { visible: true });
+  assert.equal(
+    await page.$eval('[data-testid="conn-inspector-service-actions"]', (e) => e.getAttribute("data-remote-revision")),
+    "3",
+    "action completion updates stored revision from after_report",
+  );
+
+  // 10d. TopologyInspector (Galera): Rolling restart…, Bootstrap Primary…, and per-member actions + screenshots.
+  await page.locator(".connections .cmap [data-ckey='topology:GaleraProd']").click();
+  await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]');
+  const galClusterBtns = await page.$$eval('[data-testid="conn-inspector-cluster-actions"] .review-actions button', (els) =>
+    els.map((e) => ({ text: e.textContent.trim(), ariaDisabled: e.getAttribute("aria-disabled") })));
+  assert.deepEqual(galClusterBtns, [
+    { text: "Rolling restart…", ariaDisabled: "false" },
+    { text: "Bootstrap Primary…", ariaDisabled: "false" },
+  ]);
+  const galMemberBtns = await page.$$eval(`[data-member-actions="${rIds.g2}"] .review-actions button`, (els) =>
+    els.map((e) => ({ text: e.textContent.trim(), ariaDisabled: e.getAttribute("aria-disabled") })));
+  assert.deepEqual(galMemberBtns, [
+    { text: "Restart…", ariaDisabled: "false" },
+    { text: "Stop…", ariaDisabled: "false" },
+    { text: "Start / Rejoin…", ariaDisabled: "false" },
+  ]);
+  assert.equal((await page.$eval(".connections-inspector", (e) => e.textContent)).includes("\u2014"), false, "no em dashes in Galera TopologyInspector");
+
+  await layoutMatrix(page, RMUICN_SHOTS_DIR, "connections-topology-galera", { frame: ".connections-inspector" });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+
+  // Bootstrap Primary… plans with options: {} (ack sent only at run) and opens sheet; Cancel revokes token.
+  const revokesBefore = rCalls.revoke.length;
+  await page.locator('[data-testid="conn-inspector-cluster-actions"] button ::-p-text(Bootstrap Primary…)').click();
+  await page.waitForSelector(sheetSel, { visible: true });
+  assert.equal(rCalls.plan.at(-1).action, "galera_bootstrap");
+  assert.equal(rCalls.plan.at(-1).connection.group_name, "GaleraProd");
+  assert.deepEqual(rCalls.plan.at(-1).options, {});
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
+  for (let i = 0; i < 40 && rCalls.revoke.length <= revokesBefore; i++) await pause(25);
+  assert.ok(rCalls.revoke.length > revokesBefore, "Cancel revokes bootstrap review token");
+
+  // Rolling restart… plans galera_rolling_restart with topology group_name.
+  await page.locator('[data-testid="conn-inspector-cluster-actions"] button ::-p-text(Rolling restart…)').click();
+  await page.waitForSelector(sheetSel, { visible: true });
+  assert.equal(rCalls.plan.at(-1).action, "galera_rolling_restart");
+  assert.equal(rCalls.plan.at(-1).connection.group_name, "GaleraProd");
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
+
+  // Per-member Start / Rejoin… plans galera_rejoin on Galera 2.
+  await page.locator(`[data-member-actions="${rIds.g2}"] button ::-p-text(Start / Rejoin…)`).click();
+  await page.waitForSelector(sheetSel, { visible: true });
+  assert.equal(rCalls.plan.at(-1).action, "galera_rejoin");
+  assert.equal(rCalls.plan.at(-1).profile_id, rIds.g2);
+  assert.equal(rCalls.plan.at(-1).connection.group_name, "GaleraProd");
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
+
+  // 10e. TopologyInspector (InnoDB Cluster): no Galera overview actions; per-member Restart/Stop/Start gated by Read-only.
+  await pick3("IcProd");
+  await page.waitForSelector(".connections .cmap [data-ckey='topology:IcProd']");
+  await page.locator(".connections .cmap [data-ckey='topology:IcProd']").click();
+  await page.waitForSelector(`[data-member-actions="${rIds.ic1}"]`);
+  assert.equal(await page.$('[data-testid="conn-inspector-cluster-actions"]'), null, "IC topology has no Galera cluster-wide actions");
+  const ic1Btns = await page.$$eval(`[data-member-actions="${rIds.ic1}"] .review-actions button`, (els) =>
+    els.map((e) => ({ text: e.textContent.trim(), ariaDisabled: e.getAttribute("aria-disabled") })));
+  assert.deepEqual(ic1Btns, [
+    { text: "Restart…", ariaDisabled: "false" },
+    { text: "Stop…", ariaDisabled: "false" },
+    { text: "Start…", ariaDisabled: "false" },
+  ]);
+  const ic2Btns = await page.$$eval(`[data-member-actions="${rIds.ic2}"] .review-actions button`, (els) =>
+    els.map((e) => ({ text: e.textContent.trim(), ariaDisabled: e.getAttribute("aria-disabled") })));
+  assert.deepEqual(ic2Btns, [
+    { text: "Restart…", ariaDisabled: "true" },
+    { text: "Stop…", ariaDisabled: "true" },
+    { text: "Start…", ariaDisabled: "true" },
+  ]);
+
+  await layoutMatrix(page, RMUICN_SHOTS_DIR, "connections-topology-ic", { frame: ".connections-inspector" });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+
+  await page.locator(`[data-member-actions="${rIds.ic1}"] button ::-p-text(Restart…)`).click();
+  await page.waitForSelector(sheetSel, { visible: true });
+  assert.equal(rCalls.plan.at(-1).action, "ic_restart_member");
+  assert.equal(rCalls.plan.at(-1).profile_id, rIds.ic1);
+  assert.equal(rCalls.plan.at(-1).connection.group_name, "IcProd");
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
+
+  // 10f. RemoteSettings.tsx: Check bumps revision, immediate Save link uses bumped revision without 409.
+  await pick3("GaleraProd");
+  await page.waitForSelector(`.connections .cmap [data-ckey='server:${rIds.g1}']`);
+  await page.locator(`.connections .cmap [data-ckey='server:${rIds.g1}']`).click();
+  await page.waitForSelector('.conn-inspector-actions [data-action="edit-database"]');
+  await page.click('.conn-inspector-actions [data-action="edit-database"]');
+  await page.waitForSelector('details[data-section="remote"]', { visible: true });
+  await page.click('details[data-section="remote"] summary');
+  await page.waitForSelector('details[data-section="remote"] select[aria-label="SSH connection"]', { visible: true });
+  const revBeforeFormCheck = rRevisions.get(rIds.g1);
+  await page.locator('details[data-section="remote"] button ::-p-text(Check)').click();
+  await page.waitForSelector('details[data-section="remote"] .remote-check-result[data-check-state="ready"]', { visible: true });
+  assert.equal(rRevisions.get(rIds.g1), revBeforeFormCheck + 1, "Check bumped backend revision");
+  await page.locator('details[data-section="remote"] button ::-p-text(Save link)').click();
+  await page.waitForFunction(() =>
+    document.querySelector('details[data-section="remote"] .remote-feedback')?.textContent?.includes("Remote management link saved."));
+  assert.equal(rCalls.accessSave.at(-1).expect_revision, revBeforeFormCheck + 1, "Save link right after Check sends bumped revision (no 409)");
+
+  assert.deepEqual(h3.errors, []);
+  console.log("Connections hub remote actions browser checks and screenshots passed.");
+} finally {
+  await h3.close();
 }
