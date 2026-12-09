@@ -91,6 +91,8 @@ def _command(argv, read_only=False, remote_action=False):
                 remote_unit(unit)
             if len(units) != 1 and units != SERVICE_CANDIDATES:
                 raise ValueError('Expected one saved service unit or the fixed candidates.')
+        elif args == ('systemctl', 'is-enabled', '--', BOOTSTRAP_UNIT):
+            pass
         elif args == ('sudo', '-n', '-l', '-l'):
             pass
         elif args[:5] == ('sudo', '-n', '-l', '-l', '--') and len(args) > 5:

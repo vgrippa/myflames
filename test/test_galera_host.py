@@ -455,6 +455,57 @@ class HostRunnerTests(unittest.TestCase):
             popen.assert_not_called()
             run_cmd.assert_not_called()
 
+    def test_read_only_bootstrap_is_enabled_allowlist(self):
+        exact = ['systemctl', 'is-enabled', '--', 'mysql@bootstrap.service']
+        self.assertEqual(
+            galera_host._command(exact, read_only=True),
+            'systemctl is-enabled -- mysql@bootstrap.service',
+        )
+        # Never accepted outside read_only=True, and never combined with remote_action=True.
+        with mock.patch.object(sftp, 'find_ssh') as find_ssh, \
+                mock.patch.object(sftp, 'ssh_options') as ssh_options, \
+                mock.patch.object(subprocess, 'Popen') as popen, \
+                mock.patch.object(subprocess, 'run') as run_cmd:
+            for kwargs in (
+                {'read_only': False, 'remote_action': False},
+                {'read_only': False, 'remote_action': True},
+                {'read_only': True, 'remote_action': True},
+            ):
+                with self.subTest(exact_rejected=kwargs), self.assertRaises(ValueError):
+                    galera_host.run(exact, self.record, None, 1, host_key_alias=self.ALIAS, **kwargs)
+
+            bad_read_only = [
+                ['sudo', '-n', '--', 'systemctl', 'is-enabled', '--', 'mysql@bootstrap.service'],
+                ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'is-enabled', '--', 'mysql@bootstrap.service'],
+                ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'is-enabled', 'mysql@bootstrap.service'],
+                ['systemctl', 'is-enabled', 'mysql@bootstrap.service'],
+                ['systemctl', 'is-enabled', '--', 'mysql.service'],
+                ['systemctl', 'is-enabled', '--', 'mariadb.service'],
+                ['systemctl', 'is-enabled', '--', 'mysqld.service'],
+                ['systemctl', 'is-enabled', '--', 'mysql@other.service'],
+                ['systemctl', 'is-enabled', '--', 'mysql@bootstrap.service', 'extra'],
+                ['systemctl', 'is-enabled', '--', 'mysql@bootstrap.service', 'mysql.service'],
+                ['systemctl', 'is-enabled', '--quiet', '--', 'mysql@bootstrap.service'],
+                ['systemctl', 'is-enabled', '--root=/', '--', 'mysql@bootstrap.service'],
+                ['systemctl', 'is-enabled', '--'],
+                ['systemctl', 'is-enabled'],
+                ['systemctl', 'is-active', '--', 'mysql@bootstrap.service'],
+                ['systemctl', 'disable', '--', 'mysql@bootstrap.service'],
+                ['systemctl', 'enable', '--', 'mysql@bootstrap.service'],
+                ['systemctl', 'status', '--', 'mysql@bootstrap.service'],
+                ['systemctl', 'cat', '--', 'mysql@bootstrap.service'],
+                ['/usr/bin/systemctl', 'is-enabled', '--', 'mysql@bootstrap.service'],
+                ['systemctl', 'is-enabled', '--', 'mysql@bootstrap.service;id'],
+                ['systemctl', 'is-enabled', '--', '-x.service'],
+            ]
+            for argv in bad_read_only:
+                with self.subTest(bad_read_only=argv), self.assertRaises(ValueError):
+                    galera_host.run(argv, self.record, None, 1, host_key_alias=self.ALIAS, read_only=True)
+            find_ssh.assert_not_called()
+            ssh_options.assert_not_called()
+            popen.assert_not_called()
+            run_cmd.assert_not_called()
+
     @unittest.skipUnless(os.name == 'posix', 'real process groups require POSIX')
     def test_exit_statuses_are_distinct_without_retries(self):
         for code, outcome in ((0, 'ok'), (1, 'error'), (7, 'error'), (255, 'unknown')):

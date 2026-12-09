@@ -535,6 +535,9 @@ class ClusterActionsHarness(unittest.TestCase):
                 before_login()
             self.ro_cmds.append((host, list(argv)))
             if argv[0] == 'systemctl':
+                if argv[:2] == ['systemctl', 'is-enabled']:
+                    # systemctl is-enabled exits 1 for a disabled unit.
+                    return {'exit_code': 1, 'output': 'disabled\n', 'truncated': False, 'outcome': 'error', 'reason': None}
                 if argv[-1] == galera_host.BOOTSTRAP_UNIT:
                     return {'exit_code': 0, 'output': self.host_boot_show[host], 'truncated': False, 'outcome': 'ok', 'reason': None}
                 return {'exit_code': 0, 'output': self.host_show[host], 'truncated': False, 'outcome': 'ok', 'reason': None}
