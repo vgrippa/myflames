@@ -558,6 +558,59 @@ _SHELL_TRUST_LOCK = threading.Lock()
 _SHELL_TRUST_CACHE_SECONDS = 5.0
 # Tests substitute a private tree; never change the machine's global config.
 MYSQLSH_SYSTEM_CONFIG_DIR = '/etc/mysql'
+# Fixed at import so tests that stand in a Windows-shaped os module keep
+# logical paths; extended_path and logical_path take nt= to force a form.
+_NT_HOST = os.name == 'nt'
+_EXTENDED_PREFIX = '\\\\?\\'
+_EXTENDED_UNC_PREFIX = '\\\\?\\UNC\\'
+
+
+def extended_path(path, nt=None):
+    """Spell a path the way an OS call inside a MySQL Shell tree must get it.
+
+    Windows refuses most paths of 260 or more characters unless the machine
+    sets LongPathsEnabled; an installed Shell holds files up to about 310
+    characters deep under a Microsoft Store copy's tools folder. On Windows
+    this returns the extended-length form (\\\\?\\C:\\... or
+    \\\\?\\UNC\\server\\share\\...), which this process may use up to 32,767
+    characters. abspath first applies the normalization Windows applies to an
+    ordinary path, so both spellings name the same file. Elsewhere, and for a
+    path that is already extended, the path is returned unchanged.
+
+    Only OS calls get this form. Guards, comparisons (commonpath refuses to
+    mix the two forms), messages, records and returned values keep the
+    logical path. nt=None means this host.
+    """
+    if nt is None:
+        nt = _NT_HOST
+    path = os.fspath(path)
+    if not nt or not isinstance(path, str) or path.startswith((_EXTENDED_PREFIX, '\\\\.\\')):
+        return path
+    full = ntpath.normpath(ntpath.abspath(path))
+    if full.startswith((_EXTENDED_PREFIX, '\\\\.\\')):
+        return full  # Already a device path (CON becomes \\.\CON); keep it.
+    if full.startswith('\\\\'):
+        return _EXTENDED_UNC_PREFIX + full[2:]
+    if not re.match(r'[A-Za-z]:\\', full):
+        return path  # Not a full local path: leave it to fail as it would.
+    return _EXTENDED_PREFIX + full
+
+
+def logical_path(path, nt=None):
+    """Undo extended_path for a comparison: \\\\?\\C:\\x is C:\\x, \\\\?\\UNC\\s\\x is \\\\s\\x.
+
+    Any other extended form (a volume GUID path) stays as it is, so the
+    callers' "must be local" checks still refuse it.
+    """
+    if nt is None:
+        nt = _NT_HOST
+    if not nt or not isinstance(path, str):
+        return path
+    if path.startswith(_EXTENDED_UNC_PREFIX):
+        return '\\\\' + path[len(_EXTENDED_UNC_PREFIX):]
+    if re.match(r'\\\\\?\\[A-Za-z]:(?:\\|$)', path):
+        return path[len(_EXTENDED_PREFIX):]
+    return path
 
 
 def _check_client_trust(path, _lstat=None):
@@ -662,12 +715,17 @@ def _check_shell_tree_trust(real):
     message = 'MySQL Shell or a folder it loads can be changed by other users.'
     remaining = [MAX_SHELL_TRUST_ENTRIES]
 
+    # Paths stay logical in this walk; only the OS calls get extended_path,
+    # because a Store copy's Shell holds files past the Windows path limit.
     def lstat(path):
         if remaining[0] <= 0:
             raise ValueError('MySQL Shell has too many files to check safely (limit %d).' %
                              MAX_SHELL_TRUST_ENTRIES)
         remaining[0] -= 1
-        return os.lstat(path)
+        return os.lstat(extended_path(path))
+
+    def resolve(path):
+        return logical_path(os.path.realpath(extended_path(path)))
 
     windows_root = None
     if os.name == 'nt':
@@ -702,7 +760,8 @@ def _check_shell_tree_trust(real):
             # allowed root, even if another allowed root would accept it.
             if path.replace('/', '\\').startswith('\\\\'):
                 raise ValueError('MySQL Shell folders must be local.')
-            resolved = os.path.realpath(path)
+            # Compare the logical form: \\?\UNC\ still reads as \\server.
+            resolved = resolve(path)
             if resolved.replace('/', '\\').startswith('\\\\'):
                 raise ValueError('MySQL Shell folders must be local.')
             resolved = ntpath.normcase(ntpath.normpath(resolved))
@@ -716,7 +775,7 @@ def _check_shell_tree_trust(real):
             if info.st_uid not in (0, os.geteuid()):
                 raise ValueError(message)
             if stat.S_ISLNK(info.st_mode):
-                target = os.path.realpath(path)
+                target = resolve(path)
                 _check_client_trust(target, _lstat=lstat)
                 # Sticky directories are allowed only as ancestors, never
                 # as a directory from which Shell itself loads code.
@@ -742,20 +801,23 @@ def _check_shell_tree_trust(real):
             # DirEntry.is_symlink misses Windows junctions. Resolve both kinds
             # of link, validate the target, and walk it, including at the root.
             if stat.S_ISLNK(info.st_mode) or (getattr(info, 'st_file_attributes', 0) or 0) & 0x400:
-                current = os.path.realpath(current)
+                current = resolve(current)
                 info = check_node(current)
             if not stat.S_ISDIR(info.st_mode):
                 continue
-            identity = os.path.normcase(os.path.realpath(current))
+            identity = os.path.normcase(resolve(current))
             if identity in visited:
                 continue  # Safe sibling cycles and shared targets are walked once.
             visited.add(identity)
-            with os.scandir(current) as entries:
+            # An extended scandir root gives extended entry.path values on
+            # Windows; build each child from the logical folder instead.
+            with os.scandir(extended_path(current)) as entries:
                 for entry in entries:
-                    child = check_node(entry.path)
+                    path = os.path.join(current, entry.name)
+                    child = check_node(path)
                     if (stat.S_ISDIR(child.st_mode) or stat.S_ISLNK(child.st_mode) or
                             (getattr(child, 'st_file_attributes', 0) or 0) & 0x400):
-                        pending.append((entry.path, child))
+                        pending.append((path, child))
 
     visited = set()
     bin_dir = os.path.dirname(real)
@@ -773,11 +835,12 @@ def _check_shell_tree_trust(real):
             for relative in (('share', 'mysqlsh'), ('lib', 'mysqlsh'),
                              ('lib', 'mysql'), ('libexec', 'mysqlsh')):
                 walk(os.path.join(prefix, *relative))
-            if os.name == 'nt' and os.path.isdir(os.path.join(prefix, 'lib')):
-                with os.scandir(os.path.join(prefix, 'lib')) as entries:
+            lib = os.path.join(prefix, 'lib')
+            if os.name == 'nt' and os.path.isdir(extended_path(lib)):
+                with os.scandir(extended_path(lib)) as entries:
                     for entry in entries:
                         if entry.name.lower().startswith('python'):
-                            walk(entry.path)
+                            walk(os.path.join(lib, entry.name))
         if os.name != 'nt':
             check_node(MYSQLSH_SYSTEM_CONFIG_DIR, optional=True)
             config = os.path.join(MYSQLSH_SYSTEM_CONFIG_DIR, 'mysqlsh')
