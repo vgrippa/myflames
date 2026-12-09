@@ -1403,6 +1403,22 @@ are the contracts of the tools that check them.
   `apps/desktop/mysql-client.lock.json` pins a bundled client, the release
   also carries the unmodified source archive its `source.archive` names
   (`mysql-<version>.tar.gz`) and that file's `.sha256`, as NOTICE promises.
+  The lock pins the archive's `source.size` and `source.sha256`, recorded
+  only after its size, Oracle's MD5 and Oracle's signature (key
+  `signing_key`) were checked. The **Release source archive** workflow
+  (`.github/workflows/release-source-archive.yml`: manual dispatch from master
+  with `release=vX.Y.Z`, drafts included; only its job has `contents: write`)
+  attaches both through `scripts/release_source_archive.py`. The script reads
+  the lock at the release's tag (a draft's `target_commitish`) and refuses a
+  lock without the pin; when both files are attached and match, it reports
+  them and changes nothing; otherwise it copies the archive from the newest
+  published release whose GitHub digest matches the pin, else downloads
+  `source.archive` from cdn.mysql.com (HTTPS, redirects only within that
+  host), checks size and SHA-256 before any upload, uploads without
+  `--clobber`, never deletes an asset, and re-reads GitHub's digests after the
+  upload. `--check` reports without uploading. Run it after the draft exists
+  and before `check_release_assets.py`. Moving the bundled client to another
+  MySQL release repins `source.size` and `source.sha256` with the same checks.
   The DMG is
   uploaded before the zip (a lower asset id): an installed myflames up to
   3.3.3 takes the first macOS asset GitHub lists
@@ -1418,7 +1434,9 @@ are the contracts of the tools that check them.
   names,
   including the pinned source archive and the evidence file, that every file
   finished uploading,
-  the id order, that the first macOS
+  that the archive's GitHub digest and size equal the pin and the `.sha256`
+  asset holds `<sha256>  <name>` (a missing digest fails), the id order,
+  that the first macOS
   file in GitHub's list, by the 3.3.3 rule (`legacy_macos_choice`), is the DMG,
   and that the evidence binds the attached installer to the tag commit's CI run.
   Microsoft Store releases do not attach `.appx` or `.msix` packages to GitHub
@@ -13516,6 +13534,10 @@ evaluates each completed desktop run separately.
   builds the unsigned Store `.appx` (`package:win:store`), checks it and
   uploads `myflames-windows-x64-store`, and runs `store-wack` on `push` to
   `master` and `workflow_dispatch` ([Microsoft Store submission](#microsoft-store-submission)).
+- `release-source-archive.yml` (Release source archive): manual
+  `workflow_dispatch` from master only, input `release`; attaches the pinned
+  MySQL source archive and its `.sha256` to that release (see the release
+  files paragraph above).
 - `store-submit.yml` (Microsoft Store): manual `workflow_dispatch` only. Runs
   `rehearse` (`--dry-run`, no secrets) or `store` in the `microsoft-store`
   environment on `master` with required approval from `vgrippa`

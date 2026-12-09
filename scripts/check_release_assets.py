@@ -23,8 +23,11 @@ the installer on the release is the one that passed the CI install checks.
 
 When apps/desktop/mysql-client.lock.json pins a bundled client, the release
 also needs its source.archive file and that file's .sha256, as promised in
-NOTICE. The source filename must match the pinned MySQL version. Asset names
-and upload states are checked here, not the downloaded archive's contents.
+NOTICE. The source filename must match the pinned MySQL version. When the lock
+also pins source.sha256 (and source.size), the archive asset's GitHub digest
+and size must equal them, and the .sha256 asset's digest must be that of the
+line "<sha256>  <name>\n"; an asset without a digest fails. Nothing is
+downloaded here: the contents are checked through GitHub's digests.
 
 The DMG must be uploaded before the zip (a lower asset id): an installed
 myflames up to 3.3.3 takes the first macOS asset GitHub lists, which must stay
@@ -32,6 +35,8 @@ the DMG it knows how to open. Exit status 0 when the release is complete, 1
 otherwise, with every problem listed. Stdlib only, Python 3.7+.
 """
 import argparse
+import collections
+import hashlib
 import json
 import re
 import sys
@@ -70,8 +75,12 @@ def required_assets(version):
             "myflames-%s-windows-x64-setup.exe" % version]
 
 
-def bundled_source_archive(root):
-    """The pinned source filename; no lock means no bundled-client requirement."""
+SourcePin = collections.namedtuple("SourcePin", "name sha256 size")
+
+
+def bundled_source_pin(root):
+    """The pinned source archive: its name, and its sha256 and size when the
+    lock pins them (None otherwise); no lock means no bundled-client requirement."""
     try:
         text = (root / CLIENT_LOCK).read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -89,7 +98,52 @@ def bundled_source_archive(root):
     expected = "mysql-%s.tar.gz" % version
     if parsed.scheme not in ("http", "https") or not parsed.netloc or name != expected:
         raise ValueError("source.archive must name %s for the pinned client" % expected)
-    return name
+    digest, size = source.get("sha256"), source.get("size")
+    if digest is None and size is None:
+        return SourcePin(name, None, None)
+    if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+        raise ValueError("source.sha256 must be 64 lowercase hex digits")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise ValueError("source.size must be a positive byte count")
+    return SourcePin(name, digest, size)
+
+
+def checksum_line(name, digest):
+    """The .sha256 file beside a release file, in sha256sum format."""
+    return ("%s  %s\n" % (digest, name)).encode("ascii")
+
+
+def check_source_digests(by_name, pin):
+    """The pinned source archive and its .sha256 must be the pinned bytes.
+    Missing or unfinished files are reported by the name checks, not here."""
+    def finished(asset):
+        return asset is not None and asset.get("state", "uploaded") == "uploaded"
+    problems = []
+    archive = by_name.get(pin.name)
+    if finished(archive):
+        attached = asset_digest(archive)
+        if attached is None:
+            problems.append("The release JSON carries no sha256 digest for %s, so it cannot be checked against the "
+                            "lock's source.sha256; read it with `gh api repos/vgrippa/myflames/releases/tags/vX.Y.Z`."
+                            % pin.name)
+        elif attached != pin.sha256:
+            problems.append("The attached %s digest %s is not the lock's source.sha256 %s: it is not the pinned "
+                            "archive. %s" % (pin.name, attached, pin.sha256, SOURCE_PROMISE))
+        elif archive.get("size") is not None and archive.get("size") != pin.size:
+            problems.append("The attached %s is %r bytes, not the lock's source.size %d."
+                            % (pin.name, archive.get("size"), pin.size))
+    checksum_name = pin.name + ".sha256"
+    checksum = by_name.get(checksum_name)
+    if finished(checksum):
+        expected = hashlib.sha256(checksum_line(pin.name, pin.sha256)).hexdigest()
+        attached = asset_digest(checksum)
+        if attached is None:
+            problems.append("The release JSON carries no sha256 digest for %s, so its content cannot be checked."
+                            % checksum_name)
+        elif attached != expected:
+            problems.append("The attached %s does not hold \"%s  %s\" (its digest is %s, not %s)."
+                            % (checksum_name, pin.sha256, pin.name, attached, expected))
+    return problems
 
 
 def asset_id(asset):
@@ -187,12 +241,13 @@ def check(release, version, root=None, evidence=None, commit=None):
             problems.append("%s is a Microsoft Store package: it goes to Partner Center only, never to a GitHub "
                             "release. Delete it from the release." % name)
     required = required_assets(version)
-    source = None
+    source = pin = None
     try:
-        source = bundled_source_archive(ROOT if root is None else root)
+        pin = bundled_source_pin(ROOT if root is None else root)
     except (OSError, ValueError) as exc:
         problems.append("%s: cannot read the pinned source archive (%s). %s" % (CLIENT_LOCK, exc, SOURCE_PROMISE))
-    if source is not None:
+    if pin is not None:
+        source = pin.name
         required.append(source)
     for installer in required:
         reason = " " + SOURCE_PROMISE if installer == source else ""
@@ -202,6 +257,8 @@ def check(release, version, root=None, evidence=None, commit=None):
                 problems.append("Missing release file %s.%s" % (name, reason))
             elif asset.get("state", "uploaded") != "uploaded":
                 problems.append("%s is not fully uploaded (state %r).%s" % (name, asset.get("state"), reason))
+    if pin is not None and pin.sha256 is not None:
+        problems.extend(check_source_digests(by_name, pin))
     if needs_evidence(version):
         evidence_asset = by_name.get(EVIDENCE_ASSET)
         if evidence_asset is None:

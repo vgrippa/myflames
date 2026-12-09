@@ -198,6 +198,10 @@ class TestMacOS(unittest.TestCase):
         self.assertEqual(manifest['archive']['sha256'], hashlib.sha256(lab.data).hexdigest())
         self.assertEqual({item['path']: item['from'] for item in manifest['files']}['lib/libssl.3.dylib'],
                          lab.root + '/lib/libssl.3.dylib')
+        # The source pin (archive, size, sha256) travels into the bundled manifest unchanged.
+        with open(LOCK) as handle:
+            self.assertEqual(manifest['source'], json.load(handle)['source'])
+        self.assertRegex(manifest['source']['sha256'], r'^[0-9a-f]{64}$')
 
     def test_a_rerun_replaces_the_previous_output(self):
         lab = Lab(self, 'darwin-arm64', mac_files())
