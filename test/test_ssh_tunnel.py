@@ -382,6 +382,9 @@ class TestMessages(unittest.TestCase):
         self.assertIn('ssh stopped (exit status 255) without a message',
                       ssh_tunnel.failure_message('debug1: Reading configuration data x\r\n', self.spec, 255))
         self.assertIn('ssh stopped (signal 9) without a message', ssh_tunnel.failure_message('', self.spec, -9))
+        # A Windows NTSTATUS reads in hex (a missing DLL is 0xC0000135, not 3221225781).
+        self.assertIn('ssh stopped (exit status 0xC0000135) without a message',
+                      ssh_tunnel.failure_message('', self.spec, 0xC0000135))
         # What ssh said wins over the status; an unknown status is not invented.
         message = ssh_tunnel.failure_message('kex_exchange_identification: read: Connection reset\n', self.spec, 255)
         self.assertNotIn('exit status', message)

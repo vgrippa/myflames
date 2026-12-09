@@ -131,8 +131,13 @@ class DeepShellTreeTests(unittest.TestCase):
         self.assertEqual(binary, os.path.join(stage, 'bin', 'mysqlsh.exe'))
         with patch.object(connector.os, 'lstat', wraps=os.lstat) as lstat:
             connector._check_shell_tree_trust(os.path.realpath(binary))
-        walked = {connector.logical_path(call[0][0]) for call in lstat.call_args_list}
+        raw = [call[0][0] for call in lstat.call_args_list]
+        walked = {connector.logical_path(path) for path in raw}
         self.assertIn(deep_plugin, walked)
+        if os.name == 'nt':
+            # Every OS call of the walk gets the extended form, whatever LongPathsEnabled says.
+            self.assertTrue(raw)
+            self.assertEqual([path for path in raw if not path.startswith('\\\\?\\')], [])
         if os.name == 'nt':
             self.assertIn(deep_python, walked)  # The Python home is walked on Windows only.
         shell._remove(part)

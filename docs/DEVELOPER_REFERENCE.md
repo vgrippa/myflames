@@ -8496,8 +8496,8 @@ exactly one trailing slash before segment validation. Case and Unicode aliases
 and filesystem `EEXIST` at file or symlink creation refuse the whole stage.
 Implicit ancestors use the same NFC and casefold identities as explicit entries;
 an exact-spelling implicit directory may be declared once later in the archive.
-On Windows every OS call that names a Shell tree or a path inside one (extract,
-the structure, binary and PE checks, VC++ runtime copy targets, publish renames,
+On Windows the OS calls that reach inside a Shell tree (extract, the
+structure, binary and PE checks, VC++ runtime copy targets, publish renames,
 remove, stale cleanup, the record read and `connector._check_shell_tree_trust`)
 uses `connector.extended_path` (`\\?\C:\...`, `\\?\UNC\...`): under a
 Microsoft Store copy's tools folder (about 122 characters) 1,722 files of the
@@ -8514,10 +8514,12 @@ the tools folder is longer than Windows allows (N characters). Nothing was
 installed." Any other failed install (not a refusal) writes one line to the
 backend's stderr with the exception type, errno, Windows error and path
 length, never the path or exception text. `mysqlsh.exe` is not long-path
-aware; myflames runs 9.x with `--disable-plugins` (and
-`--disable-builtin-plugins` from 9.6), so its own runs do not load the deep
-plugin and SDK files; running that copy by hand with plugins on may show
-plugin load errors. Tests: `test/test_managed_shell.py` (`ExtendedPathTests`,
+aware. myflames runs 9.x with `--disable-plugins` (and
+`--disable-builtin-plugins` from 9.6) and passes no OCI option, so its runs
+are not expected to load the deep plugin or OCI SDK files; the Windows lab
+checks Upgrade check, dump and restore in a Store copy with
+LongPathsEnabled=0. Running that copy by hand with plugins on may show plugin
+load errors. Tests: `test/test_managed_shell.py` (`ExtendedPathTests`,
 `LongPathErrorTests`, `ShellTreeWalkLongPathTests`) and
 `test/test_windows_long_paths.py`.
 The Settings > Client tools dialog shows the MySQL Shell section

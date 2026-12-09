@@ -415,8 +415,13 @@ def failure_message(text, spec, returncode=None):
     if connect:
         detail = connect[-1]
     elif isinstance(returncode, int) and not isinstance(returncode, bool):
-        detail = 'ssh stopped (%s %d) without a message' % (
-            'signal' if returncode < 0 else 'exit status', abs(returncode))
+        if returncode < 0:
+            status = 'signal %d' % -returncode
+        elif returncode >= 0xC0000000:
+            status = 'exit status 0x%08X' % returncode  # A Windows NTSTATUS, such as 0xC0000135.
+        else:
+            status = 'exit status %d' % returncode
+        detail = 'ssh stopped (%s) without a message' % status
     else:
         detail = 'ssh stopped without a message'
     return 'The SSH tunnel through %s did not open: %s' % (host, detail[:300])
