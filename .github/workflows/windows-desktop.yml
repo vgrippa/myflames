@@ -443,6 +443,8 @@ jobs:
 
           $reportDir = Join-Path (Get-Location) "wack\report"
           New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+          # Name the package WACK tests: store_submit.py submits only the package with this digest.
+          Get-ChildItem -Path "wack\artifact" -Filter "*-store.appx.sha256" -File | Copy-Item -Destination $reportDir
           $reportPath = Join-Path $reportDir "wack-report.xml"
           $consoleLogPath = Join-Path $reportDir "appcert-output.log"
 

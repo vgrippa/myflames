@@ -198,6 +198,18 @@ class MainTest(unittest.TestCase):
                 store.check_on_master(lambda endpoint, r=bad_ref: r, COMMIT)
             self.assertIn("cannot read refs/heads/master", str(ctx.exception))
 
+    def test_check_on_master_reads_the_exact_branch_ref(self):
+        good_object = {"type": "commit", "sha": "b" * 40}
+        for bad_ref in (
+            {"ref": "refs/heads/master-old", "object": good_object},
+            {"ref": "refs/tags/master", "object": good_object},
+            {"ref": "refs/heads/Master", "object": good_object},
+            [{"ref": "refs/heads/master", "object": good_object}],
+        ):
+            with self.subTest(ref=bad_ref), self.assertRaises(store.Refused) as ctx:
+                store.check_on_master(lambda endpoint, r=bad_ref: r, COMMIT)
+            self.assertIn("cannot read refs/heads/master", str(ctx.exception))
+
     def test_a_missing_tool_is_a_refusal_not_a_traceback(self):
         for tool in ("gh", "git"):
             code, downloads, folder, err = self.drive([run(id=8)], {}, missing_tool=tool)

@@ -83,6 +83,8 @@ PUBLISH_MODES = {
 
 # Source: https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/add-and-edit-store-listing-info
 MAX_RELEASE_NOTES_CHARS = 1500
+# The Markdown source is converted only up to this size (fails closed on huge input).
+MAX_RELEASE_NOTES_SOURCE_CHARS = 200000
 
 # Source: https://learn.microsoft.com/en-us/windows/uwp/monetize/update-an-app-submission
 CERTIFICATION_NOTES_FIELD = "notesForCertification"
@@ -204,19 +206,17 @@ class Redactor:
         if not isinstance(url, str) or not url:
             return
         self.add(url)
-        parts = urllib.parse.urlsplit(url)
-        if parts.query:
-            self.add(parts.query)
-            for item in parts.query.split("&"):
+        # Plain string splitting: a link urlsplit cannot parse is still redacted.
+        query = url.split("#", 1)[0].partition("?")[2]
+        if query:
+            self.add(query)
+            for item in query.split("&"):
                 key, sep, raw_val = item.partition("=")
                 if sep and urllib.parse.unquote(key).lower() == "sig" and raw_val:
                     # Raw, percent-decoded and "+"-as-space forms of the signature.
                     self.add(raw_val)
                     self.add(urllib.parse.unquote(raw_val))
                     self.add(urllib.parse.unquote_plus(raw_val))
-            for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
-                if key.lower() == "sig" and value:
-                    self.add(value)
 
     def scrub(self, text):
         result = str(text)
@@ -351,7 +351,7 @@ def _retry_delay(attempt, headers):
         for key, value in headers.items():
             if key.lower() == "retry-after":
                 text = str(value).strip()
-                if text.isdigit():
+                if re.fullmatch(r"[0-9]{1,6}", text):
                     return min(max(int(text), 1), 60)
                 break
     return float(1 << attempt)
@@ -574,8 +574,10 @@ def _parse_wack_report(path, again):
         raise Refused("%s declares a DOCTYPE or entities; refused" % WACK_REPORT_FILE)
     try:
         root = ET.fromstring(data)
-    except ET.ParseError as err:
-        raise Refused("%s is not readable XML (%s); %s" % (WACK_REPORT_FILE, err, again)) from None
+    except (ET.ParseError, LookupError, ValueError) as err:
+        raise Refused(
+            "%s is not readable XML (%s); %s" % (WACK_REPORT_FILE, sanitize_line(type(err).__name__), again)
+        ) from None
     if root.tag != "REPORT":
         raise Refused("%s has root element %r, expected REPORT; %s" % (WACK_REPORT_FILE, sanitize_line(root.tag)[:80], again))
     overall = root.get("OVERALL_RESULT")
@@ -591,7 +593,22 @@ def _parse_wack_report(path, again):
     return overall, failed
 
 
-def check_wack_report(gh_runner, run_id, wack_dir):
+def _wack_package_digest(wack_dir, version, again):
+    """The package SHA-256 the store-wack job recorded beside its report."""
+    name = "myflames-%s-windows-x64-store.appx" % version
+    path = os.path.join(wack_dir, name + ".sha256")
+    if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > 4096:
+        raise Refused("artifact %s does not name the package WACK tested (%s.sha256 missing); %s"
+                      % (WACK_ARTIFACT, name, again))
+    with open(path, "rb") as handle:
+        text = handle.read().decode("ascii", "replace")
+    match = re.fullmatch(r"([0-9a-f]{64})  %s\r?\n?" % re.escape(name), text)
+    if not match:
+        raise Refused("%s.sha256 in artifact %s is malformed; %s" % (name, WACK_ARTIFACT, again))
+    return match.group(1)
+
+
+def check_wack_report(gh_runner, run_id, wack_dir, version):
     """Download the run's WACK report artifact and refuse unless OVERALL_RESULT is PASS or WARNING."""
     again = "run store-wack again for run %d" % run_id
     os.makedirs(wack_dir, exist_ok=False)
@@ -615,7 +632,8 @@ def check_wack_report(gh_runner, run_id, wack_dir):
             "WACK OVERALL_RESULT of run %d is %s, expected PASS or WARNING%s"
             % (run_id, shown, ("; failed tests: %s" % ", ".join(failed)) if failed else "")
         )
-    return {"run_id": run_id, "overall_result": overall, "failed_tests": failed}
+    package_sha256 = _wack_package_digest(wack_dir, version, again)
+    return {"run_id": run_id, "overall_result": overall, "failed_tests": failed, "package_sha256": package_sha256}
 
 
 def fetch_and_check_package(gh_runner, commit, version, out_dir):
@@ -644,7 +662,7 @@ def fetch_and_check_package(gh_runner, commit, version, out_dir):
     pkg_dir = os.path.join(out_dir, "package")
     wack_dir = os.path.join(out_dir, "wack")
     try:
-        wack = check_wack_report(gh_runner, run_id, wack_dir)
+        wack = check_wack_report(gh_runner, run_id, wack_dir, version)
         os.makedirs(pkg_dir, exist_ok=False)
         try:
             proc = gh_runner(["run", "download", str(run_id), "-R", REPOSITORY, "-n", ARTIFACT, "-D", pkg_dir])
@@ -657,6 +675,11 @@ def fetch_and_check_package(gh_runner, commit, version, out_dir):
             package_path, digest = fetch_store_package.check_package(pkg_dir, version)
         except fetch_store_package.Refused as err:
             raise Refused(str(err)) from None
+        if wack["package_sha256"] != digest:
+            raise Refused(
+                "the WACK report of run %d tested another package (sha256 %s, downloaded %s); run store-wack again"
+                % (run_id, wack["package_sha256"][:16], digest[:16])
+            )
     except Exception:
         shutil.rmtree(pkg_dir, ignore_errors=True)
         shutil.rmtree(wack_dir, ignore_errors=True)
@@ -1320,6 +1343,8 @@ def run_submit(
     package_filename = os.path.basename(package_path)
 
     notes_md = _gh_file_text(gh_runner, "docs/release-notes/%s.md" % args.version, args.commit)
+    if len(notes_md) > MAX_RELEASE_NOTES_SOURCE_CHARS:
+        raise Refused("docs/release-notes/%s.md is longer than %d characters" % (args.version, MAX_RELEASE_NOTES_SOURCE_CHARS))
     release_notes = format_release_notes(notes_md, args.version)
 
     cert_notes_raw = _gh_file_text(
@@ -1438,11 +1463,12 @@ def run_submit(
     submission = _create_submission(client, token, redactor, record_base, record_path)
     submission_id = submission["id"]
     file_upload_url = submission.get("fileUploadUrl")
-    redactor.add_sas_url(file_upload_url)
-    known_status = sanitize_line(redactor.scrub(str(submission.get("status") or "PendingCommit")))
+    known_status = "PendingCommit"
 
     step = "upload_url_check"
     try:
+        redactor.add_sas_url(file_upload_url)
+        known_status = sanitize_line(redactor.scrub(str(submission.get("status") or "PendingCommit")))
         validate_upload_url(file_upload_url)
         step = "edit"
         edited = edit_submission(submission, package_filename, release_notes, cert_notes, args.publish_mode)
@@ -1706,7 +1732,7 @@ def main(
     except Refused as err:
         print("refused: %s" % sanitize_line(redactor.scrub(str(err))), file=sys.stderr)
         for detail in err.details:
-            print("  %s" % sanitize_line(redactor.scrub(detail)), file=sys.stderr)
+            print("  detail: %s" % sanitize_line(redactor.scrub(detail)), file=sys.stderr)
         return 1
     except FileExistsError:
         print("refused: output folder %s already exists; give a new folder" % sanitize_line(args.out), file=sys.stderr)

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -152,6 +153,7 @@ class FakeGitHub:
         wack_artifact=True,
         wack_report=True,
         wack_symlink_target=None,
+        wack_sha256="match",
     ):
         self.version = version
         self.commit = commit
@@ -173,6 +175,7 @@ class FakeGitHub:
         self.wack_artifact = wack_artifact
         self.wack_report = wack_report
         self.wack_symlink_target = wack_symlink_target
+        self.wack_sha256 = wack_sha256
         self.downloads = []
         self.calls = []
 
@@ -257,6 +260,17 @@ class FakeGitHub:
                     else:
                         with open(report_path, "w", encoding="utf-8") as handle:
                             handle.write(self.wack_xml)
+                # store-wack records the digest of the package it tested beside the report.
+                if self.wack_sha256 is not None:
+                    fname = "myflames-%s-windows-x64-store.appx" % self.version
+                    if self.wack_sha256 == "match":
+                        line = "%s  %s\n" % (hashlib.sha256(self.appx_bytes).hexdigest(), fname)
+                    elif self.wack_sha256 == "other":
+                        line = "%s  %s\n" % ("1" * 64, fname)
+                    else:
+                        line = self.wack_sha256
+                    with open(os.path.join(folder, fname + ".sha256"), "w", encoding="ascii", newline="") as handle:
+                        handle.write(line)
                 return subprocess.CompletedProcess(["gh", *args], 0, stdout="", stderr="")
             if artifact != submit.ARTIFACT:
                 raise AssertionError("unexpected artifact %r" % artifact)
@@ -1968,6 +1982,174 @@ class MasterAncestryTest(StoreSubmitTestBase):
                 gh = FakeGitHub(compare_status=status)
                 code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", out_dir], gh=gh, transport=FakeStoreTransport())
                 self.assertEqual(code, 0, stderr)
+
+
+class SecurityGateFollowUpTest(StoreSubmitTestBase):
+    """Security gate re-run (2026-12-09): upload link parse, WACK digest binding, inputs, workflow invariants."""
+
+    def test_unparsable_upload_link_deletes_own_draft_and_writes_record(self):
+        gh = FakeGitHub()
+        store = FakeStoreTransport(file_upload_url="https://[x.blob.core.windows.net/c/b?sig=PROBESIG")
+        code, stdout, stderr, _ = self.run_cli(
+            ["submit", "--commit", COMMIT, "--version", VERSION, "--out", self.out_dir],
+            gh=gh,
+            transport=store,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn(DELETE_OWN_KEY, _api_calls(store))
+        record_path = os.path.join(self.out_dir, "store-submission-%s.json" % VERSION)
+        record = json.loads(Path(record_path).read_text(encoding="utf-8"))
+        self.assertEqual(record["failed_step"], "upload_url_check")
+        self.assertEqual(record["cleanup"], "deleted")
+        everything = stdout + stderr
+        for root_dir, _, files in os.walk(self.out_dir):
+            for name in files:
+                if name.endswith(".json"):
+                    everything += Path(root_dir, name).read_text(encoding="utf-8")
+        self.assertNotIn("PROBESIG", everything)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_wack_report_for_another_package_refused_before_any_store_request(self):
+        for label, sha in (
+            ("other digest", "other"),
+            ("missing digest", None),
+            ("malformed digest", "not a digest\n"),
+            ("other file name", "%s  myflames-9.9.9-windows-x64-store.appx\n" % ("a" * 64)),
+        ):
+            with self.subTest(label):
+                out_dir = os.path.join(self.parent, label.replace(" ", "_"))
+                gh = FakeGitHub(wack_sha256=sha)
+                store = FakeStoreTransport()
+                code, _, stderr, _ = self.run_cli(
+                    ["submit", "--commit", COMMIT, "--version", VERSION, "--out", out_dir],
+                    gh=gh,
+                    transport=store,
+                )
+                self.assertEqual(code, 1, stderr)
+                self.assertIn("run store-wack again", stderr)
+                self.assertEqual(store.requests, [])
+
+    def test_release_notes_source_over_the_cap_refused(self):
+        gh = FakeGitHub(release_notes_md="- x\n" * (submit.MAX_RELEASE_NOTES_SOURCE_CHARS // 4 + 1))
+        code, _, stderr, _ = self.run_cli(
+            ["submit", "--commit", COMMIT, "--version", VERSION, "--out", self.out_dir, "--dry-run"],
+            gh=gh,
+            transport=FakeStoreTransport(),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("longer than", stderr)
+
+    def test_commit_and_version_must_match_exactly(self):
+        for commit in (COMMIT + "a", COMMIT + "\n", COMMIT[:-1], COMMIT.upper()):
+            with self.subTest(commit=commit):
+                code, _, _, _ = self.run_cli(
+                    ["submit", "--commit", commit, "--version", VERSION, "--out", self.out_dir],
+                    gh=FakeGitHub(),
+                    transport=FakeStoreTransport(),
+                )
+                self.assertEqual(code, 2)
+        for version in (VERSION + "\n", VERSION + ".0", "v" + VERSION):
+            with self.subTest(version=version):
+                code, _, _, _ = self.run_cli(
+                    ["submit", "--commit", COMMIT, "--version", version, "--out", self.out_dir],
+                    gh=FakeGitHub(),
+                    transport=FakeStoreTransport(),
+                )
+                self.assertEqual(code, 2)
+
+    def test_retry_after_accepts_ascii_digits_only(self):
+        self.assertEqual(submit._retry_delay(0, {"Retry-After": "5"}), 5)
+        self.assertEqual(submit._retry_delay(0, {"Retry-After": "²"}), 1.0)
+        self.assertEqual(submit._retry_delay(1, {"Retry-After": "٥"}), 2.0)
+
+
+class StoreSubmitWorkflowInvariantsTest(unittest.TestCase):
+    """store-submit.yml holds the Store credential: its guards are pinned here."""
+
+    def setUp(self):
+        self.text = (ROOT / ".github" / "workflows" / "store-submit.yml").read_text(encoding="utf-8")
+        self.lines = self.text.splitlines()
+
+    def _job_block(self, name):
+        start = self.lines.index("  %s:" % name)
+        end = len(self.lines)
+        for i in range(start + 1, len(self.lines)):
+            line = self.lines[i]
+            if line.startswith("  ") and not line.startswith("    ") and line.strip().endswith(":"):
+                end = i
+                break
+        return "\n".join(self.lines[start:end])
+
+    def _run_blocks(self):
+        blocks, current, indent = [], None, 0
+        for line in self.lines:
+            stripped = line.lstrip()
+            depth = len(line) - len(stripped)
+            if current is not None:
+                if stripped and depth <= indent:
+                    blocks.append("\n".join(current))
+                    current = None
+                else:
+                    current.append(line)
+                    continue
+            if stripped.startswith("run:"):
+                if stripped.rstrip().endswith(("|", ">")):
+                    current, indent = [], depth
+                else:
+                    blocks.append(stripped[len("run:"):])
+        if current is not None:
+            blocks.append("\n".join(current))
+        return blocks
+
+    def test_only_manual_dispatch_triggers_it(self):
+        on_index = self.lines.index("on:")
+        self.assertEqual(self.lines[on_index + 1].strip(), "workflow_dispatch:")
+        for trigger in ("push", "pull_request", "pull_request_target", "schedule", "workflow_run",
+                        "workflow_call", "repository_dispatch", "release"):
+            self.assertIsNone(re.search(r"^\s{2}%s:" % trigger, self.text, re.M), trigger)
+
+    def test_permissions_are_read_only(self):
+        self.assertIn("permissions:\n  contents: read\n  actions: read\n", self.text)
+        self.assertNotIn("write", self.text)
+
+    def test_every_action_is_pinned_by_commit(self):
+        uses = re.findall(r"uses:\s*(\S+)", self.text)
+        self.assertTrue(uses)
+        for ref in uses:
+            self.assertRegex(ref, r"^actions/[a-z-]+@[0-9a-f]{40}$")
+
+    def test_checkout_never_keeps_credentials(self):
+        self.assertEqual(self.text.count("uses: actions/checkout@"), self.text.count("persist-credentials: false"))
+
+    def test_store_job_runs_only_from_master_in_the_protected_environment(self):
+        store = self._job_block("store")
+        self.assertIn("github.repository == 'vgrippa/myflames'", store)
+        self.assertIn("github.ref == 'refs/heads/master'", store)
+        self.assertIn("!inputs.dry_run", store)
+        self.assertIn("environment: microsoft-store", store)
+
+    def test_secrets_appear_only_in_the_store_job(self):
+        store = self._job_block("store")
+        self.assertEqual(self.text.count("secrets."), store.count("secrets."))
+        self.assertEqual(sorted(set(re.findall(r"secrets\.([A-Z_]+)", store))),
+                         ["MYFLAMES_STORE_CLIENT_ID", "MYFLAMES_STORE_CLIENT_SECRET", "MYFLAMES_STORE_TENANT_ID"])
+        rehearse = self._job_block("rehearse")
+        self.assertNotIn("secrets.", rehearse)
+        self.assertNotIn("environment:", rehearse)
+
+    def test_scripts_use_isolated_python_and_no_expressions(self):
+        blocks = self._run_blocks()
+        self.assertTrue(blocks)
+        for block in blocks:
+            self.assertNotIn("${{", block)
+            for call in re.findall(r"\bpython3?\b[^\n]*", block):
+                self.assertRegex(call, r"^python3 -I ")
+
+    def test_artifacts_hold_only_top_level_json(self):
+        paths = [p.strip() for p in re.findall(r"^\s+path:\s*(.+)$", self.text, re.M)]
+        self.assertTrue(paths)
+        for path in paths:
+            self.assertTrue(path.endswith("/store-out/*.json"), path)
 
 
 if __name__ == "__main__":

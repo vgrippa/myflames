@@ -1564,14 +1564,18 @@ so the client secret stays in reviewed stdlib code.
      `windows-store-wack-report` artifact from that same run, refusing to submit
      unless `wack-report.xml` exists and its `OVERALL_RESULT` is `PASS` or
      `WARNING` (a `WARNING` baseline exists because 3.7.0 itself reports
-     `WARNING`: the optional Blocked executables test and DPIAwareness).
+     `WARNING`: the optional Blocked executables test and DPIAwareness). The
+     WACK artifact must also hold the `.sha256` of the package it tested, and
+     that digest must equal the downloaded package's, so a re-run that rebuilt
+     the package cannot pass on an older report.
   4. *Release notes*: reads `docs/release-notes/<version>.md` at `<commit>` via
      `gh api repos/vgrippa/myflames/contents/...?ref=<commit>`, converts
      Markdown to plain text (drops heading markers and emphasis, keeps link text
      and `- ` bullets), appends
      `Full release notes: https://github.com/vgrippa/myflames/releases/tag/v<version>`,
      and fits within the Store's 1,500-character limit, cutting at a bullet
-     boundary when longer.
+     boundary when longer. A Markdown source over 200,000 characters is refused
+     before conversion.
   5. *Certification notes*: reads
      `apps/desktop/store/notes-for-certification.txt` at `<commit>` (if present
      there) into `notesForCertification`, telling Microsoft's testers what
@@ -1664,8 +1668,13 @@ so the client secret stays in reviewed stdlib code.
   `permissions: {contents: read, actions: read}`,
   `concurrency: {group: microsoft-store, cancel-in-progress: false}`,
   `actions/checkout` with `persist-credentials: false`, Python 3.14 via
-  `actions/setup-python`, and passes inputs to scripts only through `env`
-  (never `${{ inputs.* }}` inside `run:`). Job `rehearse` (when `dry_run`;
+  `actions/setup-python`, every action pinned by its full commit SHA (the tag
+  as a comment), scripts run with `python3 -I`, and passes inputs to scripts
+  only through `env` (never `${{ inputs.* }}` inside `run:`). Its `run-name`
+  shows the action, version, commit, publish mode, `replace pending` and
+  `dry run` on the approval screen (display text only; the script validates
+  the commit and version itself). `StoreSubmitWorkflowInvariantsTest` pins
+  these guards. Job `rehearse` (when `dry_run`;
   requires `action=submit`) uses no environment and no Store secrets, runs
   `submit --dry-run` and uploads only the `--out` folder's top-level `*.json`
   files (`store-out/*.json`, never the downloaded package) as
@@ -1692,8 +1701,9 @@ so the client secret stays in reviewed stdlib code.
   parses `OVERALL_RESULT` and failed tests from the report, passes the check step
   only when `OVERALL_RESULT` is exactly `PASS` or `WARNING` (failing the job
   with one clear line on `FAIL`, missing, `UNKNOWN` or any other value),
-  uploads the report as `windows-store-wack-report` with `if: always()` (never
-  uploading the signed copy), and removes the installed package and certificate
+  uploads the report, with the `.sha256` of the package it tested, as
+  `windows-store-wack-report` with `if: always()` (never uploading the signed
+  copy), and removes the installed package and certificate
   (`if: always()`). If `appcert.exe` cannot run on the hosted runner (needing an
   admin, interactive session), the job states that in one clear line. WACK gates
   Store submission rather than the CI build: `scripts/store_submit.py` downloads
