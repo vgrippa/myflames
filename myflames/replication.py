@@ -3,7 +3,8 @@ writes that recover one failed transaction at a time.
 
 :func:`read_status` returns the ``replication-1.0`` report: one entry per
 replication channel (MySQL) or connection (MariaDB) with thread states, the
-last IO and SQL errors, positions or GTID sets, lag with its caveats, and a
+last IO and SQL errors (server text through dbops.redact, see
+_project_errors), positions or GTID sets, lag with its caveats, and a
 status (``ok`` / ``watch`` / ``problem`` / ``unknown``) with the reasons.
 Group Replication's own channels (group_replication_applier and
 group_replication_recovery) are not asynchronous replication: they are named
@@ -17,10 +18,10 @@ The writes follow the db-operations contract (see :mod:`myflames.dbops`):
 for one channel, per engine and GTID mode; :func:`skip_one` checks the
 connection's write policy (:func:`myflames.dbops.gate`), re-reads the channel
 right before sending, refuses when the confirmed identity (channel, method,
-error number/message/timestamp, failing GTID, relay and apply positions,
-source) changed, sends the plan as one script in one client session
-(``gtid_next`` and ``default_master_connection`` are session variables),
-records the audit trail, and re-reads the channel afterwards to show whether
+error number, a keyed token of the raw error text and its timestamp, failing
+GTID, relay and apply positions, source) changed, sends the plan as one script
+in one client session (``gtid_next`` and ``default_master_connection`` are
+session variables), records the audit trail, and re-reads the channel afterwards to show whether
 the transaction that was planned is the one that was skipped.
 
 :class:`SkipLoop` is the native, opt-in "skip until stopped" loop (the
@@ -427,17 +428,119 @@ def _is_anonymous(value):
     return bool(value) and value.upper() == "ANONYMOUS"
 
 
+# ---- server error text: display projection and raw-text tokens ----------------------
+#
+# Applier errors quote the failed statement, and MariaDB writes CREATE USER,
+# ALTER USER and GRANT to the binary log as typed (Ma/sql/sql_acl.cc:11373,
+# :11748, :8159), so the text can hold IDENTIFIED BY 'x'. Every message,
+# reason and statement the report shows goes through dbops.redact, parsed
+# from the raw text first. Comparisons (the reviewed identity, the
+# single-threaded applier row match) use error_token of the raw text, kept
+# as ``message_token`` next to each projected message. Write decisions use
+# the plan read_status built on the raw text (``skip_plan``, _read_plan),
+# never a plan built again from projected text.
+
+#: Keys error_token for this process only: a token proves equality within one
+#: backend run and cannot be tested offline against guessed passwords.
+_ERROR_TOKEN_KEY = os.urandom(32)
+_ERROR_TOKEN = re.compile(r"[0-9a-f]{32}")
+#: ER_WRONG_VALUE_FOR_VAR and ER_PARSE_ERROR echo the rejected value or the
+#: statement near the error (the same rule as sessions._ECHO_ERRNOS).
+_ECHO_ERRNOS = (1231, 1064)
+#: Shown, after the error number, in place of server text that may repeat a
+#: credential. Worded to be true for every reason the text is hidden: a
+#: statement that carried a credential, and an echo error whose statement was
+#: cut or is a row event (redaction cannot tell what it repeats).
+TEXT_HIDDEN = "The server's text is not shown because it may repeat a credential."
+
+
+def error_token(text):
+    """Keyed token (HMAC-SHA256, first 16 bytes in hex) of the whole raw error
+    text, or None for no text. Built before any redaction, so two different
+    secrets never compare equal and a changed error still refuses."""
+    if not isinstance(text, str) or not text:
+        return None
+    return hmac.new(_ERROR_TOKEN_KEY, text.encode("utf-8", "surrogatepass"), hashlib.sha256).digest()[:16].hex()
+
+
+def _message_key(error):
+    """The raw-text token of one error dict: the stored ``message_token`` of a
+    read, else the token of the text it holds (synthetic reports)."""
+    if not isinstance(error, dict):
+        return None
+    return error["message_token"] if "message_token" in error else error_token(error.get("message"))
+
+
+def _echo_hidden(message, errno):
+    """True when the server text may repeat a credential redaction cannot
+    find, so only the error number and TEXT_HIDDEN are shown. For any error
+    number (the rule of Sessions and AuditTrail.complete): the statement it
+    quotes carried a credential, or a text not split into a statement holds
+    one (the "different errors" forms carry the replica's own error under
+    another number, FEDERATED 1432 and 1433 quote the connection string).
+    For an echo error (1064, 1231): also a statement that is missing (a row
+    event) or cut. The coordinator summary is server-built and exempt."""
+    if not message or message.startswith(_COORDINATOR_SUMMARY):
+        return False
+    parts = error_parts(message)
+    statement = parts["statement"]
+    quoted = message if statement is None else statement
+    if dbops.redact(quoted) != quoted:
+        return True
+    return errno in _ECHO_ERRNOS and (statement is None or parts["statement_cut"])
+
+
+def _hidden_message(errno):
+    """``ERROR <n>: `` and TEXT_HIDDEN (TEXT_HIDDEN alone without a number)."""
+    if isinstance(errno, int) and not isinstance(errno, bool) and errno > 0:
+        return "ERROR %d: %s" % (errno, TEXT_HIDDEN)
+    return TEXT_HIDDEN
+
+
+def _shown(text):
+    """Server text for display: dbops.redact, None stays None."""
+    return dbops.redact(text) if text else text
+
+
+def _shown_message(message, errno):
+    """A whole applier error message for display."""
+    if message and _echo_hidden(message, errno):
+        return _hidden_message(errno)
+    return _shown(message)
+
+
+def display_error(message, errno=None):
+    """A replication error message for display in any view (Full analysis,
+    the Cluster view's channels and workers): dbops.redact, or only the error
+    number and TEXT_HIDDEN for a text that may repeat a credential."""
+    return _shown_message(message, errno) if isinstance(message, str) else message
+
+
+def _project_errors(channel):
+    """Replace the raw server messages of *channel* with display text, keeping
+    each applier message's raw-text token for later comparisons."""
+    worker = channel.get("worker") or {}
+    applier = [channel["sql"]["error"]] + ([worker["error"]] if worker.get("error") else []) + \
+        list(worker.get("failed") or ())
+    for error in applier:
+        if "message_token" not in error:
+            error["message_token"] = error_token(error.get("message"))
+        error["message"] = _shown_message(error.get("message"), error.get("errno"))
+    io_error = channel["io"]["error"]
+    io_error["message"] = _shown(io_error.get("message"))
+
+
 def _applier_row(channel, status_error):
     """The single-threaded applier's worker_id 0 row matching *status_error*, or None."""
     errno = status_error.get("errno") if isinstance(status_error, dict) else None
     if not errno:
         return None
-    message = status_error.get("message")
+    message = _message_key(status_error)
     for failed in (channel.get("worker") or {}).get("failed") or ():
         wid = failed.get("worker_id")
         if (wid == 0 and not isinstance(wid, bool)
                 and failed.get("errno") == errno
-                and failed.get("message") == message):
+                and _message_key(failed) == message):
             return failed
     return None
 
@@ -652,6 +755,21 @@ def _failure(channel):
         failure.update(table=status_error.get("table"), end_log_pos=status_error.get("end_log_pos"))
     failure.update(worker_id=worker_id,
                    status_message=status_error.get("message") if from_worker else None)
+    return _project_failure(failure, status_error.get("errno"))
+
+
+def _project_failure(failure, status_errno):
+    """Display text for one failure, parsed from the raw message first: the
+    message, reason, statement and status message go through dbops.redact,
+    and ``redacted`` says that some of it is hidden."""
+    hidden = _echo_hidden(failure["message"], failure["errno"])
+    failure["message"] = _shown_message(failure["message"], failure["errno"])
+    failure["reason"] = TEXT_HIDDEN if hidden and failure["reason"] else _shown(failure["reason"])
+    failure["statement"] = _shown(failure["statement"])
+    failure["status_message"] = _shown_message(failure["status_message"], status_errno)
+    failure["redacted"] = any(
+        isinstance(failure[key], str) and (dbops.REDACTED in failure[key] or TEXT_HIDDEN in failure[key])
+        for key in ("message", "reason", "statement", "status_message"))
     return failure
 
 
@@ -895,6 +1013,10 @@ def _read_status(conn, source_versions=False, profiles=(), open_profile=None, re
         if channel["judged"] and channel["sql"]["error"]["errno"] and channel["sql"]["running"] != "Yes":
             channel["failing_gtid"] = _channel_transaction(channel)[0]
             channel["skip_plan"] = plan_skip(report, channel["name"])
+    # Everything above parsed the raw text; the report shows only projected
+    # text and keeps raw-text tokens for the identity checks of later reads.
+    for channel in report["channels"]:
+        _project_errors(channel)
     if any(c["judged"] for c in report["channels"]):
         lag_name = "Seconds_Behind_Master" if server.engine == "mariadb" or show_sql == "SHOW SLAVE STATUS" \
             else "Seconds_Behind_Source"
@@ -2049,14 +2171,14 @@ def _judge(channel, engine, lag_name=None):
                 failure["errno"], worker, failure["reason"]))
         else:
             why.append("The applier (SQL thread) stopped with error %d: %s" % (
-                sql["error"]["errno"], sql["error"]["message"] or "?"))
+                sql["error"]["errno"], _shown_message(sql["error"]["message"], sql["error"]["errno"]) or "?"))
     elif sql["running"] != "Yes":
         status = "problem"
         why.append("The applier (SQL thread) is not running.")
     if io["error"]["errno"]:
         status = _worse(status, "problem" if io["running"] != "Yes" else "watch")
         why.append("The receiver (IO thread) reported error %d: %s" % (
-            io["error"]["errno"], io["error"]["message"] or "?"))
+            io["error"]["errno"], _shown(io["error"]["message"]) or "?"))
     elif io["running"] == "No":
         status = "problem"
         why.append("The receiver (IO thread) is not running.")
@@ -2131,6 +2253,20 @@ def find_channel(report, name):
         if channel.get("name") == name:
             return channel
     return None
+
+
+def _read_plan(report, channel):
+    """The skip plan of *channel* in one status read: its ``skip_plan``, which
+    read_status built on the raw server text before projecting it. Review,
+    send and the skip loop use it and never plan again from projected text,
+    where a hidden worker prefix or a redacted table or log file name would
+    refuse a reviewed failure or drop a refusal (the worker cross-check, the
+    counter's source log file check). :func:`plan_skip` runs only for a
+    channel without one: a report built by the caller, or an applier that
+    runs or reports no error, which plan_skip and verify_identity refuse."""
+    found = find_channel(report, channel) if isinstance(report, dict) else None
+    plan = found.get("skip_plan") if isinstance(found, dict) else None
+    return plan if isinstance(plan, dict) else plan_skip(report, channel)
 
 
 # ---- skip one failed transaction ------------------------------------------------
@@ -2231,7 +2367,7 @@ def plan_skip(report, channel):
         "identity": {
             "channel": found["name"], "method": None,
             "server_identity": dict(report.get("server_identity") or (report.get("settings") or {}).get("server_identity") or {}),
-            "last_sql_errno": error["errno"], "last_sql_error": error.get("message"),
+            "last_sql_errno": error["errno"], "last_sql_error_token": _message_key(error),
             "last_sql_error_timestamp": error.get("timestamp"), "gtid": gtid,
             "position": {k: position.get(k) for k in ("relay_log_file", "relay_log_pos", "exec_file", "exec_pos")},
             "source": {k: (found.get("source") or {}).get(k) for k in ("host", "port", "uuid", "server_id")},
@@ -2275,7 +2411,7 @@ def plan_skip(report, channel):
         # Bind the worker's own failure as well as the coordinator's status.
         plan["identity"]["worker_error"] = {
             "errno": plan["error"]["errno"],
-            "message": plan["error"]["message"],
+            "message_token": _message_key(failed),
             "timestamp": failed.get("timestamp"),
             "table": plan["error"]["table"],
         }
@@ -2464,7 +2600,7 @@ def loop_failure_problem(report, channel, expect, statements):
     if found is None or found.get("kind") == "group_replication":
         return "The reviewed replication channel is unavailable. Nothing was sent; review the action again."
     try:
-        plan = plan_skip(report, channel)
+        plan = _read_plan(report, channel)
     except ValueError as exc:
         return "%s Nothing was sent; review the action again." % exc
     if not plan.get("available"):
@@ -2481,7 +2617,7 @@ def check_expect(expect):
     """Require the whole confirmed identity, including explicit null fields."""
     message = ("Send the complete identity you confirmed: channel, method, failure fields, source, and a "
                "validated GTID or complete relay and applied file-and-position identity.")
-    required = ("channel", "method", "last_sql_errno", "last_sql_error", "last_sql_error_timestamp",
+    required = ("channel", "method", "last_sql_errno", "last_sql_error_token", "last_sql_error_timestamp",
                 "gtid", "position", "source", "server_identity")
     if not isinstance(expect, dict) or any(k not in expect for k in required):
         raise ValueError(message)
@@ -2492,19 +2628,25 @@ def check_expect(expect):
         raise ValueError(message)
     if errno == WORKER_STOPPED_BY_EARLIER or "worker_error" in expect:
         worker = expect.get("worker_error")
-        if not isinstance(worker, dict) or any(k not in worker for k in ("errno", "message", "timestamp", "table")):
+        if not isinstance(worker, dict) or any(k not in worker for k in ("errno", "message_token", "timestamp", "table")):
             raise ValueError(message)
         code = worker["errno"]
         if isinstance(code, bool) or not isinstance(code, int) or code <= 0 or code == WORKER_STOPPED_BY_EARLIER:
             raise ValueError(message)
-        if any(worker[k] is not None and not isinstance(worker[k], str) for k in ("message", "timestamp", "table")):
+        if any(worker[k] is not None and not isinstance(worker[k], str) for k in ("timestamp", "table")):
+            raise ValueError(message)
+        if not _is_error_token(worker["message_token"]):
             raise ValueError(message)
         required += ("worker_error",)
     if expect["method"] not in ("skip_counter", "empty_gtid_transaction"):
         raise ValueError(message)
-    for key in ("last_sql_error", "last_sql_error_timestamp", "gtid"):
+    for key in ("last_sql_error_timestamp", "gtid"):
         if expect[key] is not None and not isinstance(expect[key], str):
             raise ValueError(message)
+    # A token from error_token, never server text: an identity reviewed
+    # before tokens (raw "last_sql_error") is refused above, not converted.
+    if not _is_error_token(expect["last_sql_error_token"]):
+        raise ValueError(message)
     position, source = expect["position"], expect["source"]
     pkeys = ("relay_log_file", "relay_log_pos", "exec_file", "exec_pos")
     if not isinstance(position, dict) or any(k not in position for k in pkeys):
@@ -2539,15 +2681,21 @@ def check_expect(expect):
             for k in required}
 
 
+def _is_error_token(value):
+    return value is None or (isinstance(value, str) and _ERROR_TOKEN.fullmatch(value) is not None)
+
+
 def verify_identity(channel, plan, expect):
     """(verified field names, refusal text or None): is it still the failure
     the person confirmed? Explicit nulls are compared too."""
     verified, diffs = [], []
     current = plan["identity"]
 
-    def compare(label, now_value, then_value):
+    def compare(label, now_value, then_value, token=False):
         if not same_reviewed_value(now_value, then_value):
-            diffs.append("%s is now %s" % (label, now_value if now_value not in (None, "") else "empty"))
+            # A token says nothing to a person; name the change only.
+            diffs.append("%s changed" % label if token else
+                         "%s is now %s" % (label, now_value if now_value not in (None, "") else "empty"))
         else:
             verified.append(label)
     if channel["sql"]["running"] == "Yes":
@@ -2555,14 +2703,14 @@ def verify_identity(channel, plan, expect):
     compare("the server identity", current.get("server_identity"), expect.get("server_identity"))
     compare("the skip method", current["method"], expect.get("method"))
     compare("the error number", current["last_sql_errno"], expect["last_sql_errno"])
-    compare("the error message", current["last_sql_error"], expect.get("last_sql_error"))
+    compare("the error message", current["last_sql_error_token"], expect.get("last_sql_error_token"), token=True)
     compare("the error time", current["last_sql_error_timestamp"],
             expect.get("last_sql_error_timestamp"))
     if "worker_error" in current or "worker_error" in expect:
-        for key, label in (("errno", "the worker error number"), ("message", "the worker error message"),
+        for key, label in (("errno", "the worker error number"), ("message_token", "the worker error message"),
                            ("timestamp", "the worker error time"), ("table", "the worker error table")):
             compare(label, (current.get("worker_error") or {}).get(key),
-                    (expect.get("worker_error") or {}).get(key))
+                    (expect.get("worker_error") or {}).get(key), token=key == "message_token")
     compare("the failing GTID", current["gtid"], expect.get("gtid"))
     for key, label in (("relay_log_file", "the relay log file"), ("relay_log_pos", "the relay log position"),
                        ("exec_file", "the applied source log file"), ("exec_pos", "the applied source position")):
@@ -2814,7 +2962,7 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
         return _unsent(result, audit, "refused", "gone", "Channel %r is gone from this server: nothing was sent."
                        % channel, expect)
     try:
-        plan = plan_skip(report, channel)
+        plan = _read_plan(report, channel)
     except ValueError as exc:
         return _unsent(result, audit, "refused", "identity", "%s Nothing was sent." % exc, expect)
     result["plan"], result["method"] = plan, plan["method"]
@@ -2861,7 +3009,7 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
     if current is None:
         return _unsent(result, audit, "refused", "identity", "Channel unavailable after audit preparation; nothing was sent.", expect)
     try:
-        fresh_plan = plan_skip(fresh, channel)
+        fresh_plan = _read_plan(fresh, channel)
     except ValueError as exc:
         return _unsent(result, audit, "refused", "identity", str(exc), expect)
     _verified, problem = verify_identity(current, fresh_plan, expect)
@@ -3500,15 +3648,23 @@ class SkipLoop(object):
         changed = self._changed(report, channel)
         if changed:
             return changed
-        failed = effective_error(channel)
-        if failed is None:
-            return "refused", "Error 3030: cannot tell which transaction to skip; no underlying worker failure is visible."
-        error = failed.get("errno")
+        error, plan = channel["sql"]["error"]["errno"], None
+        if error:
+            # The error number and the transaction come from the plan built on
+            # the raw text (a 3030 status keeps 3030 only when no worker shows
+            # the earlier failure).
+            try:
+                plan = _read_plan(report, self.channel)
+            except ValueError as exc:
+                return "refused", str(exc)
+            error = plan["error"]["errno"]
+            if error == WORKER_STOPPED_BY_EARLIER:
+                return "refused", ("Error 3030: cannot tell which transaction to skip; no underlying worker "
+                                   "failure is visible.")
         if error not in self.codes:
             return "unselected_error", "The freshly read error %s is not selected." % error
-        _gtid, _tx, conflict = _channel_transaction(channel)
-        if conflict:
-            return "refused", conflict
+        if plan is not None and not plan["available"]:
+            return "refused", plan["message"]
         return self._receiver_guard(report)
 
     def _receiver_guard(self, report):
@@ -3553,10 +3709,9 @@ class SkipLoop(object):
             return "max_skips"
         return None
 
-    def _failure_key(self, channel):
+    def _failure_key(self, channel, plan):
         position = channel.get("position") or {}
-        gtid, _tx, _conflict = _channel_transaction(channel)
-        return (channel["sql"]["error"]["errno"], gtid, position.get("exec_file"),
+        return (channel["sql"]["error"]["errno"], plan["skip"].get("gtid"), position.get("exec_file"),
                 position.get("exec_pos"))
 
     def _loop(self):
@@ -3595,19 +3750,20 @@ class SkipLoop(object):
             if not errno:
                 self._finish("applier_stopped")
                 return
-            failed = effective_error(channel)
-            if failed is None:
+            # Error number, message and transaction: the plan read_status
+            # built on the raw text (the report itself shows projected text).
+            plan = _read_plan(report, self.channel)
+            errno, message = plan["error"]["errno"], plan["error"]["message"]
+            if errno == WORKER_STOPPED_BY_EARLIER:
                 self._finish("refused", "Error 3030: a worker stopped behind a failure no worker shows.")
                 return
-            errno, message = failed.get("errno"), failed.get("message")
             if errno not in self.codes:
                 self._finish("unselected_error", "Error %d: %s" % (errno, message or "?"))
                 return
-            key = self._failure_key(channel)
+            key = self._failure_key(channel, plan)
             if key == self._last_skipped:
                 self._finish("no_progress", "Error %d again on the same transaction." % errno)
                 return
-            plan = plan_skip(report, self.channel)
             if not plan["available"]:
                 self._finish("refused", plan["message"])
                 return

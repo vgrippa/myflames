@@ -173,7 +173,10 @@ export function visibleLinks(graph: MapGraph, focus: string | null, narrow = fal
   return all;
 }
 
-export type Box = { left: number; top: number; width: number; height: number };
+/** A card or another thing a line must not cross. `clear` (px) is the room a line keeps from
+ * it on either side: a tier's heading with its count, and its Add button, so a line never
+ * squeezes between a heading and its count or runs along a button. */
+export type Box = { left: number; top: number; width: number; height: number; clear?: number };
 export type Point = { x: number; y: number };
 
 /** How far a line runs in the gap under or over a card before it turns; every gap in the map is
@@ -181,6 +184,12 @@ export type Point = { x: number; y: number };
 export const LINK_STUB = 4;
 /** How far from a card's side a vertical lane runs. */
 const LANE_OFFSET = 6;
+/** The room a line keeps from a heading (with its count) or an Add button (Box.clear); less than
+ * half the 24 px gutter between the database and SSH areas, so the gutter's middle stays a lane. */
+export const LANE_CLEAR = 10;
+/** A line enters the lower card straight down where its lane is over the card at least this far
+ * from the card's sides (clear of the rounded corners). */
+const PORT_INSET = 16;
 
 const overlaps = (lo: number, hi: number, a: number, b: number) => lo < b && hi > a;
 
@@ -204,12 +213,17 @@ const clear = (points: Point[], obstacles: Box[]) => {
   return true;
 };
 
-/** The corner points of an orthogonal route from the bottom centre of the upper box to the top
- * centre of the lower one (the boxes are swapped when `from` is the lower one). It leaves and
- * enters in the gaps next to the cards and runs its vertical part along a lane that no obstacle
- * (any card, heading, count, button or hint, `obstacles`) crosses: straight when that is free,
- * else the free lane nearest to both ends; the outer lane left or right of every obstacle is
- * always free. */
+/** The box grown by its clearance on both sides. */
+const padded = (o: Box): Box => (o.clear ? { left: o.left - o.clear, top: o.top, width: o.width + 2 * o.clear, height: o.height } : o);
+
+/** The corner points of an orthogonal route from the bottom centre of the upper box to the top of
+ * the lower one (the boxes are swapped when `from` is the lower one). It leaves in the gap under
+ * the upper card, runs sideways there, and goes down a lane that no obstacle (any card, heading,
+ * count, button or hint, `obstacles`) crosses or comes nearer than its `clear`: straight when that
+ * is free, else the free lane nearest to both ends (the middle of a gap counts as a lane), the one
+ * nearer the lower card first. Where the lane is over the lower card it drops straight into it;
+ * otherwise it turns in the gap just above the card to reach its top centre. The outer lane left
+ * or right of every obstacle is always free (clearance does not apply there). */
 export function routePoints(from: Box, to: Box, obstacles: Box[] = []): Point[] {
   const [up, down] = from.top <= to.top ? [from, to] : [to, from];
   const x1 = up.left + up.width / 2;
@@ -221,19 +235,36 @@ export function routePoints(from: Box, to: Box, obstacles: Box[] = []): Point[] 
   if (y2 - y1 < 2 * LINK_STUB) return x1 === x2 ? [start, end] : [start, { x: x1, y: (y1 + y2) / 2 }, { x: x2, y: (y1 + y2) / 2 }, end];
   const ya = y1 + LINK_STUB;
   const yb = y2 - LINK_STUB;
-  const lanes = new Set<number>([x1, x2]);
+  const roomy = obstacles.map(padded);
   let minLeft = Math.min(up.left, down.left);
   let maxRight = Math.max(up.left + up.width, down.left + down.width);
   for (const o of obstacles) {
-    lanes.add(o.left - LANE_OFFSET);
-    lanes.add(o.left + o.width + LANE_OFFSET);
     minLeft = Math.min(minLeft, o.left);
     maxRight = Math.max(maxRight, o.left + o.width);
   }
-  lanes.add(minLeft - LANE_OFFSET);
-  lanes.add(maxRight + LANE_OFFSET);
-  const ranked = [...lanes].sort((a, b) => (Math.abs(a - x1) + Math.abs(a - x2)) - (Math.abs(b - x1) + Math.abs(b - x2)) || Math.abs(a - x1) - Math.abs(b - x1) || a - b);
-  const route = (x: number): Point[] => (x === x1 && x === x2 ? [start, end] : [start, { x: x1, y: ya }, { x, y: ya }, { x, y: yb }, { x: x2, y: yb }, end]);
+  const outerLeft = minLeft - LANE_OFFSET;
+  const outerRight = maxRight + LANE_OFFSET;
+  const lanes = new Set<number>([x1, x2]);
+  for (const o of roomy) {
+    lanes.add(o.left - LANE_OFFSET);
+    lanes.add(o.left + o.width + LANE_OFFSET);
+  }
+  // The middle of each gap between an obstacle's right side and the nearest left side after it.
+  const lefts = [...new Set(obstacles.map((o) => o.left))].sort((a, b) => a - b);
+  for (const o of obstacles) {
+    const right = o.left + o.width;
+    const next = lefts.find((l) => l > right);
+    if (next !== undefined) lanes.add((right + next) / 2);
+  }
+  const inside = [...lanes].filter((x) => x > outerLeft && x < outerRight);
+  const ranked = inside.sort((a, b) => (Math.abs(a - x1) + Math.abs(a - x2)) - (Math.abs(b - x1) + Math.abs(b - x2)) || Math.abs(a - x2) - Math.abs(b - x2) || a - b);
+  const overLower = (x: number) => x >= down.left + PORT_INSET && x <= down.left + down.width - PORT_INSET;
+  const route = (x: number): Point[] => {
+    if (x === x1 && x === x2) return [start, end];
+    if (x === x2) return [start, { x: x1, y: ya }, { x: x2, y: ya }, end];
+    if (overLower(x)) return [start, { x: x1, y: ya }, { x, y: ya }, { x, y: y2 }];
+    return [start, { x: x1, y: ya }, { x, y: ya }, { x, y: yb }, { x: x2, y: yb }, end];
+  };
   // Drop repeated points and the middle point of a straight run.
   const simple = (pts: Point[]) => {
     const out: Point[] = [];
@@ -248,9 +279,19 @@ export function routePoints(from: Box, to: Box, obstacles: Box[] = []): Point[] 
   };
   for (const x of ranked) {
     const pts = simple(route(x));
+    if (clear(pts, roomy)) return pts;
+  }
+  const outer = [outerLeft, outerRight].sort((a, b) => (Math.abs(a - x1) + Math.abs(a - x2)) - (Math.abs(b - x1) + Math.abs(b - x2)) || a - b);
+  for (const x of outer) {
+    const pts = simple(route(x));
     if (clear(pts, obstacles)) return pts;
   }
-  return simple(route(minLeft - LANE_OFFSET));
+  // Tight layouts (a gap narrower than the clearance everywhere): the nearest lane that crosses nothing.
+  for (const x of ranked) {
+    const pts = simple(route(x));
+    if (clear(pts, obstacles)) return pts;
+  }
+  return simple(route(outerLeft));
 }
 
 const r1 = (n: number) => Math.round(n * 10) / 10;
@@ -275,7 +316,7 @@ export function roundedPath(points: Point[], radius = 5): string {
   return d;
 }
 
-/** The line between two cards: bottom centre of the upper one to top centre of the lower one,
+/** The line between two cards: bottom centre of the upper one to the top of the lower one,
  * routed around `obstacles` (see routePoints). */
 export function routeLink(from: Box, to: Box, obstacles: Box[] = []): string {
   return roundedPath(routePoints(from, to, obstacles));

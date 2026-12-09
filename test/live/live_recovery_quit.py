@@ -262,7 +262,11 @@ class RecoveryQuitLiveTest(unittest.TestCase):
         check_lab(LAB)
         if not shutil.which("node"):
             raise unittest.SkipTest("node is required to drive apps/desktop/backend.cjs")
-        cls.data_dir = tempfile.mkdtemp(prefix="mf-k10-desktop-")
+        # The desktop app hands the backend its data folder's real path
+        # (backend.cjs createDataFolder); on macOS mkdtemp answers under
+        # /var/folders, a symlink to /private/var/folders, which
+        # isolatedBackendHome would refuse as outside the folder.
+        cls.data_dir = os.path.realpath(tempfile.mkdtemp(prefix="mf-k10-desktop-"))
         os.chmod(cls.data_dir, 0o700)
         cls.backend_home = os.path.join(cls.data_dir, "backend-home")
         os.makedirs(cls.backend_home, mode=0o700, exist_ok=True)

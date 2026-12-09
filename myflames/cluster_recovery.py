@@ -1743,8 +1743,11 @@ def _claim_attempt(audit, session, node, workspace, statement, target, verified,
     def insert(row):
         # The claim is an opaque server-derived identity, not display text.
         # Password redaction must not change it or permit a second claimant.
+        # The node, SSH and gcomm ids the Remote management rules read keep
+        # their stored form for the same reason.
+        from . import remote_actions
         row = dict(row)
-        clean_target = json.loads(row['target'])
+        clean_target = remote_actions._restore_claim_ids(json.loads(row['target']), target)
         clean_target['host_claim'] = _hash(_run_key(workspace, node))
         row['target'] = json.dumps(clean_target)
         if run_state is None:
@@ -2118,7 +2121,7 @@ def _run_locked(payload, workspace, session):
             if (row['id'] == 'recover' and outcome == 'ok' and result['exit_code'] == 0
                     and not result.get('truncated')):
                 program = row['argv'][3] if row['argv'][0] == 'sudo' else row['argv'][0]
-                parsed = recovery.parse_recovered_position(result['output'], {
+                parsed = recovery.parse_recovered_position(galera_host.parse_text(result), {
                     'id': details['attempt_id'], 'program': program, 'complete': True, 'exit_code': 0})
                 if parsed['uuid'] is not None and parsed['seqno'] is not None:
                     node.update(state_uuid=parsed['uuid'], seqno=parsed['seqno'], gtid=parsed['gtid'],

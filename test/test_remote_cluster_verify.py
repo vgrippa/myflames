@@ -16,6 +16,7 @@ Covers RMBR-A findings F3, F4, F5, F6 and the F8 test gaps for T7 and T8:
   T8 post-spawn cancel, in-process busy lock, mid-poll verify cancel, and
   rolling-restart peer secret redaction.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -81,6 +82,17 @@ def _ic_state(hostname, pid, server_uuid, members, start_on_boot=1, bootstrap_gr
 
 class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
     """Targeted regression tests for RMBR-A F3, F4, F5, F6 and F8 gaps."""
+
+    @contextlib.contextmanager
+    def _verify_window(self, seconds):
+        """Widen the Galera verification window (the harness uses 0.25 s) for a
+        case that needs several polls before the state settles, so the result
+        does not depend on the runner's speed: CI once ran this module three
+        times slower than a laptop and saw only the first poll. The poll
+        returns as soon as the state settles, so a wide window costs nothing."""
+        with mock.patch.object(remote_cluster_actions, 'VERIFY_GALERA_TIMEOUT_S', seconds), \
+                mock.patch.object(remote_actions, 'VERIFY_GALERA_TIMEOUT_S', seconds):
+            yield
 
     def _add_member(self, pid, name, host, short_host, os_pid, gcomm, db_pw, ssh_pw,
                     cluster_size=4, cluster_weight=4, pc_weight=1, group_name=None, group_members=None):
@@ -167,7 +179,8 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
         self.write_cmds.clear()
         self.write_handler = sst_then_abort_write
         p1 = remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
-        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=sql_then_crash):
+        with self._verify_window(30.0), \
+                mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=sql_then_crash):
             r1 = remote_cluster_actions.run(self._run_payload(p1, typed='galera-3'), self.workspace)
         self.assertEqual(r1['steps'][0]['verification']['state'], 'failed')
         self.assertNotEqual(r1['steps'][0]['verification']['state'], 'joining')
@@ -192,7 +205,8 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             return res
 
         p2 = remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
-        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=sql_then_sst_failed_comment):
+        with self._verify_window(30.0), \
+                mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=sql_then_sst_failed_comment):
             r2 = remote_cluster_actions.run(self._run_payload(p2, typed='galera-3'), self.workspace)
         self.assertEqual(r2['steps'][0]['verification']['state'], 'failed')
 
@@ -241,7 +255,8 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             self._plan_payload('galera_rolling_restart', pid='n1', options={'order': ['n2', 'n3', 'n1']}),
             self.workspace,
         )
-        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=sql_final_crash):
+        with self._verify_window(30.0), \
+                mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=sql_final_crash):
             r_roll = remote_cluster_actions.run(
                 self._run_payload(p_roll, typed=self.GROUP_NAME, options={'order': ['n2', 'n3', 'n1']}),
                 self.workspace,
@@ -276,7 +291,10 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             return res
 
         p_inact = remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
-        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=sql_then_inactive):
+        # This case ends at the deadline, but only after a second poll has seen
+        # the unit inactive: 3 s holds several polls even on a slow runner.
+        with self._verify_window(3.0), \
+                mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=sql_then_inactive):
             r_inact = remote_cluster_actions.run(self._run_payload(p_inact, typed='galera-3'), self.workspace)
         self.assertEqual(r_inact['steps'][0]['verification']['state'], 'timeout')
 
@@ -901,7 +919,8 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             {'cancelled': True},
         )
         cancelled_ev.set()
-        t.join(3.0)
+        t.join(60.0)
+        self.assertFalse(t.is_alive())
         self.assertEqual(out_box[0]['status'], 'unknown')
         self.assertEqual(out_box[0]['outcome'], 'unknown')
         self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
@@ -934,7 +953,8 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             self.assertEqual(res_busy['status'], 'refused')
             self.assertEqual(res_busy['outcome'], 'busy')
             release_run.set()
-            t1.join(3.0)
+            t1.join(60.0)
+            self.assertFalse(t1.is_alive())
         busy_audits = [a for a in self.store.audit_records() if a['outcome'] == 'busy']
         self.assertGreaterEqual(len(busy_audits), 1)
         self.assertEqual(len(self.write_cmds), 1)
@@ -982,7 +1002,8 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             self.assertEqual(res_rb_busy['status'], 'refused')
             self.assertEqual(res_rb_busy['outcome'], 'busy')
             rb_release.set()
-            t_rb.join(3.0)
+            t_rb.join(60.0)
+            self.assertFalse(t_rb.is_alive())
 
         # 3. Rolling-restart peer secret redaction (n2 & n3 SSH + DB secrets, including split across PREVIEW_CAP).
         for pid, os_pid, gcomm in (('n1', 101, GCOMM_1), ('n2', 102, GCOMM_2), ('n3', 103, GCOMM_3)):

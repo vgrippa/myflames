@@ -64,8 +64,12 @@ class TestConfirmedReviewRefusals(fixtures.ReplicationCase):
             for control in controls:
                 with self.subTest(loop=loop, control=repr(control)):
                     workspace, report, body, path = self.request(loop)
+                    # A changed message is named, never quoted (identity binds its
+                    # raw-text token); a changed time is server text in the reason.
                     report['channels'][0]['sql']['error']['message'] = (
                         'Changed failure %s hunter%s2-not-real.' % (control, control))
+                    report['channels'][0]['sql']['error']['timestamp'] = (
+                        'Changed time %s hunter%s2-not-real.' % (control, control))
                     conn = fixtures.TestReviewGateSurfaces.connection()
                     with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
                             mock.patch.object(rp, 'read_status', return_value=report):
@@ -74,7 +78,9 @@ class TestConfirmedReviewRefusals(fixtures.ReplicationCase):
                     records = self.records()
                     self.assertEqual(len(records), 1)
                     self.assertEqual((records[0]['status'], records[0]['outcome']), ('refused', 'unsent'))
-                    self.assertIn('Changed failure', records[0]['message'])
+                    self.assertIn('the error message changed', records[0]['message'])
+                    self.assertNotIn('Changed failure', records[0]['message'])
+                    self.assertIn('Changed time', records[0]['message'])
                     self.assertFalse(any(unicodedata.category(ch) in ('Cc', 'Cf', 'Zl', 'Zp')
                                          for ch in records[0]['message']))
                     self.assertNotIn('hunter2-not-real', json.dumps(records))
@@ -94,7 +100,7 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
         self.addCleanup(self.registry.stop_all, wait=True)
 
     def reviewed(self, report=None, **options):
-        report = copy.deepcopy(report or fixtures.fake_report(1062))
+        report = fixtures.replan(copy.deepcopy(report or fixtures.fake_report(1062)))
         name = report['channels'][0]['name']
         plan = rp.plan_skip(report, name)
         self.assertTrue(plan['available'], plan['message'])
@@ -493,13 +499,17 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
             # retaining the coordinator's original error number/text/time.
             row['sql']['error']['table'] = 'shop.other_table'
         else:
+            key = 'message' if field == 'message_token' else field
             value = {
                 'errno': 1032, 'message': 'Different underlying worker failure',
                 'timestamp': '2026-11-27 12:00:00.000001',
-            }[field]
-            row['worker']['error'][field] = value
-            row['worker']['failed'][0][field] = value
-        return changed
+            }[key]
+            for error in (row['worker']['error'], row['worker']['failed'][0]):
+                error[key] = value
+                if key == 'message':
+                    # A fresh read binds the new raw text's token.
+                    error['message_token'] = rp.error_token(value)
+        return fixtures.replan(changed)
 
     def test_3030_review_requires_and_binds_every_displayed_worker_field(self):
         original, _ = fixtures.status('mysql-8.4-mta-3030-error')
@@ -507,10 +517,10 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
         plan = rp.plan_skip(report, body['channel'])
         worker = plan['identity']['worker_error']
         self.assertEqual(worker, {
-            'errno': plan['error']['errno'], 'message': plan['error']['message'],
+            'errno': plan['error']['errno'], 'message_token': rp.effective_error(report['channels'][0])['message_token'],
             'timestamp': report['channels'][0]['worker']['error']['timestamp'], 'table': plan['error']['table']})
         self.assertEqual(rp.check_expect(plan['identity']), plan['identity'])
-        for field in (None, 'errno', 'message', 'timestamp', 'table'):
+        for field in (None, 'errno', 'message_token', 'timestamp', 'table'):
             with self.subTest(missing=field):
                 incomplete = copy.deepcopy(plan['identity'])
                 if field is None:
@@ -519,7 +529,8 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
                     del incomplete['worker_error'][field]
                 with self.assertRaisesRegex(ValueError, 'complete identity'):
                     rp.check_expect(incomplete)
-        for field, value in (('errno', True), ('errno', 0), ('errno', 3030), ('message', {}),
+        for field, value in (('errno', True), ('errno', 0), ('errno', 3030), ('message_token', {}),
+                             ('message_token', 'Different underlying worker failure'),
                              ('timestamp', 1), ('table', [])):
             with self.subTest(malformed=field, value=value):
                 malformed = copy.deepcopy(plan['identity'])
@@ -624,14 +635,14 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
         original, _changed = self.summary_reports()
         identity = rp.plan_skip(original, '')['identity']
         self.assertEqual(rp.check_expect(identity), identity)
-        for field in ('errno', 'message', 'timestamp', 'table'):
+        for field in ('errno', 'message_token', 'timestamp', 'table'):
             with self.subTest(missing=field):
                 incomplete = copy.deepcopy(identity)
                 del incomplete['worker_error'][field]
                 with self.assertRaisesRegex(ValueError, 'complete identity'):
                     rp.check_expect(incomplete)
         for field, value in (('errno', True), ('errno', 0), ('errno', -1), ('errno', 3030),
-                             ('message', {}), ('timestamp', 1), ('table', [])):
+                             ('message_token', {}), ('message_token', 'raw text'), ('timestamp', 1), ('table', [])):
             with self.subTest(malformed=field, value=value):
                 malformed = copy.deepcopy(identity)
                 malformed['worker_error'][field] = value

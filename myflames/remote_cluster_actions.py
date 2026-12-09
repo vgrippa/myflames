@@ -335,7 +335,7 @@ def _claim_cluster_attempt(audit, profile_id, ssh_id, unit, workspace, command, 
 
     def insert(row):
         row = dict(row)
-        clean_target = json.loads(row['target'])
+        clean_target = remote_actions._restore_claim_ids(json.loads(row['target']), target)
         clean_target['host_claim'] = claim
         if norm_galera_uuid:
             clean_target['galera_cluster_uuid'] = norm_galera_uuid
@@ -436,6 +436,7 @@ def _make_run_ro(ssh, ssh_secret, cancel_event, check_read_cancel, guard, redact
             )
         return result
 
+    run_ro.hide = (ssh_secret,)
     return run_ro
 
 
@@ -1771,12 +1772,16 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
                     fix='Check whether this PXC node is already running before bootstrapping.',
                 )
             is_enabled_res = target_run_ro(['systemctl', 'is-enabled', '--', galera_host.BOOTSTRAP_UNIT])
-            raw_enabled = (is_enabled_res.get('output') or '').strip()
-            enabled_lines = [line.strip() for line in raw_enabled.splitlines() if line.strip()]
-            boot_enabled_state = enabled_lines[0] if len(enabled_lines) == 1 else None
+            # Decide on the text before the SSH secret is replaced; show only
+            # the display text.
+            def _enabled_state(text):
+                lines = [line.strip() for line in (text or '').strip().splitlines() if line.strip()]
+                return lines[0] if len(lines) == 1 else None
+            boot_enabled_state = _enabled_state(galera_host.parse_text(is_enabled_res))
             if is_enabled_res.get('exit_code') not in (0, 1) or boot_enabled_state != 'disabled':
-                safe_state = (boot_enabled_state
-                              if (boot_enabled_state and re.fullmatch(r'[A-Za-z0-9_-]{1,32}', boot_enabled_state))
+                shown_state = _enabled_state(is_enabled_res.get('output'))
+                safe_state = (shown_state
+                              if (shown_state and re.fullmatch(r'[A-Za-z0-9_-]{1,32}', shown_state))
                               else 'unverified')
                 raise RemoteActionRefusal(
                     'PXC mysql@bootstrap.service must report disabled from systemctl is-enabled (got %s).'
@@ -2842,7 +2847,7 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                 )
                 out = res.get('output', '')
             if res.get('outcome') != 'unknown' and res.get('exit_code') not in (None, 255):
-                parsed = remote_service.parse_show(out, (unit,))
+                parsed = remote_service.parse_show(galera_host.parse_text(res), (unit,), hide=(ssh_secret,))
                 svc = remote_service.choose_unit(unit, parsed, None)
         except RemoteActionRefusal as exc:
             return _stop_on_guard(exc)

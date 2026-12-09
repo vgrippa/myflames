@@ -1155,6 +1155,34 @@ try {
   await page.setViewport({ width: 1440, height: 1000 });
   await pause(150);
 
+  // A projected statement (server text through dbops.redact, failure.redacted):
+  // the credential shows as [redacted] with the Query editor's notice, in the
+  // inspector and the skip sheet. The unredacted statement above had no notice.
+  const redactedStatement = "CREATE USER u IDENTIFIED BY '[redacted]'";
+  const redactedReport = structuredClone(workerReport);
+  for (const shown of [redactedReport.channels[0].failure, redactedReport.channels[0].skip_plan.error]) {
+    Object.assign(shown, {
+      reason: "Operation CREATE USER failed for 'u'@'%'", statement: redactedStatement, statement_cut: false,
+      message: workerMessage.replace(/Error 'Error in list.*$/, `Error 'Operation CREATE USER failed for 'u'@'%'' on query. Default database: 'nextbilling'. Query: '${redactedStatement}`),
+      redacted: true,
+    });
+  }
+  state.fallback = { status: 200, body: redactedReport };
+  await h.refresh();
+  await waitRow("");
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
+    .some((e) => e.getClientRects().length > 0 && e.querySelector(".replication-failure-block .replication-redacted")));
+  const redactedState = await liveInspectorState();
+  assert.equal(redactedState.pre, redactedStatement);
+  assert.equal(redactedState.hint, "Credentials in it were replaced by [redacted].", "a hidden value is said, not cut");
+  await openSheet("Skip this transaction");
+  assert.equal(await text(`${sheet} .replication-failure-block pre.ops-pre`), redactedStatement);
+  assert.equal(await text(`${sheet} .replication-failure-block .replication-redacted`), "Credentials in it were replaced by [redacted].");
+  declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
   // Error 3030 with channel.failure: shows worker 1's failure, 3030 hint, full message (no statement) and closed status message.
   const behindFailure = structuredClone(behind);
   const behindCh = behindFailure.channels[0];

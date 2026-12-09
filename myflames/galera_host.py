@@ -119,6 +119,34 @@ def _command(argv, read_only=False, remote_action=False):
     return ' '.join(args)
 
 
+class HostResult(dict):
+    """The result of :func:`run`. Its ``output`` item is display text, with
+    the SSH secret replaced. The same text before that replacement is kept
+    as an attribute, not an item, so a caller that stores, copies into a
+    new dict or serializes the result never carries it: read it only
+    through :func:`parse_text`."""
+
+    __slots__ = ('_parse_text',)
+
+
+def parse_text(result):
+    """The host output for reading typed facts (a MainPID, a unit state, a
+    recovered position) before the SSH secret was replaced in it.
+
+    The replacement is literal, so a short secret such as ``42`` turns
+    ``MainPID=4242`` into ``MainPID=[redacted][redacted]`` and the fact
+    reads as missing. Control characters are escaped as in ``output``.
+    Never store or show this text: show ``output``, and redact any text
+    fact parsed from it. A result that did not come from run() gives its
+    ``output``.
+    """
+    text = getattr(result, '_parse_text', None)
+    if isinstance(text, str):
+        return text
+    output = result.get('output') if isinstance(result, dict) else None
+    return output if isinstance(output, str) else ''
+
+
 def _safe_output(data, secret, incomplete=False):
     # A cap or interruption can split the final password in the middle,
     # including within a UTF-8 character. Remove that suffix before decoding.
@@ -177,7 +205,7 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
         secret = sftp.check_password(secret)
         if secret in command:
             raise ValueError('An SSH secret cannot be part of a host command.')
-    result = {'exit_code': None, 'output': '', 'truncated': False, 'outcome': 'error', 'reason': None}
+    result = HostResult(exit_code=None, output='', truncated=False, outcome='error', reason=None)
     if cancel is not None and cancel.is_set():
         result['reason'] = 'Cancelled before SSH started; nothing was run.'
         return result
@@ -308,16 +336,22 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=1 << 20,
         result['truncated'] = result['truncated'] or overflow.is_set()
         if result['truncated'] or failed:
             result['outcome'] = 'unknown'
-        output = _safe_output(bytes(output), secret, result['outcome'] == 'unknown')
+        data = bytes(output)
+        # Typed facts are parsed from the text before the secret is replaced
+        # (parse_text); only the display text below carries the replacement.
+        text = terminal_text(data.decode('utf-8', 'replace'))
+        output = _safe_output(data, secret, result['outcome'] == 'unknown')
         # terminal_text expands every control character to a six-character
         # escape, so the byte-capped read can still return far more than the
         # cap in characters. Apply the same budget to the sanitized text.
-        if len(output) > cap:
+        if len(output) > cap or len(text) > cap:
             output = output[:cap]
+            text = text[:cap]
             result['truncated'] = True
             result['outcome'] = 'unknown'
             if result['reason'] is None:
                 result['reason'] = ('The command output exceeded the %d-byte limit after terminal '
                                     'sanitization; it may have run.' % cap)
         result['output'] = output
+        result._parse_text = text
     return result

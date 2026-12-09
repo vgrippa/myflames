@@ -28,6 +28,7 @@ import {
 import { VisiblePrivilegeGate, VisiblePrivilegeConfirmLabel } from "./Locks";
 import type { ClusterKind } from "./clusterApi";
 import { ReplicationTopology, sourceVersionNote, sourceVersionText } from "./ReplicationTopology";
+import { isRedactedSql, REDACTED_SQL_NOTICE } from "./placeholders";
 import "./ops.css";
 import "./replication.css";
 
@@ -71,19 +72,25 @@ function time(iso: Json | undefined) {
 }
 
 /** Read-only failed SQL statement or full server error message (never Commands,
- * which is reserved for statements myflames runs). */
-function FailureText({ statement, message, cut, labelMessage = false }: {
+ * which is reserved for statements myflames runs). The backend sends both
+ * through dbops.redact; `redacted` (the server's flag, else the marker) adds
+ * the same notice the Query editor shows for a redacted statement. */
+function FailureText({ statement, message, cut, redacted, labelMessage = false }: {
   statement?: string | null;
   message?: string | null;
   cut?: boolean;
+  redacted?: boolean;
   labelMessage?: boolean;
 }) {
+  const hidden = isRedactedSql(statement || message, redacted)
+    && <p className="hint replication-redacted">{REDACTED_SQL_NOTICE}</p>;
   if (statement) {
     return (
       <div className="replication-failure-block">
         <p className="replication-failure-label">Failed statement</p>
         <pre className="ops-pre" tabIndex={0} aria-label="Failed statement">{statement}</pre>
         {cut && <p className="hint">The server may have cut the end of this text.</p>}
+        {hidden}
       </div>
     );
   }
@@ -93,6 +100,7 @@ function FailureText({ statement, message, cut, labelMessage = false }: {
       {labelMessage && <p className="replication-failure-label">Error message</p>}
       <pre className="ops-pre" tabIndex={0} aria-label="Error message">{message}</pre>
       {cut && <p className="hint">The server may have cut the end of this text.</p>}
+      {hidden}
     </div>
   );
 }
@@ -535,7 +543,7 @@ export function ReplicationView({ connection, disabled, selection, report: bound
                 : "Status reports error 3030: an earlier worker failed first, and the 3030 worker only stopped behind it."}
             </p>
           )}
-          <FailureText statement={channelFailure.statement} message={channelFailure.message || chosen.io.error.message} cut={channelFailure.statement_cut} />
+          <FailureText statement={channelFailure.statement} message={channelFailure.message || chosen.io.error.message} cut={channelFailure.statement_cut} redacted={channelFailure.redacted} />
           {channelFailure.status_message && (
             <Disclosure className="ops-raw replication-status-message" title="Status message">
               <pre className="ops-pre" tabIndex={0}>{channelFailure.status_message}</pre>
@@ -827,7 +835,7 @@ export function ReplicationView({ connection, disabled, selection, report: bound
         !!c.plan.error.database && ["Default database", c.plan.error.database],
         ["Privileges", c.plan.privileges],
       ]} />
-      <FailureText statement={c.plan.error.statement} message={c.plan.error.message} cut={c.plan.error.statement_cut} labelMessage />
+      <FailureText statement={c.plan.error.statement} message={c.plan.error.message} cut={c.plan.error.statement_cut} redacted={c.plan.error.redacted} labelMessage />
       <p className="ops-drift">{c.plan.drift_warning}</p>
       {c.kind === "loop" && c.plan.receiver_guard && <p className="hint ops-receiver-guard" title={c.plan.receiver_guard_reason || undefined}>
         {c.plan.receiver_guard === "on" ? "Stops if a receiver reconnects." : <>

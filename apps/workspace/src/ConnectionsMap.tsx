@@ -13,7 +13,7 @@ import { SafetyTags } from "./Connections";
 import { sameRef } from "./connectionsModel";
 import type { ConnDatabase, ConnKind, ConnRef, ConnServer, ConnSsh, ConnTopology, ConnViewProps } from "./connectionsModel";
 import { clusterText, galeraDiffers, lastRead, memberRole, membersOf, sshMemberLabel, topologyCluster } from "./connectionsIdentity";
-import { NARROW_PX, buildGraph, orderData, refKey, relatedKeys, routeLink, topologyMembers, visibleLinks } from "./connectionsMapLayout";
+import { LANE_CLEAR, NARROW_PX, buildGraph, orderData, refKey, relatedKeys, routeLink, topologyMembers, visibleLinks } from "./connectionsMapLayout";
 import type { Box } from "./connectionsMapLayout";
 import { ServerGlyph } from "./TopologyPresentation";
 
@@ -36,11 +36,15 @@ function Chip({ children, tone, title }: { children: ReactNode; tone?: "warn" | 
   return <span className={`cmap-chip${tone ? ` is-${tone}` : ""}`} title={title}>{children}</span>;
 }
 
+/** A card's line under its name; `wrap` lets a long line (a member's role and
+ * Last read time) take a second line instead of being cut. */
+type Meta = string | { text: string; wrap: true };
+
 type CardProps = {
   refItem: ConnRef;
   roleWord?: string;
   name: string;
-  metas: string[];
+  metas: Meta[];
   label: string;
   selected: boolean;
   dimmed: boolean;
@@ -73,9 +77,10 @@ function Card({ refItem, roleWord, name, metas, label, selected, dimmed, related
           <span className="cluster-role is-node">{roleWord || ROLE_WORD[refItem.kind]}</span>
         </span>
         <strong className="cluster-name" title={name}><bdi>{name}</bdi></strong>
-        {metas.map((meta, i) => (
-          <span key={i} className="cluster-meta" title={meta}><bdi>{meta}</bdi></span>
-        ))}
+        {metas.map((meta, i) => {
+          const text = typeof meta === "string" ? meta : meta.text;
+          return <span key={i} className={`cluster-meta${typeof meta === "string" ? "" : " is-wrap"}`} title={text}><bdi>{text}</bdi></span>;
+        })}
         <span className="cmap-chips">{children}</span>
       </button>
     </li>
@@ -102,9 +107,13 @@ function Tier({
   return (
     <section className={`cmap-tier${className ? ` ${className}` : ""}`} aria-labelledby={`cmap-${id}`}>
       <header className="cmap-tier-head">
-        <h3 id={`cmap-${id}`} className="cluster-row-label cmap-tier-title" data-cobs="">{title}</h3>
-        <span className="cmap-count" data-cobs="" aria-label={`${countText} ${areaLabel}`}>{countText}</span>
-        <button type="button" className="button small cmap-add" data-cobs="" disabled={busy} onClick={() => onAdd(kind)}>
+        {/* One obstacle for the heading and its count, so no line runs between them; lines
+            keep LANE_CLEAR from it and from the Add button (data-cobs="clear"). */}
+        <div className="cmap-tier-label" data-cobs="clear">
+          <h3 id={`cmap-${id}`} className="cluster-row-label cmap-tier-title">{title}</h3>
+          <span className="cmap-count" aria-label={`${countText} ${areaLabel}`}>{countText}</span>
+        </div>
+        <button type="button" className="button small cmap-add" data-cobs="clear" disabled={busy} onClick={() => onAdd(kind)}>
           <Icon name="plus" size={14} /> {addLabel}
         </button>
       </header>
@@ -163,11 +172,12 @@ export default function ConnectionsMap(props: ConnViewProps) {
       const r = el.getBoundingClientRect();
       boxes.set(el.dataset.ckey || "", { left: r.left - origin.left, top: r.top - origin.top, width: r.width, height: r.height });
     });
-    // Everything a line must not cross: every card, heading, count, Add button, hint and the legend.
-    const obstacles = [...boxes.values()];
+    // Everything a line must not cross: every card, heading with its count, Add button, hint and
+    // the legend; headings and Add buttons also keep LANE_CLEAR of room around them.
+    const obstacles: Box[] = [...boxes.values()];
     root.querySelectorAll<HTMLElement>("[data-cobs]").forEach((el) => {
       const r = el.getBoundingClientRect();
-      obstacles.push({ left: r.left - origin.left, top: r.top - origin.top, width: r.width, height: r.height });
+      obstacles.push({ left: r.left - origin.left, top: r.top - origin.top, width: r.width, height: r.height, clear: el.dataset.cobs === "clear" ? LANE_CLEAR : 0 });
     });
     const next: Line[] = [];
     for (const l of drawn) {
@@ -300,7 +310,7 @@ export default function ConnectionsMap(props: ConnViewProps) {
     const role = memberRole(d, topo ? membersOf(topo, allDatabases) : [d]);
     const readText = lastRead(role.at);
     const roleLine = [role.role, readText].filter(Boolean).join(" · ");
-    const metas = roleLine ? [d.target, roleLine] : [d.target];
+    const metas: Meta[] = roleLine ? [d.target, { text: roleLine, wrap: true }] : [d.target];
     return (
       <Card
         key={`database:${d.id}`}

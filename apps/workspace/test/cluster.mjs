@@ -4753,8 +4753,13 @@ try {
       warnBottom: lastWarn ? lastWarn.getBoundingClientRect().bottom : 0,
       typedTop: typed ? typed.getBoundingClientRect().top : 0,
       typedLabelCount: [...dlg.querySelectorAll(".action-typed > span")].length,
+      // FX-D: a sheet warning is as wide as the blocks above it (proof, impact, typed field).
+      warnWidths: warns.filter((w) => !w.closest(".remote-impact-section")).map((w) => Math.round(w.getBoundingClientRect().width)),
+      blockWidth: typed ? Math.round(typed.getBoundingClientRect().width) : 0,
     };
   });
+  assert.ok(rollingLayout.warnWidths.length > 0 && rollingLayout.warnWidths.every((w) => w >= rollingLayout.blockWidth - 1),
+    `sheet warnings span the full width: ${JSON.stringify(rollingLayout)}`);
   assert.equal(rollingLayout.hasDuplicateText, false, "duplicate policy.text is suppressed");
   assert.equal(rollingLayout.hasSingleGuard, true, "single topology typed guard shown");
   assert.equal(rollingLayout.typedLabelCount, 1);
