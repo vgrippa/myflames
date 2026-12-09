@@ -367,7 +367,13 @@ class GaleraRejoinFailedUnitTests(cl_base.ClusterActionsHarness):
             return original(workspace, route, *args, **kwargs)
 
         self.write_handler = queued_start
-        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=read_sql_state):
+        # Both cases reach their verdict on the second poll, so widen the Galera
+        # verification window (the harness uses 0.25 s): on a loaded CI runner the
+        # first poll alone took longer than 0.25 s and the run ended 'timeout'
+        # after it. The second poll returns the verdict, so a wide window costs nothing.
+        with mock.patch.object(remote_cluster_actions, 'VERIFY_GALERA_TIMEOUT_S', 30.0), \
+                mock.patch.object(remote_actions, 'VERIFY_GALERA_TIMEOUT_S', 30.0), \
+                mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=read_sql_state):
             return remote_cluster_actions.run(self._run_payload(planned, typed='galera-3'), self.workspace)
 
     def test_n6_rejoin_stale_failed_unit_is_not_a_failure(self):
