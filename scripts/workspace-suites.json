@@ -590,6 +590,13 @@
       "script": "docs:howtos",
       "reason": "Records the how-to guide GIFs into docs/screenshots (default out path docs/screenshots, line 30); produces documentation media, not a pass/fail check."
     },
+    "iframe-attributes-unit.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 180,
+      "safety": "No workspace iframe carries allow= or allowfullscreen (JSX, createElement or HTML), keeping fullscreen permission requests owned by the workspace main frame.",
+      "reason": "no npm script; static TypeScript AST check over apps/workspace/src and index.html proving no iframe carries allow= or allowfullscreen."
+    },
     "import-csv-live.mjs": {
       "kind": "live",
       "script": null,

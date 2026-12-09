@@ -48,7 +48,7 @@ function allowSessionRequest(details, origin, sameOrigin) {
 
 function isPreviewPath(url) {
   try {
-    const pathname = new URL(url).pathname;
+    const pathname = new URL(url).pathname.replace(/^\/+/, '/');
     return pathname === '/preview' || pathname.startsWith('/preview/');
   } catch {
     return true;
@@ -56,9 +56,11 @@ function isPreviewPath(url) {
 }
 
 // Permission predicate: only Fullscreen API, only for the workspace's own
-// main frame (never subframes, never /preview/ URLs, never opaque origins).
-function allowFullscreen(permission, url, details, origin, sameOrigin) {
+// main frame whose mainFrame.origin equals the workspace origin (never
+// subframes, never /preview/ URLs or leading-slash aliases, never opaque origins).
+function allowFullscreen(permission, url, details, origin, sameOrigin, frameOrigin) {
   if (permission !== 'fullscreen' || !details || details.isMainFrame !== true) return false;
+  if (typeof origin !== 'string' || !origin || typeof frameOrigin !== 'string' || frameOrigin !== origin) return false;
   if (!sameOrigin(url || '', origin) || isPreviewPath(url || '')) return false;
   if (details.requestingUrl && (!sameOrigin(details.requestingUrl, origin) || isPreviewPath(details.requestingUrl))) {
     return false;

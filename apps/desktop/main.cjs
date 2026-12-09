@@ -244,12 +244,16 @@ async function start() {
   // One permission is granted, and only to the workspace's own main frame: the
   // Fullscreen API, for Learn's Full screen (the lesson's container in the
   // parent page is the full-screen element; Escape leaves). Subframes,
-  // /preview/ URLs and every other permission request are refused.
-  const fullscreenOnly = (permission, url, details) => allowFullscreen(permission, url, details, origin, sameOrigin);
-  browserSession.setPermissionRequestHandler((_contents, permission, callback, details) =>
-    callback(fullscreenOnly(permission, details && details.requestingUrl, details)));
-  browserSession.setPermissionCheckHandler((_contents, permission, requestingOrigin, details) =>
-    fullscreenOnly(permission, requestingOrigin, details));
+  // /preview/ URLs (including leading-slash aliases), opaque origins and every
+  // other permission request are refused.
+  const fullscreenOnly = (contents, permission, url, details) => allowFullscreen(
+    permission, url, details, origin, sameOrigin,
+    contents && (!contents.isDestroyed || !contents.isDestroyed()) && contents.mainFrame ? contents.mainFrame.origin : '',
+  );
+  browserSession.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(fullscreenOnly(contents, permission, details && details.requestingUrl, details)));
+  browserSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
+    fullscreenOnly(contents, permission, requestingOrigin, details));
   browserSession.setDevicePermissionHandler(() => false);
   browserSession.webRequest.onBeforeRequest((details, callback) => {
     // The startup smoke exercises local keyword completion only. Never let its

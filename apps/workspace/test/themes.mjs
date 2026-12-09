@@ -44,7 +44,7 @@ assert.match(schemaSource,/attributeFilter: \["data-theme"\]/);
 assert.match(schemaSource,/<option value="auto">Follow appearance<\/option>/);
 const bundle = await build({stdin:{contents:'export * from "./src/themes"; export * from "./src/charts/core/appearance"; export { CHART_THEME_DEFAULTS } from "./src/charts/core/styles";',resolveDir:fileURLToPath(new URL('../',import.meta.url))},bundle:true,write:false,format:'iife',globalName:'ThemeTest',platform:'browser'});
 await withThemeWorkspace(async page => {
-  await page.addScriptTag({ content: bundle.outputFiles[0].text });
+  await page.evaluate(bundle.outputFiles[0].text);
   // Every palette action applies and persists its registry id. Under a dark
   // OS preference, custom light themes must still resolve to light.
   await page.emulateMediaFeatures([{ name:'prefers-color-scheme',value:'dark' }]);
@@ -69,12 +69,30 @@ await withThemeWorkspace(async page => {
   }
   await page.reload(); await page.waitForSelector('.workspace');
   assert.equal(await page.$eval('html',e=>e.dataset.theme),'one-dark','blocking boot restores custom theme');
-  await page.addScriptTag({ content:bundle.outputFiles[0].text });
-  await page.evaluate(() => {
-    const frame=document.createElement('iframe'); frame.id='theme-test-frame'; frame.sandbox='allow-scripts';
-    frame.srcdoc=ThemeTest.themeFrame('<html><head></head><body><div>Chart</div></body></html>');
-    document.body.append(frame); window.stopThemeFrame=ThemeTest.bindFrameAppearance(frame);
+  await page.evaluate(bundle.outputFiles[0].text);
+  const previewUrl = await page.evaluate(async () => {
+    const token = localStorage.getItem('myflames.session-proof');
+    const html = ThemeTest.themeFrame('<html><head></head><body><div>Chart</div></body></html>');
+    const response = await fetch('/api/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Myflames-Token': token },
+      body: JSON.stringify({ html, mode: 'comparison' }),
+    });
+    if (!response.ok) throw new Error(`POST /api/preview failed with ${response.status}`);
+    const { url } = await response.json();
+    await new Promise((resolve, reject) => {
+      const frame = document.createElement('iframe');
+      frame.id = 'theme-test-frame';
+      frame.sandbox = 'allow-scripts';
+      window.stopThemeFrame = ThemeTest.bindFrameAppearance(frame);
+      frame.addEventListener('load', () => resolve(), { once: true });
+      frame.addEventListener('error', () => reject(new Error('theme test preview iframe failed to load')), { once: true });
+      frame.src = url;
+      document.body.append(frame);
+    });
+    return url;
   });
+  assert.match(previewUrl, /^\/preview\/[A-Za-z0-9_-]{32,64}$/, 'test frame loads from a registered /preview/<token>');
   const frameElement=await page.$('#theme-test-frame'); const frame=await frameElement.contentFrame();
   for (const theme of [...themeRegistry, ...themeRegistry.slice(0, 3)]) {
     await page.evaluate(id=>ThemeTest.applyTheme(id),theme.id);
