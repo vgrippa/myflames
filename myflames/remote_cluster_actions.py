@@ -1858,6 +1858,12 @@ def _preflight_rolling_node(workspace, connection, ctx, member, tracked_links, t
 
 def _validate_rolling_cluster_quorum(nodes):
     """Validate unified cluster UUID, distinct members, and strict majority quorum for every step."""
+    if len(nodes) < 2:
+        raise RemoteActionRefusal(
+            'Refusing rolling restart: at least two verified Primary Synced topology members are required.',
+            code='galera_quorum_loss',
+            fix='Add all Galera cluster members to the saved topology so majority quorum can be verified.',
+        )
     uuids = {n['cluster_state_uuid'] for n in nodes if n['cluster_state_uuid']}
     if len(uuids) != 1:
         raise RemoteActionRefusal(
@@ -1874,9 +1880,20 @@ def _validate_rolling_cluster_quorum(nodes):
             fix='Wait until every member agrees on wsrep_cluster_size before running a rolling restart.',
         )
     cluster_size = next(iter(sizes))
-    if len(nodes) < cluster_size:
-        # Check if all saved topology members are accounted for; extra nodes (e.g. garbd) keep weights safe.
-        pass
+    if len(nodes) > cluster_size:
+        raise RemoteActionRefusal(
+            'Saved topology has %d members, exceeding reported wsrep_cluster_size (%d).'
+            % (len(nodes), cluster_size),
+            code='galera_view_mismatch',
+            fix='Wait until every member agrees on wsrep_cluster_size and check saved topology membership.',
+        )
+    weights = {n['total_pc_weight'] for n in nodes}
+    if len(weights) != 1:
+        raise RemoteActionRefusal(
+            'Galera topology members disagree on wsrep_cluster_weight. Wait for cluster view to settle.',
+            code='galera_view_mismatch',
+            fix='Wait until every member agrees on wsrep_cluster_weight before running a rolling restart.',
+        )
     seen_targets = set()
     seen_gcomm = set()
     for node in nodes:
@@ -1898,15 +1915,21 @@ def _validate_rolling_cluster_quorum(nodes):
                 )
             seen_gcomm.add(fixed)
 
-    total_pc_weight = max(n['total_pc_weight'] for n in nodes)
+    total_pc_weight = next(iter(weights))
     sum_node_weights = sum(n['local_weight'] for n in nodes)
     min_remaining = None
     for node in nodes:
-        if len(nodes) >= cluster_size:
-            remaining = sum_node_weights - node['local_weight']
-        else:
-            remaining = max(0, total_pc_weight - node['local_weight'])
+        # Count only verified Synced topology members; never assume uninspected members are Synced.
+        remaining = max(0, sum_node_weights - node['local_weight'])
         if remaining * 2 <= total_pc_weight:
+            if len(nodes) < cluster_size:
+                raise RemoteActionRefusal(
+                    'Refusing rolling restart: only %d of %d cluster members are in this saved topology; '
+                    'stopping %s leaves verified Synced weight %d of %d, which does not prove a strict majority.'
+                    % (len(nodes), cluster_size, node['profile_name'], remaining, total_pc_weight),
+                    code='galera_quorum_loss',
+                    fix='Add the remaining cluster members to the saved topology so every peer can be verified Primary and Synced.',
+                )
             raise RemoteActionRefusal(
                 'Refusing rolling restart: stopping %s leaves Synced weight %d of %d, which would not retain a strict majority '
                 'if it stops ungracefully.' % (node['profile_name'], remaining, total_pc_weight),
@@ -2094,6 +2117,7 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
     before_started = node_ctx['service'].get('started_at')
     cluster_kind = node_ctx['cluster_kind']
     before_gr_role = (node_ctx.get('cluster_impact') or {}).get('member_role')
+    before_gr_total = _int_val((node_ctx.get('cluster_impact') or {}).get('total_members'))
     expected_galera_uuid = node_ctx.get('expected_galera_uuid')
     expected_min_size = node_ctx.get('expected_min_cluster_size')
     require_pid_change = bool(node_ctx.get('require_pid_change'))
@@ -2113,12 +2137,26 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
         if not isinstance(latest_profile, dict) or not _same_endpoint(latest_profile, profile):
             raise RemoteActionRefusal('The saved endpoint changed during verification.', code='endpoint_changed')
 
+    def _stop_on_guard(exc):
+        if cancel_event.is_set() or getattr(exc, 'code', None) == 'cancelled':
+            return dict(
+                last_snapshot,
+                state='cancelled',
+                detail='Verification was cancelled after the command exited 0.',
+            ), None
+        detail = (_redact_text(str(exc), *all_secrets)
+                  or 'Verification stopped because the target changed after the command exited 0.')
+        return dict(
+            last_snapshot,
+            state='failed',
+            detail=detail,
+        ), None
+
     while True:
-        if cancel_event.is_set():
-            return {
-                'state': 'cancelled',
-                'detail': 'Verification was cancelled after the command exited 0.',
-            }, None
+        try:
+            poll_guard()
+        except RemoteActionRefusal as exc:
+            return _stop_on_guard(exc)
 
         # 1. Read systemd state for the verified unit.
         svc = None
@@ -2142,14 +2180,15 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
             if res.get('outcome') != 'unknown' and res.get('exit_code') not in (None, 255):
                 parsed = remote_service.parse_show(out, (unit,))
                 svc = remote_service.choose_unit(unit, parsed, None)
+        except RemoteActionRefusal as exc:
+            return _stop_on_guard(exc)
         except Exception:
             svc = None
 
-        if cancel_event.is_set():
-            return {
-                'state': 'cancelled',
-                'detail': 'Verification was cancelled after the command exited 0.',
-            }, None
+        try:
+            poll_guard()
+        except RemoteActionRefusal as exc:
+            return _stop_on_guard(exc)
 
         # 2. Check SQL (SELECT 1 and cluster status; SHOW GLOBAL STATUS can answer during SST).
         sql_ping_ok = False
@@ -2163,14 +2202,18 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
             with conn:
                 conn.query_rows(SQL_PING)
                 sql_ping_ok = True
+        except RemoteActionRefusal as exc:
+            return _stop_on_guard(exc)
         except Exception:
             sql_ping_ok = False
 
-        sql_state = _read_sql_state(workspace, route, guard=poll_guard,
-                                    read_cluster=True, session_password=node_ctx.get('session_password'))
-        if cluster_kind == 'galera' and sql_state is not None:
-            if _is_galera_joining_state(sql_state['galera_status']):
-                last_galera_joining = True
+        try:
+            sql_state = _read_sql_state(workspace, route, guard=poll_guard,
+                                        read_cluster=True, session_password=node_ctx.get('session_password'))
+        except RemoteActionRefusal as exc:
+            return _stop_on_guard(exc)
+        except Exception:
+            sql_state = None
 
         if sql_ping_ok and sql_state is not None and sql_state['sql'].get('answered'):
             pid = sql_state['pid']
@@ -2192,11 +2235,24 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                             host_hostname = raw_host.decode('utf-8').strip()
                         except UnicodeError:
                             host_hostname = None
+            except RemoteActionRefusal as exc:
+                return _stop_on_guard(exc)
             except Exception:
                 pass
 
+        svc_active = svc.get('active_state') if svc else None
+        g_status_now = (sql_state.get('galera_status') or {}) if sql_state is not None else {}
+        g_comment_now = str(g_status_now.get('wsrep_local_state_comment') or '').strip()
+        # Recompute active Galera joining state on every poll; never keep stale joining across a failed/stopped unit.
+        last_galera_joining = bool(
+            cluster_kind == 'galera'
+            and svc_active in ('active', 'activating')
+            and sql_state is not None
+            and _is_galera_joining_state(g_status_now)
+        )
+
         active_ok = bool(
-            svc and svc.get('active_state') == 'active' and svc.get('sub_state') == 'running'
+            svc and svc_active == 'active' and svc.get('sub_state') == 'running'
             and svc.get('main_pid') is not None and svc.get('main_pid') > 0
         )
         restarted_ok = True
@@ -2206,7 +2262,7 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                  if sql_ping_ok and sql_state is not None and svc is not None else {'status': 'unknown'})
         proof_ok = proof.get('status') == 'proved'
         last_snapshot = {
-            'active_state': svc.get('active_state') if svc else None,
+            'active_state': svc_active,
             'sub_state': svc.get('sub_state') if svc else None,
             'main_pid': svc.get('main_pid') if svc else None,
             'started_at': svc.get('started_at') if svc else None,
@@ -2214,30 +2270,62 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
             'proof_status': proof.get('status'),
         }
 
+        if cluster_kind == 'galera':
+            if 'failed' in g_comment_now.lower():
+                return dict(
+                    last_snapshot,
+                    state='failed',
+                    local_state=_int_val(g_status_now.get('wsrep_local_state')),
+                    detail='Galera state transfer failed (%s).' % g_comment_now,
+                ), None
+            if svc is not None and svc_active == 'failed':
+                return dict(
+                    last_snapshot,
+                    state='failed',
+                    detail='The service %s entered failed state during verification.' % unit,
+                ), None
+
         if active_ok and restarted_ok and sql_ping_ok and proof_ok:
+            try:
+                poll_guard()
+            except RemoteActionRefusal as exc:
+                return _stop_on_guard(exc)
             # Persist updated last_proved once per verify, never storing mysql@bootstrap.service as normal unit.
             proved_record = recorded_proof
             if recorded_proof is None and unit != galera_host.BOOTSTRAP_UNIT:
                 safe_host = (_redact_text(host_hostname, *all_secrets)[:255]
                              if isinstance(host_hostname, str) and host_hostname.strip() else None)
                 if safe_host is not None and not any(ch.isspace() for ch in safe_host):
-                    candidate_proof = {
-                        'proved_at': _now_iso(),
-                        'endpoint_fingerprint': node_ctx['link']['bound']['endpoint_fingerprint'],
-                        'ssh_connection_id': node_ctx['link']['ssh_connection_id'],
-                        'unit': normal_unit,
-                        'host_key_fingerprint': node_ctx['trust']['fingerprint'],
-                        'hostname': safe_host,
-                    }
+                    trust_unchanged = False
                     try:
-                        remote_service.record_last_proved(
-                            workspace.store, profile['id'], candidate_proof,
-                            expect_revision=node_ctx['link']['revision'],
+                        cur_link = workspace.store.remote_access_effective(profile['id'])
+                        cur_ssh = ssh_connections.get(workspace.store, ssh['id'])
+                        cur_trust = cluster_recovery._host_keys(cur_ssh)
+                        trust_unchanged = (
+                            remote_service._link_core(cur_link) == remote_service._link_core(node_ctx['link'])
+                            and cluster_recovery._hash(cur_ssh) == cluster_recovery._hash(ssh)
+                            and cur_trust == node_ctx['trust']
                         )
-                        recorded_proof = candidate_proof
-                        proved_record = candidate_proof
-                    except ValueError:
-                        pass
+                    except Exception:
+                        trust_unchanged = False
+                    if trust_unchanged:
+                        candidate_proof = {
+                            'proved_at': _now_iso(),
+                            'endpoint_fingerprint': node_ctx['link']['bound']['endpoint_fingerprint'],
+                            'ssh_connection_id': node_ctx['link']['ssh_connection_id'],
+                            'unit': normal_unit,
+                            'host_key_fingerprint': node_ctx['trust']['fingerprint'],
+                            'hostname': safe_host,
+                        }
+                        try:
+                            remote_service.record_last_proved(
+                                workspace.store, profile['id'], candidate_proof,
+                                expect_revision=node_ctx['link']['revision'],
+                            )
+                            recorded_proof = candidate_proof
+                            proved_record = candidate_proof
+                        except ValueError:
+                            pass
 
             if cluster_kind == 'galera':
                 g_status = sql_state['galera_status']
@@ -2246,8 +2334,6 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                 ready = _bool_var(g_status.get('wsrep_ready'))
                 cuuid = galera_recovery._uuid(g_status.get('wsrep_cluster_state_uuid'))
                 csize = _int_val(g_status.get('wsrep_cluster_size'))
-                if _is_galera_joining_state(g_status):
-                    last_galera_joining = True
                 uuid_ok = (not expected_galera_uuid) or (cuuid is not None and cuuid == expected_galera_uuid)
                 size_ok = (expected_min_size is None) or (csize is not None and csize >= expected_min_size)
                 if comp == 'Primary' and ready is True and lstate == 4 and uuid_ok and size_ok:
@@ -2265,7 +2351,11 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                 suuid = sql_state['gr_vars'].get('server_uuid')
                 local_m = next((m for m in members if suuid and m.get('member_id') == suuid), None)
                 online = [m for m in members if m.get('state') == 'ONLINE']
-                if local_m and local_m.get('state') == 'ONLINE' and len(online) > len(members) // 2:
+                before_total = before_gr_total if before_gr_total is not None and before_gr_total > 0 else 0
+                min_members = max(2, before_total // 2 + 1)
+                quorum_base = max(len(members), before_total)
+                if (local_m and local_m.get('state') == 'ONLINE'
+                        and len(members) >= min_members and len(online) > quorum_base // 2):
                     new_role = local_m.get('role') or None
                     switched = bool(before_gr_role == 'PRIMARY' and new_role and new_role != 'PRIMARY')
                     detail = 'The service is running, proved, and ONLINE in Group Replication (%s).' % (new_role or 'ONLINE')
@@ -2812,12 +2902,46 @@ def _recheck_rolling_step(workspace, connection, initial_pre, step_index, cancel
             cancel_event, False, initial_pre['session_password'], collected_secrets,
         )
         fresh_nodes.append(node)
-    cluster_uuid, cluster_size, _weight, _min_rem = _validate_rolling_cluster_quorum(fresh_nodes)
+    cluster_uuid, cluster_size, total_pc_weight, _min_rem = _validate_rolling_cluster_quorum(fresh_nodes)
     if cluster_uuid != initial_pre['cluster_uuid']:
         raise RemoteActionRefusal(
             'The Galera cluster UUID changed during rolling restart.',
             code='cluster_changed',
         )
+    if cluster_size != initial_pre['cluster_size']:
+        raise RemoteActionRefusal(
+            'The Galera cluster size changed during rolling restart (%d -> %d).'
+            % (initial_pre['cluster_size'], cluster_size),
+            code='cluster_changed',
+        )
+    expected_total_weight = (initial_pre.get('cluster_impact') or {}).get('weight_before')
+    if expected_total_weight is not None and total_pc_weight != expected_total_weight:
+        raise RemoteActionRefusal(
+            'The Galera cluster weight changed during rolling restart (%d -> %d).'
+            % (expected_total_weight, total_pc_weight),
+            code='cluster_changed',
+        )
+    for idx_n, (fresh_n, exp_n) in enumerate(zip(fresh_nodes, initial_pre['nodes'])):
+        if fresh_n['local_weight'] != exp_n['local_weight']:
+            raise RemoteActionRefusal(
+                'Galera node %s weight changed during rolling restart (%d -> %d).'
+                % (fresh_n['profile_name'], exp_n['local_weight'], fresh_n['local_weight']),
+                code='cluster_changed',
+            )
+        if idx_n >= step_index:
+            f_uuid = fresh_n.get('member_uuid')
+            e_uuid = exp_n.get('member_uuid')
+            same_uuid = (
+                f_uuid == e_uuid
+                or (bool(f_uuid and e_uuid and galera_recovery._uuid(f_uuid) and galera_recovery._uuid(e_uuid))
+                    and galera_recovery._fixed_uuid(f_uuid) == galera_recovery._fixed_uuid(e_uuid))
+            )
+            if not same_uuid:
+                raise RemoteActionRefusal(
+                    'Galera member %s communication UUID changed before its turn in the rolling restart.'
+                    % fresh_n['profile_name'],
+                    code='node_drifted' if idx_n == step_index else 'cluster_changed',
+                )
     fresh_target = fresh_nodes[step_index]
     # Compare the target node's reviewed binding against what was approved in the review token.
     if fresh_target['binding'] != expected_node['binding']:
@@ -3069,9 +3193,17 @@ def _run_galera_rolling_restart(payload, workspace, connection, profile_id, opts
                         for pn in pre['nodes']:
                             if remote_service._link_core(store.remote_access_effective(pn['profile_id'])) != pn['link_core']:
                                 raise RemoteActionRefusal('Remote management changed before spawn. Nothing was run.', code='link_changed')
+                            pn_gnode = store.galera_node_effective(pn['profile_id'])
+                            pn_gnode_rev = pn_gnode.get('revision') if isinstance(pn_gnode, dict) else None
+                            if pn_gnode_rev != pn['binding'].get('galera_node_revision'):
+                                raise RemoteActionRefusal('Galera node configuration changed before spawn. Review again; nothing was run.', code='galera_node_changed')
                     latest_link = store.remote_access_effective(n['profile_id'])
                     if remote_service._link_core(latest_link) != n['link_core']:
                         raise RemoteActionRefusal('Remote management changed before spawn. Nothing was run.', code='link_changed')
+                    latest_gnode = store.galera_node_effective(n['profile_id'])
+                    latest_gnode_rev = latest_gnode.get('revision') if isinstance(latest_gnode, dict) else None
+                    if latest_gnode_rev != n['binding'].get('galera_node_revision'):
+                        raise RemoteActionRefusal('Galera node configuration changed before spawn. Review again; nothing was run.', code='galera_node_changed')
                     try:
                         latest_ssh = ssh_connections.get(store, n['ssh']['id'])
                     except ValueError:
