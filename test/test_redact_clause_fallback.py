@@ -52,7 +52,8 @@ class TestClauseFallback(unittest.TestCase):
         # Many keywords, comments and unclosed quotes: comment ends are looked
         # up, never rescanned per keyword.
         for unit in ("IDENTIFIED BY /*" + "x" * 900 + " ", "USING /* " + "IDENTIFIED " * 80,
-                     "PASSWORD = -- " + "y" * 900 + "\n", "IDENTIFIED BY '" + "z" * 50):
+                     "PASSWORD = -- " + "y" * 900 + "\n", "IDENTIFIED BY '" + "z" * 50,
+                     ("\\n'USING' " * 24) + '";" '):
             text = unit * (400000 // len(unit))
             started = time.process_time()
             dbops._redact_clause_fallback(text)

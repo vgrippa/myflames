@@ -157,7 +157,21 @@ _ECHO_ERROR_LINE = re.compile(
 
 
 _TRACEBACK_HEADER = re.compile(r'^Traceback \(most recent call last\):')
-_TRACEBACK_HEADER_REDACTED = re.compile(r'^(?:Traceback|.*\[redacted\].*)\s+\(most recent call last\):')
+_TRACEBACK_HEADER_SUFFIX = '(most recent call last):'
+_TRACEBACK_HEADER_MAX_LEN = 8192
+
+
+def _is_redacted_traceback_header(line):
+    """Non-backtracking match for a possibly redacted Python traceback header."""
+    if len(line) > _TRACEBACK_HEADER_MAX_LEN:
+        return False
+    stripped = line.rstrip()
+    if not stripped.endswith(_TRACEBACK_HEADER_SUFFIX):
+        return False
+    prefix = stripped[:-len(_TRACEBACK_HEADER_SUFFIX)]
+    if not prefix or not prefix[-1].isspace():
+        return False
+    return prefix.rstrip() == 'Traceback' or '[redacted]' in prefix
 _CHAIN_BANNER = re.compile(
     r'^(?:During handling of the above exception, another exception occurred:'
     r'|The above exception was the direct cause of the following exception:)\s*$'
@@ -205,11 +219,15 @@ def _strip_stdin_location(line):
 
 
 def _pick_error_line(lines, redacted=False):
-    tb_pat = _TRACEBACK_HEADER_REDACTED if redacted else _TRACEBACK_HEADER
     frame_pat = _PY_FRAME_REDACTED if redacted else _PY_FRAME
     exc_pat = _PY_EXCEPTION_REDACTED if redacted else _PY_EXCEPTION
-    tracebacks = [index for index, line in enumerate(lines) if tb_pat.match(line)]
-    frames = [index for index, line in enumerate(lines) if frame_pat.match(line)]
+    if redacted:
+        tracebacks = [index for index, line in enumerate(lines) if _is_redacted_traceback_header(line)]
+        frames = [index for index, line in enumerate(lines)
+                  if len(line) <= _TRACEBACK_HEADER_MAX_LEN and frame_pat.match(line)]
+    else:
+        tracebacks = [index for index, line in enumerate(lines) if _TRACEBACK_HEADER.match(line)]
+        frames = [index for index, line in enumerate(lines) if frame_pat.match(line)]
     start = None
     if tracebacks:
         start = tracebacks[-1] + 1

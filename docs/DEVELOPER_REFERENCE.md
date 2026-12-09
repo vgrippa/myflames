@@ -4804,8 +4804,10 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   (`SELECT`, `WITH`, `VALUES`, `TABLE`, `DO`, `RETURN`) after the last `;` in
   the prior 512 characters (unknown heads, server syntax-error echoes in every
   `lc_messages` language, and prose without echo wording fail closed via
-  `_statement_has_query_head` and `_is_localized_echo_open`). The main
-  pass uses the same rule for a literal ending in a credential word (PW5), so
+  `_statement_has_query_head`, which checks the head word before running the
+  comment and line-prefix checks, and `_is_localized_echo_open`, memoized per
+  quote offset in `_ClauseGaps.is_localized_echo_open` and `_secret_literal_spans`).
+  The main pass uses the same rule for a literal ending in a credential word (PW5), so
   `'dev-password'$$` still cuts the tail. Gaps, quote positions, backslash
   runs (every walked position in `backslash_run_end`, with
   `_clause_execute_parens` advancing past non-quote runs in one step), active
@@ -4818,18 +4820,39 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   Gate 4 additions: the last-pass fallback gate also opens on `replace`
   (an echo that starts at `REPLACE`); `_secret_argument_spans` accepts the
   `N` and `_charset` introducers, escaped quotes and doubled-quote dynamic SQL
-  in RDS (`mysql.rds_set_external_master*`) and Azure
-  (`mysql.az_replication_change_master*`) replication calls; and
-  `lifecycle` redacts a native upgrade-check query error `description` in
-  default mode before the prose pass. Tests: `test/test_redact_gate4.py`,
-  `test/test_redact_gate4_low.py`.
+  in RDS (`mysql.rds_set_external_master*`, `mysql.rds_set_external_source*`
+  including `_for_channel`) and Azure (`mysql.az_replication_change_master*`)
+  replication calls with optional backticks around `mysql` and the procedure
+  name, memoizes walked `(position, doubled_quotes)` states after the first
+  argument, and tracks doubled `'` and `"` quotes separately; `lifecycle`
+  redacts a native upgrade-check query error `description` in default mode
+  before the prose pass; and `lifecycle._pick_error_line` checks redacted
+  traceback headers via `_is_redacted_traceback_header` (`endswith('(most recent call last):')`
+  on lines of at most 8,192 characters without regex backtracking, also bounding
+  redacted frame checks at 8,192 characters). Tests: `test/test_redact_gate4.py`,
+  `test/test_redact_gate4_low.py`, `test/test_redact_gate5.py`.
   Known limits: a doubled-quote value that starts with white space, a comma,
   `)` or `;` outside the first-pass patterns stays visible (scanning past it
-  would hide empty `''` passwords, branches and prose); a quoted password word
+  would hide empty `''` passwords, branches and prose); a separator-led value
+  right after a glued keyword inside a syntax-error echo (`near 'IDENTIFIED BY',pw'`,
+  `PASSWORD',pw'`, `USING',pw'`, `REPLACE',pw'`) stays visible because the PW5
+  glued-and-separated check runs before `_is_localized_echo_open` (running
+  `_is_localized_echo_open` first would over-hide valid `SHOW`, `INSERT`,
+  `DELETE` and JSON-wrapped `SELECT` statements whose heads are not in
+  `_QUERY_HEAD_WORDS`); a message starting with `Table`, `Do`, `Select`, `With`,
+  `Values` or `Return` followed by a non-English syntax-error echo without
+  `1064`, `error`, `fehler`, `syntax` or `bei ` does not trip `_is_localized_echo_open`
+  and leaves a glued operator-led value visible (no writer produces such a
+  message today); a quoted password word
   that starts a statement without a query head (after a `;`) fails closed and
   hides the text after it. Default `redact()` (`prose=False`) intentionally over-redacts
   bare `USING '...'` outside upgrade-check reports (including `SHOW GRANTS ...
-  USING 'role'` and general prose); `EXECUTE ... USING` and `OPEN ... USING`
+  USING 'role'` and general prose); opening on `replace` in the last pass to
+  keep truncated mid-value `REPLACE` echoes hidden (`near 'a\n' REPLACE ',pw'`)
+  also hides the next quoted value after `REPLACE "table" SET`, `SELECT t.replace '...'`,
+  and comments, strings or prose containing `replace '...'` (and causes failed
+  runs with those statements to omit their server error message in
+  `editor_session`); `EXECUTE ... USING` and `OPEN ... USING`
   parameter lists stop before literals preceded by comparison, boolean or
   keyword operators such as `=`, `<`, `%`, `OR`, `LIKE`, `IN (...)`, `CASE`,
   `DATE '...'`, or `BINARY` (the first quoted literal directly after `USING` is

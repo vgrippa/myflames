@@ -5958,8 +5958,8 @@ class TestSecretArgumentAndPasswordLiteralRedaction(TempHome):
         ("rds_set_external_master",
          "CALL mysql.rds_set_external_master('src.example.test', 3306, 'repl', 'ReplS3cret-RDS', "
          "'mysql-bin.000012', 4, 1)", 'ReplS3cret-RDS'),
-        ("rds_set_external_master_source",
-         "CALL mysql.rds_set_external_master_source('src.example.test', 3306, 'repl', 'ReplS3cret-SRC', "
+        ("rds_set_external_source",
+         "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', 'ReplS3cret-SRC', "
          "'mysql-bin.000012', 4, 1)", 'ReplS3cret-SRC'),
         ("rds_set_external_master_with_auto_position",
          "CALL mysql.rds_set_external_master_with_auto_position('src.example.test', 3306, 'repl', "

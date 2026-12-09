@@ -4252,13 +4252,18 @@ _SECRET_ARGUMENT_STRING_NO_BACKSLASH = re.compile(_STRING_NO_BACKSLASH)
 _ARGUMENT_WS = re.compile(r"\s*")
 _ARGUMENT_WS_ESC = re.compile(r"(?:\s|(?-i:\\[ntr]))*")
 _SECRET_ARGUMENT_INTRODUCER = re.compile(r"(?:_[A-Za-z0-9]{1,64}(?:\s|(?-i:\\[ntr]))*|[Nn](?=['\"\\]))")
-# CALL mysql.rds_set_external_master and its _source, _with_auto_position and
-# _with_delay forms, and CALL mysql.az_replication_change_master and its
-# _with_gtid form (AWS and Microsoft manuals): hide every string argument
-# after the first (user, password, log coordinates).
+# CALL mysql.rds_set_external_master / mysql.rds_set_external_source and their
+# _with_auto_position / _with_delay / _for_channel forms, and CALL
+# mysql.az_replication_change_master and its _with_gtid form (AWS and Microsoft
+# manuals): hide every string argument after the first (user, password, log
+# coordinates).
+_SECRET_CALL_NAME = (
+    r"(?:rds_set_external_(?:master|source)(?:_with_auto_position|_with_delay)?(?:_for_channel)?"
+    r"|az_replication_change_master(?:_with_gtid)?)"
+)
 _SECRET_ARGUMENT_CALL = re.compile(
-    _KW_BOUNDARY + r"CALL\s+(?:mysql\s*\.\s*)?(?:rds_set_external_master(?:_source|_with_auto_position|_with_delay)?"
-    r"|az_replication_change_master(?:_with_gtid)?)\s*\(", re.I)
+    _KW_BOUNDARY + r"CALL\s+(?:(?:`mysql`|mysql)\s*\.\s*)?(?:`" + _SECRET_CALL_NAME
+    + r"`|" + _SECRET_CALL_NAME + r")\s*\(", re.I)
 # A MariaDB CONNECT option list is one quoted literal of comma-separated
 # key=value pairs (storage/connect mysql-test jdbc_oracle.result): hide the
 # Password value up to the next comma or the closing quote.
@@ -4273,8 +4278,8 @@ _SECRET_ARGUMENT_MYSQL_USERS = re.compile(
     r"(?:`mysql_users`|mysql_users)(?![\w$])", re.I)
 _SECRET_ARGUMENT_VALUES = re.compile(r"\bVALUES\b", re.I)
 # Anchors guaranteed to appear (lowercased) in any ASCII text these rules match.
-_SECRET_ARGUMENT_ANCHORS = ('rds_set_external_master', 'az_replication_change_master',
-                            'option_list', 'mysql_users')
+_SECRET_ARGUMENT_ANCHORS = ('rds_set_external_master', 'rds_set_external_source',
+                            'az_replication_change_master', 'option_list', 'mysql_users')
 # Free stage tag base for _redact_spans_pass (stages 0-8 are taken).
 _SECRET_ARGUMENT_STAGE = 9
 
@@ -4340,18 +4345,19 @@ def _secret_argument_spans(text, backslash_escapes=True):
             end = _clause_scan_end(text, qpos + 2, esc_q, "escaped", arg_memo)
             if end < n:
                 end = end + 2 if text.startswith(esc_q, end) else end + 1
-            return end, esc_q, False
+            return end, esc_q, 0
         if text[qpos] not in ("'", '"'):
             return None
         q = text[qpos]
         qq = q * 2
+        q_bit = 1 if q == "'" else 2
         if text.startswith(qq, qpos):
             if (text.startswith(qq * 2, qpos)
                     and (qpos + 4 >= n or text[qpos + 4].isspace() or text[qpos + 4] in ",);")):
-                return qpos + 4, qq, True
+                return qpos + 4, qq, q_bit
             if text[qpos + 2:qpos + 3] != q:
                 after_qq = ws_match(text, qpos + 2).end()
-                is_doubled = doubled_call or (after_qq < n and text[after_qq] not in ",)")
+                is_doubled = bool(doubled_call & q_bit) or (after_qq < n and text[after_qq] not in ",)")
                 if not is_doubled and qpos + 3 < n and text[qpos + 2] in ",)":
                     if text[qpos + 2] == ")" and not text[qpos + 3].isspace() and text[qpos + 3] not in ",);'\"":
                         is_doubled = True
@@ -4361,25 +4367,31 @@ def _secret_argument_spans(text, backslash_escapes=True):
                         if next_q >= 0 and text.startswith(qq, next_q):
                             is_doubled = True
                 if is_doubled:
-                    return scan_doubled(qpos + 2, qq), qq, True
+                    return scan_doubled(qpos + 2, qq), qq, q_bit
         matched = string_match(text, qpos)
         if matched is not None:
-            return matched.end(), q, False
+            return matched.end(), q, 0
         return None
 
+    walked = set()
     for call in _SECRET_ARGUMENT_CALL.finditer(text):
         pos = call.end()
         skipped_first = False
-        doubled_call = False
+        doubled_call = 0
         while pos < n:
             pos = ws_match(text, pos).end()
             if pos >= n or text[pos] == ')':
                 break
+            if skipped_first:
+                state = (pos, doubled_call)
+                if state in walked:
+                    break
+                walked.add(state)
             matched = match_call_string(pos, doubled_call)
             if matched is not None:
                 end, quote, used_doubled = matched
                 if used_doubled:
-                    doubled_call = True
+                    doubled_call |= used_doubled
                 if skipped_first:
                     spans.append((pos, end, quote))
                 else:
@@ -5788,39 +5800,14 @@ def _statement_has_query_head(text, start):
     (SELECT, WITH, VALUES, TABLE, DO, RETURN) after the last semicolon in the
     512-character lookback window. Unknown heads (server syntax-error echoes in
     any lc_messages language, prose without echo wording, or text cut by the
-    512-character window) fail closed. Linear scan, no regex backtracking."""
+    512-character window) fail closed. Finds the head word before running the
+    comment/line-prefix checks (G5-1). Linear scan, no regex backtracking."""
     if start <= 0 or start > len(text):
         return False
     low = max(0, start - 512)
     cut = text.rfind(";", low, start) + 1
-    if cut == 0:
-        if low > 0:
-            return False
-    else:
-        # Fail closed when the semicolon sits inside a block or line comment.
-        close_blk = text.find("*/", cut, start)
-        if close_blk >= 0:
-            open_blk = text.find("/*", cut, start)
-            if open_blk < 0 or close_blk < open_blk:
-                return False
-        line_start = max(low, text.rfind("\n", low, cut - 1) + 1)
-        prefix = text[line_start:cut - 1]
-        in_q = ""
-        i = 0
-        plen = len(prefix)
-        while i < plen:
-            c = prefix[i]
-            if in_q:
-                if c == "\\" and i + 1 < plen:
-                    i += 2
-                    continue
-                if c == in_q:
-                    in_q = ""
-            elif c in "'\"`":
-                in_q = c
-            elif c == "#" or (c == "-" and i + 1 < plen and prefix[i + 1] == "-"):
-                return False
-            i += 1
+    if cut == 0 and low > 0:
+        return False
     pos = cut
     while pos < start:
         ch = text[pos]
@@ -5850,7 +5837,34 @@ def _statement_has_query_head(text, start):
         return False
     if end < len(text) and (text[end].isalnum() or text[end] == "_"):
         return False
-    return text[pos:end].upper() in _QUERY_HEAD_WORDS
+    if text[pos:end].upper() not in _QUERY_HEAD_WORDS:
+        return False
+    if cut:
+        # Fail closed when the semicolon sits inside a block or line comment.
+        close_blk = text.find("*/", cut, start)
+        if close_blk >= 0:
+            open_blk = text.find("/*", cut, start)
+            if open_blk < 0 or close_blk < open_blk:
+                return False
+        line_start = max(low, text.rfind("\n", low, cut - 1) + 1)
+        prefix = text[line_start:cut - 1]
+        in_q = ""
+        i = 0
+        plen = len(prefix)
+        while i < plen:
+            c = prefix[i]
+            if in_q:
+                if c == "\\" and i + 1 < plen:
+                    i += 2
+                    continue
+                if c == in_q:
+                    in_q = ""
+            elif c in "'\"`":
+                in_q = c
+            elif c == "#" or (c == "-" and i + 1 < plen and prefix[i + 1] == "-"):
+                return False
+            i += 1
+    return True
 
 
 def _is_localized_echo_open(text, quote_at):
@@ -5974,6 +5988,8 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
     prev_mstart = -1
     found = []
     followed = set()
+    echo_opens = {}
+    echo_source = raw if raw is not None else text
     bisect_right = bisect.bisect_right
     follow_match = follow_pattern.match
     text_len = len(text)
@@ -6040,11 +6056,16 @@ def _secret_literal_spans(text, pattern, backslash_escapes=True, stage=None, fol
                 glued = before.isalnum() or before == "_"
                 separated = (start + 1 >= text_len or text[start + 1].isspace()
                              or text[start + 1] in _CLAUSE_VALUE_SEPARATORS)
-                if (glued and separated) or (
-                        not _is_localized_echo_open(raw if raw is not None else text, e_start)
-                        and (_literal_then_operator(text, start, e_start)
-                             or (raw is not None and separated and comment_rule
-                                 and _comment_closes_literal(raw, text, start, e_start)))):
+                keep = glued and separated
+                if not keep:
+                    is_echo = echo_opens.get(e_start)
+                    if is_echo is None:
+                        is_echo = echo_opens[e_start] = _is_localized_echo_open(echo_source, e_start)
+                    keep = not is_echo and (
+                        _literal_then_operator(text, start, e_start)
+                        or (raw is not None and separated and comment_rule
+                            and _comment_closes_literal(raw, text, start, e_start)))
+                if keep:
                     if not was_forced:
                         cursor = start + 1
                     continue
@@ -6845,6 +6866,7 @@ class _ClauseGaps(object):
         self.bare = {}
         self.bare_run = (0, 0)
         self.bs_ends = {}
+        self.echo_opens = {}
         self._delimiters = None
 
     @property
@@ -6921,6 +6943,13 @@ class _ClauseGaps(object):
                 self.text, at, literal_start=literal_start, next_quote_fn=self.next_quote)
         return known
 
+    def is_localized_echo_open(self, at):
+        """_is_localized_echo_open, cached per quote offset (O(N) total)."""
+        known = self.echo_opens.get(at)
+        if known is None:
+            known = self.echo_opens[at] = _is_localized_echo_open(self.text, at)
+        return known
+
     def backslash_run_end(self, at):
         """First index >= *at* that is not a backslash, memoized for every
         position walked (3.7.1, G4-2)."""
@@ -6961,7 +6990,7 @@ class _ClauseGaps(object):
         return after >= self.size or self.text[after].isspace() or self.text[after] in _CLAUSE_VALUE_SEPARATORS
 
 
-def _phantom_escaped_break_blocked(text, opener_at, quote, escaped=False):
+def _phantom_escaped_break_blocked(text, opener_at, quote, escaped=False, echo_open_fn=None):
     """True when a quote of *quote*'s kind (or an echo opener) is already open
     in the 256-char walk before *opener_at*, so an escaped line break right
     before *opener_at* cannot treat it as a fresh literal opener (G4-4)."""
@@ -7036,7 +7065,8 @@ def _phantom_escaped_break_blocked(text, opener_at, quote, escaped=False):
             i = end_bt + 1
             continue
         if c == quote:
-            if _is_localized_echo_open(text, i):
+            is_echo = _is_localized_echo_open(text, i) if echo_open_fn is None else echo_open_fn(i)
+            if is_echo:
                 in_echo = True
                 i += 1
                 continue
@@ -7070,7 +7100,8 @@ def _phantom_value(gaps, keyword_start, value_at):
             return False
         return (before - 1 == 0 or text[before - 2] in " \t\r\n(,="
                 or (gaps.has_backslash and before - 1 >= 2 and text[before - 3:before - 1] in ("\\n", "\\t", "\\r")
-                    and not _phantom_escaped_break_blocked(text, before - 1, quote, escaped=True)))
+                    and not _phantom_escaped_break_blocked(
+                        text, before - 1, quote, escaped=True, echo_open_fn=gaps.is_localized_echo_open)))
     quote = text[value_at]
     if quote not in "'\"":
         return False
@@ -7084,7 +7115,7 @@ def _phantom_value(gaps, keyword_start, value_at):
         return False
     operator = False
     if not separated:
-        if _is_localized_echo_open(text, before):
+        if gaps.is_localized_echo_open(before):
             return False
         operator = gaps.literal_then_operator(value_at, literal_start=before)
         if not operator:
@@ -7093,7 +7124,8 @@ def _phantom_value(gaps, keyword_start, value_at):
     # a value's last character closes that value instead ('[redacted]'SET).
     return (before == 0 or text[before - 1] in " \t\r\n(,="
             or (gaps.has_backslash and before >= 2 and text[before - 2:before] in ("\\n", "\\t", "\\r")
-                and not _phantom_escaped_break_blocked(text, before, quote, escaped=False)))
+                and not _phantom_escaped_break_blocked(
+                    text, before, quote, escaped=False, echo_open_fn=gaps.is_localized_echo_open)))
 
 
 def _comment_closes_literal_clause(gaps, keyword_start, quote_at):
@@ -7120,7 +7152,7 @@ def _comment_closes_literal_clause(gaps, keyword_start, quote_at):
         return False
     if not (before == 0 or text[before - 1] in " \t\r\n(,="):
         return False
-    if _is_localized_echo_open(text, before):
+    if gaps.is_localized_echo_open(before):
         return False
     return _COMMENT_RULE_VERBS.search(text, max(0, quote_at - 512), quote_at) is None
 

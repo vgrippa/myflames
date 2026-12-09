@@ -151,7 +151,7 @@ class TestGate4LowRegressions(TempHome):
              "CALL mysql.rds_set_external_master('src.example.test', 3306, 'repl', N'P2Sec-A', 'bin.1', 4, 0)",
              "P2Sec-A"),
             ("rds_source _utf8mb4 introducer",
-             "CALL mysql.rds_set_external_master_source(N'src.example.test', 3306, _utf8mb4'repl', _utf8mb4 'P2Sec-B', 'bin.1', 4, 0)",
+             "CALL mysql.rds_set_external_source(N'src.example.test', 3306, _utf8mb4'repl', _utf8mb4 'P2Sec-B', 'bin.1', 4, 0)",
              "P2Sec-B"),
             ("rds_auto_position _binary introducer",
              "CALL mysql.rds_set_external_master_with_auto_position('src.example.test', 3306, 'repl', _binary 'P2Sec-C', 1)",
@@ -275,11 +275,17 @@ class TestGate4LowRegressions(TempHome):
         for label, make in shapes:
             with self.subTest(shape=label):
                 n = 1000
-                while cpu_best(make(n)) < 0.05 and n < 200000:
-                    n *= 2
+                # Keep the measurement that ended the loop: measuring the same
+                # size again can come out under the floor on a busy runner.
                 t_small = cpu_best(make(n))
+                while t_small < 0.05 and n < 400000:
+                    n *= 2
+                    t_small = cpu_best(make(n))
                 t_large = cpu_best(make(n * 4))
-                self.assertGreaterEqual(t_small, 0.05)
+                if t_small < 0.05:
+                    # Too fast to give a stable ratio: bound the absolute time.
+                    self.assertLess(t_large, 0.5, "%s: 4n=%d took %.4fs" % (label, n * 4, t_large))
+                    continue
                 self.assertLess(
                     t_large, 8.0 * t_small,
                     "%s non-linear: n=%d %.4fs, 4n=%d %.4fs (%.2fx)"
