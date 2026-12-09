@@ -34,6 +34,10 @@ def _load(name):
 notes = _load("release_notes")
 sync = _load("check_release_sync")
 assets = _load("check_release_assets")
+source_archive = _load("release_source_archive")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _workflow_scan as workflow_scan  # noqa: E402
 
 CHANGELOG = textwrap.dedent("""\
     # Changelog
@@ -1342,26 +1346,16 @@ class ReleaseSourceArchiveWorkflowTest(unittest.TestCase):
         self.text = self.WORKFLOW.read_text(encoding="utf-8")
         self.header, self.jobs = self.text.split("\njobs:\n", 1)
 
-    def run_blocks(self):
-        blocks, current, indent = [], None, 0
-        for line in self.text.splitlines():
-            stripped = line.lstrip()
-            depth = len(line) - len(stripped)
-            if current is not None:
-                if stripped and depth <= indent:
-                    blocks.append("\n".join(current))
-                    current = None
-                else:
-                    current.append(line)
-                    continue
-            if stripped.startswith("run:"):
-                if stripped.rstrip().endswith(("|", ">")):
-                    current, indent = [], depth
-                else:
-                    blocks.append(stripped[len("run:"):])
-        if current is not None:
-            blocks.append("\n".join(current))
-        return blocks
+    def run_blocks(self, text=None):
+        return workflow_scan.run_blocks(self.text if text is None else text)
+
+    def assert_single_attach_job(self, text):
+        self.assertEqual(workflow_scan.job_names(text), ["attach"])
+        self.assertEqual(workflow_scan.run_key_count(text), 1)
+
+    def assert_no_expressions_in_shell(self, text):
+        for block in self.run_blocks(text):
+            self.assertNotIn("${{", block)
 
     def test_only_a_manual_dispatch_with_a_required_release_input_starts_it(self):
         self.assertTrue(self.text.startswith("name: Release source archive\n"))
@@ -1383,7 +1377,7 @@ class ReleaseSourceArchiveWorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.count("permissions:"), 2)
         self.assertIn("\n    permissions:\n      contents: write\n    steps:\n", self.jobs)
         self.assertEqual(self.text.count("write"), 1)
-        self.assertIn("\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n", self.jobs)
+        self.assertIn("\n    runs-on: ubuntu-24.04\n", self.jobs)
         self.assertIn("concurrency:\n  group: release-source-archive\n", self.header)
 
     def test_actions_are_pinned_by_sha_like_the_store_workflow(self):
@@ -1397,7 +1391,36 @@ class ReleaseSourceArchiveWorkflowTest(unittest.TestCase):
             self.assertEqual(sha, pins[action], action)
         self.assertEqual(self.text.count("uses: actions/checkout@"), self.text.count("persist-credentials: false"))
 
+    def test_one_job_with_one_run_step(self):
+        self.assert_single_attach_job(self.text)
+
+    def test_the_scanner_sees_dash_run_steps_and_extra_jobs(self):
+        # Abuse cases for the checks above, on modified copies of the workflow.
+        step = "      - run: echo ${{ inputs.release }}\n"
+        dashed = self.text.replace("      - uses: actions/upload-artifact@", step + "      - uses: actions/upload-artifact@")
+        self.assertIn("echo ${{ inputs.release }}", self.run_blocks(dashed))
+        with self.assertRaises(AssertionError):
+            self.assert_no_expressions_in_shell(dashed)
+        with self.assertRaises(AssertionError):
+            self.assert_single_attach_job(dashed)
+        block = self.text.replace("      - uses: actions/upload-artifact@",
+                                  "      - run: |\n          echo ${{ inputs.release }}\n"
+                                  "      - uses: actions/upload-artifact@")
+        self.assertIn("          echo ${{ inputs.release }}", self.run_blocks(block))
+        second = self.text + "\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"
+        self.assertEqual(workflow_scan.job_names(second), ["attach", "other"])
+        with self.assertRaises(AssertionError):
+            self.assert_single_attach_job(second)
+
+    def test_the_job_timeout_holds_the_scripts_own_bounds(self):
+        minutes = re.findall(r"(?m)^    timeout-minutes: (\d+)$", self.jobs)
+        self.assertEqual(minutes, ["60"])
+        budget = (2 * source_archive.TRANSFER_TIMEOUT + source_archive.MAX_API_CALLS * source_archive.API_TIMEOUT
+                  + (source_archive.REREAD_ATTEMPTS - 1) * source_archive.REREAD_DELAY)
+        self.assertLess(budget, int(minutes[0]) * 60)
+
     def test_inputs_reach_the_script_only_through_env(self):
+        self.assert_no_expressions_in_shell(self.text)
         blocks = self.run_blocks()
         self.assertEqual([block.strip() for block in blocks],
                          ['python3 -I scripts/release_source_archive.py --release "$RELEASE" '

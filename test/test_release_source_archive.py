@@ -9,6 +9,7 @@ Run:
 import base64
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -65,18 +67,42 @@ def attached(release_id, archive=DATA, line=LINE):
     return [asset(release_id * 10 + 1, NAME, archive), asset(release_id * 10 + 2, NAME + ".sha256", line)]
 
 
-class FakeGh:
-    """GitHub through `gh`, enough for the script: releases, contents, assets, download, upload."""
+MASTER_SHA = "e" * 40
+OFF_MASTER = "f" * 40
 
-    def __init__(self, releases, locks=None, downloads=None, upload_digest=None, pages=1):
+
+def commit_of(name):
+    """The commit a fixture tag or branch points to: a stable 40-hex value per name."""
+    if rsa.COMMIT_RE.fullmatch(name):
+        return name
+    if name == "master":
+        return MASTER_SHA
+    return hashlib.sha1(name.encode("utf-8")).hexdigest()
+
+
+class FakeGh:
+    """GitHub through `gh`, enough for the script: releases, tags, commits, master
+    ancestry, contents, assets, download and upload."""
+
+    def __init__(self, releases, locks=None, downloads=None, upload_digest=None, pages=1, tags=None,
+                 refs=None, off_master=(), upload_state=None, download_hook=None):
         self.releases = releases
-        self.locks = locks if locks is not None else {}
+        # Locks are given by tag or branch name and served at that name's commit.
+        self.locks = {commit_of(name): body for name, body in (locks or {}).items()}
+        # Published releases have their tag; drafts have none unless a test adds it.
+        self.tags = dict(tags) if tags is not None else {
+            item["tag_name"]: commit_of(item["tag_name"]) for item in releases if not item["draft"]}
+        self.annotated = {}
+        self.refs = dict(refs or {})
+        self.off_master = set(off_master)
         self.contents = {}
         for item in releases:
             for entry in item["assets"]:
                 self.contents[entry["id"]] = LINE if entry["name"].endswith(".sha256") else DATA
         self.downloads = downloads or {}
+        self.download_hook = download_hook
         self.upload_digest = upload_digest or {}
+        self.upload_state = upload_state or {}
         self.pages = pages
         self.calls = []
         self.next_id = 9000
@@ -93,32 +119,71 @@ class FakeGh:
     def fail(self, stderr):
         return subprocess.CompletedProcess(["gh"], 1, "", stderr)
 
-    def __call__(self, args, timeout=None):
-        self.calls.append(list(args))
-        if args[:2] == ["api", "--paginate"]:
-            assert args[2] == "repos/vgrippa/myflames/releases?per_page=100", args
-            size = max(1, -(-len(self.releases) // self.pages))
-            chunks = [self.releases[i:i + size] for i in range(0, len(self.releases), size)] or [[]]
-            return self.ok("\n".join(json.dumps(chunk) for chunk in chunks))
-        if args[0] == "api" and args[1].startswith("repos/vgrippa/myflames/contents/"):
-            path, _, ref = args[1][len("repos/vgrippa/myflames/contents/"):].partition("?ref=")
-            assert path == "apps/desktop/mysql-client.lock.json", path
+    def api(self, endpoint):
+        prefix = "repos/vgrippa/myflames/"
+        assert endpoint.startswith(prefix), endpoint
+        path = endpoint[len(prefix):]
+        if path.startswith("git/ref/tags/"):
+            tag = path[len("git/ref/tags/"):]
+            if tag not in self.tags:
+                return self.fail("gh: Not Found (HTTP 404)")
+            target = self.tags[tag]
+            obj = target if isinstance(target, dict) else {"type": "commit", "sha": target}
+            return self.ok(json.dumps({"ref": "refs/tags/" + tag, "object": obj}))
+        if path.startswith("git/tags/"):
+            return self.ok(json.dumps({"object": self.annotated[path[len("git/tags/"):]]}))
+        if path == "git/ref/heads/master":
+            return self.ok(json.dumps({"ref": "refs/heads/master", "object": {"type": "commit", "sha": MASTER_SHA}}))
+        if path.startswith("commits/"):
+            ref = path[len("commits/"):]
+            if ref in self.refs:
+                return self.ok(json.dumps({"sha": self.refs[ref]}))
+            if rsa.COMMIT_RE.fullmatch(ref) or ref == "master":
+                return self.ok(json.dumps({"sha": commit_of(ref)}))
+            return self.fail("gh: No commit found for SHA: %s (HTTP 422)" % ref)
+        if path.startswith("compare/"):
+            commit, master = path[len("compare/"):].split("...")
+            assert master == MASTER_SHA, master
+            if commit in self.off_master:
+                return self.ok(json.dumps({"status": "diverged", "merge_base_commit": {"sha": OFF_MASTER}}))
+            return self.ok(json.dumps({"status": "identical" if commit == MASTER_SHA else "ahead",
+                                       "merge_base_commit": {"sha": commit}}))
+        if path.startswith("contents/"):
+            name, _, ref = path[len("contents/"):].partition("?ref=")
+            assert name == "apps/desktop/mysql-client.lock.json", name
             if ref not in self.locks:
                 return self.fail("gh: Not Found (HTTP 404)")
             raw = json.dumps(self.locks[ref]).encode("utf-8")
             return self.ok(json.dumps({"type": "file", "encoding": "base64",
                                        "content": base64.b64encode(raw).decode("ascii")}))
+        if path.startswith("releases/"):
+            return self.ok(json.dumps(self.by_id(int(path.rsplit("/", 1)[1]))))
+        raise AssertionError("unexpected gh api call %r" % endpoint)
+
+    def __call__(self, args, timeout=None):
+        self.calls.append(list(args))
+        assert timeout is not None and timeout <= rsa.TRANSFER_TIMEOUT, timeout
+        if args[:2] == ["api", "--paginate"]:
+            assert args[2] == "repos/vgrippa/myflames/releases?per_page=100", args
+            if getattr(self, "list_error", None):
+                return self.fail(self.list_error)
+            size = max(1, -(-len(self.releases) // self.pages))
+            chunks = [self.releases[i:i + size] for i in range(0, len(self.releases), size)] or [[]]
+            return self.ok("\n".join(json.dumps(chunk) for chunk in chunks))
         if args[:3] == ["api", "-H", "Accept: application/octet-stream"]:
             asset_id = int(args[3].rsplit("/", 1)[1])
             return self.ok(self.contents[asset_id].decode("utf-8"))
-        if args[0] == "api" and args[1].startswith("repos/vgrippa/myflames/releases/"):
-            return self.ok(json.dumps(self.by_id(int(args[1].rsplit("/", 1)[1]))))
+        if args[0] == "api" and len(args) == 2:
+            return self.api(args[1])
         if args[:2] == ["release", "download"]:
             tag, folder = args[2], args[args.index("--dir") + 1]
             assert args[3:5] == ["-R", "vgrippa/myflames"], args
             name = args[args.index("--pattern") + 1]
-            with open(os.path.join(folder, name), "wb") as handle:
-                handle.write(self.downloads.get(tag, DATA))
+            if self.download_hook is not None:
+                self.download_hook(tag, folder, name)
+            else:
+                with open(os.path.join(folder, name), "wb") as handle:
+                    handle.write(self.downloads.get(tag, DATA))
             return self.ok()
         if args[:2] == ["release", "upload"]:
             assert args[3:5] == ["-R", "vgrippa/myflames"], args
@@ -130,10 +195,14 @@ class FakeGh:
                 name = os.path.basename(path)
                 assert name not in [entry["name"] for entry in target["assets"]], name
                 self.next_id += 1
-                target["assets"].append(asset(self.next_id, name, data, digest=self.upload_digest.get(name, True)))
+                target["assets"].append(asset(self.next_id, name, data, state=self.upload_state.get(name, "uploaded"),
+                                              digest=self.upload_digest.get(name, True)))
                 self.contents[self.next_id] = data
             return self.ok()
         raise AssertionError("unexpected gh call %r" % (args,))
+
+    def api_calls(self):
+        return [call for call in self.calls if call[0] == "api"]
 
     def uploads(self):
         return [call for call in self.calls if call[:2] == ["release", "upload"]]
@@ -141,9 +210,13 @@ class FakeGh:
     def downloads_made(self):
         return [call for call in self.calls if call[:2] == ["release", "download"]]
 
+    def lock_reads(self):
+        return [call[1] for call in self.calls if call[0] == "api" and "/contents/" in call[-1]]
+
 
 class FakeResponse:
-    def __init__(self, data, status=200, url=URL, length=True):
+    def __init__(self, data, status=200, url=URL, length=True, read_error=None):
+        self.read_error = read_error
         self.body = io.BytesIO(data)
         self.status = status
         self.url = url
@@ -152,6 +225,8 @@ class FakeResponse:
         self.closed = False
 
     def read(self, size=-1):
+        if self.read_error is not None and self.body.tell() > 0:
+            raise self.read_error
         return self.body.read(size)
 
     def geturl(self):
@@ -162,13 +237,16 @@ class FakeResponse:
 
 
 class FakeCdn:
-    def __init__(self, data=DATA, **response):
+    def __init__(self, data=DATA, open_error=None, **response):
         self.data = data
+        self.open_error = open_error
         self.response = response
         self.calls = []
 
     def __call__(self, url, timeout):
         self.calls.append(url)
+        if self.open_error is not None:
+            raise self.open_error
         self.last = FakeResponse(self.data, **self.response)
         return self.last
 
@@ -194,11 +272,11 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
                 record = json.load(handle)
         return code, printed.getvalue(), errors.getvalue(), record
 
-    def published(self, assets=(), **locks):
+    def published(self, assets=(), upload_state=None, download_hook=None, **locks):
         """v3.7.1 published (no files yet) beside an older v3.7.0 that carries them."""
         gh = FakeGh([release(2, "v3.7.1", assets, published="2026-12-09T00:00:00Z"),
                      release(1, "v3.7.0", attached(1), published="2026-12-01T00:00:00Z")],
-                    locks=dict({"v3.7.1": lock()}, **locks))
+                    locks=dict({"v3.7.1": lock()}, **locks), upload_state=upload_state, download_hook=download_hook)
         return gh
 
     # 3. already attached
@@ -323,22 +401,98 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
             with self.subTest(target), self.assertRaises(rsa.Refused):
                 handler.redirect_request(request, None, 302, "Found", {}, target)
 
-    # 2. the lock at the release's commit
+    # 2. the lock at the release's commit, which must be on master
 
-    def test_a_draft_reads_the_lock_at_its_target_commitish(self):
+    LOCK_AT = "repos/vgrippa/myflames/contents/apps/desktop/mysql-client.lock.json?ref="
+
+    def test_a_published_release_reads_the_lock_at_its_tag_commit(self):
+        gh = self.published(attached(2))
+        code, printed, errors, record = self.run_script(gh)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(gh.lock_reads(), [self.LOCK_AT + commit_of("v3.7.1")])
+        self.assertEqual(record["lock"], {"path": "apps/desktop/mysql-client.lock.json", "ref": "v3.7.1",
+                                          "commit": commit_of("v3.7.1")})
+        self.assertIn(["api", "repos/vgrippa/myflames/compare/%s...%s" % (commit_of("v3.7.1"), MASTER_SHA)],
+                      gh.calls)
+
+    def test_an_annotated_tag_is_peeled_to_its_commit(self):
+        gh = self.published(attached(2))
+        gh.tags["v3.7.1"] = {"type": "tag", "sha": "a" * 40}
+        gh.annotated["a" * 40] = {"type": "commit", "sha": commit_of("v3.7.1")}
+        code, printed, errors, record = self.run_script(gh)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(record["lock"]["commit"], commit_of("v3.7.1"))
+
+    def test_a_draft_without_its_tag_reads_the_lock_at_its_target_commitish(self):
         gh = FakeGh([release(1, "v3.7.1", attached(1), draft=True, target=DRAFT_COMMIT)],
                     locks={DRAFT_COMMIT: lock(), "v3.7.1": lock(sha256="0" * 64)})
         code, printed, errors, record = self.run_script(gh)
         self.assertEqual(code, 0, errors)
-        lock_calls = [call[1] for call in gh.calls if "/contents/" in call[-1]]
-        self.assertEqual(lock_calls, ["repos/vgrippa/myflames/contents/apps/desktop/mysql-client.lock.json?ref="
-                                      + DRAFT_COMMIT])
+        self.assertEqual(gh.lock_reads(), [self.LOCK_AT + DRAFT_COMMIT])
         self.assertEqual(record["lock"]["ref"], DRAFT_COMMIT)
+        self.assertEqual(record["lock"]["commit"], DRAFT_COMMIT)
         self.assertTrue(record["draft"])
-        # A published release reads it at its tag.
+
+    def test_a_draft_whose_tag_exists_reads_the_lock_at_the_tag_commit(self):
+        gh = FakeGh([release(1, "v3.7.1", attached(1), draft=True, target="master")],
+                    locks={"v3.7.1": lock(), "master": lock(sha256="0" * 64)}, tags={"v3.7.1": commit_of("v3.7.1")})
+        code, printed, errors, record = self.run_script(gh)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(gh.lock_reads(), [self.LOCK_AT + commit_of("v3.7.1")])
+        self.assertEqual(record["lock"]["ref"], "v3.7.1")
+        self.assertFalse(any(call[1].startswith("repos/vgrippa/myflames/commits/") for call in gh.api_calls()))
+
+    def test_a_draft_targeting_master_resolves_to_masters_commit(self):
+        gh = FakeGh([release(1, "v3.7.1", attached(1), draft=True, target="master")], locks={"master": lock()})
+        code, printed, errors, record = self.run_script(gh)
+        self.assertEqual(code, 0, errors)
+        self.assertIn(["api", "repos/vgrippa/myflames/commits/master"], gh.calls)
+        self.assertEqual(record["lock"], {"path": "apps/desktop/mysql-client.lock.json", "ref": "master",
+                                          "commit": MASTER_SHA})
+        self.assertEqual(gh.lock_reads(), [self.LOCK_AT + MASTER_SHA])
+
+    def test_a_short_sha_or_pull_ref_is_resolved_and_must_be_on_master(self):
+        pull_commit = "b" * 40
+        cases = {"abc1234": (DRAFT_COMMIT, 0), "refs/pull/12/head": (pull_commit, 1)}
+        for target, (commit, expected) in cases.items():
+            with self.subTest(target):
+                gh = FakeGh([release(1, "v3.7.1", attached(1), draft=True, target=target)],
+                            locks={DRAFT_COMMIT: lock(), pull_commit: lock()}, refs={target: commit},
+                            off_master=[pull_commit])
+                code, printed, errors, record = self.run_script(gh)
+                self.assertEqual(code, expected, errors)
+                self.assertIn(["api", "repos/vgrippa/myflames/commits/" + target], gh.calls)
+                self.assertEqual(record["lock"]["commit"], commit)
+                if expected:
+                    self.assertIn("is not on master", errors)
+                    self.assertEqual(gh.lock_reads(), [])
+        # A target that resolves to nothing is refused.
+        gh = FakeGh([release(1, "v3.7.1", draft=True, target="no-such-branch")])
+        code, printed, errors, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("No commit found", errors)
+        self.assertEqual(gh.lock_reads(), [])
+
+    def test_a_release_whose_commit_is_not_on_master_is_refused(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                target = DRAFT_COMMIT
+                gh = FakeGh([release(1, "v3.7.1", draft=draft, target=target)],
+                            locks={"v3.7.1": lock(), DRAFT_COMMIT: lock()},
+                            off_master=[commit_of("v3.7.1"), DRAFT_COMMIT])
+                code, printed, errors, record = self.run_script(gh)
+                self.assertEqual(code, 1)
+                self.assertIn("is not on master", errors)
+                self.assertEqual(gh.lock_reads(), [])
+                self.assertEqual(gh.uploads(), [])
+                self.assertEqual(gh.downloads_made(), [])
+
+    def test_a_published_release_without_its_tag_is_refused(self):
         gh = self.published(attached(2))
-        self.run_script(gh)
-        self.assertIn("ref=v3.7.1", [call for call in gh.calls if "/contents/" in call[-1]][0][1])
+        del gh.tags["v3.7.1"]
+        code, printed, errors, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("has no tag v3.7.1", errors)
 
     def test_a_draft_target_that_is_not_a_ref_is_refused(self):
         for target in ("../../etc", "", None, "-x"):
@@ -347,6 +501,7 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
                 code, printed, errors, record = self.run_script(gh)
                 self.assertEqual(code, 1)
                 self.assertIn("target_commitish", errors)
+                self.assertFalse(any("/commits/" in call[-1] for call in gh.api_calls()))
 
     def test_lock_without_sha256_is_refused(self):
         gh = self.published(**{"v3.7.1": lock(sha256=None, size=None)})
@@ -364,6 +519,9 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
             "port": lock(archive=URL.replace("cdn.mysql.com", "cdn.mysql.com:8443")),
             "query": lock(archive=URL + "?x=1"),
             "other version": lock(archive=URL.replace("8.4.13", "8.4.14")),
+            "newline": lock(archive=URL.replace("/mysql-8.4", "\n/mysql-8.4")),
+            "tab": lock(archive=URL.replace("Downloads", "Down\tloads")),
+            "carriage return": lock(archive=URL + "\r"),
             "digest case": lock(sha256=PIN.upper()),
             "size": lock(size=0),
             "size bool": lock(size=True),
@@ -372,10 +530,19 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
         for label, body in cases.items():
             with self.subTest(label):
                 gh = self.published(**{"v3.7.1": body})
-                code, printed, errors, record = self.run_script(gh)
+                cdn = FakeCdn()
+                code, printed, errors, record = self.run_script(gh, cdn=cdn)
                 self.assertEqual(code, 1, printed)
-                self.assertIn("mysql-client.lock.json at v3.7.1", errors)
+                self.assertIn("mysql-client.lock.json at %s (v3.7.1, on master)" % commit_of("v3.7.1"), errors)
                 self.assertEqual(gh.uploads(), [])
+                self.assertEqual(cdn.calls, [])
+
+    def test_a_url_with_control_characters_is_refused_at_the_pin(self):
+        # urlsplit drops tab, CR and LF, so only the raw-text check refuses these.
+        for url in (URL.replace("/mysql-8.4", "\n/mysql-8.4"), URL.replace("Downloads", "Down\tloads")):
+            with self.subTest(url=url), self.assertRaises(rsa.Refused) as caught:
+                rsa.parse_pin(lock(archive=url), "test lock")
+            self.assertIn("plain https://cdn.mysql.com/ address", str(caught.exception))
 
     # 1. the release
 
@@ -456,7 +623,7 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
         self.assertEqual(record["lock"]["local_file"], os.path.abspath(local))
         # The local lock must name the archive the release's lock names.
         gh = self.published(attached(2), **{"v3.7.1": lock(archive=URL.replace("8.4.13", "8.4.14"))})
-        gh.locks["v3.7.1"]["version"] = "8.4.14"
+        gh.locks[commit_of("v3.7.1")]["version"] = "8.4.14"
         code, printed, errors, record = self.run_script(gh, "--check", "--lock", local)
         self.assertEqual(code, 1)
         self.assertIn("names " + URL.replace("8.4.13", "8.4.14"), errors)
@@ -493,6 +660,159 @@ class ReleaseSourceArchiveTest(unittest.TestCase):
         finally:
             rsa.subprocess.run = original
         self.assertEqual(done.stdout.encode("utf-8"), LINE.replace(b"\n", b"\r\n"))
+
+    # Review fix round (PR #132)
+
+    def test_cdn_transport_errors_are_refusals_without_upload(self):
+        errors_to_raise = [http.client.IncompleteRead(b"part", 10), http.client.BadStatusLine("HTTP/9"),
+                           http.client.LineTooLong("header line"), urllib.error.URLError("down"),
+                           TimeoutError("timed out"), ConnectionResetError("reset")]
+        for error in errors_to_raise:
+            for where in ("open", "read"):
+                with self.subTest(error=type(error).__name__, where=where):
+                    gh = FakeGh([release(1, "v3.7.1")], locks={"v3.7.1": lock()})
+                    cdn = FakeCdn(open_error=error) if where == "open" else FakeCdn(read_error=error)
+                    code, printed, stderr, record = self.run_script(gh, cdn=cdn)
+                    self.assertEqual(code, 1, printed)
+                    self.assertIn("download from cdn.mysql.com failed: " + type(error).__name__, stderr)
+                    self.assertEqual(record["outcome"], "refused")
+                    self.assertEqual(gh.uploads(), [])
+
+    def test_cdn_download_past_the_transfer_timeout_is_refused(self):
+        ticks = iter(range(0, 10 ** 6, rsa.TRANSFER_TIMEOUT + 1))
+        gh = FakeGh([release(1, "v3.7.1")], locks={"v3.7.1": lock()})
+        out_dir = os.path.join(self.tmp, "slow")
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            code = rsa.main(["--release", "v3.7.1", "--out", out_dir], gh=gh, open_url=FakeCdn(),
+                            sleep=lambda seconds: None, out=io.StringIO(), clock=lambda: next(ticks))
+        self.assertEqual(code, 1)
+        self.assertIn("did not finish within %d s" % rsa.TRANSFER_TIMEOUT, stderr.getvalue())
+        self.assertEqual(gh.uploads(), [])
+
+    def test_an_unexpected_error_writes_an_error_record_with_the_type_only(self):
+        def gh(args, timeout=None):
+            raise RuntimeError("secret ghs_abcdef in the text")
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertEqual(record["outcome"], "error")
+        self.assertEqual(record["error_type"], "RuntimeError")
+        self.assertNotIn("ghs_", json.dumps(record))
+        self.assertNotIn("ghs_", stderr)
+        self.assertIn("unexpected RuntimeError", stderr)
+
+    def test_the_longest_path_stays_within_the_api_call_budget(self):
+        # Three annotated-tag hops, an attached .sha256 to read, and four re-reads.
+        gh = self.published([asset(22, NAME + ".sha256", LINE)], upload_state={NAME: "open"})
+        gh.tags["v3.7.1"] = {"type": "tag", "sha": "1" * 40}
+        gh.annotated.update({"1" * 40: {"type": "tag", "sha": "2" * 40}, "2" * 40: {"type": "tag", "sha": "3" * 40},
+                             "3" * 40: {"type": "commit", "sha": commit_of("v3.7.1")}})
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("not fully uploaded", stderr)
+        self.assertEqual(len(gh.api_calls()), rsa.MAX_API_CALLS)
+        self.assertEqual(len(gh.downloads_made() + gh.uploads()), 2)
+        # One more tag level is refused rather than followed.
+        gh = self.published(attached(2))
+        gh.tags["v3.7.1"] = {"type": "tag", "sha": "1" * 40}
+        gh.annotated.update({"1" * 40: {"type": "tag", "sha": "2" * 40}, "2" * 40: {"type": "tag", "sha": "3" * 40},
+                             "3" * 40: {"type": "tag", "sha": "4" * 40}})
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("does not point to a commit", stderr)
+
+    def test_check_with_a_local_lock_refuses_another_pin_at_the_release(self):
+        local = os.path.join(self.tmp, "lock.json")
+        with open(local, "w") as handle:
+            json.dump(lock(), handle)
+        gh = self.published(attached(2), **{"v3.7.1": lock(sha256="0" * 64)})
+        code, printed, stderr, record = self.run_script(gh, "--check", "--lock", local)
+        self.assertEqual(code, 1)
+        self.assertIn("source.sha256 or source.size differ", stderr)
+
+    def test_a_draft_is_never_the_source_of_the_copy(self):
+        gh = FakeGh([release(3, "v3.7.1"),
+                     release(2, "v3.7.2", attached(2), draft=True, target=DRAFT_COMMIT)],
+                    locks={"v3.7.1": lock()})
+        cdn = FakeCdn()
+        code, printed, stderr, record = self.run_script(gh, cdn=cdn)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(gh.downloads_made(), [])
+        self.assertEqual(cdn.calls, [URL])
+
+    def test_an_upload_that_never_reaches_uploaded_is_refused(self):
+        gh = self.published(upload_state={NAME + ".sha256": "open"})
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn(NAME + ".sha256 on v3.7.1 is still missing, not fully uploaded", stderr)
+
+    def test_attached_files_with_the_wrong_size_or_state_are_refused(self):
+        cases = {
+            "archive size": [dict(asset(21, NAME, DATA), size=len(DATA) + 1)],
+            "checksum state": [asset(22, NAME + ".sha256", LINE, state="starter")],
+            "checksum size": [dict(asset(22, NAME + ".sha256", LINE), size=len(LINE) - 1)],
+        }
+        for label, assets in cases.items():
+            with self.subTest(label):
+                gh = self.published(assets)
+                code, printed, stderr, record = self.run_script(gh)
+                self.assertEqual(code, 1, printed)
+                self.assertIn("never replaces or deletes an asset", stderr)
+                self.assertEqual(gh.uploads(), [])
+
+    def test_a_download_folder_with_anything_else_is_refused(self):
+        def hook(tag, folder, name):
+            for file_name, data in ((name, DATA), ("extra.txt", b"x")):
+                with open(os.path.join(folder, file_name), "wb") as handle:
+                    handle.write(data)
+        gh = self.published(download_hook=hook)
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("not just " + NAME, stderr)
+        self.assertEqual(gh.uploads(), [])
+
+    def test_check_on_an_immutable_release_says_the_run_would_refuse(self):
+        gh = self.published()
+        gh.by_tag("v3.7.1")["immutable"] = True
+        code, printed, stderr, record = self.run_script(gh, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("immutable", stderr)
+        self.assertEqual(record["outcome"], "refused")
+
+    # Security gate F3 abuse cases
+
+    def test_a_release_tag_shaped_like_an_option_never_reaches_gh(self):
+        for tag in ("--clobber", "-R=evil/repo"):
+            with self.subTest(tag=tag):
+                gh = self.published()
+                gh.releases.append(release(9, tag, attached(9), published="2026-12-08T00:00:00Z"))
+                code, printed, stderr, record = self.run_script(gh)
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(record["source"], "release v3.7.0")
+                self.assertFalse(any(tag in call for call in gh.calls), gh.calls)
+
+    def test_a_symlink_at_the_downloaded_name_is_refused(self):
+        if not hasattr(os, "symlink") or not getattr(os, "O_NOFOLLOW", 0):
+            self.skipTest("needs symlinks and O_NOFOLLOW")
+        real = os.path.join(self.tmp, "elsewhere.tar.gz")
+        with open(real, "wb") as handle:
+            handle.write(DATA)
+
+        def hook(tag, folder, name):
+            os.symlink(real, os.path.join(folder, name))
+        gh = self.published(download_hook=hook)
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("cannot open", stderr)
+        self.assertEqual(gh.uploads(), [])
+
+    def test_gh_error_text_cannot_start_a_workflow_command(self):
+        gh = self.published()
+        gh.list_error = "boom\n::add-mask::x\r::error::y"
+        code, printed, stderr, record = self.run_script(gh)
+        self.assertEqual(code, 1)
+        self.assertIn("boom ::add-mask::x ::error::y", stderr)
+        for line in stderr.splitlines() + printed.splitlines():
+            self.assertFalse(line.lstrip().startswith("::"), line)
 
     def test_paginated_answers_are_joined(self):
         self.assertEqual(rsa.json_values('[1]\n[2, 3]  []'), [[1], [2, 3], []])

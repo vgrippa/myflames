@@ -11,8 +11,9 @@ unmodified source archive apps/desktop/mysql-client.lock.json names
     python3 scripts/release_source_archive.py --release vX.Y.Z --out <new folder> --check [--lock FILE]
 
 1. Finds exactly one release with that tag (drafts included).
-2. Reads the lock at the release's commit (a published release's tag, a
-   draft's target_commitish): source.archive on cdn.mysql.com must name
+2. Resolves the release's commit (the tag's commit; for a draft whose tag
+   does not exist yet, its target_commitish) to a full SHA that must be on
+   master, and reads the lock there: source.archive on cdn.mysql.com must name
    mysql-<version>.tar.gz, and source.sha256 and source.size must pin it.
 3. When both files are already attached and match the pin, reports "already
    attached". An attached file that does not match is refused: this script
@@ -35,6 +36,8 @@ import argparse
 import base64
 import collections
 import hashlib
+import http.client
+import importlib.util
 import json
 import os
 import re
@@ -59,16 +62,40 @@ VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+# The raw lock text, before urlsplit (which drops tab, CR and LF).
+ARCHIVE_URL_RE = re.compile(r"https://cdn\.mysql\.com/[A-Za-z0-9._/-]+")
 
-API_TIMEOUT = 120
-TRANSFER_TIMEOUT = 1500
+# Time budget. Every bound below ends inside the workflow's timeout-minutes
+# (60), so a stuck call is stopped by this script, which then writes its
+# record, and not by the runner: at most two transfers (download, upload) of
+# TRANSFER_TIMEOUT each, at most MAX_API_CALLS gh api calls of API_TIMEOUT
+# each, and the re-read pauses: 2 * 1200 + 13 * 60 + 3 * 5 = 3195 s, under
+# 3600 s. A 480 MB transfer at 1 MB/s takes 8 minutes.
+API_TIMEOUT = 60
+TRANSFER_TIMEOUT = 1200
 CDN_TIMEOUT = 60
-CHUNK = 1 << 20
-LOCK_MAX_BYTES = 1 << 20
+TAG_HOPS = 3
 REREAD_ATTEMPTS = 4
 REREAD_DELAY = 5
+# releases list, tag ref, TAG_HOPS annotated tags (or the commits lookup of a
+# draft without a tag), master ref, compare, lock, .sha256 content, re-reads.
+MAX_API_CALLS = 1 + 1 + TAG_HOPS + 1 + 1 + 1 + 1 + REREAD_ATTEMPTS
+CHUNK = 1 << 20
+LOCK_MAX_BYTES = 1 << 20
 
 Pin = collections.namedtuple("Pin", "name url version sha256 size")
+
+
+def _load_fetch_store_package():
+    """scripts/fetch_store_package.py, for its check_on_master rule (no sys.path change)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fetch_store_package.py")
+    spec = importlib.util.spec_from_file_location("fetch_store_package", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+fetch_store_package = _load_fetch_store_package()
 
 
 class Refused(Exception):
@@ -117,6 +144,31 @@ def run_gh(gh, args, what, timeout=API_TIMEOUT):
     return proc.stdout or ""
 
 
+def gh_not_found(proc):
+    """True when a failed `gh api` call was an HTTP 404."""
+    return "HTTP 404" in (proc.stderr or "") or "Not Found (HTTP 404)" in (proc.stdout or "")
+
+
+def api_json(gh, endpoint, allow_not_found=False):
+    """The parsed answer of `gh api <endpoint>`; None for a 404 when *allow_not_found*."""
+    what = "gh api " + endpoint
+    try:
+        proc = gh(["api", endpoint], timeout=API_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Refused("%s did not finish within %d s" % (what, API_TIMEOUT)) from None
+    except OSError as err:
+        raise Refused("cannot run gh: %s" % (err.strerror or err)) from None
+    if proc.returncode != 0:
+        if allow_not_found and gh_not_found(proc):
+            return None
+        reason = one_line(proc.stderr or proc.stdout)[:300]
+        raise Refused("%s failed: %s" % (what, reason or "exit %d" % proc.returncode))
+    try:
+        return json.loads(proc.stdout or "")
+    except ValueError as err:
+        raise Refused("%s returned invalid JSON: %s" % (what, err)) from None
+
+
 def json_values(text):
     """Every JSON value in *text*: `gh api --paginate` prints one per page."""
     decoder, values, index = json.JSONDecoder(), [], 0
@@ -146,11 +198,7 @@ def list_releases(gh):
 
 def get_release(gh, release_id):
     endpoint = "repos/%s/releases/%d" % (REPOSITORY, release_id)
-    text = run_gh(gh, ["api", endpoint], "gh api " + endpoint)
-    try:
-        release = json.loads(text)
-    except ValueError as err:
-        raise Refused("gh api %s returned invalid JSON: %s" % (endpoint, err)) from None
+    release = api_json(gh, endpoint)
     if not isinstance(release, dict):
         raise Refused("gh api %s did not return a release" % endpoint)
     return release
@@ -162,8 +210,64 @@ def read_asset_text(gh, asset_id):
     return run_gh(gh, ["api", "-H", "Accept: application/octet-stream", endpoint], "gh api " + endpoint)
 
 
+def tag_commit(gh, tag):
+    """The commit an existing tag points to (annotated tags peeled), or None when the tag does not exist."""
+    ref = api_json(gh, "repos/%s/git/ref/tags/%s" % (REPOSITORY, tag), allow_not_found=True)
+    if ref is None:
+        return None
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    if not isinstance(ref, dict) or ref.get("ref") != "refs/tags/" + tag or not isinstance(obj, dict):
+        raise Refused("cannot read the tag %s" % tag)
+    for _ in range(TAG_HOPS):
+        if obj.get("type") != "tag":
+            break
+        sha = obj.get("sha")
+        if not isinstance(sha, str) or not COMMIT_RE.fullmatch(sha):
+            raise Refused("the annotated tag %s has an invalid object SHA" % tag)
+        data = api_json(gh, "repos/%s/git/tags/%s" % (REPOSITORY, sha))
+        obj = data.get("object") if isinstance(data, dict) else None
+        if not isinstance(obj, dict):
+            raise Refused("the annotated tag %s names no object" % tag)
+    sha = obj.get("sha")
+    if obj.get("type") != "commit" or not isinstance(sha, str) or not COMMIT_RE.fullmatch(sha):
+        raise Refused("the tag %s does not point to a commit (type %r)" % (tag, obj.get("type")))
+    return sha
+
+
+def release_commit(gh, release):
+    """(ref, commit): the full SHA whose lock this release ships.
+
+    A published release ships its tag's commit. A draft ships its tag's commit
+    when the tag already exists, otherwise its target_commitish resolved
+    through the commits API (a branch, a short SHA or another ref)."""
+    tag = release["tag_name"]
+    commit = tag_commit(gh, tag)
+    ref = tag
+    if commit is None:
+        if not release["draft"]:
+            raise Refused("the published release %s has no tag %s in %s" % (tag, tag, REPOSITORY))
+        ref = release.get("target_commitish")
+        if (not isinstance(ref, str) or not (COMMIT_RE.fullmatch(ref) or BRANCH_RE.fullmatch(ref))
+                or ".." in ref):
+            raise Refused("draft %s has no usable target_commitish (%r)" % (tag, ref))
+        data = api_json(gh, "repos/%s/commits/%s" % (REPOSITORY, urllib.parse.quote(ref, safe="/")))
+        commit = data.get("sha") if isinstance(data, dict) else None
+        if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
+            raise Refused("draft %s: target_commitish %r does not resolve to a commit" % (tag, ref))
+    return ref, commit
+
+
+def require_on_master(gh, tag, commit):
+    """Refuse unless *commit* is refs/heads/master or an ancestor of it
+    (scripts/fetch_store_package.py check_on_master, the Store workflow's rule)."""
+    try:
+        fetch_store_package.check_on_master(lambda endpoint: api_json(gh, endpoint), commit)
+    except fetch_store_package.Refused as err:
+        raise Refused("release %s: %s" % (tag, one_line(err))) from None
+
+
 def read_lock_at(gh, ref):
-    """apps/desktop/mysql-client.lock.json at *ref*, parsed."""
+    """apps/desktop/mysql-client.lock.json at *ref* (a full commit SHA), parsed."""
     endpoint = "repos/%s/contents/%s?ref=%s" % (REPOSITORY, LOCK_PATH, urllib.parse.quote(ref, safe=""))
     text = run_gh(gh, ["api", endpoint], "gh api " + endpoint)
     try:
@@ -203,6 +307,9 @@ def parse_pin(lock, where, require_digest=True):
     url = source.get("archive") if isinstance(source, dict) else None
     if not isinstance(url, str):
         raise Refused("%s: source.archive must name the unmodified source archive" % where)
+    if not ARCHIVE_URL_RE.fullmatch(url):
+        raise Refused("%s: source.archive must be a plain https://%s/ address (letters, digits, '.', '_', '/', "
+                      "'-')" % (where, CDN_HOST))
     parts = urllib.parse.urlsplit(url)
     name = parts.path.rsplit("/", 1)[-1]
     expected = "mysql-%s.tar.gz" % version
@@ -253,16 +360,6 @@ def find_release(releases, tag):
     if not isinstance(release.get("draft"), bool):
         raise Refused("release %s does not say whether it is a draft" % tag)
     return release
-
-
-def lock_ref(release):
-    """Where the release's lock is read: the tag, or a draft's target_commitish."""
-    if not release["draft"]:
-        return release["tag_name"]
-    ref = release.get("target_commitish")
-    if not isinstance(ref, str) or not (COMMIT_RE.fullmatch(ref) or BRANCH_RE.fullmatch(ref)) or ".." in ref:
-        raise Refused("draft %s has no usable target_commitish (%r)" % (release["tag_name"], ref))
-    return ref
 
 
 def check_attached(gh, release, pin):
@@ -386,18 +483,21 @@ def default_open_url(url, timeout):
     return opener.open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=timeout)
 
 
-def download_from_cdn(open_url, pin, folder):
+def download_from_cdn(open_url, pin, folder, clock=time.monotonic):
+    """The pinned archive from cdn.mysql.com, within TRANSFER_TIMEOUT, checked against the pin."""
     parts = urllib.parse.urlsplit(pin.url)
     if parts.scheme != "https" or parts.netloc != CDN_HOST:
         raise Refused("the pinned archive is not on https://%s" % CDN_HOST)
     os.mkdir(folder)
     path = os.path.join(folder, pin.name)
+    deadline = clock() + TRANSFER_TIMEOUT
     try:
         response = open_url(pin.url, CDN_TIMEOUT)
     except Refused:
         raise
-    except (urllib.error.URLError, OSError, ValueError) as err:
-        raise Refused("download from %s failed: %s" % (CDN_HOST, one_line(err))) from None
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as err:
+        # IncompleteRead, BadStatusLine, LineTooLong: the connection broke mid-answer.
+        raise Refused("download from %s failed: %s: %s" % (CDN_HOST, type(err).__name__, one_line(err))) from None
     try:
         status = getattr(response, "status", None)
         if status != 200:
@@ -417,8 +517,11 @@ def download_from_cdn(open_url, pin, folder):
                     break
                 total += len(block)
                 out.write(block)
-    except (urllib.error.URLError, OSError) as err:
-        raise Refused("download from %s failed: %s" % (CDN_HOST, one_line(err))) from None
+                if clock() > deadline:
+                    raise Refused("download from %s did not finish within %d s; nothing was uploaded"
+                                  % (CDN_HOST, TRANSFER_TIMEOUT))
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+        raise Refused("download from %s failed: %s: %s" % (CDN_HOST, type(err).__name__, one_line(err))) from None
     finally:
         response.close()
     verify_file(path, pin)
@@ -456,27 +559,29 @@ def upload_and_confirm(gh, release, files, sleep):
 
 # --- main -------------------------------------------------------------------
 
-def run(args, gh, open_url, sleep, record, say):
+def run(args, gh, open_url, sleep, record, say, clock=time.monotonic):
     releases = list_releases(gh)
     release = find_release(releases, args.release)
     record["release_id"] = release["id"]
     record["draft"] = release["draft"]
-    ref = lock_ref(release)
-    record["lock"] = {"path": LOCK_PATH, "ref": ref}
     say("release: %s (%s, id %d)" % (args.release, "draft" if release["draft"] else "published", release["id"]))
+    ref, commit = release_commit(gh, release)
+    record["lock"] = {"path": LOCK_PATH, "ref": ref, "commit": commit}
+    require_on_master(gh, args.release, commit)
+    where = "%s at %s (%s, on master)" % (LOCK_PATH, commit, ref)
     if args.lock:
         pin = parse_pin(read_local_lock(args.lock), "the local lock %s" % args.lock)
-        at_release = parse_pin(read_lock_at(gh, ref), "%s at %s" % (LOCK_PATH, ref), require_digest=False)
+        at_release = parse_pin(read_lock_at(gh, commit), where, require_digest=False)
         if (at_release.version, at_release.url) != (pin.version, pin.url):
-            raise Refused("the local lock pins %s but %s at %s names %s" % (pin.url, LOCK_PATH, ref, at_release.url))
+            raise Refused("the local lock pins %s but %s names %s" % (pin.url, where, at_release.url))
         if at_release.sha256 is not None and (at_release.sha256, at_release.size) != (pin.sha256, pin.size):
-            raise Refused("the local lock's source.sha256 or source.size differ from %s at %s" % (LOCK_PATH, ref))
+            raise Refused("the local lock's source.sha256 or source.size differ from %s" % where)
         record["lock"]["local_file"] = os.path.abspath(args.lock)
-        say("lock: %s (local file; %s at %s names the same archive%s)"
-            % (args.lock, LOCK_PATH, ref, "" if at_release.sha256 is None else " with the same pin"))
+        say("lock: %s (local file; %s names the same archive%s)"
+            % (args.lock, where, "" if at_release.sha256 is None else " with the same pin"))
     else:
-        pin = parse_pin(read_lock_at(gh, ref), "%s at %s" % (LOCK_PATH, ref))
-        say("lock: %s at %s" % (LOCK_PATH, ref))
+        pin = parse_pin(read_lock_at(gh, commit), where)
+        say("lock: %s" % where)
     record["archive"] = {"name": pin.name, "url": pin.url, "size": pin.size, "sha256": pin.sha256}
     say("pin: %s, %d bytes, sha256 %s" % (pin.name, pin.size, pin.sha256))
 
@@ -488,6 +593,9 @@ def run(args, gh, open_url, sleep, record, say):
         say("outcome: already attached")
         return 0
     say("missing: %s" % ", ".join(missing))
+    if release.get("immutable") is True:
+        raise Refused("release %s is immutable, so GitHub accepts no new assets on it; the missing files cannot be "
+                      "attached" % args.release)
     copy_from = find_copy(releases, release, pin) if pin.name in missing else None
     if args.check:
         plan = ("the attached archive" if pin.name not in missing else
@@ -496,8 +604,6 @@ def run(args, gh, open_url, sleep, record, say):
         record["outcome"] = "missing"
         say("outcome: not attached yet; the workflow would take the archive from %s" % plan)
         return 1
-    if release.get("immutable") is True:
-        raise Refused("release %s is immutable, so GitHub accepts no new assets on it" % args.release)
 
     files = collections.OrderedDict()
     if pin.name in missing:
@@ -506,7 +612,7 @@ def run(args, gh, open_url, sleep, record, say):
             path = download_from_release(gh, copy_from, pin, os.path.join(args.out, "from-release"))
         else:
             record["source"] = CDN_HOST
-            path = download_from_cdn(open_url, pin, os.path.join(args.out, "from-cdn"))
+            path = download_from_cdn(open_url, pin, os.path.join(args.out, "from-cdn"), clock)
         say("source: %s; %d bytes, sha256 %s match the pin" % (record["source"], pin.size, pin.sha256))
         files[pin.name] = (path, pin.sha256)
         folder = os.path.dirname(path)
@@ -543,7 +649,7 @@ def build_parser():
     return parser
 
 
-def main(argv=None, gh=None, open_url=None, sleep=None, out=None):
+def main(argv=None, gh=None, open_url=None, sleep=None, out=None, clock=None):
     out = sys.stdout if out is None else out
     try:
         args = build_parser().parse_args(argv)
@@ -577,7 +683,7 @@ def main(argv=None, gh=None, open_url=None, sleep=None, out=None):
     status = 1
     try:
         status = run(args, default_gh_runner if gh is None else gh, default_open_url if open_url is None else open_url,
-                     time.sleep if sleep is None else sleep, record, say)
+                     time.sleep if sleep is None else sleep, record, say, time.monotonic if clock is None else clock)
     except Refused as err:
         record["outcome"] = "refused"
         record["reason"] = one_line(err)
@@ -589,6 +695,11 @@ def main(argv=None, gh=None, open_url=None, sleep=None, out=None):
         record["outcome"] = "refused"
         record["reason"] = one_line(err)
         print("refused: %s" % one_line(err), file=sys.stderr)
+    except Exception as err:  # noqa: BLE001 - last resort: the type only, never its text
+        status = 1
+        record["outcome"] = "error"
+        record["error_type"] = type(err).__name__
+        print("error: unexpected %s; nothing more was done" % type(err).__name__, file=sys.stderr)
     record["finished_at"] = utc_now()
     try:
         with open(os.path.join(args.out, RECORD_NAME), "w", encoding="utf-8") as handle:

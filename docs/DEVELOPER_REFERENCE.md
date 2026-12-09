@@ -1408,17 +1408,33 @@ are the contracts of the tools that check them.
   `signing_key`) were checked. The **Release source archive** workflow
   (`.github/workflows/release-source-archive.yml`: manual dispatch from master
   with `release=vX.Y.Z`, drafts included; only its job has `contents: write`)
-  attaches both through `scripts/release_source_archive.py`. The script reads
-  the lock at the release's tag (a draft's `target_commitish`) and refuses a
-  lock without the pin; when both files are attached and match, it reports
-  them and changes nothing; otherwise it copies the archive from the newest
-  published release whose GitHub digest matches the pin, else downloads
-  `source.archive` from cdn.mysql.com (HTTPS, redirects only within that
-  host), checks size and SHA-256 before any upload, uploads without
-  `--clobber`, never deletes an asset, and re-reads GitHub's digests after the
-  upload. `--check` reports without uploading. Run it after the draft exists
-  and before `check_release_assets.py`. Moving the bundled client to another
-  MySQL release repins `source.size` and `source.sha256` with the same checks.
+  attaches both through `scripts/release_source_archive.py`. The script
+  resolves the release's commit to a full SHA (the tag's commit, annotated
+  tags peeled; for a draft whose tag does not exist yet, its
+  `target_commitish` through the commits API), refuses it unless it is on
+  master (the `check_on_master` rule of `scripts/fetch_store_package.py`:
+  `refs/heads/master` exactly, compare status `ahead` or `identical` with that
+  commit as the merge base), reads the lock at that SHA (recorded as
+  `lock.commit`) and refuses a lock without the pin or whose `source.archive`
+  is not a plain `https://cdn.mysql.com/` address; when both files are
+  attached and match, it reports them and changes nothing; otherwise it copies
+  the archive from the newest published release whose GitHub digest matches
+  the pin, else downloads `source.archive` from cdn.mysql.com (HTTPS,
+  redirects only within that host), checks size and SHA-256 before any
+  upload, uploads without `--clobber`, never deletes an asset, and re-reads
+  GitHub's digests after the upload. An immutable release with a missing file
+  is refused. `--check` reports without uploading and exits 1 when a file is
+  missing (0 when both are attached and match); `--lock FILE`, accepted only
+  with `--check`, takes the pin from a local lock that names the same archive
+  as the lock at the release's commit (for releases made before the pin). Its
+  own bounds end inside the job's 60-minute timeout, so the script writes its
+  JSON record (outcome `already-attached`, `attached`, `missing`, `refused`,
+  or `error` with the exception type only): each transfer (`gh release
+  download`, `gh release upload`, the CDN download) at most 20 minutes, each
+  `gh api` call at most 60 seconds, at most 13 of them. Run it after the
+  draft exists and before `check_release_assets.py`. Moving the bundled
+  client to another MySQL release repins `source.size` and `source.sha256`
+  with the same checks.
   The DMG is
   uploaded before the zip (a lower asset id): an installed myflames up to
   3.3.3 takes the first macOS asset GitHub lists
@@ -13535,9 +13551,13 @@ evaluates each completed desktop run separately.
   uploads `myflames-windows-x64-store`, and runs `store-wack` on `push` to
   `master` and `workflow_dispatch` ([Microsoft Store submission](#microsoft-store-submission)).
 - `release-source-archive.yml` (Release source archive): manual
-  `workflow_dispatch` from master only, input `release`; attaches the pinned
-  MySQL source archive and its `.sha256` to that release (see the release
-  files paragraph above).
+  `workflow_dispatch` from master only, input `release`; one job, `attach`
+  (`contents: write`, 60-minute timeout), attaches the pinned MySQL source
+  archive and its `.sha256` to that release when the release's commit is on
+  master (see the release files paragraph above); the JSON record is the
+  run's artifact. `scripts/release_source_archive.py --check` (with `--lock`
+  only there) is its read-only counterpart and exits 1 when a file is
+  missing.
 - `store-submit.yml` (Microsoft Store): manual `workflow_dispatch` only. Runs
   `rehearse` (`--dry-run`, no secrets) or `store` in the `microsoft-store`
   environment on `master` with required approval from `vgrippa`

@@ -29,7 +29,8 @@ jobs:
   attach:
     if: github.repository == 'vgrippa/myflames' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Fits the script's own bounds (scripts/release_source_archive.py, "Time budget").
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
