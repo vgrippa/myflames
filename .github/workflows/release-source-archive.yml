@@ -1,0 +1,50 @@
+name: Release source archive
+run-name: "Release source archive for ${{ inputs.release }}"
+
+# Attaches the bundled MySQL client's unmodified source archive and its .sha256
+# to a release, as NOTICE promises, through scripts/release_source_archive.py.
+# The archive is the one apps/desktop/mysql-client.lock.json names at the
+# release's commit, checked against that lock's source.sha256 and source.size
+# before anything is uploaded. It is copied server side from the newest
+# published release whose asset digest matches the pin, or else downloaded from
+# cdn.mysql.com. Existing assets are never replaced or deleted. Dispatch it from
+# master only; the JSON record is the run's artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Release tag (vX.Y.Z, for example v3.7.1); drafts included"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-source-archive
+  cancel-in-progress: false
+
+jobs:
+  attach:
+    if: github.repository == 'vgrippa/myflames' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    # Fits the script's own bounds (scripts/release_source_archive.py, "Time budget").
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Attach the source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: python3 -I scripts/release_source_archive.py --release "$RELEASE" --out "$RUNNER_TEMP/release-source"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: release-source-archive
+          path: ${{ runner.temp }}/release-source/*.json
+          if-no-files-found: ignore
