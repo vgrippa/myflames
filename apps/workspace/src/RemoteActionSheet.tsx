@@ -237,12 +237,114 @@ export function remoteOutcomeSummary(result: RemoteActionResult): RemoteOutcomeS
   };
 }
 
-export function unknownRemoteActionResult(plan: RemoteActionPlan, err: unknown): RemoteActionResult {
+export function isDuplicateTypedGuardPolicyText(
+  policyText: string | null | undefined,
+  typedGuard: string | null | undefined,
+): boolean {
+  if (!typedGuard || !policyText) return false;
+  return /^\s*type\b.*\bto\s+confirm[.!]?\s*$/i.test(policyText.trim());
+}
+
+export type RollingNodeSummaryEntry = {
+  profile_id: string;
+  profile_name: string;
+  unit: string;
+  ran: "ran" | "unknown" | "not_sent";
+  statusLabel: string;
+  reason: string;
+};
+
+export type RollingResultSummary = {
+  entries: RollingNodeSummaryEntry[];
+  ranNodes: RollingNodeSummaryEntry[];
+  unknownNodes: RollingNodeSummaryEntry[];
+  notSentNodes: RollingNodeSummaryEntry[];
+};
+
+export function summarizeRollingResult(
+  plan: Pick<RemoteActionPlan, "commands" | "unit">,
+  result: Pick<RemoteActionResult, "status" | "message" | "steps">,
+): RollingResultSummary {
+  const usedIndices = new Set<number>();
+  const entries: RollingNodeSummaryEntry[] = plan.commands.map((cmd, idx) => {
+    let stepIdx = result.steps.findIndex(
+      (s, sIdx) => !usedIndices.has(sIdx) && s.profile_id && s.profile_id === cmd.profile_id,
+    );
+    if (stepIdx < 0 && idx < result.steps.length && !usedIndices.has(idx)) {
+      stepIdx = idx;
+    }
+    const step = stepIdx >= 0 ? result.steps[stepIdx] : undefined;
+    if (stepIdx >= 0) usedIndices.add(stepIdx);
+
+    const outcome =
+      step?.outcome ||
+      (result.status === "refused"
+        ? "not_sent"
+        : result.status === "unknown"
+          ? "unknown"
+          : "not_sent");
+    const v = step?.verification;
+    let ran: "ran" | "unknown" | "not_sent";
+    let statusLabel: string;
+    let reason: string;
+
+    if (outcome === "ok") {
+      ran = "ran";
+      if (v?.state === "joining") {
+        statusLabel = "Ran (still syncing)";
+        reason = (v.detail || step?.reason || "").trim();
+      } else if (v && v.state !== "verified") {
+        statusLabel = `Ran (verification ${v.state})`;
+        reason = (v.detail || step?.reason || result.message || "").trim();
+      } else {
+        statusLabel = v?.state === "verified" ? "Ran and verified" : "Ran";
+        reason = (v?.detail || step?.reason || "").trim();
+      }
+    } else if (outcome === "error") {
+      ran = "ran";
+      statusLabel =
+        typeof step?.exit_code === "number" ? `Ran, failed (exit ${step.exit_code})` : "Ran, failed";
+      reason = (step?.reason || v?.detail || result.message || "The host command failed.").trim();
+    } else if (outcome === "unknown") {
+      ran = "unknown";
+      statusLabel = "Outcome unknown (may have run)";
+      reason = (step?.reason || result.message || "The command may have run on the host.").trim();
+    } else {
+      ran = "not_sent";
+      statusLabel = outcome === "cancelled" ? "Cancelled (not sent)" : "Did not run (not sent)";
+      reason = (step?.reason || result.message || "Stopped before this node.").trim();
+    }
+
+    return {
+      profile_id: cmd.profile_id,
+      profile_name: cmd.profile_name,
+      unit: step?.unit || cmd.unit || plan.unit,
+      ran,
+      statusLabel,
+      reason,
+    };
+  });
+
+  return {
+    entries,
+    ranNodes: entries.filter((e) => e.ran === "ran"),
+    unknownNodes: entries.filter((e) => e.ran === "unknown"),
+    notSentNodes: entries.filter((e) => e.ran === "not_sent"),
+  };
+}
+
+export function unknownRemoteActionResult(
+  plan: RemoteActionPlan,
+  err: unknown,
+  progressStates?: string[],
+): RemoteActionResult {
   const info = remoteActionErrorInfo(err);
   const rawMessage = (info.message || "No answer arrived from the workspace server.").replace(/\.+$/, "");
   const detail = /may have run/i.test(rawMessage)
     ? info.message
     : `Outcome unknown: the command may have run on the host (${rawMessage}).`;
+  const hasPerStepStates =
+    Array.isArray(progressStates) && progressStates.length === plan.commands.length;
   return {
     schema: "remote-action-result-1.0",
     action: plan.action,
@@ -251,17 +353,59 @@ export function unknownRemoteActionResult(plan: RemoteActionPlan, err: unknown):
     message: detail,
     audit_id: info.audit_id,
     progress_id: info.progress_id || plan.progress_id,
-    steps: plan.commands.map((cmd) => ({
-      profile_id: cmd.profile_id,
-      unit: cmd.unit,
-      command: cmd.command,
-      exit_code: null,
-      outcome: "unknown",
-      output: "",
-      truncated: false,
-      reason: detail,
-      verification: null,
-    })),
+    steps: plan.commands.map((cmd, idx) => {
+      const state = hasPerStepStates ? progressStates[idx] : undefined;
+      if (state === "done") {
+        return {
+          profile_id: cmd.profile_id,
+          unit: cmd.unit,
+          command: cmd.command,
+          exit_code: 0,
+          outcome: "ok",
+          output: "",
+          truncated: false,
+          reason: "Completed before the later unknown outcome.",
+          verification: null,
+        };
+      }
+      if (state === "failed") {
+        return {
+          profile_id: cmd.profile_id,
+          unit: cmd.unit,
+          command: cmd.command,
+          exit_code: null,
+          outcome: "error",
+          output: "",
+          truncated: false,
+          reason: detail,
+          verification: null,
+        };
+      }
+      if (state === "not_sent") {
+        return {
+          profile_id: cmd.profile_id,
+          unit: cmd.unit,
+          command: cmd.command,
+          exit_code: null,
+          outcome: "not_sent",
+          output: "",
+          truncated: false,
+          reason: "Stopped before this node after an unknown outcome on an earlier node.",
+          verification: null,
+        };
+      }
+      return {
+        profile_id: cmd.profile_id,
+        unit: cmd.unit,
+        command: cmd.command,
+        exit_code: null,
+        outcome: "unknown",
+        output: "",
+        truncated: false,
+        reason: detail,
+        verification: null,
+      };
+    }),
     after_report: null,
   };
 }
@@ -727,11 +871,11 @@ export function RemoteActionSheet({
       onDoneRef.current?.(outcome);
     } catch (err) {
       if (!mountedRef.current) return;
-      setRunning(false);
-      setCancelling(false);
       const info = remoteActionErrorInfo(err);
       // HTTP 400 refusal before SSH started (nothing was run).
       if (info.status !== null && info.status < 500 && !info.unknownOutcome) {
+        setRunning(false);
+        setCancelling(false);
         const refusedOutcome: RemoteActionResult = {
           schema: "remote-action-result-1.0",
           action: plan.action,
@@ -758,7 +902,23 @@ export function RemoteActionSheet({
         return;
       }
       // HTTP 500 RunOutcomeUnknown or dropped network reply -> unknown (it may have run).
-      const unknownOutcome = unknownRemoteActionResult(plan, err);
+      let finalStates: string[] | undefined;
+      if (isRollingRemotePlan(plan)) {
+        try {
+          const snap = await api<PolledProgress>("live/action/progress", {
+            progress_id: plan.progress_id,
+          });
+          if (Array.isArray(snap?.states) && snap.states.length === plan.commands.length) {
+            finalStates = snap.states;
+          }
+        } catch {
+          // Fallback marks all steps unknown below.
+        }
+        if (!mountedRef.current) return;
+      }
+      setRunning(false);
+      setCancelling(false);
+      const unknownOutcome = unknownRemoteActionResult(plan, err, finalStates);
       setResult(unknownOutcome);
       onDoneRef.current?.(unknownOutcome);
     }
@@ -795,6 +955,7 @@ export function RemoteActionSheet({
   const commandBlockText = plan.commands.map((c) => c.command).join("\n");
   const impact = plan.cluster_impact;
   const summary = result ? remoteOutcomeSummary(result) : null;
+  const rollingSummary = rolling && result ? summarizeRollingResult(plan, result) : null;
   const beforeAfterRows = result ? buildBeforeAfterRows(plan, result) : [];
   const canAckPending =
     !!result && result.status === "refused" && result.outcome === "pending_audit" && !ackResult;
@@ -900,6 +1061,40 @@ export function RemoteActionSheet({
               )}
             </div>
 
+            {rollingSummary && (summary.isPartial || summary.isUnknown) && (
+              <section className="remote-impact-section" aria-label="Nodes that ran and did not run">
+                <h4>Rolling restart summary</h4>
+                <Fields
+                  rows={[
+                    [
+                      "Ran",
+                      rollingSummary.ranNodes.length
+                        ? rollingSummary.ranNodes
+                            .map((n) => `${n.profile_name} (${n.statusLabel}${n.reason ? `: ${n.reason}` : ""})`)
+                            .join("; ")
+                        : "None",
+                    ],
+                    rollingSummary.unknownNodes.length > 0
+                      ? [
+                          "Outcome unknown",
+                          rollingSummary.unknownNodes
+                            .map((n) => `${n.profile_name} (${n.reason || "may have run"})`)
+                            .join("; "),
+                        ]
+                      : null,
+                    [
+                      "Did not run",
+                      rollingSummary.notSentNodes.length
+                        ? rollingSummary.notSentNodes
+                            .map((n) => `${n.profile_name} (${n.reason || "not sent"})`)
+                            .join("; ")
+                        : "None",
+                    ],
+                  ]}
+                />
+              </section>
+            )}
+
             {beforeAfterRows.length > 0 && (
               <table className="action-effect remote-before-after">
                 <caption>Before and after verification</caption>
@@ -930,10 +1125,16 @@ export function RemoteActionSheet({
                 const pill = remoteStepOutcomePill(step.outcome);
                 const vPill = step.verification ? remoteVerificationPill(step.verification.state) : null;
                 const vDetail = verificationDetailLine(step.verification);
+                const planCmd =
+                  (step.profile_id
+                    ? plan.commands.find((c) => c.profile_id === step.profile_id)
+                    : undefined) || plan.commands[idx];
+                const nodeName = planCmd?.profile_name || step.profile_id || "";
                 return (
                   <li key={idx} className="remote-step-item" data-state={step.outcome}>
                     <div className="remote-step-head">
-                      <code>{step.command || step.unit || plan.commands[idx]?.command || plan.unit}</code>
+                      {rolling && nodeName && <strong className="remote-step-node">{nodeName}</strong>}
+                      <code>{step.command || step.unit || planCmd?.command || plan.unit}</code>
                       <span className="action-step-state">
                         <StatusPill tone={pill.tone} label={pill.label} />
                         {vPill && <StatusPill tone={vPill.tone} label={vPill.label} />}
@@ -1015,6 +1216,7 @@ export function RemoteActionSheet({
                 const pill = remoteStepOutcomePill(state);
                 return (
                   <li key={`${cmd.profile_id}:${idx}`} data-state={state}>
+                    {rolling && cmd.profile_name && <strong className="remote-step-node">{cmd.profile_name}</strong>}
                     <code>{cmd.command}</code>
                     <span className="action-step-state">
                       {state === "sent" && <span className="spinner" aria-hidden="true" />}
@@ -1263,7 +1465,6 @@ export function RemoteActionSheet({
               </section>
             )}
 
-            {plan.policy?.text && <p className="hint">{plan.policy.text}</p>}
             {blocked && (
               <p className="ops-warning" role="alert">
                 {blocked}
@@ -1274,6 +1475,9 @@ export function RemoteActionSheet({
                 {line}
               </p>
             ))}
+            {plan.policy?.text && !isDuplicateTypedGuardPolicyText(plan.policy.text, plan.typed_guard) && (
+              <p className="hint">{plan.policy.text}</p>
+            )}
 
             {requiresBootstrapAck(plan) && (
               <div className="remote-ack-box">
