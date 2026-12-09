@@ -328,7 +328,13 @@
   vertical-align: top;
   padding: var(--space-1) var(--space-2) var(--space-1) 0;
   border-bottom: 1px solid var(--line);
-  overflow-wrap: anywhere;
+  /* Short values (order, node, unit, SSH target) never break mid-word: only
+     the host key wraps, and the wrapper scrolls when the sheet is narrower. */
+  white-space: nowrap;
+}
+
+.remote-nodes-table .remote-fingerprint {
+  white-space: normal;
 }
 
 .remote-nodes-table thead th {
