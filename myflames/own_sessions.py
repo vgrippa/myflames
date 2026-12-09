@@ -29,15 +29,32 @@ _LOCK = threading.Lock()
 _OWNERS = weakref.WeakSet()
 
 
+_ENDPOINT_FIELDS = ('host', 'port', 'socket', 'ssh_host', 'ssh_user', 'ssh_port')
+
+
 def endpoint(target):
-    """The endpoint key of connection options (a dict) or a connection object."""
+    """The endpoint key of connection options (a dict) or a connection object.
+
+    Fields are read by name (getattr), so a wrapper such as
+    dbops.TargetEvidenceConnection answers for the connection it wraps; vars()
+    of a wrapper would see none of them and default to localhost:3306. An
+    unknown endpoint (no host and no socket) is None and matches nothing.
+    """
     from .client_tools import endpoint_key
-    if isinstance(target, dict):
-        return endpoint_key(target)
-    try:
-        return endpoint_key(vars(target))
-    except TypeError:
+    if target is None:
         return None
+    if isinstance(target, dict):
+        options = {field: target.get(field) for field in _ENDPOINT_FIELDS}
+    else:
+        options = {}
+        for field in _ENDPOINT_FIELDS:
+            try:
+                options[field] = getattr(target, field, None)
+            except Exception:
+                options[field] = None
+    if not (options.get('host') or options.get('socket')):
+        return None
+    return endpoint_key(options)
 
 
 def track(owner):

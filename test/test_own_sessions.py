@@ -38,6 +38,9 @@ class _Owner(object):
 
 def _own(conn, cid):
     from myflames import own_sessions
+    # An endpoint needs a host (or socket): an unknown endpoint matches nothing.
+    if not getattr(conn, 'host', None):
+        conn.host = 'db.example'
     owner = _Owner(own_sessions.endpoint(conn), cid)
     own_sessions.track(owner)
     return owner
@@ -211,6 +214,41 @@ class TestWatchOwnByConnectionId(unittest.TestCase):
     def test_a_session_myflames_opened_is_skipped_by_id(self):
         parsed = [self.session(5, 10, 'SELECT 1'), self.session(6, 900, 'SELECT SLEEP(900)')]
         self.assertEqual(watch._pick_longest_statement(parsed, frozenset([6]))['id'], 5)
+
+
+class TestEndpointThroughWrappers(unittest.TestCase):
+    """F1: the endpoint is read through wrappers, and an unknown one matches nothing."""
+
+    def test_evidence_wrapper_answers_for_the_wrapped_connection(self):
+        from myflames import dbops, own_sessions
+
+        class Inner(object):
+            host, port, socket, ssh_host, ssh_user, ssh_port = 'db.prod.example', 3306, None, None, None, None
+            password = None
+
+        inner = Inner()
+        wrapped = dbops.TargetEvidenceConnection(inner)
+        self.assertEqual(own_sessions.endpoint(wrapped), own_sessions.endpoint(inner))
+        self.assertNotEqual(own_sessions.endpoint(wrapped), own_sessions.endpoint({'host': 'localhost'}))
+        prod = _Owner(own_sessions.endpoint(inner), 10)
+        local = _Owner(own_sessions.endpoint({'host': 'localhost', 'port': 3306}), 11)
+        own_sessions.track(prod)
+        own_sessions.track(local)
+        try:
+            self.assertEqual(own_sessions.ids(wrapped), frozenset({10}))
+        finally:
+            prod.cid = local.cid = None
+
+    def test_unknown_endpoint_matches_nothing(self):
+        from myflames import own_sessions
+
+        class NoHost(object):
+            pass
+
+        self.assertIsNone(own_sessions.endpoint(NoHost()))
+        self.assertIsNone(own_sessions.endpoint({}))
+        self.assertIsNone(own_sessions.endpoint(None))
+        self.assertEqual(own_sessions.ids(NoHost()), frozenset())
 
 
 if __name__ == '__main__':

@@ -82,6 +82,7 @@ class TestWatchReport(unittest.TestCase):
         conn = _watch_conn(engine="mysql", version="8.4.11", ps_on="1",
                            threads_running="12", pl_rows=pl_rows, trx_rows=trx_rows)
         from myflames import own_sessions
+        conn.host = 'db.example'
 
         class Owner(object):
             def own_connection(self):

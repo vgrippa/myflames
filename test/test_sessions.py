@@ -464,6 +464,7 @@ class TestRules(unittest.TestCase):
                           processlist_row(4, seconds=500, info='EXPLAIN ANALYZE FORMAT=JSON SELECT 1'),
                           processlist_row(5, seconds=500, command='Sleep', info=None)])
         from myflames import own_sessions
+        conn.host = 'db.example'
 
         class Owner(object):
             def own_connection(self):
