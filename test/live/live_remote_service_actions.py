@@ -613,7 +613,9 @@ class RemoteServiceActionsLiveTest(unittest.TestCase):
 
             self.assertEqual(run_result["status"], 200, self._redact(run_result.get("body")))
             body = run_result["body"]
-            self.assertEqual(body["status"], "done", self._redact(body))
+            # A failed verification is a failed result (the command itself exited 0).
+            self.assertEqual(body["status"], "failed", self._redact(body))
+            self.assertEqual(body["outcome"], "failed", self._redact(body))
             self.assertEqual(body["steps"][0]["outcome"], "ok", self._redact(body))
             self.assertEqual(body["steps"][0]["exit_code"], 0, self._redact(body))
             ver = body["steps"][0]["verification"] or {}

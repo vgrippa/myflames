@@ -33,6 +33,8 @@ Use **Home** to view, organize and edit your **Topologies**, **Server connection
 5. Double-click a database or server connection (or press Enter on its list row) to use it, double-click a topology to open it, or double-click an SSH connection to edit it.
 6. Use each area's own add button to create or link items: **New topology…** under **Topologies**, **Link SSH connection…** under **Server connections**, **Add connection** under **Database connections**, and **Add SSH connection…** under **SSH connections**.
 
+![On Home, the Connections Map shows the galera topology with its server, database and SSH connections; select the galera topology to see its Cluster actions in the inspector, select galera-2's server connection to see its Service actions, press Esc, switch Show to mf-ic and then to Not in a topology, switch to List to see the four areas as sections, and type galera in Search connections to narrow every area.](../screenshots/howto-connections-overview.gif)
+
 What you see: each kind of connection stays in its own area, and selecting or hovering a card in **Map** highlights its related cards and lines while dimming the rest.
 
 Good to know:
@@ -151,6 +153,8 @@ Use this to pair a saved MySQL or MariaDB connection with a saved SSH login to t
    - **Percona XtraDB Cluster bootstrap** (**Bootstrap Primary…** via `mysql@bootstrap.service`):
      `<user> ALL=(root) NOPASSWD: /usr/bin/systemctl start mysql@bootstrap.service, /usr/bin/systemctl stop mysql@bootstrap.service` (using `/bin/systemctl` if reported). Also ensure `mysql@bootstrap.service` is disabled (`systemctl disable -- mysql@bootstrap.service`) so `systemctl is-enabled -- mysql@bootstrap.service` (run without `sudo`) reports `disabled`.
 
+![On Home, select Dev MySQL in the List and click Edit…, expand Remote management to find the suggested SSH connection dev host (Same host as this connection), click Save link, then click Check to read Same server: Proved and Sudo ready.](../screenshots/howto-remote-management-link.gif)
+
 What you see: the form shows **Same server: Proved** (or **Same server: Warning**, **Same server: Failed** or **Same server: Unknown**) with the unit name and reason, plus **Sudo ready**, **Sudo denied**, **sudo missing** or **Sudo unknown** (or **SSH error**, **Not systemd**, **Link needs review** or **Not linked**). Opening **Server** > **Setup** > **Service** or clicking **Check service** under **Server connections** on **Home** shows the service details, **Same-server checks**, per-verb `sudo` readiness (`restart`, `start`, `stop`), and the exact `sudoers` line with **Copy** whenever passwordless `sudo` is unavailable.
 
 Good to know:
@@ -173,6 +177,8 @@ Use this to restart, stop or start a linked Linux `systemd` database service fro
 3. In the review sheet, verify **Exact host command to run** (`sudo -n -- systemctl restart|stop|start <unit>`), **SSH target**, **Host key fingerprint**, **Unit** and **Unit file (FragmentPath)**, **Sudo rule matched**, **Systemd timeouts**, **Same-server proof** (**Proved (live)** for **Restart…** and **Stop…**, or **Last proved (stopped)** for **Start…**) and **Cluster impact** when the server belongs to a Galera or Group Replication cluster.
 4. On a **Production** connection, type the exact connection name under **Type `<connection>` to confirm**, then click **Restart service**, **Stop service** or **Start service**.
 5. Follow progress in the sheet (**Cancel** revokes the review token before SSH starts, or kills the local SSH client if already running) and read the **Before and after verification** table, step exit code and **Audit log** link when it finishes.
+
+![Open Server > Setup > Service on galera-2 to see mariadb.service Active (running) with its same-server proof, click Restart…, review the exact host command, SSH target and host key fingerprint, the Same-server proof Proved (live) and the Cluster impact with quorum before and after, type galera-2 to confirm, then click Cancel so nothing runs.](../screenshots/howto-service-restart-review.gif)
 
 What you see: after **Restart service** or **Start service** exits 0, myflames polls `systemd`, SQL `SELECT 1`, same-server proof (updating `last_proved`) and cluster membership until the service is verified (`Done`), fails (`Failed`, for example when the service ends `failed`) or reaches the verification timeout (`Done (not fully verified)` or `Done (still syncing)` while Galera is Joining or Joined). After **Stop service** exits 0, myflames confirms `inactive` or `failed` state with `MainPID` 0 and SQL no longer answering.
 

@@ -619,7 +619,7 @@ class RemoteGaleraActionsLiveTest(_RemoteClusterActionsBase):
             rejoin_plan = self._plan_ok("galera_rejoin", target_name="mf-rgal-3", active_name="mf-rgal-1")
             self.assertEqual(
                 rejoin_plan["commands"][0]["argv"],
-                ["sudo", "-n", "--", "systemctl", "start", "mariadb.service"],
+                ["sudo", "-n", "--", "systemctl", "start", "--no-block", "mariadb.service"],
             )
             self.assertEqual(rejoin_plan["proof"]["mode"], "last_proved")
             self.assertEqual((rejoin_plan["cluster_impact"] or {}).get("primary_synced_peers"), 2)
