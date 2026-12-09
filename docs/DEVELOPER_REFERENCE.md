@@ -3499,7 +3499,10 @@ desktop launcher.
   ~/.ssh/config says, as the SFTP and scan sessions pin them) -o
   ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3`, plus
   `-o ControlMaster=no -o ControlPath=none` on POSIX (no shared master outlives
-  myflames), `-p PORT` and `-l USER` as separate arguments when set, then
+  myflames), `-o GlobalKnownHostsFile=NUL` on Windows (Windows OpenSSH also
+  reads `%ProgramData%\ssh\ssh_known_hosts`; host keys come only from the
+  user's own `known_hosts`; POSIX keeps `/etc/ssh`, which root owns), `-p PORT` and
+  `-l USER` as separate arguments when set, then
   `-L 127.0.0.1:LOCAL:DBHOST:DBPORT -- TARGET`. `LogLevel` on the command line
   wins over any ssh_config setting; ClearAllForwardings is never passed (it
   would clear the tunnel's own `-L`), and there is no Unix-socket forward (the
@@ -3598,6 +3601,45 @@ desktop launcher.
   host X could not reach the database at H:P (reason)", "does not allow port
   forwarding (AllowTcpForwarding)" or "could not resolve the database host" to
   the client's error.
+- Listener owner (Windows only): Windows OpenSSH's forward listener is not
+  exclusive, so another program on the same computer can also listen on the
+  tunnel's loopback port. `TunnelManager` reads the TCP listener table
+  with owner process ids (`ssh_tunnel.windows_listeners`: iphlpapi
+  `GetExtendedTcpTable`, `TCP_TABLE_OWNER_PID_LISTENER`, AF_INET and AF_INET6,
+  through ctypes; no administrator rights; parsed by `parse_tcp_table`) and
+  checks the tunnel's port, at any local address (127.0.0.1, 0.0.0.0, `::`,
+  `::1` and others), at three points: (a) before ssh starts, the port picked
+  by `free_port` has no listener at all, else another port is picked (at most
+  `PORT_PICKS`, 8; then "Every local port Windows offered for the SSH tunnel
+  already had a listener (8 tries), so the tunnel was not opened. Try again;
+  if it keeps happening, check which programs listen on this computer.");
+  (b) right after ssh's `[port listener]` readiness line, and (c) each time an
+  open tunnel is handed to another client (`acquire` of an existing tunnel,
+  and `Lease.alive()`, which the connector's legacy option file asks before
+  it reuses a port), every listener on the port is the tunnel's own ssh.exe
+  (`tunnel.process.pid`: Windows has no watchdog, the process is ssh itself)
+  and its own listener is listed. Another process's listener stops the tunnel
+  for every user (`_refuse`: leases still held are no longer alive, the next
+  use starts a new tunnel on a new port) with "Another program on this
+  computer is also listening on the SSH tunnel's local port N, so myflames
+  closed the tunnel. Try again; if it keeps happening, check which program
+  uses that port."; a table without ssh's own listener stops it with "Windows
+  does not list the SSH tunnel's own listener on local port N, so myflames
+  could not confirm who receives its connections and closed the tunnel.
+  Nothing was sent. Try again." A table that cannot be read fails closed (the
+  call needs no rights and exists on every supported Windows, so a failure is
+  unexpected, and connecting anyway could reach another program's listener):
+  "Windows did not return its list of listening ports (REASON), so myflames
+  could not confirm that only the SSH tunnel listens on its local port and did
+  not use the tunnel. Nothing was sent. Try again." An `ERROR_NOT_SUPPORTED`
+  answer for AF_INET6 alone means no IPv6 stack (no IPv6 listeners). The
+  `listeners` argument of `TunnelManager` is the seam (default
+  `windows_listeners` on Windows, none elsewhere, so POSIX reads no table and
+  is unchanged). Tests: `test_ssh_tunnel.TestListenerOwner` (fake ssh and
+  chosen rows: each check point, each address, missing own listener, reader
+  errors), `test_windows_ssh` (table parsing, the iphlpapi call through a
+  stand-in, and on Windows a real `SO_REUSEADDR` listener reported with this
+  process's id).
 - Sharing and lifetime: `TUNNELS` (`TunnelManager`) keys tunnels by SSH host,
   SSH user, SSH port, database host and database port, and leases one per
   client invocation, editor session (held for the session) or lifecycle tool
@@ -14389,7 +14431,19 @@ would use for the endpoint plus the myflames file, each double-quoted (the
 user's own `UserKnownHostsFile` is left as configured, so it still counts).
 `sftp.known_hosts_config` reads both lists from `ssh -G` (OpenSSH defaults
 when it cannot), splitting only where the next absolute path starts, because
-ssh prints paths unquoted and a home folder may contain a space. Auth `agent`: `BatchMode=yes` and the user's agent and
+ssh prints paths unquoted and a home folder may contain a space. On Windows
+there are no global files: `known_hosts_config` returns none (Windows OpenSSH
+prints `__PROGRAMDATA__\ssh/ssh_known_hosts` for
+`%ProgramData%\ssh\ssh_known_hosts`), `ssh_options` names only the myflames file
+(`GlobalKnownHostsFile="<myflames file>"`, without asking `ssh -G`), and with
+no myflames file (the legacy seam) passes `GlobalKnownHostsFile=NUL`; pinned
+sessions (Run over SSH, Recovery advisor, remote host actions) already pass
+`UserKnownHostsFile="<myflames file>"` and `GlobalKnownHostsFile=NUL`
+(`ssh_tunnel.null_file()`), and `sftp._paths_of` keeps `NUL` as written so the
+pinned-file check reads it back. Trust on Windows comes from the user's own
+`known_hosts` and the keys trusted in myflames; POSIX is unchanged (`/etc/ssh`
+is root-owned). Tests: `test_windows_ssh.WindowsKnownHostsTest` (Windows-shaped
+`os.name`, with the `ssh -G` text of Windows OpenSSH 9.5). Auth `agent`: `BatchMode=yes` and the user's agent and
 `~/.ssh/config`. Auth `key`: `IdentityFile="<path>"`, `IdentitiesOnly=yes`,
 `PreferredAuthentications=publickey`; with a saved passphrase also
 `AddKeysToAgent=no` and, on Apple's ssh (probed once per binary with `ssh -o
@@ -14435,7 +14489,8 @@ Keys the user trusts in myflames go to `<WorkspaceStore folder>/ssh_known_hosts`
 (normally `~/.myflames/ssh_known_hosts`, 0600, created with
 `secret_store._open_private_file`); myflames never writes `~/.ssh/known_hosts`.
 `hostkey/scan` runs ssh once with `StrictHostKeyChecking=accept-new`,
-`UserKnownHostsFile="<private temp file>"`, `GlobalKnownHostsFile=/dev/null`,
+`UserKnownHostsFile="<private temp file>"`, `GlobalKnownHostsFile=/dev/null`
+(`NUL` on Windows),
 `HashKnownHosts=no`, `BatchMode=yes`, every authentication method off and the
 same host, port, user and `~/.ssh/config` (so a `ProxyJump` or `HostKeyAlias`
 applies), command `true`: ssh records the negotiated key before
@@ -14443,7 +14498,7 @@ authentication fails. Each captured line must be `host keytype base64`;
 `ssh-keygen -l -E sha256` (next to the `ssh` in use) gives the fingerprints.
 The answer names the host as ssh checks it (`[db.example]:2222`, or the
 alias). Before a token is issued, exactly the files a session consults (the user
-files and the global files of `known_hosts_config`, and the myflames file) are
+files and the global files of `known_hosts_config`, none on Windows, and the myflames file) are
 searched with `ssh-keygen -F` (a file it cannot search refuses the scan): a host already trusted with other keys is
 `host_key_changed` (file and line named), not a first contact, because ssh
 calls a key of a new type for a known host "unknown" (an impersonator
