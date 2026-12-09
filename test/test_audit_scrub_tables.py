@@ -250,7 +250,9 @@ class TestAuditScrubTables(unittest.TestCase):
                 mock.patch.object(workspace_store, '_AUDIT_SCRUB_BUDGET_SECONDS', 3.0), \
                 mock.patch('time.monotonic', side_effect=itertools.count()), \
                 _intercept_execute(track_pass):
-            for count, expected in ((3, (2, 1, 0)), (6, (2, 3, 1))):
+            # Sources are scanned small first (history before audit), the
+            # parameter snapshots last.
+            for count, expected in ((3, (0, 3, 0)), (6, (2, 3, 1))):
                 self.store._connect().close()
                 self.assertEqual(len(updates), count)
                 self.assertEqual(tuple(updates.count(table) for table in ('audit', 'history', 'snapshots')), expected)

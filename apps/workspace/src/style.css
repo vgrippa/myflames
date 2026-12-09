@@ -4963,6 +4963,9 @@ kbd {
   .connections .cell-name > .connection-group-tag { display: none; }
 }
 .connections-count { color: var(--ink-muted); font-size: var(--text-sm); white-space: nowrap; }
+/* In the one-line Database connections toolbar the count gives way first: its end (" · 1 not
+   saved") is cut with an ellipsis before Add connection could be pushed past the window. */
+.connections-table-toolbar > .connections-count { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* The count sits beside the area heading; the area's Add button is the one pushed to the right end. */
 .connections-table-toolbar > .button.primary { margin-left: auto; }
 #connections-table { min-width: 0; }

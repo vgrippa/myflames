@@ -1980,7 +1980,10 @@ class RedactionPersistenceTests(unittest.TestCase):
                 clean = validate_session_state({"tabs": [{"tab_id": "autosave", "sql": text}]})
                 elapsed = time.monotonic() - began
                 print('AUTOSAVE_TIMING %s %d chars %.6fs' % (name, len(text), elapsed), flush=True)
-                self.assertLess(elapsed, _budget(5.0))
+                # Wall clock on shared CI runners swings widely (binlog_like took
+                # 3.6 s and 5.9 s in two runs of the same code; 1.9 s locally). A
+                # quadratic path over 5 MB takes minutes, so 10 s still catches it.
+                self.assertLess(elapsed, _budget(10.0))
                 self.assertEqual(clean["tabs"][0]["sql"], text)
 
 

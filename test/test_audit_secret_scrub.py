@@ -354,7 +354,7 @@ class TestAuditSecretScrub(unittest.TestCase):
                 self._assert_pw34_secrets_gone(store, ids)
                 marker = self._scrub_marker()
                 self.assertEqual(marker['version'], workspace_store._AUDIT_SCRUB_VERSION)
-                self.assertEqual(marker['version'], 5)
+                self.assertEqual(marker['version'], 8)
                 self.assertTrue(marker['done'])
                 self.assertEqual(marker['phase'], 'done')
                 self.assertIn('saved_scrubbed_rowid', marker)
@@ -368,7 +368,7 @@ class TestAuditSecretScrub(unittest.TestCase):
         store = WorkspaceStore(self.path)
         store._connect().close()
         marker = self._scrub_marker()
-        self.assertEqual(marker['version'], 5)
+        self.assertEqual(marker['version'], 8)
         self.assertTrue(marker['done'])
 
         with mock.patch.object(workspace_store, '_scrub_audit_row',
@@ -1328,6 +1328,670 @@ class TestAuditSecretScrub(unittest.TestCase):
         self._assert_no_marker_in_reads(store2)
         self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
 
+
+# Statements 3.7.0 stored in investigation evidence and editor tabs without
+# hiding the password (release gate F1).
+RDS_PW = 'RdsPw-1'
+UNQUOTED_PW = 'Sup3rSecret'
+RDS_CALL = "CALL mysql.rds_set_external_source('h', 3306, 'repl', '%s', 0)" % RDS_PW
+ALTER_UNQUOTED = 'ALTER USER app IDENTIFIED BY %s' % UNQUOTED_PW
+F1_SECRETS = (RDS_PW, UNQUOTED_PW)
+CLEAN_SQL = 'SELECT id, name FROM app.users WHERE id = 42;'
+
+
+class TestInvestigationAndSessionScrub(unittest.TestCase):
+    """At-rest re-scrub of saved investigations and the saved session state."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        env = mock.patch.dict(os.environ, {
+            'HOME': self.temp.name,
+            'USERPROFILE': self.temp.name,
+            'MYFLAMES_SECRET_BACKEND': 'vault',
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
+        self.path = Path(self.temp.name) / '.myflames' / 'workspace.sqlite3'
+
+    def _marker(self):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            row = conn.execute('SELECT value FROM settings WHERE key = ?',
+                               (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _seed(self, version, secret=True):
+        """A store as 3.7.0 (version 4) or a 3.7.1 pre-release (version 5) left it."""
+        from myflames.watch import format_evidence_text
+        WorkspaceStore(self.path)._connect().close()
+        rds = RDS_CALL if secret else CLEAN_SQL
+        alter = ALTER_UNQUOTED if secret else 'SHOW PROCESSLIST'
+        data = {'schema_version': 'sessions-1.0', 'sessions': [
+            {'id': 41, 'user': 'admin', 'host': '10.0.0.9', 'command': 'Query', 'time_s': 2, 'info': rds},
+            {'id': 42, 'user': 'admin', 'host': '10.0.0.9', 'command': 'Query', 'time_s': 1, 'info': alter}]}
+        bundle = {'schema_version': 'investigation-1.0', 'name': 'incident 42', 'notes': '', 'tags': [],
+                  'baseline_id': '', 'plans': [],
+                  'evidence': [{'id': 'e1', 'kind': 'sessions', 'captured_at': '2026-12-01T10:00:00Z',
+                                'title': 'Sessions ' + alter, 'text': format_evidence_text('sessions', data),
+                                'data': data, 'note': rds}]}
+        state = {'version': 1, 'editor': {'tabs': [
+            {'id': 't1', 'name': 'replication', 'sql': rds + ';'},
+            {'id': 't2', 'name': 'rotate', 'sql': alter + '; -- typed without quotes'},
+            {'id': 't3', 'name': 'clean', 'sql': CLEAN_SQL}]}}
+        key = uuid.uuid4().hex
+        updated = '2026-12-01T10:00:00.000000+00:00'
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            conn.execute("INSERT INTO records VALUES (?, 'investigation', ?, ?)",
+                         (key, updated, json.dumps(bundle, allow_nan=False)))
+            workspace_store._save_investigation_summary(conn, key, updated, bundle)
+            conn.execute("INSERT OR REPLACE INTO session VALUES (1, 3, ?, ?, 1, 'c1', 1)",
+                         (updated, json.dumps(state, allow_nan=False, separators=(',', ':'))))
+            marker = {'inventory': workspace_store._secret_inventory_hash(),
+                      'version': version, 'phase': 'done', 'done': True}
+            for prefix, table, predicate, args in (
+                    ('', 'audit', '', ()),
+                    ('history_', 'records', ' AND kind = ?', ('editor_history',)),
+                    ('snapshots_', 'parameter_snapshots', '', ()),
+                    ('saved_', 'records', ' AND kind = ?', ('saved_query',))):
+                marker[prefix + 'scrubbed_rowid'] = conn.execute(
+                    'SELECT COALESCE(MAX(rowid), 0) FROM %s WHERE 1 = 1%s' % (table, predicate),
+                    args).fetchone()[0]
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                         (workspace_store._AUDIT_REDACTION_SETTING, json.dumps(marker, sort_keys=True)))
+            conn.commit()
+            raw = {'payload': conn.execute("SELECT payload FROM records WHERE id = ?", (key,)).fetchone()[0],
+                   'state': conn.execute('SELECT state FROM session').fetchone()[0]}
+        return key, raw
+
+    def _raw(self, key):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            session = conn.execute('SELECT state FROM session').fetchone()
+            return {'payload': conn.execute('SELECT payload FROM records WHERE id = ?', (key,)).fetchone()[0],
+                    'state': session[0] if session else None,
+                    'summaries': ' '.join(r[0] for r in conn.execute(
+                        'SELECT payload FROM investigation_summaries'))}
+
+    def _assert_secrets_gone(self, store, key):
+        from myflames import ui
+        raw = self._raw(key)
+        ws = type('WS', (), {})()
+        ws.store = store
+        via_api = json.dumps(ui.api_response('/api/investigations/get', {'id': key}, ws), ensure_ascii=False)
+        via_store = json.dumps(store.get('investigation', key), ensure_ascii=False)
+        listed = json.dumps(store.list_investigations(), ensure_ascii=False)
+        session = store.load_session()
+        loaded = json.dumps(session, ensure_ascii=False)
+        for secret in F1_SECRETS:
+            for label, text in (('raw payload', raw['payload']), ('raw session', raw['state']),
+                                ('raw summaries', raw['summaries']), ('investigations/get', via_api),
+                                ('store.get', via_store), ('list_investigations', listed),
+                                ('load_session', loaded)):
+                self.assertNotIn(secret, text, '%s holds %s' % (label, secret))
+        # Physically gone too: secure delete plus VACUUM, as for the other sources.
+        db_bytes = self.path.read_bytes()
+        for secret in F1_SECRETS:
+            self.assertNotIn(secret.encode('utf-8'), db_bytes, secret)
+        # The restored state is still a valid session, and a clean tab is untouched.
+        state = session['state']
+        self.assertEqual(workspace_store.validate_session_state(state), state)
+        tabs = {tab['id']: tab for tab in state['editor']['tabs']}
+        self.assertEqual(tabs['t3']['sql'], CLEAN_SQL)
+        self.assertIn('[redacted]', tabs['t1']['sql'])
+        self.assertIn('[redacted]', tabs['t2']['sql'])
+        evidence = store.get('investigation', key)['evidence'][0]
+        self.assertIn('[redacted]', evidence['title'])
+        self.assertIn('[redacted]', evidence['text'])
+        self.assertIn('[redacted]', evidence['note'])
+        self.assertIn('[redacted]', evidence['data']['sessions'][0]['info'])
+        marker = self._marker()
+        self.assertEqual(marker['version'], workspace_store._AUDIT_SCRUB_VERSION)
+        self.assertTrue(marker['done'])
+        self.assertEqual(marker['phase'], 'done')
+
+    def test_version4_store_from_3_7_0_rescrubs_investigations_and_session(self):
+        key, raw = self._seed(version=4)
+        for secret in F1_SECRETS:
+            self.assertIn(secret, raw['payload'])
+            self.assertIn(secret, raw['state'])
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        self._assert_secrets_gone(store, key)
+
+    def test_version5_prerelease_store_rescrubs_new_sources_once(self):
+        key, _raw = self._seed(version=5)
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        self._assert_secrets_gone(store, key)
+        marker, after = self._marker(), self._raw(key)
+        # One pass per version: the next open neither redacts nor writes.
+        with mock.patch.object(dbops, 'redact', wraps=dbops.redact) as redact:
+            WorkspaceStore(self.path)._connect().close()
+        self.assertEqual(redact.call_count, 0)
+        self.assertEqual(self._marker(), marker)
+        self.assertEqual(self._raw(key)['payload'], after['payload'])
+        self.assertEqual(self._raw(key)['state'], after['state'])
+
+    def test_clean_investigation_and_session_read_back_byte_for_byte(self):
+        key, raw = self._seed(version=4, secret=False)
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        after = self._raw(key)
+        self.assertEqual(after['payload'], raw['payload'])
+        self.assertEqual(after['state'], raw['state'])
+        self.assertEqual(self._marker()['version'], workspace_store._AUDIT_SCRUB_VERSION)
+        tabs = store.load_session()['state']['editor']['tabs']
+        self.assertEqual([tab['sql'] for tab in tabs], [CLEAN_SQL + ';', 'SHOW PROCESSLIST; -- typed without quotes',
+                                                        CLEAN_SQL])
+
+    def test_investigation_delete_resets_investigation_scrub_source(self):
+        key, _raw = self._seed(version=4, secret=False)
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        marker = self._marker()
+        self.assertGreater(marker['investigations_scrubbed_rowid'], 0)
+        self.assertEqual(marker['session_scrubbed_rowid'], 1)
+        store.delete('investigation', key)
+        self.assertEqual(self._marker()['investigations_scrubbed_rowid'], 0)
+
+    def _bundle(self, name, note=''):
+        return {'schema_version': 'investigation-1.0', 'name': name, 'notes': '', 'tags': [],
+                'baseline_id': '', 'plans': [],
+                'evidence': [{'id': 'e1', 'kind': 'sessions', 'captured_at': '2026-12-01T10:00:00Z',
+                              'title': 'Sessions', 'text': 'one session', 'note': note}]}
+
+    def test_own_investigation_save_is_not_decoded_again_on_next_open(self):
+        # validate_bundle already redacted it: a 10 MiB bundle is not re-read.
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        saved = store.save('investigation', self._bundle('mine', note=RDS_CALL))
+        self.assertNotIn(RDS_PW, json.dumps(saved))
+        marker = self._marker()
+        self.assertTrue(marker['done'])
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            rowid = conn.execute('SELECT rowid FROM records WHERE id = ?', (saved['id'],)).fetchone()[0]
+        self.assertEqual(marker['investigations_scrubbed_rowid'], rowid)
+        with mock.patch.object(workspace_store, '_scrub_investigation_row',
+                               wraps=workspace_store._scrub_investigation_row) as scrub:
+            store._connect().close()
+        self.assertEqual(scrub.call_count, 0)
+        self.assertEqual(self._marker(), marker)
+
+    def test_raw_row_below_own_save_is_still_scrubbed(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        older = uuid.uuid4().hex
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            # An older process appends a raw bundle after the scrub completed.
+            conn.execute("INSERT INTO records VALUES (?, 'investigation', '2026-12-01T10:00:00+00:00', ?)",
+                         (older, json.dumps(self._bundle('older', note=RDS_CALL))))
+            conn.commit()
+        # This save's own open does not reach the raw row (the scrub is held back),
+        # so its watermark must not move over the raw row either.
+        with mock.patch.object(WorkspaceStore, '_scrub_audit_secrets'):
+            saved = store.save('investigation', self._bundle('mine'))
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            rowids = dict(conn.execute("SELECT id, rowid FROM records WHERE kind = 'investigation'"))
+        self.assertLess(self._marker()['investigations_scrubbed_rowid'], rowids[older])
+        store._connect().close()
+        self.assertNotIn(RDS_PW, self._raw(older)['payload'])
+        self.assertIn('[redacted]', store.get('investigation', older)['evidence'][0]['note'])
+        self.assertEqual(self._marker()['investigations_scrubbed_rowid'], rowids[saved['id']])
+
+    def test_unreadable_session_state_does_not_fail_open(self):
+        key, _raw = self._seed(version=4)
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            conn.execute("UPDATE session SET state = '{not json'")
+            conn.commit()
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        # The malformed row is left as it is; the investigation is still scrubbed.
+        self.assertEqual(self._raw(key)['state'], '{not json')
+        self.assertNotIn(RDS_PW, self._raw(key)['payload'])
+        self.assertTrue(self._marker()['done'])
+
+
+SKIP_PW = 'Sk1pEcho-7'
+_SKIP_ECHO = ("Error 'You have an error in your SQL syntax; check the manual that corresponds to your MySQL server "
+              "version for the right syntax to use near '%s' PASSWORD EXPIRE NEVER' at line 1' on query. Default "
+              "database: 'shop'. Query: 'CREATE USER 'u'@'%%' IDENTIFIED BY '%s' PASSWORD EXPIRE NEVER'"
+              % (SKIP_PW, SKIP_PW))
+_SKIP_WORKER = ("Worker 1 failed executing transaction 'ANONYMOUS' at source log binlog.000002, end_log_pos 1189; "
+                + _SKIP_ECHO)
+_SKIP_CLEAN = ("Error 'Duplicate entry '5' for key 't.PRIMARY'' on query. Default database: 'shop'. "
+               "Query: 'INSERT INTO t VALUES (5)'")
+_SKIP_GTID = 'aaaaaaaa-0000-0000-0000-000000000001:5'
+# FXSEC-R2 R2: a failed statement that ends at the password, as 3.7.0 stored
+# its applier text (dbops.redact read the server's closing quote as a doubled
+# one and hid the rest). Checked against rows the real v3.7.0 package wrote
+# (replication._skip_message, verify_identity, AuditTrail): the messages
+# byte for byte, target and after value for value.
+_SKIP_NEAR = ("Error 'You have an error in your SQL syntax; check the manual that corresponds to your MySQL server "
+              "version for the right syntax to use near %s at line 1' on query. Default database: 'shop'. Query: '%s'")
+_SKIP_AT_END = {
+    'create': (1064, _SKIP_NEAR % ("''%s''" % SKIP_PW, "CREATE USER 'u'@'%' IDENTIFIED BY '[redacted]")),
+    'alter': (1064, _SKIP_NEAR % ("'%s''" % SKIP_PW, "ALTER USER u IDENTIFIED BY '[redacted]")),
+    'grant': (1064, _SKIP_NEAR % ("''%s''" % SKIP_PW, "GRANT ALL ON *.* TO u IDENTIFIED BY '[redacted]")),
+    '1231': (1231, "Error 'Variable 'default_password_lifetime' can't be set to the value of '%s'' on query. "
+                   "Default database: 'shop'. Query: 'ALTER USER u IDENTIFIED BY '[redacted]'" % SKIP_PW),
+}
+_SKIP_WORKER_PREFIX = ("Worker 1 failed executing transaction '%s' at source log binlog.000002, end_log_pos 1189; "
+                       % _SKIP_GTID)
+
+
+class TestReplicationSkipAuditScrub(unittest.TestCase):
+    """FXSEC-CE N1: audit rows of replication skips stored by 3.7.0 keep the
+    applier's text as dbops.redact left it, and a 1064 echo that starts at the
+    password stays. The scrub applies the Replication view's projection
+    (replication.display_error with the error number stored beside the text)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        env = mock.patch.dict(os.environ, {'HOME': self.temp.name, 'USERPROFILE': self.temp.name,
+                                           'MYFLAMES_SECRET_BACKEND': 'vault'})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
+        self.path = Path(self.temp.name) / '.myflames' / 'workspace.sqlite3'
+
+    def _seed(self, version):
+        """Rows shaped as 3.7.0 wrote them (myflames/replication.py at v3.7.0:
+        identity :1974-1979, worker_error :2008-2011, _after_view :2350,
+        _skip_message :2390-2392, check_expect diffs :2268-2282, loop
+        unselected_error :3316): target and after through redact_value,
+        the message through redact (dbops._json, _finish_fields)."""
+        redact = dbops.redact
+        identity = {'channel': '', 'method': 'empty_gtid_transaction', 'server_identity': {'server_uuid': 'u1'},
+                    'last_sql_errno': 3030, 'last_sql_error': 'Worker 1 stopped: an earlier failure.',
+                    'last_sql_error_timestamp': '2026-11-30 10:00:00', 'gtid': 'aaaaaaaa-0000-0000-0000-000000000001:5',
+                    'position': {}, 'source': {},
+                    'worker_error': {'errno': 1064, 'message': _SKIP_WORKER, 'timestamp': '2026-11-30 10:00:00',
+                                     'table': None}}
+        skipped = dict(identity, last_sql_errno=1064, last_sql_error=_SKIP_ECHO)
+        skipped.pop('worker_error')
+        clean = dict(skipped, last_sql_errno=1062, last_sql_error=_SKIP_CLEAN)
+        after = {'present': True, 'sql_running': 'No', 'last_sql_errno': 1064, 'last_sql_error': _SKIP_ECHO,
+                 'passed': False}
+        tail = ' The skipped transaction is missing on this replica now; verify the affected tables.'
+        rows = {
+            'worker': dict(operation='replication_skip', target=identity, after=after,
+                           message="Skipped transaction %s on channel '' (error 1064: %s).%s"
+                                   % (identity['gtid'], _SKIP_WORKER, tail)),
+            'refused': dict(operation='replication_skip', status='refused', target=clean,
+                            message="Channel '' changed since you confirmed (the error number is now 1064; the "
+                                    "error message is now %s; the error time is now 2026-11-30 10:05:00): someone "
+                                    "may have fixed or skipped it already. Nothing was sent; read the channel "
+                                    "again." % _SKIP_ECHO),
+            'loop': dict(operation='replication_skip_loop', status='refused',
+                         target={'channel': '', 'codes': [1062], 'stop_reason': 'unselected_error'},
+                         message='Error 1064: ' + _SKIP_ECHO),
+            'clean': dict(operation='replication_skip', target=clean,
+                          after=dict(after, last_sql_errno=1062, last_sql_error=_SKIP_CLEAN),
+                          message="Skipped transaction %s on channel '' (error 1062: %s).%s"
+                                  % (clean['gtid'], _SKIP_CLEAN, tail)),
+        }
+        for row in rows.values():
+            row.update(target=dbops.redact_value(row['target']), message=redact(row['message']),
+                       after=dbops.redact_value(row['after']) if row.get('after') else None)
+        return self._store(rows, version)
+
+    def _store(self, rows, version):
+        """Insert *rows* (target, after and message as 3.7.0 stored them)
+        under a done marker of scrub *version*."""
+        WorkspaceStore(self.path)._connect().close()
+        ids = {}
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            for name, row in rows.items():
+                ids[name] = _insert_raw_audit(
+                    conn, operation=row['operation'], status=row.get('status', 'ok'), engine='mysql',
+                    statements=['/*myflames:replication-skip*/ SET GTID_NEXT = \'%s\'' % _SKIP_GTID],
+                    target=json.dumps(row['target'], ensure_ascii=False),
+                    after=json.dumps(row['after'], ensure_ascii=False) if row.get('after') else None,
+                    message=row['message'])
+            marker = {'inventory': workspace_store._secret_inventory_hash(), 'version': version,
+                      'phase': 'done', 'done': True}
+            for prefix, table, _columns, predicate, args in workspace_store._AUDIT_SCRUB_SOURCES:
+                marker[prefix + 'scrubbed_rowid'] = conn.execute(
+                    'SELECT COALESCE(MAX(rowid), 0) FROM %s WHERE 1 = 1%s' % (table, predicate),
+                    args).fetchone()[0]
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                         (workspace_store._AUDIT_REDACTION_SETTING, json.dumps(marker, sort_keys=True)))
+            conn.commit()
+        return ids, self._rows()
+
+    def _rows(self):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            return {row[0]: row[1:] for row in conn.execute('SELECT id, target, after, message FROM audit')}
+
+    def _assert_scrubbed(self, ids, before):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        rows = self._rows()
+        records = {record['id']: record for record in store.audit_records()}
+        for name in ('worker', 'refused', 'loop'):
+            for text in rows[ids[name]] + (json.dumps(records[ids[name]], ensure_ascii=False),):
+                self.assertNotIn(SKIP_PW, text or '', name)
+        self.assertNotIn(SKIP_PW.encode('utf-8'), self.path.read_bytes())
+        worker = records[ids['worker']]
+        # The number and replication.TEXT_HIDDEN, as the Replication view shows
+        # an applier text whose statement carried a credential.
+        from myflames.replication import TEXT_HIDDEN as omitted
+        self.assertEqual(worker['target']['worker_error']['message'], 'ERROR 1064: ' + omitted)
+        self.assertEqual(worker['target']['last_sql_error'], 'Worker 1 stopped: an earlier failure.')
+        self.assertEqual(worker['after']['last_sql_error'], 'ERROR 1064: ' + omitted)
+        self.assertEqual(worker['message'], "Skipped transaction aaaaaaaa-0000-0000-0000-000000000001:5 on channel '' "
+                         "(error 1064: ERROR 1064: %s). The skipped transaction is missing on this replica now; "
+                         "verify the affected tables." % omitted)
+        self.assertIn('the error message is now ERROR 1064: %s; the error time is now 2026-11-30 10:05:00): '
+                      % omitted, records[ids['refused']]['message'])
+        self.assertEqual(records[ids['loop']]['message'], 'Error 1064: ERROR 1064: ' + omitted)
+        # Rows without a credential keep their bytes.
+        self.assertEqual(rows[ids['clean']], before[ids['clean']])
+        marker = json.loads(sqlite3.connect(str(self.path)).execute(
+            'SELECT value FROM settings WHERE key = ?', (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()[0])
+        self.assertEqual(marker['version'], workspace_store._AUDIT_SCRUB_VERSION)
+        self.assertTrue(marker['done'])
+
+    def test_3_7_0_store_hides_echoes_in_skip_rows(self):
+        ids, before = self._seed(version=4)
+        for name in ('worker', 'refused', 'loop'):
+            self.assertIn(SKIP_PW, ' '.join(text or '' for text in before[ids[name]]), name)
+        self._assert_scrubbed(ids, before)
+
+    def test_prerelease_stores_at_5_to_7_are_scrubbed_once(self):
+        # 7: a 3.7.1 pre-release marked the store done before its scan
+        # projected skip rows (FXSEC-R2 R1, R2).
+        for version in (5, 6, 7):
+            with self.subTest(version=version):
+                if self.path.exists():
+                    self.path.unlink()
+                ids, before = self._seed(version=version)
+                self._assert_scrubbed(ids, before)
+                after = self._rows()
+                with mock.patch.object(dbops, 'redact', wraps=dbops.redact) as redact:
+                    WorkspaceStore(self.path)._connect().close()
+                self.assertEqual(redact.call_count, 0)
+                self.assertEqual(self._rows(), after)
+
+    def _seed_ending_at_the_password(self, version):
+        """The skip result (single-threaded and worker) and refusal rows
+        3.7.0 stored for a failed statement that ends at the password: the
+        stored message stops at the statement's '[redacted]', without the
+        ")." and the closing sentences (the 1231 refusal too)."""
+        identity = {'channel': '', 'method': 'empty_gtid_transaction', 'server_identity': {'server_uuid': 'u1'},
+                    'last_sql_error_timestamp': '2026-11-30 10:00:00', 'gtid': _SKIP_GTID,
+                    'position': {'relay_log_file': 'r.1', 'relay_log_pos': 4, 'exec_file': 'b.1', 'exec_pos': 4},
+                    'source': {'host': 'src', 'port': 3306, 'uuid': None, 'server_id': 1}}
+        after = {'present': True, 'io_running': 'Yes', 'sql_running': 'No', 'lag_s': None, 'status': 'problem'}
+        rows = {}
+        for name, (errno, text) in _SKIP_AT_END.items():
+            refused = dict(identity, last_sql_errno=1062, last_sql_error='old text',
+                           worker_error={'errno': 1062, 'message': 'old worker text',
+                                         'timestamp': '2026-11-30 10:00:00', 'table': None})
+            rows[name + '/refused'] = dict(
+                operation='replication_skip', status='refused', target=refused,
+                message="Channel '' changed since you confirmed (the error number is now %d; the error message is "
+                        "now %s[redacted]' at source log binlog.000002, end_log_pos 1189; %s" % (errno, text, text))
+            if name == '1231':
+                continue  # 3.7.0 hid its skip results from the value's quote on (no password left).
+            rows[name + '/skip'] = dict(
+                operation='replication_skip', status='error',
+                target=dict(identity, last_sql_errno=errno, last_sql_error=text),
+                after=dict(after, last_sql_errno=errno, last_sql_error=text, passed=False),
+                message="The skip script completed for transaction %s on channel '' (error %d: %s"
+                        % (_SKIP_GTID, errno, text))
+            rows[name + '/worker'] = dict(
+                operation='replication_skip', status='ok',
+                target=dict(identity, last_sql_errno=3030, last_sql_error='Worker 2 stopped: an earlier failure.',
+                            worker_error={'errno': errno, 'message': _SKIP_WORKER_PREFIX + text,
+                                          'timestamp': '2026-11-30 10:00:00', 'table': None}),
+                after=dict(after, last_sql_errno=0, last_sql_error=None, passed=True),
+                message="Skipped transaction %s on channel '' (error %d: %s%s"
+                        % (_SKIP_GTID, errno, _SKIP_WORKER_PREFIX, text))
+        return self._store(rows, version)
+
+    def test_3_7_0_messages_that_end_at_the_password_are_hidden(self):
+        # FXSEC-R2 R2: without the closing mark the quoted text runs to the
+        # end of the message. 7: a pre-release store marked done before this.
+        from myflames.replication import TEXT_HIDDEN
+        for version in (4, 7):
+            with self.subTest(version=version):
+                if self.path.exists():
+                    self.path.unlink()
+                ids, before = self._seed_ending_at_the_password(version)
+                self.assertEqual(len(ids), 10)
+                for name, row_id in ids.items():
+                    self.assertIn(SKIP_PW, ' '.join(text or '' for text in before[row_id]), name)
+                records = {record['id']: record for record in WorkspaceStore(self.path).audit_records()}
+                rows = self._rows()
+                for name, row_id in ids.items():
+                    for label, text in zip(('target', 'after', 'message', 'record'),
+                                           rows[row_id] + (json.dumps(records[row_id], ensure_ascii=False),)):
+                        self.assertNotIn(SKIP_PW, text or '', '%s %s' % (name, label))
+                    self.assertIn(TEXT_HIDDEN, records[row_id]['message'], name)
+                self.assertNotIn(SKIP_PW.encode('utf-8'), self.path.read_bytes())
+                self.assertEqual(records[ids['create/skip']]['message'],
+                                 "The skip script completed for transaction %s on channel '' (error 1064: "
+                                 "ERROR 1064: %s" % (_SKIP_GTID, TEXT_HIDDEN))
+                self.assertEqual(records[ids['1231/refused']]['message'],
+                                 "Channel '' changed since you confirmed (the error number is now 1231; the error "
+                                 "message is now ERROR 1231: %s" % TEXT_HIDDEN)
+
+
+
+CAPTURE_PW = 'CapturePw-1'
+CAPTURE_QUERY = "SELECT id FROM app.users WHERE pw = PASSWORD('%s')" % CAPTURE_PW
+L2_PW = 'L2Backlog-8'
+L2_SQL = "ALTER USER app IDENTIFIED BY '%s'" % L2_PW
+PLAN_RAW = (Path(__file__).resolve().parent / 'mysql-explain-json-sample.json').read_text(encoding='utf-8')
+
+
+class TestInvestigationScrubFollowUp(unittest.TestCase):
+    """FXSEC-AB L2 and L3: the capture statement of an investigation's plan,
+    the scan order behind an audit backlog, a failed or unreadable row, and
+    reads of rows the pass has not certified yet."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        env = mock.patch.dict(os.environ, {'HOME': self.temp.name, 'USERPROFILE': self.temp.name,
+                                           'MYFLAMES_SECRET_BACKEND': 'vault'})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
+        self.path = Path(self.temp.name) / '.myflames' / 'workspace.sqlite3'
+        self.store = WorkspaceStore(self.path)
+        self.store._connect().close()
+
+    def _bundle(self, name, sql=L2_SQL, extra=(), capture_query=None):
+        item = {'id': 'e1', 'kind': 'sessions', 'captured_at': '2026-12-01T10:00:00Z', 'title': 'Sessions',
+                'text': sql, 'note': sql, 'data': {'sessions': [{'id': 1, 'info': sql}]}}
+        plans = []
+        if capture_query is not None:
+            plans.append({'id': 'p1', 'name': 'Plan', 'raw': PLAN_RAW, 'notes': '',
+                          'capture': {'schema_version': 'capture-1.0', 'mode': 'explain', 'raw': '',
+                                      'query': capture_query, 'engine': 'mysql', 'server_version': '8.4.11',
+                                      'captured_at': '', 'conditions': ''}})
+        return {'schema_version': 'investigation-1.0', 'name': name, 'notes': '', 'tags': [], 'baseline_id': '',
+                'plans': plans, 'evidence': [item] + list(extra)}
+
+    def _sql(self, statement, args=(), commit=False):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            rows = conn.execute(statement, args).fetchall()
+            if commit:
+                conn.commit()
+            return rows
+
+    def _insert(self, key, payload):
+        """A row as 3.7.0 (or a damaged copy) left it, with no scrub marker,
+        so the next open scans every source as for a 3.7.0 store."""
+        self._sql("INSERT INTO records VALUES (?, 'investigation', '2026-12-01T00:00:00.000000+00:00', ?)",
+                  (key, payload if isinstance(payload, str) else json.dumps(payload)), commit=True)
+        self._forget_marker()
+
+    def _forget_marker(self):
+        self._sql('DELETE FROM settings WHERE key = ?', (workspace_store._AUDIT_REDACTION_SETTING,), commit=True)
+        self.store.__dict__.pop('_audit_secret_scrub_state', None)
+
+    def _payload(self, key):
+        return self._sql('SELECT payload FROM records WHERE id = ?', (key,))[0][0]
+
+    def _session_text(self):
+        return self._sql('SELECT state FROM session')[0][0] or ''
+
+    def _raw_session(self, sql=L2_SQL):
+        self.store.load_session()
+        self._sql('UPDATE session SET state = ? WHERE id = 1',
+                  (json.dumps({'version': 1, 'editor': {'tabs': [{'id': 't1', 'name': 'x', 'sql': sql}]}}),),
+                  commit=True)
+        self._forget_marker()
+
+    def _open(self):
+        WorkspaceStore(self.path)._connect().close()
+
+    def test_l3_capture_query_is_redacted_at_save_and_by_the_scrub(self):
+        saved = self.store.save('investigation', self._bundle('saved', sql='SELECT 1', capture_query=CAPTURE_QUERY))
+        payload = self._payload(saved['id'])
+        self.assertNotIn(CAPTURE_PW, payload)
+        self.assertIn("PASSWORD('[redacted]')", self.store.get('investigation', saved['id'])['plans'][0]['capture']['query'])
+        self._insert('old', self._bundle('old', sql='SELECT 1', capture_query=CAPTURE_QUERY))
+        self.assertIn(CAPTURE_PW, self._payload('old'))
+        self._open()
+        self.assertNotIn(CAPTURE_PW, self._payload('old'))
+        self.assertNotIn(CAPTURE_PW.encode('utf-8'), self.path.read_bytes())
+        # The record is still a valid bundle.
+        workspace_store.validate_bundle(json.loads(self._payload('old')))
+
+    def test_l2a_small_sources_are_scrubbed_on_the_first_open_behind_an_audit_backlog(self):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            for n in range(400):
+                _insert_raw_audit(conn, operation='editor_run',
+                                  statements=['UPDATE t SET a = %d WHERE id = 1' % n])
+            conn.commit()
+        self._raw_session()
+        self._insert('inv', self._bundle('inv'))
+        # Each audit row costs 10 ms of the 0.5 s budget: the first open scans
+        # about 50 of them.
+        clock = [0.0]
+        real = workspace_store._scrub_audit_row
+
+        def slow(*args, **kwargs):
+            clock[0] += 0.01
+            return real(*args, **kwargs)
+        with mock.patch('time.monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(workspace_store, '_scrub_audit_row', side_effect=slow):
+            self._open()
+        self.assertNotIn(L2_PW, self._payload('inv'))
+        self.assertNotIn(L2_PW, self._session_text())
+        self.assertFalse(json.loads(self._sql('SELECT value FROM settings WHERE key = ?', (
+            workspace_store._AUDIT_REDACTION_SETTING,))[0][0])['done'], 'the audit backlog is still pending')
+
+    def test_l2b_a_failed_row_is_retried_on_a_later_open(self):
+        self._insert('a', self._bundle('a'))
+        self._insert('b', self._bundle('b'))
+        real, calls = workspace_store._scrub_investigation_row, []
+
+        def boom(payload):
+            calls.append(1)
+            if len(calls) == 1:
+                raise MemoryError('row too large')
+            return real(payload)
+        with mock.patch.object(workspace_store, '_scrub_investigation_row', side_effect=boom):
+            self._open()
+        self._open()
+        for key in ('a', 'b'):
+            self.assertNotIn(L2_PW, self._payload(key), key)
+        self.assertNotIn(L2_PW.encode('utf-8'), self.path.read_bytes())
+
+    def test_l2b_an_unreadable_evidence_item_is_blanked_and_its_neighbours_scrubbed(self):
+        deep = current = {}
+        for _ in range(260):
+            current['k'] = {}
+            current = current['k']
+        current['info'] = L2_SQL
+        self._insert('deep', self._bundle('deep', extra=[
+            {'id': 'e2', 'kind': 'locks', 'captured_at': '2026-12-01T10:00:00Z', 'title': 'Locks',
+             'text': 'locks ' + L2_SQL, 'data': deep}]))
+        self._insert('bad', '{"evidence": [')
+        self._insert('later', self._bundle('later'))
+        self._open()
+        for key in ('deep', 'later'):
+            self.assertNotIn(L2_PW, self._payload(key), key)
+        evidence = json.loads(self._payload('deep'))['evidence']
+        self.assertIn('[redacted]', evidence[0]['text'])
+        self.assertEqual(evidence[1]['data'], None)
+        self.assertEqual(evidence[1]['text'], workspace_store.EVIDENCE_UNREADABLE_NOTE)
+        self.assertEqual((evidence[1]['id'], evidence[1]['kind']), ('e2', 'locks'))
+        self.assertTrue(self._sql('SELECT value FROM settings WHERE key = ?', (
+            workspace_store._AUDIT_REDACTION_SETTING,)))
+
+    def test_l2c_reads_project_rows_the_pass_has_not_certified(self):
+        from myflames import ui
+        self._raw_session()
+        self._insert('inv', self._bundle('inv', capture_query=CAPTURE_QUERY))
+        with mock.patch.object(WorkspaceStore, '_scrub_audit_secrets', lambda self, conn: None):
+            store = WorkspaceStore(self.path)
+            got = store.get('investigation', 'inv')
+            ws = type('WS', (), {})()
+            ws.store = store
+            via_api = ui.api_response('/api/investigations/get', {'id': 'inv'}, ws)
+            session = store.load_session()
+            listed = store.list_investigations()
+        self.assertEqual([item['id'] for item in listed['items']], ['inv'])
+        for label, value in (('get', got), ('api', via_api), ('load_session', session), ('list', listed)):
+            text = json.dumps(value, ensure_ascii=False)
+            self.assertNotIn(L2_PW, text, label)
+            self.assertNotIn(CAPTURE_PW, text, label)
+        self.assertIn('[redacted]', got['evidence'][0]['text'])
+        self.assertIn(L2_PW, self._payload('inv'), 'a read never rewrites the row')
+        # Once certified, a read returns the stored record without redacting.
+        self._open()
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        with mock.patch.object(dbops, 'redact', wraps=dbops.redact) as redact:
+            certified = store.get('investigation', 'inv')
+            store.load_session()
+        self.assertEqual(redact.call_count, 0)
+        self.assertEqual(certified['evidence'], json.loads(self._payload('inv'))['evidence'])
+
+    def test_r4_audit_reads_project_rows_behind_an_unfinished_pass(self):
+        # FXSEC-R2 R4: the audit source is scanned after the investigations.
+        # A 3.7.0 row the first open cannot reach reads as the pass would
+        # store it, in the Audit log and in an object's change history.
+        rds_pw = 'RdsPw-audit'
+        rds_call = "CALL mysql.rds_set_external_source('h', 3306, 'repl', '%s', 'f', 4, 1)" % rds_pw
+        index = {'schema': 's', 'table': 't', 'index': 'i'}
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            listed = _insert_raw_audit(conn, operation='editor_run', statements=[rds_call])
+            changed = _insert_raw_audit(conn, operation='editor_run', target={'alter_table': index},
+                                        statements=['ALTER TABLE s.t ADD INDEX i (a)', rds_call])
+            conn.commit()
+        self._insert('a', self._bundle('a'))
+        self._insert('b', self._bundle('b'))
+        # Each investigation costs a whole 0.5 s budget: every open stops
+        # in that source, before the audit table.
+        clock = [0.0]
+        real = workspace_store._scrub_investigation_row
+
+        def slow(payload):
+            clock[0] += 1.0
+            return real(payload)
+        with mock.patch('time.monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(workspace_store, '_scrub_investigation_row', side_effect=slow):
+            store = WorkspaceStore(self.path)
+            records = store.audit_records()
+            history = store.audit_object_records('db.local:3306', 'index', index)
+        self.assertEqual(sorted(record['id'] for record in records), sorted([listed, changed]))
+        self.assertEqual([record['id'] for record in history], [changed])
+        for label, value in (('audit_records', records), ('audit_object_records', history)):
+            self.assertNotIn(rds_pw, json.dumps(value, ensure_ascii=False), label)
+        self.assertIn('[redacted]', ' '.join(records[0]['statements']))
+        # The pass has not reached the audit rows: the read projected them.
+        stored = self._sql('SELECT statements FROM audit')
+        self.assertTrue(all(rds_pw in row[0] for row in stored))
+        self.assertFalse(json.loads(self._sql('SELECT value FROM settings WHERE key = ?', (
+            workspace_store._AUDIT_REDACTION_SETTING,))[0][0])['done'])
 
 if __name__ == '__main__':
     unittest.main()

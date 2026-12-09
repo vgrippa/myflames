@@ -7,6 +7,7 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
 - [Feature contracts](#feature-contracts)
   - [Local UI](#local-ui)
   - [Release sync](#release-sync)
+  - [Microsoft Store submission](#microsoft-store-submission)
   - [Release notes](#release-notes)
   - [Shared view presentation](#shared-view-presentation)
   - [Chart runtime](#chart-runtime)
@@ -675,8 +676,10 @@ cross-compile, so `.github/workflows/windows-desktop.yml` builds the backend on 
 Windows runner, packages the installer, runs the packaged smoke on
 `dist/win-unpacked` and uploads the installer with its SHA-256; releases attach
 that artifact (`myflames-<version>-windows-x64-setup.exe` and its `.sha256`,
-from the workflow run of the release commit) as an unsigned preview until
-Windows crash supervision and signing land. Windows quits with
+from the workflow run of the release commit) as an unsigned preview (the
+Microsoft Store copy from the same workflow run is signed by Microsoft; see
+[Microsoft Store submission](#microsoft-store-submission)) until Windows crash
+supervision and installer signing land. Windows quits with
 `taskkill /PID backend /T /F`, run by absolute path from `%SystemRoot%\System32`,
 and is unsigned. Crash supervision is partial
 there: an SSH tunnel's ssh.exe ends with the backend however the backend ends
@@ -908,21 +911,29 @@ so the new version opens. The Windows installer is unsigned: the update is
 trusted through HTTPS from GitHub's release hosts and the SHA-256 published in
 the same release, and an Authenticode publisher check is to be added when
 Windows signing lands. A copy installed from the Microsoft Store (Electron sets
-`process.windowsStore` only for an MSIX/AppX package) never updates in place:
+`process.windowsStore` only for an MSIX/AppX package) never updates in place
+and never checks GitHub for updates automatically:
 `myflames:update-support` answers `supported: false`, `store: true` and the
 reason "The Microsoft Store installs updates for this copy of myflames.",
-`myflames:update-prepare` refuses, and the Software update dialog shows that
-reason without **Update** or **Download update** (the GitHub installer would
-add a second, separate copy); the Store delivers its updates. macOS never
-reads the flag. A Store copy's data folder is `myflames-desktop-store`, never
+`myflames:update-prepare` refuses, the automatic check in `updateStatus.ts`
+waits for `myflames:update-support` to settle before its first tick and skips
+whenever `store === true`, **Settings > Updates and news** shows **Check for
+updates automatically** disabled with that reason without changing its stored
+value, and the Software update dialog (still reachable via a manual **Check
+for updates** click) shows that reason without **Update** or **Download
+update** (the GitHub installer would add a second, separate copy); the Store
+delivers its updates. macOS never reads the flag. A Store copy's data folder is `myflames-desktop-store`, never
 an NSIS install's `myflames-desktop`. Windows creates a Store copy's new
 folders under `%APPDATA%` and `%LOCALAPPDATA%` in the package's LocalCache, so
 `main.cjs` creates the data and machine-local folders with `createDataFolder`,
 which returns the real path after creating the folder and checks it again;
 the backend HOME and store are checked against that path. A release submits
-the Store package from the release commit's push run on master
-(`scripts/fetch_store_package.py`). Packaging and the Store identity: `apps/desktop/README.md`,
-"Build the Microsoft Store package". When a dump, restore or clone is running, **Restart to
+the Store package from the release commit's push run on master through
+`scripts/store_submit.py` and `.github/workflows/store-submit.yml` (reusing
+`scripts/fetch_store_package.py`; see
+[Microsoft Store submission](#microsoft-store-submission)). Packaging and the
+Store identity: `apps/desktop/README.md`, "Build the Microsoft Store package".
+When a dump, restore or clone is running, **Restart to
 update** first says "A dump is running. Restarting stops it before it
 finishes." and offers **Restart anyway**; other work in progress (an open
 editor transaction, an import, a file transfer, a skip loop) stops as it does
@@ -1410,6 +1421,12 @@ are the contracts of the tools that check them.
   the id order, that the first macOS
   file in GitHub's list, by the 3.3.3 rule (`legacy_macos_choice`), is the DMG,
   and that the evidence binds the attached installer to the tag commit's CI run.
+  Microsoft Store releases do not attach `.appx` or `.msix` packages to GitHub
+  releases; `scripts/check_release_assets.py` refuses them.
+- **Microsoft Store submission.** After the GitHub release is published, the
+  `Microsoft Store` workflow (`.github/workflows/store-submit.yml`) submits the
+  release commit's `.appx` package once its WACK report passes
+  ([Microsoft Store submission](#microsoft-store-submission)).
 - **`.github/workflows/docs-sync.yml`** (`contents: read`; `contents: write`
   only in the release job). On a pull request to master (also when its labels
   change): a change under `apps/workspace/src/`, `apps/desktop/` (not
@@ -1504,6 +1521,210 @@ and exits 1 on any, 0 otherwise; stdlib only. The Docs and release sync
 pull-request check runs it next to `check_release_sync.py` when the version
 changes. `test/test_release_verification.py` covers each rule against a
 fixture git repository.
+
+### Microsoft Store submission
+
+Store ID `9NS0NZGL63LF` (live since 2026-12-02 with package `3.7.0.0`,
+submission 1 made in Partner Center; Windows 10 version 1809 / build 17763
+or later, x64) uses Identity Name `ViniciusGrippa.myflames`, Publisher
+`CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E` and Package Family Name
+`ViniciusGrippa.myflames_y4hxs55rx2ny4`. An API-created submission must be
+changed and committed only through the API, and each update requires a higher
+package version with the fourth version part kept `0` (`<version>.0`).
+`scripts/store_submit.py` (stdlib only) calls the Microsoft Store v1.0
+submission API directly instead of the third-party `msstore` .NET preview CLI
+so the client secret stays in reviewed stdlib code.
+
+- **CLI (`scripts/store_submit.py`).**
+  `python3 scripts/store_submit.py submit --commit <40 hex> --version X.Y.Z --out <new folder> [--publish-mode manual|immediate] [--replace-pending] [--dry-run]`
+  (`--publish-mode` defaults to `manual`) and
+  `python3 scripts/store_submit.py status --out <new folder>`.
+  Exit codes: `0` success, `1` refused or failed (one line saying why, then any
+  Store error codes), `2` usage error.
+- **Submission steps and refusals (`submit`, stopping at the first failure).**
+  1. *Inputs*: `--commit` must be 40 lowercase hex characters, `--version` must
+     match `^\d+\.\d+\.\d+$`, and `--out` must not already exist (created new);
+     validated by the script because workflow inputs arrive through `env`.
+  2. *Release* (`gh api` with `GH_TOKEN` from env, repository
+     `vgrippa/myflames` hard-coded): release `v<version>` exists, is not a draft
+     and not a prerelease; tag `v<version>` resolves to `<commit>`
+     (dereferencing an annotated tag); `<commit>` is on `master`: the exact
+     `refs/heads/master` ref is read and GitHub's compare API must report
+     `<commit>` as the merge base with status `ahead` or `identical` (a run on
+     a tag named `master` also reports `head_branch` `master`, so the run
+     alone proves nothing; `fetch_store_package.py` makes the same check);
+     `apps/desktop/package.json` at `<commit>` has `"version": "<version>"`.
+     An access token outside `[A-Za-z0-9._~+/=-]` is refused, and any
+     unexpected error prints one line with its type only.
+  3. *Package and WACK gate*: imports and runs `scripts/fetch_store_package.py`
+     (never copying its logic) to download the `myflames-windows-x64-store`
+     artifact from `<commit>`'s successful push run of `Windows desktop` on
+     `master` into `<out>/package` and check its `.sha256`, identity and
+     `<version>.0` version (recording file name and SHA-256), and downloads the
+     `windows-store-wack-report` artifact from that same run, refusing to submit
+     unless `wack-report.xml` exists and its `OVERALL_RESULT` is `PASS` or
+     `WARNING` (a `WARNING` baseline exists because 3.7.0 itself reports
+     `WARNING`: the optional Blocked executables test and DPIAwareness). The
+     WACK artifact must also hold the `.sha256` of the package it tested, and
+     that digest must equal the downloaded package's, so a re-run that rebuilt
+     the package cannot pass on an older report.
+  4. *Release notes*: reads `docs/release-notes/<version>.md` at `<commit>` via
+     `gh api repos/vgrippa/myflames/contents/...?ref=<commit>`, converts
+     Markdown to plain text (drops heading markers and emphasis, keeps link text
+     and `- ` bullets), appends
+     `Full release notes: https://github.com/vgrippa/myflames/releases/tag/v<version>`,
+     and fits within the Store's 1,500-character limit, cutting at a bullet
+     boundary when longer. A Markdown source over 200,000 characters is refused
+     before conversion.
+  5. *Certification notes*: reads
+     `apps/desktop/store/notes-for-certification.txt` at `<commit>` (if present
+     there) into `notesForCertification`, telling Microsoft's testers what
+     myflames is, that most views require a MySQL or MariaDB server while Learn
+     lessons and opening a saved plan file work with no server, why
+     `runFullTrust` is required (Electron desktop app with a bundled Python
+     backend on loopback running user-chosen database client tools), and that
+     there is no account, sign-in or purchases.
+  6. *Dry run (`--dry-run`)*: stops here, writes `<out>/plan.json` (release,
+     package, release notes text, certification notes, publish mode and the
+     submission fields that would change), needs no Store secrets and makes zero
+     Store requests.
+  7. *Store API* (constants: token host `login.microsoftonline.com`, API host
+     `manage.devcenter.microsoft.com`, base
+     `https://manage.devcenter.microsoft.com/v1.0/my/`, application
+     `9NS0NZGL63LF`):
+     - *Token*: OAuth2 client credentials
+       (`resource=https://manage.devcenter.microsoft.com`) at
+       `https://login.microsoftonline.com/<tenant>/oauth2/token`; tenant ID must
+       be a GUID. Credentials come only from the three environment variables
+       (never on `argv`, never printed, never written to `--out`), and token
+       endpoint error text is shown with the secret and client ID redacted.
+     - *Application, version and listing checks*: `GET` the application. A
+       `pendingApplicationSubmission` refuses (`"a pending submission <id> exists in Partner Center; finish or delete it there, or run again with --replace-pending"`)
+       unless `--replace-pending` is set. Next `GET` the last published
+       submission and verify both that its packages' highest version is
+       strictly lower than `<version>.0` and that it has an `en-us` `baseListing`
+       (the listing check), refusing before any mutation if either fails. Only
+       after both the version check and the listing check pass does
+       `--replace-pending` `DELETE` an existing pending submission.
+     - *Create and edit*: `POST` a new submission (copy of the last published
+       one). Mark every existing `applicationPackages` entry
+       `fileStatus: PendingDelete`, append
+       `{fileName: <package file name>, fileStatus: PendingUpload, minimumDirectXVersion: None, minimumSystemRam: None}`,
+       set `listings["en-us"].baseListing.releaseNotes`, set
+       `notesForCertification`, set `targetPublishMode` to `Manual` or
+       `Immediate`, keep everything else as copied, and `PUT`.
+     - *Upload*: create a zip containing only the `.appx` at the zip root and
+       upload it to `fileUploadUrl`, which must use `https` on a host ending in
+       `.blob.core.windows.net` (refused otherwise), via Azure Blob REST using
+       `Put Block` (4 MiB blocks with `Content-MD5` and `x-ms-version: 2019-12-12`)
+       and `Put Block List` (never a single `Put Blob`, so packages over the
+       single-blob limit succeed). The SAS URL is a credential: never print or
+       write it, and never send `Authorization` to the blob host.
+     - *Commit and poll*: `POST .../commit` and poll `.../status` every 30 s for
+       up to 20 minutes while status is `CommitStarted`, printing each new
+       status. Any `*Failed` status exits 1 with `statusDetails` error codes and
+       details; `PreProcessing`, `Certification` or later exits 0
+       (`"in certification; Microsoft emails the result"`).
+  8. *Failure cleanup and output*: if a failure happens after the draft
+     submission is created and before the commit `POST` is sent (upload URL
+     check, edit, `PUT` or blob upload), `store_submit.py` deletes that draft
+     submission on a best-effort basis and writes a partial submission record to
+     `<out>/store-submission-<version>.json` before exiting 1. Once the commit
+     `POST` is sent, `store_submit.py` never deletes the submission (commit
+     failures, lost commit answers, status polling errors, non-object status
+     payloads and timeouts write `<out>/store-submission-<version>.json` with
+     `submission_id`, the last known status, `failed_step` and
+     `"cleanup": "none (commit sent)"` before exiting 1). On completion it
+     writes `<out>/store-submission-<version>.json` (`version`, `commit`,
+     `package` `{file, sha256}`, `store_id`, `submission_id`, `publish_mode`,
+     `status`, `status_details` with codes and details only,
+     `release_notes_chars`, `created_at`, `finished_at`).
+- **`status` subcommand.** Obtains a token, `GET`s the application and the
+  pending submission's status (or last published submission when none is
+  pending), prints status and status details (errors and warnings), and writes
+  `<out>/store-status.json` under the same redaction rules; certification report
+  links are never printed or written (they are signed links and the Actions log
+  is public).
+- **HTTP, `gh` isolation and output redaction.** Every HTTP call uses `urllib`
+  with an opener that refuses 3xx redirects as errors, a 60 s timeout and
+  `https` only. Idempotent requests (`GET`, `PUT`, `DELETE`, Azure Blob block
+  uploads and token requests) retry up to 3 times with backoff on 429, 5xx and
+  connection errors; non-idempotent requests (`POST` to create a submission and
+  `POST .../commit`) are not retried and are reconciled against submission state
+  instead. `Authorization` goes only to `manage.devcenter.microsoft.com`, token
+  requests go only to `login.microsoftonline.com`, and a transport seam lets
+  tests replace the network. `gh` subprocesses run with an environment stripped
+  of the Store credentials (`MYFLAMES_STORE_TENANT_ID`,
+  `MYFLAMES_STORE_CLIENT_ID` and `MYFLAMES_STORE_CLIENT_SECRET`). No token,
+  `MYFLAMES_STORE_CLIENT_SECRET`, `MYFLAMES_STORE_CLIENT_ID`, SAS URL or
+  certification report link ever appears in stdout, stderr, `--out` files or
+  workflow artifacts.
+- **Workflow (`.github/workflows/store-submit.yml`) and `microsoft-store`
+  environment.** `name: Microsoft Store`, `on: workflow_dispatch` only, with
+  inputs `action` (`submit` | `status`, default `submit`), `version` (string,
+  required), `commit` (string, required for `submit`), `publish_mode` (`manual`
+  | `immediate`, default `manual`), `replace_pending` (boolean, default
+  `false`) and `dry_run` (boolean, default `false`). Uses
+  `permissions: {contents: read, actions: read}`,
+  `concurrency: {group: microsoft-store, cancel-in-progress: false}`,
+  `actions/checkout` with `persist-credentials: false`, Python 3.14 via
+  `actions/setup-python`, every action pinned by its full commit SHA (the tag
+  as a comment), scripts run with `python3 -I`, and passes inputs to scripts
+  only through `env` (never `${{ inputs.* }}` inside `run:`). Its `run-name`
+  shows the action, version, commit, publish mode, `replace pending` and
+  `dry run` on the approval screen (display text only; the script validates
+  the commit and version itself). `StoreSubmitWorkflowInvariantsTest` pins
+  these guards. Job `rehearse` (when `dry_run`;
+  requires `action=submit`) uses no environment and no Store secrets, runs
+  `submit --dry-run` and uploads only the `--out` folder's top-level `*.json`
+  files (`store-out/*.json`, never the downloaded package) as
+  `store-plan-<version>`. Job `store` (when not `dry_run`) checks
+  `github.repository == 'vgrippa/myflames' && github.ref == 'refs/heads/master'`,
+  uses GitHub environment `microsoft-store` (required reviewer `vgrippa`,
+  admins cannot bypass, deployments only from branch `master`, holding secrets
+  `MYFLAMES_STORE_TENANT_ID`, `MYFLAMES_STORE_CLIENT_ID` and
+  `MYFLAMES_STORE_CLIENT_SECRET`), sets `timeout-minutes: 45`, passes the three
+  secrets and `GH_TOKEN: ${{ github.token }}` in `env`, and uploads only the
+  `--out` folder's top-level `*.json` files as `store-<action>-<version>` with
+  `if: always()` (never the `.appx` or upload `.zip`).
+- **WACK job (`store-wack` in `.github/workflows/windows-desktop.yml`).** Runs
+  after `installer` (which uploads `myflames-windows-x64-store`), on `push` to
+  `master` and `workflow_dispatch` only (never on `pull_request`), with
+  `continue-on-error: true` at the job level so WACK is advisory in CI and never
+  makes the `Windows desktop` run fail (GitHub releases and
+  `fetch_store_package.py` require that run to succeed). Downloads
+  `myflames-windows-x64-store`, signs a copy with a throwaway self-signed
+  code-signing EKU certificate whose subject is the Publisher CN
+  (`CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E`), trusts it in
+  `LocalMachine\TrustedPeople`, installs the signed copy, runs `appcert.exe reset`
+  and `appcert.exe test -packagefullname <full name> -reportoutputpath <abs path>`,
+  parses `OVERALL_RESULT` and failed tests from the report, passes the check step
+  only when `OVERALL_RESULT` is exactly `PASS` or `WARNING` (failing the job
+  with one clear line on `FAIL`, missing, `UNKNOWN` or any other value),
+  uploads the report, with the `.sha256` of the package it tested, as
+  `windows-store-wack-report` with `if: always()` (never uploading the signed
+  copy), and removes the installed package and certificate
+  (`if: always()`). If `appcert.exe` cannot run on the hosted runner (needing an
+  admin, interactive session), the job states that in one clear line. WACK gates
+  Store submission rather than the CI build: `scripts/store_submit.py` downloads
+  `windows-store-wack-report` from the same `Windows desktop` run and refuses to
+  submit unless `wack-report.xml` exists and its `OVERALL_RESULT` is `PASS` or
+  `WARNING` (a `WARNING` baseline exists because 3.7.0 itself reports
+  `WARNING`: the optional Blocked executables test and DPIAwareness).
+- **Tests (`test/test_store_submit.py`).** Stdlib `unittest` using a fake
+  GitHub (`gh` seam) and fake Store transport, covering: happy path (request
+  order, PUT edits, upload chunks, commit, status poll, output JSON); tag/commit
+  mismatch, draft release, prerelease, and `package.json` version mismatch
+  refused before any Store request; pending submission refused without
+  `--replace-pending` (no `POST`) and deleted only after the version and
+  listing checks then posted with `--replace-pending`; last published version
+  equal or higher refused; `http` or non-`.blob.core.windows.net` upload URL
+  refused; redirects refused; secret, client ID and SAS URL absent from stdout,
+  stderr and `--out` files (including echoed token error text); `Authorization`
+  never sent to the blob host; release notes within limit and ending with the
+  release link; `--dry-run` makes zero Store requests and runs without secrets;
+  `CommitFailed` exits 1 with codes; existing `--out` refused; bad commit or
+  version exits 2.
 
 ### Release notes
 
@@ -5107,14 +5328,22 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   (`history_list`), and so are a saved query's SQL, name and note
   (`saved_query_list`). Opening the store (`WorkspaceStore._connect` calling
   `_scrub_audit_secrets`) also rewrites the same secrets at rest in three
-  phases, `scan`, `vacuum` and `done`. Four sources are scanned, each with
-  its own rowid watermark: the audit table, editor history (`records` rows of
-  kind `editor_history`), parameter snapshots and saved queries (`records`
-  rows of kind `saved_query`). Every open checks for rows
+  phases, `scan`, `vacuum` and `done`. Six sources are scanned, each with
+  its own rowid watermark, in this order (the small ones first, so one open
+  cleans them even behind a large audit log): the saved session state (the
+  one `session` row, column `state`), saved investigations (`records` rows of
+  kind `investigation`), saved queries (`records` rows of kind
+  `saved_query`), editor history (`records` rows of kind `editor_history`),
+  the audit table and parameter snapshots. Every open checks for rows
   above the watermarks, so rows added later by an older version are scrubbed;
+  an investigation this version saves moves the watermark over its own row in
+  the same transaction (`_certify_scrubbed_write`, only when the marker is
+  `done` and no investigation row lies between the watermark and the new
+  rowid), because `validate_bundle` already applied the same redaction, so the
+  next open does not decode the bundle again;
   a full audit purge (`audit_purge` with 0 days) resets the watermark
   atomically. Deleting editor history (one entry, a profile's history or all
-  of it), a saved query or a parameter snapshot resets that source's
+  of it), a saved query, an investigation or a parameter snapshot resets that source's
   watermark in the same
   transaction, so reused rowids are scanned again. The scan runs in batches of
   `_AUDIT_SCRUB_BATCH` (200 rows), checking `_AUDIT_SCRUB_BUDGET_SECONDS`
@@ -5124,12 +5353,68 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   `PRAGMA secure_delete = ON`, updating only rows whose redacted serialization
   changed (`_scrub_audit_row` for the audit table, `_scrub_history_row` for
   editor history, `_scrub_parameter_snapshot` for snapshots,
-  `_scrub_saved_query_row` for saved queries). Since scrub version 4 the audit
+  `_scrub_saved_query_row` for saved queries, `_scrub_investigation_row` for
+  investigations: evidence `title`, `text` and `note` through `dbops.redact`
+  and `data` through `validate_session_state` then `dbops.redact_value`, as
+  `_validate_evidence` does at save, item by item (an item that raises one of
+  `_SCRUB_DATA_ERRORS` is replaced by `_blank_evidence_item`: its `id`,
+  `kind` and `captured_at`, the fixed `EVIDENCE_UNREADABLE_NOTE` as text and
+  note, no data; it never keeps its neighbours from being redacted), and each
+  plan's `capture.query` through `dbops.redact`, as `validate_bundle` does,
+  with the rewritten record's
+  `investigation_summaries` row deleted so the next list rebuilds it;
+  `_scrub_session_state` for the session: `validate_session_state` again, as
+  `save_session` does). A record or state the scrub leaves unchanged keeps its
+  stored bytes. Since scrub version 4 the audit
   scan redacts every row (`always=True` in `_redact_audit_fields`), not only
   rows naming an inventory variable, and stores `dbops._credential_message`
   when a statement changed and the status is `error` or `unknown`, as
-  `AuditTrail.complete` does at write time. A row whose
-  details cannot be read is blanked, and any error leaves the store usable:
+  `AuditTrail.complete` does at write time. Since version 7, rows of
+  replication skips (`replication_skip`, `replication_skip_loop`) also get
+  the Replication view's projection of the applier text (`_project_skip_audit`,
+  on the scan and on every Audit read): `last_sql_error` in `target` and
+  `after` and `worker_error.message` in `target`, with the error number stored
+  beside each, and the three 3.7.0 message forms that quote the text (skip
+  result "(error N: text).", loop "Error N: text", refusal "... is now text").
+  Since version 8 a skip result or refusal message that lost its closing mark
+  (the `).` before the result's closing sentence, `_SKIP_RESULT_ENDS`, or the
+  refusal's `_SKIP_REFUSAL_END`) quotes its text to the end of the message:
+  when the failed statement ends at the password, 3.7.0's `dbops.redact` read
+  the server's closing quote as a doubled one and hid the rest of the
+  message, those marks included.
+  3.7.0 stored these texts through `dbops.redact`, so `[redacted]` marks a
+  credential the statement carried: `replication.display_error` sees a
+  same-length stand-in there, and a text it hides becomes the error number
+  and `replication.TEXT_HIDDEN`, as in the Replication view (a number the row
+  does not hold is held to the 1064 echo rule and named nowhere). A row whose
+  details cannot be read is blanked (other sources: skipped). A row whose
+  scrub raises something other than `_SCRUB_DATA_ERRORS` (a `MemoryError`)
+  stops the pass before it, and the marker's `retry` (`[source prefix,
+  rowid]`) makes the next open try it once more; a second failure handles it
+  as a damaged row, so one row delays the rows after it by one open at most.
+  Reads do not wait for the pass: `get('investigation', ...)`,
+  `load_session` and the Library summary rebuild return what the pass would
+  store (`_project_uncertified` over `_scrub_investigation_row` or
+  `_scrub_session_state`) for a row it has not certified (`_scrub_certified`:
+  marker of this version and inventory, at or below the watermark when
+  `done`, else at or below the scan's `last_rowid`); a certified row is
+  returned as stored, with no redaction work. The Audit readers do the same
+  for the audit table, which is scanned after the investigations, so a large
+  set of them can keep the pass from it for some opens: `audit_records` (the
+  Audit log, its export and the recovery lookups) and `audit_object_records`
+  (an object's change history, which reads the marker in its one SELECT)
+  show a row above the audit source's certified rowid
+  (`_scrub_certified_to`) as `_scrub_audit_row` would store it
+  (`_audit_record(..., uncertified=True)`), then apply the usual read
+  redaction. A damaged session state that
+  is not certified restores nothing. Limit: a myflames older than 3.6.0 (it
+  keeps no marker) run on the same store after the upgrade can rewrite the
+  session row in place (rowid 1, already certified) or save an
+  investigation into the rowid of a deleted newest one (equal to the
+  watermark); that row is returned and exported as written until the next
+  scrub version. So can a 3.6.0 or 3.7.0 process whose own pass lost the
+  250 ms lock wait; when its pass runs, it sets the marker back to its own
+  version and the next open rescans everything. Any error leaves the store usable:
   lock contention or `sqlite3.Error` restores connection state, clears
   `_audit_secret_scrubbed`, never blocks opening the store, and retries on the
   next open. `done` is written only after `VACUUM` plus
@@ -5139,7 +5424,7 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   marker is stored in `settings` under `_AUDIT_REDACTION_SETTING`
   (`audit.redaction_inventory`, the SHA-256 `_secret_inventory_hash()` of
   sorted `dbops._SECRET_VARIABLES`) together with a scrub version
-  (`_AUDIT_SCRUB_VERSION`, currently 5: 3.7.1 scrubs copies stored by 3.7.0 again with the wider redaction), so adding a secret variable later or
+  (`_AUDIT_SCRUB_VERSION`, currently 8: 3.7.1 scrubs copies stored by 3.7.0 again with the wider redaction, version 6 adds investigations and the session state, version 7 the replication skip projection, and version 8 the skip messages stored without their closing mark, so a store a 3.7.1 pre-release marked at version 5, 6 or 7 is scanned once more), so adding a secret variable later or
   bumping the version scans stores already scrubbed once more without changing
   `STORE_VERSION`
   (`PRAGMA user_version`), allowing older myflames versions to keep reading
@@ -7645,7 +7930,7 @@ The error log report (`error-log-1.0`), in `myflames/error_log.py`. Read-only on
 - MariaDB has no SQL access to its error log, and `LOAD_FILE` is never used (it needs FILE, `secure_file_priv`, a world-readable file and a size under `max_allowed_packet`). The module reads the `@@log_error` file (relative names resolve against `@@datadir`) only when all of these hold: the connection host is `localhost`, `127.0.0.1`, `::1` or empty; `@@hostname` equals this computer's host name (case-insensitive, the whole name); the path is a readable regular file; at least one line parses as an error log line; and the latest startup banner in the bytes read names `@@version` (or `'<built version>' as '<@@version>'` when version was set at startup) and `@@port`, and was logged no earlier than two seconds before and at most `BANNER_WINDOW_S` (an hour) after the server's start (`CONVERT_TZ(UTC_TIMESTAMP() - INTERVAL Uptime SECOND, '+00:00', 'SYSTEM')`, the log's local time). The banner fields are bounded (128 characters, no newlines). It reads at most the last 1 MiB (`TAIL_BYTES`; a cut that lands on a line start keeps that line) and returns parsed entries only: `[ERROR]`, `[Warning]`, `[Note]` lines and `YYMMDD H:MM:SS [ERROR] ... got signal` crash headers (no thread id), each with at most `MAX_CONTINUATION` (100) continuation lines; MariaDB has no System level. Otherwise `available: false` with `reason` (`log_to_stderr`, `remote`, `other_host`, `not_found`, `not_readable`, `unrecognized_format`, `identity_unverified` for no banner or one older than this start, `identity_mismatch` for another version, port or start), `reason_text` and a `how_to_view` hint (`tail -n 200 -- <path>` on the server host, a `/` path kept as POSIX when myflames runs on Windows, words instead of a command when the path has control characters, or the service manager's log when `@@log_error` is empty). A denial during any MySQL read returns `denied` with no partial counts, codes or entries.
 - Envelope: `base_report` fields plus `available`, `reason`, `reason_text`, `how_to_view`, `source` (`performance_schema.error_log` or `file`), `settings`, `buffer` (MySQL) or `file` (MariaDB), `server_started`, `counts` and `counts_current_run` (system, error, warning, note), `codes` (the 20 most frequent code, level and subsystem groups), `entries` (newest first, `limit` 1 to 1000, default 200, after the `levels` filter), `entries_total`, `summary` (`watch` when the current run logged an Error, never `problem`, `unknown` when not available) and `notes`.
  With `--json`, the complete `error-log-1.0` envelope (`available: false`, `reason`, `reason_text`, `how_to_view`) is also written to stdout or `-o`; text mode emits only the stderr message. Connection/setup failures still have no payload.
-- UI: Server > Overview > Error log (`ErrorLog.tsx`), after InnoDB. It reads when opened on screen, once per connection (Refresh and Refresh all read again; no Load button), and a server whose log cannot be read shows the reason once in its summary, with `how_to_view` prose separate from copyable commands and no duplicate gate; level filter, text filter, "This run only", Entries and By code segments, inspector with the full message. Endpoint `POST /api/live/error-log` (`limit`, `levels`; saved-password helper, `query_timeout` 30). Tests: `test/test_error_log.py` (replays in `test/fixtures/perf/error-log-*.json`, MariaDB file cases in a temporary directory) and `apps/workspace/test/errorlog.mjs` (`npm run test:errorlog`).
+- UI: Server > Overview > Error log (`ErrorLog.tsx`), after InnoDB. It reads when opened on screen, once per connection (Refresh and Refresh all read again; no Load button), and a server whose log cannot be read shows the reason once in its summary, with `how_to_view` prose separate from copyable commands and no duplicate gate; level filter, text filter, "This run only", Entries and By code segments, inspector with the full message. Every entry `message` and code `sample` is display text (`display_message`, under one report's `dbops.RedactBudget`, then cut to 4,000 characters), so the screen, Copy and the CSV, .log and JSON exports show no credential: the replication applier's lines (MySQL `Replica SQL for channel '<name>': <text>[,] Error_code: MY-NNNNNN`, `Slave` before 8.0.26; MariaDB `[Master '<name>': ]Slave SQL: <text>[,] [Gtid d-s-n, ]Internal MariaDB error code: N`) keep the server's prefix and suffix and show their text through `replication.display_error` with the number from the suffix, the suffix cut off before redaction; a hidden text reads as the error number and `replication.TEXT_HIDDEN` between them, and a MariaDB line cut at 1,023 bytes before its number is held to the 1064 echo rule and shows `TEXT_HIDDEN` alone. The condition lines a stopped applier logs after that line carry the same text again, without its statement (every condition of its diagnostics area: MySQL `Replica: <text> Error_code: MY-NNNNNN`, `Slave: ` before 8.0.26, `mysql-server sql/rpl_replica.cc:7055`; MariaDB `[Master '<name>': ]Slave: <text> Error_code: N`, `mariadb-server sql/slave.cc:5111`), and the applier's text under another number when the two differ (`Replica (additional info): ...`, `rpl_replica.cc:7039`; `Slave (additional info): ...`, `slave.cc:5093`): they show their text the same way, for the number in their own suffix (`_MYSQL_CONDITION`, `_MARIA_CONDITION`), so a 1064 or 1231 echo there, which has no statement, always reads as the number and `TEXT_HIDDEN`; a `Slave: ` or `Replica: ` line without that suffix (the server's own replication messages) and every other message go through `dbops.redact`. Known limit: a quote inside a MariaDB connection name or a MySQL channel name, or a JSON sink row that does not decode, makes the prefix pattern miss, and that line gets `dbops.redact` alone (the name is the DBA's own). Levels, codes, subsystems, timestamps, run membership, the startup banner check and the By code grouping read the raw lines first; unchanged text comes back byte for byte, and a message the budget could not finish shows `dbops.REDACT_OMITTED` with a note. Endpoint `POST /api/live/error-log` (`limit`, `levels`; saved-password helper, `query_timeout` 30). Tests: `test/test_error_log.py` (replays in `test/fixtures/perf/error-log-*.json`, MariaDB file cases in a temporary directory) and `apps/workspace/test/errorlog.mjs` (`npm run test:errorlog`).
 
 ### Server identity: Percona Server
 
@@ -8297,10 +8582,11 @@ Overview cards derive health from judged channel statuses. Errors and stopped th
 Backend `myflames/replication.py` (contract and evidence: the replication skill and the module docstring), endpoints in `ui.py` (`_replication_*`). Tests: `test/test_replication.py` with live replays `test/fixtures/perf/replication-*.json` (MySQL 8.4.11 with gtid_mode ON, four workers and a second channel `ch80`; MySQL 8.4.11 file and position; MySQL 8.0.46; MariaDB 11.4.13 with a named connection `src1` and the default one; recorded 2026-10-15). Each `*-error` fixture is the status after a duplicate key conflict and the matching `*-skip` is skip_one's re-read, script and read after; `mysql-8.0.21-slave-*` is the 8.0.46 replica answering `SHOW SLAVE STATUS` with the version answer rewritten to 8.0.21 (the naming before 8.0.22 cannot be produced by a current 8.0).
 
 - The replication report (`replication-1.0`, `read_status`): reads only, tag `/*myflames:replication*/`. `SHOW REPLICA STATUS` (MySQL 8.0.22+), `SHOW SLAVE STATUS` (older), `SHOW ALL SLAVES STATUS` (MariaDB), read by column name from the client's `--xml` output (`perf_common.Reader.named`, shared with `server_checks`). MySQL with Performance Schema on adds `replication_connection_configuration` (heartbeat interval), `replication_applier_configuration` (`ASSIGN_GTIDS_TO_ANONYMOUS_TRANSACTIONS_TYPE`, 8.0.23+), `replication_connection_status` (heartbeats and the last queued transaction) and `replication_applier_status_by_worker` (worker errors, applying and last applied transactions; zero timestamps become null). For a channel whose applier stopped on an error, `SHOW RELAYLOG EVENTS ... FROM <Relay_Log_Pos>` (MySQL needs REPLICATION SLAVE, MariaDB SLAVE MONITOR) shows the transaction at the applier's position (`channel.relay`: gtid, end_log_pos, tables, complete) and the channel carries `skip_plan`. Envelope: `schema_version, engine, server_version, captured_at, uptime_s, available, message, replica, statement, group_replication_channels[], cluster_hint, gtid {mode, enforce_consistency | slave_pos, current_pos, *_domains, domain_id, strict_mode}, settings, channels[] {name, kind replication|group_replication, judged, source {host, port, uuid, server_id}, io, sql {running, state, error {errno, message, timestamp, table, end_log_pos}, delay_s}, lag_s, lag_notes, lag_signals, position, worker, agat, failing_gtid, failure, relay, status, status_why, skip_plan}, replicas[], topology_tiers, connection_group, capabilities, notes, summary`. Statuses: problem when a thread is stopped or reports an error, watch while connecting, when lag minus SQL_Delay passes `LAG_WATCH_S` (60 s), or when nothing (no event, no heartbeat) arrived for twice the heartbeat interval (at least 60 s); unknown when the lag is NULL with both threads running. Group Replication's own channels (`group_replication_applier`, `group_replication_recovery`, reserved in `M/sql/rpl_msr.cc`) are not asynchronous replication: they are left out of `channels[]` and named in `group_replication_channels[]` (a note names them when other channels exist), so a group member with no other channel has `replica: false` and a message pointing to Cluster. `SHOW REPLICA STATUS` walks only the asynchronous channel map (`M/sql/rpl_replica.cc:3866`, `M/sql/rpl_msr.h:568`), so a member normally reports no channel at all. For a server that is not a replica, `cluster_hint` (`galera`, `group_replication` or null) comes from one more read, `SHOW GLOBAL VARIABLES WHERE Variable_name IN ('group_replication_group_name', 'wsrep_provider')` (a Galera provider other than `none`, or a configured group name; a refused read is no hint), and the message then names Cluster (`myflames cluster`); it is a pointer, never a verdict on the cluster. `POST /api/live/replication` passes `topology_tiers=True`, `request_profiles(store, connection)` and `members(profiles, current)` and call `finish_read(store, report, connection, profiles, current, identity=identity)` to attach `topology_tiers` (`discover_database_tiers` over consenting topology members with `ssh:<ssh_host>` carried in `local_ident`, `observer_host` and `peer_endpoints` so SSH connections never match local peers as local, plus `live_footprint`) and `connection_group` and to record `topology_identity` for the connection in use. No privilege: `available: false`.
-- Channel failure (`channel["failure"]`, `effective_error`): on a multi-threaded MySQL replica `Last_SQL_Error` is the coordinator's summary (`_COORDINATOR_SUMMARY`), so `effective_error` matches it against `channel["worker"]["failed"]` from `performance_schema.replication_applier_status_by_worker` (`_PS_WORKER_SQL`, or `_PS_WORKER_SQL_57` before 8.0.1) by worker id, transaction, source/master log file and `end_log_pos` (worker id and transaction for the Group Replication applier form `"Worker %u failed executing transaction '%s'"`), requiring the same `errno`; with no exact match or when that `errno` is missing, `effective_error` falls back to `channel["sql"]["error"]`. Error 3030 (`WORKER_STOPPED_BY_EARLIER`) keeps its rule (the worker that failed first, returning `None` when hidden). The summary text and the worker prefix come from `Slave_worker::do_report` (`mysql-server sql/rpl_rli_pdb.cc`, 5.7.44 too); query-event errors are `"Error '%s' on query. Default database: '%s'. Query: '%s'"` (MySQL `sql/log_event.cc`, MariaDB `sql/log_event_server.cc`); messages are cut at 1,024 bytes (`sql/rpl_reporting.h` `MAX_SLAVE_ERRMSG`). `channel["failure"]` is `None` when `channel["sql"]["error"]["errno"]` is 0, and otherwise `{errno, message, timestamp, worker_id, reason, database, statement, statement_cut, table, end_log_pos, status_message}` (`_failure` / `error_parts`): `worker_id` is set when the text came from a worker (`None` for status text, including when error 3030 has no visible earlier failure), `database` maps `""` to `None`, `statement` strips a closing quote, `statement_cut` is true for a query-event statement without its closing quote, a message longer than 4,096 characters, or a message of at least 1,020 UTF-8 bytes. MySQL byte-cuts in a 1,024-byte buffer (`mysql-server sql/rpl_reporting.cc:174`, `sql/rpl_reporting.h:42`), and Performance Schema retains only a well-formed prefix (`sql-common/sql_string.cc:860`), so a cut inside a multi-byte character can leave only 1,020–1,022 bytes. This is a warning that the end may be missing, not proof of truncation, and `status_message` keeps `Last_SQL_Error` when resolved from a worker (else `None`). `_judge` includes `(worker N)` and `failure["reason"]` in `status_why`, and the deprecated CLI `format_text` prints `Worker N`, `Reason:` and `Statement:` lines (with ` (The server may have cut the end of this text.)` on `Statement:`, or on `Reason:` when there is no statement, when flagged).
+- Channel failure (`channel["failure"]`, `effective_error`): on a multi-threaded MySQL replica `Last_SQL_Error` is the coordinator's summary (`_COORDINATOR_SUMMARY`), so `effective_error` matches it against `channel["worker"]["failed"]` from `performance_schema.replication_applier_status_by_worker` (`_PS_WORKER_SQL`, or `_PS_WORKER_SQL_57` before 8.0.1) by worker id, transaction, source/master log file and `end_log_pos` (worker id and transaction for the Group Replication applier form `"Worker %u failed executing transaction '%s'"`), requiring the same `errno`; with no exact match or when that `errno` is missing, `effective_error` falls back to `channel["sql"]["error"]`. Error 3030 (`WORKER_STOPPED_BY_EARLIER`) keeps its rule (the worker that failed first, returning `None` when hidden). The summary text and the worker prefix come from `Slave_worker::do_report` (`mysql-server sql/rpl_rli_pdb.cc`, 5.7.44 too); query-event errors are `"Error '%s' on query. Default database: '%s'. Query: '%s'"` (MySQL `sql/log_event.cc`, MariaDB `sql/log_event_server.cc`); messages are cut at 1,024 bytes (`sql/rpl_reporting.h` `MAX_SLAVE_ERRMSG`). `channel["failure"]` is `None` when `channel["sql"]["error"]["errno"]` is 0, and otherwise `{errno, message, timestamp, worker_id, reason, database, statement, statement_cut, table, end_log_pos, status_message, redacted}` (`_failure` / `error_parts`, then `_project_failure`; see Server text projection below): `worker_id` is set when the text came from a worker (`None` for status text, including when error 3030 has no visible earlier failure), `database` maps `""` to `None`, `statement` strips a closing quote, `statement_cut` is true for a query-event statement without its closing quote, a message longer than 4,096 characters, or a message of at least 1,020 UTF-8 bytes. MySQL byte-cuts in a 1,024-byte buffer (`mysql-server sql/rpl_reporting.cc:174`, `sql/rpl_reporting.h:42`), and Performance Schema retains only a well-formed prefix (`sql-common/sql_string.cc:860`), so a cut inside a multi-byte character can leave only 1,020–1,022 bytes. This is a warning that the end may be missing, not proof of truncation, and `status_message` keeps `Last_SQL_Error` when resolved from a worker (else `None`). `_judge` includes `(worker N)` and `failure["reason"]` in `status_why`, and the deprecated CLI `format_text` prints `Worker N`, `Reason:` and `Statement:` lines (with ` (The server may have cut the end of this text.)` on `Statement:`, or on `Reason:` when there is no statement, when flagged).
 - Source version (`read_status(conn, source_versions=True, profiles, open_profile, replica_host, current_profile_id, topology_tiers, _identity)`, `@grouped_read` `attach_source_versions`): only the status endpoint asks for it, never the skip or loop reads. Every replication channel gets `source_version` (`null` on Group Replication channels, and when not asked; `capabilities.source_version` says it was): `{version, version_comment, engine, provenance saved_connection|relay_log|null, label, profile_id, profile_name, relay_log_file, verified, caveat, reason, hint, attempts[]}`. Order: (a) the relay log, read first because it needs no other login: `SHOW RELAYLOG EVENTS IN '<Relay_Log_File>' LIMIT 4 FOR CHANNEL '<name>'` (MySQL, REPLICATION SLAVE) or `SHOW RELAYLOG '<name>' EVENTS IN '<Relay_Log_File>' LIMIT 3` (MariaDB, SLAVE MONITOR): the last `Format_desc` row after the file's own header whose `Server_id` is the source's, "Server ver: X" (`parse_source_fde`); only type, server ID and a format event's text are kept; label "as recorded in the relay log" with `caveat` (the version that wrote the source binary log being read, which can lag a source upgrade). Source lines are in the replication.py block comment. (b) Only when the relay log gives no version: consenting saved connections in the same non-empty topology as the connection in use (`connection_groups.members(profiles, current)`, or `saved_profiles(store, current_profile_id)`; never outside the topology, never the connection in use itself, and none when the connection in use is unsaved, has no topology, or had its endpoint edited) whose host and port are the ones the replica reports (`_host_key`: names ignoring case and a trailing dot, IP addresses in canonical form, so `0:0:0:0:0:0:0:1` is `::1` and `::ffff:127.0.0.1` is `127.0.0.1`), tried in order; 127.0.0.1, localhost and ::1 are one host only when the replica connection itself is on loopback and exactly one saved connection matches that way (another loopback address such as 127.0.0.2 needs an exact match). Before any saved-password lookup or login for a loopback source, the replica must have been reached on loopback AND its `@@hostname`, read on the already-open replica connection, must equal `socket.gethostname()` under `error_log.same_host` (ignoring case and a trailing dot). A tunnel to a remote replica fails this check: no saved connection is prepared or opened, and `attempts` says "The replica is not on this computer, so its loopback source cannot be matched to a saved connection" with both host names. An unknown replica address (`replica_host` None: no match) or an unreadable replica `@@hostname` also opens nothing. Loopback (`_is_loopback`) is localhost and names under `.localhost`, 127.0.0.0/8, ::1, their IPv4-mapped forms, and the unspecified 0.0.0.0 and ::. Only consenting topology members with a saved password are read (`profile_opener(store, current_profile_id, expected_current)`: `consent(profile)` re-reads the current and target profiles from `store` before `prepare` and before and after `connection_with_saved_password`, and `conn._login_guard = login_consent` is checked by `MySQLConnection._check_login_consent` before every client login so that both connections are still in the same topology and the target's endpoint and saved password (`_stored_fingerprint`) are unchanged, raising `ProfileReadError` if the store is unreadable, the target was deleted, the current profile's endpoint or `group` changed, the target is outside the current topology, or the target's endpoint or saved password changed; `MySQLConnection` with `SOURCE_CONNECT_TIMEOUT_S` 2 and `SOURCE_QUERY_TIMEOUT_S` 3, the isolated client, never a prompt, never the replica's credentials); one tagged `SHOW GLOBAL VARIABLES WHERE Variable_name IN ('hostname', 'server_id', 'server_uuid', 'version', 'version_comment')`. Each topology member's outcome (`read`, `failed` when an attempted login failed, or `not_reached` when it had no saved password, the budget was reached, or consent failed before or between logins) is recorded in `connection_group.read` through `record_read`, and probe failure messages go through `connection_groups.probe_note` / `safe_problem` so SQL text, credentials and raw client error text never appear in `attempts` or `connection_group.read`. Accepted only when every identity the replica reports (`Source_Server_Id`, `Source_UUID`) is present and equal in the answer, never when the replica has recorded neither, and, as a second guard for a loopback source address, only when the answer's `hostname` equals the replica's `@@hostname` (`SHOW GLOBAL VARIABLES WHERE Variable_name = 'hostname'` on the replica, read once per report before any such login within `SOURCE_QUERY_TIMEOUT_S` and compared with `error_log.same_host`). `verified` is true only when a source UUID was compared; with the server ID alone (MariaDB, or MySQL before `Source_UUID` is known) it is false and the text and UI say "only its server ID could be compared". Label "from the saved connection <name>". Opens are limited per process: results (variables or failures) use a bounded cache (`SOURCE_CACHE_SIZE` 256; the least recently used answers go first, then failures, never a pending read). A separate registry (`SOURCE_ATTEMPT_LIMIT` 1024) retains every attempted `(profile ID, fingerprint)` until the process ends, including successes and failures whose results were evicted. An evicted result returns "Not checked" without another login; at the registry limit, new automatic attempts also return "Not checked" with the reason, while cached results remain available. Pending claims reserve registry slots; only a failure before anything is sent releases its slot. The fingerprint covers the current stored settings and `updated_at` plus a digest of the saved password reference (`secret_ref`, new on every password save) under a per-process random key. `profile_opener(store, current_profile_id, expected_current).prepare` reads that record in one snapshot (`WorkspaceStore._profile(include_updated=True)`), under the claim lock and without reading the secret store; stale caller fields never supply a new claim's fingerprint, and a changed endpoint requires a refresh before matching again. Single-flight is by saved connection ID: a pending read for any fingerprint keeps later callers waiting within their budget. After it completes, they claim again from the current stored profile, so a save during the wait cannot make them reuse an old answer. The password is looked up only by the owner, and a changed stored fingerprint during that lookup aborts before login. So each fingerprint is opened at most once per backend process; a changed profile gets a new attempt within `SOURCE_ATTEMPT_LIMIT`. A later read that uses a kept answer gets `caveat` saying it was read earlier; a kept failure says "Not tried again until the saved connection changes." A failed saved-password lookup (`ValueError`, `sqlite3.Error`, `OSError`) sends no login and is not kept. The CLI is one process per run, so it makes one attempt per run. Time: at most `SOURCE_PROFILE_READS` (4) opens per report, and `SOURCE_READ_BUDGET_S` (5) for all saved connections of one report from its first one; a source is opened only when the time left covers a full `SOURCE_QUERY_TIMEOUT_S`, otherwise it says "Not checked: ..." and gets its turn on a later read. That is checked again after the saved password lookup, which can wait (the Keychain, the vault lock) and cannot be interrupted: when the lookup leaves less than `SOURCE_QUERY_TIMEOUT_S`, the client is closed with nothing sent, the source says "Not checked: looking up the saved password ..." and nothing is kept, so the next read tries again. Otherwise the login and query run under `SOURCE_QUERY_TIMEOUT_S` (connect timeout `SOURCE_CONNECT_TIMEOUT_S`), so nothing is sent to a saved connection after the budget; only a lookup still running at its end can delay the report. (c) `label` "Version unknown", `reason` (why the relay log gave none: no privilege, no relay log file, source server ID not recorded, no source format event at the start of the relay log, the relay log could not be read; followed by the last saved-connection outcome when one was tried) and `hint` "Add a saved connection for host:port to show its version." when no saved connection matched and matching found no problem. Text output: one line per channel, `Source version: 9.7.2 (relay log)`, `(saved connection NAME)`, `(saved connection NAME; only its server ID could be compared)`, or `unknown.` with the reason and hint. Tests: `test/test_replication_source_version.py` over `test/fixtures/perf/replication-*-srcver-*.json` (live, 2026-10-20: MySQL 9.7.2 and MariaDB 11.8.9 replicas sharing their source's network namespace, so the source is 127.0.0.1:<port>; the `@@hostname` answers and this computer's host name are synthetic) and fakes for the cache, the time budget and the loopback host rule; recordings made before that get a synthetic refusal for the relay log head in `test_replication.fixture`, plus `test/test_connection_groups.py`. Browser: `test/replication-source-version.mjs`, `test/topology-groups.mjs`.
-- Skip plans (`plan_skip`): MySQL with a GTID for the failed transaction, gtid_mode not OFF and no AGAT: `SET GTID_NEXT = '<gtid>'; BEGIN; COMMIT; SET GTID_NEXT = 'AUTOMATIC'; START REPLICA SQL_THREAD FOR CHANNEL '<name>'` (`empty_gtid_transaction`; see below for how the GTID is determined). Anonymous transactions or AGAT: `SET GLOBAL sql_replica_skip_counter = 1; START REPLICA SQL_THREAD FOR CHANNEL '<name>'` (`sql_slave_skip_counter` before 8.0.26, `START SLAVE` before 8.0.22), refused when the relay log shows the transaction at the applier's position is not the one that failed. MariaDB: `SET default_master_connection = '<name>'; SET GLOBAL sql_slave_skip_counter = 1; START SLAVE '<name>' SQL_THREAD`; with GTID, `slave_parallel_threads > 0`, a parallel mode and more than one domain in gtid_slave_pos the plan is `available: false` (the server answers 1966; setting gtid_slave_pos is explained, never automated). `identity` (channel, method, error number, message and time, GTID, relay and applied positions, source host, port and UUID) is what the person confirms, and `skip_plan["error"]` holds the fields of `channel["failure"]` other than `status_message`. Whenever `effective_error` resolves from a worker (the coordinator-summary case as well as error 3030), the worker's error number, message, timestamp and table join the reviewed identity (`identity.worker_error` in `plan_skip`, `check_expect` and `verify_identity`), so a plan reviewed before the worker error changed is refused and must be planned again. Error 3030 (`WORKER_STOPPED_BY_EARLIER`, ER_REPLICA_WORKER_STOPPED_PREVIOUS_THD_ERROR: with replica_preserve_commit_order a worker stopped and rolled back because an earlier transaction failed) is never the transaction skipped: `effective_error` takes the worker that failed first (when several real worker failures exist, myflames skips the one earliest in the source's binary log and the plan says the other fails again after the restart and needs its own review), the plan's `error` and GTID are its, and the identity keeps the status as it reads; the plan is `available: false` when only 3030 workers are visible; the skip loop compares the selected codes with the same error on every read, including both guards inside `skip_one` immediately before sending. If the underlying failure disappears and only 3030 remains, the loop refuses because it cannot tell which transaction to skip. All identity, policy, configuration, restart, receiver and progress guards remain active (`mysql-8.4-mta-3030-error`, recorded live: worker 1 1062 on :15, worker 2 3030 on :16, the status reporting the 3030).
-- Failing transaction, position and table (`failing_transaction`, `_error_details`): `failing_transaction(channel)` resolves the failing transaction from server-written fields for the row `effective_error` selects, returning `{gtid, state: gtid|anonymous|unknown|conflict, from: worker|summary|applier|None}` (`failing_gtid` returns `gtid` only when `state` is `gtid`). When `worker["failed"]` holds a `worker_id` 0 row whose `errno` and `message` equal `sql.error`, `effective_error` keeps `sql.error` (never matching a worker row) and `failing_transaction` uses that single-threaded applier row's `APPLYING_TRANSACTION` (`from: "applier"`) before looking at `_COORDINATOR_SUMMARY`; otherwise, for a matched worker row (including error 3030, where `effective_error` takes the first non-3030 entry of `worker["failed"]` and `_read_ps` stores each row's `applying_transaction`), it combines the anchored `_WORKER_FAILURE` prefix at offset 0 with that row's `APPLYING_TRANSACTION` (`from: "worker"`), and for an unmatched coordinator summary it reads the anchored prefix right after `_COORDINATOR_SUMMARY` (`from: "summary"`), returning `from: None` when absent (including MariaDB). Equal values (case-insensitive for `ANONYMOUS`) yield `anonymous` or `gtid`; disagreeing values yield `conflict`. `_error_details` reads source log file and `end_log_pos` only from the anchored worker or summary prefix or from a row-event tail anchored at the end (`; the event's (?:source|master) log ..., end_log_pos ...\Z`) whenever the error part starts with `Could not execute ` and the message is shorter than 1,023 UTF-8 bytes (so table names with spaces, commas or semicolons keep their position while messages cut at the 1,024-byte limit do not; `perf_common.named_rows` keeps CR `\x0d` verbatim through client XML instead of letting XML end-of-line normalization fold CR LF or lone CR into LF and shrink a 1,023-byte message below the cut check); `_row_error_boundary` is shared by `_error_details` and `error_parts` for both the table and reason: after the anchored row-event head, prefer the longest exact `channel["relay"]["tables"]` name from `Table_map` events followed by `;` and a space or the end of the message; otherwise take the first `;` followed by a space or the end. Names with spaces, commas, dots or a semicolon without a following space parse; display limits: with no exact relay match (relay unreadable, `Table_map` info cut at 255 bytes by long names, or a rewritten database), a name containing `"; "` shows as the part before `"; "`; and a relay table in the same transaction whose name ends with error text matching what follows in the message can lengthen the shown table (display only: `failure.table` and `failure.reason`; `available`, `method`, `statements`, `identity.gtid` and refusal text stay unchanged, and `identity.worker_error.table` still binds the reviewed table so losing the relay or changing the relay table refuses at execution). Relay names refine parsing after the existing relay read, with no new SQL or connection, and a nonmatching relay name never replaces the replica table in the error (replication filters can rewrite database names). The reason starts after that same boundary and ends at `, Error_code:` or the event tail, as before. This is the only source of `sql.error.table` and `channel["failure"]["table"]`; table names do not determine the failing GTID, and the existing reviewed-identity fields and refusal checks stay unchanged. `_read_ps` populates `sql.error` from the effective error row and `_check_counter_target` uses the same parsed file. `parse_relay_transaction` reads a `Table_map` table name up to the last closing parenthesis (`\((.*)\)\s*\Z`). `read_status` and `plan_skip` fall back to `channel["relay"]["gtid"]` only when `state` is `unknown`, `effective_error` is `sql.error` and `errno` is not 3030 (MySQL 5.7 single-threaded, MariaDB, or a coordinator's own error), never for a worker row, `anonymous` or 3030; `plan_skip` refuses (`available: false`) on a worker `conflict`, when an `applier` GTID disagrees with a read relay GTID, or when a counter plan's relay log carries a GTID for an `anonymous` failure. Worker failures order log files by `(stem, integer extension)` when both filenames share a stem and have all-digit extensions (`binlog.999999` precedes `binlog.1000000`; `mysql-server sql/binlog.cc:3696` uses `%06lu`), otherwise retaining text order; positions and then error times break ties. `_error_time` normalizes displayed error times (`channel["failure"]["timestamp"]`, `skip_plan["error"]["timestamp"]` and `channel["io"]["error"]["timestamp"]`) to `YYYY-MM-DD HH:MM:SS`: status `YYMMDD HH:MM:SS` uses year `20YY`, fractional seconds are dropped, and unrecognized text is unchanged. Raw server timestamps (`channel["sql"]["error"]["timestamp"]`, `channel["worker"]["error"]["timestamp"]`, `channel["worker"]["failed"][*]["timestamp"]`), `plan["identity"]` (`last_sql_error_timestamp`, `worker_error.timestamp`), `verify_identity` and `SkipLoop._failure_key` keep the exact raw server text without `_error_time`, so a same-second failure at another fraction invalidates a review. `error_parts` parses at most 4,096 characters (longer messages stay unsplit with `statement_cut: true`) and leaves the error part unsplit when `' on query. Default database: '` or `'. Query: '` appears more than once.
+- Server text projection (`_project_errors`, `_project_failure`, `error_token`; release gate F4): applier errors quote the failed statement, and MariaDB writes `CREATE USER`, `ALTER USER` and `GRANT` to the binary log as typed (`mariadb-server sql/sql_acl.cc:11373`, `:11748`, `:8159`), so the text can hold `IDENTIFIED BY 'x'`. `read_status` parses, matches and plans on the raw text, then replaces every shown message (`io.error`, `sql.error`, `worker.error`, `worker.failed[*]`) with `dbops.redact` output; `channel["failure"]` and `skip_plan["error"]` are parsed from the raw message first and then project `message`, `reason`, `statement` and `status_message` (so the statement keeps its closing quote and `statement_cut`, `database`, `table` and `end_log_pos` stay those of the raw text), and `redacted` is true when one of them shows `[redacted]` or the omitted sentence. The server's text is hidden (`_echo_hidden`, the rule of Sessions and `AuditTrail.complete`) for any error number when the statement it quotes carried a credential (`dbops.redact` changes it) or a text not split into a statement holds one (the "different errors" forms carry the replica's own error text under another number: 0 on MariaDB, `mariadb-server sql/log_event_server.cc:2247-2256`, ER_INCONSISTENT_ERROR on MySQL, `mysql-server sql/log_event.cc:4838-4846`; FEDERATED errors 1432 and 1433 quote 64 characters of the connection string, `share/messages_to_clients.txt:5619-5623`), and for errors 1064 and 1231 (`_ECHO_ERRNOS`, as in Sessions) also when the statement is missing (a row event) or could not be read whole, since the echo can start at the secret where no pattern finds it. The message then becomes `ERROR <n>: ` plus `replication.TEXT_HIDDEN` ("The server's text is not shown because it may repeat a credential.", worded to be true for each of those reasons; the sentence alone when the number is 0) and the reason `TEXT_HIDDEN`, while the statement still shows through `dbops.redact`; the coordinator summary is exempt (server-built text). `display_error` applies the same rule for the Full analysis and the Cluster view, which projects `replication_connection_status.LAST_ERROR_MESSAGE` once, right after the read, so the channel fields and the sentences of the local read replica and ClusterSet replica channels (`status_why`, findings, text output) never carry the raw column. `status_why`, `_after_view`, `_skip_message`, loop status (`last_error`, `skips[*].message`, stop text) and refusals carry only projected text. Comparisons never use display text: each applier error dict keeps `message_token`, `error_token(raw)` (HMAC-SHA256 with a per-process key, first 16 bytes in hex, over the whole raw text), and `identity.last_sql_error_token` and `identity.worker_error.message_token` bind it, so a changed error still refuses at review, before send and in the loop, and two different secrets never compare equal; tokens do not survive a backend restart (neither do review tokens). `check_expect` requires both token fields as `None` or 32 lowercase hex characters, so an identity reviewed before tokens (raw `last_sql_error`, `worker_error.message`) is refused, never converted, and `verify_identity` names a changed message (`the error message changed`) without quoting it. Review (`loop_failure_problem`), both reads of `skip_one` and the skip loop (`SkipLoop._loop`, `_fresh_guard` and `_failure_key`) take the plan, the effective error number and the failing transaction from the plan `read_status` built on the raw text (`_read_plan`: the channel's `skip_plan`), never from a plan built again on the projected report: a hidden text no longer has the worker prefix (worker, GTID, log file, `end_log_pos`) that `effective_error` and the APPLYING_TRANSACTION cross-check read, and redaction can change a table or source log file name, so such a plan would refuse a reviewed failure for good or drop a refusal (the transaction conflict, the counter's source log file check). `plan_skip` runs only for a channel without a `skip_plan`: a report the caller built, or an applier that runs again or reports no error, which is refused. The workspace shows the projected text and, when `redacted` is true (or the text holds the marker), `REDACTED_SQL_NOTICE` under **Failed statement** or **Error message** in the inspector and the skip sheets (`FailureText`). Tests: `test/test_replication.py` `TestErrorTextProjection`, `test/test_replication_review_binding.py`, `apps/workspace/test/replication.mjs`.
+- Skip plans (`plan_skip`): MySQL with a GTID for the failed transaction, gtid_mode not OFF and no AGAT: `SET GTID_NEXT = '<gtid>'; BEGIN; COMMIT; SET GTID_NEXT = 'AUTOMATIC'; START REPLICA SQL_THREAD FOR CHANNEL '<name>'` (`empty_gtid_transaction`; see below for how the GTID is determined). Anonymous transactions or AGAT: `SET GLOBAL sql_replica_skip_counter = 1; START REPLICA SQL_THREAD FOR CHANNEL '<name>'` (`sql_slave_skip_counter` before 8.0.26, `START SLAVE` before 8.0.22), refused when the relay log shows the transaction at the applier's position is not the one that failed. MariaDB: `SET default_master_connection = '<name>'; SET GLOBAL sql_slave_skip_counter = 1; START SLAVE '<name>' SQL_THREAD`; with GTID, `slave_parallel_threads > 0`, a parallel mode and more than one domain in gtid_slave_pos the plan is `available: false` (the server answers 1966; setting gtid_slave_pos is explained, never automated). `identity` (channel, method, error number, `last_sql_error_token` and time, GTID, relay and applied positions, source host, port and UUID) is what the person confirms, and `skip_plan["error"]` holds the fields of `channel["failure"]` other than `status_message`. Whenever `effective_error` resolves from a worker (the coordinator-summary case as well as error 3030), the worker's error number, message token (`message_token`), timestamp and table join the reviewed identity (`identity.worker_error` in `plan_skip`, `check_expect` and `verify_identity`), so a plan reviewed before the worker error changed is refused and must be planned again. Error 3030 (`WORKER_STOPPED_BY_EARLIER`, ER_REPLICA_WORKER_STOPPED_PREVIOUS_THD_ERROR: with replica_preserve_commit_order a worker stopped and rolled back because an earlier transaction failed) is never the transaction skipped: `effective_error` takes the worker that failed first (when several real worker failures exist, myflames skips the one earliest in the source's binary log and the plan says the other fails again after the restart and needs its own review), the plan's `error` and GTID are its, and the identity keeps the status as it reads; the plan is `available: false` when only 3030 workers are visible; the skip loop compares the selected codes with the same error on every read, including both guards inside `skip_one` immediately before sending. If the underlying failure disappears and only 3030 remains, the loop refuses because it cannot tell which transaction to skip. All identity, policy, configuration, restart, receiver and progress guards remain active (`mysql-8.4-mta-3030-error`, recorded live: worker 1 1062 on :15, worker 2 3030 on :16, the status reporting the 3030).
+- Failing transaction, position and table (`failing_transaction`, `_error_details`): `failing_transaction(channel)` resolves the failing transaction from server-written fields for the row `effective_error` selects, returning `{gtid, state: gtid|anonymous|unknown|conflict, from: worker|summary|applier|None}` (`failing_gtid` returns `gtid` only when `state` is `gtid`). When `worker["failed"]` holds a `worker_id` 0 row whose `errno` and raw-text token (`_message_key`) equal `sql.error`'s, `effective_error` keeps `sql.error` (never matching a worker row) and `failing_transaction` uses that single-threaded applier row's `APPLYING_TRANSACTION` (`from: "applier"`) before looking at `_COORDINATOR_SUMMARY`; otherwise, for a matched worker row (including error 3030, where `effective_error` takes the first non-3030 entry of `worker["failed"]` and `_read_ps` stores each row's `applying_transaction`), it combines the anchored `_WORKER_FAILURE` prefix at offset 0 with that row's `APPLYING_TRANSACTION` (`from: "worker"`), and for an unmatched coordinator summary it reads the anchored prefix right after `_COORDINATOR_SUMMARY` (`from: "summary"`), returning `from: None` when absent (including MariaDB). Equal values (case-insensitive for `ANONYMOUS`) yield `anonymous` or `gtid`; disagreeing values yield `conflict`. `_error_details` reads source log file and `end_log_pos` only from the anchored worker or summary prefix or from a row-event tail anchored at the end (`; the event's (?:source|master) log ..., end_log_pos ...\Z`) whenever the error part starts with `Could not execute ` and the message is shorter than 1,023 UTF-8 bytes (so table names with spaces, commas or semicolons keep their position while messages cut at the 1,024-byte limit do not; `perf_common.named_rows` keeps CR `\x0d` verbatim through client XML instead of letting XML end-of-line normalization fold CR LF or lone CR into LF and shrink a 1,023-byte message below the cut check); `_row_error_boundary` is shared by `_error_details` and `error_parts` for both the table and reason: after the anchored row-event head, prefer the longest exact `channel["relay"]["tables"]` name from `Table_map` events followed by `;` and a space or the end of the message; otherwise take the first `;` followed by a space or the end. Names with spaces, commas, dots or a semicolon without a following space parse; display limits: with no exact relay match (relay unreadable, `Table_map` info cut at 255 bytes by long names, or a rewritten database), a name containing `"; "` shows as the part before `"; "`; and a relay table in the same transaction whose name ends with error text matching what follows in the message can lengthen the shown table (display only: `failure.table` and `failure.reason`; `available`, `method`, `statements`, `identity.gtid` and refusal text stay unchanged, and `identity.worker_error.table` still binds the reviewed table so losing the relay or changing the relay table refuses at execution). Relay names refine parsing after the existing relay read, with no new SQL or connection, and a nonmatching relay name never replaces the replica table in the error (replication filters can rewrite database names). The reason starts after that same boundary and ends at `, Error_code:` or the event tail, as before. This is the only source of `sql.error.table` and `channel["failure"]["table"]`; table names do not determine the failing GTID, and the existing reviewed-identity fields and refusal checks stay unchanged. `_read_ps` populates `sql.error` from the effective error row and `_check_counter_target` uses the same parsed file. `parse_relay_transaction` reads a `Table_map` table name up to the last closing parenthesis (`\((.*)\)\s*\Z`). `read_status` and `plan_skip` fall back to `channel["relay"]["gtid"]` only when `state` is `unknown`, `effective_error` is `sql.error` and `errno` is not 3030 (MySQL 5.7 single-threaded, MariaDB, or a coordinator's own error), never for a worker row, `anonymous` or 3030; `plan_skip` refuses (`available: false`) on a worker `conflict`, when an `applier` GTID disagrees with a read relay GTID, or when a counter plan's relay log carries a GTID for an `anonymous` failure. Worker failures order log files by `(stem, integer extension)` when both filenames share a stem and have all-digit extensions (`binlog.999999` precedes `binlog.1000000`; `mysql-server sql/binlog.cc:3696` uses `%06lu`), otherwise retaining text order; positions and then error times break ties. `_error_time` normalizes displayed error times (`channel["failure"]["timestamp"]`, `skip_plan["error"]["timestamp"]` and `channel["io"]["error"]["timestamp"]`) to `YYYY-MM-DD HH:MM:SS`: status `YYMMDD HH:MM:SS` uses year `20YY`, fractional seconds are dropped, and unrecognized text is unchanged. Raw server timestamps (`channel["sql"]["error"]["timestamp"]`, `channel["worker"]["error"]["timestamp"]`, `channel["worker"]["failed"][*]["timestamp"]`), `plan["identity"]` (`last_sql_error_timestamp`, `worker_error.timestamp`), `verify_identity` and `SkipLoop._failure_key` keep the exact raw server text without `_error_time`, so a same-second failure at another fraction invalidates a review. `error_parts` parses at most 4,096 characters (longer messages stay unsplit with `statement_cut: true`) and leaves the error part unsplit when `' on query. Default database: '` or `'. Query: '` appears more than once.
 - `skip_one(conn, channel, expect, audit, decision, confirmed, statements)` (`replication-skip-1.0`): policy first (`dbops.gate`; every skip script is risky, so Production and Development confirm and a read-only connection refuses before any SQL), then a fresh read and plan; refuses (nothing sent) when the channel is gone, has no error, has no safe method, the applier runs again, any identity field changed, or the statements differ from the confirmed ones. The script is sent as one client call, each statement tagged `/*myflames:replication-skip*/` on its own line, with `dbops.WRITE_CLIENT_FLAGS`. Server errors become statuses (`denied` 1044/1045/1095/1142/1227, `refused_by_server` 1198/1966/3086/1781/1782/1790 and other setting errors, `failed`), naming which statements ran before the failing line; a lost connection raises and the audit record is `unknown`. After `SETTLE_S` the channel is read again: `after.passed` checks gtid_executed (GTID method), the domain in the global gtid_slave_pos (MariaDB; the `Gtid_Slave_Pos` column is gtid_current_pos) or the applied position against the transaction's end; a leftover Skip_Counter is reported. Audit operation `replication_skip`.
 - `SkipLoop` (`replication-skip-loop-1.0`): selected error codes only (none preselected), `max_skips` 1 to 1000 (CLI default 10), optional duration, check interval 1 to 60 s with the wait doubling per consecutive skip up to 60 s. Stops at once (`STOP_REASONS`, `needs_attention`): user stop (wakes a waiting loop), cap, duration, an unselected error, the same transaction failing again, the applier stopped without an error, channel gone or now Group Replication, source host/port/UUID, gtid_mode, AGAT or skip method changed, Uptime went down or the boot-time interval estimated from Uptime and the monotonic clock changed, lost connection, a refused, denied or failed skip. Receiver reconnect monitoring is optional at startup: readable, enabled stage counters capture an epoch and a changed epoch stops with `receiver_reconnected`. If those counters become disabled, absent or unreadable after being enabled, stop with `receiver_unverified`; never silently drop an active guard. When instrumentation is off, absent or denied at startup, or Performance Schema is off, the loop runs with the other guards and keeps reconnect monitoring off for that run. Loop snapshots carry `receiver_guard` (`"on"` or `"off"`), `receiver_guard_reason` (string or null), `receiver_guard_instrument` (exact stage name, null before the engine is known), and `receiver_guard_note` (coverage and enable guidance). `Start` reads the initial receiver identity on the loop's own connection before returning, bounded by the existing connection/query timeouts, so its first snapshot already reports actual coverage and the instrument; pending initialization is never reported as disabled instrumentation. `receiver_guard_plan(conn, report)` reads this coverage for a confirmation without changing instrumentation; the workspace replication response includes these fields at the report level and on each `skip_plan`. The confirmation and running status should display the note and reason. Echo `receiver_guard` to `skip-loop/start`: `"on"` requires coverage from the first loop read, so losing it after confirmation also stops. `replication_receiver` in Instruments maps `events_stages_summary_by_thread_by_event_name`, `threads`, `global_instrumentation`, `thread_instrumentation` and the engine-specific `stage/sql/Checking source version` (MySQL) or `stage/sql/Checking master version` (MariaDB). Both stages are off by default; counts suffice without timing, and receiver background threads do not depend on `setup_actors`. myflames never enables instruments. Each skip goes through `skip_one` with the loop's decision and is one audit record (`replication_skip_loop`). Workspace loops reload the profile from the store before every skip and recheck at the send boundary. A changed policy, deleted profile or moved endpoint stops with `policy_changed`; editing a profile to read-only or deleting it also signals its registered loops immediately. `WorkspaceServer.server_close` stops and joins all loops. Status and Stop remain usable after a policy change. In memory only: nothing resumes after a restart.
 - Wrong-shape request errors (`TypeError`, `KeyError`, `AttributeError`, `RecursionError`, `OverflowError`; JSON nesting recursion already maps to `ValueError`) answer HTTP 400 on read and non-SQL-sending endpoints with `ui._unexpected_error_message`, whereas endpoints in `ui._SQL_OUTCOME_PATHS` (including `replication/skip` and `skip-loop/start`) answer HTTP 500 with `"The request could not be completed. Its outcome is unknown. Check the server state before trying again."` for any unexpected exception (`ui._log_unexpected_error` strips `ui._secret_values`, runs `dbops.redact` for SQL/URL credentials, and caps tracebacks at 65,536 characters before the truncation marker and log prefix; see [Local authentication and request limits](#local-authentication-and-request-limits)). Tests: `test/test_ui.py` and `test/test_workspace_api.py`.
@@ -12391,8 +12677,16 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     between related cards across tiers.
   - **Map link drawing rule**: cards, tier headings and Add buttons sit above
     the line layer (opaque card backgrounds), and each link routes from the
-    bottom center of the upper card to the top center of the lower card so lines
-    never cross over cards, headings or buttons. Draw all links faintly when
+    bottom center of the upper card to the top of the lower card so lines never
+    cross over cards, headings or buttons (`connectionsMapLayout.routePoints`).
+    A tier's heading and count are one obstacle, and lines keep `LANE_CLEAR`
+    (10 px) from it and from the Add button (`data-cobs="clear"`), so no line
+    runs between a heading and its count or along a button; the middle of a gap
+    (the 24 px gutter between the database and SSH areas) is a lane, and the
+    outer lanes beside every obstacle stay free. The sideways run is in the gap
+    under the upper card; where the lane is over the lower card the line drops
+    straight into it, otherwise it turns just above the card to its top center.
+    A database card's role and `"Last read"` line wraps instead of being cut. Draw all links faintly when
     there are at most 40 links and the map width is at least 600 px; otherwise
     (more than 40 links, or below 600 px of map width) draw only the selected or
     hovered card's links. Lines are drawn only between shown cards; the selected
@@ -12403,8 +12697,13 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     each with its heading, count and Add button: the existing Topologies list
     in `Connections.tsx`, then `"Server connections"` (`ServerConnectionsSection`),
     then the database connections table (heading renamed from `"Saved
-    connections"` to `"Database connections"`), then `"SSH connections"`
-    (`SshConnectionsSection`).
+    connections"` to `"Database connections"`; its count is the saved database
+    connections, followed by `" · 1 not saved"` while the unsaved connection in
+    use has a row; on the toolbar's single line the count is cut first, with an
+    ellipsis and the full meaning in its title, so Add connection never leaves
+    the window; at 1440 px every column fits the table frame, with Name, the
+    flexible column, taking the width the header-sized columns leave), then
+    `"SSH connections"` (`SshConnectionsSection`).
 - **Inspector and item actions (`ConnectionsInspector.tsx`,
   `connections-inspector.css`)**: selecting a map card or list row opens the
   item in the pane's existing `inspector` slot (`ConnectionsInspectorProps` with
@@ -13213,7 +13512,14 @@ evaluates each completed desktop run separately.
   install folder and the shortcut are gone. `windows-install-evidence.json`
   records the commit, the installer name and SHA-256 and each step's outcome,
   failing the job when any step did not pass; the installer, its `.sha256`
-  and the evidence upload as the `myflames-windows-x64` artifact.
+  and the evidence upload as the `myflames-windows-x64` artifact. It also
+  builds the unsigned Store `.appx` (`package:win:store`), checks it and
+  uploads `myflames-windows-x64-store`, and runs `store-wack` on `push` to
+  `master` and `workflow_dispatch` ([Microsoft Store submission](#microsoft-store-submission)).
+- `store-submit.yml` (Microsoft Store): manual `workflow_dispatch` only. Runs
+  `rehearse` (`--dry-run`, no secrets) or `store` in the `microsoft-store`
+  environment on `master` with required approval from `vgrippa`
+  ([Microsoft Store submission](#microsoft-store-submission)).
 - `macos-desktop.yml` (macOS desktop): pull requests to master that touch
   `apps/desktop`, `myflames`, `apps/workspace/package-lock.json`,
   `apps/workspace/test/editor-helpers.mjs` or the workflow, nightly on master
@@ -13446,7 +13752,12 @@ statement in the inspector is copy-only.
   one plan or one evidence item (each list holds at most 30). Before storage
   every string in `data`, the text, the title and the note pass
   `dbops.redact`/`redact_value` (`IDENTIFIED BY`/`AS` literals,
-  `PASSWORD('...')`, `SET PASSWORD`, `*PASSWORD =` options). Empty `text` is
+  `PASSWORD('...')`, `SET PASSWORD`, `*PASSWORD =` options), and so does each
+  plan's `capture.query` (the statement as typed; the session copy of the
+  plan is redacted the same way). Evidence and capture statements an
+  earlier version stored are redacted again at rest when the store opens (the
+  scrub's investigation source: evidence since scrub version 6, capture
+  statements since 7), and on read until then. Empty `text` is
   written from the redacted `data` by `watch.format_evidence_text` (the
   module's own `format_text`, else the report JSON). An item whose `data` exceeds 2 MiB
   (`EVIDENCE_ITEM_MAX_BYTES`), or a bundle over 10 MiB (`BUNDLE_MAX_BYTES`),
@@ -14383,7 +14694,7 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
     - Timeouts and caps: `SQL_TIMEOUT = 20` s, `SSH_READ_TIMEOUT = 20` s, `VERIFY_POLL_S = 2.0` s, `VERIFY_TIMEOUT_S = 120` s (`VERIFY_GALERA_TIMEOUT_S = 300` s for Galera/PXC), `MIN_RUN_TIMEOUT = 120` s, `MAX_RUN_TIMEOUT = cluster_recovery.RUN_TIMEOUT = 900` s, `PENDING_MARGIN = 60` s, `cluster_recovery.PRE_SPAWN_TIMEOUT`, `OUTPUT_CAP = 1 MiB` (1,048,576 bytes), `PREVIEW_CAP = 4096` bytes, `_ssh_timeout_seconds(service) = max(120, min(900, ceil((timeout_stop_s or 90) + (timeout_start_s or 90) + 60)))`.
     - Post-exit-0 poll (`_verify_after`, `_verify_cluster_node`): for `service_stop`, verifies `active_state in ('inactive', 'failed')`, `main_pid == 0` and SQL `SELECT 1` fails -> `verified`. For `service_start`, `service_restart` and Phase 3 actions, verifies `active_state == 'active'`, `sub_state == 'running'`, `main_pid > 0`, changed PID/`started_at` when `require_pid_change=True` (`service_restart`, `ic_restart_member`, `galera_rolling_restart`), SQL `SELECT 1`, and live `proof.status == 'proved'` (updating `last_proved` once except `mysql@bootstrap.service`); Galera also checks `Primary`, `wsrep_ready=ON`, `wsrep_local_state == 4`, cluster UUID and minimum size (returning `joining` on timeout while actively Joining/Joined, or `failed` immediately on SST failure). A `service_start` planned without a Galera kind (`cluster_kind` not `galera`: membership `unknown`, or a saved Group Replication member) that answers `wsrep_on=ON` (or, with its `SHOW GLOBAL VARIABLES` read failed, a `Primary` or `non-Primary` `wsrep_cluster_status`) ends verification `failed` at once, naming the component status and size (`_start_became_galera_detail`, allowlisted states and integers only, with `cluster_status` and `cluster_size` in the verification): it checked no Primary Synced peer, and a one-node Primary can be a new cluster that bootstrapped alone (`../galera/galera/src/replicator_smm.cpp:337-346`), so it is never `verified`. On every kind, a unit in `failed` state after the command exited 0 ends verification `failed` at once: a blocking `systemctl restart` or `start` finished its start job, so the state is new (`galera_rejoin` starts with `--no-block`, so there it counts only once the unit changed: another `ExecMainStartTimestamp`, or a state other than `failed` seen earlier in the poll). Group Replication checks local `ONLINE` and majority quorum against `max(len(members), before_total)` and `min_members = max(2, before_total // 2 + 1)`; after `service_restart` and `ic_restart_member` it also checks an exact rejoin: a member of the reviewed snapshot is `ONLINE` beside it, and the fixed part of `VIEW_ID` (`SQL_GR_VIEW_ID`: `performance_schema.replication_group_member_stats.VIEW_ID` for `MEMBER_ID = @@server_uuid`; `<fixed_part>:<monotonic_part>`, `mysql-server` `plugin/group_replication/libmysqlgcs/src/bindings/xcom/gcs_xcom_view_identifier.cc:33-41`) equals the reviewed one. A member that rejoins adopts the running group's view and keeps its fixed part; a member that boots a group picks a new time-based fixed part (`gcs_xcom_state_exchange.cc:481-512`, `1068-1096`), so another fixed part ends `failed` ("booted a new group") and an unreadable one never verifies. The preflight reads `VIEW_ID` once over its own guarded connection and binds the fixed part (`view_id_fixed`) in the cluster snapshot hash, so a new group incarnation between review and run refuses `review`; when it cannot be read at review, the plan warns and verification compares member IDs only. A `poll_guard()` cancel or endpoint drift during verification returns `verification.state` `cancelled` or `failed` (never `RunOutcomeUnknown`). Group Replication verification uses the reviewed `cluster_kind`, never a live member list alone. A `failed` verification sets the result `outcome` to `failed` (and `status` to `failed` for the Phase 2 actions, `galera_rejoin` and `galera_bootstrap`; `ic_restart_member` keeps `status` `done`; the step `outcome` stays `ok` because the command exited 0), finishes progress as `failed` and records audit outcome `failed`; the status marks kept after the sheet closes (`serviceOutcomeMark` in `ServiceView.tsx`, `hostOutcomeMark` in `ClusterPlace.tsx`) follow the order of the sheet's `remoteOutcomeSummary`: `unknown`, `partial` and `refused` first, then a failed verification shows **Failed** before any **Done** label; `timeout`, `cancelled` and `joining` are recorded as their own audit outcomes. `acknowledge` lets an abandoned node action go only after `RUN_TIMEOUT + PENDING_MARGIN` plus the verification window (300 s Galera, 120 s otherwise), the bound of the last poll, which can start just before the verification deadline (`_verify_poll_bound_s()`: the sum of every bounded call one poll can make, listed in `_verify_poll_calls()`: two `systemctl show` reads at `SSH_READ_TIMEOUT` plus SSH cleanup, `SELECT 1`, the nine `_read_sql_state` statements and the `VIEW_ID` read at `SQL_TIMEOUT` plus client cleanup each, an SFTP sign-in (three packet waits), two small reads (LSTAT, OPEN, FSTAT and CLOSE requests at two packet waits each, plus the `READ_SMALL_DEADLINE` loop and its last request) and the SFTP close; 823 s with the current timeouts), and the after-report wait (`SQL_TIMEOUT + 11 * remote_service.TIMEOUT`): 2143 s after the command started (2323 s for Galera), plus `PRE_SPAWN_TIMEOUT` when SSH never spawned. A run in another process therefore cannot still be verifying when its claim is acknowledged. `acknowledge` also matches claims of the member's own cluster, read live with the plan's reads (`wsrep_cluster_state_uuid` of a Galera member, `group_replication_group_name`) or taken from the saved identity's `gr_group_name`, so the member a cluster-scoped claim blocks can clear it under the same wait; when the member's SQL cannot be read, only its node claims match and `no_pending` says the cluster was not checked. When a Recovery advisor run that a quit interrupted (`interrupted_by_shutdown`, not yet confirmed) is among the matched claims, `acknowledge` refuses `pending_audit` with the Recovery advisor text and acknowledges nothing: only **Cluster > Recovery advisor** confirms that row. A `pending_audit` refusal names the blocking audit id, its action and the member (or topology) it ran on. The review sheet trusts per-node progress states only once the run phase is `finished`, keeps polling and marks unfinished steps unknown when the `/run` reply is lost, and retries `/api/remote/action/cancel` every 150 ms until it is cancelled, refused (4xx) or the result arrives. Best-effort `_read_after_report` returns updated `remote-service-1.1` when verification was not cancelled.
   - **Audit and concurrency claims**:
-    - `AuditTrail` records under `remote_service_action` (Phase 2) or `remote_cluster_action` (Phase 3). `_claim_attempt` / `_claim_cluster_attempt` acquire a `BEGIN IMMEDIATE` transaction checking `_check_no_pending` (and `_check_no_topology_pending` for `galera_bootstrap`/`galera_rejoin`, stamping `host_claim` and for `galera_bootstrap` `topology_claim`, `group_name`, `member_profile_ids`, `member_ssh_units`, `member_gcomm_uuids`) across `HOST_CLAIM_OPERATIONS`; every node action also stamps its cluster scope, `galera_cluster_uuid` (live `wsrep_cluster_state_uuid` for Phase 2 and rolling restart, the peers' UUID for `galera_rejoin`, the target `grastate.dat` UUID for `galera_bootstrap`) or `gr_group_name` (live `group_replication_group_name`, or the saved one for `service_start`), with `cluster_claim`, so a pending claim on any member of the same cluster refuses `pending_audit` on another member, from any process, at plan and under `BEGIN IMMEDIATE`; a Recovery advisor run that a clean quit marked `unknown` (`interrupted_by_shutdown`, not yet confirmed: `cluster_recovery._is_unacknowledged_shutdown_unknown`) also refuses `pending_audit` for its node, pointing to Cluster > Recovery advisor; in the other direction, a Recovery advisor run on a node refuses while a Remote management claim on it (directly, as a member of a rolling restart or bootstrap, or by its communication UUID) is pending (`cluster_recovery._remote_pending`), and Recovery advisor acknowledgement never clears those rows; the run also holds the in-process `_cluster_run_key` (busy otherwise) from preflight to the end; `_record_spawn` stamps `spawned_at` inside `on_spawn`. Post-spawn stdout/stderr is redacted (`ssh_secret`, `db_password`, `peer_passwords`) across truncation boundaries before `output_sha256` and `output_preview` are recorded, each secret in both its raw form and its `terminal_text` form (`galera_host.run` escapes control characters after hiding only the SSH secret, so a password with ESC, BEL or a C1 character arrives escaped); `galera_rolling_restart` records one audit row per node step (`step_index`, `step_total`).
+    - `AuditTrail` records under `remote_service_action` (Phase 2) or `remote_cluster_action` (Phase 3). `_claim_attempt` / `_claim_cluster_attempt` acquire a `BEGIN IMMEDIATE` transaction checking `_check_no_pending` (and `_check_no_topology_pending` for `galera_bootstrap`/`galera_rejoin`, stamping `host_claim` and for `galera_bootstrap` `topology_claim`, `group_name`, `member_profile_ids`, `member_ssh_units`, `member_gcomm_uuids`) across `HOST_CLAIM_OPERATIONS`; every node action also stamps its cluster scope, `galera_cluster_uuid` (live `wsrep_cluster_state_uuid` for Phase 2 and rolling restart, the peers' UUID for `galera_rejoin`, the target `grastate.dat` UUID for `galera_bootstrap`) or `gr_group_name` (live `group_replication_group_name`, or the saved one for `service_start`), with `cluster_claim`, so a pending claim on any member of the same cluster refuses `pending_audit` on another member, from any process, at plan and under `BEGIN IMMEDIATE`; a Recovery advisor run that a clean quit marked `unknown` (`interrupted_by_shutdown`, not yet confirmed: `cluster_recovery._is_unacknowledged_shutdown_unknown`) also refuses `pending_audit` for its node, pointing to Cluster > Recovery advisor; in the other direction, a Recovery advisor run on a node refuses while a Remote management claim on it (directly, as a member of a rolling restart or bootstrap, or by its communication UUID) is pending (`cluster_recovery._remote_pending`), and Recovery advisor acknowledgement never clears those rows; the run also holds the in-process `_cluster_run_key` (busy otherwise) from preflight to the end; `_record_spawn` stamps `spawned_at` inside `on_spawn`. The audit trail redacts the stored target with the SSH secret (a literal replace), so every claim writer (both above and `cluster_recovery._claim_attempt`) writes the fields the claim rules read back as given after redaction (`remote_actions._restore_claim_ids`: `profile_id`, `node`, `ssh_id` as workspace ids, `unit` when it is a valid unit, `member_uuid` and `gcomm_uuid` only when UUID-shaped), like `host_claim`: a short SSH secret made of hex digits or one character can no longer hide a pending claim from `_pending_rows`, `_topology_pending_rows` or `_remote_pending`; every other target, evidence, message and output field keeps the replacement. Typed host facts (`systemctl show` properties, `systemctl is-enabled` for the PXC bootstrap unit, the wsrep recovered position) are parsed from `galera_host.parse_text(result)`, the output before the SSH secret is replaced, kept as an attribute of the `galera_host.HostResult` and never as an item; `output` stays the display text, and free-text facts parsed from it (`FragmentPath`) are redacted where they are shown. `sudo -l` listings are still read from the display text (a secret inside them leaves the sudo status unknown). Post-spawn stdout/stderr is redacted (`ssh_secret`, `db_password`, `peer_passwords`) across truncation boundaries before `output_sha256` and `output_preview` are recorded, each secret in both its raw form and its `terminal_text` form (`galera_host.run` escapes control characters after hiding only the SSH secret, so a password with ESC, BEL or a C1 character arrives escaped); `galera_rolling_restart` records one audit row per node step (`step_index`, `step_total`).
 - **Known limits (node operations, RM-SEC2 H1 and H3)**:
   - The `acknowledge` wait (2143 s after the command started, 2323 s for Galera) sums every bounded call of verification, but not an SSH tunnel start for a profile with `ssh_host` (`ssh_tunnel.READY_TIMEOUT`, 15 s per client call), a first-contact client call when endpoint facts are not cached, workspace store busy waits, or the after-report beyond its 240 s budget (up to 743 s, read-only, after verification ended). The wait is wall-clock while run limits are monotonic, and the monotonic clock stops during system sleep on macOS. Check the node before acknowledging a claim another process may still hold.
   - `_redact_text` hides each secret raw and in its `terminal_text` form, but three forms can still show in host output: a backslash-escaped password holding a quote and a control character, a line feed printed as CRLF, and a password cut by the output cap inside a multibyte character. No command myflames runs prints a database password to host output today.

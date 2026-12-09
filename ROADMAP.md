@@ -17,16 +17,21 @@ The shell remembers theme, sidebar width, Server navigation and Health auto-refr
 The workspace ships as the macOS desktop app: an Apple Silicon
 `.app` that bundles Python and opens directly from Finder, signed with a
 Developer ID, notarized by Apple and attached to the GitHub release as
-`myflames-3.7.1-macos-arm64.dmg`. A Windows x64 installer
-(`myflames-3.7.1-windows-x64-setup.exe`) ships beside it as an unsigned preview.
-Both bundle the official MySQL 8.4 LTS client (`mysql`, `mysqldump`) as the
+`myflames-3.7.1-macos-arm64.dmg`. A Windows x64 preview ships in the
+[Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID
+`9NS0NZGL63LF`, signed by Microsoft and updated by the Store), and an unsigned
+Windows x64 installer (`myflames-3.7.1-windows-x64-setup.exe`) ships beside
+it on GitHub for PCs without the Store.
+Both platforms bundle the official MySQL 8.4 LTS client (`mysql`, `mysqldump`) as the
 last place the app looks for one, so a computer with no client installed can
 connect; installed clients keep precedence.
 The browser launch and the Python command line are gone (removed in 3.7.0):
 myflames is the desktop app, and new features land there only. The
 `myflames-mcp` agent tools were removed the same way. Windows code signing goes
-through the Microsoft Store package, which the Store signs; the installer on
-GitHub stays an unsigned preview until a certificate exists. The rest of Windows crash
+through the Microsoft Store (Store ID `9NS0NZGL63LF`), which signs the Store
+copy and delivers its updates (submitted for each release through the reviewed
+Store submission workflow); the installer on GitHub stays an unsigned preview
+until a certificate exists. The rest of Windows crash
 supervision (SSH tunnels now end with the backend however it ends, but dump,
 restore and clone tools still outlive a backend that crashed), automatic
 updates and Linux remain release work.
@@ -257,7 +262,7 @@ Distribution multiplies whatever is inside, and the inside is now honest (decisi
 
 1. **Wider distribution**: the "made with myflames" footer now ships on the reports (main + compare); what remains is external reach for the desktop app (awesome-lists and release announcements).
 2. **Finish the semijoin cluster**: `semijoin_firstmatch` shipped as the flagship; `loosescan`, `materialization`, and a real `duplicate_weedout` (today a stub) remain, each taught as a contrast against the FirstMatch early-out. See [.claude/ALGORITHM_ROADMAP.md](.claude/ALGORITHM_ROADMAP.md). (owned by `teaching`)
-3. **QA and release automation**: the parallel test runner, live CI checks that fail instead of skipping (MySQL 8.4 and MariaDB 11.4), the fast pre-handback check, CI jobs for the Windows installer and the unsigned macOS package, a stricter release verification record and the staged macOS release shipped; what remains is the workspace build and its browser suites in CI, machine-captured layout evidence, the release controller, evidence receipts for the release verification record, a nightly live matrix across the GA versions, Windows lab automation for upgrades and Windows 11, and the editor-settings and preferences smokes on Windows.
+3. **QA and release automation**: the parallel test runner, live CI checks that fail instead of skipping (MySQL 8.4 and MariaDB 11.4), the fast pre-handback check, CI jobs for the Windows installer, Store package and WACK check, the reviewed Microsoft Store submission workflow, and the unsigned macOS package, a stricter release verification record and the staged macOS release shipped; what remains is the workspace build and its browser suites in CI, machine-captured layout evidence, the release controller, evidence receipts for the release verification record, a nightly live matrix across the GA versions, Windows lab automation for upgrades and Windows 11, and the editor-settings and preferences smokes on Windows.
 
 ## Ideas from open source database tools (October 2026)
 

@@ -461,10 +461,12 @@ def _replication(server, raw):
             parts.append("receiver %s, applier %s" % (io or "?", sql or "?"))
         if sql_errno:
             status = "problem"
-            parts.append("applier error %d: %s" % (sql_errno, " ".join((row.get("Last_SQL_Error") or "").split())))
+            parts.append("applier error %d: %s" % (sql_errno, " ".join(
+                (cluster._display_error(row.get("Last_SQL_Error") or "", sql_errno) or "").split())))
         if io_errno:
             status = "problem"
-            parts.append("receiver error %d: %s" % (io_errno, " ".join((row.get("Last_IO_Error") or "").split())))
+            parts.append("receiver error %d: %s" % (io_errno, " ".join(
+                (cluster._display_error(row.get("Last_IO_Error") or "", io_errno) or "").split())))
         if lag is None:
             parts.append("lag unknown (NULL)")
             # NULL with both threads running: the receiver is not connected

@@ -277,7 +277,8 @@ export function ServerConnectionsSection({
       {
         key: "database",
         label: "Database",
-        width: 150,
+        // Room for user@ipv4:port; State gives its spare width to the address columns.
+        width: 172,
         minWidth: 110,
         sort: (row) => row.dbTarget,
         render: (row) =>
@@ -292,7 +293,7 @@ export function ServerConnectionsSection({
       {
         key: "ssh",
         label: "SSH login",
-        width: 150,
+        width: 156,
         minWidth: 110,
         sort: (row) => row.sshTarget,
         render: (row) =>
@@ -309,7 +310,7 @@ export function ServerConnectionsSection({
       {
         key: "service",
         label: "Service",
-        width: 112,
+        width: 136,
         minWidth: 84,
         sort: (row) => row.unit,
         render: (row) =>
@@ -339,7 +340,7 @@ export function ServerConnectionsSection({
       {
         key: "state",
         label: "State",
-        width: 156,
+        // No declared width: the widest state pill in the rows sets it (pills never truncate).
         minWidth: 96,
         sort: (row) => row.stateMeta.label,
         render: (row) => (

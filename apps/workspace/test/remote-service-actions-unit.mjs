@@ -1192,6 +1192,41 @@ assert.equal(
   }
 }
 
+// FX-D: the single-primary PRIMARY failover warning shows once. The plan keeps
+// its warning (and the audit records it); the sheet shows that line under
+// Cluster impact instead of adding its own note beside it, and falls back to
+// its own note only when the plan carries no failover line.
+{
+  const failoverLine = "This member is the current Group Replication PRIMARY. Restart InnoDB Cluster member will trigger a primary failover; consider running Make primary in Cluster first.";
+  const myCnfLine = "group_replication_bootstrap_group is OFF at runtime and persisted OFF in performance_schema.persisted_variables, which overrides option files at startup unless persisted_globals_load is OFF.";
+  const impact = { kind: "group_replication", total_members: 3, online_before: 3, online_after: 2, quorum_before: true, quorum_after: true,
+    member_role: "PRIMARY", single_primary_mode: true, primary_failover: true };
+  const warningsOf = (h, node) => h.findAll(node, (n) => n.type === "p" && String(n.props?.className || "").split(" ").includes("ops-warning"));
+  const failoverOf = (h, node) => warningsOf(h, node).filter((n) => /primary failover/i.test(h.textOf(n)));
+  const sectionOf = (h, tree) => h.findAll(tree, (n) => n.type === "section" && n.props?.["aria-label"] === "Cluster impact")[0];
+  {
+    const plan = makePlan({ action: "ic_restart_member", label: "Restart InnoDB Cluster member", cluster_impact: impact, warnings: [failoverLine, myCnfLine] });
+    const h = await mountSheetHarness({ runImpl: async () => ({}), plan });
+    const tree = h.render();
+    const once = failoverOf(h, tree);
+    assert.equal(once.length, 1, "the PRIMARY failover warning appears once");
+    assert.equal(h.textOf(once[0]).trim(), failoverLine, "with the plan's own wording");
+    assert.equal(failoverOf(h, sectionOf(h, tree)).length, 1, "under Cluster impact, beside Member role PRIMARY");
+    assert.ok(warningsOf(h, tree).some((n) => h.textOf(n).includes("group_replication_bootstrap_group is OFF")), "the plan's other warnings stay");
+    assert.equal(plan.warnings.length, 2, "the plan itself is not changed");
+    h.unmount();
+  }
+  {
+    const plan = makePlan({ action: "ic_restart_member", label: "Restart InnoDB Cluster member", cluster_impact: impact, warnings: [] });
+    const h = await mountSheetHarness({ runImpl: async () => ({}), plan });
+    const tree = h.render();
+    const once = failoverOf(h, tree);
+    assert.equal(once.length, 1, "without a plan line the sheet's own note shows once");
+    assert.match(h.textOf(once[0]), /^\s*Primary failover: this member is currently PRIMARY\./);
+    h.unmount();
+  }
+}
+
 // Check no em dashes exist in any of the three UI modules' text literals.
 for (const [name, text] of [
   ["remoteApi.ts", remoteApiSrc],

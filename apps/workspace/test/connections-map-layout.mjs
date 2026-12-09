@@ -2,7 +2,7 @@
 // and line geometry (src/connectionsMapLayout.ts). Run: node test/connections-map-layout.mjs
 import assert from "node:assert/strict";
 import {
-  LINK_ALL_MAX, NARROW_PX, buildGraph, orderData, refKey, relatedKeys, roundedPath, routeLink, routePoints, topologyMembers, visibleLinks,
+  LANE_CLEAR, LINK_ALL_MAX, NARROW_PX, buildGraph, orderData, refKey, relatedKeys, roundedPath, routeLink, routePoints, topologyMembers, visibleLinks,
 } from "../src/connectionsMapLayout.ts";
 
 const db = (id, name, topology = "") => ({ id, name, target: `u@${name}:3306`, type: "production", read_only: false, topology });
@@ -98,10 +98,12 @@ assert.ok(narrowDrawn.length > 0 && narrowDrawn.length < graph.links.length && n
 assert.equal(visibleLinks(graph, null, false).length, graph.links.length);
 
 // Geometry: bottom centre of the upper box to top centre of the lower one, either argument order.
+// The sideways run is in the gap under the upper card, so the line enters the lower tier
+// straight down (never along the lower tier's header row).
 const box = (left, top, width = 100, height = 40) => ({ left, top, width, height });
 const upper = box(0, 0);
 const lower = box(200, 100);
-assert.deepEqual(routePoints(upper, lower), [{ x: 50, y: 40 }, { x: 50, y: 96 }, { x: 250, y: 96 }, { x: 250, y: 100 }]);
+assert.deepEqual(routePoints(upper, lower), [{ x: 50, y: 40 }, { x: 50, y: 44 }, { x: 250, y: 44 }, { x: 250, y: 100 }]);
 assert.equal(routeLink(lower, upper), routeLink(upper, lower));
 // Straight when nothing is in the way.
 assert.deepEqual(routePoints(box(0, 0), box(0, 100)), [{ x: 50, y: 40 }, { x: 50, y: 100 }]);
@@ -142,6 +144,38 @@ for (const [a, b] of [[g1, g2], [g1, box(0, 300)], [box(112, 0), box(112, 300)]]
   const pts = routePoints(a, b, gridObs);
   assert.ok(!crossesAny(pts, gridObs), "no line over a grid card");
 }
+// FX-D: a tier's header row (heading with its count, Add button) is crossed only
+// with room to spare: obstacles with `clear` keep lanes at least that far away,
+// and a line whose lane is over the lower card drops straight into it, never
+// running along the header's lower edge. The outer lanes stay free.
+{
+  const up = box(180, 0, 200, 60);
+  const low = box(180, 200, 200, 60);
+  const heading = { ...box(0, 150, 150, 20), clear: LANE_CLEAR };
+  const add = { ...box(250, 146, 80, 28), clear: LANE_CLEAR };
+  const obs = [up, low, heading, add];
+  const pts = routePoints(up, low, obs);
+  assert.ok(!crossesAny(pts, obs), "the line crosses no card, heading or button");
+  const vertical = pts.slice(1).map((p, i) => [pts[i], p]).filter(([a, b]) => a.x === b.x && Math.min(a.y, b.y) < 174 && Math.max(a.y, b.y) > 146);
+  assert.equal(vertical.length, 1, `one vertical run through the header row: ${JSON.stringify(pts)}`);
+  const x = vertical[0][0].x;
+  assert.ok(x <= add.left - LANE_CLEAR || x >= add.left + add.width + LANE_CLEAR, `keeps ${LANE_CLEAR} px from the Add button: ${x}`);
+  assert.ok(x >= heading.left + heading.width + LANE_CLEAR || x < heading.left, `keeps ${LANE_CLEAR} px from the heading: ${x}`);
+  assert.deepEqual(pts.at(-1), { x, y: 200 }, "drops straight into the lower card under its lane");
+  assert.equal(pts.at(-2).x, x, "no horizontal run between the header row and the lower card");
+  // A gutter of 24 px between two header rows is crossed in its middle.
+  const leftAdd = { ...box(100, 146, 80, 28), clear: LANE_CLEAR };
+  const rightHead = { ...box(204, 150, 120, 20), clear: LANE_CLEAR };
+  const gutterUp = box(150, 0, 60, 60);
+  const gutterLow = box(150, 300, 60, 60);
+  const gutter = routePoints(gutterUp, gutterLow, [gutterUp, gutterLow, leftAdd, rightHead]);
+  assert.ok(gutter.some((p) => p.x === 192), `the gutter lane is centred: ${JSON.stringify(gutter)}`);
+  // With no free interior lane, the outer lane is used (clearance does not apply to it).
+  const full = [up, low, { ...box(0, 146, 400, 28), clear: LANE_CLEAR }];
+  const outer = routePoints(up, low, full);
+  assert.ok(!crossesAny(outer, full) && outer.some((p) => p.x < 0 || p.x > 400), `outer lane: ${JSON.stringify(outer)}`);
+}
+
 // Rounded corners keep the end points and stay a single path.
 const rounded = roundedPath(detour);
 assert.match(rounded, /^M150 40L/);

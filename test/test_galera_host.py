@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest import mock
 
-from myflames import galera_host, sftp, ssh_tunnel
+from myflames import galera_host, remote_service, sftp, ssh_tunnel
 
 
 _POPEN = subprocess.Popen
@@ -610,6 +610,29 @@ class HostRunnerTests(unittest.TestCase):
         self.assertIn('\\u001b', result['output'])
         self.assertNotIn('db-secret', result['output'])
         self.assertIn('[redacted]', result['output'])
+
+    @unittest.skipUnless(os.name == 'posix', 'askpass helper is POSIX only')
+    def test_short_secret_inside_a_pid_still_parses_and_is_never_in_the_items(self):
+        # Release gate F2 variant: the literal secret replacement made
+        # MainPID=4242 unreadable for the secret 42. Typed facts are parsed
+        # from parse_text; the items keep the replacement.
+        secret = '42'
+        block = ('Id=mariadb.service\nLoadState=loaded\nActiveState=active\nSubState=running\n'
+                 'MainPID=4242\nExecMainStartTimestamp=@1700000000\nNRestarts=0\n'
+                 'FragmentPath=/etc/systemd/system/x42.service\nlogin 42 accepted\n')
+        code = 'import os; os.write(1, %r)' % block.encode('utf-8')
+        result = self.local_run(code, record=dict(self.record, auth='password'), secret=secret)
+        self.assertEqual(result['outcome'], 'ok')
+        self.assertNotIn(secret, json.dumps(result))
+        self.assertNotIn(secret, json.dumps(dict(result)))
+        self.assertIsNone(remote_service.parse_show(result['output'], ('mariadb.service',))[0]['main_pid'])
+        services = remote_service.parse_show(galera_host.parse_text(result), ('mariadb.service',))
+        self.assertEqual(services[0]['main_pid'], 4242)
+        self.assertEqual(services[0]['active_state'], 'active')
+        # A copy into a new dict, or a result from another source, falls back to the display text.
+        self.assertEqual(galera_host.parse_text(dict(result)), result['output'])
+        self.assertEqual(galera_host.parse_text({'output': 'x'}), 'x')
+        self.assertEqual(galera_host.parse_text(None), '')
 
     @unittest.skipUnless(os.name == 'posix', 'real process groups require POSIX')
     def test_output_exactly_at_cap_is_complete(self):

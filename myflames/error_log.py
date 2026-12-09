@@ -52,6 +52,17 @@ Verified against server source (mysql-server 9.7 "M/", mariadb-server 13.0
   changes into datadir (Ma/mysys/my_static.c:59; Ma/sql/mysqld.cc:5052-5076,
   6157, 6207), so relative names resolve against @@datadir.
 
+* Both servers write the replication applier's error to the log, the failed
+  statement included. MySQL: "Replica %s%s: %s%s Error_code: MY-%06d"
+  ("Slave" before 8.0.26) with thread name SQL and " for channel '%s'" (M/sql/
+  rpl_reporting.cc:182-189, rpl_rli.cc:126, rpl_mi.cc:236). MariaDB: "%s %s:
+  %s%s %s%sInternal MariaDB error code: %d" with Slave, SQL and "Gtid %u-%u-%llu"
+  (Ma/sql/rpl_reporting.cc:72-77, rpl_rli.cc:2446-2455), after "Master '%.*s': "
+  for a named connection (Ma/sql/log.cc:11924-11934), the whole line cut at
+  1,023 bytes (Ma/sql/log.cc:11990-11994). Every message and code sample is
+  shown and exported through display_message, after the levels, codes,
+  subsystems and timestamps were read from the raw line.
+
 MySQL: counts and code groups cover the whole buffer; entries alone are
 filtered and limited. The reads are not an atomic snapshot of a changing
 buffer. MariaDB: the file is read only for a loopback connection whose
@@ -69,6 +80,7 @@ import shlex
 import socket
 import stat
 
+from . import dbops
 from .connector import ConnectorError
 from .perf_common import (Reader, Server, _bytes_text, base_report, check_limit,
                           denied, preflight, ps_off_text, reason, table_text)
@@ -107,6 +119,29 @@ _LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}) +([ 0-9]\d:\d{2}:\d{2}) (\d+) "
 _CRASH = re.compile(r"^(\d{2})(\d{2})(\d{2}) +(\d{1,2}:\d{2}:\d{2}) \[(ERROR|Note)\] (.*)$")
 _BANNER = re.compile(r"^Version: '([^'\n]{1,128})'(?: as '([^'\n]{1,128})')?\s+socket: '[^'\n]{0,512}'"
                      r"\s+port: (\d{1,5})(?:\s|$)", re.M)
+# The applier's lines (module docstring): server-built prefix, the text the
+# replica status shows, then the server's suffix with the error number.
+_MYSQL_APPLIER = re.compile(r"\A((?:Replica|Slave) SQL(?: for channel '[^'\n]{0,64}')?: )")
+_MYSQL_APPLIER_END = re.compile(r",? (Error_code: MY-(\d{1,6}))\Z")
+# ER_MASTER_LOG_PREFIX is translated (Ma/sql/share/errmsg-utf8.txt:10326-10331)
+# and starts every line a named connection's thread logs (Ma/sql/log.cc:11924-11934);
+# " SQL: " without "Slave" is a client's BINLOG statement (rgi_fake).
+_MARIA_TAG = r"(?:[^'\n]{1,40}'[^'\n]{0,64}'(?:: |：))?"
+_MARIA_APPLIER = re.compile(r"\A(" + _MARIA_TAG + r"(?:Slave SQL: | SQL: ))")
+_MARIA_APPLIER_END = re.compile(r",? ((?:Gtid \d+-\d+-\d+, )?Internal MariaDB error code: (\d+))\Z")
+# After that line a stopped applier prints every condition of its diagnostics
+# area, the error text again without the statement (Ma/sql/slave.cc:5111
+# "Slave: %s Error_code: %d"; M/sql/rpl_replica.cc:7055 "Replica: %s
+# Error_code: MY-%06d", M/share/messages_to_error_log.txt:1812-1813), and the
+# applier's text under another number when the two differ ("(additional
+# info)", Ma/sql/slave.cc:5093, M/sql/rpl_replica.cc:7039, :1809-1810).
+_MYSQL_CONDITION = re.compile(r"\A((?:Replica|Slave)(?: \(additional info\))?: )")
+_MYSQL_CONDITION_END = re.compile(r" (Error_code: MY-(\d{1,6}))\Z")
+_MARIA_CONDITION = re.compile(r"\A(" + _MARIA_TAG + r"Slave(?: \(additional info\))?: )")
+_MARIA_CONDITION_END = re.compile(r" (Error_code: (\d{1,10}))\Z")
+#: ER_PARSE_ERROR stands in for an applier error whose number the line lost
+#: (cut at 1,023 bytes): the echo rule for 1064 and 1231 applies.
+_UNKNOWN_ERRNO = 1064
 
 
 def check_levels(levels):
@@ -136,6 +171,78 @@ def decode_data(data):
         except (ValueError, RecursionError):
             pass
     return data
+
+
+def display_message(message, engine):
+    """One error log message for display and export (FXSEC-CE C3).
+
+    An applier line keeps the server's prefix and suffix (error number,
+    MariaDB's GTID) and shows its text as the Replication view does
+    (replication.display_error, for the line's error number; a line cut
+    before its number is held to the echo rule). So does a condition line
+    the applier logs after it ("Slave: <text> Error_code: N", "Replica:
+    <text> Error_code: MY-N", their "(additional info)" forms), for the
+    number in its suffix. The suffix is cut off first:
+    dbops.redact reads the quote after a password as doubled and would hide
+    the rest of the line. Every other message goes through dbops.redact.
+    Unchanged text comes back as read."""
+    from .replication import TEXT_HIDDEN, display_error
+    prefix = (_MARIA_APPLIER if engine == 'mariadb' else _MYSQL_APPLIER).match(message)
+    if prefix is None:
+        # A condition line: an applier error text and its number.
+        prefix = (_MARIA_CONDITION if engine == 'mariadb' else _MYSQL_CONDITION).match(message)
+        end = prefix and (_MARIA_CONDITION_END if engine == 'mariadb' else _MYSQL_CONDITION_END).search(
+            message, prefix.end())
+        if not end:
+            return dbops.redact(message)
+        body = message[prefix.end():end.start()]
+        shown = display_error(body, int(end.group(2)))
+        return message if shown == body else prefix.group(1) + shown + ' ' + end.group(1)
+    end = (_MARIA_APPLIER_END if engine == 'mariadb' else _MYSQL_APPLIER_END).search(message, prefix.end())
+    body = message[prefix.end():end.start() if end else len(message)]
+    if end is not None:
+        shown = display_error(body, int(end.group(2)))
+    else:
+        shown = display_error(body, _UNKNOWN_ERRNO)
+        if TEXT_HIDDEN in shown and TEXT_HIDDEN not in body:
+            # The fixed sentence without a number the line did not give.
+            shown = TEXT_HIDDEN
+    if shown == body:
+        return message
+    if end is None:
+        return prefix.group(1) + shown
+    # The server adds a comma unless the text ends with a period.
+    return prefix.group(1) + shown + ('' if shown.endswith('.') else ',') + ' ' + end.group(1)
+
+
+def _project(report, texts):
+    """{raw: shown} for *texts* under one report's redaction CPU budget
+    (dbops.RedactBudget, shortest first); a note counts omitted messages."""
+    engine = report.get('engine')
+    budget = dbops.RedactBudget(dbops.REDACT_CPU_BUDGET_S, lambda text: display_message(text, engine))
+    budget.prime(texts)
+    shown, omitted = {}, 0
+    for text in texts:
+        if text not in shown:
+            shown[text], _changed, cut = budget.redact(text)
+            omitted += bool(cut)
+    if omitted:
+        report['notes'].append('The text of %s was omitted: hiding credentials in it took longer than the '
+                               "report's %s s CPU limit. Refresh to read it." % (
+                                   _plural(omitted, 'message'),
+                                   ('%.2f' % dbops.REDACT_CPU_BUDGET_S).rstrip('0').rstrip('.')))
+    return shown
+
+
+def _project_report(report):
+    """Replace entry messages and code samples with display text, then cut
+    them to MESSAGE_CHARS."""
+    shown = _project(report, [entry['message'] for entry in report['entries']] +
+                     [code['sample'] for code in report['codes']])
+    for entry in report['entries']:
+        entry['message'] = shown[entry['message']][:MESSAGE_CHARS]
+    for code in report['codes']:
+        code['sample'] = shown[code['sample']][:MESSAGE_CHARS]
 
 
 def local_connection(host):
@@ -219,7 +326,7 @@ def aggregate_entries(entries):
         group = groups.setdefault(key, {'error_code': None, 'prio': entry['prio'],
                                       'subsystem': entry['subsystem'], 'count': 0,
                                       'first_logged': entry['logged'], 'last_logged': entry['logged'],
-                                      'sample': entry['message'][:MESSAGE_CHARS]})
+                                      'sample': entry['message']})
         group['count'] += 1
         group['first_logged'] = min(group['first_logged'], entry['logged'])
         group['last_logged'] = max(group['last_logged'], entry['logged'])
@@ -331,7 +438,7 @@ def _mysql_report(reader, server, report):
                        'FROM performance_schema.error_log GROUP BY ERROR_CODE, PRIO, SUBSYSTEM '
                        'ORDER BY COUNT(*) DESC LIMIT 20')
     report['codes'] = [{'error_code': code, 'prio': prio, 'subsystem': subsystem, 'count': int(count),
-                        'first_logged': first, 'last_logged': last, 'sample': decode_data(data)[:MESSAGE_CHARS]}
+                        'first_logged': first, 'last_logged': last, 'sample': decode_data(data)}
                        for code, prio, subsystem, count, first, last, data in rows]
     where = " WHERE PRIO IN (%s)" % ', '.join("'%s'" % level for level in report['levels'])
     # A LEFT JOIN keeps the count even when the filtered source has no rows.
@@ -347,7 +454,7 @@ def _mysql_report(reader, server, report):
         if logged is not None:
             report['entries'].append({'logged': logged, 'thread_id': int(thread) if thread is not None else None,
                                       'prio': prio, 'error_code': code, 'subsystem': subsystem,
-                                      'message': decode_data(data)[:MESSAGE_CHARS],
+                                      'message': decode_data(data),
                                       'previous_run': float(epoch) < start_epoch})
     report['source'] = 'performance_schema.error_log'
     if 'log_filter_dragnet' in services_set:
@@ -361,6 +468,7 @@ def _mysql_report(reader, server, report):
     if expired:
         report['notes'].append('The buffer expired %d older events; counts cover only retained events.' % expired)
     report['notes'].append('Counts, code groups and entries are separate reads of a changing buffer and may differ slightly.')
+    _project_report(report)
     return _finish(report)
 
 
@@ -489,11 +597,12 @@ def _mariadb_report(conn, server, reader, report):
     selected = [entry for entry in reversed(entries) if entry['prio'] in report['levels']]
     selected.sort(key=lambda entry: entry['logged'], reverse=True)
     report['entries_total'] = len(selected)
-    report['entries'] = [dict(entry, message=entry['message'][:MESSAGE_CHARS]) for entry in selected[:report['limit']]]
+    report['entries'] = [dict(entry) for entry in selected[:report['limit']]]
     report['source'] = 'file'
     report['notes'].append('Counts and code groups cover only the parsed file tail, not the whole log or rotated files.')
     if warnings is not None:
         report['notes'].append('MariaDB log_warnings=%s controls recording; absent events do not prove none happened.' % warnings)
+    _project_report(report)
     return _finish(report)
 
 

@@ -1,0 +1,13 @@
+myflames is a desktop performance workspace for MySQL and MariaDB. It draws EXPLAIN ANALYZE execution plans as diagrams and charts and inspects database servers that the user connects to.
+
+Account and purchases:
+No account, no sign-in and no in-app purchases. The app opens on its Home page.
+
+Testing without a database server:
+Most places (Server, Workload, Query editor, Topology and the other server views) need a MySQL or MariaDB server that the user adds as a connection. These parts work without one:
+1. Sample plan: on Home, choose "Explore sample plan" to open a bundled plan in Visual Explain, Flame graph, Execution tree and Bar chart.
+2. Import plan: choose "Import plan" in the top bar and paste or open an EXPLAIN ANALYZE FORMAT=JSON document.
+3. Learn: open Learn in the sidebar for interactive lessons about database internals.
+
+Why runFullTrust is required:
+myflames is an Electron desktop app. It starts its bundled Python backend on the loopback address (127.0.0.1) and runs the bundled MySQL client and the database tools the user chooses (dump, restore, MySQL Shell).
