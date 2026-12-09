@@ -136,7 +136,8 @@ def _flavor(engine, flavor, globals_):
 
 
 def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persisted_rows=None,
-                       metadata_rows=None, catalog_rows=None, checks=None, notes=None, flavor=None, base=None):
+                       metadata_rows=None, catalog_rows=None, checks=None, notes=None, flavor=None, base=None,
+                       sensitive_names=None):
     """Build ``parameters-1.0`` from decoded positional rows, without I/O.
 
     Row order follows the SELECT constants above; ``rows`` is SHOW GLOBAL
@@ -170,6 +171,7 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
     if flavor == "villagesql" and base is None:
         base = product_identity(globals_.get("version"), globals_.get("version_comment"),
                                 globals_.get("villagesql_server_version")).get("base")
+    reported_sensitive = {n.lower() for n in (sensitive_names or ()) if isinstance(n, str) and n}
     items = []
     for name, value in sorted(globals_.items()):
         info = {"name": name, "engine": engine, "version_tuple": version_tuple,
@@ -196,7 +198,7 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
                 # MySQL 5.7 has no SET PERSIST_ONLY: only the option file changes it.
                 modifiable = "option_file" if not mysql or mysql57 or "np" in flags else "restart"
         description = cat.get("comment") if not mysql else meta.get("documentation") or source_help(version_tuple, name)
-        is_sensitive = dbops.sensitive(name)
+        is_sensitive = dbops.sensitive(name) or name in reported_sensitive
         default = variables._default(info)
         items.append({
             "name": name,
@@ -260,7 +262,8 @@ def read_parameters(reader, server, notes, checks):
     # The enclosing report may already say the same thing (config_review's 5.7 note).
     notes.extend(n for n in local_notes if n not in notes)
     report = compute_parameters(server.engine, server.version_tuple, checks=checks, notes=local_notes,
-                                flavor=getattr(server, "flavor", None), base=getattr(server, "base", None), **data)
+                                flavor=getattr(server, "flavor", None), base=getattr(server, "base", None),
+                                **data)
     if not resolved:
         # SQL NULL and the text NULL are still indistinguishable for some values.
         report["complete"] = False
@@ -275,13 +278,15 @@ MARIADB_EXACT_SQL = ("SELECT VARIABLE_NAME, GLOBAL_VALUE IS NULL, HEX(GLOBAL_VAL
                      "FROM information_schema.SYSTEM_VARIABLES WHERE VARIABLE_NAME IN (%s)")
 
 
-def _resolve_nulls(reader, engine, rows, notes):
+def _resolve_nulls(reader, engine, rows, notes, sensitive_names=None):
     """Replace a None value (column 1) with the exact value from the variable
     catalog: SQL NULL stays None, the text 'NULL' becomes 'NULL'. Names
     outside the variable name syntax, names the catalog does not return and a
-    failed read (one note) keep None. False when a read failed."""
+    failed read (one note) keep None."""
+    known_sensitive = {n.lower() for n in (sensitive_names or ()) if isinstance(n, str) and n}
     pending = {row[0].lower(): row for row in rows or []
-               if len(row) > 1 and row[1] is None and row[0] and variables._NAME.match(row[0].lower())}
+               if len(row) > 1 and row[1] is None and row[0] and variables._NAME.match(row[0].lower())
+               and not dbops.sensitive(row[0]) and row[0].lower() not in known_sensitive}
     names = sorted(pending)
     if not names:
         return True
@@ -293,11 +298,12 @@ def _resolve_nulls(reader, engine, rows, notes):
         if found is None:
             return False
         for cells in found:
-            row = pending.get((cells[0] or "").lower()) if len(cells) == 3 else None
+            name = (cells[0] or "").lower() if len(cells) >= 3 else ""
+            row = pending.get(name)
             if row is None:
                 continue
             try:
-                row[1] = variables._decode_value(cells[1:])
+                row[1] = variables._decode_value(cells[1:3])
             except ValueError:
                 pass
     return True

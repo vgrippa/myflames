@@ -139,11 +139,12 @@ class TestShowProcesslistBounds(unittest.TestCase):
             with self.subTest(version=version):
                 rows = [[i, 'app', 'localhost', 'shop', 'Query', seconds, 'executing', 'SELECT 1']
                         for i, seconds in ((1, 2), (2, 5), (3, 4), (4, 1), (5, 3))]
-                rows.append([6, 'app', 'localhost', 'shop', 'Query', 10, 'executing',
-                             sessions.SESSIONS_TAG + 'SHOW FULL PROCESSLIST'])
+                # The reading connection (id 6, from CONNECTION_ID() in the same
+                # client invocation) is left out by its id, whatever its text.
+                rows.append([6, 'app', 'localhost', 'shop', 'Query', 10, 'executing', 'SHOW FULL PROCESSLIST'])
                 with mock.patch.object(sessions, 'READ_CAP', 3), \
                         mock.patch.object(sessions, '_session', wraps=sessions._session) as build:
-                    report = sessions_report(synthetic([], version=version, pl_rows=rows),
+                    report = sessions_report(synthetic([], version=version, pl_rows=rows, reading_id=6),
                                              source_mode='show_processlist', active_only=False)
                 self.assertEqual([s['id'] for s in report['sessions']], [2, 3, 5])
                 self.assertEqual(build.call_count, 3)
@@ -161,7 +162,8 @@ class TestLiveReplay(unittest.TestCase):
                 row = ['420', 'app', 'localhost', 'shop', 'Query', '12', 'executing', 'SELECT 1']
                 if server.startswith('mariadb'):
                     row.append('12.5')
-                conn.answers[sessions.SESSIONS_TAG + 'SHOW FULL PROCESSLIST'] = [batch([row])]
+                conn.answers[sessions.SESSIONS_TAG + 'SELECT CONNECTION_ID(); ' + sessions.SESSIONS_TAG
+                             + 'SHOW FULL PROCESSLIST'] = [batch([['77'], row])]
                 if server.startswith('mysql'):
                     sql = sessions.SESSIONS_TAG + "SHOW GLOBAL VARIABLES LIKE 'performance_schema_show_processlist'"
                     conn.answers[sql] = [batch([['performance_schema_show_processlist', 'ON']])]
@@ -398,7 +400,7 @@ def processlist_row(id_, user='app', host='10.0.0.5:5000', db='shop', command='Q
 
 
 def synthetic(rows, trx=(), version='8.4.11', ps='ON', status=None, history='12', events='',
-              ps_show_processlist='ON', pl_rows=None, ddl_rows=None):
+              ps_show_processlist='ON', pl_rows=None, ddl_rows=None, reading_id=None):
     status = status or [['Max_used_connections', '9'], ['Threads_connected', '8'], ['Threads_running', '3'],
                         ['Uptime', '1000']]
     pl_rows = pl_rows if pl_rows is not None else rows
@@ -410,7 +412,7 @@ def synthetic(rows, trx=(), version='8.4.11', ps='ON', status=None, history='12'
                ('SHOW GLOBAL VARIABLES', batch([['max_connections', '10'], ['performance_schema', ps],
                                                 ['version', version], ['version_comment', 'MySQL']])),
                ('SHOW GLOBAL STATUS', batch(status)),
-               ('SHOW FULL PROCESSLIST', batch(pl_rows)),
+               ('SHOW FULL PROCESSLIST', (batch([[reading_id]]) if reading_id is not None else '') + batch(pl_rows)),
                ('processlist', batch(rows)), ('PROCESSLIST', batch(rows)),
                ('INNODB_TRX', batch(trx)),
                ('INNODB_METRICS', batch([[history, 'enabled']]))]
@@ -457,10 +459,20 @@ def trx_row(conn_id, age, state='RUNNING', wait=None, rows_locked=1):
 
 class TestRules(unittest.TestCase):
     def test_long_running_thresholds_and_own_connection(self):
+        # Connection 4 is myflames' own by the id it read (own_sessions), not by text.
         conn = synthetic([processlist_row(1, seconds=9), processlist_row(2, seconds=10), processlist_row(3, seconds=60),
-                          processlist_row(4, seconds=500, info='/*myflames:capture*/ SELECT 1'),
+                          processlist_row(4, seconds=500, info='EXPLAIN ANALYZE FORMAT=JSON SELECT 1'),
                           processlist_row(5, seconds=500, command='Sleep', info=None)])
+        from myflames import own_sessions
+        conn.host = 'db.example'
+
+        class Owner(object):
+            def own_connection(self):
+                return own_sessions.endpoint(conn), 4
+        owner = Owner()
+        own_sessions.track(owner)
         report = sessions_report(conn, active_only=False)
+        del owner
         status = {s['id']: (s['status'], s['flags']) for s in report['sessions']}
         self.assertEqual(status[1], ('ok', []))
         self.assertEqual(status[2], ('watch', ['long_running']))

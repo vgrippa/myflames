@@ -6,7 +6,9 @@ same way, so the parts they share live here:
 
 * :class:`Reader` runs tagged, read-only SQL on one connection. Every
   statement carries a ``/*myflames:<view>*/`` prefix (kept with
-  ``--comments``) so Top statements leaves it out.
+  ``--comments``) that names it for a reader of the server's lists. The
+  prefix never decides what is excluded: any client can write it (Top
+  statements leaves reads out by digest shape, discover._excluded).
 * :func:`preflight` reads the server version, ``performance_schema`` and a
   few other variables with ``SHOW GLOBAL VARIABLES WHERE Variable_name IN
   (...)``, which never fails for a name the server does not have (``SELECT

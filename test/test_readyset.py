@@ -2522,7 +2522,8 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
 
     def test_export_redaction_200kb_credential_definitions_stay_linear(self):
         # Ordinary 200 KB credential definitions and 200 KB backslash-plus-
-        # credential definitions must both stay linear (under 3 s).
+        # credential definitions must both stay linear (under 3 s of CPU time:
+        # wall-clock time on a busy CI runner counts other jobs too).
         ordinary_unit = "SELECT 1 FROM t WHERE c = 'mysql://u:pw@h/db' AND d IDENTIFIED BY 'x'; "
         backslash_unit = "SELECT `col` FROM t WHERE c = 'a\\b' AND u = 'mysql://u:pw@h/db' AND d IDENTIFIED BY 'x'; "
         escaped_quote_unit = (
@@ -2538,9 +2539,9 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
             sql = unit * repeats
             self.assertGreaterEqual(len(sql), 204800)
             with self.subTest(label=label, size=len(sql)):
-                started = time.monotonic()
+                started = time.process_time()
                 output, changed = readyset._redact_export_sql(sql)
-                elapsed = time.monotonic() - started
+                elapsed = time.process_time() - started
                 self.assertLess(elapsed, _budget(3.0), "%s (%d B) took %.3f s" % (label, len(sql), elapsed))
                 self.assertTrue(changed)
                 self.assertNotIn("pw@h", output)
@@ -2550,9 +2551,9 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
         # passes all match across 200 KB with escaped quotes.
         combined_sql = escaped_quote_unit * ((204800 // len(escaped_quote_unit)) + 1)
         with self.subTest(label="escaped_quote_backslash_literal_pw_200kb", size=len(combined_sql)):
-            started = time.monotonic()
+            started = time.process_time()
             output, changed = readyset._redact_export_sql(combined_sql, "o'reilly")
-            elapsed = time.monotonic() - started
+            elapsed = time.process_time() - started
             self.assertLess(elapsed, _budget(3.0), "combined 200 KB took %.3f s" % elapsed)
             self.assertTrue(changed)
             self.assertNotIn("reilly", output)

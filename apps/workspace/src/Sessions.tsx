@@ -12,9 +12,11 @@ import { api, number, sessionHistory, type SessionHistory, type Connection, type
 import type { ServerKind } from "./session";
 import { connectionKey, useConnectionReads, type Bound } from "./binding";
 import { PriorityTable, Duration, engineLabel, ms } from "./PerfShared";
+import { isRedactedSql, REDACTED_SQL_NOTICE } from "./placeholders";
+import type { SqlOpenOptions } from "./statementThread";
 import { durationText } from "./duration";
 import { KillDialog, KillResultNote, followKill, useKillReport, killRollingBack, killPollDone, killReportMatches, manualKillRefresh, reconcileTransaction, reconcileKillState, killVia, useKillPrivilege, seconds, sendKill, type KillNote, type KillTarget, type Outcome } from "./Locks";
-import { MassKillDialog } from "./MassKillDialog";
+import { MassKillDialog, readableText } from "./MassKillDialog";
 import { PrivilegeGate, privilegeResult, useLoginUser, usePrivilege, type PrivilegeGateResult } from "./privileges";
 import { useWritePolicy } from "./Connections";
 import {
@@ -50,6 +52,14 @@ const AUTO_INTERVALS = [10, 30, 60];
 const DDL_START = /^\s*(?:(?:\/\*(?:[^*]|\*(?!\/))*\*\/|--[^\n]*(?=\n|$)|#[^\n]*(?=\n|$))\s*)*(?:ALTER|CREATE|DROP|TRUNCATE|RENAME|OPTIMIZE|REPAIR)\b/i;
 export function startsDdl(text: string): boolean {
   return DDL_START.test(text);
+}
+/** The Follow progress hint for a running session, read only from text the
+ * server returned whole (readableText): never a [redacted] value or a
+ * statement the redaction budget omitted. */
+export function sessionStartsDdl(x: Session): boolean {
+  if (x.command === "Sleep") return false;
+  const text = readableText(x.info, x.info_redacted, x.info_omitted);
+  return text !== null && startsDdl(text);
 }
 const FLAGS: Record<SessionFlag, [string, "warn" | "danger" | "neutral" | "info"]> = {
   long_running: ["Long running", "warn"],
@@ -191,7 +201,10 @@ export function reconcileKillNote(note: KillNote, report: SessionsReport): KillN
   const outcome = sessionOutcome(report, note.outcome.map(o => o.id));
   const row = report.sessions.find(s => s.id === note.connectionId);
   const after = reconcileTransaction(note, row ? {
-    present: true, connectionEvidence: "present", command: row.command, state: row.state, statement: row.info,
+    present: true, connectionEvidence: "present", command: row.command, state: row.state,
+    statement: row.info_omitted ? undefined : row.info,
+    statement_token: row.info_omitted ? undefined : row.statement_token,
+    info_omitted: row.info_omitted,
     trx_checked: report.trx_checked === true,
     transactionEvidence: report.trx_checked !== true ? "unknown" : !row.trx ? "none"
       : row.trx.state === "ROLLING BACK" || row.command === "Killed" ? "rolling_back" : "open",
@@ -266,7 +279,7 @@ export function SessionsView({
   onShowPlan: (id: number, from: Connection) => Promise<void>;
   onOpenView: (view: ServerKind) => void;
   /** Put a statement in the Query editor's current tab, without running it. */
-  onOpenSql?: (sql: string) => void;
+  onOpenSql?: (sql: string, options?: SqlOpenOptions) => void;
 }) {
   const [sourceMode, setSourceMode] = useState<"auto" | "show_processlist">("show_processlist");
   const [massKillOpen, setMassKillOpen] = useState(false);
@@ -1024,7 +1037,7 @@ export function SessionsView({
                   onChange={(v) => onMinSecondsChange(Math.max(0, Math.round(+v) || 0))}
                 />
               </label>
-              {!auto && !other && report?.sessions.some(x => x.ddl || (x.command !== "Sleep" && startsDdl(x.info || ""))) &&
+              {!auto && !other && report?.sessions.some(x => x.ddl || sessionStartsDdl(x)) &&
                 <button type="button" className="text-button" onClick={() => setAuto(AUTO_INTERVALS[0])}>Follow progress</button>}
               <SearchField label="Filter sessions" value={search} onChange={setSearch} placeholder="Filter" />
             </div>
@@ -1088,8 +1101,9 @@ export function SessionsView({
                     ...(v.explainable
                       ? [{ label: "Show plan", icon: "plan", disabled: actionsOff, onClick: () => { close(); void showPlan(v.id); } }]
                       : []),
+                    // A redacted statement opens with the saved-queries notice, never run as is.
                     ...(statement && onOpenSql
-                      ? [{ label: "Open in Query editor", icon: "query", onClick: () => { close(); onOpenSql(statement); } }]
+                      ? [{ label: "Open in Query editor", icon: "query", onClick: () => { close(); onOpenSql(statement, isRedactedSql(statement) ? { notice: REDACTED_SQL_NOTICE } : undefined); } }]
                       : []),
                     ...(isLocked(v) || v.trx
                       ? [{ label: "Open in Locks", icon: "lock", onClick: () => { close(); onOpenView("locks"); } }]

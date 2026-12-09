@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import OrderedDict
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -388,7 +389,11 @@ def _discover_response(path, payload, workspace=None):
                                  all_instances=payload.get("all_instances", False))
             if path == "/api/live/config":
                 from .config_review import config_report
-                return config_report(conn, parameters=True)
+                report = config_report(conn, parameters=True)
+                for item in (report.get("parameters") or {}).get("items") or []:
+                    if isinstance(item, dict) and item.get("sensitive"):
+                        _remember_sensitive_variable(workspace, payload.get("connection"), item.get("name"))
+                return report
             if path == "/api/live/instruments":
                 from .ps_instruments import instruments_report
                 return instruments_report(conn)
@@ -551,6 +556,97 @@ def _review_tokens(workspace):
         if registry is None:
             registry = workspace.review_tokens = ReviewTokens()
         return registry
+
+
+class _SensitiveVariableRegistry(object):
+    """Bounded in-memory memory of server-reported sensitive variable names per connection and review token."""
+
+    def __init__(self, max_connections=128, max_names_per_conn=512, max_tokens=512):
+        self._lock = threading.Lock()
+        self._by_conn = OrderedDict()
+        self._tokens = OrderedDict()
+        self._max_connections = max_connections
+        self._max_names_per_conn = max_names_per_conn
+        self._max_tokens = max_tokens
+
+    def remember_name(self, conn_key, name):
+        if not conn_key or not isinstance(name, str) or not name:
+            return
+        key = name.lower()
+        with self._lock:
+            names = self._by_conn.get(conn_key)
+            if names is None:
+                while len(self._by_conn) >= self._max_connections:
+                    self._by_conn.popitem(last=False)
+                names = OrderedDict()
+                self._by_conn[conn_key] = names
+            else:
+                self._by_conn.move_to_end(conn_key)
+            if key in names:
+                names.move_to_end(key)
+            else:
+                while len(names) >= self._max_names_per_conn:
+                    names.popitem(last=False)
+                names[key] = True
+
+    def remember_token(self, token, name=None):
+        if not isinstance(token, str) or not 0 < len(token) <= 128:
+            return
+        with self._lock:
+            if token in self._tokens:
+                self._tokens.move_to_end(token)
+            else:
+                while len(self._tokens) >= self._max_tokens:
+                    self._tokens.popitem(last=False)
+                self._tokens[token] = (name or "").lower()
+
+    def is_sensitive(self, conn_key, name, tokens=()):
+        key = (name or "").lower()
+        with self._lock:
+            for token in tokens:
+                if isinstance(token, str) and token in self._tokens:
+                    return True
+            if conn_key and key:
+                names = self._by_conn.get(conn_key)
+                if names and key in names:
+                    return True
+        return False
+
+
+def _sensitive_variables(workspace):
+    if workspace is None:
+        return None
+    with _REVIEW_TOKENS_LOCK:
+        registry = getattr(workspace, "sensitive_variables", None)
+        if registry is None:
+            registry = workspace.sensitive_variables = _SensitiveVariableRegistry()
+        return registry
+
+
+def _sensitive_connection_key(connection):
+    if not isinstance(connection, dict):
+        return ""
+    from . import dbops
+    return dbops.connection_identity(connection, {"type": dbops.DEFAULT_CONNECTION_TYPE, "read_only": False})
+
+
+def _remember_sensitive_variable(workspace, connection, name):
+    registry = _sensitive_variables(workspace)
+    if registry is not None:
+        registry.remember_name(_sensitive_connection_key(connection), name)
+
+
+def _remember_sensitive_token(workspace, token, name=None):
+    registry = _sensitive_variables(workspace)
+    if registry is not None:
+        registry.remember_token(token, name)
+
+
+def _is_remembered_sensitive_variable(workspace, connection, name, tokens=()):
+    registry = _sensitive_variables(workspace)
+    if registry is None:
+        return False
+    return registry.is_sensitive(_sensitive_connection_key(connection), name, tokens)
 
 
 def _review_identity(connection, workspace):
@@ -746,7 +842,7 @@ def _bulk_kill_response(payload, workspace):
     from .live import connection_options
     from .connector import MySQLConnection
     from .locks import (KILL_TAG, kill_session, _confirmed, _kill_context,
-                        _kill_batch_after, _after_view, _kill_message)
+                        _kill_batch_after, _after_view, _redact_after, _kill_message)
     details = _bulk_kill_review_details(payload)
     targets, mode = details["targets"], details["mode"]
     connection = payload.get("connection")
@@ -820,9 +916,10 @@ def _bulk_kill_response(payload, workspace):
                 if accepted:
                     snapshot = _kill_batch_after(conn, context, [row["connection_id"] for row, _, _ in accepted])
                     for row, res, audit in accepted:
-                        row["after"] = _after_view(snapshot.get(row["connection_id"])) if snapshot is not None else None
+                        raw_after = _after_view(snapshot.get(row["connection_id"]), redact=False) if snapshot is not None else None
+                        row["after"] = _redact_after(raw_after)
                         row["message"] = _kill_message(mode, row["connection_id"], res.get("target"),
-                                                       row["after"])
+                                                       raw_after)
             finally:
                 # An interrupted after-read cannot turn an accepted KILL into a failed send.
                 for row, _res, audit in accepted:
@@ -2507,8 +2604,14 @@ def _variable_response(path, payload, workspace):
     options["query_timeout"] = 30
     try:
         with _group_guarded_connection(options, payload.get("connection"), workspace.store) as conn:
-            return variables.read_variable(conn, name)
+            result = variables.read_variable(conn, name)
+            if result.get("sensitive"):
+                _remember_sensitive_variable(workspace, payload.get("connection"), name)
+            return result
     except (ValueError, ConnectorError) as exc:
+        from . import dbops
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            _remember_sensitive_variable(workspace, payload.get("connection"), name)
         _reraise_redacted(exc, options.get("password"))
 
 
@@ -2537,7 +2640,16 @@ def _variable_plan(payload, workspace):
         with _group_guarded_connection(options, payload.get("connection"), workspace.store) as conn:
             plan = variables.plan_change(conn, name, payload.get("value"), mode)
     except (ValueError, ConnectorError) as exc:
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            _remember_sensitive_variable(workspace, payload.get("connection"), name)
         _reraise_redacted(exc, options.get("password"))
+    plan_is_sensitive = variables._plan_sensitive(plan)
+    if plan_is_sensitive:
+        _remember_sensitive_variable(workspace, payload.get("connection"), name)
+    if mode == "session" and plan_is_sensitive:
+        return {"schema_version": variables.PLAN_SCHEMA, "name": name, "mode": mode,
+                "sensitive": True, "status": "refused", "statement": None, "expect": None,
+                "problems": [{"code": "mode_unavailable", "message": _SECRET_SESSION_REASON}]}
     safety, decision = _variable_policy(name, mode, payload.get("connection"), workspace.store)
     if plan.get("expect") is not None:
         plan["expect"]["connection_identity"] = dbops.connection_identity(payload.get("connection"), safety)
@@ -2548,7 +2660,10 @@ def _variable_plan(payload, workspace):
         details = {"name": name, "mode": mode, "requested": plan["requested"], "expect": dict(plan["expect"])}
         # Keep the token beside expect so every single and batch confirmation
         # carries it, without exposing a second way to authorize this write.
-        plan["expect"]["review_token"] = _review_tokens(workspace).issue("variable", identity, details)
+        token = _review_tokens(workspace).issue("variable", identity, details)
+        plan["expect"]["review_token"] = token
+        if plan_is_sensitive:
+            _remember_sensitive_token(workspace, token, name)
     return plan
 
 
@@ -2559,16 +2674,19 @@ def _variable_apply(payload, workspace):
     confirmed: true); on a read-only connection nothing is opened. Only then
     is the saved password filled. The change is re-planned from a fresh read
     and refused unless it matches ``expect``. Every attempt is audited."""
+    raw_expect = payload.get("expect")
+    request_tokens = tuple(
+        token for token in (raw_expect.get("review_token") if isinstance(raw_expect, dict) else None,
+                            payload.get("review_token"))
+        if isinstance(token, str) and 0 < len(token) <= 128
+    )
     if "declined" in payload and payload["declined"] is not False:
         # Even a malformed cancellation must drop every supplied credential
         # before validation, policy lookup or a locked store can interrupt it.
-        expect = payload.get("expect")
-        tokens = (expect.get("review_token") if isinstance(expect, dict) else None,
-                  payload.get("review_token"))
         seen = set()
         missing_review = False
-        for token in tokens:
-            if isinstance(token, str) and 0 < len(token) <= 128 and token not in seen:
+        for token in request_tokens:
+            if token not in seen:
                 seen.add(token)
                 revoked = _review_tokens(workspace).revoke(token)
                 missing_review = missing_review or not revoked
@@ -2589,7 +2707,10 @@ def _variable_apply(payload, workspace):
                              connection={k: plain.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}, safety=safety,
                              password=plain.get("password") if isinstance(plain.get("password"), str) else None,
                              policy=dbops.policy_summary(decision))
-    if param_compare.sensitive(name):
+    is_sensitive = (param_compare.sensitive(name) or bool(payload.get("sensitive"))
+                    or (isinstance(raw_expect, dict) and "value_bindings" in raw_expect)
+                    or _is_remembered_sensitive_variable(workspace, connection, name, request_tokens))
+    if is_sensitive:
         audit = variables._SensitiveAudit(audit)
     request = {"name": name, "mode": mode, "requested": None if mode == "reset_persist" else value}
     if payload.get("declined") is True:
@@ -2606,7 +2727,8 @@ def _variable_apply(payload, workspace):
         message = ("Cancelled. This review had already been used or had expired, "
                    "so check the change's result before retrying.") if missing_review else "Nothing was sent."
         result = variables.unsent_result(name, mode, request["requested"], "declined", message,
-                                         outcome="declined_stale" if missing_review else None)
+                                         outcome="declined_stale" if missing_review else None,
+                                         sensitive=is_sensitive)
         statements = [variables.TAG + reviewed] if reviewed else []
         if missing_review and isinstance(audit, variables._SensitiveAudit):
             # Preserve the fixed, value-free warning while applying the same
@@ -2621,14 +2743,15 @@ def _variable_apply(payload, workspace):
     token = expect.pop("review_token", None)  # Review credentials never enter the audit trail.
     blocked = dbops.gate(decision, confirmed=payload.get("confirmed") is True)
     if blocked:
-        result = variables.unsent_result(name, mode, request["requested"], blocked[0], blocked[1])
+        result = variables.unsent_result(name, mode, request["requested"], blocked[0], blocked[1],
+                                         sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="read_only" if blocked[0] == "refused" else blocked[0],
                                            message=blocked[1], target=expect)
         return result
     if expect.get("connection_identity") != dbops.connection_identity(connection, safety):
         message = "The connection changed since you reviewed the plan, so nothing was sent. Review it again."
-        result = variables.unsent_result(name, mode, request["requested"], "refused", message)
+        result = variables.unsent_result(name, mode, request["requested"], "refused", message, sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="changed", message=message, target=expect)
         return result
@@ -2637,7 +2760,8 @@ def _variable_apply(payload, workspace):
     try:
         consume = _review_tokens(workspace).consumer(token, "variable", identity, details)
     except ValueError as exc:
-        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc))
+        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc),
+                                         sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="review_changed", message=result["message"], target=expect)
         return result
@@ -2656,20 +2780,34 @@ def _variable_apply(payload, workspace):
         audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
         with _group_guarded_connection(options, connection, workspace.store,
                                        dbops.connection_identity(connection, safety)) as conn:
-            return variables.apply_change(conn, request, expect, decision=decision, confirmed=True, audit=audit,
-                                          before_send=before_send)
+            result = variables.apply_change(conn, request, expect, decision=decision, confirmed=True, audit=audit,
+                                            before_send=before_send)
+            if variables._plan_sensitive(result, expect):
+                _remember_sensitive_variable(workspace, connection, name)
+            return result
     except ProfileReadError as exc:
-        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc))
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            is_sensitive = True
+            _remember_sensitive_variable(workspace, connection, name)
+            if not isinstance(audit, variables._SensitiveAudit):
+                audit = variables._SensitiveAudit(audit)
+        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc),
+                                         sensitive=is_sensitive)
         result["audit_id"] = _group_login_refusal(audit, [variables.TAG + expect["statement"]], exc, expect,
                                                    packet_unsent=True)
         return result
     except (ValueError, ConnectorError) as exc:
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            is_sensitive = True
+            _remember_sensitive_variable(workspace, connection, name)
+            if not isinstance(audit, variables._SensitiveAudit):
+                audit = variables._SensitiveAudit(audit)
         audit.fail(exc, [variables.TAG + expect["statement"]])
-        if param_compare.sensitive(name) and getattr(exc, "variable_write_unknown", False):
+        if is_sensitive and getattr(exc, "variable_write_unknown", False):
             # Preserve uncertainty through HTTP: a 400 would label this as a
             # known refusal in the single-variable and batch result panels.
-            return variables._result(request, "unknown", str(exc), outcome="unknown", audit_id=audit.id,
-                                     statement=expect["statement"], sent=[expect["statement"]])
+            return variables._result(dict(request, sensitive=True), "unknown", str(exc), outcome="unknown",
+                                     audit_id=audit.id, statement=expect["statement"], sent=[expect["statement"]])
         _reraise_redacted(exc, password)
 
 
@@ -4330,11 +4468,58 @@ def _log_unexpected_error(path, exc_info, payload=None):
     diagnostics must never read the store, even if group consent has changed.
     """
     import traceback
-    from .dbops import redact
+    from .dbops import redact, sensitive
+    from .variables import check_name
+
+    def _is_sensitive_var_name(raw):
+        if not isinstance(raw, str):
+            return False
+        try:
+            return sensitive(check_name(raw))
+        except ValueError:
+            return sensitive(raw.strip())
+
     try:
         text = "".join(traceback.format_exception(*exc_info))
+        secrets = _secret_values(payload) | request_secrets.values()
+        pending = [(payload, 0)]
+        while pending:
+            node, depth = pending.pop()
+            if depth > 12:
+                continue
+            if isinstance(node, dict):
+                name = node.get("name")
+                expect = node.get("expect") if isinstance(node.get("expect"), dict) else None
+                variable = node.get("variable") if isinstance(node.get("variable"), dict) else None
+                plan = node.get("plan") if isinstance(node.get("plan"), dict) else None
+                is_secret_var = (
+                    _is_sensitive_var_name(name)
+                    or bool(node.get("sensitive"))
+                    or (expect is not None and ("value_bindings" in expect or bool(expect.get("sensitive"))))
+                    or (variable is not None and (
+                        bool(variable.get("sensitive"))
+                        or _is_sensitive_var_name(variable.get("name"))
+                    ))
+                    or (plan is not None and bool(plan.get("sensitive")))
+                )
+                if is_secret_var:
+                    for field in ("value", "requested"):
+                        for container in (node, expect):
+                            if isinstance(container, dict):
+                                val = container.get(field)
+                                if isinstance(val, str) and val:
+                                    secrets.add(val)
+                                elif isinstance(val, (int, float)) and not isinstance(val, bool) and len(str(val)) >= 4:
+                                    secrets.add(str(val))
+                for item in node.values():
+                    if isinstance(item, (dict, list, tuple)):
+                        pending.append((item, depth + 1))
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    if isinstance(item, (dict, list, tuple)):
+                        pending.append((item, depth + 1))
         variants = set()
-        for secret in _secret_values(payload) | request_secrets.values():
+        for secret in secrets:
             # Also as it reads inside a repr or JSON text of the exception.
             variants.update((secret, repr(secret)[1:-1], json.dumps(secret)[1:-1]))
         for secret in sorted(variants, key=len, reverse=True):

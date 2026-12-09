@@ -114,6 +114,7 @@ and 26.7.0 and MariaDB 11.4.13 and 13.0.2:
 """
 import re
 
+from . import dbops
 from .server_info import product_name, server_label
 from .connector import ConnectorError
 from .health import (HIT_RATIO_PCT, MIN_DISK_READS_PER_S, MIN_PAGE_REQUESTS, REDO_POINTS_MARIADB,
@@ -241,6 +242,18 @@ def _cap(text, limit):
     if text is None:
         return None, False
     return (text[:limit - 1] + "…", True) if len(text) > limit else (text, False)
+
+
+def _redact_cap(text, limit, budget=None):
+    """Redact *text* through *budget* (dbops.RedactBudget; a fresh one when
+    None) and cap it to *limit* characters, preserving raw truncation. Past
+    the budget, or on a redaction error, the text is dbops.REDACT_OMITTED."""
+    if text is None:
+        return None, False
+    raw_cut = len(text) > limit
+    projected = (budget if budget is not None else dbops.RedactBudget()).redact(text)[0]
+    capped, cut = _cap(projected, limit)
+    return capped, raw_cut or cut
 
 
 # ---- splitting -------------------------------------------------------------------
@@ -426,7 +439,7 @@ def _trx_state(rest, trx):
     trx["state"] = rest.split(",")[0] or None
 
 
-def parse_transactions(lines, engine="mysql"):
+def parse_transactions(lines, engine="mysql", budget=None):
     from .locks import _status_lock
     text = "\n".join(lines)
     out = {"trx_id_counter": None, "purge": None, "history_list_length": None, "transactions": [],
@@ -449,7 +462,9 @@ def parse_transactions(lines, engine="mysql"):
     def close():
         if trx is not None:
             body = "\n".join(statement).strip()
-            trx["statement"], trx["statement_truncated"] = _cap(body, TEXT_CAP) if body else (None, False)
+            trx["statement"], trx["statement_truncated"] = (_redact_cap(body, TEXT_CAP, budget) if body
+                                                            else (None, False))
+            trx["info_omitted"] = trx["statement"] == dbops.REDACT_OMITTED
 
     for raw in lines:
         line = raw.rstrip("\n")
@@ -464,7 +479,8 @@ def parse_transactions(lines, engine="mysql"):
                    "rolling_back": False, "committing": False, "lock_structs": None, "heap_size": None,
                    "row_locks": None, "undo_entries": None, "connection_id": None, "query_id": None,
                    "host": None, "user": None, "thread_state": None, "statement": None,
-                   "statement_truncated": False, "read_view": None, "wait_s": None, "waiting_for": None}
+                   "statement_truncated": False, "info_omitted": False, "read_view": None, "wait_s": None,
+                   "waiting_for": None}
             _trx_state(head.group(2), trx)
             out["transactions"].append(trx)
             statement, in_statement, waiting_block = [], False, False
@@ -523,7 +539,7 @@ def _unquote(name):
     return name
 
 
-def parse_foreign_key_error(lines, engine="mysql"):
+def parse_foreign_key_error(lines, engine="mysql", budget=None):
     """The LATEST FOREIGN KEY ERROR section: when, who, the statement, the
     constraint and the cause, without the record dumps."""
     text = "\n".join(lines)
@@ -549,7 +565,8 @@ def parse_foreign_key_error(lines, engine="mysql"):
                 continue
             statement.append(line)
     body = "\n".join(statement).strip()
-    out["statement"] = _cap(body, TEXT_CAP)[0] if body else None
+    out["statement"] = _redact_cap(body, TEXT_CAP, budget)[0] if body else None
+    out["info_omitted"] = out["statement"] == dbops.REDACT_OMITTED
     match = _FK_TABLE.search(text)
     if match:
         out["table"] = match.group(1)
@@ -582,7 +599,8 @@ def parse_foreign_key_error(lines, engine="mysql"):
         out["kind"] = "other"
     else:
         out["kind"] = "other"
-        out["message"] = next((l.strip() for l in lines[1:] if l.strip()), None)
+        msg = next((l.strip() for l in lines[1:] if l.strip()), None)
+        out["message"] = _redact_cap(msg, TEXT_CAP, budget)[0] if msg else None
     return out
 
 
@@ -815,10 +833,14 @@ def parse_row_operations(lines):
     return out
 
 
-def parse_status(text, engine="mysql"):
+def parse_status(text, engine="mysql", budget=None):
     """Parse the whole SHOW ENGINE INNODB STATUS text: {header, sections: {key:
-    parsed data}, found, unknown, ended, truncated_by_server}. Pure."""
+    parsed data}, found, unknown, ended, truncated_by_server}. Pure. Statement
+    text goes through *budget* (dbops.RedactBudget; one for this text when
+    None)."""
     from .locks import parse_latest_deadlock
+    if budget is None:
+        budget = dbops.RedactBudget()
     header_lines, sections, ended = split_sections(text)
     found, unknown, bodies = [], [], {}
     for title, body in sections:
@@ -834,14 +856,16 @@ def parse_status(text, engine="mysql"):
     if "semaphores" in bodies:
         parsed["semaphores"] = parse_semaphores(bodies["semaphores"])
     if "foreign_key_error" in bodies:
-        parsed["foreign_key_error"] = parse_foreign_key_error(bodies["foreign_key_error"], engine)
+        parsed["foreign_key_error"] = parse_foreign_key_error(bodies["foreign_key_error"], engine, budget)
     if "deadlock" in bodies:
-        deadlock = parse_latest_deadlock(text, engine)
+        deadlock = parse_latest_deadlock(text, engine, budget, with_raw=False)
         if deadlock is not None:
-            deadlock = {k: v for k, v in deadlock.items() if k not in ("raw", "raw_truncated")}
+            deadlock = {k: v for k, v in deadlock.items() if k not in ("raw", "raw_truncated", "raw_omitted")}
+            for trx in deadlock["transactions"]:
+                trx["info_omitted"] = trx.get("statement") == dbops.REDACT_OMITTED
         parsed["deadlock"] = deadlock
     if "transactions" in bodies:
-        parsed["transactions"] = parse_transactions(bodies["transactions"], engine)
+        parsed["transactions"] = parse_transactions(bodies["transactions"], engine, budget)
     if "file_io" in bodies:
         parsed["file_io"] = parse_file_io(bodies["file_io"])
     ibuf_lines = bodies.get("insert_buffer_ahi") or bodies.get("insert_buffer")
@@ -1425,11 +1449,63 @@ def _flag_text(section):
     return "%s, %s %s" % (section["title"], item["label"][:1].lower() + item["label"][1:], item["text"])
 
 
+def _omitted_rows(sections):
+    """How many listed transactions (and the foreign key error) have statement
+    text the redaction budget omitted."""
+    count = sum(1 for key in ("transactions", "deadlock")
+                for t in ((sections.get(key) or {}).get("transactions") or ()) if t.get("info_omitted"))
+    return count + (1 if (sections.get("foreign_key_error") or {}).get("info_omitted") else 0)
+
+
+_RULE_LINE = re.compile(r"^-{3,}$")
+
+
+def _listed_statements(lines, blocks):
+    """The statement blocks (from locks.status_statement_blocks) the report
+    shows, to redact before the others: the latest deadlock's and foreign key
+    error's, then those of the TOP_TRANSACTIONS started transactions open
+    longest, chosen as _transactions chooses them."""
+    ends = dict(blocks)
+    first, started = [], []
+    key, trx = None, None
+    for i, line in enumerate(lines):
+        if 0 < i < len(lines) - 1 and _RULE_LINE.match(lines[i - 1]) and _RULE_LINE.match(lines[i + 1]) \
+                and line in SECTION_KEYS:
+            key, trx = SECTION_KEYS[line], None
+            continue
+        if key == "transactions":
+            head = _TRX_LINE.match(line)
+            if head:
+                trx = {"state": None, "active_s": None, "text": None}
+                _trx_state(head.group(2), trx)
+                if trx["state"] not in ("not started", None):
+                    started.append(trx)
+                continue
+        if i in ends:
+            text = "\n".join(lines[i:ends[i]]).strip()
+            if key in ("deadlock", "foreign_key_error"):
+                first.append(text)
+            elif key == "transactions" and trx is not None and trx["text"] is None:
+                trx["text"] = text
+    started.sort(key=lambda t: -(t["active_s"] or 0))
+    return first + [t["text"] for t in started[:TOP_TRANSACTIONS] if t["text"]]
+
+
 def compute_report(text, variables, status, extra=None, raw=False):
     """The ``innodb-1.0`` sections from status *text* plus the variables and
     status read beside it. Pure: the server-reading part is innodb_report."""
+    from .locks import redact_status_text, status_statement_blocks
     server = Server(variables, status)
-    parsed = parse_status(text, server.engine)
+    # One redaction budget for the report: the statements the report shows
+    # (the deadlock, the foreign key error, the listed transactions) first,
+    # then every other statement block, each group shortest first, then the
+    # raw text in pieces.
+    budget = dbops.RedactBudget()
+    lines = (text or "").split("\n")
+    blocks = status_statement_blocks(lines)
+    budget.prime(_listed_statements(lines, blocks))
+    budget.prime(["\n".join(lines[a:b]).strip() for a, b in blocks])
+    parsed = parse_status(text, server.engine, budget)
     window = parsed["header"]["window_s"]
     if window is not None and window < 1:
         # InnoDB divides by the whole seconds since the previous printout plus
@@ -1481,8 +1557,18 @@ def compute_report(text, variables, status, extra=None, raw=False):
         "parse": {"complete": parsed["ended"] and not missing, "sections_found": parsed["found"],
                   "unknown_sections": parsed["unknown"], "truncated_by_server": parsed["truncated_by_server"]},
         "rules": dict(RULES), "notes": notes,
-        "raw": {"text": _cap(text, RAW_CAP)[0], "truncated": len(text or "") > RAW_CAP} if raw else None,
+        "raw": None,
     })
+    if raw:
+        raw_text, raw_omitted = redact_status_text(text, budget)
+        raw_text, cut = _cap(raw_text, RAW_CAP)
+        report["raw"] = {"text": raw_text, "truncated": cut or len(text or "") > RAW_CAP, "omitted": raw_omitted}
+        if raw_omitted:
+            notes.append("Part of the raw output was omitted: redacting it took longer than the report's CPU "
+                         "limit. Refresh to read it.")
+    omitted = _omitted_rows(parsed["sections"])
+    if omitted:
+        notes.append(dbops.redact_omitted_note(omitted))
     return report
 
 
