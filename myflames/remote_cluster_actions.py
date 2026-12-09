@@ -1095,9 +1095,17 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
             )
 
         # 6. Inspect consenting topology peers to require at least one Primary Synced peer.
+        # Peers are tied to this node's own cluster (OPUS N8): its grastate.dat UUID names the
+        # cluster history it belongs to, so a member reporting another wsrep_cluster_state_uuid
+        # (for example an async DR cluster in the same topology) is skipped, not a split brain.
+        # With a nil grastate.dat UUID the node's cluster cannot be told apart, so every Primary
+        # peer counts and two cluster UUIDs still refuse.
+        gra_uuid = galera_recovery._uuid(grastate_parsed.get('uuid'))
         other_members = [m for m in ctx['members'] if m['id'] != profile_id]
         primary_synced_peers = []
         primary_uuids = set()
+        own_primary_sizes = []
+        skipped_members = []
         max_cluster_size = 0
         for member in other_members:
             current()
@@ -1115,9 +1123,15 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
             p_state = _int_val(pstatus.get('wsrep_local_state'))
             p_ready = _bool_var(pstatus.get('wsrep_ready'))
             p_uuid = galera_recovery._uuid(pstatus.get('wsrep_cluster_state_uuid'))
-            p_size = _int_val(pstatus.get('wsrep_cluster_size')) or 0
+            p_size_read = _int_val(pstatus.get('wsrep_cluster_size'))
+            p_size = p_size_read or 0
             if p_comp == 'Primary' and p_uuid:
                 primary_uuids.add(p_uuid)
+            if gra_uuid is not None and p_uuid is not None and p_uuid != gra_uuid:
+                skipped_members.append([member['id'], 'other_galera_cluster'])
+                continue
+            if p_comp == 'Primary' and p_uuid:
+                own_primary_sizes.append(p_size_read)
             if p_comp == 'Primary' and p_state == 4 and p_ready is True and p_uuid is not None:
                 max_cluster_size = max(max_cluster_size, p_size)
                 primary_synced_peers.append({
@@ -1125,16 +1139,41 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
                     'name': member.get('name') or member['id'],
                     'cluster_state_uuid': p_uuid,
                     'cluster_size': p_size,
-                    'gcomm_uuid': pstatus.get('wsrep_gcomm_uuid'),
+                    'gcomm_uuid': galera_recovery._uuid(pstatus.get('wsrep_gcomm_uuid')),
                 })
 
-        if len(primary_uuids) > 1:
+        if gra_uuid is not None:
+            if primary_uuids and gra_uuid not in primary_uuids:
+                raise RemoteActionRefusal(
+                    'This stopped node has a grastate.dat UUID (%s) that no running Primary member of this '
+                    'topology reports (%s).' % (gra_uuid, ', '.join(sorted(primary_uuids))),
+                    code='galera_uuid_mismatch',
+                    fix='Verify that this SSH host belongs to the same Galera cluster before rejoining it.',
+                )
+            expected_uuid = gra_uuid if gra_uuid in primary_uuids else None
+        else:
+            if len(primary_uuids) > 1:
+                raise RemoteActionRefusal(
+                    'Topology peers report more than one Primary cluster UUID, and this node has no grastate.dat '
+                    'cluster UUID that tells which one it belongs to. Refusing to rejoin automatically.',
+                    code='galera_split_brain',
+                    fix='Reconcile the split Primary components, or remove the other cluster from this topology, '
+                        'before starting stopped nodes.',
+                )
+            expected_uuid = next(iter(primary_uuids), None)
+        # One Primary component holds every Primary member of this cluster: they report one
+        # wsrep_cluster_size, and no more of them answer than that size counts.
+        if own_primary_sizes and (None in own_primary_sizes or len(set(own_primary_sizes)) > 1
+                                  or len(own_primary_sizes) > min(own_primary_sizes)):
             raise RemoteActionRefusal(
-                'Topology peers report more than one Primary cluster UUID (split brain). Refusing to rejoin automatically.',
+                'Primary members of cluster %s do not form one component (wsrep_cluster_size %s across %d members). '
+                'Refusing to rejoin automatically while the cluster may be split.'
+                % (expected_uuid or 'unknown',
+                   ', '.join(str(size) if size is not None else 'unknown' for size in own_primary_sizes),
+                   len(own_primary_sizes)),
                 code='galera_split_brain',
                 fix='Reconcile the split Primary components before starting stopped nodes.',
             )
-        expected_uuid = next(iter(primary_uuids), None)
         if not primary_synced_peers or expected_uuid is None:
             raise RemoteActionRefusal(
                 'No Primary Synced Galera peer with a valid wsrep_cluster_state_uuid was found in this topology. '
@@ -1144,14 +1183,6 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
             )
 
         # Require grastate/gvwstate UUID proof tying this stopped host to the Primary cluster.
-        gra_uuid = galera_recovery._uuid(grastate_parsed.get('uuid'))
-        if gra_uuid is not None and gra_uuid != expected_uuid:
-            raise RemoteActionRefusal(
-                'This stopped node has a grastate.dat UUID (%s) that differs from the Primary cluster UUID (%s).'
-                % (gra_uuid, expected_uuid),
-                code='galera_uuid_mismatch',
-                fix='Verify that this SSH host belongs to the same Galera cluster before rejoining it.',
-            )
         if gvwstate_parsed is None and gra_uuid is None:
             raise RemoteActionRefusal(
                 'Neither gvwstate.dat nor grastate.dat provides a cluster UUID proving this SSH host belongs to this Primary cluster.',
@@ -1222,6 +1253,7 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
             'cluster_size_before': max_cluster_size,
             'expected_cluster_size': expected_min_size,
             'primary_synced_peers': len(primary_synced_peers),
+            'skipped_members': sorted(skipped_members),
             'member_uuid': gcomm_from_store,
             'grastate': {
                 'uuid': grastate_parsed['uuid'],
@@ -1237,6 +1269,7 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
             'cluster_state_uuid': expected_uuid,
             'active_state': active_state,
             'peers': sorted([p['profile_id'], p['gcomm_uuid'], p['cluster_size']] for p in primary_synced_peers),
+            'skipped': sorted(skipped_members),
             'grastate': proof_facts['grastate_uuid'],
             'grastate_seqno': proof_facts['grastate_seqno'],
             'safe_to_bootstrap': proof_facts['safe_to_bootstrap'],
@@ -1473,7 +1506,7 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
                     )
                 raise RemoteActionRefusal(
                     '%s is still running over SQL (wsrep_cluster_status=%s). Stop every node before bootstrapping.'
-                    % (pname, comp or 'unknown'),
+                    % (pname, _safe_cluster_status(comp)),
                     code='galera_node_running',
                     fix='Stop all Galera nodes or use Cluster Recovery for a running non-Primary node.',
                 )
@@ -1529,8 +1562,14 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
                         fix='Stop mysql@bootstrap.service on every PXC member before bootstrapping.',
                     )
 
-            # Check last_proved on target (mandatory) and on peers whenever present.
+            # Host proof for every member (SEC N2): the target needs its saved same-machine proof;
+            # a peer needs either that proof (host key and live /etc/hostname) or a gvwstate.dat
+            # whose my_uuid is the peer's saved communication UUID. Galera deletes gvwstate.dat on
+            # a clean shutdown (../galera/gcomm/src/pc.cpp:246) and with pc.recovery off at start
+            # (pc.cpp:293-295), so after a clean stop the saved proof is the usual evidence.
             saved_lp = link.get('last_proved')
+            stored_gcomm = galera_recovery._uuid(gcomm_from_store)
+            host_proof = 'last_proved'
             if pid == profile_id:
                 ok_lp, lp_reason = remote_service.validate_last_proved(
                     saved_lp, link['bound']['endpoint_fingerprint'], link['ssh_connection_id'],
@@ -1544,14 +1583,10 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
                         fix='Establish same-machine proof on this node before bootstrapping.',
                     )
             elif saved_lp is not None:
-                req_peer_host = bool(
-                    isinstance(saved_lp, dict)
-                    and remote_service._hostname_label(saved_lp.get('hostname')) is not None
-                )
                 ok_lp, lp_reason = remote_service.validate_last_proved(
                     saved_lp, link['bound']['endpoint_fingerprint'], link['ssh_connection_id'],
                     unit=unit, host_key_fingerprint=trust['fingerprint'],
-                    host_hostname=host_hostname, require_hostname=req_peer_host,
+                    host_hostname=host_hostname, require_hostname=True, require_host_key=True,
                 )
                 if not ok_lp:
                     raise RemoteActionRefusal(
@@ -1559,6 +1594,18 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
                         code='proof_mismatch',
                         fix='Verify the SSH link and host identity for %s.' % pname,
                     )
+            elif gvwstate is None or stored_gcomm is None:
+                raise RemoteActionRefusal(
+                    'Peer %s has no saved same-machine proof, and its host has no gvwstate.dat naming its '
+                    'saved communication UUID, so its SSH link cannot be shown to reach that node. '
+                    'Nothing was run.' % pname,
+                    code='proof_missing',
+                    fix='Prove the Remote management link of %s while it runs, or bootstrap on the host yourself.'
+                        % pname,
+                )
+            else:
+                # Matched below: gvwstate.dat my_uuid must equal the saved communication UUID.
+                host_proof = 'gvwstate'
 
             # Verify gvwstate my_uuid matches stored gcomm_uuid when both exist.
             if gvwstate is not None and galera_recovery._uuid(gcomm_from_store):
@@ -1619,6 +1666,7 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
                 'run_ro': run_ro,
                 'db_password': sdata['password'],
                 'evidence': ev,
+                'host_proof': host_proof,
             }
 
         # Step 3: Rank complete cluster evidence using galera_recovery.rank (reused by import).
@@ -1820,6 +1868,7 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
                 'seqno': mres['grastate']['seqno'],
                 'safe_to_bootstrap': mres['grastate']['safe_to_bootstrap'],
                 'has_gvwstate': mres['gvwstate'] is not None,
+                'host_proof': mres['host_proof'],
             }
             for pid, mres in sorted(member_results.items())
         ]
@@ -1859,6 +1908,7 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
                     mres['grastate']['seqno'],
                     mres['grastate']['safe_to_bootstrap'],
                     _gvwstate_snapshot(mres['gvwstate']),
+                    mres['host_proof'],
                 ]
                 for pid, mres in sorted(member_results.items())
             ],
@@ -1958,6 +2008,31 @@ def _resolve_rolling_order(ctx, requested_order):
     return ordered
 
 
+# wsrep_cluster_status values a server can report
+# (../mariadb-server/sql/wsrep_mysqld.cc:287, sql/wsrep_server_service.cc:364-378).
+_GALERA_CLUSTER_STATUSES = ('Primary', 'non-Primary', 'Disconnected')
+
+
+def _safe_cluster_status(value):
+    """wsrep_cluster_status for refusal text: a known value, never raw server text (SEC N4)."""
+    if value is None or value == '':
+        return 'unknown'
+    return value if value in _GALERA_CLUSTER_STATUSES else 'unrecognized'
+
+
+def _safe_local_state(comment, local_state):
+    """wsrep_local_state_comment from the provider allowlist, else the numeric state (SEC N4)."""
+    known = _GALERA_STATE_COMMENTS.get(str(comment or '').strip().casefold())
+    if known:
+        return known
+    return str(local_state) if local_state is not None else 'unknown'
+
+
+def _safe_switch(value):
+    flag = _bool_var(value)
+    return 'ON' if flag is True else 'OFF' if flag is False else 'unknown'
+
+
 def _preflight_rolling_node(workspace, connection, ctx, member, tracked_links, tracked_sshes,
                             cancel_event, check_read_cancel, session_password, collected_secrets,
                             sql_data=None):
@@ -2020,7 +2095,8 @@ def _preflight_rolling_node(workspace, connection, ctx, member, tracked_links, t
         )
     if comp != 'Primary':
         raise RemoteActionRefusal(
-            'Galera member %s is not in a Primary component (wsrep_cluster_status=%s).' % (pname, comp or 'unknown'),
+            'Galera member %s is not in a Primary component (wsrep_cluster_status=%s).'
+            % (pname, _safe_cluster_status(comp)),
             code='galera_non_primary',
             fix='Restore Primary quorum across all members before starting a rolling restart.',
         )
@@ -2030,10 +2106,19 @@ def _preflight_rolling_node(workspace, connection, ctx, member, tracked_links, t
     if lstate != 4 or ready is not True or desync is True:
         raise RemoteActionRefusal(
             'Galera member %s is not a healthy Synced member (state=%s, ready=%s, desync=%s).'
-            % (pname, gstatus.get('wsrep_local_state_comment') or lstate,
-               gstatus.get('wsrep_ready'), gvars.get('wsrep_desync')),
+            % (pname, _safe_local_state(gstatus.get('wsrep_local_state_comment'), lstate),
+               _safe_switch(gstatus.get('wsrep_ready')), _safe_switch(gvars.get('wsrep_desync'))),
             code='galera_not_synced' if desync is not True else 'galera_peer_unhealthy',
             fix='Wait until every Galera member is Primary, Synced, wsrep_ready=ON and wsrep_desync=OFF.',
+        )
+    # A Synced member of a Primary component always reports its cluster's history UUID;
+    # anything else is an unreadable answer, never a value to compare or store (SEC N4).
+    cluster_state_uuid = galera_recovery._uuid(gstatus.get('wsrep_cluster_state_uuid'))
+    if cluster_state_uuid is None:
+        raise RemoteActionRefusal(
+            'Galera member %s did not report a valid wsrep_cluster_state_uuid. Refusing rolling restart.' % pname,
+            code='galera_state_unreadable',
+            fix='Check that every Galera member answers SHOW GLOBAL STATUS with its cluster state UUID.',
         )
     _check_galera_startup_config(gnode, gvars)
 
@@ -2052,7 +2137,8 @@ def _preflight_rolling_node(workspace, connection, ctx, member, tracked_links, t
         main_pid, pid_source = sftp_pid, sftp_pid_source
 
     chosen, unit = _select_unit_for_member(link, services, main_pid, is_stopped=False)
-    gcomm_uuid = gstatus.get('wsrep_gcomm_uuid') or gcomm_from_store
+    gcomm_uuid = (galera_recovery._uuid(gstatus.get('wsrep_gcomm_uuid'))
+                  or galera_recovery._uuid(gcomm_from_store))
     _check_no_pending(pid, ssh['id'], unit, workspace, gcomm_uuid=gcomm_uuid)
 
     argv = ['sudo', '-n', '--', 'systemctl', 'restart', unit]
@@ -2178,7 +2264,7 @@ def _preflight_rolling_node(workspace, connection, ctx, member, tracked_links, t
         'proof_facts': proof_facts,
         'sudo': dict(verb_sudo, verb='restart', matched_command=sudo_matched),
         'sudo_matched': sudo_matched,
-        'cluster_state_uuid': gstatus.get('wsrep_cluster_state_uuid'),
+        'cluster_state_uuid': cluster_state_uuid,
         'cluster_size': cluster_size,
         'total_pc_weight': total_pc_weight,
         'local_weight': local_weight,
@@ -2974,7 +3060,6 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
         cancel_event.wait(min(VERIFY_POLL_S, remaining))
 
 
-@request_secrets.scoped
 def _pre_cluster_scope(action, pre):
     """(galera_cluster_uuid, gr_group_name) one Phase 3 action binds its claims and locks to (R5)."""
     if action == 'ic_restart_member':
@@ -2992,6 +3077,7 @@ def _check_no_cluster_pending(workspace, action, pre):
         _check_no_pending(None, None, None, workspace, galera_cluster_uuid=galera_uuid, gr_group_name=gr_group)
 
 
+@request_secrets.scoped
 def plan(payload, workspace):
     """Plan one reviewed Phase 3 cluster action and issue a bound one-use review token."""
     from . import ui

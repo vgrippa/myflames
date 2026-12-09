@@ -8530,7 +8530,7 @@ sanitized retained output. One command per session/node may run, with a
 cross-process pending audit claim before spawn. Audit records the reviewed
 command, target and outcome. Timeout, cancellation, disconnect, truncated
 output or any post-spawn failure leaves outcome unknown and invalidates
-stale recovery authority. On a clean workspace quit on macOS/POSIX (on Windows, `apps/desktop/backend.cjs` stops the backend tree with `taskkill /T /F` so `server_close` does not run and interrupted runs keep the full time-limit wait), `WorkspaceServer.server_close` wraps `cluster_recovery.shutdown(self)` so an error never aborts later cleanup: it refuses new runs on that workspace, signals cancellation to every active SSH recovery run, waits boundedly for SSH cleanup (`SHUTDOWN_JOIN_SECONDS`, 2.5 s), and resolves any still-pending claimed audit (`run_state['audit']` is bound before `_claim_attempt`, and `audit_insert` runs atomically under `run_state['lock']`): runs proven pre-spawn (before the locked `may_spawn` gate immediately ahead of `galera_host.run`) finish as `refused`; runs that reached `may_spawn` or `spawned` are marked `status: unknown` (`outcome: unknown`) immediately with `after.interrupted_by_shutdown: true` and `after.acknowledged_outcome_unknown: false` only once the SSH client's exit is confirmed (`run_state['ssh_exited']`, falling back to a direct SQLite update bounded by `SHUTDOWN_SQLITE_TIMEOUT`, 1.0 s, and isolated per run so a database error on one run never aborts later runs or the rest of `server_close`); if the SSH client's exit has not been confirmed (SSH runs in its own session, `sftp._ssh_process_options`), the row stays `pending` so a restart keeps the full time-limit wait. If shutdown
+stale recovery authority. On a clean workspace quit on macOS/POSIX (on Windows, `apps/desktop/backend.cjs` stops the backend tree with `taskkill /T /F` so `server_close` does not run and interrupted runs keep the full time-limit wait), `WorkspaceServer.server_close` wraps `cluster_recovery.shutdown(self)` so an error never aborts later cleanup: it refuses new runs on that workspace, signals cancellation to every active SSH recovery run, waits boundedly for SSH cleanup (`SHUTDOWN_JOIN_SECONDS`, 2.5 s), and resolves any still-pending claimed audit (`run_state['audit']` is bound before `_claim_attempt`, and `audit_insert` runs atomically under `run_state['lock']`): runs proven pre-spawn (before the locked `may_spawn` gate immediately ahead of `galera_host.run`) finish as `refused`; runs that reached `may_spawn` or `spawned` are marked `status: unknown` (`outcome: unknown`) immediately with `after.interrupted_by_shutdown: true` and `after.acknowledged_outcome_unknown: false` only once the SSH client's exit is confirmed (`run_state['ssh_exited']`, falling back to a direct SQLite update bounded by `SHUTDOWN_SQLITE_TIMEOUT`, 1.0 s, and isolated per run so a database error on one run never aborts later runs or the rest of `server_close`); if the SSH client's exit has not been confirmed (SSH runs in its own session, `sftp._ssh_process_options`), the row stays `pending` so a restart keeps the full time-limit wait. Remote management actions (`remote_actions`, `remote_cluster_actions`) share `_RUNS` with entries that carry only `owner`, `profile_id`, `progress_id`, `event` and `kind`: quit sets the `event` of every such entry whose key starts with this workspace's store path (every entry when `shutdown(None)`), waits for its keys to leave `_RUNS` within the same bound, and leaves the claim to the run itself (`refused`/`cancelled` before SSH starts, `unknown` after); a run still in flight at the deadline keeps its claim `pending`. A recovery **Cancel** on a node key held by a remote action refuses with a message pointing to Remote management. If shutdown
 finalized a run as `unknown` while its worker thread was building `_public`,
 the worker detects `shutdown_outcome` under `run_state['lock']` and raises
 `RunOutcomeUnknown` instead of returning HTTP 200 `ok`/`error`. On restart, `_public`
@@ -9489,8 +9489,15 @@ restart…** and **Bootstrap Primary…** on the Galera overview; tests
 - `galera_bootstrap`: requires a consented saved topology, valid Remote management links and
   `galera_node` `state_dir` inventory for every member, all members stopped over SQL and
   `systemd` (plus `mysql@bootstrap.service` inactive and `systemctl is-enabled -- mysql@bootstrap.service`
-  reporting `disabled` when any member is PXC), saved `last_proved` on the target (and validated
-  on peers when present), no `restart_all` primary view, reconciled `grastate.dat` (`seqno != -1`),
+  reporting `disabled` when any member is PXC), host proof for every member (the target needs its
+  saved `last_proved`; a peer needs its saved `last_proved` matching the host key and live
+  `/etc/hostname`, or a `gvwstate.dat` whose `my_uuid` equals its saved communication UUID
+  `install_provenance.gcomm_uuid`; a peer with neither refuses `proof_missing` naming it, a peer whose
+  saved proof does not match refuses `proof_mismatch`; `cluster_impact.nodes[].host_proof` is
+  `last_proved` or `gvwstate` and the basis is bound in the snapshot; Galera deletes `gvwstate.dat` on
+  a clean shutdown, `../galera/gcomm/src/pc.cpp:246`, so after a clean stop each peer needs the proof
+  saved while it ran; known limit: a peer never proved and without `gvwstate.dat` cannot be bootstrapped
+  from myflames, bootstrap on the host yourself), no `restart_all` primary view, reconciled `grastate.dat` (`seqno != -1`),
   the target holding highest `seqno` and `safe_to_bootstrap == True`, and `options.ack == "no_separate_bootstrap"`
   at `run` (`plan` succeeds without `ack` and reports `cluster_impact.requires_ack`). Executes
   `sudo -n -- galera_new_cluster` (MariaDB `mariadb.service` only) or
@@ -9502,6 +9509,13 @@ restart…** and **Bootstrap Primary…** on the Galera overview; tests
   (sudo verb `restart_all`): MariaDB extends the systemd start timeout during a joiner SST
   (`mariadb-server` `sql/wsrep_sst.cc:162-178`) and sends `READY=1` only after it (`sql/mysqld.cc:6656-6657`),
   so a blocking start could outlast the 900 s SSH cap; verification then waits for Synced.
+  Peers are the stopped node's own cluster: a topology member reporting a `wsrep_cluster_state_uuid`
+  other than the node's `grastate.dat` UUID (for example an async DR cluster) is skipped
+  (`cluster_impact.skipped_members` `[profile_id, "other_galera_cluster"]`, bound in the snapshot);
+  when Primary members run but none reports that UUID the plan refuses `galera_uuid_mismatch`; Primary
+  members of the node's cluster that disagree on `wsrep_cluster_size`, or outnumber it, refuse
+  `galera_split_brain`; with a nil `grastate.dat` UUID every Primary peer counts and two cluster
+  UUIDs refuse `galera_split_brain`.
   The Cluster place always maps **Start / Rejoin…** to `galera_rejoin` and shows it disabled with the
   reason on a connection not opened as a topology (`memberHostActions`).
 - `galera_rolling_restart`: requires a consented topology with at least two writable, linked members,
@@ -9509,6 +9523,16 @@ restart…** and **Bootstrap Primary…** on the Galera overview; tests
   strict majority Synced weight (`remaining * 2 > total_pc_weight`) at every step, `options.order`
   or non-active members sorted by name/id then active last, full multi-member `_recheck_rolling_step`
   drift checks before each step `i >= 1`, and per-node `sudo -n -- systemctl restart <unit>`.
+  A member whose `wsrep_cluster_state_uuid` is not a valid UUID refuses `galera_state_unreadable`;
+  `cluster_impact` and the audit keep only normalized UUIDs (`galera_recovery._uuid`), and refusal
+  texts name only known `wsrep_cluster_status` values (`Primary`, `non-Primary`, `Disconnected`,
+  `../mariadb-server/sql/wsrep_server_service.cc:364-378`; anything else reads `unrecognized`),
+  `wsrep_local_state_comment` values from `_GALERA_STATE_COMMENTS` (else the numeric state) and
+  `ON`/`OFF`/`unknown` switches, never server text.
+  Known limit (Phase 2 Stop/Restart and rolling restart): a member without a saved password counts only
+  when every node in `wsrep_cluster_size` was verified, and an arbitrator (`garbd`) counts in that size
+  but has no SQL endpoint, so a 2 DB + `garbd` cluster refuses `galera_peer_unverified` for an async
+  replica in the topology whose password is not saved: save that password.
 - `ic_restart_member`: requires live `proved` proof, active service, `sudo -n -- systemctl restart <unit>`,
   and `_check_gr_quorum` (GR configured/active, `bootstrap_group` OFF, `start_on_boot` ON, majority
   quorum, all members `ONLINE`, `(online - 1) > total // 2`), emitting a primary-failover warning

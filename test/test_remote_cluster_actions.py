@@ -1251,6 +1251,15 @@ class Phase3AbuseTests(ClusterActionsHarness):
             remote_cluster_actions.plan(self._plan_payload('galera_rolling_restart', pid='n1'), self.workspace)
         self.assertEqual(ctx.exception.code, 'proof_warning')
 
+        # Running server (rolling restart): unknown proof on n2 (PID matches, no start time) -> refused.
+        saved_sql, saved_show = dict(self.host_sql['db2.example']), self.host_show['db2.example']
+        self.host_sql['db2.example']['main_pid'] = [['102']]
+        self.host_show['db2.example'] = _show_block(unit='mariadb.service', pid=102, started='')
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
+            remote_cluster_actions.plan(self._plan_payload('galera_rolling_restart', pid='n1'), self.workspace)
+        self.assertEqual(ctx.exception.code, 'proof_unknown')
+        self.host_sql['db2.example'], self.host_show['db2.example'] = saved_sql, saved_show
+
         # Running server (ic_restart_member): failed proof (wrong PID) -> refused.
         members = [
             [GR_UUID_1, 'db1.example', 3306, 'ONLINE', 'PRIMARY'],
@@ -1544,9 +1553,10 @@ class Phase3AbuseTests(ClusterActionsHarness):
             remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
         self.assertEqual(ctx.exception.code, 'galera_no_primary_peer')
 
-        # 1b. galera_rejoin: split-brain peers with two Primary UUIDs -> galera_split_brain.
+        # 1b. galera_rejoin: two one-node Primary components of this node's cluster -> galera_split_brain.
+        # (A peer reporting another cluster's UUID is skipped instead: OPUS N8, test_remote_cluster_rmfe3.)
         self.host_sql['db1.example'] = _galera_sql_state('db1.example', 101, GCOMM_1, state_uuid=STATE_UUID, cluster_size=1, cluster_weight=1)
-        self.host_sql['db2.example'] = _galera_sql_state('db2.example', 102, GCOMM_2, state_uuid=OTHER_STATE_UUID, cluster_size=1, cluster_weight=1)
+        self.host_sql['db2.example'] = _galera_sql_state('db2.example', 102, GCOMM_2, state_uuid=STATE_UUID, cluster_size=1, cluster_weight=1)
         with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
             remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
         self.assertEqual(ctx.exception.code, 'galera_split_brain')

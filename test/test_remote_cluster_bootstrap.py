@@ -740,7 +740,9 @@ class RMBR_A_F1_BootstrapPreflightTests(BootstrapRejoinHarness):
 
     def test_f1c_peer_ssh_record_hash_and_host_key_fingerprint_bound_in_cluster_snapshot(self):
         self._stop_node('n1', seqno=300, safe=1)
-        self._stop_node('n2', seqno=290, safe=0)
+        # n2 keeps a gvwstate.dat naming its saved communication UUID: that is its host proof
+        # (SEC N2), so a proof-less peer still plans and ONLY cluster_snapshot catches drift.
+        self._stop_node('n2', seqno=290, safe=0, gvwstate=_gvwstate_bytes(GCOMM_2))
         self._stop_node('n3', seqno=295, safe=0)
         # Clear peer n2's last_proved so ONLY cluster_snapshot catches peer SSH/host-key drift.
         cur = self.store.remote_access_get('n2')

@@ -2215,23 +2215,42 @@ def shutdown(workspace=None, join_wait=SHUTDOWN_JOIN_SECONDS):
     ``interrupted_by_shutdown=True`` so a restart sees it immediately while
     still blocking another command on that node until the operator checks.
     """
+    # Remote management actions share _RUNS (remote_actions, remote_cluster_actions) with
+    # entries that hold only owner, profile_id, progress_id, event and kind. Quit cancels them
+    # too; each run then finishes its own audit claim (refused before SSH starts, unknown
+    # after), and a run still in flight at the deadline keeps its claim pending, so a restart
+    # keeps the time-limit wait, as a recovery run whose SSH exit is unconfirmed does.
     if workspace is not None:
         registry = _registry(workspace)
+        store_path = os.path.abspath(str(workspace.store.path))
         with _RUN_LOCK:
             registry.closed = True
             runs = [run for run in _RUNS.values() if run.get('workspace') is workspace]
+            shared = [(key, run) for key, run in _RUNS.items()
+                      if 'shutdown' not in run and isinstance(key, tuple) and key and key[0] == store_path]
     else:
         with _RUN_LOCK:
-            runs = list(_RUNS.values())
+            runs = [run for run in _RUNS.values() if 'shutdown' in run]
+            shared = [(key, run) for key, run in _RUNS.items() if 'shutdown' not in run]
     for run in runs:
         run['shutdown'].set()
         run['event'].set()
+    for _key, run in shared:
+        event = run.get('event')
+        if event is not None:
+            event.set()
     deadline = time.monotonic() + max(0.0, float(join_wait))
     current = threading.current_thread()
     for run in runs:
         thread = run.get('thread')
         if thread is not None and thread is not current and thread.is_alive():
             thread.join(max(0.0, deadline - time.monotonic()))
+    while shared:
+        with _RUN_LOCK:
+            shared = [(key, run) for key, run in shared if _RUNS.get(key) is run]
+        if not shared or time.monotonic() >= deadline:
+            break
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
     for run in runs:
         with run['lock']:
             audit = run.get('audit')
@@ -2298,6 +2317,9 @@ def _cancel(payload, workspace):
         run = _RUNS.get(_run_key(workspace, node))
         if run is None:
             return {'schema': SCHEMA, 'session': session['id'], 'node': node['node'], 'cancelled': False}
+        if 'session' not in run:
+            raise ValueError('A Remote management action is running on this node. '
+                             'Cancel it from its action sheet in Remote management.')
         if run['session'] != session['id']:
             raise ValueError('This run belongs to another recovery session.')
         run['event'].set()
