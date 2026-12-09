@@ -287,6 +287,13 @@ class Phase2GrAndGaleraVerifyTests(unittest.TestCase):
                     'vars': list(gr_vars_row),
                     'members': members_3,
                 }
+                if len(gr_vars_row) < 7:
+                    # OPUS N9: a real server answers 7 columns; without the persisted
+                    # column the bootstrap check did not run, so the plan refuses.
+                    with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_short:
+                        self._plan('service_restart')
+                    self.assertEqual(ctx_short.exception.code, 'gr_unreadable')
+                    continue
                 planned = self._plan('service_restart')
                 self.assertEqual(planned['cluster_impact']['kind'], 'group_replication')
                 self.assertEqual(planned['cluster_impact']['total_members'], 3)
@@ -371,6 +378,13 @@ class Phase2GrAndGaleraVerifyTests(unittest.TestCase):
                     'vars': list(gr_vars_row),
                     'members': [[U1, 'db1', 3306, 'OFFLINE', '']],
                 }
+                if len(gr_vars_row) < 7:
+                    # OPUS N9: without the persisted column, SET PERSIST_ONLY of a group
+                    # name and bootstrap ON for the next boot cannot be ruled out.
+                    with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_short:
+                        self._plan('service_restart')
+                    self.assertEqual(ctx_short.exception.code, 'gr_unreadable')
+                    continue
                 planned = self._plan('service_restart')
                 self.assertIsNone(planned['cluster_impact'])
                 self.write_handler = self._restart_handler(

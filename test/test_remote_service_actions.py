@@ -1214,7 +1214,7 @@ class Phase2LifecycleAndAbuseTests(RemoteActionsHarness):
             galera_vars=[], galera_status=[],
         )
         # 2-node IC -> refused (quorum_loss: 2-1 <= 2//2).
-        self.default_sql['gr_vars'] = [['uuid-1', 'ON', 'OFF', 'ON', 'OFF']]
+        self.default_sql['gr_vars'] = [['uuid-1', 'ON', 'OFF', 'ON', 'OFF', 'cccccccc-1111-1111-1111-111111111111', None]]
         self.default_sql['gr_members'] = [
             ['uuid-1', 'db1', 3306, 'ONLINE', 'PRIMARY'],
             ['uuid-2', 'db2', 3306, 'ONLINE', 'SECONDARY'],
@@ -1241,19 +1241,19 @@ class Phase2LifecycleAndAbuseTests(RemoteActionsHarness):
 
         # 3-node IC with group_replication_bootstrap_group=ON -> refused.
         self.default_sql['gr_members'][2] = ['uuid-3', 'db3', 3306, 'ONLINE', 'SECONDARY']
-        self.default_sql['gr_vars'] = [['uuid-1', 'ON', 'ON', 'ON', 'OFF']]
+        self.default_sql['gr_vars'] = [['uuid-1', 'ON', 'ON', 'ON', 'OFF', 'cccccccc-1111-1111-1111-111111111111', None]]
         with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
             remote_actions.plan(self._plan_payload('service_restart'), self.workspace)
         self.assertEqual(ctx.exception.code, 'gr_bootstrap_on')
 
         # 3-node IC with group_replication_start_on_boot=OFF on restart -> refused.
-        self.default_sql['gr_vars'] = [['uuid-1', 'OFF', 'OFF', 'ON', 'OFF']]
+        self.default_sql['gr_vars'] = [['uuid-1', 'OFF', 'OFF', 'ON', 'OFF', 'cccccccc-1111-1111-1111-111111111111', None]]
         with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
             remote_actions.plan(self._plan_payload('service_restart'), self.workspace)
         self.assertEqual(ctx.exception.code, 'gr_start_on_boot_off')
 
         # 3-node IC PRIMARY with 2 ONLINE secondaries + start_on_boot=ON -> allowed with failover warning!
-        self.default_sql['gr_vars'] = [['uuid-1', 'ON', 'OFF', 'ON', 'OFF']]
+        self.default_sql['gr_vars'] = [['uuid-1', 'ON', 'OFF', 'ON', 'OFF', 'cccccccc-1111-1111-1111-111111111111', None]]
         ic_plan = remote_actions.plan(self._plan_payload('service_restart'), self.workspace)
         self.assertEqual(ic_plan['cluster_impact']['kind'], 'group_replication')
         self.assertTrue(ic_plan['cluster_impact']['primary_failover'])
@@ -1509,7 +1509,7 @@ class Phase2LifecycleAndAbuseTests(RemoteActionsHarness):
         self.assertEqual(self.store.audit_records()[0]['status'], 'error')
 
         # GR unreadable performance_schema.replication_group_members -> fail closed.
-        self.default_sql['gr_vars'] = [['uuid-1', 'ON', 'OFF', 'ON', 'OFF']]
+        self.default_sql['gr_vars'] = [['uuid-1', 'ON', 'OFF', 'ON', 'OFF', 'cccccccc-1111-1111-1111-111111111111', None]]
         self.default_sql['gr_members'] = ConnectorError('ERROR 1142 (42000): SELECT command denied')
         with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_unr:
             remote_actions.plan(self._plan_payload('service_restart'), self.workspace)

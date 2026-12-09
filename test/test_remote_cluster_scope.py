@@ -71,7 +71,10 @@ GCOMM_OTHER = 'aaaaaaa9-9999-9999-0001-999999999999'
 
 def _gr_sql_state(hostname, pid, server_uuid, members, group_name=GR_GROUP_UUID,
                   start_on_boot=1, bootstrap_group=0, single_primary=1,
-                  super_read_only=0, version='8.4.7', now='1700000100', uptime='100'):
+                  super_read_only=0, version='8.4.7', now='1700000100', uptime='100',
+                  persisted_bootstrap=None):
+    # The real 7-column SQL_GR_VARS answer: the last column is the persisted
+    # group_replication_bootstrap_group (NULL when nothing is persisted).
     return {
         'down': False,
         'identity': [['/run/mysqld/mysqld.pid', hostname, now, version]],
@@ -79,7 +82,8 @@ def _gr_sql_state(hostname, pid, server_uuid, members, group_name=GR_GROUP_UUID,
         'main_pid': [[str(pid)]],
         'galera_vars': [],
         'galera_status': [],
-        'gr_vars': [[server_uuid, start_on_boot, bootstrap_group, single_primary, super_read_only, group_name]],
+        'gr_vars': [[server_uuid, start_on_boot, bootstrap_group, single_primary, super_read_only, group_name,
+                     persisted_bootstrap]],
         'gr_vars_fallback': [],
         'gr_members': list(members),
     }
@@ -245,7 +249,7 @@ class R2ServiceStartGaleraMembershipTests(RemoteActionsHarness):
                 self.assertEqual(self.sql_opens, [])
                 self.assertEqual(self.write_cmds, [])
 
-    def test_r2_topology_with_galera_member_spares_a_server_saved_as_replica_or_gr_member(self):
+    def test_r2_topology_with_galera_member_spares_only_a_server_saved_as_gr_member(self):
         self._make_stopped_standalone()
         self.store.save('profile', {
             'name': 'db2', 'host': 'db2.example', 'port': 3306, 'user': 'ops', 'type': 'production',
@@ -257,16 +261,22 @@ class R2ServiceStartGaleraMembershipTests(RemoteActionsHarness):
         with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
             remote_actions.plan(self._plan_payload('service_start'), self.workspace)
         self.assertEqual(ctx.exception.code, 'galera_use_rejoin')
-        # Its own saved identity says async replica (or Group Replication member): not a Galera
-        # member, so Service Start plans and binds that evidence.
-        for identity in ({'source_uuids': ['eeeeeeee-1111-1111-1111-111111111111']},
-                         {'cluster_kind': 'group_replication', 'gr_group_name': GR_GROUP_UUID}):
-            with self.subTest(identity=identity):
-                self.store.record_topology_identity('p1', identity)
-                planned = remote_actions.plan(self._plan_payload('service_start'), self.workspace)
-                self.assertEqual(planned['action'], 'service_start')
-                self.assertFalse(any('could not be confirmed' in w for w in planned['warnings']))
-                self.assertEqual(planned['proof']['mode'], 'last_proved')
+        # SEC N5 / OPUS N1: an async replica identity is no exemption (a Galera node can also
+        # replicate from a source), so the Galera member in its topology still refuses.
+        self.store.record_topology_identity('p1', {'source_uuids': ['eeeeeeee-1111-1111-1111-111111111111']})
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_replica:
+            remote_actions.plan(self._plan_payload('service_start'), self.workspace)
+        self.assertEqual(ctx_replica.exception.code, 'galera_use_rejoin')
+        # Its own saved identity names a Group Replication group: Service Start plans, binds that
+        # evidence and keeps a warning that the exemption is a saved claim.
+        self.store.record_topology_identity('p1', {'cluster_kind': 'group_replication', 'gr_group_name': GR_GROUP_UUID})
+        planned = remote_actions.plan(self._plan_payload('service_start'), self.workspace)
+        self.assertEqual(planned['action'], 'service_start')
+        self.assertFalse(any('could not be confirmed' in w for w in planned['warnings']))
+        self.assertTrue(any('saved claim' in w and 'Start / Rejoin' in w for w in planned['warnings']),
+                        planned['warnings'])
+        self.assertEqual(planned['proof']['mode'], 'last_proved')
+        self.assertEqual(self.write_cmds, [])
 
     def test_r2_service_start_unknown_membership_warns_and_binds_plan(self):
         self._make_stopped_standalone()
@@ -286,12 +296,14 @@ class R2ServiceStartGaleraMembershipTests(RemoteActionsHarness):
         self.assertEqual(res_drift['outcome'], 'review')
         self.assertEqual(self.write_cmds, [])
 
-        # With saved non-Galera cluster_kind ('group_replication'), plan succeeds without unknown-membership warning.
+        # With saved non-Galera cluster_kind ('group_replication'), plan succeeds without the
+        # unknown-membership warning; the exempted server keeps a saved-claim warning (SEC N5).
         planned_gr = remote_actions.plan(self._plan_payload('service_start'), self.workspace)
         self.assertFalse(
             any('could not be confirmed' in w.lower() for w in planned_gr['warnings']),
             'Did not expect unknown-membership warning when cluster_kind is saved: %r' % (planned_gr['warnings'],),
         )
+        self.assertTrue(any('saved claim' in w for w in planned_gr['warnings']), planned_gr['warnings'])
 
         # If cluster_kind flips to 'galera' after plan(), run() refuses galera_use_rejoin with zero SSH writes.
         self.store.record_topology_identity('p1', {'cluster_kind': 'galera'})

@@ -194,7 +194,11 @@ def _galera_sql_state(hostname, pid, gcomm_uuid, state_uuid=STATE_UUID, cluster_
 
 
 def _ic_sql_state(hostname, pid, server_uuid, members, start_on_boot=1, bootstrap_group=0,
-                  single_primary=1, super_read_only=0, version='8.4.7', now='1700000100', uptime='100'):
+                  single_primary=1, super_read_only=0, version='8.4.7', now='1700000100', uptime='100',
+                  group_name=None, persisted_bootstrap=None):
+    # The real 7-column SQL_GR_VARS answer (OPUS N9): group name, then the persisted
+    # group_replication_bootstrap_group (NULL when nothing is persisted). The group name
+    # stays NULL by default so these fixtures take no cluster-wide claim.
     return {
         'down': False,
         'identity': [['/run/mysqld/mysqld.pid', hostname, now, version]],
@@ -202,7 +206,8 @@ def _ic_sql_state(hostname, pid, server_uuid, members, start_on_boot=1, bootstra
         'main_pid': [[str(pid)]],
         'galera_vars': [],
         'galera_status': [],
-        'gr_vars': [[server_uuid, start_on_boot, bootstrap_group, single_primary, super_read_only]],
+        'gr_vars': [[server_uuid, start_on_boot, bootstrap_group, single_primary, super_read_only, group_name,
+                     persisted_bootstrap]],
         'gr_vars_fallback': [],
         'gr_members': list(members),
     }
@@ -852,7 +857,8 @@ class Phase3HappyPathsTests(ClusterActionsHarness):
         # 1. Secondary restart (no failover warning).
         p_sec = remote_cluster_actions.plan(self._plan_payload('ic_restart_member', pid='n2'), self.workspace)
         self.assertFalse(p_sec['cluster_impact']['primary_failover'])
-        self.assertEqual(p_sec['warnings'], [])
+        # The 7-column answer read the persisted value: only the option-file note remains.
+        self.assertEqual(p_sec['warnings'], [p_sec['cluster_impact']['bootstrap_group_my_cnf_note']])
         r_sec = remote_cluster_actions.run(self._run_payload(p_sec, typed='galera-2'), self.workspace)
         self.assertEqual(r_sec['status'], 'done')
         self.assertEqual(r_sec['steps'][0]['verification']['member_state'], 'ONLINE')
@@ -1133,6 +1139,9 @@ class Phase3AbuseTests(ClusterActionsHarness):
             [GR_UUID_3, 'db3.example', 3306, 'ONLINE', 'SECONDARY'],
         ]
         self.host_sql['db2.example'] = _ic_sql_state('db2.example', 102, GR_UUID_2, members)
+        # n2 now answers as a Group Replication member: drop its saved Galera node access, or
+        # Phase 2 refuses cluster_state_unreadable (saved Galera evidence, no live membership).
+        self.store.galera_node_delete('n2')
         p2_tok = remote_actions.plan(self._plan_payload('service_restart', pid='n2'), self.workspace)
         cross = remote_cluster_actions.run(
             {

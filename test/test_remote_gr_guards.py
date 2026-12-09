@@ -47,7 +47,7 @@ class GroupReplicationGuardTests(RemoteActionsHarness):
                 self._set_mysql_identity(version)
                 # 6-column SQL_GR_VARS succeeds on 8.0/8.4 without falling back.
                 self.default_sql['gr_vars'] = [[
-                    'uuid-1', 'OFF', 'OFF', 'ON', 'OFF', group_uuid,
+                    'uuid-1', 'OFF', 'OFF', 'ON', 'OFF', group_uuid, None,
                 ]]
                 self.default_sql['gr_vars_fallback'] = []
                 self.default_sql['gr_members'] = [
@@ -60,7 +60,7 @@ class GroupReplicationGuardTests(RemoteActionsHarness):
 
                 # Bootstrap ON on a configured OFFLINE member hits gr_bootstrap_on first.
                 self.default_sql['gr_vars'] = [[
-                    'uuid-1', 'OFF', 'ON', 'ON', 'OFF', group_uuid,
+                    'uuid-1', 'OFF', 'ON', 'ON', 'OFF', group_uuid, None,
                 ]]
                 with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_boot:
                     remote_actions.plan(self._plan_payload('service_restart'), self.workspace)
@@ -68,7 +68,7 @@ class GroupReplicationGuardTests(RemoteActionsHarness):
 
                 # Configured OFFLINE local member alongside 2 ONLINE peers hits gr_member_not_online.
                 self.default_sql['gr_vars'] = [[
-                    'uuid-1', 'OFF', 'OFF', 'ON', 'OFF', group_uuid,
+                    'uuid-1', 'OFF', 'OFF', 'ON', 'OFF', group_uuid, None,
                 ]]
                 self.default_sql['gr_members'] = [
                     ['uuid-1', 'db1.example', 3306, 'OFFLINE', ''],
@@ -93,7 +93,7 @@ class GroupReplicationGuardTests(RemoteActionsHarness):
         for empty_val in ('', None, 'NULL'):
             with self.subTest(empty_val=empty_val):
                 self.default_sql['gr_vars'] = [[
-                    'uuid-1', 'OFF', 'OFF', 'ON', 'OFF', empty_val,
+                    'uuid-1', 'OFF', 'OFF', 'ON', 'OFF', empty_val, None,
                 ]]
                 planned = remote_actions.plan(self._plan_payload('service_restart'), self.workspace)
                 self.assertIsNone(planned['cluster_impact'])
@@ -140,7 +140,7 @@ class GroupReplicationGuardTests(RemoteActionsHarness):
             ['uuid-3', 'db3.example', 3306, 'ONLINE', 'PRIMARY'],
         ]
         self.default_sql['gr_vars'] = [[
-            'uuid-1', 'ON', 'OFF', 'OFF', 'OFF', group_uuid,
+            'uuid-1', 'ON', 'OFF', 'OFF', 'OFF', group_uuid, None,
         ]]
         self.default_sql['gr_members'] = multi_members
 
@@ -163,6 +163,8 @@ class GroupReplicationGuardTests(RemoteActionsHarness):
                 'group_replication_start_on_boot': 'ON',
                 'group_replication_bootstrap_group': 'OFF',
                 'group_replication_single_primary_mode': 'OFF',
+                'persisted_group_replication_bootstrap_group': None,
+                'persisted_bootstrap_group_status': 'checked',
             },
             [
                 {'member_id': 'uuid-1', 'state': 'ONLINE', 'role': 'PRIMARY'},
@@ -173,7 +175,8 @@ class GroupReplicationGuardTests(RemoteActionsHarness):
         )
         self.assertIs(impact['single_primary_mode'], False)
         self.assertIs(impact['primary_failover'], False)
-        self.assertEqual(warnings, [])
+        # Only the option-file note (the persisted value was read): no failover warning.
+        self.assertEqual(warnings, [impact['bootstrap_group_my_cnf_note']])
 
         # 2-node multi-primary still refuses on quorum loss.
         self.default_sql['gr_members'] = multi_members[:2]
@@ -183,7 +186,7 @@ class GroupReplicationGuardTests(RemoteActionsHarness):
 
         # Single-primary mode (ON) with PRIMARY target still sets primary_failover=True and warns.
         self.default_sql['gr_vars'] = [[
-            'uuid-1', 'ON', 'OFF', 'ON', 'OFF', group_uuid,
+            'uuid-1', 'ON', 'OFF', 'ON', 'OFF', group_uuid, None,
         ]]
         self.default_sql['gr_members'] = [
             ['uuid-1', 'db1.example', 3306, 'ONLINE', 'PRIMARY'],
@@ -320,6 +323,12 @@ class SmallHardeningTests(RemoteActionsHarness):
             'install_provenance': {'gcomm_uuid': '22222222-2222-2222-2222-222222222222', 'at': '2026-12-08T10:00:00Z'},
             'bound': self.store._galera_profile_bound(self.profile),
         })
+        # The saved Galera record names this server a Galera node, so it answers as one: a saved
+        # Galera node that reports no membership refuses cluster_state_unreadable (SEC N1).
+        from test_remote_cluster_actions import _galera_sql_state
+        galera_answer = _galera_sql_state('db1.example', 104, '22222222-2222-2222-2222-222222222222')
+        self.default_sql = dict(self.default_sql, galera_vars=galera_answer['galera_vars'],
+                                galera_status=galera_answer['galera_status'])
         planned = remote_actions.plan(self._plan_payload('service_restart'), self.workspace)
 
         # Mutate galera_node AFTER review token consumption, immediately before _SpawnGuard runs.
