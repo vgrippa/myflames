@@ -2406,6 +2406,16 @@ TARGET_IDENTITY_OR_CHARSET_MISMATCH = (
 # candidates contains whitespace, quoting or a client backslash command.
 _TARGET_DELIMITERS = ("$$", "//", "__mf_end_1__", "__mf_end_2__")
 _TARGET_MARKER = re.compile(r"^myflames_guard_ok_[0-9a-f]{32}_[0-9]+$", re.M)
+# PXC 5.7 (Galera 3) rejects tableless SELECTs while wsrep_ready=OFF
+# (non-Primary) with ERROR 1047, while permitting reads from information_schema
+# (wsrep_tables_accessible_when_detached). Referencing information_schema keeps
+# marker and grant-frame SELECTs usable on a detached PXC 5.7 node.
+_DETACHED_WSREP_FROM = " FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'"
+
+
+def _is_wsrep_not_ready(exc):
+    text = str(exc)
+    return error_code(text) == 1047 and "WSREP has not yet prepared node for application use" in text
 
 
 def target_guard_markers(text):
@@ -2415,8 +2425,10 @@ def target_guard_markers(text):
 
 def target_script_markers(sql):
     """Only acknowledgements inserted immediately after a packet's guard."""
-    return tuple(re.findall(r"^SET @myflames_target = [^\r\n]*?; SELECT '(myflames_guard_ok_[0-9a-f]{32}_[0-9]+)'; ",
-                            sql or "", re.M))
+    return tuple(re.findall(
+        r"^SET @myflames_target = [^\r\n]*?; SELECT '(myflames_guard_ok_[0-9a-f]{32}_[0-9]+)'"
+        r"(?: FROM information_schema\.SCHEMATA WHERE SCHEMA_NAME = 'information_schema')?; ",
+        sql or "", re.M))
 
 
 def strip_target_guard_markers(text, markers=()):
@@ -2536,6 +2548,7 @@ class TargetEvidenceConnection(object):
         self.connection = conn
         self.variables = None
         self.problem = None
+        self._detached_select = False
         self.read_failure = None
         self._consent_error = None
 
@@ -2544,9 +2557,19 @@ class TargetEvidenceConnection(object):
 
     def server_version(self):
         """Use this scope's packet metadata, never the transport's cache."""
+        from .connector import ConnectorError
         self.check()
         if self.variables is None:
-            self.run("SELECT @@version", extra_flags=["--comments"])
+            sql = "SELECT @@version" + (_DETACHED_WSREP_FROM if self._detached_select else "")
+            try:
+                self.run(sql, extra_flags=["--comments"])
+            except ConnectorError as exc:
+                if self._detached_select and _DETACHED_WSREP_FROM in sql:
+                    raise
+                if not _is_wsrep_not_ready(exc):
+                    raise
+                self.check()
+                self.run("SELECT @@version" + _DETACHED_WSREP_FROM, extra_flags=["--comments"])
         return self.variables.get("version", "")
 
     def server_version_comment(self):
@@ -2619,13 +2642,25 @@ class TargetEvidenceConnection(object):
                 raise ValueError("uncertain review evidence SQL boundaries")
             leading = re.match(r"\s*(/\*myflames:[^\r\n]*?\*/)", units[0]["text"])
             tag = (leading.group(1) if leading else "/*myflames:target-evidence*/") + " "
-            body = tag + "SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s);\n" % ", ".join("'%s'" % key for key in _EVIDENCE_VARIABLES)
-            body += tag + "SHOW GLOBAL STATUS WHERE Variable_name IN (%s);\n" % ", ".join("'%s'" % key for key in _EVIDENCE_STATUS)
-            if any(b and not b.isascii() for b in bodies):
-                body += tag + charset_session_guard()[0] + "\n"
-            body += tag + "SELECT '%s';\n" % marker
-            body += "\n;\n".join(bodies) + "\n"
-            delimiter = choose_packet_delimiter((body,))
+            needs_charset_guard = any(b and not b.isascii() for b in bodies)
+
+            def build_packet(detached):
+                from_clause = _DETACHED_WSREP_FROM if detached else ""
+                packet_body = tag + "SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s);\n" % ", ".join("'%s'" % key for key in _EVIDENCE_VARIABLES)
+                packet_body += tag + "SHOW GLOBAL STATUS WHERE Variable_name IN (%s);\n" % ", ".join("'%s'" % key for key in _EVIDENCE_STATUS)
+                if needs_charset_guard:
+                    # A SET statement: allowed on a detached Galera node
+                    # (mariadb-server sql/sql_parse.cc:3721-3737) and adds no
+                    # result set before the marker.
+                    packet_body += tag + charset_session_guard()[0] + "\n"
+                packet_body += tag + "SELECT '%s'%s;\n" % (marker, from_clause)
+                packet_body += "\n;\n".join(bodies) + "\n"
+                # Account names and other server data may contain every fixed
+                # candidate; choose_packet_delimiter checks random ones against
+                # the complete packet as well.
+                delim = choose_packet_delimiter((packet_body,))
+                return "DELIMITER %s\n%s%s\n" % (delim, packet_body, delim)
+
             flags = list(extra_flags or [])
             if "--skip-reconnect" not in flags:
                 flags.append("--skip-reconnect")
@@ -2635,19 +2670,29 @@ class TargetEvidenceConnection(object):
             # A valid prefix alone is insufficient: only a server diagnostic
             # at this packet's line proves the read, rather than transport,
             # failed. Transport errors cannot authorize an optional fallback.
-            try:
-                kwargs["retain_partial_stdout"] = True
-                text = self.connection.run("DELIMITER %s\n%s%s\n" % (delimiter, body, delimiter),
-                                           extra_flags=flags, **kwargs)
-            except PartialReadError as exc:
-                failure = exc
-                match = _target_error_match(str(exc))
-                if not match or int(match.group(2)) != 2 or 2000 <= int(match.group(1)) <= 2999:
+            kwargs["retain_partial_stdout"] = True
+            for attempt in range(2):
+                try:
+                    text = self.connection.run(build_packet(self._detached_select),
+                                               extra_flags=flags, **kwargs)
+                    break
+                except PartialReadError as exc:
+                    if (attempt == 0 and not self._detached_select and _is_wsrep_not_ready(exc)
+                            and marker not in (exc.stdout or "")):
+                        self._detached_select = True
+                        continue
+                    failure = exc
+                    match = _target_error_match(str(exc))
+                    if not match or int(match.group(2)) != 2 or 2000 <= int(match.group(1)) <= 2999:
+                        raise
+                    text, failure = exc.stdout, exc
+                    break
+                except ConnectorError as exc:
+                    failure = exc
                     raise
-                text, failure = exc.stdout, exc
-            except BaseException as exc:
-                failure = exc
-                raise
+                except BaseException as exc:
+                    failure = exc
+                    raise
             if "--xml" in flags:
                 # mysql prints one XML document per result set. Preserve the
                 # original result document exactly for Reader.named().
@@ -2973,7 +3018,7 @@ def _target_statement_span(sql, backslash_escapes=None, delimiter=";", engine=No
 
 def target_guarded_script(guard, statements, backslash_escapes=None, delimiter=";", engine=None,
                           server_version=None, wsrep_on=None, sql_mode=None, client_engine=None,
-                          client_status_synced=False, defer_status_sync=False):
+                          client_status_synced=False, defer_status_sync=False, detached_wsrep=False):
     """Return (client input, packet start lines) for reviewed SQL.
 
     DELIMITER is a client command, even in --binary-mode. Each delimited
@@ -3035,6 +3080,7 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
                 group_guard = (group_guard[:-2] +
                                " OR NOT ((FIND_IN_SET('%s', @@SESSION.sql_mode) > 0) <=> %d));" %
                                (name, int(enabled)))
+        marker_from = _DETACHED_WSREP_FROM if detached_wsrep else ""
         if sync_before[k] and not defer_status_sync:
             # End this COM_QUERY before the client reads any affected bytes.
             # Its OK reply, not merely executing SET inside the user packet,
@@ -3044,7 +3090,7 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
             indices.append(index)
             sizes.append(0)
             charset_flags.append(CHARSET_CLIENT_CLAUSE in group_guard)
-            helper = (group_guard + " SELECT '" + markers[-1] + "'; " + CLIENT_STATUS_SYNC +
+            helper = (group_guard + " SELECT '" + markers[-1] + "'" + marker_from + "; " + CLIENT_STATUS_SYNC +
                       "\n" + delimiter + "\n")
             parts.append(helper)
             line += helper.count("\n")
@@ -3060,7 +3106,7 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
         statement = "\n;\n".join(group) if len(group) > 1 else group[0]
         # A fresh line keeps a trailing -- or # comment from swallowing the
         # delimiter and merging this packet with the next one.
-        packet = group_guard + " SELECT '" + markers[-1] + "'; " + statement + "\n" + delimiter + "\n"
+        packet = group_guard + " SELECT '" + markers[-1] + "'" + marker_from + "; " + statement + "\n" + delimiter + "\n"
         parts.append(packet)
         line += packet.count("\n")
     return "".join(parts), TargetPacketLines(starts, markers, indices, sizes, sync_before, charset_flags)
@@ -3723,7 +3769,7 @@ def privilege_hint(operation, engine, version, grants, variable=None, schema=Non
     return result
 
 
-def _grants_read_sql(tag, galera_identity=False):
+def _grants_read_sql(tag, galera_identity=False, from_clause=""):
     """Frame one fresh login's account, grants and wildcard setting.
 
     SHOW rather than @@ reads optional variables without failing on MariaDB
@@ -3737,9 +3783,10 @@ def _grants_read_sql(tag, galera_identity=False):
     node = "SHOW GLOBAL STATUS WHERE Variable_name = 'wsrep_gcomm_uuid'"
     snapshot = [variables] + ([node] if galera_identity else [])
     return "; ".join(tag + sql for sql in (
-        ["SELECT 'myflames_grants_begin', " + who] + snapshot +
-        ["SELECT 'myflames_grants_rows'", "SHOW GRANTS", "SELECT 'myflames_grants_end', " + who] + snapshot +
-        ["SELECT 'myflames_grants_done'"]))
+        ["SELECT 'myflames_grants_begin', " + who + from_clause] + snapshot +
+        ["SELECT 'myflames_grants_rows'" + from_clause, "SHOW GRANTS",
+         "SELECT 'myflames_grants_end', " + who + from_clause] + snapshot +
+        ["SELECT 'myflames_grants_done'" + from_clause]))
 
 
 def read_grants(conn, tag="/*myflames:dbops*/ ", galera_identity=False):
@@ -3762,7 +3809,13 @@ def read_grants(conn, tag="/*myflames:dbops*/ ", galera_identity=False):
     try:
         text = conn.run(_grants_read_sql(tag, galera_identity), extra_flags=["--comments", "--skip-reconnect"])
     except ConnectorError as exc:
-        return failed(_reason(exc))
+        if not _is_wsrep_not_ready(exc):
+            return failed(_reason(exc))
+        try:
+            text = conn.run(_grants_read_sql(tag, galera_identity, from_clause=_DETACHED_WSREP_FROM),
+                            extra_flags=["--comments", "--skip-reconnect"])
+        except ConnectorError as retry_exc:
+            return failed(_reason(retry_exc))
     rows = [[unescape_mysql(cell) for cell in line.split("\t")] for line in text.split("\n") if line]
     starts = [i for i, row in enumerate(rows) if len(row) == 8 and row[0] == "myflames_grants_begin"]
     middle = [i for i, row in enumerate(rows) if row == ["myflames_grants_rows"]]

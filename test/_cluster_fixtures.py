@@ -439,9 +439,10 @@ DERIVED = {
     "pxc-8.4-member-primary": ("pxc-8.4-healthy", _pxc_member("PRIMARY")),
     "pxc-8.4-maintenance": ("pxc-8.4-healthy", _pxc_maint),
     # Galera Cluster for MySQL (Codership): a MySQL server with a wsrep
-    # provider that is not Percona XtraDB Cluster.
+    # provider that is not Percona XtraDB Cluster; Codership 8.0/8.4 exposes
+    # global wsrep_on (sys_vars.cc Sys_wsrep_on SESSION_VAR, verified live 8.0.42).
     "galera-mysql-8.4-healthy": ("pxc-8.4-healthy", lambda data: editor((VARIABLES, pairs(
-        version_comment="MySQL Community Server - GPL, wsrep_26.22")))),
+        version_comment="MySQL Community Server - GPL, wsrep_26.22", wsrep_on="ON")))),
     # The address list as other deployments write it: node IPs (MariaDB's
     # basic example), FQDNs against a short host name, a seed list naming one
     # peer, a single DNS service name (Kubernetes headless service).

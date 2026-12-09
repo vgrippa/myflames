@@ -872,7 +872,7 @@ class TestOffered(Home):
                     self.assertNotIn(a['id'], ('stop_node', 'start_node'), name)
                     self.assertNotIn('GCache', a['label'] + a['description'], name)
 
-    def test_pxc_actions_and_unverified_galera_for_mysql_catalog(self):
+    def test_pxc_actions_and_galera_for_mysql_catalog(self):
         for name, enabled in (('pxc-8.4-healthy', 'desync_node'), ('pxc-8.4-donor', 'resync_node')):
             report = F.report(name)
             actions = m.available_actions(report, local(report)['key'])
@@ -884,9 +884,7 @@ class TestOffered(Home):
         report = F.report('galera-mysql-8.4-healthy')
         actions = m.available_actions(report, local(report)['key'])
         self.assertEqual({a['id'] for a in actions}, {'desync_node', 'resync_node', 'bootstrap_pc'})
-        self.assertFalse(any(a['enabled'] for a in actions))
-        self.assertEqual({a['why_not'] for a in actions},
-                         {'Not checked against Galera Cluster for MySQL 8 sources yet.'})
+        self.assertEqual([a['id'] for a in actions if a['enabled']], ['desync_node'])
 
     def test_group_replication(self):
         ic = F.report('ic-8.4-healthy')

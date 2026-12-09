@@ -1404,7 +1404,8 @@ def _command_rows(session, node, workspace):
     record = _node_record(session, node, workspace)
     plan = _rank(session)
     if (node.get('engine'), node.get('product')) not in (('mariadb', 'galera'), ('mysql', 'pxc')):
-        reason = ('Not checked against Galera Cluster for MySQL 8 sources yet.'
+        reason = ('Recovery commands are not supported for Galera Cluster for MySQL: its packaging and systemd '
+                  'bootstrap helpers have not been verified in a live recovery lab.'
                   if (node.get('engine'), node.get('product')) == ('mysql', 'galera') else
                   'Read this node over SQL or enter its engine and product in the installation facts.')
         return [{'id': 'need-engine', 'purpose': reason,

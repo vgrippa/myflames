@@ -6,7 +6,7 @@
 # durations, non-zero on any failure.
 #
 # Usage:
-#   scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|charset|clusterset|all] [--record]
+#   scripts/live-tests.sh [ic|galera|pxc|codership|proxysql|shell|writes|topology|ga|kill|remote|charset|clusterset|all] [--record]
 #
 # Brings up only the labs the chosen suites need (idempotent
 # cluster-matrix.sh up, then check, remote-lab.sh up for remote, or
@@ -60,7 +60,7 @@ selection="all"
 record=0
 for arg in "$@"; do
   case "$arg" in
-    ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|charset|clusterset|all) selection="$arg" ;;
+    ic|galera|pxc|codership|proxysql|shell|writes|topology|ga|kill|remote|charset|clusterset|all) selection="$arg" ;;
     --record) record=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 2 ;;
@@ -113,6 +113,7 @@ labs=""
 ic_lane=""
 galera_lane=""
 pxc_lane=""
+codership_lane=""
 writes_lane=""
 ga_lane=""
 kill_lane=""
@@ -125,12 +126,14 @@ proxysql_labs=""
 ic_labs=""
 galera_labs=""
 pxc_labs=""
+codership_labs=""
 writes_labs=""
 kill_labs=""
 case "$selection" in
   ic)       labs="ic";                  ic_lane="live_ic_group_routing live_topology_ic"; ic_labs="ic" ;;
   galera)   labs="galera";              galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera live_recovery_quit"; galera_labs="galera" ;;
-  pxc)      labs="pxc";                 pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc" ;;
+  pxc)      labs="pxc";                 pxc_lane="live_pxc live_pxc_actions live_pxc_bootstrap live_pxc_peers live_topology_pxc"; pxc_labs="pxc" ;;
+  codership) labs="codership";          codership_lane="live_codership"; codership_labs="codership" ;;
   proxysql) labs="ic galera proxysql";  ic_lane="live_editor_proxysql live_charset_guard"; ic_labs="ic proxysql" ;;
   shell)    labs="ic";                  ic_lane="live_shell"; ic_labs="ic" ;;
   writes)   labs="ic galera";           writes_lane="live_writes"; writes_labs="ic galera" ;;
@@ -154,7 +157,7 @@ case "$selection" in
               # galera lane crashes and recovers, so it runs after that lane (B1).
               proxysql_lane="live_editor_proxysql live_charset_guard"; proxysql_labs="ic galera proxysql"
               galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera live_recovery_quit"; galera_labs="galera"
-              pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
+              pxc_lane="live_pxc live_pxc_actions live_pxc_bootstrap live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
               writes_lane="live_writes"; writes_labs="ic galera"
               kill_lane="live_kill"; kill_labs="galera pxc"
               remote_need=1; remote_lane="live_remote_service"
@@ -254,6 +257,7 @@ pids=""
 [ -n "$galera_lane" ] && { run_lane galera "$galera_labs" $galera_lane & pids="$pids $!"; }
 # The pxc lane touches only mf-pxc-*, so it runs in parallel with the others.
 [ -n "$pxc_lane" ]    && { run_lane pxc "$pxc_labs" $pxc_lane &       pids="$pids $!"; }
+[ -n "$codership_lane" ] && { run_lane codership "$codership_labs" $codership_lane & pids="$pids $!"; }
 # The ga lane writes only to GA matrix servers, which no cluster suite
 # touches, so it can run in parallel with the cluster lanes.
 [ -n "$ga_lane" ]     && { run_lane ga "" $ga_lane &                  pids="$pids $!"; }
@@ -276,7 +280,7 @@ for pid in $pids; do wait "$pid" || rc=1; done
 # and its lock-wait tests hold locks, so it never overlaps another suite.
 [ -n "$kill_lane" ] && run_lane kill "$kill_labs" $kill_lane
 
-for lane in ic galera pxc proxysql writes kill ga remote clusterset; do
+for lane in ic galera pxc codership proxysql writes kill ga remote clusterset; do
   [ -f "$tmp/$lane.log" ] || continue
   grep -E '^(PASS|FAIL|ERROR|SKIP) ' "$tmp/$lane.log" || true
   [ "$(cat "$tmp/$lane.rc" 2>/dev/null || echo 1)" = "0" ] || {
