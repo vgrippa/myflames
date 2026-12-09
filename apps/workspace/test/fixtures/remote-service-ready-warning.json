@@ -53,7 +53,7 @@
  "sudo": {
   "status": "ok",
   "detail": "operator can run systemctl restart mariadb.service through sudo without a password on this host.",
-  "sudoers_line": "operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, /usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service"
+  "sudoers_line": "operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, /usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service, /usr/bin/systemctl start --no-block mariadb.service"
  },
  "systemd": true,
  "state": "ready",

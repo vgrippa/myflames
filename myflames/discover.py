@@ -105,8 +105,109 @@ import datetime
 import re
 
 from .connector import ConnectorError, unescape_mysql
+from .dbops import REDACT_CPU_BUDGET_S, REDACT_OMITTED, RedactBudget, redact, redact_omitted_note
 # Compatibility exports for one release; these primitives no longer belong to discovery.
 from .perf_common import SERVER_STATE_SQL, _denied, _reason, _server, _version_tuple, conn_identity, text_rows
+
+_DIGEST_QMARK_TAIL = re.compile(r"[ \t]*(?:[,;]|\Z)")
+
+
+def _budget():
+    """The redaction budget of one report (dbops.RedactBudget); this module's
+    names are read here so a test can replace them."""
+    return RedactBudget(REDACT_CPU_BUDGET_S, redact)
+
+
+def _restore_digest_placeholders(raw, redacted):
+    """Restore lone unquoted ``?`` placeholders that dbops.redact replaced
+    with ``[redacted]`` in normalized digest text.
+
+    Only the exact 1-character token ``?`` followed by optional horizontal
+    whitespace and a ``,``, ``;`` or end-of-string boundary is restored; any
+    identifier, backquoted name, quoted literal or expression stays redacted.
+    """
+    if not raw or not redacted or raw == redacted or "?" not in raw or "[redacted]" not in redacted:
+        return redacted
+    marker = "[redacted]"
+    mlen = len(marker)
+    rlen, dlen = len(raw), len(redacted)
+    i = j = 0
+    out = []
+    while i < rlen and j < dlen:
+        if raw[i] == redacted[j]:
+            out.append(redacted[j])
+            i += 1
+            j += 1
+            continue
+        if redacted.startswith(marker, j):
+            prev = raw[i - 1] if i > 0 else ""
+            if raw[i] == "?" and prev not in "'\"`":
+                tail = _DIGEST_QMARK_TAIL.match(raw, i + 1)
+                if tail is not None:
+                    sep = tail.group(0)
+                    at_end = tail.end() == rlen
+                    if redacted.startswith(sep, j + mlen) and (not at_end or j + mlen + len(sep) == dlen):
+                        out.append("?")
+                        i += 1
+                        j += mlen
+                        continue
+        out.append(redacted[j:])
+        return "".join(out)
+    if j < dlen:
+        out.append(redacted[j:])
+    return "".join(out)
+
+
+def _project_digest_items(items, engine, version):
+    """Run capture/hint checks on raw text, then project digest_text and
+    sample_text through budgeted redaction for the returned rows only."""
+    from .analysis_query import prepare
+    from .index_hint import no_predicate
+
+    budget = _budget()
+    # Shortest first: a few long statements cannot spend the budget that
+    # ordinary rows need.
+    budget.prime([t for item in items for t in (item["digest_text"], item["sample_text"])])
+    for item in items:
+        raw_digest = item["digest_text"]
+        raw_sample = item["sample_text"]
+        redacted_sample, sample_changed, sample_omitted = budget.redact(raw_sample)
+        redacted_digest, digest_changed, digest_omitted = budget.redact(raw_digest)
+        if digest_changed and not digest_omitted:
+            redacted_digest = _restore_digest_placeholders(raw_digest, redacted_digest)
+            digest_changed = redacted_digest != raw_digest
+        item["sample_redacted"] = bool(sample_changed)
+        item["info_omitted"] = bool(digest_omitted or sample_omitted)
+        # The server DIGEST hashes the statement's tokens with identifier bytes
+        # (sql/sql_digest.cc), so a value written as a bare identifier could be
+        # tested offline against it: drop it when the digest text was redacted.
+        item["digest_redacted"] = bool(digest_changed)
+        if digest_omitted or (sample_omitted and raw_sample is not None):
+            item["capture_problem"] = "Statement text was omitted after the redaction time limit."
+            item["analysis_sql"] = None
+            item["analysis_warning"] = ""
+        else:
+            # digest_query skips sample_text when sample_redacted is True and
+            # reads raw digest_text, so prepare() checks raw SQL and never
+            # projects a redacted literal or raw sample secret into analysis_sql.
+            projection = prepare(digest_query(item)["sql"], engine=engine, server_version=version)
+            item["capture_problem"] = projection["problem"] or None
+            analysis_sql = projection["sql"] if projection["converted"] else None
+            if analysis_sql is not None and (digest_changed or sample_changed):
+                analysis_sql, _, analysis_omitted = budget.redact(analysis_sql)
+                if analysis_omitted:
+                    analysis_sql = None
+                    item["capture_problem"] = "Statement text was omitted after the redaction time limit."
+            item["analysis_sql"] = analysis_sql
+            item["analysis_warning"] = projection["warning"]
+            hint = no_predicate(item)
+            if hint:
+                item["index_hint"] = hint
+        item["digest_text"] = redacted_digest
+        item["sample_text"] = redacted_sample
+        if digest_changed:
+            item["digest"] = None
+    return items
 
 ORDERS = {
     "total": "SUM_TIMER_WAIT",
@@ -158,9 +259,9 @@ TEXT_MATCH_CAVEATS = (
 )
 #: Background and replication threads that never carry a user statement.
 IDLE_COMMANDS = ("Sleep", "Daemon", "Binlog Dump", "Binlog Dump GTID")
-#: Capture statements written by live.py start with this comment.
-CAPTURE_TAG = "/*myflames:"
-#: Discovery statements carry the same prefix so they exclude themselves.
+#: Discovery statements carry this comment. It identifies them in the
+#: server's own lists for a reader; it never decides what is excluded (any
+#: client can write the same comment).
 DISCOVER_TAG = "/*myflames:discover*/ "
 _CONSUMERS_SQL = ("SELECT NAME, ENABLED FROM performance_schema.setup_consumers "
                   "WHERE NAME IN ('global_instrumentation', 'statements_digest')")
@@ -317,17 +418,18 @@ HELPER_DIGESTS = ("SELECT ?", "SELECT CONNECTION_ID ( )", "SELECT VERSION ( )",
 
 
 def _excluded(digest_text, sample_text):
-    """True for myflames' own statements, plan diagnostics and monitoring reads.
+    """True for plan diagnostics, monitoring reads and the fixed helper statements.
 
-    MySQL keeps the client comment in QUERY_SAMPLE_TEXT, so tagged capture
-    and discovery statements are dropped precisely. Digest text never keeps
-    comments and MariaDB has no sample column, so EXPLAIN/ANALYZE digests
-    (the shape of every capture statement) and statements that read
+    Decided by the normalized digest text only: EXPLAIN/ANALYZE digests (the
+    shape of every capture statement), statements that read
     performance_schema or the process list (the shape of every discovery
-    statement) are excluded by their normalized text as well.
+    statement) and the exact helper statements in :data:`HELPER_DIGESTS`.
+    Digest text keeps no comments (the lexer skips them before any token
+    reaches the digest: MySQL sql/sql_lex.cc:1931-1936 and 1938 onward,
+    MariaDB sql/sql_lex.cc:2401-2407, MY_LEX_COMMENT and MY_LEX_LONG_COMMENT
+    go back to MY_LEX_START without a token), so a ``/*myflames:`` comment in a statement, its
+    sample text included, never hides it. *sample_text* is not read.
     """
-    if sample_text and CAPTURE_TAG in sample_text:
-        return True
     # Digest text quotes identifiers (SET SESSION `optimizer_trace` = ?), so
     # compare without backticks.
     text = " ".join((digest_text or "").replace("`", "").upper().split())
@@ -476,7 +578,8 @@ def _top(conn, limit=20, schema=None, order="total", table=None, extra_metrics=F
             ORDERS[order], ORDER_TIEBREAKS.get(order, "SUM_TIMER_WAIT DESC"), fetch)
     reading = {} if with_identity else None
     engine, version, has_sample, max_text, items, kept = _digest_rows(
-        conn, where, tail, exclude=True, extra_metrics=extra_metrics, detail=server_context, reading=reading)
+        conn, where, tail, exclude=True, extra_metrics=extra_metrics, detail=server_context, reading=reading,
+        project=False)
     candidates = len(items)
     if table is not None:
         matched = []
@@ -520,6 +623,11 @@ def _top(conn, limit=20, schema=None, order="total", table=None, extra_metrics=F
             "without a digest, so they are not listed. Raise performance_schema_digests_size "
             "(needs a restart) or truncate the table to see them; Performance_schema_digest_lost "
             "counts them too." % ("{:,}".format(count), _ms_text(total_ms)))
+    text_limits = _text_limits(conn, engine, version, max_text, items) if server_context else None
+    _project_digest_items(items, engine, version)
+    omitted = sum(1 for s in items if s["info_omitted"])
+    if omitted:
+        notes.append(redact_omitted_note(omitted))
     report = {"schema_version": "top-1.0", "engine": engine, "server_version": version,
               **conn_identity(conn, engine, version),
               "order": order, "limit": limit, "schema": schema, "notes": notes,
@@ -528,8 +636,7 @@ def _top(conn, limit=20, schema=None, order="total", table=None, extra_metrics=F
               "totals": totals, "others": _others(totals, items),
               "cpu": _cpu_state(engine, kept, context) if server_context else None,
               "coverage": coverage,
-              "text_limits": (_text_limits(conn, engine, version, max_text, items)
-                              if server_context else None)}
+              "text_limits": text_limits}
     if with_identity:
         report["reading_server"] = reading["identity"]
         if reading["identity"].get("verified"):
@@ -898,7 +1005,8 @@ def _text_limits(conn, engine, version, max_text, items):
     return limits
 
 
-def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=False, reading=None):
+def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=False, reading=None,
+                 project=True):
     """Read digest rows: (engine, version, has_sample, max_text, items, kept).
 
     *where* adds conditions to the shared ones; *tail* is the ORDER BY/LIMIT.
@@ -934,9 +1042,6 @@ def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=F
     conditions = ["DIGEST IS NOT NULL", "DIGEST_TEXT IS NOT NULL"]
     if has_sample:
         columns += ", QUERY_SAMPLE_TEXT"
-        if exclude:
-            conditions.append("(QUERY_SAMPLE_TEXT IS NULL OR LOCATE('%s', QUERY_SAMPLE_TEXT) = 0)"
-                              % CAPTURE_TAG)
     # Attribution counters come last, so rows read before they existed (and
     # replayed answers) keep their column positions. With *detail*, the
     # optional MySQL columns and the New flag follow them.
@@ -1014,8 +1119,11 @@ def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=F
             "select_full_join": _int(row[extra_at]),
             "select_range_check": _int(row[extra_at + 1]),
             "select_scan": _int(row[extra_at + 2]),
+            # Keep raw text here so callers run table_reference, _digest_text_cut
+            # and _statement_flags on raw text before _project_digest_items redacts.
             "sample_text": sample,
             "sample_truncated": _sample_cut(sample, max_text),
+            "sample_redacted": False, "info_omitted": False, "digest_redacted": False,
             "first_seen": _null(row[13]),
             "last_seen": _null(row[14]),
         }
@@ -1028,16 +1136,9 @@ def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=F
         if item["rows_sent"]:
             item["examined_per_sent"] = round(item["rows_examined"] / float(item["rows_sent"]), 2)
         item["flags"] = _statement_flags(item)
-        from .analysis_query import prepare
-        projection = prepare(digest_query(item)["sql"], engine=engine, server_version=version)
-        item["capture_problem"] = projection["problem"] or None
-        item["analysis_sql"] = projection["sql"] if projection["converted"] else None
-        item["analysis_warning"] = projection["warning"]
-        from .index_hint import no_predicate
-        hint = no_predicate(item)
-        if hint:
-            item["index_hint"] = hint
         items.append(item)
+    if project:
+        _project_digest_items(items, engine, version)
     return engine, version, has_sample, max_text, items, kept
 
 
@@ -1101,15 +1202,18 @@ def parameterize(text):
 def digest_query(item):
     """How a capture starts from a ``top-1.0`` statement.
 
-    The sample text is used unless it is missing or was cut off; otherwise
-    the normalized digest text, with built-in function calls rejoined
-    (:func:`join_function_calls`). ``reason`` says why values must be filled in
-    (``normalized``: no sample on this server; ``truncated``: the sample was
-    cut off; ``placeholders``: the sample itself has ``?`` markers;
-    ``missing``: no text at all), or is None when the SQL runs as is.
+    The sample text is used unless it is missing, was cut off, or had
+    credentials redacted; otherwise the normalized digest text, with built-in
+    function calls rejoined (:func:`join_function_calls`). ``reason`` says why
+    values must be filled in (``normalized``: no sample on this server;
+    ``truncated``: the sample was cut off; ``redacted``: credentials in the
+    sample were replaced by ``[redacted]``; ``placeholders``: the sample itself
+    has ``?`` markers; ``missing``: no text at all), or is None when the SQL
+    runs as is.
     """
     recorded = item.get("sample_text")
-    sample = recorded if recorded and not item.get("sample_truncated") else None
+    redacted = bool(item.get("sample_redacted"))
+    sample = recorded if recorded and not item.get("sample_truncated") and not redacted else None
     text = sample or item.get("digest_text") or ""
     sql, names, lists = parameterize(text)
     if not sample:
@@ -1120,6 +1224,8 @@ def digest_query(item):
         reason = None
     elif sample:
         reason = "placeholders"
+    elif redacted:
+        reason = "redacted"
     elif recorded:
         reason = "truncated"
     else:
@@ -1147,7 +1253,7 @@ def find_statement(conn, digest, schema=None):
                          "(the Top statements view lists them).")
     digest = digest.lower()
     engine, version, _, _, items, _ = _digest_rows(
-        conn, ["DIGEST LIKE '%s%%'" % digest], "ORDER BY SUM_TIMER_WAIT DESC LIMIT 50")
+        conn, ["DIGEST LIKE '%s%%'" % digest], "ORDER BY SUM_TIMER_WAIT DESC LIMIT 50", project=False)
     if not items:
         raise ValueError(
             "No statement digest starting with %s is in performance_schema."
@@ -1158,6 +1264,7 @@ def find_statement(conn, digest, schema=None):
         raise ValueError("Digest prefix %s matches %d statements (%s); use more characters."
                          % (digest, len(digests), ", ".join(short_digest(d) for d in digests[:5])))
     chosen = next((item for item in items if schema and item["schema"] == schema), items[0])
+    _project_digest_items([chosen], engine, version)
     return {"engine": engine, "server_version": version, "statement": chosen,
             "schemas": [item["schema"] for item in items]}
 
@@ -1380,10 +1487,13 @@ def _running(conn, min_seconds=0, connection_id=None):
             raise ValueError("This user cannot read %s: %s" % (source, _reason(exc)))
         raise ValueError("Could not read the process list: " + _reason(exc))
     statements = []
+    rows = [list(row) + [""] * (8 - len(row)) for row in rows]
+    budget = _budget()
+    budget.prime([_null(row[7]) for row in rows])
     for row in rows:
-        row = list(row) + [""] * (8 - len(row))
         command = _null(row[4]) or ""
-        info = _null(row[7])
+        raw_info = _null(row[7])
+        info = budget.redact(raw_info)[0]
         seconds = _float(_null(row[5]))
         statements.append({
             "id": _int(row[0]), "user": _null(row[1]), "host": _null(row[2]),
@@ -1392,7 +1502,7 @@ def _running(conn, min_seconds=0, connection_id=None):
             "state": _null(row[6]), "info": info,
             # Prepared statements (Execute) are refused by EXPLAIN FOR CONNECTION
             # (sql/opt_explain.cc:2505); only text-protocol queries qualify.
-            "explainable": command == "Query" and bool(info),
+            "explainable": command == "Query" and bool(raw_info),
         })
     return engine, version, ver, source, statements
 

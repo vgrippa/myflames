@@ -144,6 +144,13 @@
       "script": null,
       "reason": "Regenerates the cluster-1.0 replay fixtures in test/fixtures from test/_cluster_fixtures.py recordings (OUT = apps/workspace/test/fixtures, line 36); run by hand after backend changes."
     },
+    "cluster-remote-actions-unit.mjs": {
+      "kind": "suite",
+      "script": "test:cluster-remote-actions-unit",
+      "timeout": 180,
+      "safety": "unsure: checks which Cluster place host actions are offered and disabled; the server plans and binds every action itself.",
+      "reason": "Cluster place host action lists and outcome marks executed from the AST; header: no browser, network or database."
+    },
     "cluster.mjs": {
       "kind": "suite",
       "script": "test:cluster",
@@ -209,6 +216,13 @@
       "safety": "A saved production connection is not checked on startup; readiness is read only after the user chooses or tests the connection (line 107).",
       "reason": "no npm script; browser suite on a seeded throwaway store with mocked database endpoints; header states no real database is contacted."
     },
+    "connections-remote-actions-unit.mjs": {
+      "kind": "suite",
+      "script": "test:connections-remote-actions-unit",
+      "timeout": 180,
+      "safety": "unsure: checks which Connections inspector service and cluster actions are offered and disabled; the server plans and binds every action itself.",
+      "reason": "Connections inspector remote action lists executed from the AST; header: no browser, network or database."
+    },
     "connections-ssh.mjs": {
       "kind": "suite",
       "script": null,
@@ -238,6 +252,13 @@
       "script": "test:connections",
       "timeout": 180,
       "reason": "Connection form and list on the packaged UI with an isolated server; database traffic mocked; honors MYFLAMES_BROWSER_ARGS."
+    },
+    "csp.mjs": {
+      "kind": "suite",
+      "script": "test:csp",
+      "timeout": 180,
+      "safety": "Workspace CSP enforces script-src 'self' (no inline script or eval) and connect-src 'self' while keeping sandboxed Learn previews isolated in an opaque origin with zero violations across Home, Server, Query editor, Plans and Learn.",
+      "reason": "Strict workspace Content-Security-Policy browser check across Home, Server, Query editor, Plans and Learn on the packaged UI and real server."
     },
     "datatable.mjs": {
       "kind": "suite",
@@ -582,6 +603,13 @@
       "kind": "generator",
       "script": "docs:howtos",
       "reason": "Records the how-to guide GIFs into docs/screenshots (default out path docs/screenshots, line 30); produces documentation media, not a pass/fail check."
+    },
+    "iframe-attributes-unit.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 180,
+      "safety": "No workspace iframe carries allow= or allowfullscreen (JSX, createElement or HTML), keeping fullscreen permission requests owned by the workspace main frame.",
+      "reason": "no npm script; static TypeScript AST check over apps/workspace/src and index.html proving no iframe carries allow= or allowfullscreen."
     },
     "import-csv-live.mjs": {
       "kind": "live",
@@ -936,6 +964,12 @@
       "safety": "Readyset writes send the review token apart from the plan (lines 416-417).",
       "reason": "Readyset place on mocked endpoints answering backend-computed reports and plans (readyset-fixtures.py); no Readyset contacted."
     },
+    "redacted-sample-unit.mjs": {
+      "kind": "suite",
+      "script": "test:redacted-sample-unit",
+      "timeout": 180,
+      "reason": "Redacted statement placeholders and digest open plans executed from the AST; header: no browser, network or database."
+    },
     "release-notes-unit.mjs": {
       "kind": "suite",
       "script": "test:update-check",
@@ -958,6 +992,13 @@
       "kind": "generator",
       "script": null,
       "reason": "Regenerates the remote-service-1.0 replay fixtures in apps/workspace/test/fixtures from myflames/remote_service.py over the systemd 255 lab outputs in test/test_remote_service.py; run by hand after backend changes."
+    },
+    "remote-service-actions-unit.mjs": {
+      "kind": "suite",
+      "script": "test:remote-service-actions-unit",
+      "timeout": 180,
+      "safety": "unsure: checks the review sheet states, cancel retries and outcome marks of remote host actions; the server plans and binds every action itself.",
+      "reason": "Remote action review sheet and Service outcome logic executed from the AST; header: no browser, network or database."
     },
     "remote-service.mjs": {
       "kind": "suite",

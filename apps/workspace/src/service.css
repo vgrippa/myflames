@@ -202,3 +202,205 @@
   margin: 0;
 }
 
+/* Service actions (Phase 2) and shared RemoteActionSheet (Phases 2-3) */
+.service-actions-section {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.service-action-refusal {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  min-width: 0;
+}
+
+.service-action-refusal > p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.service-action-outcome {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  min-width: 0;
+}
+
+.service-action-outcome-text {
+  flex: 1 1 220px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.service-action-notice {
+  margin: 0;
+}
+
+.remote-action-sheet {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.remote-sheet-eyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.remote-fingerprint {
+  font-family: var(--font-mono);
+  font-size: var(--text-code-xs);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.remote-proof-section,
+.remote-impact-section {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  min-width: 0;
+}
+
+.remote-proof-section .inspector-fields,
+.remote-impact-section .inspector-fields {
+  margin-bottom: 0;
+}
+
+.remote-proof-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.remote-proof-checks {
+  margin-top: var(--space-2);
+}
+
+.remote-impact-section > h4 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.remote-impact-section .ops-warning {
+  margin-top: var(--space-2);
+  margin-bottom: 0;
+}
+
+.remote-nodes-disclosure {
+  margin: 0 0 var(--space-3);
+}
+
+.remote-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  margin-top: var(--space-2);
+}
+
+.remote-nodes-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.remote-nodes-table th,
+.remote-nodes-table td {
+  text-align: start;
+  vertical-align: top;
+  padding: var(--space-1) var(--space-2) var(--space-1) 0;
+  border-bottom: 1px solid var(--line);
+  /* Short values (order, node, unit, SSH target) never break mid-word: only
+     the host key wraps, and the wrapper scrolls when the sheet is narrower. */
+  white-space: nowrap;
+}
+
+.remote-nodes-table .remote-fingerprint {
+  white-space: normal;
+}
+
+.remote-nodes-table thead th {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.remote-ack-box {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  min-width: 0;
+}
+
+.remote-ack-box .checkbox {
+  align-items: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.remote-steps .remote-step-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-1);
+}
+
+.remote-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.remote-step-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.remote-step-output-wrap {
+  min-width: 0;
+}
+
+.remote-step-output {
+  margin: var(--space-1) 0 0;
+  max-height: 12rem;
+}
+
+.remote-ack-pending {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  min-width: 0;
+}
+
+.remote-ack-pending p {
+  margin: 0;
+}
+
+

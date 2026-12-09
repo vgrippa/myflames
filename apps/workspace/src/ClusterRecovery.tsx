@@ -78,9 +78,10 @@ function DisabledWithReason({ label, reason }: { label: string; reason: string }
 }
 
 /** The server's refusal of a run or review while a pending host-command audit
- * claims the node (cluster_recovery.py _pending). It offers the stuck-claim
- * acknowledgement: the outcome_unknown evidence kind. */
-const PENDING_AUDIT = /pending host-command audit/;
+ * or a shutdown-interrupted unknown run claims the node (cluster_recovery.py
+ * _pending). It offers the acknowledgement: the outcome_unknown evidence kind. */
+const PENDING_AUDIT = /pending host-command audit|unknown outcome because myflames quit/;
+const SHUTDOWN_UNKNOWN_AUDIT = /unknown outcome because myflames quit/;
 
 /** The review sheet for one host command: the exact command, target, host-key
  * fingerprint and runs-as from the server, its warnings, and the typed guard
@@ -192,10 +193,12 @@ function ReviewSheet({ session, node, name, rowId, onDone, onClose }: {
     setCancelled(true);
   }
   const nodeName = review?.typed || name;
-  /** A run or review refused over a pending host-command audit: the node's
-   * last command may have run. The acknowledgement records its outcome as
-   * unknown (the outcome_unknown evidence) and unblocks a new command. */
+  /** A run or review refused over a pending host-command audit or a clean-quit
+   * unknown outcome: the node's last command may have run. The acknowledgement
+   * records the operator check (the outcome_unknown evidence) and unblocks a
+   * new command. */
   const stuckClaim = !result && !ackDone && (PENDING_AUDIT.test(error) || PENDING_AUDIT.test(refused));
+  const quitUnknown = SHUTDOWN_UNKNOWN_AUDIT.test(error) || SHUTDOWN_UNKNOWN_AUDIT.test(refused);
   function acknowledgeUnknown() {
     if (ackBusy) return;
     setAckBusy(true);
@@ -260,19 +263,27 @@ function ReviewSheet({ session, node, name, rowId, onDone, onClose }: {
       {(stuckClaim || ackDone) && (
         <div className="cluster-recovery-ack-unknown">
           {ackDone ? (
-            <p className="cluster-recovery-status" role="status">Recorded: the outcome is unknown. You can run a new command on {nodeName}.</p>
+            <p className="cluster-recovery-status" role="status">
+              {quitUnknown
+                ? `Confirmed: you can collect again and run a new command on ${nodeName}.`
+                : `Recorded: the outcome is unknown. You can run a new command on ${nodeName}.`}
+            </p>
           ) : !ackConfirm ? (
             <button type="button" className="text-button" onClick={() => setAckConfirm(true)}>
-              Mark the last run's outcome unknown…
+              {quitUnknown ? "Confirm I checked this node…" : "Mark the last run's outcome unknown…"}
             </button>
           ) : (
             <>
-              <p className="hint">The last command on {nodeName} may have run. myflames records its outcome as unknown and lets you run a new command.</p>
+              <p className="hint">
+                {quitUnknown
+                  ? `myflames quit while the last command on ${nodeName} was running over SSH, so its outcome is unknown. Check the node before running another command.`
+                  : `The last command on ${nodeName} may have run. myflames records its outcome as unknown and lets you run a new command.`}
+              </p>
               {ackError && <p className="hint error" role="alert">{ackError}</p>}
               <div className="sheet-buttons">
                 <button type="button" className="button" disabled={ackBusy} onClick={() => setAckConfirm(false)}>Back</button>
                 <button type="button" className="button primary" disabled={ackBusy}
-                  onClick={acknowledgeUnknown}>{ackBusy ? "Recording…" : "Record outcome unknown"}</button>
+                  onClick={acknowledgeUnknown}>{ackBusy ? "Recording…" : quitUnknown ? "Confirm outcome checked" : "Record outcome unknown"}</button>
               </div>
             </>
           )}

@@ -299,16 +299,24 @@ class _Config(object):
         """{name, value, display, default, set_by} for one variable (None if absent)."""
         if name not in self.v:
             return None
+        from . import dbops
         default = defaults_for(self.engine, self.server.version_tuple).get(name)
         source, live_default = self.sources.get(name, (None, None))
         if live_default is not None and self.engine == "mariadb":
             default = live_default
-        out = {"name": name, "value": self.v.get(name), "display": _display(name, self.v.get(name)),
-               "default": _display(name, default) if default is not None else None,
+        raw_val = self.v.get(name)
+        is_sensitive = dbops.sensitive(name) or (alias is not None and dbops.sensitive(alias))
+        out = {"name": name,
+               "value": dbops.REDACTED if (is_sensitive and raw_val is not None) else raw_val,
+               "display": dbops.REDACTED if (is_sensitive and raw_val is not None) else _display(name, raw_val),
+               "default": (dbops.REDACTED if (is_sensitive and default is not None)
+                           else _display(name, default) if default is not None else None),
                "set_by": _set_by(source),
                # Whether it can change while the server runs (variables.py: source-verified
                # map, None when unknown). The Change sheet reads the server before acting.
                "dynamic": static_dynamic(self.engine, name, self.server.version_tuple)}
+        if is_sensitive:
+            out["sensitive"] = True
         if alias:
             out["alias"] = alias
         return out

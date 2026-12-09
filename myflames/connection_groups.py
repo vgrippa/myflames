@@ -342,9 +342,17 @@ def identity_from_report(report, extra=None):
     if cluster_read:
         identity.update(cluster_kind=kind if kind and kind != 'none' else None,
                         cluster_name=cluster.get('name'), cluster_id=metadata.get('cluster_id'),
-                        clusterset_id=cs.get('id'), clusterset_name=cs.get('name'))
+                        clusterset_id=cs.get('id'), clusterset_name=cs.get('name'),
+                        member_role=None, router_hosts=None)
     if kind in ('group_replication', 'innodb_cluster') and metadata.get('local_copy') != 'read_replica':
         identity['gr_group_name'] = cluster.get('uuid')
+        group_members = [m for m in report.get('members') or () if isinstance(m, dict)]
+        local = next((m for m in group_members if m.get('local') is True), None)
+        if local is None and uuid:
+            local = next((m for m in group_members if m.get('uuid') == uuid), None)
+        role = (local or {}).get('role')
+        if isinstance(role, str) and role.lower() in ('primary', 'secondary'):
+            identity['member_role'] = role.lower()
     if kind in ('galera', 'pxc'):
         identity['wsrep_cluster_uuid'] = cluster.get('uuid')
         identity['wsrep_node_uuid'] = (report.get('galera') or {}).get('gcomm_uuid')
@@ -359,6 +367,12 @@ def identity_from_report(report, extra=None):
                if ch.get('source', {}).get('uuid')]
     if 'channels' in report:
         identity['source_uuids'] = sources
+    if kind == 'innodb_cluster' and isinstance(report.get('routers'), list):
+        # Router hosts as the cluster metadata names them (v2_routers.address);
+        # the Connections area labels an SSH member on one of them a Router host.
+        identity['router_hosts'] = list(dict.fromkeys(
+            row['address'] for row in report['routers']
+            if isinstance(row, dict) and isinstance(row.get('address'), str) and row['address']))
     if identity:
         identity['recorded_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     return identity

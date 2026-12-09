@@ -342,6 +342,173 @@ class TargetGaleraIdentityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'server UID is missing or invalid'):
                     dbops.target_session_guard('mariadb', dict(base, server_uid=bad_uid))
 
+    def test_evidence_packet_keeps_charset_guard_in_detached_retry(self):
+        # The merged evidence packet: non-ASCII statements carry the client
+        # character set guard in the first packet and in the detached Galera
+        # retry; ASCII statements carry it in neither.
+        from myflames.connector import ConnectorError, PartialReadError
+
+        ERR_1047 = "mysql client exited 1: ERROR 1047 (08S01) at line 2: WSREP has not yet prepared node for application use"
+        guard = dbops.charset_session_guard()[0]
+        for sql, guarded in (("SHOW GLOBAL STATUS LIKE 'wsrep_\u00e9'", True),
+                             ("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'", False)):
+            with self.subTest(guarded=guarded):
+                calls = []
+
+                class Always1047(object):
+                    password = None
+                    def run(self, packet, extra_flags=None, **kwargs):
+                        calls.append(packet)
+                        raise PartialReadError(ERR_1047, '')
+
+                ev = dbops.TargetEvidenceConnection(Always1047())
+                with self.assertRaises(ConnectorError):
+                    ev.run(sql)
+                self.assertEqual(len(calls), 2)
+                first, retry = calls
+                self.assertNotIn(dbops._DETACHED_WSREP_FROM, first)
+                self.assertIn(dbops._DETACHED_WSREP_FROM, retry)
+                for packet in (first, retry):
+                    self.assertEqual(guard in packet, guarded)
+                    if guarded:
+                        self.assertLess(packet.index(guard), packet.index("SELECT 'myflames_evidence_"))
+                    delimiter = packet.split("\n", 1)[0].split(" ", 1)[1]
+                    self.assertTrue(packet.endswith(delimiter + "\n"))
+                    self.assertEqual(packet.count(delimiter), 2)
+
+    def test_detached_wsrep_1047_retry_rules_and_server_version(self):
+        from myflames.connection_groups import ProfileReadError
+        from myflames.connector import ConnectorError, PartialReadError
+
+        ERR_1047 = "mysql client exited 1: ERROR 1047 (08S01) at line 2: WSREP has not yet prepared node for application use"
+        NODE_A = {
+            'server_uuid': '11111111-2222-3333-4444-555555555555',
+            'version': '5.7.44-48-57',
+            'version_comment': 'Percona XtraDB Cluster (GPL)',
+            'wsrep_provider': '/usr/lib64/galera3/libgalera_smm.so',
+            'wsrep_gcomm_uuid': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            'wsrep_connected': 'ON',
+            'wsrep_cluster_size': '2',
+        }
+        NODE_B = dict(NODE_A, wsrep_gcomm_uuid='bbbbbbbb-cccc-dddd-eeee-ffffffffffff')
+
+        def make_prefix(sql, vals):
+            marker = re.search(r"SELECT '(myflames_evidence_[0-9a-f]{32})'", sql).group(1)
+            return ''.join('%s\t%s\n' % (k, v) for k, v in vals.items()) + marker + '\n'
+
+        # 1. Plain ConnectorError with 1047 + WSREP text NEVER retries (no stdout proof).
+        for label, exc_factory in (
+            ('plain_connector_1047', lambda sql: ConnectorError(ERR_1047)),
+            ('partial_1047_other_text', lambda sql: PartialReadError(
+                'mysql client exited 1: ERROR 1047 (08S01) at line 2: Unknown command', '')),
+            ('partial_other_code_wsrep_text', lambda sql: PartialReadError(
+                'mysql client exited 1: ERROR 1205 (HY000) at line 2: WSREP has not yet prepared node for application use', '')),
+            ('partial_1047_after_marker_ran', lambda sql: PartialReadError(ERR_1047, make_prefix(sql, NODE_A))),
+        ):
+            with self.subTest(case=label):
+                calls = []
+
+                class Raw(object):
+                    password = None
+                    def run(self, sql, extra_flags=None, **kwargs):
+                        calls.append(sql)
+                        raise exc_factory(sql)
+
+                ev = dbops.TargetEvidenceConnection(Raw())
+                with self.assertRaises(ConnectorError):
+                    ev.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+                self.assertEqual(len(calls), 1, 'must not retry for %s' % label)
+                self.assertFalse(ev._detached_select)
+
+        # 2. Two 1047 failures poison the scope (sticky refusal, no 3rd call).
+        two_calls = []
+
+        class Always1047(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                two_calls.append(sql)
+                raise PartialReadError(ERR_1047, '')
+
+        ev_poison = dbops.TargetEvidenceConnection(Always1047())
+        with self.assertRaisesRegex(ConnectorError, 'identity check'):
+            ev_poison.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(len(two_calls), 2)
+        self.assertTrue(ev_poison._detached_select)
+        with self.assertRaisesRegex(ConnectorError, 'identity check'):
+            ev_poison.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(len(two_calls), 2, 'poisoned scope must refuse without another login')
+
+        # 3. Evidence from two different nodes across packets is refused and poisons scope.
+        node_calls = [0]
+
+        class FlippingNode(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                node_calls[0] += 1
+                if dbops._DETACHED_WSREP_FROM not in sql:
+                    raise PartialReadError(ERR_1047, '')
+                vals = NODE_A if node_calls[0] <= 2 else NODE_B
+                return make_prefix(sql, vals) + "wsrep_cluster_status\tnon-Primary\n"
+
+        ev_flip = dbops.TargetEvidenceConnection(FlippingNode())
+        ev_flip.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        with self.assertRaisesRegex(ConnectorError, 'identity check'):
+            ev_flip.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        before_sticky = node_calls[0]
+        with self.assertRaisesRegex(ConnectorError, 'identity check'):
+            ev_flip.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(node_calls[0], before_sticky)
+
+        # 4. Write is sent exactly once through run_write (never retried on 1047).
+        write_calls = []
+
+        class WriteOnce(object):
+            password = None
+            def run_write(self, sql, **kwargs):
+                write_calls.append(sql)
+                raise PartialReadError(ERR_1047, '')
+
+        ev_write = dbops.TargetEvidenceConnection(WriteOnce())
+        with self.assertRaises(PartialReadError):
+            ev_write.run_write("SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';")
+        self.assertEqual(len(write_calls), 1)
+
+        # 5. Consent recheck on retry: revoking consent before retry raises ProfileReadError and poisons scope.
+        consent_calls = []
+
+        class RevokedOnRetry(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                consent_calls.append(sql)
+                if len(consent_calls) == 1:
+                    raise PartialReadError(ERR_1047, '')
+                raise ProfileReadError('Connection left the topology.')
+
+        ev_consent = dbops.TargetEvidenceConnection(RevokedOnRetry())
+        with self.assertRaisesRegex(ProfileReadError, 'left the topology'):
+            ev_consent.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(len(consent_calls), 2)
+        with self.assertRaisesRegex(ProfileReadError, 'left the topology'):
+            ev_consent.check()
+
+        # 6. TargetEvidenceConnection.server_version() works on detached PXC 5.7 (retries body with _DETACHED_WSREP_FROM).
+        ver_calls = []
+
+        class DetachedVersionNode(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                ver_calls.append(sql)
+                if dbops._DETACHED_WSREP_FROM not in sql:
+                    raise PartialReadError(ERR_1047, '')
+                if ('SELECT @@version' + dbops._DETACHED_WSREP_FROM) not in sql:
+                    raise PartialReadError(ERR_1047, make_prefix(sql, NODE_A))
+                return make_prefix(sql, NODE_A) + "5.7.44-48-57\n"
+
+        ev_ver = dbops.TargetEvidenceConnection(DetachedVersionNode())
+        self.assertEqual(ev_ver.server_version(), '5.7.44-48-57')
+        self.assertEqual(len(ver_calls), 3)
+        self.assertIn('SELECT @@version' + dbops._DETACHED_WSREP_FROM, ver_calls[-1])
+
     def test_mariadb_version_clause_uses_binary_hex_and_rejects_invalid_values(self):
         base = {'server_id': '1', 'hostname': 'maria-host', 'port': '3306'}
         for version in ('11.4.13-MariaDB', "11.4.13-'custom\\v'", 'é' * 32):
@@ -1051,9 +1218,9 @@ class TestSplitterScaling(unittest.TestCase):
             "            gc.collect(); was_enabled = gc.isenabled()\n"
             "            if was_enabled: gc.disable()\n"
             "            try:\n"
-            "                began = time.perf_counter()\n"
+            "                began = time.process_time()\n"
             "                result = getattr(dbops, name)(value)\n"
-            "                samples.append(time.perf_counter() - began)\n"
+            "                samples.append(time.process_time() - began)\n"
             "            finally:\n"
             "                if was_enabled: gc.enable()\n"
             "            if name == 'redact':\n"
@@ -5219,9 +5386,9 @@ class TestRedaction(unittest.TestCase):
             "        gc.collect(); was_enabled = gc.isenabled()\n"
             "        if was_enabled: gc.disable()\n"
             "        try:\n"
-            "            began = time.perf_counter()\n"
+            "            began = time.process_time()\n"
             "            clean = dbops.redact(text)\n"
-            "            samples.append(time.perf_counter() - began)\n"
+            "            samples.append(time.process_time() - began)\n"
             "        finally:\n"
             "            if was_enabled: gc.enable()\n"
             "    timings.append(min(samples))\n"
@@ -5958,8 +6125,8 @@ class TestSecretArgumentAndPasswordLiteralRedaction(TempHome):
         ("rds_set_external_master",
          "CALL mysql.rds_set_external_master('src.example.test', 3306, 'repl', 'ReplS3cret-RDS', "
          "'mysql-bin.000012', 4, 1)", 'ReplS3cret-RDS'),
-        ("rds_set_external_master_source",
-         "CALL mysql.rds_set_external_master_source('src.example.test', 3306, 'repl', 'ReplS3cret-SRC', "
+        ("rds_set_external_source",
+         "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', 'ReplS3cret-SRC', "
          "'mysql-bin.000012', 4, 1)", 'ReplS3cret-SRC'),
         ("rds_set_external_master_with_auto_position",
          "CALL mysql.rds_set_external_master_with_auto_position('src.example.test', 3306, 'repl', "

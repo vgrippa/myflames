@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import OrderedDict
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,9 +36,62 @@ MAX_BODY = 12 * 1024 * 1024
 # A session snapshot may reach SESSION_MAX_BYTES (64 MiB) plus request framing.
 MAX_SESSION_BODY = 65 * 1024 * 1024
 VIEWS = ("flamegraph", "diagram", "tree", "bargraph", "workbench")
-# Minimal policy for the workspace page; script-src and default-src come with
-# the stricter policy planned for the next release.
-CONTENT_SECURITY_POLICY = "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+# Strict policy for the workspace page. All scripts and workers load from
+# 'self' (no inline scripts, no eval, no blob: workers). Style elements and
+# attributes keep 'unsafe-inline' because the launch-refusal fallback,
+# CodeMirror's style-mod, Mermaid and native SVG charts inject dynamic styles
+# at runtime; external CSS exfiltration is blocked by default-src 'none',
+# img-src, font-src and connect-src.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "frame-src 'self'; "
+    "worker-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'none'"
+)
+MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+MAX_PREVIEW_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_PREVIEWS = 16
+_PREVIEW_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,64}")
+# Sandboxed preview policies for Learn lessons, fallback charts and baseline
+# comparisons. Served over HTTP so the iframe gets its own CSP instead of
+# inheriting the workspace's script-src 'self', while the HTTP sandbox
+# directive (no allow-same-origin) keeps an opaque origin even if opened
+# directly, and frame-ancestors 'self' limits embedding to this workspace.
+PREVIEW_CSP_MODES = {
+    "comparison": (
+        "sandbox allow-scripts; "
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src data:; "
+        "font-src data:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'self'"
+    ),
+    "interactive": (
+        "sandbox allow-scripts allow-downloads allow-modals; "
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src data:; "
+        "font-src data:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'self'"
+    ),
+}
+WORKER_CONTENT_SECURITY_POLICY = "default-src 'none'"
 
 #: Bundled asset names only: drive-qualified names (D:x.js), alternate data
 #: streams (app.js:s.js) and device names (CON.js) never reach the filesystem.
@@ -335,7 +389,11 @@ def _discover_response(path, payload, workspace=None):
                                  all_instances=payload.get("all_instances", False))
             if path == "/api/live/config":
                 from .config_review import config_report
-                return config_report(conn, parameters=True)
+                report = config_report(conn, parameters=True)
+                for item in (report.get("parameters") or {}).get("items") or []:
+                    if isinstance(item, dict) and item.get("sensitive"):
+                        _remember_sensitive_variable(workspace, payload.get("connection"), item.get("name"))
+                return report
             if path == "/api/live/instruments":
                 from .ps_instruments import instruments_report
                 return instruments_report(conn)
@@ -498,6 +556,97 @@ def _review_tokens(workspace):
         if registry is None:
             registry = workspace.review_tokens = ReviewTokens()
         return registry
+
+
+class _SensitiveVariableRegistry(object):
+    """Bounded in-memory memory of server-reported sensitive variable names per connection and review token."""
+
+    def __init__(self, max_connections=128, max_names_per_conn=512, max_tokens=512):
+        self._lock = threading.Lock()
+        self._by_conn = OrderedDict()
+        self._tokens = OrderedDict()
+        self._max_connections = max_connections
+        self._max_names_per_conn = max_names_per_conn
+        self._max_tokens = max_tokens
+
+    def remember_name(self, conn_key, name):
+        if not conn_key or not isinstance(name, str) or not name:
+            return
+        key = name.lower()
+        with self._lock:
+            names = self._by_conn.get(conn_key)
+            if names is None:
+                while len(self._by_conn) >= self._max_connections:
+                    self._by_conn.popitem(last=False)
+                names = OrderedDict()
+                self._by_conn[conn_key] = names
+            else:
+                self._by_conn.move_to_end(conn_key)
+            if key in names:
+                names.move_to_end(key)
+            else:
+                while len(names) >= self._max_names_per_conn:
+                    names.popitem(last=False)
+                names[key] = True
+
+    def remember_token(self, token, name=None):
+        if not isinstance(token, str) or not 0 < len(token) <= 128:
+            return
+        with self._lock:
+            if token in self._tokens:
+                self._tokens.move_to_end(token)
+            else:
+                while len(self._tokens) >= self._max_tokens:
+                    self._tokens.popitem(last=False)
+                self._tokens[token] = (name or "").lower()
+
+    def is_sensitive(self, conn_key, name, tokens=()):
+        key = (name or "").lower()
+        with self._lock:
+            for token in tokens:
+                if isinstance(token, str) and token in self._tokens:
+                    return True
+            if conn_key and key:
+                names = self._by_conn.get(conn_key)
+                if names and key in names:
+                    return True
+        return False
+
+
+def _sensitive_variables(workspace):
+    if workspace is None:
+        return None
+    with _REVIEW_TOKENS_LOCK:
+        registry = getattr(workspace, "sensitive_variables", None)
+        if registry is None:
+            registry = workspace.sensitive_variables = _SensitiveVariableRegistry()
+        return registry
+
+
+def _sensitive_connection_key(connection):
+    if not isinstance(connection, dict):
+        return ""
+    from . import dbops
+    return dbops.connection_identity(connection, {"type": dbops.DEFAULT_CONNECTION_TYPE, "read_only": False})
+
+
+def _remember_sensitive_variable(workspace, connection, name):
+    registry = _sensitive_variables(workspace)
+    if registry is not None:
+        registry.remember_name(_sensitive_connection_key(connection), name)
+
+
+def _remember_sensitive_token(workspace, token, name=None):
+    registry = _sensitive_variables(workspace)
+    if registry is not None:
+        registry.remember_token(token, name)
+
+
+def _is_remembered_sensitive_variable(workspace, connection, name, tokens=()):
+    registry = _sensitive_variables(workspace)
+    if registry is None:
+        return False
+    return registry.is_sensitive(_sensitive_connection_key(connection), name, tokens)
 
 
 def _review_identity(connection, workspace):
@@ -693,7 +842,7 @@ def _bulk_kill_response(payload, workspace):
     from .live import connection_options
     from .connector import MySQLConnection
     from .locks import (KILL_TAG, kill_session, _confirmed, _kill_context,
-                        _kill_batch_after, _after_view, _kill_message)
+                        _kill_batch_after, _after_view, _redact_after, _kill_message)
     details = _bulk_kill_review_details(payload)
     targets, mode = details["targets"], details["mode"]
     connection = payload.get("connection")
@@ -767,9 +916,10 @@ def _bulk_kill_response(payload, workspace):
                 if accepted:
                     snapshot = _kill_batch_after(conn, context, [row["connection_id"] for row, _, _ in accepted])
                     for row, res, audit in accepted:
-                        row["after"] = _after_view(snapshot.get(row["connection_id"])) if snapshot is not None else None
+                        raw_after = _after_view(snapshot.get(row["connection_id"]), redact=False) if snapshot is not None else None
+                        row["after"] = _redact_after(raw_after)
                         row["message"] = _kill_message(mode, row["connection_id"], res.get("target"),
-                                                       row["after"])
+                                                       raw_after)
             finally:
                 # An interrupted after-read cannot turn an accepted KILL into a failed send.
                 for row, _res, audit in accepted:
@@ -1923,6 +2073,16 @@ _WRITE_PATHS = _WRITE_PATHS + _CSV_IMPORT_WRITE_PATHS
 # and _CONNECTION_PATHS: _remote_response fills credentials only after
 # validating the saved link, group consent and endpoint.
 from .remote_service import PATHS as _REMOTE_PATHS
+#: Remote management actions (remote_actions.py for the three service actions,
+#: remote_cluster_actions.py for the Galera and InnoDB Cluster actions). plan reads
+#: the host and issues a one-use review token; run is a risky host write that owns
+#: policy, token and audit checks; cancel and acknowledge act on this node's claim.
+_REMOTE_ACTION_OPERATIONS = ("plan", "run", "cancel", "acknowledge")
+_REMOTE_ACTION_PATHS = tuple("/api/remote/action/" + operation for operation in _REMOTE_ACTION_OPERATIONS)
+_WRITE_PATHS = _WRITE_PATHS + ("/api/remote/action/run",)
+#: Cluster action ids are routed by this fixed set, never by anything the client sends
+#: as a module, command or unit; the Phase 2 ids live in remote_actions.ACTIONS.
+_REMOTE_CLUSTER_ACTIONS = ("galera_bootstrap", "galera_rejoin", "galera_rolling_restart", "ic_restart_member")
 #: Files uses SSH credentials in its own endpoint-bound namespace. These
 #: host-level file operations are independent of database write policy.
 _SSH_CONNECTION_PATHS = ("/api/ssh/connections/list", "/api/ssh/connections/save",
@@ -1945,7 +2105,8 @@ _CANCELLABLE_READ_PATHS = (_SERVER_VIEW_PATHS + _REPLICATION_READ_PATHS + _CATAL
                          + ("/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
                             "/api/live/cluster/recovery/collect",
                             "/api/live/readiness",
-                            "/api/remote/service", "/api/remote/check"))
+                            "/api/remote/service", "/api/remote/check",
+                            "/api/remote/action/plan"))
 _ACTION_PROGRESS_LOCK = threading.Lock()
 #: Maximum database names returned by /api/connection/test.
 _TEST_DATABASES_LIMIT = 1000
@@ -2454,8 +2615,14 @@ def _variable_response(path, payload, workspace):
     options["query_timeout"] = 30
     try:
         with _group_guarded_connection(options, payload.get("connection"), workspace.store) as conn:
-            return variables.read_variable(conn, name)
+            result = variables.read_variable(conn, name)
+            if result.get("sensitive"):
+                _remember_sensitive_variable(workspace, payload.get("connection"), name)
+            return result
     except (ValueError, ConnectorError) as exc:
+        from . import dbops
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            _remember_sensitive_variable(workspace, payload.get("connection"), name)
         _reraise_redacted(exc, options.get("password"))
 
 
@@ -2484,7 +2651,16 @@ def _variable_plan(payload, workspace):
         with _group_guarded_connection(options, payload.get("connection"), workspace.store) as conn:
             plan = variables.plan_change(conn, name, payload.get("value"), mode)
     except (ValueError, ConnectorError) as exc:
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            _remember_sensitive_variable(workspace, payload.get("connection"), name)
         _reraise_redacted(exc, options.get("password"))
+    plan_is_sensitive = variables._plan_sensitive(plan)
+    if plan_is_sensitive:
+        _remember_sensitive_variable(workspace, payload.get("connection"), name)
+    if mode == "session" and plan_is_sensitive:
+        return {"schema_version": variables.PLAN_SCHEMA, "name": name, "mode": mode,
+                "sensitive": True, "status": "refused", "statement": None, "expect": None,
+                "problems": [{"code": "mode_unavailable", "message": _SECRET_SESSION_REASON}]}
     safety, decision = _variable_policy(name, mode, payload.get("connection"), workspace.store)
     if plan.get("expect") is not None:
         plan["expect"]["connection_identity"] = dbops.connection_identity(payload.get("connection"), safety)
@@ -2495,7 +2671,10 @@ def _variable_plan(payload, workspace):
         details = {"name": name, "mode": mode, "requested": plan["requested"], "expect": dict(plan["expect"])}
         # Keep the token beside expect so every single and batch confirmation
         # carries it, without exposing a second way to authorize this write.
-        plan["expect"]["review_token"] = _review_tokens(workspace).issue("variable", identity, details)
+        token = _review_tokens(workspace).issue("variable", identity, details)
+        plan["expect"]["review_token"] = token
+        if plan_is_sensitive:
+            _remember_sensitive_token(workspace, token, name)
     return plan
 
 
@@ -2506,16 +2685,19 @@ def _variable_apply(payload, workspace):
     confirmed: true); on a read-only connection nothing is opened. Only then
     is the saved password filled. The change is re-planned from a fresh read
     and refused unless it matches ``expect``. Every attempt is audited."""
+    raw_expect = payload.get("expect")
+    request_tokens = tuple(
+        token for token in (raw_expect.get("review_token") if isinstance(raw_expect, dict) else None,
+                            payload.get("review_token"))
+        if isinstance(token, str) and 0 < len(token) <= 128
+    )
     if "declined" in payload and payload["declined"] is not False:
         # Even a malformed cancellation must drop every supplied credential
         # before validation, policy lookup or a locked store can interrupt it.
-        expect = payload.get("expect")
-        tokens = (expect.get("review_token") if isinstance(expect, dict) else None,
-                  payload.get("review_token"))
         seen = set()
         missing_review = False
-        for token in tokens:
-            if isinstance(token, str) and 0 < len(token) <= 128 and token not in seen:
+        for token in request_tokens:
+            if token not in seen:
                 seen.add(token)
                 revoked = _review_tokens(workspace).revoke(token)
                 missing_review = missing_review or not revoked
@@ -2536,7 +2718,10 @@ def _variable_apply(payload, workspace):
                              connection={k: plain.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}, safety=safety,
                              password=plain.get("password") if isinstance(plain.get("password"), str) else None,
                              policy=dbops.policy_summary(decision))
-    if param_compare.sensitive(name):
+    is_sensitive = (param_compare.sensitive(name) or bool(payload.get("sensitive"))
+                    or (isinstance(raw_expect, dict) and "value_bindings" in raw_expect)
+                    or _is_remembered_sensitive_variable(workspace, connection, name, request_tokens))
+    if is_sensitive:
         audit = variables._SensitiveAudit(audit)
     request = {"name": name, "mode": mode, "requested": None if mode == "reset_persist" else value}
     if payload.get("declined") is True:
@@ -2553,7 +2738,8 @@ def _variable_apply(payload, workspace):
         message = ("Cancelled. This review had already been used or had expired, "
                    "so check the change's result before retrying.") if missing_review else "Nothing was sent."
         result = variables.unsent_result(name, mode, request["requested"], "declined", message,
-                                         outcome="declined_stale" if missing_review else None)
+                                         outcome="declined_stale" if missing_review else None,
+                                         sensitive=is_sensitive)
         statements = [variables.TAG + reviewed] if reviewed else []
         if missing_review and isinstance(audit, variables._SensitiveAudit):
             # Preserve the fixed, value-free warning while applying the same
@@ -2568,14 +2754,15 @@ def _variable_apply(payload, workspace):
     token = expect.pop("review_token", None)  # Review credentials never enter the audit trail.
     blocked = dbops.gate(decision, confirmed=payload.get("confirmed") is True)
     if blocked:
-        result = variables.unsent_result(name, mode, request["requested"], blocked[0], blocked[1])
+        result = variables.unsent_result(name, mode, request["requested"], blocked[0], blocked[1],
+                                         sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="read_only" if blocked[0] == "refused" else blocked[0],
                                            message=blocked[1], target=expect)
         return result
     if expect.get("connection_identity") != dbops.connection_identity(connection, safety):
         message = "The connection changed since you reviewed the plan, so nothing was sent. Review it again."
-        result = variables.unsent_result(name, mode, request["requested"], "refused", message)
+        result = variables.unsent_result(name, mode, request["requested"], "refused", message, sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="changed", message=message, target=expect)
         return result
@@ -2584,7 +2771,8 @@ def _variable_apply(payload, workspace):
     try:
         consume = _review_tokens(workspace).consumer(token, "variable", identity, details)
     except ValueError as exc:
-        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc))
+        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc),
+                                         sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="review_changed", message=result["message"], target=expect)
         return result
@@ -2603,20 +2791,34 @@ def _variable_apply(payload, workspace):
         audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
         with _group_guarded_connection(options, connection, workspace.store,
                                        dbops.connection_identity(connection, safety)) as conn:
-            return variables.apply_change(conn, request, expect, decision=decision, confirmed=True, audit=audit,
-                                          before_send=before_send)
+            result = variables.apply_change(conn, request, expect, decision=decision, confirmed=True, audit=audit,
+                                            before_send=before_send)
+            if variables._plan_sensitive(result, expect):
+                _remember_sensitive_variable(workspace, connection, name)
+            return result
     except ProfileReadError as exc:
-        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc))
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            is_sensitive = True
+            _remember_sensitive_variable(workspace, connection, name)
+            if not isinstance(audit, variables._SensitiveAudit):
+                audit = variables._SensitiveAudit(audit)
+        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc),
+                                         sensitive=is_sensitive)
         result["audit_id"] = _group_login_refusal(audit, [variables.TAG + expect["statement"]], exc, expect,
                                                    packet_unsent=True)
         return result
     except (ValueError, ConnectorError) as exc:
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            is_sensitive = True
+            _remember_sensitive_variable(workspace, connection, name)
+            if not isinstance(audit, variables._SensitiveAudit):
+                audit = variables._SensitiveAudit(audit)
         audit.fail(exc, [variables.TAG + expect["statement"]])
-        if param_compare.sensitive(name) and getattr(exc, "variable_write_unknown", False):
+        if is_sensitive and getattr(exc, "variable_write_unknown", False):
             # Preserve uncertainty through HTTP: a 400 would label this as a
             # known refusal in the single-variable and batch result panels.
-            return variables._result(request, "unknown", str(exc), outcome="unknown", audit_id=audit.id,
-                                     statement=expect["statement"], sent=[expect["statement"]])
+            return variables._result(dict(request, sensitive=True), "unknown", str(exc), outcome="unknown",
+                                     audit_id=audit.id, statement=expect["statement"], sent=[expect["statement"]])
         _reraise_redacted(exc, password)
 
 
@@ -3242,7 +3444,7 @@ def _remote_response(path, payload, workspace):
     store = workspace.store
     if path == '/api/remote/access/list':
         # Saved links and their state only: no secret, host key or server read.
-        return {'links': store.remote_access_links()}
+        return {'links': store.remote_access_links(), 'galera_nodes': store.galera_node_links()}
     if path == '/api/remote/service':
         connection = payload['connection']
         if not isinstance(connection, dict):
@@ -3324,6 +3526,80 @@ def _remote_response(path, payload, workspace):
         _reraise_redacted(exc, options.get('password'))
 
 
+def _remote_action_cluster_module():
+    """Import the Phase 3 module on first use; its absence refuses, never guesses."""
+    try:
+        from . import remote_cluster_actions
+    except ImportError:
+        from .remote_actions import RemoteActionRefusal
+        raise RemoteActionRefusal("Cluster host actions are not available in this build.",
+                                  code="unavailable") from None
+    return remote_cluster_actions
+
+
+def _cancel_remote_cluster_run(payload, workspace):
+    """Cancel a Phase 3 run scoped to this workspace and the caller's profile or topology key."""
+    from . import cluster_recovery, remote_actions
+    connection = payload["connection"]
+    profile_id = payload["profile_id"]
+    progress_id = payload["progress_id"]
+    group_name = connection.get("group_name")
+    store_path = os.path.abspath(str(workspace.store.path))
+    caller = remote_actions._owner_key(connection, profile_id, group_name)
+    profile_key = remote_actions._run_key(workspace, profile_id)
+    topology_key = ((store_path, "remote_cluster_topology", group_name.strip())
+                    if isinstance(group_name, str) and group_name.strip() else None)
+    with cluster_recovery._RUN_LOCK:
+        for key, active in cluster_recovery._RUNS.items():
+            if not (isinstance(key, tuple) and key and key[0] == store_path):
+                continue
+            if active.get("kind") != remote_actions.CLUSTER_OPERATION:
+                continue
+            is_topology_entry = len(key) >= 2 and key[1] == "remote_cluster_topology"
+            if is_topology_entry:
+                if key != topology_key:
+                    continue
+            elif key != profile_key and active.get("profile_id") != profile_id:
+                continue
+            if active.get("progress_id") != progress_id or active.get("owner") != caller:
+                raise remote_actions.RemoteActionRefusal(
+                    "This cluster action belongs to another connection or request.", code="not_owner")
+            active["event"].set()
+            return {"cancelled": True}
+    return {"cancelled": False}
+
+
+def _remote_action_response(path, payload, workspace):
+    """Authenticated dispatch for /api/remote/action/*.
+
+    The outer keys are checked here before any module, store or secret is
+    touched. The client names an action id and an opaque review token only: the
+    server builds every argv at plan, the token binds it, and run never
+    re-plans or changes a command.
+    """
+    from . import remote_actions
+    refusal = remote_actions.RemoteActionRefusal
+    operation = path[len("/api/remote/action/"):]
+    fields = {"plan": remote_actions.PLAN_FIELDS, "run": remote_actions.RUN_FIELDS,
+              "cancel": remote_actions.CANCEL_FIELDS, "acknowledge": remote_actions.ACK_FIELDS}[operation]
+    if set(payload) != fields:
+        raise refusal("Send exactly these remote action fields: %s." % ", ".join(sorted(fields)),
+                      code="invalid_request")
+    if operation in ("plan", "run"):
+        action = payload["action"]
+        cluster = isinstance(action, str) and action in _REMOTE_CLUSTER_ACTIONS
+        if not (isinstance(action, str) and (cluster or action in remote_actions.ACTIONS)):
+            raise refusal("Unknown remote action.", code="invalid_action")
+        module = _remote_action_cluster_module() if cluster else remote_actions
+        return getattr(module, operation)(payload, workspace)
+    if operation == "cancel":
+        result = remote_actions.cancel(payload, workspace)
+        if not result.get("cancelled"):
+            result = _cancel_remote_cluster_run(payload, workspace)
+        return result
+    return remote_actions.acknowledge(payload, workspace)
+
+
 @request_secrets.scoped
 def api_response(path, payload, workspace=None):
     if not isinstance(payload, dict):
@@ -3333,6 +3609,10 @@ def api_response(path, payload, workspace=None):
         if workspace is None:
             raise ValueError("This operation requires a running workspace.")
         return _remote_response(path, payload, workspace)
+    if path in _REMOTE_ACTION_PATHS:
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        return _remote_action_response(path, payload, workspace)
     if path == "/api/connections/import":
         from .connection_import import response
         return response(payload)
@@ -3693,6 +3973,10 @@ def api_response(path, payload, workspace=None):
                 raise ValueError("Only the 2D lesson view is available.")
             return {"html": render_lesson(key)}
         raise ValueError("Unknown Teach endpoint.")
+    if path == "/api/preview":
+        if workspace is None or not hasattr(workspace, "register_preview"):
+            raise ValueError("Preview storage is not available.")
+        return {"url": workspace.register_preview(payload.get("html"), payload.get("mode", "comparison"))}
     if path == "/api/report/export":
         return _export_response(payload)
     if path == "/api/compare":
@@ -3857,6 +4141,9 @@ class WorkspaceServer(ThreadingHTTPServer):
         # instead of a 503.
         self._pending_lock = threading.Lock()
         self._pending = {}
+        self._previews_lock = threading.Lock()
+        self._previews = {}
+        self._previews_bytes = 0
         super().__init__(("127.0.0.1", port), WorkspaceHandler)
         self.origin = "http://127.0.0.1:%s" % self.server_address[1]
         self.launch_url = self.origin + "/#launch=" + self.bootstrap_secret
@@ -3922,6 +4209,38 @@ class WorkspaceServer(ThreadingHTTPServer):
         """Leave the reap registry: the request is read and authenticated."""
         with self._pending_lock:
             self._pending.pop(connection, None)
+
+    def register_preview(self, html_text, mode="comparison"):
+        """Store a bounded sandboxed HTML preview and return its local URL."""
+        if not isinstance(html_text, str) or not html_text:
+            raise ValueError("Preview HTML must be a non-empty string.")
+        if not isinstance(mode, str) or mode not in PREVIEW_CSP_MODES:
+            raise ValueError("Choose a supported preview mode.")
+        data = html_text.encode("utf-8")
+        if len(data) > MAX_PREVIEW_BYTES:
+            raise ValueError("Preview HTML exceeds the 4 MiB size limit.")
+        token = secrets.token_urlsafe(32)
+        with self._previews_lock:
+            while self._previews and (
+                    len(self._previews) >= MAX_PREVIEWS or
+                    self._previews_bytes + len(data) > MAX_PREVIEW_TOTAL_BYTES):
+                oldest = next(iter(self._previews))
+                old_data, _ = self._previews.pop(oldest)
+                self._previews_bytes -= len(old_data)
+            self._previews[token] = (data, mode)
+            self._previews_bytes += len(data)
+        return "/preview/" + token
+
+    def get_preview(self, token):
+        """Return (html_bytes, mode) for a registered preview token, or None."""
+        if not isinstance(token, str) or not _PREVIEW_TOKEN.fullmatch(token):
+            return None
+        encoded = token.encode("ascii")
+        with self._previews_lock:
+            for key, entry in self._previews.items():
+                if secrets.compare_digest(key.encode("ascii"), encoded):
+                    return entry
+        return None
 
     def handle_error(self, request, client_address):
         # socketserver's default handle_error writes the full traceback,
@@ -4010,6 +4329,14 @@ class WorkspaceServer(ThreadingHTTPServer):
             lifecycle = getattr(self, "lifecycle", None)
             if lifecycle is not None:
                 lifecycle.shutdown()
+            # Stop running Galera SSH recovery commands and mark spawned runs
+            # Outcome unknown before the backend exits. Never let a failure
+            # here skip closing the editor, jobs or lifecycle tools.
+            try:
+                from . import cluster_recovery
+                cluster_recovery.shutdown(self)
+            except Exception:
+                pass
             # Stop tool process groups before giving the optional downloader
             # a bounded cleanup window within the desktop supervisor's grace.
             from . import managed_shell
@@ -4037,6 +4364,11 @@ class WorkspaceServer(ThreadingHTTPServer):
             warmup = getattr(self, "_tools_warmup", None)
             if warmup is not None:
                 warmup.join(self.TOOLS_WARMUP_WAIT_SECONDS)
+            previews_lock = getattr(self, "_previews_lock", None)
+            if previews_lock is not None:
+                with previews_lock:
+                    self._previews.clear()
+                    self._previews_bytes = 0
             super().server_close()
 
 
@@ -4140,7 +4472,7 @@ _PLAN_PATHS = ("/api/analyze", "/api/render", "/api/report", "/api/compare")
 _SQL_OUTCOME_PATHS = _WRITE_PATHS + ("/api/table-data/apply", "/api/table-data/cancel", "/api/table-data/close",
                                      "/api/editor/rollback", "/api/editor/stop", "/api/editor/close",
                                      "/api/editor/use", "/api/lifecycle/cancel", "/api/live/cancel",
-                                     "/api/live/cluster/recovery/cancel",
+                                     "/api/live/cluster/recovery/cancel", "/api/remote/action/cancel",
                                      "/api/import/csv/stop")
 
 
@@ -4225,11 +4557,58 @@ def _log_unexpected_error(path, exc_info, payload=None):
     diagnostics must never read the store, even if group consent has changed.
     """
     import traceback
-    from .dbops import redact
+    from .dbops import redact, sensitive
+    from .variables import check_name
+
+    def _is_sensitive_var_name(raw):
+        if not isinstance(raw, str):
+            return False
+        try:
+            return sensitive(check_name(raw))
+        except ValueError:
+            return sensitive(raw.strip())
+
     try:
         text = "".join(traceback.format_exception(*exc_info))
+        secrets = _secret_values(payload) | request_secrets.values()
+        pending = [(payload, 0)]
+        while pending:
+            node, depth = pending.pop()
+            if depth > 12:
+                continue
+            if isinstance(node, dict):
+                name = node.get("name")
+                expect = node.get("expect") if isinstance(node.get("expect"), dict) else None
+                variable = node.get("variable") if isinstance(node.get("variable"), dict) else None
+                plan = node.get("plan") if isinstance(node.get("plan"), dict) else None
+                is_secret_var = (
+                    _is_sensitive_var_name(name)
+                    or bool(node.get("sensitive"))
+                    or (expect is not None and ("value_bindings" in expect or bool(expect.get("sensitive"))))
+                    or (variable is not None and (
+                        bool(variable.get("sensitive"))
+                        or _is_sensitive_var_name(variable.get("name"))
+                    ))
+                    or (plan is not None and bool(plan.get("sensitive")))
+                )
+                if is_secret_var:
+                    for field in ("value", "requested"):
+                        for container in (node, expect):
+                            if isinstance(container, dict):
+                                val = container.get(field)
+                                if isinstance(val, str) and val:
+                                    secrets.add(val)
+                                elif isinstance(val, (int, float)) and not isinstance(val, bool) and len(str(val)) >= 4:
+                                    secrets.add(str(val))
+                for item in node.values():
+                    if isinstance(item, (dict, list, tuple)):
+                        pending.append((item, depth + 1))
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    if isinstance(item, (dict, list, tuple)):
+                        pending.append((item, depth + 1))
         variants = set()
-        for secret in _secret_values(payload) | request_secrets.values():
+        for secret in secrets:
             # Also as it reads inside a repr or JSON text of the exception.
             variants.update((secret, repr(secret)[1:-1], json.dumps(secret)[1:-1]))
         for secret in sorted(variants, key=len, reverse=True):
@@ -4321,7 +4700,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 self.send_header(name, value)
         super().end_headers()
 
-    def _send(self, status, body, content_type="application/json; charset=utf-8", cookie=None):
+    def _send(self, status, body, content_type="application/json; charset=utf-8", cookie=None,
+              csp=None, frame_options="DENY"):
         if isinstance(body, dict):
             body = json.dumps(body, allow_nan=False).encode("utf-8")
         elif isinstance(body, str):
@@ -4331,9 +4711,11 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", frame_options)
         self.send_header("Referrer-Policy", "no-referrer")
-        if content_type.startswith("text/html"):
+        if csp is not None:
+            self.send_header("Content-Security-Policy", csp)
+        elif content_type.startswith("text/html"):
             self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
@@ -4397,12 +4779,25 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             index = index.replace('<div id="root"></div>', '<div id="root">' + _LAUNCH_REFUSAL_HTML + '</div>')
             self._send(200, index, "text/html; charset=utf-8")
             return
+        if path.startswith("/preview/"):
+            if headers.get("Sec-Fetch-Dest") != "iframe" or headers.get("Sec-Fetch-Site") != "same-origin":
+                self._send(403, {"error": "Previews may only be loaded in a workspace frame."})
+                return
+            preview = self.server.get_preview(path[len("/preview/"):])
+            if preview is not None:
+                data, mode = preview
+                self._send(200, data, "text/html; charset=utf-8",
+                           csp=PREVIEW_CSP_MODES[mode], frame_options="SAMEORIGIN")
+                return
+            self._send(404, {"error": "Not found."})
+            return
         # Only exact members of the bundled assets folder are exposed, never
         # request text joined into a path (_asset_candidate).
         name = path[len("/assets/"):] if path.startswith("/assets/") else ""
         asset = _asset_candidate(name)
         if asset is not None:
-            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8")
+            asset_csp = WORKER_CONTENT_SECURITY_POLICY if asset.name.lower() == "find-worker.js" else None
+            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8", csp=asset_csp)
             return
         self._send(404, {"error": "Not found."})
 
@@ -4548,7 +4943,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         # still being written).
         self._end_request_read()
         if self.path not in ("/api/analyze", "/api/render", "/api/report", "/api/compare",
-                             "/api/teach/catalog", "/api/teach/lesson",
+                             "/api/teach/catalog", "/api/teach/lesson", "/api/preview",
                              "/api/investigations/list", "/api/investigations/get", "/api/investigations/save", "/api/investigations/delete",
                              "/api/profiles/list", "/api/profiles/save", "/api/profiles/delete", "/api/profiles/group",
                              "/api/profiles/groups/save", "/api/profiles/groups/delete",
@@ -4583,7 +4978,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/analysis/prepare-query") + _LIFECYCLE_PATHS \
                 + _REPLICATION_PATHS + _CATALOG_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_PATHS + _TOPOLOGY_CHANGE_PATHS + _ACTION_PATHS + _ACCOUNT_PATHS + _DIAGRAM_PATHS + _SCHEMA_VERSION_PATHS + _COMPARE_PATHS + _APP_UPDATE_PATHS \
                 + _CLIENT_PATHS + _MANAGED_SHELL_PATHS + _NEWS_PATHS + _SETTINGS_PATHS + _PARAM_VERSION_PATHS + _CSV_IMPORT_PATHS + _SLOW_LOG_PATHS \
-                + _SSH_CONNECTION_PATHS + _FILES_PATHS + _CLUSTER_RECOVERY_PATHS + _REMOTE_PATHS + ("/api/live/readiness", "/api/connections/import") \
+                + _SSH_CONNECTION_PATHS + _FILES_PATHS + _CLUSTER_RECOVERY_PATHS + _REMOTE_PATHS + _REMOTE_ACTION_PATHS + ("/api/live/readiness", "/api/connections/import") \
                 + _BASELINE_PATHS \
                 + (_ACTION_PROGRESS_PATH, "/api/live/proxysql/digests", "/api/live/readyset",
                    "/api/live/readyset/explain-cache", "/api/live/readyset/export-caches"):
@@ -4644,7 +5039,14 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self._send_error(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
                              {"error": str(exc), "code": exc.code})
         except Exception as exc:
-            if self.path == '/api/live/cluster/recovery/run':
+            if self.path in _REMOTE_ACTION_PATHS:
+                from .remote_actions import RemoteActionRefusal
+                if isinstance(exc, RemoteActionRefusal):
+                    # A refusal sent nothing to the host and issued no token. The code
+                    # and fix let the sheet explain it; none of them carries a secret.
+                    self._send_error(400, exc.to_error_dict())
+                    return
+            if self.path in ('/api/live/cluster/recovery/run', '/api/remote/action/run'):
                 from .cluster_recovery import RunOutcomeUnknown
                 if isinstance(exc, RunOutcomeUnknown):
                     self._send_error(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',

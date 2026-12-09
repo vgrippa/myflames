@@ -87,11 +87,14 @@ class HelperTests(unittest.TestCase):
         self.assertIsNone(ed._client_charset_problem("gbk", ascii_units))
         self.assertIn("gbk", ed._client_charset_problem("gbk", text_units))
 
-    def test_non_ascii_units_are_guarded_once_the_set_may_change(self):
+    def test_non_ascii_units_are_always_guarded_while_ascii_reads_stay_unguarded(self):
         read_text = {"send": HIDDEN, "kind": "read", "category": "read"}
-        self.assertFalse(ed._unit_guarded(read_text, False))
+        self.assertTrue(ed._unit_guarded(read_text, False))
         self.assertTrue(ed._unit_guarded(read_text, True))
         self.assertFalse(ed._unit_guarded({"send": "SELECT 1", "kind": "read", "category": "read"}, True))
+        self.assertIn("not bound to one server session",
+                      ed._client_charset_problem("utf8mb4", [read_text], bound=False))
+        self.assertIsNone(ed._client_charset_problem("utf8mb4", [{"send": "SELECT 1"}], bound=False))
 
 
 class AlterReviewTests(unittest.TestCase):
@@ -211,18 +214,22 @@ class CharsetProcessTests(unittest.TestCase):
         result = self.call("/api/editor/run", sql=script)
         self.assertNotEqual(result["status"], "invalid", result)
 
-    def test_later_text_of_a_multi_unit_read_run_carries_the_check(self):
-        # Gate F2: a read through a view can change the set, so every
-        # non-ASCII unit of a run with several units is checked by the server.
+    def test_lone_and_multi_unit_non_ascii_reads_carry_the_check(self):
+        # K6: every non-ASCII read (including a lone plain read) carries the
+        # server-side @@SESSION.character_set_client check; ASCII lone reads
+        # keep their unguarded, killable send.
         self.assertEqual(self.run_sql("SELECT 1")["status"], "complete")
         before = len(self.packets())
         self.assertEqual(self.run_sql("SELECT 1;\nSELECT '\u4e2d' AS t;\n")["status"], "complete")
         sent = [p[2] for p in self.packets()[before:] if "\u4e2d" in p[2]]
         self.assertTrue(sent and all("@@SESSION.character_set_client" in p for p in sent), sent)
-        # One unit alone keeps its unguarded, killable send.
         before = len(self.packets())
         self.assertEqual(self.run_sql("SELECT '\u4e2d' AS t")["status"], "complete")
         sent = [p[2] for p in self.packets()[before:] if "\u4e2d" in p[2]]
+        self.assertTrue(sent and all("@@SESSION.character_set_client" in p for p in sent), sent)
+        before = len(self.packets())
+        self.assertEqual(self.run_sql("SELECT 42 AS ascii_only")["status"], "complete")
+        sent = [p[2] for p in self.packets()[before:] if "ascii_only" in p[2]]
         self.assertTrue(sent and not any("@@SESSION.character_set_client" in p for p in sent), sent)
 
     def test_alter_review_reads_nothing_in_a_tab_outside_utf8(self):

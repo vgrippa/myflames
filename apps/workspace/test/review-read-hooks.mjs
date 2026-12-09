@@ -101,15 +101,33 @@ for (const [file, component] of [['Waits.tsx', 'WaitsView'], ['InnoDB.tsx', 'Inn
   assert.equal(calls[0][2], signal, `${file} forwards cancellation`); cases++;
 }
 
-const kill = named(source('MassKillDialog.tsx'), 'MassKillDialog');
+const killSource = source('MassKillDialog.tsx');
+const kill = named(killSource, 'MassKillDialog');
 const compile = variable(kill, 'queryPattern').initializer.arguments[0].getText();
-const filter = variable(kill, 'matchedSessions').initializer.arguments[0].getText();
+// const { matchedSessions, unreadCount } = useMemo(...): rows whose text is a
+// projection are counted as unread and never matched.
+const filterDecl = find(kill, n => ts.isVariableDeclaration(n) && ts.isObjectBindingPattern(n.name)
+  && n.name.elements.some(e => e.name.getText() === 'matchedSessions'));
+const filter = filterDecl.initializer.arguments[0].getText();
+const helpers = ['readableText', 'patternText', 'patternVerdict'].map(name => named(killSource, name).getText()).join('\n');
+const matcher = run(`${helpers}\n({ patternVerdict })`, {});
 const clientSessions = ['SELECTx', 'SELECT x', '12', '[literal', ' SELECT'].map((info, id) => ({ id, info, command: 'Query' }));
 for (const [pattern, expected] of [[String.raw`^SELECT\S`, [0]], [String.raw`^\D+$`, [0, 1, 3, 4]], [String.raw`^\W`, [3, 4]], [String.raw`\BSELECT`, []], [' SELECT', [4]], ['[', []], ['', [0, 1, 2, 3, 4]]]) {
   const queryPattern = run(`(${compile})()`, { matchInfo: pattern });
-  const matched = run(`(${filter})()`, { queryPattern, clientSessions, selectedUser: 'all', ignoreUser: '', matchHost: '', selectedDb: 'all', selectedCommand: 'all', timeType: 'any', minSeconds: 0, lockWaitsOnly: false });
-  assert.deepEqual(Array.from(matched, row => row.id), expected, pattern);
+  const result = run(`(${filter})()`, { queryPattern, clientSessions, selectedUser: 'all', ignored: new Set(), matchHost: '', selectedDb: 'all', selectedCommand: 'all', timeType: 'any', minSeconds: 0, lockWaitsOnly: false, patternVerdict: matcher.patternVerdict });
+  assert.deepEqual(Array.from(result.matchedSessions, row => row.id), expected, pattern);
+  assert.equal(result.unreadCount, 0, pattern);
   assert.equal(queryPattern.invalid, pattern === '['); cases++;
+}
+// A row whose text is redacted or omitted is never matched and counts as unread.
+{
+  const rows = [{ id: 0, info: 'SELECT SLEEP(1)', command: 'Query' },
+    { id: 1, info: 'SET x = [redacted]', command: 'Query' },
+    { id: 2, info: 'SELECT SLEEP(2)', info_omitted: true, command: 'Query' }];
+  const queryPattern = run(`(${compile})()`, { matchInfo: 'SLEEP|SET' });
+  const result = run(`(${filter})()`, { queryPattern, clientSessions: rows, selectedUser: 'all', ignored: new Set(), matchHost: '', selectedDb: 'all', selectedCommand: 'all', timeType: 'any', minSeconds: 0, lockWaitsOnly: false, patternVerdict: matcher.patternVerdict });
+  assert.deepEqual(Array.from(result.matchedSessions, row => row.id), [0]);
+  assert.equal(result.unreadCount, 2); cases++;
 }
 // These styles must resolve existing theme tokens instead of fixed fallback colors.
 const tokens = fs.readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');

@@ -101,3 +101,38 @@ class GuardTests(ConnectionsAreaBase):
                 status, body = self.request(GROUP_SAVE, {'name': 'Prod', 'profile_ids': ['db1'], 'ssh_ids': [bad]})
                 self.assertEqual((status, body), (400, {'error': refusal}))
                 self.assertEqual(self.everything(), before)
+
+    def test_save_without_previous_name_never_changes_existing_topology(self):
+        p1 = self.profile('p1')['id']
+        p2 = self.profile('p2')['id']
+        evil = self.profile('evil')['id']
+        s1 = self.ssh('Alpha')['id']
+        s2 = self.ssh('Beta')['id']
+        self.call(GROUP_SAVE, {'name': 'Prod', 'profile_ids': [p1, p2], 'ssh_ids': [s1]})
+        self.store.galera_node_save(p1, {'ssh_connection_id': s1, 'sudo': True})
+        before = self.everything()
+        # Creating with an existing name and a shared member (or different ssh_ids)
+        # without previous_name must be refused without changing any record.
+        for payload in (
+                {'name': 'Prod', 'profile_ids': [p1, evil]},
+                {'name': 'Prod', 'profile_ids': [p1]},
+                {'name': 'Prod', 'profile_ids': [p1, p2], 'ssh_ids': [s2]},
+                {'name': 'Prod', 'profile_ids': [p1, p2], 'ssh_ids': []},
+        ):
+            with self.subTest(payload=payload):
+                status, body = self.request(GROUP_SAVE, payload)
+                self.assertEqual(status, 400, body)
+                self.assertIn('already exists', body['error'])
+                self.assertEqual(self.everything(), before)
+                self.assertEqual(self.store.get('profile', p2)['group'], 'Prod')
+                self.assertEqual(self.store.get('profile', evil)['group'], '')
+                self.assertTrue(self.store.galera_node_effective(p1)['sudo'])
+        # Repeating the exact same members without previous_name leaves everything intact.
+        for payload in (
+                {'name': 'Prod', 'profile_ids': [p1, p2]},
+                {'name': 'Prod', 'profile_ids': [p1, p2], 'ssh_ids': [s1]},
+        ):
+            with self.subTest(idempotent=payload):
+                status, body = self.request(GROUP_SAVE, payload)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(self.everything(), before)

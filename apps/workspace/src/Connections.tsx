@@ -5,6 +5,7 @@ import { villageSQLLabel } from "./serverIdentity";
 import { lazy, Suspense, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, clientMissingCode, profileGroups, type Connection, type ConnectionType, type GroupSaveResult, type Profile, type SecretStore } from "./api";
 import type { ConnectionsHost, ListFilter } from "./ConnectionsHub";
+import type { ClusterSuggestion } from "./connectionsIdentity";
 import type { ConnRef } from "./connectionsModel";
 import { ClientMissingNotice } from "./ClientMissing";
 import { Icon } from "./components";
@@ -250,6 +251,22 @@ export type WritePolicy = { blocked: string; check: (connection?: Connection) =>
 export const WritePolicyContext = createContext<WritePolicy | null>(null);
 export function useWritePolicy() {
   return useContext(WritePolicyContext);
+}
+
+/** Shared saved-profile connection builder and remote_access.revision cache for
+ * lazy Connections children (ConnectionsInspector, RemoteSettings) without
+ * pulling remoteApi into the entry chunk. */
+export type ConnectionsRemoteContextValue = {
+  buildConnection(profileId: string, groupName?: string): Connection | null;
+  revisions: Record<string, number>;
+  recordRevision(profileId: string, revision: number | null | undefined): void;
+  setRevision(profileId: string, revision: number | null | undefined): void;
+  clearRevision(profileId: string): void;
+  reloadHub(): void;
+};
+export const ConnectionsRemoteContext = createContext<ConnectionsRemoteContextValue | null>(null);
+export function useConnectionsRemote() {
+  return useContext(ConnectionsRemoteContext);
 }
 /** The write safety of the connection in use, first in the window footer of
  * the places that send to it (Query editor, Server, Workload, Replication,
@@ -528,8 +545,10 @@ export function Connections({
   // Create mode of the same sheet: the saved connections ticked when it opens
   // (null: closed). The unsaved "active" row is never a member.
   const [creatingGroup, setCreatingGroup] = useState<string[] | null>(null);
-  // The SSH connections ticked in create mode, and "Delete topology…" from an inspector.
+  // The SSH connections ticked and suggested name in create mode, and "Delete topology…" from an inspector.
   const [creatingSsh, setCreatingSsh] = useState<string[]>([]);
+  const [creatingName, setCreatingName] = useState("");
+  const [creatingSuggestion, setCreatingSuggestion] = useState<ClusterSuggestion | null>(null);
   const [groupDeleting, setGroupDeleting] = useState(false);
   // Map or List; the Map is the default. The hub (ConnectionsHub) owns the reads and the selection.
   const [view, setViewState] = useState<"map" | "list">(() => { try { return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "map"; } catch { return "map"; } });
@@ -965,11 +984,13 @@ export function Connections({
   // Only saved connections can join a group; the unsaved "active" row cannot.
   const selectedSaved = selectedRows.filter(row => row.profile);
   /** Open the group editor in create mode, with these saved connections ticked. */
-  function openNewGroup(members: string[], sshIds: string[] = []) {
+  function openNewGroup(members: string[], sshIds: string[] = [], name = "", suggestion: ClusterSuggestion | null = null) {
     if (deleting || saving) return;
     setEditingGroup(null);
     setGroupDeleting(false);
     setCreatingSsh(sshIds);
+    setCreatingName(name);
+    setCreatingSuggestion(suggestion);
     setCreatingGroup(members);
   }
   async function groupSavedHere(result: GroupSaveResult, previousName: string) {
@@ -1391,6 +1412,57 @@ export function Connections({
     );
   };
   const hubProfiles = useMemo(() => profiles.filter(p => !deletedIds.includes(p.id)), [profiles, deletedIds]);
+  const [remoteRevisions, setRemoteRevisions] = useState<Record<string, number>>({});
+  const recordRevision = useCallback((profileId: string, revision: number | null | undefined) => {
+    if (!profileId || typeof revision !== "number" || !Number.isInteger(revision)) return;
+    setRemoteRevisions((prev) =>
+      prev[profileId] !== undefined && prev[profileId] >= revision
+        ? prev
+        : { ...prev, [profileId]: revision },
+    );
+  }, []);
+  const setRevision = useCallback((profileId: string, revision: number | null | undefined) => {
+    if (!profileId || typeof revision !== "number" || !Number.isInteger(revision)) return;
+    setRemoteRevisions((prev) => (prev[profileId] === revision ? prev : { ...prev, [profileId]: revision }));
+  }, []);
+  const clearRevision = useCallback((profileId: string) => {
+    if (!profileId) return;
+    setRemoteRevisions((prev) => {
+      if (!(profileId in prev)) return prev;
+      const next = { ...prev };
+      delete next[profileId];
+      return next;
+    });
+  }, []);
+  const buildConnection = useCallback((profileId: string, groupName?: string): Connection | null => {
+    const p = hubProfiles.find((item) => item.id === profileId);
+    if (!p) return null;
+    const fields = connectionFields(p);
+    const password =
+      p.id === activeRef.current.id && sameEndpoint(fields, activeRef.current.fields)
+        ? activeRef.current.password
+        : "";
+    return {
+      ...fields,
+      profile_id: p.id,
+      type: p.type === "development" ? "development" : "production",
+      read_only: p.read_only === true,
+      ...(password ? { password } : {}),
+      ...(groupName ? { group_name: groupName } : {}),
+    };
+  }, [hubProfiles]);
+  const reloadHub = useCallback(() => { hubApi.current?.reload(); }, []);
+  const remoteContextValue = useMemo<ConnectionsRemoteContextValue>(
+    () => ({
+      buildConnection,
+      revisions: remoteRevisions,
+      recordRevision,
+      setRevision,
+      clearRevision,
+      reloadHub,
+    }),
+    [buildConnection, remoteRevisions, recordRevision, setRevision, clearRevision, reloadHub],
+  );
   const host: ConnectionsHost = {
     profiles: hubProfiles,
     activeProfileId: active.id || null,
@@ -1406,13 +1478,14 @@ export function Connections({
     openTopology: name => onOpenGroup?.(name),
     editTopology: name => { setGroupDeleting(false); setEditingGroup(name); },
     deleteTopology: name => { setGroupDeleting(true); setEditingGroup(name); },
-    newTopology: (ids, sshIds) => openNewGroup(ids.length || sshIds.length ? ids : activeSavedId, sshIds),
+    newTopology: (ids, sshIds, name, suggestion) => openNewGroup(ids.length || sshIds.length ? ids : activeSavedId, sshIds, name || "", suggestion ?? null),
     openFiles: () => onOpenFiles?.(),
     setInspector: setHubInspector,
     chosen: () => { if (editingId !== null && !saving) closeForm(); },
     register: registerHub,
   };
   return (
+    <ConnectionsRemoteContext.Provider value={remoteContextValue}>
     <InspectorContext.Provider value={{ open: editingId !== null || !!hubInspector, setOpen: value => {
       if (!value) { if (editingId !== null) closeForm(); else hubApi.current?.clear(); }
       else if (hubApi.current) { if (profiles.some(p => p.id === cursor)) hubApi.current.select({ kind: "database", id: cursor }); }
@@ -1465,12 +1538,14 @@ export function Connections({
         <Suspense fallback={<p role="status">Loading the topology editor…</p>}>
           <GroupEditorSheet
             group={null}
+            initialName={creatingName}
             initialMembers={creatingGroup}
             initialSshMembers={creatingSsh}
+            initialSuggestion={creatingSuggestion ?? undefined}
             profiles={profiles.filter(p => !deletedIds.includes(p.id))}
             onSaved={groupSavedHere}
             onDeleted={groupDeletedHere}
-            onClose={() => setCreatingGroup(null)}
+            onClose={() => { setCreatingGroup(null); setCreatingSuggestion(null); }}
           />
         </Suspense>
       )}
@@ -1489,6 +1564,7 @@ export function Connections({
         </li>)}</ul>
       </ConfirmSheet>}
     </InspectorContext.Provider>
+    </ConnectionsRemoteContext.Provider>
   );
 }
 

@@ -140,8 +140,13 @@ class RemoteAPITests(unittest.TestCase):
         elif argv == ['sudo', '-n', '-l', '-l']:
             code, output = self.sudo_listing_code, self.sudo_listing_output or ''
         else:
-            self.assertEqual(argv, ['sudo', '-n', '-l', '-l', '--', 'systemctl', 'restart', self.sudo_expected_unit])
-            code, output = self.sudo_code, self.sudo_output
+            self.assertEqual(len(argv), 8)
+            self.assertEqual(argv[:6], ['sudo', '-n', '-l', '-l', '--', 'systemctl'])
+            self.assertIn(argv[6], remote_service.SERVICE_VERBS)
+            self.assertEqual(argv[7], self.sudo_expected_unit)
+            code = self.sudo_code
+            output = (self.sudo_output.replace('systemctl restart ', 'systemctl %s ' % argv[6])
+                      if self.sudo_output == SUDO_OK else self.sudo_output)
         return {'exit_code': code, 'output': output, 'truncated': False,
                 'outcome': 'ok' if code == 0 else 'error', 'reason': None}
 
@@ -222,7 +227,8 @@ class RemoteAPITests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(result['access'], {'profile_id': 'p1', 'ssh_connection_id': self.ssh['id'],
                                                 'ssh_name': 'Database host', 'unit': 'mysql.service',
-                                                'revision': link['revision'], 'valid': True})
+                                                'revision': link['revision'], 'valid': True,
+                                                'stale_reason': None})
             secrets.assert_not_called()
         self.assertEqual(self.databases, [])
         self.assertEqual(self.commands, [])
@@ -421,7 +427,8 @@ class RemoteAPITests(unittest.TestCase):
         self.assertEqual(
             report['sudo']['sudoers_line'],
             'operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart mariadb.service, '
-            '/usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service')
+            '/usr/bin/systemctl start mariadb.service, /usr/bin/systemctl stop mariadb.service, '
+            '/usr/bin/systemctl start --no-block mariadb.service')
 
     def test_not_systemd_is_a_report_and_runs_no_sudo_or_file_reads(self):
         self.link()

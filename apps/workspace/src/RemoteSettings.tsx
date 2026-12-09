@@ -1,7 +1,10 @@
 // Remote management body for the saved connection form (loaded on demand when
 // <details data-section="remote"> opens on a saved connection).
 import { useEffect, useId, useRef, useState } from "react";
+import { useConnectionsRemote } from "./Connections";
+import { applyRemoteRevision } from "./connectionsModel";
 import { ActionButton, Select, StatusPill, type Tone } from "./kit";
+import { SSH_STALE_TEXT } from "./connectionsIdentity";
 import { sshConnections as listSshConnections, type SshConnection } from "./filesApi";
 import {
   decidingProofDetail,
@@ -51,6 +54,19 @@ function formatSshConnectionOption(c: SshConnection): string {
   return c.name || target || c.id;
 }
 
+/** Update stored RemoteAccess revision from a Check/Service report when recording
+ * last_proved bumped remote_access.revision on the backend. */
+export function applyReportRevision(
+  access: RemoteAccess | null,
+  report: Pick<RemoteServiceReport, "profile_id" | "revision"> | null | undefined,
+  profileId?: string,
+): RemoteAccess | null {
+  if (!access) return access;
+  const next = applyRemoteRevision(access.revision, report, profileId || access.profile_id);
+  if (next === null || next === access.revision) return access;
+  return { ...access, revision: next };
+}
+
 /** Remote management body: link a saved database connection to an SSH login and
  * an optional systemd service unit, check same-server proof and sudo readiness,
  * and save or remove the link with revision checking. */
@@ -69,6 +85,7 @@ export function RemoteSettingsBody({
   onOpenFiles?: () => void;
   onSummary: (suffix: string) => void;
 }) {
+  const remoteCtx = useConnectionsRemote();
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [access, setAccess] = useState<RemoteAccess | null>(null);
@@ -121,12 +138,16 @@ export function RemoteSettingsBody({
       setCheckReport(null);
       setCheckUnits([]);
       if (accessRes.access) {
-        setSshId(accessRes.access.ssh_connection_id || "");
+        // A link that is not valid never starts with its SSH connection chosen:
+        // one click must not bind it to a changed host or endpoint.
+        setSshId(accessRes.access.valid ? accessRes.access.ssh_connection_id || "" : "");
         setUnit(accessRes.access.unit || "");
+        remoteCtx?.setRevision(targetProfileId, accessRes.access.revision);
       } else {
         const first = (accessRes.suggestions || [])[0];
         setSshId(first ? first.ssh_connection_id : "");
         setUnit("");
+        remoteCtx?.clearRevision(targetProfileId);
       }
       loadedKey.current = `${targetProfileId}:${formKey}:${saveRev}`;
     } catch (err) {
@@ -164,6 +185,12 @@ export function RemoteSettingsBody({
     onSummaryRef.current(summarySuffix);
   }, [summarySuffix]);
 
+  const sharedRevision = profileId ? remoteCtx?.revisions[profileId] : undefined;
+  useEffect(() => {
+    if (typeof sharedRevision !== "number") return;
+    setAccess((prev) => applyReportRevision(prev, { profile_id: profileId, revision: sharedRevision }, profileId));
+  }, [profileId, sharedRevision]);
+
   const trimmedUnit = unit.trim();
   const unitProblem = remoteUnitProblem(unit);
 
@@ -179,6 +206,14 @@ export function RemoteSettingsBody({
       if (actionSeq.current !== seq || loadSeq.current !== loadAtStart) return;
       setCheckReport(report);
       setCheckUnits(report.units || []);
+      setAccess((prev) => applyReportRevision(prev, report, profileId));
+      if (
+        typeof report.revision === "number" &&
+        Number.isInteger(report.revision) &&
+        (!report.profile_id || report.profile_id === profileId)
+      ) {
+        remoteCtx?.recordRevision(profileId, report.revision);
+      }
     } catch (err) {
       if (actionSeq.current !== seq || loadSeq.current !== loadAtStart) return;
       setError((err as Error).message || "Could not check the remote service.");
@@ -204,6 +239,7 @@ export function RemoteSettingsBody({
       setAccess(res.access);
       setSshId(res.access.ssh_connection_id || "");
       setUnit(res.access.unit || "");
+      remoteCtx?.setRevision(profileId, res.access.revision);
       setCheckReport(null);
       setCheckUnits([]);
       setNotice("Remote management link saved.");
@@ -235,6 +271,7 @@ export function RemoteSettingsBody({
       setAccess(null);
       setSshId("");
       setUnit("");
+      remoteCtx?.clearRevision(profileId);
       setCheckReport(null);
       setCheckUnits([]);
       setNotice("Remote management link removed.");
@@ -272,7 +309,8 @@ export function RemoteSettingsBody({
   const activeSuggestion = !access && sshId
     ? suggestions.find((s) => s.ssh_connection_id === sshId) || null
     : null;
-  const linkDirty = !!access && (
+  const linkDirty = !!access && !!sshId && (
+    !access.valid ||
     (access.ssh_connection_id || "") !== sshId ||
     (access.unit || "") !== trimmedUnit
   );
@@ -292,7 +330,9 @@ export function RemoteSettingsBody({
         <>
           {access && !access.valid && (
             <p className="hint safety-hint is-warning" role="note">
-              The saved database endpoint changed. Save the SSH link again.
+              {access.stale_reason === "ssh_target_changed"
+                ? SSH_STALE_TEXT
+                : "The saved database endpoint changed. Save the SSH link again."}
             </p>
           )}
           {access && !access.ssh_connection_id && (

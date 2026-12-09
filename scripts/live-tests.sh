@@ -6,18 +6,20 @@
 # durations, non-zero on any failure.
 #
 # Usage:
-#   scripts/live-tests.sh [ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|all] [--record]
+#   scripts/live-tests.sh [ic|galera|pxc|codership|proxysql|shell|writes|topology|ga|kill|remote|galera-systemd|remote-galera|remote-ic|remote-clusters|charset|clusterset|all] [--record]
 #
 # Brings up only the labs the chosen suites need (idempotent
-# cluster-matrix.sh up, then check, or remote-lab.sh up for remote) and leaves
-# them running for the next run.
+# cluster-matrix.sh up, then check, remote-lab.sh up for remote,
+# remote-cluster-lab.sh up for remote-galera/remote-ic/remote-clusters,
+# galera-systemd-lab.sh up for galera-systemd, or clusterset-matrix.sh up
+# for clusterset) and leaves them running for the next run.
 # The ga selection brings up nothing: it checks scripts/ga-matrix.sh status
 # and runs live_writes_ga (reviewed writes on every GA server) against the GA
 # matrix servers that are already running, in its own lane with its own
 # throwaway home (the profiles ga-matrix.sh profiles saves there). In all,
-# the ga lane is included only when the GA matrix is up.
+# the ga and clusterset lanes are included only when those labs are already up.
 # For the standalone InnoDB ClusterSet lab (domain mfcs, clusters csa and
-# csb, spare instance mf-cs-c1, Router on 34606/34607), use
+# csb, spare instance mf-cs-c1, Router on 34606/34607), use `clusterset` or
 # scripts/clusterset-matrix.sh (up | status | shell '<js>' | down | reset).
 # Different clusters run in parallel lanes; the scenarios on one cluster run
 # in order. Every run writes an evidence record to
@@ -59,7 +61,7 @@ selection="all"
 record=0
 for arg in "$@"; do
   case "$arg" in
-    ic|galera|pxc|proxysql|shell|writes|topology|ga|kill|remote|all) selection="$arg" ;;
+    ic|galera|galera-systemd|pxc|codership|proxysql|shell|writes|topology|ga|kill|remote|remote-galera|remote-ic|remote-clusters|charset|clusterset|all) selection="$arg" ;;
     --record) record=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 2 ;;
@@ -74,7 +76,19 @@ export GA_LAB="${GA_LAB:-$REPO/local/ga-matrix}"
 export GA_CREDS_FILE="${GA_CREDS_FILE:-$GA_LAB/credentials.env}"
 export REMOTE_LAB="${REMOTE_LAB:-$REPO/local/remote-lab}"
 export REMOTE_CREDS_FILE="${REMOTE_CREDS_FILE:-$REMOTE_LAB/credentials.env}"
+export REMOTE_CLUSTER_LAB="${REMOTE_CLUSTER_LAB:-$REPO/local/remote-cluster-lab}"
+export REMOTE_CLUSTER_CREDS_FILE="${REMOTE_CLUSTER_CREDS_FILE:-$REMOTE_CLUSTER_LAB/credentials.env}"
+export GALERA_SYSTEMD_LAB="${GALERA_SYSTEMD_LAB:-$REPO/local/galera-systemd-lab}"
+export GALERA_SYSTEMD_CREDS_FILE="${GALERA_SYSTEMD_CREDS_FILE:-$GALERA_SYSTEMD_LAB/credentials.env}"
+export CLUSTERSET_LAB="${CLUSTERSET_LAB:-$REPO/local/clusterset-matrix}"
+CLUSTERSET_CREDS="$CLUSTERSET_LAB/credentials.env"
 export MYFLAMES_LIVE_LABS=1
+
+# The ClusterSet lab check for `clusterset` and optional inclusion in `all`.
+clusterset_up() {
+  [ -r "$CLUSTERSET_CREDS" ] || return 1
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq mf-cs-a1
+}
 
 # The GA matrix check for the ga lane: any live_writes_ga server running.
 # Read-only: without the matrix credentials file it reports "not up" so
@@ -83,7 +97,7 @@ export MYFLAMES_LIVE_LABS=1
 ga_up() {
   [ -r "$GA_CREDS_FILE" ] || return 1
   CREDS_FILE="$GA_CREDS_FILE" bash scripts/ga-matrix.sh status 2>/dev/null | \
-    awk '$3 == "running" && $1 ~ /^(mysql-5.7|mysql-8.0|mysql-8.4|mysql-9.7|percona-8.0|percona-8.4|mariadb-10.11|mariadb-11.4|mariadb-11.8)$/ { found=1 } END { exit !found }'
+    awk '$3 == "running" && $1 ~ /^(mysql-5.7|mysql-8.0|mysql-8.4|mysql-9.7|mysql-26.7|percona-8.0|percona-8.4|villagesql-8.4|villagesql-percona-8.4|villagesql-9.7|mariadb-10.6|mariadb-10.11|mariadb-11.4|mariadb-11.8|mariadb-12.3|mariadb-13.0)$/ { found=1 } END { exit !found }'
 }
 
 # Labs and lanes per selection, with the labs each lane may rely on (the lane's
@@ -104,44 +118,64 @@ labs=""
 ic_lane=""
 galera_lane=""
 pxc_lane=""
+codership_lane=""
 writes_lane=""
 ga_lane=""
 kill_lane=""
 remote_lane=""
 remote_need=0
+remote_cluster_labs=""
+remote_cluster_lane=""
+galera_systemd_lane=""
+galera_systemd_need=0
+clusterset_lane=""
+clusterset_need=0
 proxysql_lane=""
 proxysql_labs=""
 ic_labs=""
 galera_labs=""
 pxc_labs=""
+codership_labs=""
 writes_labs=""
 kill_labs=""
 case "$selection" in
   ic)       labs="ic";                  ic_lane="live_ic_group_routing live_topology_ic"; ic_labs="ic" ;;
-  galera)   labs="galera";              galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera"; galera_labs="galera" ;;
-  pxc)      labs="pxc";                 pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc" ;;
-  proxysql) labs="ic galera proxysql";  ic_lane="live_editor_proxysql"; ic_labs="ic proxysql" ;;
+  galera)   labs="galera";              galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera live_recovery_quit"; galera_labs="galera" ;;
+  galera-systemd) labs="";              galera_systemd_need=1; galera_systemd_lane="live_galera_systemd_recovery" ;;
+  pxc)      labs="pxc";                 pxc_lane="live_pxc live_pxc_actions live_pxc_bootstrap live_pxc_peers live_topology_pxc"; pxc_labs="pxc" ;;
+  codership) labs="codership";          codership_lane="live_codership"; codership_labs="codership" ;;
+  proxysql) labs="ic galera proxysql";  ic_lane="live_editor_proxysql live_charset_guard"; ic_labs="ic proxysql" ;;
   shell)    labs="ic";                  ic_lane="live_shell"; ic_labs="ic" ;;
   writes)   labs="ic galera";           writes_lane="live_writes"; writes_labs="ic galera" ;;
   topology) labs="ic galera pxc proxysql"
             ic_lane="live_topology_ic"; ic_labs="ic"
             galera_lane="live_topology_galera"; galera_labs="galera"
             pxc_lane="live_topology_pxc"; pxc_labs="pxc" ;;
-  ga)       labs="";                    ga_lane="live_writes_ga" ;;
+  ga)       labs="";                    ga_lane="live_writes_ga live_charset_guard" ;;
+  charset)  if [ -r "$CREDS" ]; then
+              labs="ic galera proxysql"
+              proxysql_lane="live_charset_guard"; proxysql_labs="ic galera proxysql"
+            fi
+            ga_lane="live_charset_guard" ;;
   kill)     labs="galera pxc";          kill_lane="live_kill"; kill_labs="galera pxc" ;;
-  remote)   labs="";                    remote_need=1; remote_lane="live_remote_service" ;;
-  all)      labs="ic galera pxc proxysql"
-            ic_lane="live_ic_group_routing live_topology_ic live_shell"
-            ic_labs="ic proxysql"
-            # ProxySQL fronts Galera: its health gate needs the Galera nodes the
-            # galera lane crashes and recovers, so it runs after that lane (B1).
-            proxysql_lane="live_editor_proxysql"; proxysql_labs="ic galera proxysql"
-            galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera"; galera_labs="galera"
-            pxc_lane="live_pxc live_pxc_actions live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
-            writes_lane="live_writes"; writes_labs="ic galera"
-            kill_lane="live_kill"; kill_labs="galera pxc"
-            remote_need=1; remote_lane="live_remote_service"
-            ga_up && ga_lane="live_writes_ga" ;;
+  remote)          labs="";             remote_need=1; remote_lane="live_remote_service live_remote_service_actions" ;;
+  remote-galera)   labs="";             remote_cluster_labs="galera"; remote_cluster_lane="live_remote_cluster_lab live_remote_cluster_actions" ;;
+  remote-ic)       labs="";             remote_cluster_labs="ic"; remote_cluster_lane="live_remote_cluster_lab live_remote_cluster_actions" ;;
+  remote-clusters) labs="";             remote_cluster_labs="galera ic"; remote_cluster_lane="live_remote_cluster_lab live_remote_cluster_actions" ;;
+  clusterset) labs="";                    clusterset_need=1; clusterset_lane="live_clusterset_guideline" ;;
+  all)        labs="ic galera pxc proxysql"
+              ic_lane="live_ic_group_routing live_topology_ic live_shell"
+              ic_labs="ic proxysql"
+              # ProxySQL fronts Galera: its health gate needs the Galera nodes the
+              # galera lane crashes and recovers, so it runs after that lane (B1).
+              proxysql_lane="live_editor_proxysql live_charset_guard"; proxysql_labs="ic galera proxysql"
+              galera_lane="live_galera live_galera_peers live_galera_recovery live_topology_galera live_recovery_quit"; galera_labs="galera"
+              pxc_lane="live_pxc live_pxc_actions live_pxc_bootstrap live_pxc_peers live_topology_pxc"; pxc_labs="pxc"
+              writes_lane="live_writes"; writes_labs="ic galera"
+              kill_lane="live_kill"; kill_labs="galera pxc"
+              remote_need=1; remote_lane="live_remote_service live_remote_service_actions"
+              ga_up && ga_lane="live_writes_ga live_charset_guard"
+              clusterset_up && clusterset_lane="live_clusterset_guideline" ;;
 esac
 
 [ -z "$labs" ] || [ -r "$CREDS" ] || { echo "no lab credentials at $CREDS (set CLUSTER_LAB)"; exit 2; }
@@ -167,6 +201,19 @@ fi
 if [ "$remote_need" = 1 ]; then
   bash scripts/remote-lab.sh check > /dev/null 2>&1 || bash scripts/remote-lab.sh up
   bash scripts/remote-lab.sh check
+fi
+if [ -n "$remote_cluster_labs" ]; then
+  for rlab in $remote_cluster_labs; do
+    bash scripts/remote-cluster-lab.sh check "$rlab" > /dev/null 2>&1 || bash scripts/remote-cluster-lab.sh up "$rlab"
+    bash scripts/remote-cluster-lab.sh check "$rlab"
+  done
+fi
+if [ "$galera_systemd_need" = 1 ]; then
+  bash scripts/galera-systemd-lab.sh check > /dev/null 2>&1 || bash scripts/galera-systemd-lab.sh up
+  bash scripts/galera-systemd-lab.sh check
+fi
+if [ "$clusterset_need" = 1 ]; then
+  clusterset_up || bash scripts/clusterset-matrix.sh up
 fi
 
 tmp=$(mktemp -d)
@@ -217,6 +264,11 @@ run_lane() {  # NAME LABS MODULES...
     if [ -n "$lane_labs" ]; then
       export CLUSTER_LAB="$tmp/cluster-lab-$name" MYFLAMES_LIVE_LABS_ONLY="$lane_labs"
     fi
+    if [ "$name" = ga ]; then
+      export MYFLAMES_LIVE_CHARSET_SCOPE="ga"
+    elif [ "$name" = proxysql ] || [ "$selection" = proxysql ]; then
+      export MYFLAMES_LIVE_CHARSET_SCOPE="proxysql"
+    fi
     MYFLAMES_LIVE_HOME="$tmp/home-$name" \
       python3 test/live/_runner.py --json-out "$tmp/$name.json" "$@"
   ) > "$tmp/$name.log" 2>&1 || lane_rc=$?
@@ -228,11 +280,18 @@ pids=""
 [ -n "$galera_lane" ] && { run_lane galera "$galera_labs" $galera_lane & pids="$pids $!"; }
 # The pxc lane touches only mf-pxc-*, so it runs in parallel with the others.
 [ -n "$pxc_lane" ]    && { run_lane pxc "$pxc_labs" $pxc_lane &       pids="$pids $!"; }
+[ -n "$codership_lane" ] && { run_lane codership "$codership_labs" $codership_lane & pids="$pids $!"; }
 # The ga lane writes only to GA matrix servers, which no cluster suite
 # touches, so it can run in parallel with the cluster lanes.
 [ -n "$ga_lane" ]     && { run_lane ga "" $ga_lane &                  pids="$pids $!"; }
 # The remote lane talks only to mf-remote-mysql80 and mf-remote-mariadb1011.
 [ -n "$remote_lane" ] && { run_lane remote "" $remote_lane &          pids="$pids $!"; }
+# The remote_cluster lane talks only to mf-rgal-1..3 and/or mf-ric-1..3.
+[ -n "$remote_cluster_lane" ] && { MYFLAMES_REMOTE_CLUSTER_ONLY="$remote_cluster_labs" run_lane remote_cluster "" $remote_cluster_lane & pids="$pids $!"; }
+# The galera-systemd lane talks only to mf-galera-sd-1..3.
+[ -n "$galera_systemd_lane" ] && { run_lane galera_systemd "" $galera_systemd_lane & pids="$pids $!"; }
+# The clusterset lane talks only to mf-cs-* containers on mf-cs-net.
+[ -n "$clusterset_lane" ] && { run_lane clusterset "" $clusterset_lane & pids="$pids $!"; }
 rc=0
 for pid in $pids; do wait "$pid" || rc=1; done
 
@@ -248,7 +307,7 @@ for pid in $pids; do wait "$pid" || rc=1; done
 # and its lock-wait tests hold locks, so it never overlaps another suite.
 [ -n "$kill_lane" ] && run_lane kill "$kill_labs" $kill_lane
 
-for lane in ic galera pxc proxysql writes kill ga remote; do
+for lane in ic galera pxc codership proxysql writes kill ga remote remote_cluster galera_systemd clusterset; do
   [ -f "$tmp/$lane.log" ] || continue
   grep -E '^(PASS|FAIL|ERROR|SKIP) ' "$tmp/$lane.log" || true
   [ "$(cat "$tmp/$lane.rc" 2>/dev/null || echo 1)" = "0" ] || {

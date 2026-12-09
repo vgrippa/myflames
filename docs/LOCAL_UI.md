@@ -948,8 +948,9 @@ A member's inspector shows the changes it offers as buttons, and only these:
   `wsrep_last_committed`, or two components take writes. You type the node's
   name.
 
-Percona XtraDB Cluster and Galera Cluster for MySQL offer no change yet, and
-`SET GLOBAL wsrep_on` is never offered. Every change works like ProxySQL's
+MariaDB Galera, Percona XtraDB Cluster and Galera Cluster for MySQL (8.0 and
+8.4) offer node changes (Desync, Resync, Bootstrap a Primary component; PXC
+also maintenance), and `SET GLOBAL wsrep_on` is never offered. Every change works like ProxySQL's
 (below): the review, the policy, the typed name, the check right before
 sending, the result panel and the Audit log (with **Check with MySQL Shell**
 permitted on **Read-only** connections).
@@ -986,10 +987,11 @@ locking-service UDFs without binary logging before failing). Connect ClusterSet
 members directly by host and port (no load balancer or statement-routing proxy
 such as ProxySQL or Readyset), because AdminAPI opens internal member sessions,
 SQL reads check the UUID and facts in separate packets, and Shell opens its own
-target connection after the replica-creation or member-rejoin UUID probe; note
-also that replicated metadata copies can lag, the in-session Shell guard does
-not recheck routing options after the fresh read, and a Routing Guideline's
-document content can change without its stored guideline ID changing.
+target connection after the replica-creation or member-rejoin UUID probe. For
+switchover, failover, removal and routing reviews, the in-session Shell guard
+rechecks stored global and per-Router routing options plus active Routing
+Guideline content hashes, but a replicated metadata copy can still lag behind
+the primary cluster.
 
 **ProxySQL** (a place of its own, right after Cluster) reads the ProxySQL
 Admin interface the connection in use reaches (port 6032 by default; save a
@@ -2583,7 +2585,7 @@ Workspace routing in `myflames/ui.py` (`api_response`) dispatches across dedicat
 - CSV import (`/api/import/csv/choose`, `open-path`, `inspect`, `plan`, `apply`, `progress` and `stop`; apply is a reviewed write).
 - Parameter snapshots and server comparison (`/api/config/snapshots/list`, `save`, `get`, `delete`, `/api/config/compare`, `/api/accounts/compare`, `/api/accounts/export`; each side reads with its own connection and nothing is executed).
 - Baselines (`/api/baselines/list`, `save`, `get`, `delete`; Health and Query digest readings kept on this computer, tied to the server's identity; `list` probes the server's identity, and `save` verifies the server's identity in one bounded probe).
-- Remote management (`/api/remote/access/list` (takes no fields and returns `links`: each saved link with `profile_id`, `ssh_connection_id`, `unit` and `state` as `linked`, `stale` or `missing`, from saved metadata only), `/api/remote/access/get`, `save`, `delete`, `/api/remote/service`, `/api/remote/check`; phase 1 is read-only for Linux `systemd` hosts and returns `remote-service-1.0`).
+- Remote management (`/api/remote/access/list` (takes no fields and returns `links`: each saved link with `profile_id`, `ssh_connection_id`, `unit` and `state` as `linked`, `stale` or `missing`, from saved metadata only), `/api/remote/access/get`, `save`, `delete`, `/api/remote/service`, `/api/remote/check`, and the reviewed host actions `/api/remote/action/plan`, `run`, `cancel` and `acknowledge` (`remote-action-1.0`); phase 1 is read-only for Linux `systemd` hosts and returns `remote-service-1.0`).
 - Live diagnostics, Server views, and actions (`/api/live/*`, including `health`, `watch` and `watch/capture`, `innodb`, `error-log`, `top`, `index-suggestion`, `digest-histogram`, `digest-tables`, `table-structure`, `slow-log`, `sessions`, `sessions/history`, `ddl-progress`, `running`, `locks`, `kill/prepare`, `kill`, `waits`, `indexes`, `tables`, `io`, `memory`, `config`, `variable`, `instruments`, `replication`, `cluster`, `proxysql`, `readyset`, `privileges`, `catalog`, `schemas`, and `object-search`).
 
 Detailed schemas and request/response payloads are documented in [QUERY_WORKSPACE.md](QUERY_WORKSPACE.md#api-additions).

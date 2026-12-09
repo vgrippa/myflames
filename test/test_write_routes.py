@@ -29,6 +29,7 @@ NO_REVIEWED_STATEMENT = {
     "/api/live/replication/skip/review": "builds a reviewed skip (reads only)",
     "/api/live/start": "starts a background read job for a live view",
     "/api/live/topology/variable/stop": "stops myflames' own rolling change between members",
+    "/api/remote/action/plan": "reads the host (read-only SSH and SQL) and issues the reviewed action's review token",
     "/api/review/revoke": "revokes a review token in this process",
     "/api/slow-log/stop": "stops a slow log read",
 }

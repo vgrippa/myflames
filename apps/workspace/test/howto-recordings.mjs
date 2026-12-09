@@ -2164,6 +2164,11 @@ GUIDES.push(
     await page.waitForFunction(() => /GTID|sql_slave_skip/i.test(document.querySelector("dialog.ops-confirm")?.textContent || ""));
     await rec.caption("");
     await rec.hold(3000);
+    // The statements to send sit below the facts and warnings: show them.
+    await page.evaluate(() => [...document.querySelectorAll("dialog.ops-confirm[open] .ops-commands")]
+      .find((e) => /GTID_NEXT|_skip_counter/i.test(e.textContent))?.scrollIntoView({ block: "center" }));
+    await rec.caption("the statements to send");
+    await rec.hold(3000);
     await rec.caption("Skip transaction");
     await page.click("dialog.ops-confirm .sheet-actions button:last-of-type");
     await page.waitForFunction(() => [...document.querySelectorAll('.server-view[data-view="replication"] .ops-result')]
@@ -2508,7 +2513,7 @@ GUIDES.push(
     await rec.restart();
     await rec.hold(3000);
     await rec.caption("New topology…");
-    await clickText(page, ".connections-header-actions button", "New topology…");
+    await clickText(page, '.group-connections-section[aria-label="Topologies"] .connections-area-head button', "New topology…");
     await page.waitForSelector("dialog.group-editor-sheet[open]", { visible: true });
     await rec.hold(1600);
     await rec.caption("Topology name: mf-ic");
@@ -4361,6 +4366,371 @@ GUIDES.push(
   }],
 );
 // ==== slot G9 end ====
+
+// ==== slot G10 start: Connections, Remote management and host actions over SSH ====
+// See all your connections (guide: connections-overview), Set up Remote
+// management (remote-management-link), Control a database service over SSH
+// (service-restart-review) and cluster host actions (cluster-host-actions).
+// Saved metadata only: the profiles, SSH connections and Remote management
+// links are answered from memory, and the /api/remote/* answers are shaped as
+// connections-hub.mjs, remote-service.mjs and cluster.mjs shape them
+// (remote-service-1.1, remote-action-plan-1.0). Every review ends with Cancel,
+// so no run is ever sent; nothing reaches a server or an SSH host.
+const g10Ssh = (id, name, host, user, group) => ({ id, name, host, port: 22, user, auth: "agent", key_path: "",
+  has_secret: false, remote_dir: "", local_dir: "", updated: CLOCK, group });
+const G10_SSH = [
+  g10Ssh("ssh-g1", "galera-1 host", "192.168.80.12", "ops", "galera"),
+  g10Ssh("ssh-g2", "galera-2 host", "192.168.80.13", "ops", "galera"),
+  g10Ssh("ssh-g3", "galera-3 host", "192.168.80.14", "ops", "galera"),
+  g10Ssh("ssh-dev", "dev host", "dev.example", "dba", ""),
+];
+// The galera nodes' saved identity (record_topology_identity after a Cluster
+// read): the cluster kind and name, and each node's wsrep UUID, which is how
+// the Cluster place matches a member to its saved connection.
+const g10Seen = "2026-10-14T16:20:00Z";
+const g10Galera = (id, member) => ({ ...G4_PROFILES.find((p) => p.id === id),
+  topology_identity: { cluster_kind: "galera", wsrep_cluster_uuid: g4Healthy.cluster.uuid, cluster_name: g4Healthy.cluster.name,
+    wsrep_node_uuid: member.uuid, member_role: "node", recorded_at: g10Seen, cluster_recorded_at: g10Seen } });
+const g10Ic = (id, name, host, type, role, uuid) => ({ ...groupBase, id, name, host, type, group: "mf-ic",
+  topology_identity: { server_uuid: uuid, cluster_kind: "innodb_cluster", cluster_id: "mf-ic-cluster", cluster_name: "mfcluster",
+    gr_group_name: "cccccccc-cccc-cccc-cccc-cccccccccccc", member_role: role, recorded_at: g10Seen, cluster_recorded_at: g10Seen } });
+const g10Profiles = () => [
+  g10Galera("g4-1", g4m1), g10Galera("g4-2", g4m2), g10Galera("g4-3", g4m3),
+  g10Ic("p-ic-1", "db-1", "10.0.0.11", "development", "secondary", g2Uuid["p-ic-1"]),
+  g10Ic("p-ic-2", "db-2", "10.0.0.12", "production", "primary", g2Uuid["p-ic-2"]),
+  g10Ic("p-ic-3", "db-3", "10.0.0.13", "development", "secondary", g2Uuid["p-ic-3"]),
+  { ...groupBase, id: "p-dev", name: "Dev MySQL", host: "dev.example", type: "development", group: "" },
+  { ...groupBase, id: "p-prod", name: "Prod MySQL", host: "prod.example", type: "production", group: "" },
+];
+const G10_GALERA_LINKS = [
+  { profile_id: "g4-1", ssh_connection_id: "ssh-g1", unit: "mariadb.service", state: "linked" },
+  { profile_id: "g4-2", ssh_connection_id: "ssh-g2", unit: "mariadb.service", state: "linked" },
+  { profile_id: "g4-3", ssh_connection_id: "ssh-g3", unit: "mariadb.service", state: "linked" },
+];
+const G10_DEV_LINK = { profile_id: "p-dev", ssh_connection_id: "ssh-dev", unit: "mysql.service", state: "linked" };
+/** The saved metadata every G10 guide reads; *links* answers /api/remote/access/list. */
+const g10Metadata = (links) => ({
+  "/api/profiles/list": () => ok({ items: g10Profiles(),
+    secret_store: { backend: "vault", label: "myflames encrypted vault", available: true } }),
+  "/api/connect": g4Connect,
+  "/api/ssh/connections/list": () => ok({ connections: structuredClone(G10_SSH), known_hosts_file: "/Users/lab/.myflames/ssh_known_hosts" }),
+  "/api/remote/access/list": () => ok({ links: links(), galera_nodes: [] }),
+  "/api/review/revoke": () => ok({ revoked: true }),
+});
+// The service read times of the remote-service fixtures, moved to the
+// recordings' frozen day.
+const g10Today = (text) => text.replaceAll("2026-12-06T19:59:23+00:00", "2026-10-14T09:12:04+00:00")
+  .replaceAll("2026-12-06T20:01:03+00:00", "2026-10-14T16:25:50+00:00");
+// Remote management Check on Dev MySQL (remote-service-ready-proved.json for
+// the dev host: MySQL, PID from performance_schema, passwordless sudo ready).
+const g10DevCheck = JSON.parse(g10Today(JSON.stringify(await load("remote-service-ready-proved.json")))
+  .replaceAll("operator", "dba").replaceAll("db1.example", "dev.example").replaceAll("db1-host", "dev host")
+  .replaceAll("11111111111111111111111111111111", "ssh-dev").replaceAll("p-db1", "p-dev"));
+// Service on galera-2 (remote-service-ready-proved-mariadb.json for the
+// galera-2 host) with the remote-service-1.1 actions: Restart and Stop ready,
+// Start refused while the service runs.
+const g10Unit = "mariadb.service";
+const g10Sudoers = `ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${g10Unit}, /usr/bin/systemctl start ${g10Unit}, /usr/bin/systemctl stop ${g10Unit}, /usr/bin/systemctl start --no-block ${g10Unit}`;
+const g10MariaService = await load("remote-service-ready-proved-mariadb.json");
+const g10Service = (() => {
+  const base = JSON.parse(g10Today(JSON.stringify(g10MariaService))
+    .replaceAll("operator", "ops").replaceAll("db1.example", "192.168.80.13").replaceAll("db1-host", "galera-2 host")
+    .replaceAll("11111111111111111111111111111111", "ssh-g2").replaceAll("p-db1", "g4-2"));
+  const verb = (v) => ({ status: "ok", detail: `ops can run systemctl ${v} ${g10Unit} through sudo without a password on this host.`, sudoers_line: g10Sudoers });
+  return { ...base, schema: "remote-service-1.1", read_at: "2026-10-14T16:25:50+00:00",
+    sudo: { ...base.sudo, verbs: { restart: verb("restart"), start: verb("start"), stop: verb("stop") } },
+    last_proved: { proved_at: "2026-10-14T16:25:50+00:00", unit: g10Unit, ssh_connection_id: "ssh-g2",
+      host_key_fingerprint: "SHA256:Gq3c7Rk2vN8pX1sYwL5mT0aE4dH9jB6uF2zK7oC3iQ8", hostname: "galera-2", valid: true },
+    actions: [
+      { id: "service_restart", label: "Restart…", scope: "service", danger: true, enabled: true, why_not: null, fix: null, sudoers_line: null,
+        description: "Restart this systemd database service via passwordless sudo." },
+      { id: "service_stop", label: "Stop…", scope: "service", danger: true, enabled: true, why_not: null, fix: null, sudoers_line: null,
+        description: "Stop this systemd database service via passwordless sudo." },
+      { id: "service_start", label: "Start…", scope: "service", danger: true, enabled: false, sudoers_line: null,
+        why_not: "The database service is already running.", fix: "Use Restart or Stop instead.",
+        description: "Start this stopped systemd database service via passwordless sudo." },
+    ] };
+})();
+// The galera nodes' SSH targets and pinned host keys, by saved connection.
+const G10_NODES = {
+  "g4-1": { name: "galera-1", host: "192.168.80.12", key: "SHA256:Lp8wE2rT6yU1iO9aS3dF7gH4jK0lZ5xC2vB8nM6qW1e", pid: 271 },
+  "g4-2": { name: "galera-2", host: "192.168.80.13", key: g10Service.last_proved.host_key_fingerprint, pid: 277 },
+  "g4-3": { name: "galera-3", host: "192.168.80.14", key: "SHA256:Zx4cV7bN1mQ9wE3rT6yU2iO8pA5sD0fG4hJ7kL1zX3c", pid: 283 },
+};
+const g10Command = (verb) => ({ argv: ["sudo", "-n", "--", "systemctl", verb, g10Unit], command: `sudo -n -- systemctl ${verb} ${g10Unit}` });
+/** A reviewed host action plan (remote-action-plan-1.0), as remote-service.mjs builds it. */
+function g10Plan(body) {
+  const rolling = body.action === "galera_rolling_restart";
+  const id = rolling ? "g4-1" : body.profile_id;
+  const node = G10_NODES[id];
+  const verb = body.action === "service_stop" ? "stop" : "restart";
+  const label = rolling ? "Rolling restart Galera cluster" : verb === "stop" ? "Stop service" : "Restart service";
+  const order = ["g4-2", "g4-3", "g4-1"]; // non-active members first, the active member last
+  return {
+    schema: "remote-action-plan-1.0", action: body.action, label, danger: true,
+    profile_id: id, profile_name: node.name, unit: g10Unit,
+    ssh_target: `ops@${node.host}:22`, host_key_fingerprint: node.key, runs_as: "root via sudo -n",
+    commands: (rolling ? order : [id]).map((pid) => ({ profile_id: pid, profile_name: G10_NODES[pid].name, unit: g10Unit, ...g10Command(verb) })),
+    proof: { mode: "live", status: "proved", detail: "The process ID and service start time identify the SQL server on this host.",
+      main_pid: node.pid, started_at: "2026-10-14T09:12:04+00:00", fragment_path: `/usr/lib/systemd/system/${g10Unit}`,
+      timeout_stop_s: 90, timeout_start_s: 90,
+      checks: [
+        { id: "pid", ok: true, detail: `PID ${node.pid} (pid_file); service MainPID ${node.pid}.` },
+        { id: "start_time", ok: true, detail: "Service start is within 10 seconds of SQL time minus Uptime." },
+        { id: "hostname", ok: true, detail: "SSH /etc/hostname matches SQL @@hostname." },
+      ],
+      ...(rolling ? { nodes: order.map((pid) => ({ profile_id: pid, profile_name: G10_NODES[pid].name,
+        proof: { mode: "live", status: "proved", main_pid: G10_NODES[pid].pid } })) } : {}) },
+    sudo: { status: "ok", verb, detail: `ops can run systemctl ${verb} ${g10Unit} through sudo without a password on this host.`,
+      sudoers_line: g10Sudoers, matched_command: `/usr/bin/systemctl ${verb} ${g10Unit}` },
+    cluster_impact: rolling
+      ? { kind: "galera", action: "galera_rolling_restart", topology: "galera", cluster_size: 3, weight_before: 3, weight_after: 2,
+        quorum_before: true, quorum_after: true,
+        nodes: order.map((pid) => ({ profile_id: pid, profile_name: G10_NODES[pid].name, unit: g10Unit,
+          ssh_target: `ops@${G10_NODES[pid].host}:22`, host_key_fingerprint: G10_NODES[pid].key })) }
+      : { kind: "galera", cluster_size: 3, weight_before: 3, weight_after: 2, quorum_before: true, quorum_after: true, primary_failover: false },
+    warnings: [rolling ? "Restarts one node at a time and waits for Primary Synced before the next node."
+      : `Restarting briefly interrupts connections on ${node.name}.`],
+    typed_guard: rolling ? "galera" : node.name,
+    progress_id: "e".repeat(32), review_token: `g10-${body.action}`, expires_in: 300,
+    policy: { action: "confirm", kind: "risky", category: "remote_service_action", connection_type: "production", read_only: false,
+      tone: "danger", title: "Production", text: "Type the name to confirm." },
+  };
+}
+GUIDE_MOCKS.set("connections-overview", () => g10Metadata(() => [...G10_GALERA_LINKS, G10_DEV_LINK]));
+GUIDE_MOCKS.set("remote-management-link", () => {
+  let access = null;
+  return {
+    ...g10Metadata(() => [...G10_GALERA_LINKS, ...(access ? [G10_DEV_LINK] : [])]),
+    "/api/remote/access/get": (body) => ok(body.profile_id === "p-dev"
+      ? { access, suggestions: access ? [] : [{ ssh_connection_id: "ssh-dev", name: "dev host", reason: "same_host" }] }
+      : { access: null, suggestions: [] }),
+    "/api/remote/access/save": (body) => {
+      access = { profile_id: body.profile_id, ssh_connection_id: body.ssh_connection_id, ssh_name: "dev host",
+        unit: body.unit, revision: (access?.revision || 0) + 1, valid: true };
+      return { ...ok({ access }), delay: 400 };
+    },
+    "/api/remote/check": () => ({ ...ok({ ...g10DevCheck, revision: access?.revision || 1 }), delay: 1200 }),
+  };
+});
+GUIDE_MOCKS.set("service-restart-review", () => ({
+  ...g10Metadata(() => [...G10_GALERA_LINKS, G10_DEV_LINK]),
+  "/api/live/readiness": ok({ engine: "mariadb", flavor: "mariadb", product: "MariaDB", version: "11.8.9", read_only: false, super_read_only: false,
+    performance_schema: true, replica: false, group_member: false, galera_member: true, privileges: {}, actions: {}, notes: [], checked_at: CLOCK }),
+  "/api/remote/service": () => ({ ...ok(structuredClone(g10Service)), delay: 500 }),
+  "/api/remote/action/plan": (body) => ({ ...ok(g10Plan(body)), delay: 600 }),
+}));
+// Every node answers through its own saved connection (galera-peers-1.0).
+const g10Peers = () => ({
+  schema: "galera-peers-1.0", available: true, read_at: "2026-10-14T16:25:40Z", kind: "galera", active_profile_id: "g4-1",
+  peers: [
+    g4PeerRow("galera-1", { outcome: "skipped_active", member_key: g4m1.key, member_name: "galera-1",
+      state: "Synced", desync: false, last_committed: 128800, version: "11.8.9",
+      message: "This saved connection is the connection in use; its state is in the report above." }),
+    ...[[g4m2, "galera-2", 128799], [g4m3, "galera-3", 128800]].map(([m, name, seq]) => g4PeerRow(name, {
+      outcome: "read", member_key: m.key, member_name: name, node_uuid: m.uuid, state: "Synced", cluster_status: "Primary",
+      desync: false, last_committed: seq, version: "11.8.9", provider_version: "26.4.21",
+      metrics: g4PeerMetrics({ local_recv_queue: 0, local_send_queue: 0, flow_control_paused: 0, local_cert_failures: 0 }),
+      read_at: "2026-10-14T16:25:39Z", message: "Read through this saved connection." })),
+  ],
+  findings: [], notes: ["Each node's state read through its own saved connection."],
+});
+GUIDE_MOCKS.set("cluster-host-actions", () => ({
+  ...groupMocks(),
+  ...g10Metadata(() => [...G10_GALERA_LINKS, G10_DEV_LINK]),
+  "/api/live/cluster": () => ok({ ...g4Healthy, connection_group: { name: "galera", read: [], suggestions: [], join: [] } }),
+  "/api/live/cluster/peers": () => ok(g10Peers()),
+  "/api/live/cluster/window": () => ok(g4WindowOk),
+  "/api/remote/action/plan": (body) => ({ ...ok(g10Plan(body)), delay: 600 }),
+}));
+
+/** Home's Connections on the Map, the galera topology shown first (by name). */
+async function g10Map(h) {
+  const { page } = h;
+  if (!(await page.$('.main-nav button[data-place="home"].active')))
+    await page.click('.main-nav button[data-place="home"]');
+  await page.waitForSelector('.connections-view-switch button[data-value="map"]', { visible: true });
+  await page.click('.connections-view-switch button[data-value="map"]');
+  await page.waitForSelector('.connections .cmap [data-ckey="topology:galera"]', { visible: true });
+  await page.waitForSelector('.connections .cmap [data-ckey="server:g4-2"]', { visible: true });
+}
+/** Choose a Show scope by its label (the option text starts with "<label> ("),
+ * with the pointer on the Show picker so no hovered card dims the others. */
+async function g10Show(page, label) {
+  await page.evaluate(() => document.querySelector(".connections-filter")?.scrollIntoView({ block: "nearest" }));
+  const box = await (await page.$(".connections-filter select")).boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 6 });
+  const value = await page.$$eval(".connections-filter select option", (os, l) => os.find((o) => o.textContent.startsWith(`${l} (`))?.value, label);
+  assert.ok(value, `Show option ${label}`);
+  await page.select(".connections-filter select", value);
+}
+const g10Remote = 'details[data-section="remote"]';
+const g10Sheet = "dialog.remote-action-sheet[open]";
+/** Scroll the open review sheet to one of its sections. */
+const g10ScrollSheet = (page, selector) => page.evaluate((s) =>
+  document.querySelector(s)?.scrollIntoView({ block: "center", behavior: "smooth" }), `${g10Sheet} ${selector}`);
+/** Cancel the review sheet: nothing was confirmed, so nothing runs and the review token is revoked. */
+async function g10Cancel(page, rec) {
+  await rec.caption("Cancel: nothing runs");
+  await clickText(page, `${g10Sheet} .sheet-buttons button`, "Cancel");
+  await page.waitForFunction((s) => !document.querySelector(s), {}, g10Sheet);
+}
+
+GUIDES.push(
+  ["connections-overview", ["apps/workspace/src/ConnectionsHub.tsx", "apps/workspace/src/ConnectionsMap.tsx", "apps/workspace/src/ConnectionsSections.tsx",
+    "apps/workspace/src/ConnectionsInspector.tsx", "apps/workspace/src/connectionsFilter.ts", "apps/workspace/src/connections-map.css",
+    "apps/workspace/src/connections-sections.css", "apps/workspace/src/connections-inspector.css"], async (h, rec) => {
+    const { page } = h;
+    await g10Map(h);
+    await rec.restart();
+    await rec.caption("Home > Connections: Map");
+    await rec.hold(3200);
+    await rec.caption("select the galera topology");
+    await page.click('.connections .cmap [data-ckey="topology:galera"]');
+    await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]', { visible: true });
+    await rec.hold(3200);
+    await rec.caption("select galera-2's server connection");
+    await page.click('.connections .cmap [data-ckey="server:g4-2"]');
+    await page.waitForSelector('[data-testid="conn-inspector-service-actions"]', { visible: true });
+    await rec.hold(3200);
+    await rec.caption("Esc");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector('[data-testid="conn-inspector-service-actions"]'));
+    await rec.hold(800);
+    await rec.caption("Show: mf-ic");
+    await g10Show(page, "mf-ic");
+    await page.waitForSelector('.connections .cmap [data-ckey="topology:mf-ic"]', { visible: true });
+    await rec.hold(2600);
+    await rec.caption("Show: Not in a topology");
+    await g10Show(page, "Not in a topology");
+    await page.waitForSelector('.connections .cmap [data-ckey="server:p-dev"]', { visible: true });
+    await rec.hold(2600);
+    await rec.caption("List");
+    await page.click('.connections-view-switch button[data-value="list"]');
+    await page.waitForSelector("#connections-table", { visible: true });
+    await rec.hold(2600);
+    await rec.caption("Search connections: galera");
+    await page.click('.connections-filter input[type="search"]');
+    await page.keyboard.type("galera", { delay: 90 });
+    await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]:not([data-row-key=active])").length === 3);
+    await rec.hold(3000);
+    await rec.caption("");
+  }],
+  ["remote-management-link", ["apps/workspace/src/RemoteSettings.tsx", "apps/workspace/src/ConnectionFormSections.tsx", "apps/workspace/src/remoteApi.ts",
+    "apps/workspace/src/ConnectionsInspector.tsx"], async (h, rec) => {
+    const { page } = h;
+    await g1Home(h);
+    await rec.restart();
+    await rec.hold(1200);
+    await rec.caption("select Dev MySQL");
+    await page.click('#connections-table tbody tr[data-row-key="p-dev"]');
+    await page.waitForSelector('.conn-inspector-actions button[data-action="edit-database"]', { visible: true });
+    await rec.hold(1400);
+    await rec.caption("Edit…");
+    await page.click('.conn-inspector-actions button[data-action="edit-database"]');
+    await page.waitForSelector(g10Remote, { visible: true });
+    await rec.caption("Remote management");
+    await page.evaluate((s) => document.querySelector(s)?.scrollIntoView({ block: "center" }), g10Remote);
+    if (!(await page.$eval(g10Remote, (e) => e.open))) await page.click(`${g10Remote} summary`);
+    await page.waitForSelector(`${g10Remote} [data-remote-suggestion="same_host"]`, { visible: true });
+    assert.equal(await page.$eval(`${g10Remote} select[aria-label="SSH connection"]`, (e) => e.value), "ssh-dev", "the same-host SSH connection is suggested");
+    await page.evaluate((s) => document.querySelector(s)?.scrollIntoView({ block: "center" }), g10Remote);
+    await rec.caption("Suggested: dev host (same host)");
+    await rec.hold(3200);
+    await rec.caption("Save link");
+    await clickText(page, `${g10Remote} button`, "Save link");
+    await page.waitForFunction((s) => document.querySelector(`${s} .remote-feedback`)?.textContent.includes("Remote management link saved."), {}, g10Remote);
+    await rec.hold(1800);
+    await rec.caption("Check");
+    await clickText(page, `${g10Remote} button`, "Check");
+    await page.waitForSelector(`${g10Remote} .remote-check-result[data-check-state="ready"]`, { visible: true, timeout: 10000 });
+    await page.evaluate((s) => document.querySelector(`${s} .remote-check-result`)?.scrollIntoView({ block: "center" }), g10Remote);
+    await rec.caption("Same server: Proved · Sudo ready");
+    await rec.hold(4200);
+    await rec.caption("");
+  }],
+  ["service-restart-review", ["apps/workspace/src/ServiceView.tsx", "apps/workspace/src/RemoteActionSheet.tsx", "apps/workspace/src/service.css",
+    "apps/workspace/src/remoteApi.ts"], async (h, rec) => {
+    const { page } = h;
+    const view = '.server-view[data-view="service"]';
+    await h.server();
+    await chooseConnection(page, "g4-2");
+    await rec.restart();
+    await rec.hold(800);
+    await rec.caption("Setup > Service");
+    await h.view("service");
+    await page.waitForSelector(`${view} .service-actions-section .review-actions`, { visible: true, timeout: 15000 });
+    await rec.hold(3600);
+    await rec.caption("Restart…");
+    await clickText(page, `${view} .service-actions-section .review-actions button`, "Restart…");
+    await page.waitForSelector(g10Sheet, { visible: true, timeout: 10000 });
+    await page.waitForFunction((s) => /sudo -n -- systemctl restart mariadb\.service/.test(document.querySelector(s)?.textContent || ""), {}, g10Sheet);
+    await rec.caption("Exact host command, SSH target and host key");
+    await rec.hold(3600);
+    await g10ScrollSheet(page, ".remote-proof-section");
+    await rec.caption("Same-server proof: Proved (live)");
+    await rec.hold(3200);
+    await g10ScrollSheet(page, '.remote-impact-section[aria-label="Cluster impact"]');
+    await rec.caption("Cluster impact: quorum kept");
+    await rec.hold(3200);
+    await g10ScrollSheet(page, ".action-typed");
+    await rec.caption("type galera-2 to confirm");
+    await page.type(`${g10Sheet} .action-typed input`, "galera-2", { delay: 90 });
+    await page.waitForFunction((s) => document.querySelector(`${s} .sheet-buttons button.danger-solid`)?.disabled === false, {}, g10Sheet);
+    await rec.hold(1600);
+    await g10Cancel(page, rec);
+    await rec.hold(1800);
+    await rec.caption("");
+  }],
+  ["cluster-host-actions", ["apps/workspace/src/ClusterPlace.tsx", "apps/workspace/src/RemoteActionSheet.tsx", "apps/workspace/src/cluster.css",
+    "apps/workspace/src/clusterApi.ts", "apps/workspace/src/remoteApi.ts"], async (h, rec) => {
+    const { page } = h;
+    const view = await g4OpenGaleraCluster(h, rec);
+    const memberHost = ".view-inspector .inspector-block .review-actions > button";
+    const overviewHost = `${view} .cluster-host-overview-actions .review-actions > button`;
+    await rec.caption("select galera-3");
+    await h.select(`${view} .cluster-card[data-row-key="${g4m3.key}"]`);
+    await page.waitForFunction((s) => [...document.querySelectorAll(s)]
+      .some((b) => b.textContent.trim() === "Restart service…" && b.getAttribute("aria-disabled") !== "true"), {}, memberHost);
+    await page.evaluate((s) => [...document.querySelectorAll(s)].find((b) => b.getClientRects().length)
+      ?.closest(".inspector-block")?.scrollIntoView({ block: "center" }), memberHost);
+    await rec.caption("Host service");
+    await rec.hold(2800);
+    await rec.caption("Restart service…");
+    await clickText(page, memberHost, "Restart service…");
+    await page.waitForSelector(g10Sheet, { visible: true, timeout: 10000 });
+    await page.waitForFunction((s) => /galera-3/.test(document.querySelector(s)?.textContent || ""), {}, g10Sheet);
+    await rec.caption("the host command and same-server proof");
+    await rec.hold(3200);
+    await g10ScrollSheet(page, '.remote-impact-section[aria-label="Cluster impact"]');
+    await rec.caption("Cluster impact: quorum kept");
+    await rec.hold(2800);
+    await g10Cancel(page, rec);
+    await rec.hold(1000);
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector.is-detail .detail-back")]
+      .find((b) => b.getClientRects().length > 0)?.click());
+    await page.waitForFunction(() => ![...document.querySelectorAll(".view-inspector.is-detail")]
+      .some((e) => e.getClientRects().length > 0));
+    await page.evaluate((s) => document.querySelector(`${s} .cluster-host-overview-actions`)?.scrollIntoView({ block: "center" }), view);
+    await rec.caption("Host service · the whole cluster");
+    await rec.hold(2400);
+    await rec.caption("Rolling restart…");
+    await clickText(page, overviewHost, "Rolling restart…");
+    await page.waitForSelector(g10Sheet, { visible: true, timeout: 10000 });
+    await page.waitForSelector(`${g10Sheet} .remote-nodes-disclosure`, { visible: true });
+    await rec.caption("one node at a time, galera-1 (in use) last");
+    await rec.hold(3600);
+    await g10ScrollSheet(page, ".action-typed");
+    await rec.caption("type galera to confirm");
+    await page.type(`${g10Sheet} .action-typed input`, "galera", { delay: 90 });
+    await page.waitForFunction((s) => document.querySelector(`${s} .sheet-buttons button.danger-solid`)?.disabled === false, {}, g10Sheet);
+    await rec.hold(1600);
+    await g10Cancel(page, rec);
+    await rec.hold(1600);
+    await rec.caption("");
+  }],
+);
+// ==== slot G10 end ====
 
 // ---- driver -------------------------------------------------------------------
 // The manifest (howto-manifest.json in the output folder) records which

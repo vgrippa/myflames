@@ -223,6 +223,9 @@
           },
           "redacted": {
             "type": "boolean"
+          },
+          "sensitive": {
+            "type": "boolean"
           }
         },
         "required": [

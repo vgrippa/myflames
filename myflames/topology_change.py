@@ -278,6 +278,10 @@ class _IdentityConnection(object):
         return self.conn.run(head + separator + self.guard + ' ' + body, **kwargs)
 
 
+class _SensitiveVariableError(ValueError):
+    """Raised when a member reveals sensitivity during rolling-change planning."""
+
+
 def _facts(conn, profile, name=None, value=None, mode=None):
     """One member snapshot, with role and variable reads on one proven node.
 
@@ -351,6 +355,8 @@ def _facts(conn, profile, name=None, value=None, mode=None):
             plan = variables.plan_change(evidence, name, value, 'global')
             plan['config_line'] = alternative.get('config_line') or plan.get('config_line')
         variable = plan.get('variable', {})
+        if variable.get('sensitive'):
+            raise _SensitiveVariableError('Sensitive variables cannot be included in a rolling change.')
         if not reviewed_writes.same_reviewed_value(variable.get('server_identity'), identity):
             raise reviewed_writes.Refusal('The member identity changed during the variable read.', 'identity_mismatch')
         values = [variable.get('global_value')]
@@ -536,6 +542,8 @@ def plan(store, group_name, active_member_profile_id, name, value, mode, member_
                                             (('global', 'persisted') if change['mode'] == 'persist' else
                                              ('persisted',) if change['mode'] == 'persist_only' else ('global',))},
                                      reason='The requested value is already set.' if unchanged else None)
+        except _SensitiveVariableError:
+            raise
         except reviewed_writes.Refusal as exc:
             entry['reason'] = str(exc)
             if exc.outcome == 'proxy':
@@ -702,7 +710,8 @@ class _SendingConnection(object):
             # This read failed before the write transport was invoked. Do not
             # let variables.apply_change treat its error as the SET's reply.
             raise reviewed_writes.Refusal(_message('refused', 'recheck_failed'), 'recheck_failed') from exc
-        guard = _session_guard(self.engine, self.identity)[0]
+        guard_list = _session_guard(self.engine, self.identity)
+        guard = dbops.with_charset_guard(guard_list)[0] if not sql.isascii() else guard_list[0]
         if sql.count(guard) != 1:
             raise reviewed_writes.Refusal('The reviewed identity packet changed.', 'identity_mismatch')
         self.states[self.index] = 'sent'
@@ -804,6 +813,8 @@ def apply(store, audit, plan_id, expect, confirmed, typed_name, progress_id, con
         try:
             _guard(store, reviewed)
             registry.tokens.check(plan_id, OPERATION, reviewed['expect'], details)
+        except _SensitiveVariableError:
+            raise
         except reviewed_writes.Refusal as exc:
             return refuse_all('refused', exc.outcome)
         except (ValueError, TypeError):

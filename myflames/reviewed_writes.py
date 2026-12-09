@@ -318,7 +318,7 @@ def session_guard(plan):
 
     ProxySQL Admin and Readyset do not expose these server identity variables.
     """
-    from .dbops import target_session_guard
+    from .dbops import session_guard_for_statements, target_session_guard
     expect = plan.get("expect") or {}
     identity = expect.get("server_identity") or expect.get("server")
     if plan.get("via") == "mysqlsh":
@@ -330,7 +330,8 @@ def session_guard(plan):
     if expect.get("kind") in ("galera", "pxc"):
         identity = dict(identity or {})
         identity.setdefault("wsrep_gcomm_uuid", None)
-    return target_session_guard(expect["engine"], identity)
+    return session_guard_for_statements(
+        target_session_guard(expect["engine"], identity), plan.get("statements") or ())
 
 
 def check_reviewed(plan, single_line=False):
@@ -423,8 +424,16 @@ def execute(conn, reviewed, plan_fresh, schema_version, audit=None, typed=None, 
     packet_lines = None
     script = "\n".join(out["session_guard"] + statements)
     if out["session_guard"] and fresh.get("via") != "mysqlsh":
+        # PXC 5.7 (Galera 3) rejects tableless SELECTs while wsrep_ready is OFF
+        # (non-Primary or joining) with ERROR 1047, so anchor the guard
+        # acknowledgement to information_schema.
+        ver = tuple(int(p) for p in re.findall(r"\d+", str(expect.get("server_version") or ""))[:2])
+        detached_wsrep = (expect.get("engine") == "mysql" and expect.get("kind") in ("galera", "pxc")
+                          and (expect.get("component") == "non-Primary" or expect.get("wsrep_ready") is False)
+                          and bool(ver) and ver < (8, 0))
         try:
-            script, packet_lines = target_guarded_script(out["session_guard"], statements)
+            script, packet_lines = target_guarded_script(out["session_guard"], statements,
+                                                         detached_wsrep=detached_wsrep)
         except ValueError as exc:
             return refused(out, str(exc), "review", audit, expect, progress)
     guard = fresh.get("typed_guard")

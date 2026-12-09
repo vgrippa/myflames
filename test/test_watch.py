@@ -62,9 +62,10 @@ class TestWatchReport(unittest.TestCase):
     def test_mysql_watch_report_picks_longest_client_statement_and_lock_wait(self):
         pl_rows = [
             # System thread and own connection must be ignored for longest_statement.
+            # Connection 11 is myflames' own by its id (own_sessions), not its text.
             [10, "system user", "", None, "Connect", 9999, "Waiting for source", None, None],
             [11, "app", "10.0.0.1:4000", "shop", "Query", 500, "executing",
-             "/*myflames:top*/ SELECT 1", 25],
+             "SELECT SLEEP(500)", 17],
             [12, "app", "10.0.0.2:4001", "shop", "Sleep", 300, "", None, None],
             [41, "alice", "10.0.0.3:4002", "orders", "Query", 14, "Sending data",
              "SELECT * FROM orders", 20],
@@ -80,7 +81,16 @@ class TestWatchReport(unittest.TestCase):
         ]
         conn = _watch_conn(engine="mysql", version="8.4.11", ps_on="1",
                            threads_running="12", pl_rows=pl_rows, trx_rows=trx_rows)
+        from myflames import own_sessions
+        conn.host = 'db.example'
+
+        class Owner(object):
+            def own_connection(self):
+                return own_sessions.endpoint(conn), 11
+        owner = Owner()
+        own_sessions.track(owner)
         report = watch.watch_report(conn)
+        del owner
         self.assertEqual(report["schema_version"], "watch-1.0")
         self.assertEqual(report["engine"], "mysql")
         self.assertEqual(report["threads_running"], 12)

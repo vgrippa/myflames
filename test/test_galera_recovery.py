@@ -13,7 +13,7 @@ import shlex
 import unittest
 from pathlib import Path
 
-from myflames import galera_recovery as recovery
+from myflames import galera_host, galera_recovery as recovery, remote_service
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "galera_recovery"
@@ -107,7 +107,7 @@ def command_strings(commands):
 def bootstrap_commands(commands):
     return [item for item in commands if item["command"] and (
         "--wsrep-new-cluster" in item["command"] or item["command"] == "galera_new_cluster"
-        or item["command"].startswith("systemctl start -- mysql@bootstrap.service")
+        or item["command"].startswith("systemctl start mysql@bootstrap.service")
         or "pc.bootstrap=YES" in item["command"])]
 
 
@@ -1055,12 +1055,12 @@ class CommandTests(unittest.TestCase):
         inst = installation("mysql", unit="mysql@tenant.service")
         target = self.selected([node("pxc-1", safe_to_bootstrap=True)], inst)
         commands = self.commands(target, "mysql", "pxc")
-        self.assertEqual(command_strings(bootstrap_commands(commands)), ["systemctl start -- mysql@bootstrap.service"])
+        self.assertEqual(command_strings(bootstrap_commands(commands)), ["systemctl start mysql@bootstrap.service"])
         transition = next(item for item in commands if item.get("requires") == "cluster_can_stop_bootstrap_node")
         # The former single "stop && start" row is two rows; the start waits for the stop.
-        self.assertEqual(transition["command"], "systemctl stop -- mysql@bootstrap.service")
+        self.assertEqual(transition["command"], "systemctl stop mysql@bootstrap.service")
         follow = next(item for item in commands if item.get("after") == transition["id"])
-        self.assertEqual(follow["command"], "systemctl start -- mysql@tenant.service")
+        self.assertEqual(follow["command"], "systemctl start mysql@tenant.service")
         self.assertEqual(follow["requires"], "cluster_can_stop_bootstrap_node")
         self.assertIs(follow["writes"], True)
         self.assertFalse(any("&&" in cmd for cmd in command_strings(commands)))
@@ -1070,7 +1070,7 @@ class CommandTests(unittest.TestCase):
         self.assertIn("disabled", transition["needs"])
         self.assertIn("systemctl disable -- mysql@bootstrap.service", transition["needs"])
         self.assertIs(transition["privileged"], True)
-        self.assertNotIn("systemctl start -- mysql.service", command_strings(commands))
+        self.assertNotIn("systemctl start mysql.service", command_strings(commands))
 
     def test_pxc_bootstrap_waits_for_verified_disabled_bootstrap_unit(self):
         for enabled in (None, True, "false", 0):
@@ -1237,7 +1237,9 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(report["decision"], "restart_all")
             for row in report["nodes"]:
                 commands = self.commands(row, engine, product)
-                self.assertIn("systemctl start -- " + unit, command_strings(commands))
+                self.assertIn("systemctl start --no-block " + unit, command_strings(commands))
+                start = next(item for item in commands if item["id"] == "start")
+                self.assertIn("--no-block", start["purpose"])
                 self.assertEqual(bootstrap_commands(commands), [])
                 self.assertNotIn("interactive editor", needs_text(commands))
 
@@ -1298,7 +1300,8 @@ class CommandTests(unittest.TestCase):
 
     def test_units_and_accounts_reject_injection_invalid_names_and_templates(self):
         for unit in ("mariadb.service;id", "$(id).service", "mariadb@.service", "*.service", "mariadb.service\n",
-                     "mariadb.service other.service", "a/b.service", "a@b@c.service", "mariadb", "雪.service", "a" * 256 + ".service"):
+                     "mariadb.service other.service", "a/b.service", "a@b@c.service", "mariadb", "雪.service",
+                     "-mariadb.service", "--now.service", "=mariadb.service", ".service", "a" * 256 + ".service"):
             for field in ("unit", "bootstrap_unit"):
                 inst = installation()
                 (inst["config"] if field == "bootstrap_unit" else inst)[field] = unit
@@ -1315,7 +1318,7 @@ class CommandTests(unittest.TestCase):
         for item in nodes:
             item["install"]["unit"] = r"mariadb@tenant\x2d1.service"
         commands = self.commands(recovery.rank(nodes)["nodes"][0])
-        self.assertIn("systemctl start -- 'mariadb@tenant\\x2d1.service'", command_strings(commands))
+        self.assertIn("systemctl start --no-block 'mariadb@tenant\\x2d1.service'", command_strings(commands))
 
     def test_node_name_is_metadata_never_shell_text(self):
         name = "db-1; $(id)"
@@ -1402,8 +1405,8 @@ class CommandRowTests(unittest.TestCase):
         commands = self.scenarios()["pxc"]
         stop = self.row(commands, "stop_bootstrap_unit")
         start = self.row(commands, "start_normal_unit")
-        self.assertEqual(stop["argv"], ["systemctl", "stop", "--", "mysql@bootstrap.service"])
-        self.assertEqual(start["argv"], ["systemctl", "start", "--", "mysql@tenant.service"])
+        self.assertEqual(stop["argv"], ["systemctl", "stop", "mysql@bootstrap.service"])
+        self.assertEqual(start["argv"], ["systemctl", "start", "mysql@tenant.service"])
         self.assertEqual(start["after"], "stop_bootstrap_unit")
         self.assertNotIn("after", stop)
         self.assertLess(commands.index(stop), commands.index(start))
@@ -1411,7 +1414,7 @@ class CommandRowTests(unittest.TestCase):
             self.assertEqual(item["requires"], "cluster_can_stop_bootstrap_node")
             self.assertTrue(item["runnable"], item["runnable_reason"])
         self.assertIn("quorum", stop["needs"])
-        self.assertEqual(self.row(commands, "bootstrap")["argv"], ["systemctl", "start", "--", "mysql@bootstrap.service"])
+        self.assertEqual(self.row(commands, "bootstrap")["argv"], ["systemctl", "start", "mysql@bootstrap.service"])
         self.assertTrue(self.row(commands, "bootstrap")["runnable"])
 
     def test_runnable_rows(self):
@@ -1422,15 +1425,63 @@ class CommandRowTests(unittest.TestCase):
         self.assertEqual(self.row(found["helper"], "bootstrap")["argv"], ["galera_new_cluster"])
         self.assertTrue(self.row(found["helper"], "bootstrap")["runnable"])
         start = self.row(found["restart"], "start")
-        self.assertEqual(start["argv"], ["systemctl", "start", "--", "mariadb.service"])
+        self.assertEqual(start["argv"], ["systemctl", "start", "--no-block", "mariadb.service"])
         self.assertTrue(start["runnable"])
+        self.assertIsNone(recovery.argv_problem(["sudo", "-n", "--"] + start["argv"]))
 
     def test_escaped_unit_is_quoted_for_display_and_never_runnable(self):
         start = self.row(self.scenarios()["escaped"], "start")
         self.assertEqual(start["argv"][-1], r"mariadb@tenant\x2d1.service")
-        self.assertEqual(start["command"], "systemctl start -- 'mariadb@tenant\\x2d1.service'")
+        self.assertEqual(start["command"], "systemctl start --no-block 'mariadb@tenant\\x2d1.service'")
         self.assertFalse(start["runnable"])
         self.assertIn("quoting", start["runnable_reason"])
+
+    def test_sudo_systemctl_commands_match_remote_service_sudoers_line(self):
+        # Contract fix (b) + K9 addendum: omit "--" after the systemctl verb
+        # and options so sudo -n -- systemctl start --no-block <unit> (for
+        # restart_all) and sudo -n -- systemctl <verb> <unit> (for all other
+        # commands) match the verbatim sudoers rules suggested by
+        # remote_service and accepted by galera_host's write allowlist.
+        for engine, product, unit in (("mariadb", "galera", "mariadb.service"),
+                                      ("mysql", "pxc", "mysql@tenant.service")):
+            nodes = outage_with_views()
+            for item in nodes:
+                item["install"] = installation(engine, unit=unit)
+            row = recovery.rank(nodes)["nodes"][0]
+            rows = recovery.commands(row, engine, product, nodes[0]["install"], sudo=True)
+            start = self.row(rows, "start")
+            self.assertEqual(start["argv"], ["sudo", "-n", "--", "systemctl", "start", "--no-block", unit])
+            self.assertEqual(start["command"], "sudo -n -- systemctl start --no-block " + unit)
+            self.assertIn("systemctl start --no-block " + unit, start["purpose"])
+            self.assertEqual(galera_host._command(start["argv"], remote_action=True), start["command"])
+            check_argv = remote_service.sudo_check_argv(unit, action="restart_all")
+            self.assertEqual(check_argv, ["sudo", "-n", "-l", "-l", "--", "systemctl", "start", "--no-block", unit])
+            self.assertEqual(galera_host._command(check_argv, read_only=True), " ".join(check_argv))
+            for ctl in ("/usr/bin/systemctl", "/bin/systemctl"):
+                sudoers = remote_service._sudoers_line("ops", unit, systemctl_path=ctl)
+                allowed_cmds = [part.strip() for part in sudoers.split("NOPASSWD:", 1)[1].split(",")]
+                self.assertIn("%s %s" % (ctl, " ".join(start["argv"][4:])), allowed_cmds)
+
+        pxc_install = installation("mysql", unit="mysql@tenant.service")
+        target = self.selected([node("pxc-1", safe_to_bootstrap=True)], pxc_install)
+        pxc_rows = recovery.commands(target, "mysql", "pxc", pxc_install, sudo=True)
+        expected_rows = (
+            ("bootstrap", "start", "mysql@bootstrap.service"),
+            ("stop_bootstrap_unit", "stop", "mysql@bootstrap.service"),
+            ("start_normal_unit", "start", "mysql@tenant.service"),
+        )
+        for row_id, verb, unit in expected_rows:
+            item = self.row(pxc_rows, row_id)
+            with self.subTest(row_id=row_id):
+                self.assertEqual(item["argv"], ["sudo", "-n", "--", "systemctl", verb, unit])
+                self.assertEqual(item["command"], "sudo -n -- systemctl %s %s" % (verb, unit))
+                self.assertEqual(galera_host._command(item["argv"], remote_action=True), item["command"])
+                sudoers = remote_service._sudoers_line("ops", unit)
+                allowed_cmds = [part.strip() for part in sudoers.split("NOPASSWD:", 1)[1].split(",")]
+                self.assertIn("/usr/bin/systemctl %s %s" % (verb, unit), allowed_cmds)
+                if unit == galera_host.BOOTSTRAP_UNIT:
+                    self.assertNotIn("/usr/bin/systemctl restart " + unit, allowed_cmds)
+                    self.assertNotIn("/usr/bin/systemctl start --no-block " + unit, allowed_cmds)
 
     def test_foreground_daemon_starts_are_never_runnable(self):
         found = self.scenarios()
