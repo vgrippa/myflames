@@ -1758,6 +1758,55 @@ def _set_value_writes(value, idents):
 UTF8_CLIENT_CHARSETS = frozenset(("utf8mb4", "utf8mb3", "utf8"))
 CLIENT_CHARSET_REASON = ("Changes the client character set. myflames sends UTF-8, and another character set "
                          "changes how the server reads the statements that follow.")
+CHARSET_CLIENT_CLAUSE = ("NOT (LOWER(@@SESSION.character_set_client) IN (%s))"
+                         % ", ".join("'%s'" % name for name in sorted(UTF8_CLIENT_CHARSETS)))
+CHARSET_GUARD_REFUSAL = "The server's client character set is not UTF-8; non-ASCII SQL was not executed."
+
+
+def charset_session_guard():
+    """One ASCII SQL statement that raises ERROR 1242 when the executing
+    session's ``character_set_client`` is outside :data:`UTF8_CLIENT_CHARSETS`.
+
+    Send it in the same ``COM_QUERY`` packet as the non-ASCII SQL (framed with
+    ``DELIMITER``): MySQL (``sql/sql_parse.cc:2167-2243``) and MariaDB
+    (``sql/sql_parse.cc:1900-1906``) stop the packet at the first error before
+    lexing later statements.
+    """
+    return ["SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE %s);"
+            % CHARSET_CLIENT_CLAUSE]
+
+
+def with_charset_guard(guard):
+    """Append :data:`CHARSET_CLIENT_CLAUSE` to a single-line target guard."""
+    if len(guard) != 1 or not isinstance(guard[0], str) or not guard[0].endswith(");"):
+        raise ValueError("Invalid target guard")
+    if "@@SESSION.character_set_client" in guard[0]:
+        return list(guard)
+    return [guard[0][:-2] + " OR %s);" % CHARSET_CLIENT_CLAUSE]
+
+
+def session_guard_for_statements(guard, statements):
+    """Return *guard* with :data:`CHARSET_CLIENT_CLAUSE` when any statement
+    carries non-ASCII text, matching what :func:`target_guarded_script` sends."""
+    if not guard:
+        return list(guard or ())
+    if any(isinstance(s, str) and s and not s.isascii() for s in (statements or ())):
+        return with_charset_guard(guard)
+    return list(guard)
+
+
+def choose_packet_delimiter(texts):
+    """Pick a client DELIMITER (at most 15 bytes) absent from all *texts*."""
+    items = [t for t in texts if t]
+    chosen = next((value for value in _TARGET_DELIMITERS if all(value not in text for text in items)), None)
+    if chosen is not None:
+        return chosen
+    import secrets
+    # Both clients store at most 15 delimiter bytes: mysql-8.4.7
+    # client/mysql.cc:226,4415 and mariadb-11.4.9:281,4597.
+    while chosen is None or any(chosen in text for text in items):
+        chosen = "__mf_" + secrets.token_hex(4) + "__"
+    return chosen
 
 
 def _utf8_client_charset(value, idents, collate=False):
@@ -2349,6 +2398,10 @@ _TARGET_ERROR = re.compile(r"^(?:(?:mysql client|mysqlsh) exited \d+:\s*)?ERROR\
                            r"(?:\s+\([^\r\n)]*\))?\s+at line (\d+):", re.M)
 TARGET_IDENTITY_MISMATCH = ("The server answering this connection is not the one you reviewed. Nothing was sent. "
                             "Refresh and review again.")
+TARGET_IDENTITY_OR_CHARSET_MISMATCH = (
+    "The server answering this connection is not the one you reviewed, or its client character set is not UTF-8. "
+    "Nothing was sent. Refresh and review again."
+)
 # Both clients keep their delimiter in a 16-byte buffer. None of these
 # candidates contains whitespace, quoting or a client backslash command.
 _TARGET_DELIMITERS = ("$$", "//", "__mf_end_1__", "__mf_end_2__")
@@ -2589,22 +2642,23 @@ class TargetEvidenceConnection(object):
                 raise ValueError("uncertain review evidence SQL boundaries")
             leading = re.match(r"\s*(/\*myflames:[^\r\n]*?\*/)", units[0]["text"])
             tag = (leading.group(1) if leading else "/*myflames:target-evidence*/") + " "
+            needs_charset_guard = any(b and not b.isascii() for b in bodies)
+
             def build_packet(detached):
                 from_clause = _DETACHED_WSREP_FROM if detached else ""
                 packet_body = tag + "SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s);\n" % ", ".join("'%s'" % key for key in _EVIDENCE_VARIABLES)
                 packet_body += tag + "SHOW GLOBAL STATUS WHERE Variable_name IN (%s);\n" % ", ".join("'%s'" % key for key in _EVIDENCE_STATUS)
+                if needs_charset_guard:
+                    # A SET statement: allowed on a detached Galera node
+                    # (mariadb-server sql/sql_parse.cc:3721-3737) and adds no
+                    # result set before the marker.
+                    packet_body += tag + charset_session_guard()[0] + "\n"
                 packet_body += tag + "SELECT '%s'%s;\n" % (marker, from_clause)
                 packet_body += "\n;\n".join(bodies) + "\n"
-                delim = next((value for value in _TARGET_DELIMITERS if value not in packet_body), None)
-                if delim is None:
-                    # Account names and other server data may contain every fixed
-                    # candidate. Keep framing independent of that data, checking
-                    # random candidates against the complete packet as well.
-                    # Both clients store at most 15 delimiter bytes: mysql-8.4.7
-                    # client/mysql.cc:226,4415 and mariadb-11.4.9:281,4597.
-                    import secrets
-                    while delim is None or delim in packet_body:
-                        delim = "__mf_" + secrets.token_hex(4) + "__"
+                # Account names and other server data may contain every fixed
+                # candidate; choose_packet_delimiter checks random ones against
+                # the complete packet as well.
+                delim = choose_packet_delimiter((packet_body,))
                 return "DELIMITER %s\n%s%s\n" % (delim, packet_body, delim)
 
             flags = list(extra_flags or [])
@@ -2882,10 +2936,11 @@ class TargetPacketLines(tuple):
     intact. A tuple of statements explicitly groups trusted, session-dependent
     units into one packet; a plain string must always be exactly one unit.
     """
-    def __new__(cls, lines, markers, indices, sizes, sync_before=()):
+    def __new__(cls, lines, markers, indices, sizes, sync_before=(), charset_guarded=()):
         out = tuple.__new__(cls, lines)
         out.markers, out.indices, out.sizes = tuple(markers), tuple(indices), tuple(sizes)
         out.sync_before = tuple(sync_before)
+        out.charset_guarded = tuple(charset_guarded)
         return out
 
 
@@ -3005,7 +3060,8 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
     if delimiter is None:
         raise ValueError("No safe SQL packet delimiter is available for these statements. Nothing was sent. "
                          "Review statements without all of the reserved delimiters.")
-    parts, starts, markers, indices, sizes, line, index = ["DELIMITER " + delimiter + "\n"], [], [], [], [], 2, 0
+    parts, starts, markers, indices, sizes, charset_flags, line, index = (
+        ["DELIMITER " + delimiter + "\n"], [], [], [], [], [], 2, 0)
     nonce = uuid.uuid4().hex
     for k, group in enumerate(wire_groups):
         group_guard = guard[0]
@@ -3033,14 +3089,18 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
             markers.append("myflames_guard_ok_%s_%d" % (nonce, len(markers)))
             indices.append(index)
             sizes.append(0)
+            charset_flags.append(CHARSET_CLIENT_CLAUSE in group_guard)
             helper = (group_guard + " SELECT '" + markers[-1] + "'" + marker_from + "; " + CLIENT_STATUS_SYNC +
                       "\n" + delimiter + "\n")
             parts.append(helper)
             line += helper.count("\n")
+        if any(s and not s.isascii() for s in group):
+            group_guard = with_charset_guard([group_guard])[0]
         starts.append(line)
         markers.append("myflames_guard_ok_%s_%d" % (nonce, len(markers)))
         indices.append(index)
         sizes.append(len(group))
+        charset_flags.append(CHARSET_CLIENT_CLAUSE in group_guard)
         index += len(group)
         # A newline before separators also closes trailing line comments.
         statement = "\n;\n".join(group) if len(group) > 1 else group[0]
@@ -3049,7 +3109,7 @@ def target_guarded_script(guard, statements, backslash_escapes=None, delimiter="
         packet = group_guard + " SELECT '" + markers[-1] + "'" + marker_from + "; " + statement + "\n" + delimiter + "\n"
         parts.append(packet)
         line += packet.count("\n")
-    return "".join(parts), TargetPacketLines(starts, markers, indices, sizes, sync_before)
+    return "".join(parts), TargetPacketLines(starts, markers, indices, sizes, sync_before, charset_flags)
 
 
 def target_guard_failed(exc, packet_lines=None):
@@ -3080,6 +3140,16 @@ def target_guard_failed(exc, packet_lines=None):
             return {"outcome": "identity_unavailable", "statement_index": index,
                     "message": "The identity check could not run: %s. %s Refresh and review again." %
                     (reason, "Nothing was sent." if not index else "Earlier statements ran; this statement and the remaining statements were not sent.")}
+        charset_guarded_flags = getattr(packet_lines, "charset_guarded", ())
+        is_charset_guarded = packet < len(charset_guarded_flags) and bool(charset_guarded_flags[packet])
+        if is_charset_guarded:
+            message = TARGET_IDENTITY_OR_CHARSET_MISMATCH if index == 0 else (
+                "The server answering this connection is not the one you reviewed, or its client character set "
+                "is not UTF-8. %s ran; this statement and the remaining statements were not sent. "
+                "Refresh and review again."
+                % ("The first statement" if index == 1 else "The first %d statements" % index))
+            return {"outcome": "identity_mismatch", "message": message,
+                    "statement_index": index, "charset_guarded": True}
         message = TARGET_IDENTITY_MISMATCH if index == 0 else (
             "The server answering this connection is not the one you reviewed. %s ran; "
             "this statement and the remaining statements were not sent. Refresh and review again."

@@ -342,6 +342,40 @@ class TargetGaleraIdentityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'server UID is missing or invalid'):
                     dbops.target_session_guard('mariadb', dict(base, server_uid=bad_uid))
 
+    def test_evidence_packet_keeps_charset_guard_in_detached_retry(self):
+        # The merged evidence packet: non-ASCII statements carry the client
+        # character set guard in the first packet and in the detached Galera
+        # retry; ASCII statements carry it in neither.
+        from myflames.connector import ConnectorError, PartialReadError
+
+        ERR_1047 = "mysql client exited 1: ERROR 1047 (08S01) at line 2: WSREP has not yet prepared node for application use"
+        guard = dbops.charset_session_guard()[0]
+        for sql, guarded in (("SHOW GLOBAL STATUS LIKE 'wsrep_\u00e9'", True),
+                             ("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'", False)):
+            with self.subTest(guarded=guarded):
+                calls = []
+
+                class Always1047(object):
+                    password = None
+                    def run(self, packet, extra_flags=None, **kwargs):
+                        calls.append(packet)
+                        raise PartialReadError(ERR_1047, '')
+
+                ev = dbops.TargetEvidenceConnection(Always1047())
+                with self.assertRaises(ConnectorError):
+                    ev.run(sql)
+                self.assertEqual(len(calls), 2)
+                first, retry = calls
+                self.assertNotIn(dbops._DETACHED_WSREP_FROM, first)
+                self.assertIn(dbops._DETACHED_WSREP_FROM, retry)
+                for packet in (first, retry):
+                    self.assertEqual(guard in packet, guarded)
+                    if guarded:
+                        self.assertLess(packet.index(guard), packet.index("SELECT 'myflames_evidence_"))
+                    delimiter = packet.split("\n", 1)[0].split(" ", 1)[1]
+                    self.assertTrue(packet.endswith(delimiter + "\n"))
+                    self.assertEqual(packet.count(delimiter), 2)
+
     def test_detached_wsrep_1047_retry_rules_and_server_version(self):
         from myflames.connection_groups import ProfileReadError
         from myflames.connector import ConnectorError, PartialReadError

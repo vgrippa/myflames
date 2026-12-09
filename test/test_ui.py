@@ -184,6 +184,22 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
             server.server_close()
         self.assertEqual(calls.mock_calls, [mock.call.lifecycle(), mock.call.shell(timeout=1.0)])
 
+    def test_server_close_still_closes_editor_when_recovery_shutdown_raises(self):
+        import sqlite3
+        from myflames import cluster_recovery, managed_shell, ui
+        server = self.server()
+        server.lifecycle, server.jobs, server.editor = mock.Mock(), mock.Mock(), mock.Mock()
+        with mock.patch.object(cluster_recovery, 'shutdown',
+                               side_effect=sqlite3.OperationalError('database is locked')), \
+                mock.patch.object(managed_shell, 'shutdown') as shell_shutdown, \
+                mock.patch.object(ui.ThreadingHTTPServer, 'server_close') as super_close:
+            server.server_close()
+        shell_shutdown.assert_called_once_with(timeout=1.0)
+        server.jobs.close.assert_called_once_with()
+        server.editor.close.assert_called_once_with()
+        server.lifecycle.close.assert_called_once_with()
+        super_close.assert_called_once_with()
+
     @staticmethod
     def immediate_thread(**kwargs):
         # Run the mocked socket's drain deterministically, without a thread.

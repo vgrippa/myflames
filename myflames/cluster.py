@@ -210,7 +210,9 @@ test/fixtures/cluster):
   (``RWEndpoint``, ``ROEndpoint``, ``RWSplitEndpoint``, ``RWXEndpoint``,
   ``ROXEndpoint``; same file :107-146).
 """
+import copy
 import datetime
+import hashlib
 import json
 import re
 import subprocess
@@ -360,6 +362,36 @@ _CS_WORKERS_SQL = ("SELECT WORKER_ID, SERVICE_STATE, LAST_ERROR_NUMBER, LAST_ERR
 # metadata-model-2.1.0.sql:589-600,648-660 (also 2.4.0.sql:658,717).
 _CS_ROUTERS_SQL = ("SELECT r.router_id, r.clusterset_id, r.cluster_id, r.router_name, r.address, r.version, "
                    "r.options FROM %s.v2_routers AS r" % METADATA_SCHEMA)
+# Per-cluster router_options has higher precedence than ClusterSet defaults
+# (mysql-shell/modules/adminapi/common/metadata/metadata-model-2.4.0.sql:1143-1156)
+# and is the third COALESCE source for active Routing Guidelines
+# (mysql-server/router/src/metadata_cache/src/cluster_metadata.h:178-190).
+# v2_clusters.router_options exists from metadata 2.1.0 onward.
+_CS_CLUSTER_OPTIONS_SQL = ("SELECT cluster_id, router_options FROM %s.v2_clusters" % METADATA_SCHEMA)
+# Instance and Router attributes evaluated by Routing Guidelines
+# (mysql-server/router/src/routing_guidelines/src/rpn.cc:316-345,432-443 and
+# router/src/metadata_cache/src/cluster_metadata.cc:567-609,647-722). Only
+# routing-evaluated JSON keys are projected; other Router attributes never leave
+# the server.
+_ROUTER_GUIDELINE_ATTRS = ("ROEndpoint", "RWEndpoint", "RWSplitEndpoint",
+                           "ROXEndpoint", "RWXEndpoint", "LocalCluster")
+_CS_GUIDELINE_INSTANCES_SQL = (
+    "SELECT instance_id, cluster_id, mysql_server_uuid, CONCAT('=', label), endpoint, "
+    "attributes->'$.tags', attributes->'$.instance_type' FROM %s.v2_instances" % METADATA_SCHEMA
+)
+_CS_GUIDELINE_ROUTERS_SQL = (
+    "SELECT r.router_id, r.clusterset_id, r.cluster_id, " +
+    ", ".join("r.attributes->'$.%s'" % key for key in _ROUTER_GUIDELINE_ATTRS) +
+    " FROM %s.v2_routers AS r" % METADATA_SCHEMA
+)
+# Routing Guideline documents (metadata 2.3.0+, kRoutingGuidelinesMetadataVersion in
+# mysql-server/router/src/router/include/mysqlrouter/cluster_metadata.h:100; table
+# and columns in router/src/metadata_cache/src/cluster_metadata.h:179-180 and
+# router/src/router/src/cluster_metadata.cc:466-467).
+_CS_ROUTING_GUIDELINES_SQL = (
+    "SELECT guideline_id, guideline FROM %s.routing_guidelines" % METADATA_SCHEMA
+)
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 #: Router ports, read by key so the rest of the attributes (configuration,
 #: the metadata account name) never leave the server.
 ROUTER_PORTS = ("RWEndpoint", "ROEndpoint", "RWSplitEndpoint", "RWXEndpoint", "ROXEndpoint")
@@ -1912,7 +1944,98 @@ _CLUSTERSET_SNAPSHOT_QUERIES = (
     ("groups", "SELECT cluster_id, CONCAT('=', cluster_name), primary_mode, group_name "
      "FROM (" + _MD_CLUSTERS_SQL + ") AS cluster_names", 4),
     ("routers", _CS_ROUTERS_SQL, 7),
+    ("cluster_options", _CS_CLUSTER_OPTIONS_SQL, 2),
 )
+_CLUSTERSET_GUIDELINE_QUERIES = (
+    ("guideline_instances", _CS_GUIDELINE_INSTANCES_SQL, 7),
+    ("guideline_routers", _CS_GUIDELINE_ROUTERS_SQL, 9),
+    ("guidelines", _CS_ROUTING_GUIDELINES_SQL, 2),
+)
+_INVALID_JSON = object()
+_MISSING_SCOPE = object()
+
+
+def _canonical_json_text(raw):
+    """Canonical strict JSON text for a SQL JSON value, or None for SQL NULL."""
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return _INVALID_JSON
+    if not isinstance(raw, str):
+        return _INVALID_JSON
+    def _reject_constant(_):
+        raise ValueError("non-JSON constant")
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_constant)
+        return json.dumps(parsed, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return _INVALID_JSON
+
+
+def _guideline_content_hash(raw):
+    """Canonical type-strict SHA-256 hex digest of a Routing Guideline JSON document."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(raw, str):
+        return None
+    def _reject_constant(_):
+        raise ValueError("non-JSON constant")
+    try:
+        doc = json.loads(raw, parse_constant=_reject_constant)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    try:
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _raw_options_has_guideline(raw):
+    if raw is None:
+        return False
+    try:
+        options = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return isinstance(options, dict) and options.get("guideline") is not None
+
+
+def _snapshot_has_active_guideline(snapshot):
+    cs_ids = set()
+    cluster_ids = set()
+    for row in snapshot.get("membership") or ():
+        if len(row) > 1:
+            if _text(row[0]):
+                cs_ids.add(_text(row[0]))
+            if _text(row[1]):
+                cluster_ids.add(_text(row[1]))
+        if len(row) > 7 and _raw_options_has_guideline(row[7]):
+            return True
+    router_cluster_ids = set()
+    for row in snapshot.get("routers") or ():
+        if len(row) > 6:
+            set_id, cid = _text(row[1]), _text(row[2])
+            if set_id in cs_ids or (set_id is None and cid in cluster_ids):
+                if cid:
+                    router_cluster_ids.add(cid)
+                if _raw_options_has_guideline(row[6]):
+                    return True
+    needed_cids = cluster_ids | router_cluster_ids
+    for row in snapshot.get("cluster_options") or ():
+        if len(row) > 1 and _text(row[0]) in needed_cids and _raw_options_has_guideline(row[1]):
+            return True
+    return False
 
 
 def _decode_metadata_names(rows, columns):
@@ -1937,18 +2060,29 @@ def _clusterset_metadata_snapshot(reader):
 
     MySQL can ignore WITH CONSISTENT SNAPSHOT at other isolation levels. A
     marker before each result set distinguishes projections with equal column
-    counts, including empty result sets. Router privileges are optional: on a
-    failed Router read retry the required projections and leave Routers unread.
+    counts, including empty result sets. Router and cluster_options privileges
+    are optional for topology discovery: on denial retry without them and leave
+    routing unread so actions fail closed. When any ClusterSet default, cluster
+    option or Router override references a Routing Guideline ID, re-read all
+    projections plus guideline-evaluated attributes and routing_guidelines in
+    one consistent snapshot so guideline hashes and attributes match the view.
     """
-    def read(include_routers):
-        queries = _CLUSTERSET_SNAPSHOT_QUERIES if include_routers else _CLUSTERSET_SNAPSHOT_QUERIES[:-1]
+    def read(include_routers=True, include_cluster_options=True, include_guidelines=False):
+        if not include_routers:
+            queries = _CLUSTERSET_SNAPSHOT_QUERIES[:4]
+        elif not include_cluster_options:
+            queries = _CLUSTERSET_SNAPSHOT_QUERIES[:5]
+        elif include_guidelines:
+            queries = _CLUSTERSET_SNAPSHOT_QUERIES + _CLUSTERSET_GUIDELINE_QUERIES
+        else:
+            queries = _CLUSTERSET_SNAPSHOT_QUERIES
         parts = ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
                  "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"]
         for name, sql, _ in queries:
             parts.extend(("SELECT '__myflames_clusterset_%s__'" % name, sql))
         parts.append("COMMIT")
-        # Separate statements by input line so an optional Router privilege
-        # failure can be attributed to that projection, not another read.
+        # Separate statements by input line so an optional Router, cluster
+        # options or guideline failure can be attributed to that projection.
         data = reader.rows(";\n".join(parts))
         result, index = {}, -1
         for row in data:
@@ -1964,29 +2098,85 @@ def _clusterset_metadata_snapshot(reader):
             raise _ClusterSetIdentityError("The ClusterSet metadata snapshot was incomplete.")
         for projection, columns in (("membership", (2, 5)), ("groups", (1,))):
             result[projection] = _decode_metadata_names(result[projection], columns)
+        if "guideline_instances" in result:
+            result["guideline_instances"] = _decode_metadata_names(result["guideline_instances"], (3,))
         return result
 
     try:
-        return read(True), None
+        result = read(True, True)
     except _ClusterSetIdentityError:
         raise
     except ConnectorError as exc:
-        # A denied Router projection must not prevent topology discovery.
-        # The second transaction still binds every accepted row to one view;
-        # no Router state from a different snapshot is used for actions.
+        # A denied Router or cluster_options projection must not prevent
+        # topology discovery. The retry still binds every accepted row to one
+        # view; no routing state from a different snapshot is used for actions.
         from .dbops import error_code
         from .reviewed_writes import failed_line
-        router_line = 2 + 2 * len(_CLUSTERSET_SNAPSHOT_QUERIES)
-        if failed_line(str(exc)) != router_line or error_code(str(exc)) not in (1044, 1142, 1143, 1227):
+        router_line = 2 + 2 * 5
+        cluster_options_line = 2 + 2 * 6
+        line = failed_line(str(exc))
+        code = error_code(str(exc))
+        if line == router_line and code in (1044, 1142, 1143, 1227):
+            result = read(False, False)
+            result["routers"] = None
+            result["cluster_options"] = None
+            result["_cluster_options_error"] = None
+            result["guidelines"] = None
+            result["guideline_instances"] = None
+            result["guideline_routers"] = None
+            result["_guidelines_error"] = None
+            return result, exc
+        if line == cluster_options_line and code in (1044, 1142, 1143, 1227):
+            result = read(True, False)
+            result["cluster_options"] = None
+            result["_cluster_options_error"] = exc
+            result["guidelines"] = None
+            result["guideline_instances"] = None
+            result["guideline_routers"] = None
+            result["_guidelines_error"] = None
+            return result, None
+        raise
+    result["_cluster_options_error"] = None
+    if _snapshot_has_active_guideline(result):
+        try:
+            result = read(True, True, include_guidelines=True)
+            result["_cluster_options_error"] = None
+            result["_guidelines_error"] = None
+        except _ClusterSetIdentityError:
             raise
-        result = read(False)
-        result["routers"] = None
-        return result, exc
+        except ConnectorError as exc:
+            from .dbops import error_code
+            from .reviewed_writes import failed_line
+            base = len(_CLUSTERSET_SNAPSHOT_QUERIES)
+            inst_line = 2 + 2 * (base + 1)
+            rtr_line = 2 + 2 * (base + 2)
+            guideline_line = 2 + 2 * (base + 3)
+            line = failed_line(str(exc))
+            code = error_code(str(exc))
+            allowed = ((line in (inst_line, rtr_line) and code in (1044, 1142, 1143, 1227)) or
+                       (line == guideline_line and code in (1044, 1142, 1143, 1146, 1227)))
+            if not allowed:
+                raise
+            result["guidelines"] = None
+            result["guideline_instances"] = None
+            result["guideline_routers"] = None
+            result["_guidelines_error"] = exc
+    else:
+        result["guidelines"] = []
+        result["guideline_instances"] = None
+        result["guideline_routers"] = None
+        result["_guidelines_error"] = None
+    return result, None
 
 
 class _ClusterSetRouterSnapshot(object):
-    def __init__(self, rows, error=None):
+    def __init__(self, rows, error=None, guidelines=None, guidelines_error=None,
+                 cluster_options=None, cluster_options_error=None,
+                 guideline_instances=None, guideline_routers=None):
         self._rows, self._error = rows, error
+        self.guidelines, self.guidelines_error = guidelines, guidelines_error
+        self.cluster_options, self.cluster_options_error = cluster_options, cluster_options_error
+        self.guideline_instances, self.guideline_routers = guideline_instances, guideline_routers
 
     def rows(self, sql):
         if self._error is not None:
@@ -2161,7 +2351,10 @@ def _clusterset_initial_metadata(reader, report, uuid):
         original.clear()
         original.update(fresh)
         report["clusterset"] = original
-    report._clusterset_router_snapshot = _ClusterSetRouterSnapshot(snapshot["routers"], router_error)
+    report._clusterset_router_snapshot = _ClusterSetRouterSnapshot(
+        snapshot["routers"], router_error, snapshot.get("guidelines"), snapshot.get("_guidelines_error"),
+        snapshot.get("cluster_options"), snapshot.get("_cluster_options_error"),
+        snapshot.get("guideline_instances"), snapshot.get("guideline_routers"))
     return True
 
 
@@ -2549,6 +2742,9 @@ def _read_clusterset_routes(reader, report, profiles, open_profile, current_prof
         upgrade_primary(mine)
     if cs["metadata_read_on"]["self"]:
         _read_clusterset_routers(report._clusterset_router_snapshot, report)
+        _read_clusterset_cluster_options(report._clusterset_router_snapshot, report)
+        _read_clusterset_guidelines(report._clusterset_router_snapshot, report)
+        _read_clusterset_guideline_attributes(report._clusterset_router_snapshot, report)
         if local_reader.identity_error:
             if (mine.get("route") or {}).get("self"):
                 reject_mixed(mine, local_reader)
@@ -2690,7 +2886,14 @@ def _refresh_clusterset_metadata(reader, report, cluster, uuid, observed=None, s
         cs.update(fresh)
         cs.update(metadata_read_on=cluster["route"], from_local_copy=False)
         report["clusterset"] = cs
-        _read_clusterset_routers(_ClusterSetRouterSnapshot(snapshot["routers"], router_error), report)
+        router_snapshot = _ClusterSetRouterSnapshot(
+            snapshot["routers"], router_error, snapshot.get("guidelines"), snapshot.get("_guidelines_error"),
+            snapshot.get("cluster_options"), snapshot.get("_cluster_options_error"),
+            snapshot.get("guideline_instances"), snapshot.get("guideline_routers"))
+        _read_clusterset_routers(router_snapshot, report)
+        _read_clusterset_cluster_options(router_snapshot, report)
+        _read_clusterset_guidelines(router_snapshot, report)
+        _read_clusterset_guideline_attributes(router_snapshot, report)
     except (ConnectorError, ValueError, OSError) as exc:
         if speculative:
             return
@@ -3012,6 +3215,7 @@ def _use_clusterset_metadata(report, metadata, rows, others, cluster_rows):
                          "role": _text(r[3]), "invalidated": _on(r[4]) is True,
                          "local": r is mine, "instances": instances})
     # The private map also binds complete group identity into action reviews.
+    report._clusterset_id = _text(mine[0])
     report._clusterset_groups = {_text(r[2]): groups.get(_text(r[1])) for r in rows
                                 if _text(r[0]) == _text(mine[0])}
     report._clusterset_ids = {_text(r[2]): _text(r[1]) for r in rows if _text(r[0]) == _text(mine[0])}
@@ -3032,10 +3236,21 @@ def _use_clusterset_metadata(report, metadata, rows, others, cluster_rows):
     report["clusterset"] = cs
 
 
-# Shell setRoutingOption keys, factsheet section 5 / common/router.h.
+# Shell setRoutingOption keys (ClusterSet + Cluster), factsheet section 5 /
+# mysql-shell/modules/adminapi/common/router.h:87-105 and
+# mysql-server/router/src/metadata_cache/src/router_options.cc:138-410.
 # Stored Router Configuration and unrelated settings are deliberately absent.
 CLUSTERSET_ROUTING_KEYS = ("target_cluster", "invalidated_cluster_policy", "stats_updates_frequency",
-                         "use_replica_primary_as_rw", "read_only_targets", "tags", "guideline")
+                           "use_replica_primary_as_rw", "read_only_targets",
+                           "unreachable_quorum_allowed_traffic", "tags", "guideline")
+
+
+class _ClusterSetRouter(dict):
+    """Router entry retaining v2_routers scope IDs outside cluster-1.0.json."""
+    def __init__(self, data, clusterset_id=None, cluster_id=None):
+        super().__init__(data)
+        self._clusterset_id = clusterset_id
+        self._cluster_id = cluster_id
 
 
 def _clusterset_options(value, notes):
@@ -3074,13 +3289,160 @@ def _read_clusterset_routers(reader, report):
             # v2_cs_router_options). _text alone would lose that empty name.
             address, router_name = _text(row[4]), _text(row[3]) or ""
             name = "%s::%s" % (address, router_name) if address is not None else None
-            routers.append({"id": _number(row[0]), "name": name, "address": address,
-                            "version": _text(row[5]), "cluster_name": names.get(cluster_id),
-                            "options": _clusterset_options(row[6], report["notes"]), "stored_configuration": True})
+            routers.append(_ClusterSetRouter(
+                {"id": _number(row[0]), "name": name, "address": address,
+                 "version": _text(row[5]), "cluster_name": names.get(cluster_id),
+                 "options": _clusterset_options(row[6], report["notes"]), "stored_configuration": True},
+                clusterset_id=set_id, cluster_id=cluster_id))
         cs["routers"] = sorted(routers, key=lambda r: _natural(r["name"] or r["address"] or ""))
     except (ConnectorError, ValueError, OSError) as exc:
         cs["routers"] = None
         report["notes"].append("Stored Router configuration could not be read: %s" % safe_problem(exc))
+
+
+def _clusterset_needed_cluster_ids(report, routers=None):
+    cids = {cid for cid in getattr(report, "_clusterset_ids", {}).values()
+            if isinstance(cid, str) and cid}
+    if routers is None:
+        routers = (report.get("clusterset") or {}).get("routers") or ()
+    for router in routers:
+        cid = getattr(router, "_cluster_id", None)
+        if isinstance(cid, str) and cid:
+            cids.add(cid)
+    return sorted(cids)
+
+
+def _read_clusterset_cluster_options(snapshot, report):
+    """Read per-cluster v2_clusters.router_options from the same metadata snapshot."""
+    from .connection_groups import safe_problem
+    error = getattr(snapshot, "cluster_options_error", None)
+    if error is not None:
+        report._clusterset_cluster_options = None
+        report["notes"].append("Stored cluster Router options could not be read: %s" % safe_problem(error))
+        return
+    rows = getattr(snapshot, "cluster_options", None)
+    if rows is None:
+        report._clusterset_cluster_options = None
+        return
+    needed = set(_clusterset_needed_cluster_ids(report))
+    parsed = {}
+    for row in rows:
+        if not row or len(row) < 2:
+            continue
+        cid = _text(row[0])
+        if not cid or cid not in needed:
+            continue
+        if cid in parsed:
+            # Duplicate cluster_id rows cannot be bound unambiguously.
+            parsed[cid] = None
+            continue
+        parsed[cid] = _clusterset_options(row[1], report["notes"])
+    report._clusterset_cluster_options = {cid: parsed.get(cid) for cid in sorted(needed)}
+
+
+def _read_clusterset_guidelines(snapshot, report):
+    """Hash stored Routing Guideline documents from the same metadata snapshot."""
+    from .connection_groups import safe_problem
+    error = getattr(snapshot, "guidelines_error", None)
+    if error is not None:
+        report._clusterset_guideline_hashes = None
+        report["notes"].append("Stored Routing Guidelines could not be read: %s" % safe_problem(error))
+        return
+    rows = getattr(snapshot, "guidelines", None)
+    if rows is None:
+        report._clusterset_guideline_hashes = None
+        return
+    hashes = {}
+    for row in rows:
+        if not row or len(row) < 2:
+            continue
+        gid = _text(row[0])
+        if not gid:
+            continue
+        if gid in hashes:
+            # Duplicate guideline_id rows cannot be bound unambiguously.
+            hashes[gid] = None
+            continue
+        hashes[gid] = _guideline_content_hash(row[1])
+    report._clusterset_guideline_hashes = hashes
+
+
+def _read_clusterset_guideline_attributes(snapshot, report):
+    """Bind instance and Router attributes evaluated by active Routing Guidelines."""
+    if getattr(snapshot, "guidelines_error", None) is not None:
+        report._clusterset_guideline_attributes = None
+        return
+    inst_rows = getattr(snapshot, "guideline_instances", None)
+    rtr_rows = getattr(snapshot, "guideline_routers", None)
+    if inst_rows is None or rtr_rows is None:
+        report._clusterset_guideline_attributes = None
+        return
+    cs = report["clusterset"]
+    cs_id = cs.get("id")
+    cluster_ids = {cid for cid in getattr(report, "_clusterset_ids", {}).values()
+                   if isinstance(cid, str) and cid}
+    needed_cids = set(_clusterset_needed_cluster_ids(report))
+    instances = []
+    for row in inst_rows:
+        if not row or len(row) < 7:
+            report._clusterset_guideline_attributes = None
+            return
+        cid = _text(row[1])
+        if cid not in needed_cids:
+            continue
+        iid = _number(row[0])
+        if row[0] is not None and type(iid) is not int:
+            report._clusterset_guideline_attributes = None
+            return
+        label, endpoint = row[3], row[4]
+        if (label is not None and not isinstance(label, str)) or (
+                endpoint is not None and not isinstance(endpoint, str)):
+            report._clusterset_guideline_attributes = None
+            return
+        tags = _canonical_json_text(row[5])
+        itype = _canonical_json_text(row[6])
+        if tags is _INVALID_JSON or itype is _INVALID_JSON:
+            report._clusterset_guideline_attributes = None
+            return
+        instances.append({
+            "id": iid,
+            "cluster_id": cid,
+            "server_uuid": _text(row[2]),
+            "label": label,
+            "endpoint": endpoint,
+            "tags": tags,
+            "instance_type": itype,
+        })
+    routers = []
+    for row in rtr_rows:
+        if not row or len(row) < 9:
+            report._clusterset_guideline_attributes = None
+            return
+        set_id, cid = _text(row[1]), _text(row[2])
+        if set_id != cs_id and not (set_id is None and cid in cluster_ids):
+            continue
+        rid = _number(row[0])
+        if row[0] is not None and type(rid) is not int:
+            report._clusterset_guideline_attributes = None
+            return
+        attrs = {}
+        for idx, key in enumerate(_ROUTER_GUIDELINE_ATTRS, start=3):
+            val = _canonical_json_text(row[idx])
+            if val is _INVALID_JSON:
+                report._clusterset_guideline_attributes = None
+                return
+            attrs[key] = val
+        routers.append({
+            "id": rid,
+            "clusterset_id": set_id,
+            "cluster_id": cid,
+            "attributes": attrs,
+        })
+    instances.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                               ensure_ascii=True, allow_nan=False))
+    routers.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                             ensure_ascii=True, allow_nan=False))
+    report._clusterset_guideline_attributes = {"instances": instances, "routers": routers}
 
 
 def _clusterset_findings(report):
@@ -3777,7 +4139,11 @@ class _ActionReport(dict):
         self._action_conn = conn
         self._action_grants = None
         self._current_user = current_user if isinstance(current_user, str) and "@" in current_user else None
+        self._clusterset_id = None
         self._clusterset_groups = {}
+        self._clusterset_cluster_options = None
+        self._clusterset_guideline_hashes = {}
+        self._clusterset_guideline_attributes = None
         self._galera_identity = ({"server_id": _number(variables.get("server_id")),
                                   "wsrep_node_name": _text(variables.get("wsrep_node_name"))}
                                  if report.get("engine") == "mariadb" else {})
@@ -3793,7 +4159,11 @@ class _ActionReport(dict):
                                current_user=self._current_user)
         memo[id(self)] = copied
         copied._action_grants = copy.deepcopy(self._action_grants, memo)
+        copied._clusterset_id = self._clusterset_id
         copied._clusterset_groups = copy.deepcopy(self._clusterset_groups, memo)
+        copied._clusterset_cluster_options = copy.deepcopy(self._clusterset_cluster_options, memo)
+        copied._clusterset_guideline_hashes = copy.deepcopy(self._clusterset_guideline_hashes, memo)
+        copied._clusterset_guideline_attributes = copy.deepcopy(self._clusterset_guideline_attributes, memo)
         copied._galera_identity = copy.deepcopy(self._galera_identity, memo)
         copied._galera_bound = self._galera_bound
         copied._galera_unbound_reason = self._galera_unbound_reason
@@ -5063,12 +5433,12 @@ def _clusterset_issue(report, checks, base, cluster=None, router=None, candidate
     elif base != "dissolve_clusterset" and primary.get("super_read_only") is True:
         return ("The primary cluster is not writable: its primary reports super_read_only ON.",
                 "Resolve the primary cluster's blocked writes, then Refresh before this change.")
-    if base in ("set_primary_cluster", "force_primary_cluster", "set_routing_option") and _clusterset_routing_configuration(cs) is None:
-        return ("Global and per-Router routing options could not all be read.",
-                "Read global and per-Router routing options before reviewing this change.")
-    if base in ("remove_cluster", "remove_cluster_keep") and _clusterset_routing_configuration(cs) is None:
-        return ("The routing targets that removal would affect could not all be read.",
-                "Read global and per-Router routing options before reviewing removal.")
+    if base in ("set_primary_cluster", "force_primary_cluster", "set_routing_option") and _clusterset_routing_configuration(cs, report) is None:
+        return ("Global and per-Router routing options or active Routing Guidelines could not all be read.",
+                "Read global and per-Router routing options and Routing Guidelines before reviewing this change.")
+    if base in ("remove_cluster", "remove_cluster_keep") and _clusterset_routing_configuration(cs, report) is None:
+        return ("The routing targets or active Routing Guidelines that removal would affect could not all be read.",
+                "Read global and per-Router routing options and Routing Guidelines before reviewing removal.")
     if base in ("set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "repair_cluster",
                 "remove_cluster", "remove_cluster_keep"):
         if cluster is None:
@@ -6038,8 +6408,23 @@ def _clusterset_router_targets(report, name):
     return labels
 
 
-def _clusterset_routing_configuration(cs):
-    """Return the stored global and per-Router options, or None on read failure.
+def _active_guideline_ids(defaults_options, cluster_options, routers):
+    active = set()
+    all_options = [defaults_options] + list(cluster_options.values()) + [router["options"] for router in routers]
+    for options in all_options:
+        gid = options.get("guideline")
+        if gid is None:
+            continue
+        if not isinstance(gid, str) or not gid:
+            return None
+        active.add(gid)
+    return active
+
+
+def _clusterset_routing_configuration(cs, report=None):
+    """Return stored ClusterSet, per-cluster and per-Router options plus active
+    Routing Guideline content hashes and evaluated attributes, or None on read
+    failure.
 
     Router rows have no SQL order. Sort their JSON representations so rows
     with equal natural names cannot make an unchanged review appear stale.
@@ -6049,8 +6434,90 @@ def _clusterset_routing_configuration(cs):
             not isinstance(routers, list) or
             any(not isinstance(router, dict) or not isinstance(router.get("options"), dict) for router in routers)):
         return None
-    return {"defaults": defaults,
-            "routers": sorted(routers, key=lambda router: json.dumps(router, sort_keys=True, allow_nan=False))}
+    if report is None:
+        return None
+    cs_id = getattr(report, "_clusterset_id", None) or cs.get("id")
+    base_cluster_ids = {cid for cid in getattr(report, "_clusterset_ids", {}).values()
+                        if isinstance(cid, str) and cid}
+    if not isinstance(cs_id, str) or not cs_id or not base_cluster_ids:
+        return None
+    bound_routers = []
+    needed_cids = set(base_cluster_ids)
+    for router in routers:
+        set_id = getattr(router, "_clusterset_id", _MISSING_SCOPE)
+        cid = getattr(router, "_cluster_id", _MISSING_SCOPE)
+        if set_id is _MISSING_SCOPE or cid is _MISSING_SCOPE:
+            return None
+        if (set_id is not None and (not isinstance(set_id, str) or not set_id)) or (
+                cid is not None and (not isinstance(cid, str) or not cid)):
+            return None
+        if set_id != cs_id and not (set_id is None and cid in base_cluster_ids):
+            return None
+        if cid is not None:
+            needed_cids.add(cid)
+        bound_routers.append(dict(router, clusterset_id=set_id, cluster_id=cid))
+    raw_clusters = getattr(report, "_clusterset_cluster_options", None)
+    if not isinstance(raw_clusters, dict):
+        return None
+    clusters = {}
+    for cid in sorted(needed_cids):
+        copts = raw_clusters.get(cid)
+        if not isinstance(copts, dict) or set(copts) - set(CLUSTERSET_ROUTING_KEYS):
+            return None
+        clusters[cid] = copy.deepcopy(copts)
+    active = _active_guideline_ids(defaults["options"], clusters, bound_routers)
+    if active is None:
+        return None
+    guidelines = {}
+    guideline_attributes = None
+    if active:
+        hashes = getattr(report, "_clusterset_guideline_hashes", None)
+        if not isinstance(hashes, dict):
+            return None
+        for gid in sorted(active):
+            digest = hashes.get(gid)
+            if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+                return None
+            guidelines[gid] = digest
+        attrs = getattr(report, "_clusterset_guideline_attributes", None)
+        if (not isinstance(attrs, dict) or set(attrs) != {"instances", "routers"} or
+                not isinstance(attrs.get("instances"), list) or not isinstance(attrs.get("routers"), list)):
+            return None
+        guideline_attributes = copy.deepcopy(attrs)
+    return {
+        "defaults": defaults,
+        "clusters": clusters,
+        "routers": sorted(bound_routers, key=lambda router: json.dumps(router, sort_keys=True, allow_nan=False)),
+        "guidelines": guidelines,
+        "guideline_attributes": guideline_attributes,
+    }
+
+
+def _clusterset_shell_routing_identity(cs, report, routing_config):
+    """Build the ClusterSet routing identity rechecked inside MySQL Shell."""
+    cs_id = getattr(report, "_clusterset_id", None) or cs.get("id")
+    cluster_ids = sorted({cid for cid in getattr(report, "_clusterset_ids", {}).values()
+                          if isinstance(cid, str) and cid})
+    if not isinstance(cs_id, str) or not cs_id or not cluster_ids:
+        raise ValueError("ClusterSet metadata identifiers are required to verify routing in MySQL Shell.")
+    routers = [
+        {"id": router.get("id"), "name": router.get("name"),
+         "clusterset_id": router.get("clusterset_id"),
+         "cluster_id": router.get("cluster_id"),
+         "options": copy.deepcopy(router["options"])}
+        for router in routing_config["routers"]
+    ]
+    routers.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                             ensure_ascii=True, allow_nan=False))
+    return {
+        "clusterset_id": cs_id,
+        "cluster_ids": cluster_ids,
+        "defaults": copy.deepcopy(routing_config["defaults"]["options"]),
+        "clusters": copy.deepcopy(routing_config["clusters"]),
+        "routers": routers,
+        "guidelines": copy.deepcopy(routing_config["guidelines"]),
+        "guideline_attributes": copy.deepcopy(routing_config["guideline_attributes"]),
+    }
 
 
 def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
@@ -6120,9 +6587,15 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                       ["Privilege", _SHELL_PRIVILEGE]],
             "timeout_s": SHELL_TIMEOUT, "target_text": name or cs["name"]}
     if base in ("set_primary_cluster", "force_primary_cluster"):
-        # Router options are stored independently of the ClusterSet view_id.
-        # Bind both the defaults and every Router override to this review.
-        expect["routing_configuration"] = _clusterset_routing_configuration(cs)
+        # Router options and Routing Guideline bodies can change without
+        # advancing ClusterSet view_id. Bind both defaults, every Router
+        # override and active guideline content hashes into review and Shell.
+        routing_config = _clusterset_routing_configuration(cs, report)
+        if routing_config is None:
+            raise ValueError("Router routing or active Routing Guidelines could not all be read. Review the action again.")
+        expect["routing_configuration"] = routing_config
+        expect["server_identity"]["adminapi"]["routing"] = _clusterset_shell_routing_identity(cs, report, routing_config)
+        plan["verified"].append("Router routing and active Routing Guidelines")
         options = _clusterset_shell_options(parameters, ("timeout", "invalidateReplicaClusters"), version,
                                             {"timeout": (8, 0, 32)} if base == "force_primary_cluster" else None)
         for invalidated in options.get("invalidateReplicaClusters") or ():
@@ -6178,7 +6651,12 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
             options["dissolve"] = not keep
         call = _shell_remove_cluster(name, options, version)
         routers = _clusterset_router_targets(report, name)
-        expect["routing_configuration"] = _clusterset_routing_configuration(cs)
+        routing_config = _clusterset_routing_configuration(cs, report)
+        if routing_config is None:
+            raise ValueError("Router routing or active Routing Guidelines could not all be read. Review the action again.")
+        expect["routing_configuration"] = routing_config
+        expect["server_identity"]["adminapi"]["routing"] = _clusterset_shell_routing_identity(cs, report, routing_config)
+        plan["verified"].append("Router routing and active Routing Guidelines")
         # Put affected routing first, before the effects of the removal.
         plan["facts"].insert(0, ["Routing targets to change first", ", ".join(routers) if routers else
                                 "No explicit or inherited target was found in the configuration read here"])
@@ -6214,7 +6692,12 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                                 "use_replica_primary_as_rw has no effect with an active guideline.")
         if option == "guideline":
             plan["warnings"].append("MySQL Shell requires an existing guideline and compatible Router versions.")
-        expect["routing_configuration"] = _clusterset_routing_configuration(cs)
+        routing_config = _clusterset_routing_configuration(cs, report)
+        if routing_config is None:
+            raise ValueError("Router routing or active Routing Guidelines could not all be read. Review the action again.")
+        expect["routing_configuration"] = routing_config
+        expect["server_identity"]["adminapi"]["routing"] = _clusterset_shell_routing_identity(cs, report, routing_config)
+        plan["verified"].append("Router routing and active Routing Guidelines")
     elif base == "create_replica_cluster":
         name = parameters.get("name")
         if not isinstance(name, str) or not _CLUSTER_NAME.fullmatch(name):
@@ -6639,7 +7122,7 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
             report, checks = prepare_action(conn, reviewed["action"], group_checks=group_checks,
                                             check_grants=False, verify_report=same_server)
         if "routing_configuration" in expect:
-            current = _clusterset_routing_configuration(report.get("clusterset") or {})
+            current = _clusterset_routing_configuration(report.get("clusterset") or {}, report)
             if current is None:
                 raise ValueError("Router routing could not be read after review. Review the action again.")
             # Python considers False == 0 and True == 1, but they are distinct

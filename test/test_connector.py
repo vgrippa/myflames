@@ -1651,7 +1651,10 @@ class TestVersionAwareClients(unittest.TestCase):
                 def read(argv, **kwargs):
                     with open(argv[1].split('=', 1)[1], encoding='utf-8') as handle:
                         options.append(handle.read())
-                    return failure if len(options) == 1 else _fake_completed(b'1\n')
+                    if len(options) == 1:
+                        return failure
+                    markers = re.findall(rb"SELECT '(myflames_guard_ok_[0-9a-f_]+)';", kwargs.get('input') or b'')
+                    return _fake_completed(b''.join(m + b'\n' for m in markers) + b'1\n')
 
                 with mock.patch.object(connector, '_run_bounded', side_effect=read) as run:
                     if method == 'run_write':
@@ -1670,9 +1673,16 @@ class TestVersionAwareClients(unittest.TestCase):
                     self.assertEqual(kwargs['timeout'], 17)
                     self.assertIn('--raw', argv)
                     if method == 'run':
-                        self.assertEqual(argv[-2:], ['-e', sql])
+                        self.assertEqual(argv[-2], '-e')
+                        self.assertIn(sql, argv[-1])
+                        self.assertIn('@@SESSION.character_set_client', argv[-1])
                     else:
-                        self.assertEqual(kwargs['input'], sql.encode('utf-8'))
+                        if method == 'run_script':
+                            self.assertIn("SELECT 'snowman \u2603'".encode('utf-8'), kwargs['input'])
+                            self.assertIn(b'SELECT 2\n;\n', kwargs['input'])
+                        else:
+                            self.assertIn(sql.encode('utf-8'), kwargs['input'])
+                        self.assertIn(b'@@SESSION.character_set_client', kwargs['input'])
                         self.assertNotIn('-e', argv)
                         self.assertNotIn(sql, argv)
                         self.assertIn('--skip-reconnect', argv)
@@ -3047,18 +3057,32 @@ class TestBoundedTransport(unittest.TestCase):
         sql = "SELECT 'é', '中', '😀'"
         # Use byte pipes and argv bytes just as a UTF-8-configured client
         # does; the child's Python text encoding must not mask a locale bug.
-        script = (
+        raw_script = (
             'import os, sys\n'
             'assert "--default-character-set=utf8mb4" in sys.argv\n'
             'assert "--init-command=SET NAMES utf8mb4" in sys.argv\n'
             'data = os.fsencode(sys.argv[-1]) if "-e" in sys.argv else sys.stdin.buffer.read()\n'
             'assert data == %r\n'
             'sys.stdout.buffer.write(data)\n' % sql.encode('utf-8'))
+        guarded_script = (
+            'import os, sys\n'
+            'assert "--default-character-set=utf8mb4" in sys.argv\n'
+            'assert "--init-command=SET NAMES utf8mb4" in sys.argv\n'
+            'data = os.fsencode(sys.argv[-1]) if "-e" in sys.argv else sys.stdin.buffer.read()\n'
+            'assert b"@@SESSION.character_set_client" in data\n'
+            'assert %r in data\n'
+            'sys.stdout.buffer.write(%r)\n' % (sql.encode('utf-8'), sql.encode('utf-8')))
         for method in ('run', 'run_write'):
-            with self.subTest(method=method), \
+            with self.subTest(method=method, guarded=False), \
                     mock.patch.dict(os.environ, {'LC_ALL': 'C', 'PYTHONUTF8': '0',
                                                  'PYTHONCOERCECLOCALE': '0'}), \
-                    self.child(script), MySQLConnection('h', binary='mysql') as conn:
+                    self.child(raw_script), MySQLConnection('h', binary='mysql') as conn:
+                self.assertEqual(getattr(conn, method)(sql, charset_guard=False), sql)
+                self.assertIsNotNone(self.children[0].poll())
+            with self.subTest(method=method, guarded=True), \
+                    mock.patch.dict(os.environ, {'LC_ALL': 'C', 'PYTHONUTF8': '0',
+                                                 'PYTHONCOERCECLOCALE': '0'}), \
+                    self.child(guarded_script), MySQLConnection('h', binary='mysql') as conn:
                 self.assertEqual(getattr(conn, method)(sql), sql)
                 self.assertIsNotNone(self.children[0].poll())
 

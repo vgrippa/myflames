@@ -723,7 +723,17 @@ class LiveJob:
                     script += own + 'SET SESSION TRANSACTION READ ONLY;\n' + own + 'START TRANSACTION READ ONLY;\n'
                     if self.trace: script += own + "SET SESSION optimizer_trace='enabled=on';\n"
                     script += section('before') + own + "SHOW SESSION STATUS WHERE Variable_name LIKE 'Handler_%' OR Variable_name IN ('Created_tmp_tables','Created_tmp_disk_tables','Sort_merge_passes','Sort_rows','Select_scan','Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_read_ahead');\n"
-                    script += section('plan') + '/*' + tag + '*/ ' + stmt + self.query + '\n;\n'
+                    plan_sql = '/*' + tag + '*/ ' + stmt + self.query
+                    charset_guarded = not self.query.isascii()
+                    if charset_guarded:
+                        from . import dbops
+                        guard = own + dbops.charset_session_guard()[0]
+                        guard_ack = own + "SELECT '%s:guard_ok';" % marker
+                        delimiter = dbops.choose_packet_delimiter((guard, guard_ack, plan_sql))
+                        script += (section('plan') + 'DELIMITER ' + delimiter + '\n' +
+                                   guard + ' ' + guard_ack + ' ' + plan_sql + '\n' + delimiter + '\nDELIMITER ;\n')
+                    else:
+                        script += section('plan') + plan_sql + '\n;\n'
                     if self.trace: script += own + "SET SESSION optimizer_trace='enabled=off';\n"
                     script += section('after') + own + "SHOW SESSION STATUS WHERE Variable_name LIKE 'Handler_%' OR Variable_name IN ('Created_tmp_tables','Created_tmp_disk_tables','Sort_merge_passes','Sort_rows','Select_scan','Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_read_ahead');\n"
                     if self.trace:
@@ -732,7 +742,14 @@ class LiveJob:
                     script += section('done') + own + 'ROLLBACK;\n'
                     output, diagnostics = self._run_script(conn, script, marker)
                     sections = _sections(output, marker)
-                    raw = sections.get('plan', '')
+                    if charset_guarded:
+                        guard_passed = 'guard_ok' in sections
+                        raw = sections.get('guard_ok', '') if guard_passed else sections.get('plan', '')
+                        if not guard_passed and 'ERROR 1242' in (diagnostics or ''):
+                            from . import dbops
+                            raise ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
+                    else:
+                        raw = sections.get('plan', '')
                     try:
                         from .plan_input import _plan
                         _, root, _, _ = _plan({'plan': raw})

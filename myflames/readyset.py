@@ -26,6 +26,7 @@ import bisect
 import copy
 import hashlib
 import heapq
+import inspect
 import json
 import re
 import unicodedata
@@ -62,9 +63,41 @@ SHALLOW_ALLOWLIST_KINDS = {
 }
 
 
+def _accepts_charset_guard(conn, method_name):
+    """True when the underlying *method_name* explicitly accepts ``charset_guard``."""
+    target = conn
+    seen = set()
+    while target is not None and id(target) not in seen:
+        seen.add(id(target))
+        fn = getattr(target, method_name, None)
+        if callable(fn):
+            try:
+                params = inspect.signature(fn).parameters
+                if "charset_guard" in params:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        nxt = getattr(target, "connection", None)
+        if nxt is None:
+            nxt = getattr(target, "_conn", None)
+        if nxt is None or nxt is target:
+            break
+        target = nxt
+    return False
+
+
 def select(conn, sql, timeout=None):
-    """Run *sql* with ``--comments --xml`` so NULLs and multi-line SQL queries round-trip."""
-    text = conn.run(sql, extra_flags=["--comments", "--xml"], timeout=timeout)
+    """Run *sql* with ``--comments --xml`` so NULLs and multi-line SQL queries round-trip.
+
+    Readyset's SQL/Admin listeners parse cache SQL in Rust UTF-8 and do not
+    accept MySQL multi-statement ``SET @myflames_target`` packets; keep
+    ``CLIENT_CHARSET_FLAGS`` (``--default-character-set=utf8mb4`` and
+    ``--init-command=SET NAMES utf8mb4``) without adding a MySQL variable guard.
+    """
+    kwargs = {"extra_flags": ["--comments", "--xml"], "timeout": timeout}
+    if sql and not sql.isascii() and _accepts_charset_guard(conn, "run"):
+        kwargs["charset_guard"] = False
+    text = conn.run(sql, **kwargs)
     try:
         return named_rows(text)
     except ValueError:
@@ -3515,6 +3548,28 @@ def _done_text(plan, after):
     return "Applied on Readyset."
 
 
+class _ReadysetWriteConnection(object):
+    """Forward Readyset cache DDL without a MySQL multi-statement charset guard
+    (Readyset parses cache DDL as UTF-8 in Rust and does not accept MySQL
+    ``SET @myflames_target`` packets; ``CLIENT_CHARSET_FLAGS`` still applies)."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def run_write(self, sql, extra_flags=None, timeout=None):
+        kwargs = {}
+        if extra_flags is not None:
+            kwargs["extra_flags"] = extra_flags
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if sql and not sql.isascii() and _accepts_charset_guard(self._conn, "run_write"):
+            kwargs["charset_guard"] = False
+        return self._conn.run_write(sql, **kwargs)
+
+
 def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, progress=None):
     """Re-read Readyset, verify reviewed expectations, execute, and verify post-state
     (including after single-statement server errors that may have partially mutated state)."""
@@ -3523,6 +3578,11 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     # but that SHOW result cannot be used in a conditional SQL expression.
     # The batch sender cannot inspect it before supplying the changes.
     # In particular, a proxied @@server_uuid identifies the upstream only.
+    # K15: the status read cannot move into the send's login. No Readyset
+    # statement is conditional, and MySQLConnection.run_write runs a batch
+    # script that reads each reply but cannot branch on a result (it can only
+    # stop on an error); a status read placed before the change in that login
+    # would report a swap only after the change ran.
     # Keep this limitation explicit until a read/check/send session exists.
     from . import reviewed_writes
     reviewed = reviewed_writes.check_reviewed(reviewed)
@@ -3548,7 +3608,7 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
             raise
 
     return reviewed_writes.execute(
-        conn, reviewed, fresh, ACTION_SCHEMA_VERSION,
+        _ReadysetWriteConnection(conn), reviewed, fresh, ACTION_SCHEMA_VERSION,
         audit=audit, typed=typed, before_send=before_send,
         read_after=read_after, timeout=ACTION_TIMEOUT,
         done_text=_done_text, progress=progress,
