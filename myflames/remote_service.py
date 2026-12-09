@@ -17,7 +17,7 @@ import re
 
 from . import dbops, galera_host, read_cancel, request_secrets, secret_store, sftp, ssh_connections, ssh_tunnel
 from .connector import ConnectorError, terminal_text
-from .workspace_store import ENDPOINT_FIELDS, _endpoint_fingerprint, _remote_key, remote_unit
+from .workspace_store import ENDPOINT_FIELDS, RemoteAccessConflict, _endpoint_fingerprint, _remote_key, remote_unit
 
 SCHEMA = 'remote-service-1.1'
 PATHS = tuple('/api/remote/' + suffix for suffix in
@@ -913,7 +913,7 @@ def suggestions(store, profile):
 
 def validate_last_proved(last_proved, endpoint_fingerprint, ssh_connection_id,
                          unit=None, host_key_fingerprint=None, host_hostname=None,
-                         require_hostname=False):
+                         require_hostname=False, require_host_key=False):
     """Validate persisted same-machine proof against current endpoint, SSH link, unit, host key and hostname."""
     if not isinstance(last_proved, dict):
         return False, 'This server has no saved same-machine proof yet.'
@@ -933,7 +933,12 @@ def validate_last_proved(last_proved, endpoint_fingerprint, ssh_connection_id,
     saved_fp = last_proved.get('host_key_fingerprint')
     if not isinstance(saved_fp, str) or not saved_fp:
         return False, 'The saved same-machine proof has no pinned host-key fingerprint.'
-    if host_key_fingerprint is not None and saved_fp != host_key_fingerprint:
+    if require_host_key:
+        if not isinstance(host_key_fingerprint, str) or not host_key_fingerprint:
+            return False, 'The SSH host key could not be verified against the saved same-machine proof.'
+        if saved_fp != host_key_fingerprint:
+            return False, 'The SSH host key changed since this server was last proved.'
+    elif host_key_fingerprint is not None and saved_fp != host_key_fingerprint:
         return False, 'The SSH host key changed since this server was last proved.'
     saved_host = _hostname_label(last_proved.get('hostname'))
     live_host = _hostname_label(host_hostname)
@@ -949,7 +954,7 @@ def validate_last_proved(last_proved, endpoint_fingerprint, ssh_connection_id,
 
 def last_proved_summary(last_proved, endpoint_fingerprint, ssh_connection_id,
                         unit=None, host_key_fingerprint=None, host_hostname=None,
-                        require_hostname=False):
+                        require_hostname=False, require_host_key=False):
     """Return a secret-free last_proved summary dict for remote-service-1.1, or None."""
     if not isinstance(last_proved, dict):
         return None
@@ -957,6 +962,7 @@ def last_proved_summary(last_proved, endpoint_fingerprint, ssh_connection_id,
         last_proved, endpoint_fingerprint, ssh_connection_id,
         unit=unit, host_key_fingerprint=host_key_fingerprint,
         host_hostname=host_hostname, require_hostname=require_hostname,
+        require_host_key=require_host_key,
     )
     return {
         'proved_at': last_proved.get('proved_at') if isinstance(last_proved.get('proved_at'), str) else None,
@@ -972,6 +978,14 @@ def last_proved_summary(last_proved, endpoint_fingerprint, ssh_connection_id,
 
 def record_last_proved(store, profile_id, proof_record, expect_revision=None):
     """Persist last_proved through WorkspaceStore's contract interface when available."""
+    if isinstance(proof_record, dict) and hasattr(store, 'path') and callable(getattr(store, 'get', None)):
+        ssh_id = proof_record.get('ssh_connection_id')
+        if isinstance(ssh_id, str) and ssh_id:
+            from . import cluster_recovery
+            latest_ssh = ssh_connections.get(store, ssh_id)
+            latest_trust = cluster_recovery._host_keys(latest_ssh)
+            if latest_trust['fingerprint'] != proof_record.get('host_key_fingerprint'):
+                raise ValueError('The SSH host key changed before saving proof.')
     for name in ('remote_access_record_proof', 'remote_access_set_last_proved',
                  'remote_access_save_proof', 'remote_access_update_proof'):
         writer = getattr(store, name, None)
@@ -1225,9 +1239,33 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
     secret = None
     sql = {'answered': False}
     try:
+        from . import cluster_recovery
         ssh = ssh_connections.get(store, link['ssh_connection_id'])
         report['ssh'] = {'id': ssh['id'], 'name': ssh['name'],
                          'target': ssh_tunnel.target_text(ssh_connections.session_spec(ssh)['spec']), 'host_key': 'unknown'}
+
+        def snapshot_host_keys():
+            try:
+                return cluster_recovery._host_keys(ssh)
+            except ValueError:
+                return None
+
+        def snapshot_transport_trust(trust_snapshot, unit_name):
+            if trust_snapshot is None:
+                return None, None
+            probe_unit = unit_name or galera_host.SERVICE_CANDIDATES[0]
+            probe_verb = 'start' if probe_unit == galera_host.BOOTSTRAP_UNIT else 'restart'
+            probe_argv = ['sudo', '-n', '--', 'systemctl', probe_verb, probe_unit]
+            try:
+                return cluster_recovery._transport_trust(ssh, trust_snapshot, probe_argv), None
+            except ValueError as exc:
+                return None, str(exc)
+
+        trust_before = snapshot_host_keys()
+        probe_unit = link['unit']
+        transport_before, transport_error = snapshot_transport_trust(trust_before, probe_unit)
+        if transport_error:
+            report['notes'].append(transport_error)
 
         def current():
             read_cancel.check()
@@ -1237,6 +1275,8 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
                 raise ValueError('Remote management changed. Refresh before reading the host again.')
             if ssh_connections.get(store, ssh['id']) != ssh:
                 raise ValueError('The SSH connection changed. Refresh before reading the host again.')
+            if snapshot_host_keys() != trust_before:
+                raise ValueError('The SSH trusted-key file changed. Refresh before reading the host again.')
 
         current()
         secret = _secret(ssh)
@@ -1322,8 +1362,10 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
             saved_lp = link.get('last_proved')
             if isinstance(saved_lp, dict):
                 lp_unit = saved_lp.get('unit')
+                lp_fp = trust_before['fingerprint'] if (trust_before is not None and transport_before is not None) else None
                 ok_lp, _lp_reason = validate_last_proved(
-                    saved_lp, link['bound']['endpoint_fingerprint'], link['ssh_connection_id'], unit=lp_unit)
+                    saved_lp, link['bound']['endpoint_fingerprint'], link['ssh_connection_id'],
+                    unit=lp_unit, host_key_fingerprint=lp_fp, require_host_key=True)
                 if ok_lp and lp_unit:
                     candidate = choose_unit(lp_unit, services, None)
                     if candidate is not None and candidate.get('load_state') not in ('not-found', 'masked', 'error', None):
@@ -1369,13 +1411,32 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
         else:
             report['notes'].append('No single service unit could be selected. Save the service unit in Remote management.')
         current()
-        host_key_fp = _pinned_host_key_fingerprint(ssh)
+        trust_after = snapshot_host_keys()
+        if trust_after != trust_before:
+            raise ValueError('The SSH trusted-key file changed. Refresh before reading the host again.')
+        transport_ok = False
+        if trust_after is not None and transport_before is not None:
+            transport_after, transport_after_err = snapshot_transport_trust(trust_after, probe_unit)
+            if transport_after != transport_before:
+                raise ValueError(
+                    transport_after_err or 'The effective SSH configuration changed. Refresh before reading the host again.'
+                )
+            if chosen is not None and chosen['unit'] != (probe_unit or galera_host.SERVICE_CANDIDATES[0]):
+                chosen_transport, chosen_err = snapshot_transport_trust(trust_after, chosen['unit'])
+                if chosen_transport is not None:
+                    transport_ok = True
+                elif chosen_err:
+                    report['notes'].append(chosen_err)
+            else:
+                transport_ok = True
+        host_key_fp = trust_after['fingerprint'] if (trust_after is not None and transport_ok) else None
         endpoint_fp = link['bound']['endpoint_fingerprint']
         safe_hostname = _safe(hostname, secret, database_password)[:255] if isinstance(hostname, str) and hostname.strip() else None
         can_store_proof = (
             report['proof']['status'] == 'proved'
             and chosen is not None
             and host_key_fp is not None
+            and transport_ok
             and safe_hostname is not None
             and not any(ch.isspace() for ch in safe_hostname)
         )
@@ -1388,14 +1449,34 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
                 'host_key_fingerprint': host_key_fp,
                 'hostname': safe_hostname,
             }
-            updated = record_last_proved(store, profile_id, proved_record, expect_revision=link['revision'])
-            if isinstance(updated, dict) and isinstance(updated.get('revision'), int):
-                report['revision'] = updated['revision']
-            report['last_proved'] = last_proved_summary(
-                proved_record, endpoint_fp, link['ssh_connection_id'],
-                unit=chosen['unit'], host_key_fingerprint=host_key_fp,
-                host_hostname=safe_hostname, require_hostname=False,
-            )
+            try:
+                updated = record_last_proved(store, profile_id, proved_record, expect_revision=link['revision'])
+            except RemoteAccessConflict:
+                latest_link = store.remote_access_effective(profile_id)
+                if isinstance(latest_link, dict) and isinstance(latest_link.get('revision'), int):
+                    report['revision'] = latest_link['revision']
+                report['notes'].append('The saved same-machine proof could not be updated because Remote management changed concurrently.')
+                latest_lp = latest_link.get('last_proved') if isinstance(latest_link, dict) else None
+                latest_ssh_id = latest_link.get('ssh_connection_id') if isinstance(latest_link, dict) else link['ssh_connection_id']
+                latest_unit = latest_link.get('unit') if isinstance(latest_link, dict) else chosen['unit']
+                latest_ep = (latest_link.get('bound') or {}).get('endpoint_fingerprint') if isinstance(latest_link, dict) else endpoint_fp
+                report['last_proved'] = last_proved_summary(
+                    latest_lp, latest_ep or endpoint_fp, latest_ssh_id,
+                    unit=chosen['unit'] if latest_unit is None else latest_unit,
+                    host_key_fingerprint=host_key_fp,
+                    host_hostname=safe_hostname,
+                    require_hostname=False,
+                    require_host_key=True,
+                )
+            else:
+                if isinstance(updated, dict) and isinstance(updated.get('revision'), int):
+                    report['revision'] = updated['revision']
+                report['last_proved'] = last_proved_summary(
+                    proved_record, endpoint_fp, link['ssh_connection_id'],
+                    unit=chosen['unit'], host_key_fingerprint=host_key_fp,
+                    host_hostname=safe_hostname, require_hostname=False,
+                    require_host_key=True,
+                )
         else:
             report['last_proved'] = last_proved_summary(
                 link.get('last_proved'), endpoint_fp, link['ssh_connection_id'],
@@ -1403,6 +1484,7 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
                 host_key_fingerprint=host_key_fp,
                 host_hostname=safe_hostname,
                 require_hostname=not sql.get('answered'),
+                require_host_key=True,
             )
     except sftp.SftpError as exc:
         reason = getattr(exc, 'reason', None)

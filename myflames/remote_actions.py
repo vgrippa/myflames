@@ -1581,19 +1581,52 @@ def _verify_after(workspace, pre, cancel_event):
     last_snapshot = {}
     recorded_proof = None
 
+    profile_id = pre['ctx']['profile']['id']
+    expected_link_core = dict(pre['link_core'])
+
     def poll_guard():
         if cancel_event.is_set():
             raise RemoteActionRefusal('Verification cancelled.', code='cancelled')
-        latest_profile = workspace.store.get('profile', pre['ctx']['profile']['id'])
+        latest_profile = workspace.store.get('profile', profile_id)
         if not isinstance(latest_profile, dict) or not _same_endpoint(latest_profile, pre['ctx']['profile']):
             raise RemoteActionRefusal('The saved endpoint changed during verification.', code='endpoint_changed')
+        latest_link = workspace.store.remote_access_effective(profile_id)
+        if remote_service._link_core(latest_link) != expected_link_core:
+            raise RemoteActionRefusal('Remote management changed during verification.', code='link_changed')
+        try:
+            latest_ssh = ssh_connections.get(workspace.store, pre['ssh']['id'])
+        except ValueError:
+            raise RemoteActionRefusal('The SSH connection was removed during verification.', code='ssh_missing') from None
+        if cluster_recovery._hash(latest_ssh) != pre['details']['ssh_record_hash']:
+            raise RemoteActionRefusal('The SSH connection changed during verification.', code='ssh_changed')
+        try:
+            latest_trust = cluster_recovery._host_keys(latest_ssh)
+        except ValueError as exc:
+            raise RemoteActionRefusal(str(exc), code='host_key_unknown') from None
+        if latest_trust != pre['trust']:
+            raise RemoteActionRefusal('The SSH trusted-key file changed during verification.', code='host_key_changed')
 
-    while True:
-        if cancel_event.is_set():
+    def refusal_verification(exc):
+        if exc.code == 'cancelled' or cancel_event.is_set():
             return {
                 'state': 'cancelled',
                 'detail': 'Verification was cancelled after the command exited 0.',
             }, None
+        return dict(last_snapshot, state='failed', detail=str(exc)), None
+
+    def value_error_verification(exc):
+        try:
+            poll_guard()
+        except RemoteActionRefusal as refusal:
+            return refusal_verification(refusal)
+        return dict(last_snapshot, state='failed',
+                    detail=_redact_text(str(exc), ssh_secret, pre['db_password'])), None
+
+    while True:
+        try:
+            poll_guard()
+        except RemoteActionRefusal as exc:
+            return refusal_verification(exc)
 
         # 1. Read systemd state for the single canonical unit.
         svc = None
@@ -1617,6 +1650,8 @@ def _verify_after(workspace, pre, cancel_event):
             if res.get('outcome') != 'unknown' and res.get('exit_code') not in (None, 255):
                 parsed = remote_service.parse_show(out, (unit,))
                 svc = remote_service.choose_unit(unit, parsed, None)
+        except RemoteActionRefusal as exc:
+            return refusal_verification(exc)
         except Exception:
             svc = None
 
@@ -1632,15 +1667,20 @@ def _verify_after(workspace, pre, cancel_event):
         sql_state = None
         if action == 'service_stop':
             try:
+                poll_guard()
                 conn, _pw = _open_sql(workspace, pre['ctx']['route'], guard=poll_guard,
                                       session_password=pre.get('session_password'))
                 with conn:
                     conn.query_rows(SQL_PING)
                     sql_answered = True
+            except RemoteActionRefusal as exc:
+                return refusal_verification(exc)
             except PartialReadError:
                 sql_answered = True
             except ConnectorError as exc:
                 sql_answered = galera_peers._server_answered(exc)
+            except ValueError as exc:
+                return value_error_verification(exc)
             except Exception:
                 sql_answered = False
             last_snapshot = {
@@ -1650,6 +1690,10 @@ def _verify_after(workspace, pre, cancel_event):
                 'sql_answered': sql_answered,
             }
             if svc and svc.get('active_state') in ('inactive', 'failed') and svc.get('main_pid') == 0 and not sql_answered:
+                try:
+                    poll_guard()
+                except RemoteActionRefusal as exc:
+                    return refusal_verification(exc)
                 return dict(last_snapshot, state='verified', detail='The service is stopped and SQL is not answering.'), None
         else:
             # service_start or service_restart
@@ -1657,17 +1701,28 @@ def _verify_after(workspace, pre, cancel_event):
             pid_source = None
             host_hostname = None
             try:
+                poll_guard()
                 conn, _pw = _open_sql(workspace, pre['ctx']['route'], guard=poll_guard,
                                       session_password=pre.get('session_password'))
                 with conn:
                     conn.query_rows(SQL_PING)
                     sql_ping_ok = True
                     sql_answered = True
+            except RemoteActionRefusal as exc:
+                return refusal_verification(exc)
+            except ValueError as exc:
+                return value_error_verification(exc)
             except Exception:
                 sql_ping_ok = False
             if sql_ping_ok:
-                sql_state = _read_sql_state(workspace, pre['ctx']['route'], guard=poll_guard,
-                                            read_cluster=True, session_password=pre.get('session_password'))
+                try:
+                    poll_guard()
+                    sql_state = _read_sql_state(workspace, pre['ctx']['route'], guard=poll_guard,
+                                                read_cluster=True, session_password=pre.get('session_password'))
+                except RemoteActionRefusal as exc:
+                    return refusal_verification(exc)
+                except ValueError as exc:
+                    return value_error_verification(exc)
                 pid = sql_state['pid']
                 pid_source = sql_state['pid_source']
                 open_sftp = cluster_recovery._transport_function(sftp, 'SftpSession', ('host_key_alias', 'pin_known_hosts'))
@@ -1687,6 +1742,8 @@ def _verify_after(workspace, pre, cancel_event):
                                 host_hostname = raw_host.decode('utf-8').strip()
                             except UnicodeError:
                                 host_hostname = None
+                except RemoteActionRefusal as exc:
+                    return refusal_verification(exc)
                 except Exception:
                     pass
 
@@ -1710,6 +1767,10 @@ def _verify_after(workspace, pre, cancel_event):
             }
 
             if active_ok and restarted_ok and sql_ping_ok and proof_ok:
+                try:
+                    poll_guard()
+                except RemoteActionRefusal as exc:
+                    return refusal_verification(exc)
                 # Update persisted last_proved once per verify on live proof.
                 proved_record = recorded_proof
                 if recorded_proof is None:
@@ -1725,10 +1786,12 @@ def _verify_after(workspace, pre, cancel_event):
                             'hostname': safe_host,
                         }
                         try:
-                            remote_service.record_last_proved(
-                                workspace.store, pre['ctx']['profile']['id'], candidate_proof,
+                            updated = remote_service.record_last_proved(
+                                workspace.store, profile_id, candidate_proof,
                                 expect_revision=pre['link']['revision'],
                             )
+                            if isinstance(updated, dict) and isinstance(updated.get('revision'), int):
+                                expected_link_core['revision'] = updated['revision']
                             recorded_proof = candidate_proof
                             proved_record = candidate_proof
                         except ValueError:
@@ -1781,6 +1844,11 @@ def _verify_after(workspace, pre, cancel_event):
                         detail='The service is active, SQL answers, and same-machine proof succeeded.',
                     ), proved_record
 
+        if cancel_event.is_set():
+            return {
+                'state': 'cancelled',
+                'detail': 'Verification was cancelled after the command exited 0.',
+            }, None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             if last_galera_joining:
