@@ -61,7 +61,10 @@ export function ServerLinkSheet({
   const validInitialSsh =
     initialSshId && ssh.some((s) => s.id === initialSshId)
       ? initialSshId
-      : initialExisting && ssh.some((s) => s.id === initialExisting.ssh_connection_id)
+      : initialExisting &&
+          initialExisting.source !== "galera" &&
+          initialExisting.state === "linked" &&
+          ssh.some((s) => s.id === initialExisting.ssh_connection_id)
         ? initialExisting.ssh_connection_id
         : "";
 
@@ -126,7 +129,8 @@ export function ServerLinkSheet({
         setUnit(result.access?.unit || "");
       }
       if (!sshTouched.current) {
-        const nextSsh = result.access?.ssh_connection_id || "";
+        // Never pre-select the old SSH connection when the link is stale (valid === false).
+        const nextSsh = result.access?.valid ? result.access.ssh_connection_id || "" : "";
         setSelectedSshId(
           nextSsh && sshRef.current.some((conn) => conn.id === nextSsh) ? nextSsh : "",
         );
@@ -265,7 +269,10 @@ export function ServerLinkSheet({
     }
     if (!sshTouched.current) {
       const nextSsh =
-        nextExisting && ssh.some((s) => s.id === nextExisting.ssh_connection_id)
+        nextExisting &&
+        nextExisting.source !== "galera" &&
+        nextExisting.state === "linked" &&
+        ssh.some((s) => s.id === nextExisting.ssh_connection_id)
           ? nextExisting.ssh_connection_id
           : "";
       setSelectedSshId(nextSsh);

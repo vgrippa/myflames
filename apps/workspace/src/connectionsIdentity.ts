@@ -210,9 +210,22 @@ export type ClusterSuggestion = ClusterFact & {
   suggested_name: string;
 };
 
+const sliceTopologyName = (value: string, max: number): string => {
+  const cut = value.slice(0, max);
+  const last = cut.length > 0 ? cut.charCodeAt(cut.length - 1) : 0;
+  // Never end on an unpaired high surrogate when max cuts a surrogate pair.
+  return (last >= 0xd800 && last <= 0xdbff && value.length > max ? cut.slice(0, -1) : cut).trim();
+};
+
+/** Clean a cluster name with the store's validate_group / suggested_name rule
+ * (no Cc, Cf or Cs characters, trimmed, max 80 UTF-16 units). */
+export function cleanTopologyName(raw: string): string {
+  return sliceTopologyName(raw.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "").trim(), 80);
+}
+
 /** Saved database connections that one cluster holds but that are not all in one topology. */
 export function clusterSuggestions(databases: ConnDatabase[], topologies: ConnTopology[] = []): ClusterSuggestion[] {
-  const groups = new Map<string, { fact: ClusterFact; ids: string[] }>();
+  const groups = new Map<string, { fact: ClusterFact; names: Set<string>; ids: string[] }>();
   for (const db of databases) {
     const fact = memberCluster(db.identity);
     if (!fact) continue;
@@ -220,20 +233,25 @@ export function clusterSuggestions(databases: ConnDatabase[], topologies: ConnTo
     const g = groups.get(key);
     if (g) {
       g.ids.push(db.id);
-      if (!g.fact.name && fact.name) g.fact = fact;
-    } else groups.set(key, { fact, ids: [db.id] });
+      g.names.add(fact.name);
+    } else groups.set(key, { fact, names: new Set([fact.name]), ids: [db.id] });
   }
   const taken = new Set(topologies.map((t) => t.name));
   const out: ClusterSuggestion[] = [];
-  for (const { fact, ids } of groups.values()) {
+  for (const { fact, names, ids } of groups.values()) {
     if (ids.length < 2) continue;
     const homes = new Set(ids.map((id) => databases.find((d) => d.id === id)?.topology ?? ""));
     if (homes.size === 1 && !homes.has("")) continue;
     const label = CLUSTER_LABEL[fact.kind];
-    const base = (fact.name || label).slice(0, 80).trim() || label;
+    // Name the suggestion only when every member's recorded name agrees (topologyCluster's rule).
+    const agreedName = names.size === 1 ? fact.name : "";
+    const base = cleanTopologyName(agreedName) || label;
     let name = base;
-    for (let n = 2; taken.has(name); n += 1) name = `${base.slice(0, 75)} ${n}`;
-    out.push({ ...fact, label, profile_ids: [...ids].sort(), suggested_name: name });
+    for (let n = 2; taken.has(name); n += 1) {
+      const suffix = ` ${n}`;
+      name = `${sliceTopologyName(base, Math.min(75, 80 - suffix.length))}${suffix}`;
+    }
+    out.push({ ...fact, name: agreedName, label, profile_ids: [...ids].sort(), suggested_name: name });
   }
   return out.sort((a, b) => a.suggested_name.localeCompare(b.suggested_name));
 }

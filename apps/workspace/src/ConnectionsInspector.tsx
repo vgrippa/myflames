@@ -171,7 +171,7 @@ function ClusterSuggestionSection({
   return (
     <InspectorSection title="Same cluster">
       <p className="hint" data-testid="conn-inspector-suggestion">
-        {suggestion.profile_ids.length} saved database connections were read in the same {suggestion.label}
+        {suggestion.profile_ids.length} saved database connections reported the same {suggestion.label}
         {suggestion.name ? <> (<bdi>{suggestion.name}</bdi>)</> : ""} but are not in one topology together.
       </p>
       <div className="button-row">
@@ -506,7 +506,7 @@ function ServerInspector({
             {galera.fix === "cluster" && topologyName && (
               <button type="button" className="text-button" data-action="fix-galera-cluster" disabled={busy}
                 onClick={() => actions.onOpenTopology(topologyName)}>
-                Open {topologyName}…
+                Open topology <bdi>{topologyName}</bdi>
               </button>
             )}
           </div>

@@ -11829,7 +11829,7 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     management link), `ServerInspector` checks the Remote management state
     before claiming Remote management applies, notes when a stale node is
     outside a topology, and offers the matching fix (`Link SSH connection
-    again…` or `Open <topology>…`, keeping `Link SSH connection…` whenever no
+    again…` or `Open topology <name>` (opens at once, so no ellipsis), keeping `Link SSH connection…` whenever no
     link-fix button renders).
   - **Topology** (`ConnTopology`: `{name, type, read_only, profile_ids,
     ssh_ids}`): a named set of members (formerly "group connection"), with
@@ -12011,7 +12011,12 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     around it) and the inspector shows a **Same cluster** section, each with a
     **Create topology from this cluster** button that opens `GroupEditorSheet`
     pre-filled with those members and the cluster's suggested name
-    (`initialName`). Tests: `connections-filter.mjs`, `connections-hub.mjs`,
+    (`initialName`). Each identity is the server's own report, so the hint
+    says the connections "reported the same" cluster, the suggestion is named
+    only when every member reports the same cluster name (otherwise the kind
+    label), the name is cleaned with the store's rule (no Cc, Cf or Cs
+    characters, trimmed, 80) before the taken-name check, and the editor shows
+    the evidence (kind, identifier and each member's own claim). Tests: `connections-filter.mjs`, `connections-hub.mjs`,
     `test/test_connection_groups.py`, `test/test_connections_area.py`.
 - **Lazy loading and entry-chunk boundary**: `ConnectionsHub`, `ConnectionsMap`,
   `ServerConnectionsSection`, `SshConnectionsSection` and `ConnectionsInspector`

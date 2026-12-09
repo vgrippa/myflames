@@ -313,13 +313,72 @@ assert.equal(sshMemberLabel({ ...sh("s1", "R", ""), host: "router1.example" }, n
   ];
   const sug = clusterSuggestions(dbs, topos);
   assert.deepEqual(
-    sug.map((s) => ({ kind: s.kind, field: s.field, value: s.value, profile_ids: s.profile_ids, suggested_name: s.suggested_name })),
+    sug.map((s) => ({ kind: s.kind, field: s.field, value: s.value, profile_ids: s.profile_ids, name: s.name, suggested_name: s.suggested_name })),
     [
-      { kind: "pxc", field: "wsrep_cluster_uuid", value: "w-pxc", profile_ids: ["a1", "a2"], suggested_name: "billing" },
-      { kind: "innodb_cluster", field: "cluster_id", value: "c-prod", profile_ids: ["b1", "b2"], suggested_name: "Prod 2" },
+      { kind: "pxc", field: "wsrep_cluster_uuid", value: "w-pxc", profile_ids: ["a1", "a2"], name: "", suggested_name: "Percona XtraDB Cluster" },
+      { kind: "innodb_cluster", field: "cluster_id", value: "c-prod", profile_ids: ["b1", "b2"], name: "Prod", suggested_name: "Prod 2" },
     ],
   );
   assert.deepEqual(membersOf(topos[1], dbs).map((d) => d.id), ["c1", "c2"]);
+
+  // F1: suggestion named only when every member agrees; store cleaning runs before the taken check.
+  for (const pair of [
+    [
+      idDb("e1", "Evil first", "", { cluster_kind: "innodb_cluster", cluster_id: "c-evil", cluster_name: "<img src=x onerror=window.__clr_xss=1>" }),
+      idDb("r1", "Real 1", "", { cluster_kind: "innodb_cluster", cluster_id: "c-evil", cluster_name: "mfcluster" }),
+      idDb("r2", "Real 2", "", { cluster_kind: "innodb_cluster", cluster_id: "c-evil", cluster_name: "mfcluster" }),
+    ],
+    [
+      idDb("r1", "Real 1", "", { cluster_kind: "innodb_cluster", cluster_id: "c-evil", cluster_name: "mfcluster" }),
+      idDb("e1", "Evil last", "", { cluster_kind: "innodb_cluster", cluster_id: "c-evil", cluster_name: "<img src=x onerror=window.__clr_xss=1>" }),
+    ],
+  ]) {
+    const [s] = clusterSuggestions(pair, []);
+    assert.equal(s.name, "", "disagreeing cluster names yield an empty suggestion name");
+    assert.equal(s.suggested_name, "InnoDB Cluster", "disagreeing cluster names suggest the kind label");
+  }
+
+  for (const dirty of ["pay\u0000", "pay\u200b", "pay\u202e", "pa\u00ady", "pay\u0085", "pay\ud800", "pay\udc00", " pay\u200b\u0000 "]) {
+    const [s] = clusterSuggestions([
+      idDb("d1", "D1", "", { cluster_kind: "galera", wsrep_cluster_uuid: "w-dirty", cluster_name: dirty }),
+      idDb("d2", "D2", "", { cluster_kind: "galera", wsrep_cluster_uuid: "w-dirty", cluster_name: dirty }),
+    ], []);
+    assert.equal(s.suggested_name, "pay", `control/format/surrogate chars stripped from ${JSON.stringify(dirty)}`);
+    assert.doesNotMatch(s.suggested_name, /[\u0000-\u001f\u007f-\u009f\u00ad\u200b\u202e\ud800-\udfff]/);
+  }
+
+  {
+    const [s] = clusterSuggestions([
+      idDb("f1", "F1", "", { cluster_kind: "galera", wsrep_cluster_uuid: "w-empty", cluster_name: "\u202e\u200b\ud800" }),
+      idDb("f2", "F2", "", { cluster_kind: "galera", wsrep_cluster_uuid: "w-empty", cluster_name: "\u202e\u200b\ud800" }),
+    ], []);
+    assert.equal(s.suggested_name, "Galera", "only Cc/Cf/Cs chars fall back to the kind label");
+  }
+
+  for (const dirtyProd of ["Prod\u0000", "Prod\u200b", "\u202eProd\u00ad", " Prod\ud800 "]) {
+    const [s] = clusterSuggestions([
+      idDb("p1", "P1", "", { cluster_kind: "innodb_cluster", cluster_id: "c-taken", cluster_name: dirtyProd }),
+      idDb("p2", "P2", "", { cluster_kind: "innodb_cluster", cluster_id: "c-taken", cluster_name: dirtyProd }),
+    ], [{ name: "Prod", type: null, read_only: false, profile_ids: ["p1"], ssh_ids: [] }]);
+    assert.equal(s.suggested_name, "Prod 2", `cleaned ${JSON.stringify(dirtyProd)} collides with Prod and gets suffix`);
+  }
+
+  {
+    const longEmoji = "x".repeat(79) + "😀";
+    const [s1] = clusterSuggestions([
+      idDb("l1", "L1", "", { cluster_kind: "galera", wsrep_cluster_uuid: "w-long1", cluster_name: longEmoji }),
+      idDb("l2", "L2", "", { cluster_kind: "galera", wsrep_cluster_uuid: "w-long1", cluster_name: longEmoji }),
+    ], []);
+    assert.ok(s1.suggested_name.length <= 80 && !/[\ud800-\udfff]$/.test(s1.suggested_name), "80-unit slice never leaves an unpaired surrogate");
+
+    const takenEmoji = "x".repeat(74) + "😀";
+    const [s2] = clusterSuggestions([
+      idDb("l3", "L3", "", { cluster_kind: "galera", wsrep_cluster_uuid: "w-long2", cluster_name: takenEmoji }),
+      idDb("l4", "L4", "", { cluster_kind: "galera", wsrep_cluster_uuid: "w-long2", cluster_name: takenEmoji }),
+    ], [{ name: takenEmoji, type: null, read_only: false, profile_ids: ["l3"], ssh_ids: [] }]);
+    assert.ok(s2.suggested_name.length <= 80 && s2.suggested_name.endsWith(" 2"));
+    assert.equal(s2.suggested_name.replace(/ 2$/, "").match(/[\ud800-\udbff]$/), null, "suffix slice never splits a surrogate pair");
+  }
 }
 
 // serversOf(), galeraDiffers() and galeraNote() across Remote management and Galera node SSH states.
