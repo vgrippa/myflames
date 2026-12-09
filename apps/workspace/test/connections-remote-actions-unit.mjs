@@ -689,6 +689,7 @@ async function mountComponentHarness(source, filename, exportName, extraMocks) {
       useConnectionsRemote: () => null,
     },
     "./connectionsModel": model,
+    "./connectionsIdentity": identity,
     "./kit": {
       ActionButton: "ActionButton",
       Select: "Select",
