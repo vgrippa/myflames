@@ -60,8 +60,9 @@ from .workspace_store import BASELINE_KINDS, BASELINE_MAX_PER_SERVER, _baseline_
 
 PREFIX = '/api/baselines/'
 from .ui_routes import BASELINE_PATHS as PATHS
-#: Statements carry the myflames prefix so Top statements and Query digest
-#: leave them out (discover.CAPTURE_TAG).
+#: Statements carry the myflames prefix so a reader of the server's lists can
+#: tell them apart. Top statements never excludes by this comment (any client
+#: can write it); it leaves out the SHOW reads by digest shape.
 TAG = '/*myflames:baselines*/ '
 IDENTITY_SQL = (TAG + "SHOW GLOBAL VARIABLES WHERE Variable_name IN "
                 "('hostname', 'port', 'server_uuid', 'version', 'version_comment'); "

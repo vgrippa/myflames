@@ -101,9 +101,6 @@ ORDERS = collections.OrderedDict([
     ("total", "total_ms"), ("count", "count"), ("avg", "avg_ms"), ("max", "max_ms"), ("p95", "p95_ms"),
     ("lock", "lock_time_ms"), ("examined", "rows_examined"), ("sent", "rows_sent"),
 ])
-#: Statements myflames sends carry this tag; they are left out and counted.
-OWN_TAG = "/*myflames:"
-
 # Performance Schema's histogram (storage/perfschema/pfs_histogram.cc):
 # bucket 0 below 10 microseconds, then bounds growing by 10^(1/50), 450
 # buckets, the last one open-ended.
@@ -639,7 +636,6 @@ class ParseStats(object):
         self.long_lines = 0
         self.truncated = 0
         self.admin = 0
-        self.own = 0
         self.no_time = 0
         self.inferred = 0
         self.local_offset = None
@@ -659,7 +655,9 @@ class ParseStats(object):
         return {"bytes": self.bytes, "lines": self.lines, "entries": self.entries,
                 "malformed": self.malformed, "problems": list(self.problems),
                 "long_lines": self.long_lines, "truncated_statements": self.truncated,
-                "admin_commands": self.admin, "excluded_own": self.own, "no_time": self.no_time,
+                # Always 0: statement text (a /*myflames: comment included)
+                # never leaves a statement out. Kept for the slow-log-1.0 schema.
+                "admin_commands": self.admin, "excluded_own": 0, "no_time": self.no_time,
                 "inferred_times": self.inferred}
 
 
@@ -1028,12 +1026,11 @@ class Aggregator(object):
     """Sums entries by (database, fingerprint) within an optional range and
     user and database filters."""
 
-    def __init__(self, range_from=None, range_to=None, user=None, database=None, keep_own=False):
+    def __init__(self, range_from=None, range_to=None, user=None, database=None):
         self.range_from = range_from
         self.range_to = range_to
         self.user = user
         self.database = database
-        self.keep_own = keep_own
         self.groups = collections.OrderedDict()
         self.overflow = {"statements": 0, "executions": 0, "total_us": 0}
         self.overflow_keys = set()
@@ -1042,7 +1039,6 @@ class Aggregator(object):
         self.matched = 0
         self.out_of_range = 0
         self.untimed_skipped = 0
-        self.own = 0
         self.users = collections.Counter()
         self.databases = collections.Counter()
         self.span_first = None
@@ -1050,9 +1046,6 @@ class Aggregator(object):
         self.fingerprint = Fingerprints()
 
     def add(self, entry):
-        if not self.keep_own and OWN_TAG in entry.text:
-            self.own += 1
-            return
         if self.range_from or self.range_to:
             if entry.time is None:
                 self.untimed_skipped += 1
@@ -1334,10 +1327,6 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
         notes.append("%s %s cut at %s characters; their fingerprint is of the part kept." % (
             _n(stats.truncated), "statement was" if stats.truncated == 1 else "statements were",
             _n(MAX_TEXT_CHARS)))
-    if aggregator.own:
-        notes.append("%s %s myflames sent %s left out." % (
-            _n(aggregator.own), "statement" if aggregator.own == 1 else "statements",
-            "is" if aggregator.own == 1 else "are"))
     if aggregator.overflow["statements"]:
         notes.append("More than %s different statements: %s%s more were summed apart and are counted under other "
                      "statements." % (_n(MAX_FINGERPRINTS), "at least " if aggregator.overflow_more else "",
@@ -1368,7 +1357,6 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
         "notes": notes,
         "statements": shown,
     }
-    report["parse"]["excluded_own"] = aggregator.own
     return report
 
 

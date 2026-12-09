@@ -2681,8 +2681,8 @@ class TestKillSession(LockCase):
         cases = (
             (KillScenario(target=[]), 'gone', 'no longer connected'),
             (KillScenario(target=target(c9=41)), 'refused', 'the session myflames is using'),
-            (KillScenario(target=target(c5='Query', c8='/*myflames:capture*/ SELECT 1')), 'refused',
-             'running a myflames statement'),
+            # A /*myflames: comment no longer refuses; sessions myflames opened
+            # are refused by connection id (test_own_sessions).
             (KillScenario(target=target(c2='system user', c5='Connect')), 'refused', 'is a server thread (system user)'),
             (KillScenario(target=target(c2=None, c5='Daemon')), 'refused', 'is a server thread'),
         )

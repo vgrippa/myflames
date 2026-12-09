@@ -71,6 +71,18 @@ class _FakeConn(object):
         self.close()
 
 
+def _own_owner(conn, cid):
+    """Track a session myflames opened on *conn*'s endpoint (own_sessions)."""
+    from myflames import own_sessions
+
+    class Owner(object):
+        def own_connection(self):
+            return own_sessions.endpoint(conn), cid
+    owner = Owner()
+    own_sessions.track(owner)
+    return owner
+
+
 def _sessions_conn(rows, version="8.4.11", pl_rows=None, events="", history_rows=None):
     pl_rows = pl_rows if pl_rows is not None else rows
     responses = [
@@ -178,9 +190,9 @@ class TestSensitiveDigestAndSessions(unittest.TestCase):
             [102, "app", "127.0.0.1:40102", "shop", "Query", 12, "executing",
              "SET GLOBAL vsql_rest.jwt_secret = '%s'" % long_secret, len(long_secret) + 50],
             [103, "dba", "127.0.0.1:40103", "shop", "Query", 8, "executing",
-             sessions.MYFLAMES_TAG + "variable*/ SET GLOBAL vsql_rest.jwt_secret = '%s'" % secret2, 90],
+             "/*myflames:variable*/ SET GLOBAL vsql_rest.jwt_secret = '%s'" % secret2, 90],
             [104, "app", "127.0.0.1:40104", "shop", "Query", 5, "executing",
-             "SET GLOBAL vsql_rest.jwt_secret = '" + sessions.MYFLAMES_TAG + "spoof*/'", 80],
+             "/*myflames:spoof*/ SET GLOBAL vsql_rest.jwt_secret = 'x'", 80],
             [105, "app", "127.0.0.1:40105", "shop", "Sleep", 4, None, None, None],
         ]
         trx = [[105, "trx105", "RUNNING", "2026-10-12 09:59:55", 5, None, None, 1, 1, 1, 1,
@@ -189,7 +201,10 @@ class TestSensitiveDigestAndSessions(unittest.TestCase):
         conn.responses = [
             (k, _batch(trx) if k == "INNODB_TRX" else v) for k, v in conn.responses
         ]
+        # 103 is a session myflames opened (by id, own_sessions); 104 only has the comment.
+        owner = _own_owner(conn, 103)
         rep = sessions.sessions_report(conn, active_only=False, identity=True)
+        del owner
         blob = json.dumps(rep)
         self.assertNotIn(secret1, blob)
         self.assertNotIn(secret2, blob)
@@ -216,6 +231,8 @@ class TestSensitiveDigestAndSessions(unittest.TestCase):
             [202, "dba", "127.0.0.1:40202", "shop", "Query", 1, "executing",
              sessions.SESSIONS_TAG + "SHOW FULL PROCESSLIST"],
         ]
+        # 202 is the reading connection: CONNECTION_ID() comes first in the same invocation.
+        pl_rows = [["202"]] + pl_rows
         history_rows = [
             [1, "SET GLOBAL vsql_rest.jwt_secret = '%s'" % hist_secret, 1000000, 0, 0, 1, 1231,
              "ERROR 1231 (42000): Variable 'vsql_rest.jwt_secret' can't be set to the value of '%s'" % err_secret],
@@ -245,7 +262,7 @@ class TestSensitiveDigestAndSessions(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(target_session))
 
         # Now verify kill_session still matches target user, host, server_identity,
-        # and refuses own-connection queries marked with MYFLAMES_TAG.
+        # and refuses a session myflames opened (by connection id, own_sessions).
         kill_calls = {"target_reads": 0}
         identity_vals = {"version": "8.4.11", "server_uuid": uuid, "wsrep_on": "OFF", "wsrep_provider": "none"}
 
@@ -295,14 +312,14 @@ class TestSensitiveDigestAndSessions(unittest.TestCase):
         self.assertEqual(res["status"], "killed")
         self.assertEqual(res["verified"], ["connection", "server identity", "user", "host", "not this session"])
 
-        # Own myflames session setting a secret is still refused by raw MYFLAMES_TAG check.
+        # A session myflames opened that sets a secret is refused by its id.
         def own_dispatch(sql):
             if "SELECT @@version, @@performance_schema" in sql:
                 return _batch([["8.4.11", 1]])
             if "SELECT @@global.server_uuid" in sql or "SELECT @@server_uuid" in sql:
                 return _batch([[uuid, "OFF", None]])
             if "performance_schema.threads" in sql:
-                info = sessions.MYFLAMES_TAG + "variable*/ SET GLOBAL vsql_rest.jwt_secret = '%s'" % secret
+                info = "SET GLOBAL vsql_rest.jwt_secret = '%s'" % secret
                 return _batch([[78, 302, "app", "127.0.0.1:40301", "shop", "Query", 20, "executing", info, 99, uuid, "OFF", None]])
             if "INNODB_TRX" in sql or "DATA_LOCK" in sql:
                 return ""
@@ -315,6 +332,7 @@ class TestSensitiveDigestAndSessions(unittest.TestCase):
 
         own_conn = _FakeConn("8.4.11", [])
         own_conn.run = own_kill_run
+        owner = _own_owner(own_conn, 302)
         refused = locks.kill_session(
             own_conn,
             302,
@@ -333,7 +351,10 @@ class TestSensitiveDigestAndSessions(unittest.TestCase):
             settle_s=0,
             confirmed=True,
         )
+        del owner
         self.assertEqual(refused["status"], "refused")
+        self.assertIn("myflames opened", refused["message"])
+        self.assertNotIn(secret, json.dumps(refused))
 
 
 class TestConfigRedactionH2(unittest.TestCase):

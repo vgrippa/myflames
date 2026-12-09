@@ -227,18 +227,28 @@ class TestSensitiveKillResult(unittest.TestCase):
         self.assertEqual(res["target"]["info"], "SET GLOBAL vsql_rest.jwt_secret = '[redacted]'")
         self.assertEqual(res["after"]["statement"], "SET GLOBAL vsql_rest.jwt_secret = '[redacted]'")
 
-    def test_single_kill_refuses_raw_myflames_prefix_and_redacts_target(self):
+    def test_single_kill_refuses_own_session_by_id_and_redacts_target(self):
+        # The comment does not decide: connection 301 is refused because
+        # myflames opened it (own_sessions), and the target stays redacted.
         secret = "jwtOwnPrefix333"
         stmt = "/*myflames:top*/ SET GLOBAL vsql_rest.jwt_secret = '%s'" % secret
         row = [77, 301, "app", "10.0.0.5:40301", "shop", "Query", 20, "executing", stmt, 99]
         conn = _KillFakeConn(target_row=row)
+        from myflames import own_sessions
+
+        class Owner(object):
+            def own_connection(self):
+                return own_sessions.endpoint(conn), 301
+        owner = Owner()
+        own_sessions.track(owner)
         audit = dbops.AuditTrail(self.store, "kill_query", "ui", connection=self.connection)
         res = locks.kill_session(
             conn, 301, mode="query", settle_s=0, confirmed=True, audit=audit,
             expect=_make_expect(self.connection),
         )
+        del owner
         self.assertEqual(res["status"], "refused")
-        self.assertIn("running a myflames statement", res["message"])
+        self.assertIn("myflames opened", res["message"])
         self.assertNotIn(secret, json.dumps(res))
         self.assertNotIn(secret, json.dumps(self.store.audit_records()))
         self.assertEqual(res["target"]["info"], "/*myflames:top*/ SET GLOBAL vsql_rest.jwt_secret = '[redacted]'")

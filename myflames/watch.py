@@ -75,15 +75,17 @@ def _read_processlist_sessions(reader, engine, ver, ps_on, errors, notes):
     return [sessions._session(row, engine, source, None) for row in rows if row]
 
 
-def _pick_longest_statement(parsed_sessions):
+def _pick_longest_statement(parsed_sessions, own_ids=frozenset()):
+    """The longest running client statement, leaving out the sessions
+    myflames opened (*own_ids*, own_sessions.ids): by connection id, never by
+    statement text."""
     if parsed_sessions is None:
         return None
     best = None
     for s in parsed_sessions:
         if s.get("thread_kind") != "client":
             continue
-        info = s.get("info")
-        if info and sessions.MYFLAMES_TAG in info:
+        if s.get("id") in own_ids:
             continue
         if s.get("command") not in sessions.STATEMENT_COMMANDS:
             continue
@@ -217,7 +219,8 @@ def watch_report(conn, limit=DEFAULT_LIMIT):
     reader = Reader(conn, WATCH_TAG)
     threads_running = _read_threads_running(reader, errors, notes)
     parsed_sessions = _read_processlist_sessions(reader, engine, ver, ps_on, errors, notes)
-    longest_statement = _pick_longest_statement(parsed_sessions)
+    from .own_sessions import ids as own_session_ids
+    longest_statement = _pick_longest_statement(parsed_sessions, own_session_ids(conn))
     longest_waiting_statement = _pick_longest_waiting_statement(parsed_sessions)
     errors["longest_waiting_statement"] = errors["longest_statement"]
     longest_lock_wait, process = _read_longest_lock_wait(

@@ -259,9 +259,9 @@ TEXT_MATCH_CAVEATS = (
 )
 #: Background and replication threads that never carry a user statement.
 IDLE_COMMANDS = ("Sleep", "Daemon", "Binlog Dump", "Binlog Dump GTID")
-#: Capture statements written by live.py start with this comment.
-CAPTURE_TAG = "/*myflames:"
-#: Discovery statements carry the same prefix so they exclude themselves.
+#: Discovery statements carry this comment. It identifies them in the
+#: server's own lists for a reader; it never decides what is excluded (any
+#: client can write the same comment).
 DISCOVER_TAG = "/*myflames:discover*/ "
 _CONSUMERS_SQL = ("SELECT NAME, ENABLED FROM performance_schema.setup_consumers "
                   "WHERE NAME IN ('global_instrumentation', 'statements_digest')")
@@ -418,17 +418,18 @@ HELPER_DIGESTS = ("SELECT ?", "SELECT CONNECTION_ID ( )", "SELECT VERSION ( )",
 
 
 def _excluded(digest_text, sample_text):
-    """True for myflames' own statements, plan diagnostics and monitoring reads.
+    """True for plan diagnostics, monitoring reads and the fixed helper statements.
 
-    MySQL keeps the client comment in QUERY_SAMPLE_TEXT, so tagged capture
-    and discovery statements are dropped precisely. Digest text never keeps
-    comments and MariaDB has no sample column, so EXPLAIN/ANALYZE digests
-    (the shape of every capture statement) and statements that read
+    Decided by the normalized digest text only: EXPLAIN/ANALYZE digests (the
+    shape of every capture statement), statements that read
     performance_schema or the process list (the shape of every discovery
-    statement) are excluded by their normalized text as well.
+    statement) and the exact helper statements in :data:`HELPER_DIGESTS`.
+    Digest text keeps no comments (the lexer skips them before any token
+    reaches the digest: MySQL sql/sql_lex.cc:1931-1936 and 1938 onward,
+    MariaDB sql/sql_lex.cc:2401-2407, MY_LEX_COMMENT and MY_LEX_LONG_COMMENT
+    go back to MY_LEX_START without a token), so a ``/*myflames:`` comment in a statement, its
+    sample text included, never hides it. *sample_text* is not read.
     """
-    if sample_text and CAPTURE_TAG in sample_text:
-        return True
     # Digest text quotes identifiers (SET SESSION `optimizer_trace` = ?), so
     # compare without backticks.
     text = " ".join((digest_text or "").replace("`", "").upper().split())
@@ -1041,9 +1042,6 @@ def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=F
     conditions = ["DIGEST IS NOT NULL", "DIGEST_TEXT IS NOT NULL"]
     if has_sample:
         columns += ", QUERY_SAMPLE_TEXT"
-        if exclude:
-            conditions.append("(QUERY_SAMPLE_TEXT IS NULL OR LOCATE('%s', QUERY_SAMPLE_TEXT) = 0)"
-                              % CAPTURE_TAG)
     # Attribution counters come last, so rows read before they existed (and
     # replayed answers) keep their column positions. With *detail*, the
     # optional MySQL columns and the New flag follow them.

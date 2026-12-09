@@ -2882,8 +2882,14 @@ def read_target(conn, engine, ps_on, connection_id, server_identity=False):
     return session, own
 
 
-def _kill_problem(target, own, cid, mode, expect):
-    """(status, message) when myflames must not send the KILL, else None."""
+def _kill_problem(target, own, cid, mode, expect, own_ids=frozenset()):
+    """(status, message) when myflames must not send the KILL, else None.
+
+    *own* is CONNECTION_ID() of the connection that read the target; *own_ids*
+    are the sessions myflames holds open on this endpoint (own_sessions.ids).
+    Both are connection ids the server gave; the statement text never decides
+    (any client can start its SQL with a /*myflames: comment).
+    """
     if target is None:
         return "gone", ("Connection %d is no longer connected, so there is nothing to end. Refresh the "
                         "lock report." % cid)
@@ -2891,9 +2897,9 @@ def _kill_problem(target, own, cid, mode, expect):
         return "refused", GROUP_REPLICATION_KILL_REASON
     if own is not None and own == cid:
         return "refused", "Connection %d is the session myflames is using; it never ends itself." % cid
-    if (target.get("info") or "").lstrip().startswith("/*myflames:"):
-        return "refused", ("Connection %d is running a myflames statement. Stop it from the myflames "
-                           "workspace or command that started it." % cid)
+    if cid in own_ids:
+        return "refused", ("Connection %d is a session myflames opened (a Query editor tab or a Run "
+                           "analysis). Stop it from the place that started it." % cid)
     user, command = target.get("user"), target.get("command") or ""
     if not user or user in _SERVER_THREAD_USERS or command == "Daemon" or command.startswith("Binlog Dump"):
         return "refused", ("Connection %d is a server thread (%s), not a client session; myflames does "
@@ -3241,7 +3247,7 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
     and version, all text). ``confirmed`` must be literally True. Policy and
     identity gates also apply to direct callers. The session is re-read; myflames refuses when it
     is gone, is now a different session (an id reused, or COM_CHANGE_USER),
-    its transaction changed, it is this session or a myflames statement, it
+    its transaction changed, it is this session or one myflames opened (by id), it
     is a server thread, it holds a prepared XA transaction (MySQL: ending the
     session releases nothing), or KILL QUERY would
     not help (an idle session). A "Killed" command alone does not refuse KILL
@@ -3346,7 +3352,8 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
                       "Nothing was sent. Refresh and review again.", "identity_unavailable")
     if raw_target is not None and not same_reviewed_value(raw_target.get("server_identity"), identity):
         return refuse("The server identity is missing or changed after confirmation; nothing was sent.")
-    problem = _kill_problem(raw_target, own, connection_id, mode, expect)
+    from .own_sessions import ids as own_session_ids
+    problem = _kill_problem(raw_target, own, connection_id, mode, expect, own_session_ids(conn))
     if problem:
         result["status"], result["message"] = problem
         if audit is not None:

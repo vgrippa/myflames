@@ -89,10 +89,10 @@ def _budget():
 
 
 SCHEMA_VERSION = "sessions-1.0"
-#: Sessions statements carry the myflames prefix so ``top`` excludes them.
+#: Sessions statements carry the myflames prefix. It names them for a reader
+#: of the server's lists; it never decides what is myflames' own (any client
+#: can write the same comment): see own_sessions and _assess.
 SESSIONS_TAG = "/*myflames:sessions*/ "
-#: Statements tagged by any myflames tool (capture, discovery, server views).
-MYFLAMES_TAG = "/*myflames:"
 #: Long-running statement and open-transaction ages, in seconds (watch, problem).
 LONG_RUNNING_S = (10, 60)
 TRX_AGE_S = (10, 60)
@@ -526,13 +526,18 @@ def _session(row, engine, source, trx):
     return session
 
 
-def _assess(session):
-    """Flags, status and why for one session (see RULES)."""
+def _assess(session, own_ids=frozenset()):
+    """Flags, status and why for one session (see RULES).
+
+    ``own_connection`` comes only from *own_ids*, the connection ids myflames
+    read with CONNECTION_ID() on its own open sessions (own_sessions.ids),
+    never from the statement text.
+    """
     flags, statuses, why = [], [], []
     trx = session["trx"]
     seconds = session["time_s"]
     system = session["thread_kind"] != "client"
-    own = bool(session["info"] and session["info"].lstrip().startswith(MYFLAMES_TAG))
+    own = session["id"] in own_ids
     if system:
         flags.append("system_thread")
     if own:
@@ -765,19 +770,26 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
             except ConnectorError:
                 pass
         try:
-            raw_rows = reader.rows("SHOW FULL PROCESSLIST")
+            # SHOW has no WHERE: read this connection's id in the same client
+            # invocation and drop that row, the way the other sources filter
+            # ID <> CONNECTION_ID(). The id row is the only one-cell row.
+            raw_rows = reader.rows("SELECT CONNECTION_ID(); " + SESSIONS_TAG + "SHOW FULL PROCESSLIST")
         except ConnectorError as exc:
             if denied(exc):
                 raise ValueError("This user cannot run SHOW FULL PROCESSLIST: %s" % reason(exc))
             raise ValueError("Could not read SHOW FULL PROCESSLIST: %s" % reason(exc))
+        reading_id = None
+        if raw_rows and len(raw_rows[0]) == 1:
+            reading_id = _int(raw_rows[0][0])
+            raw_rows = raw_rows[1:]
         rows = []
         for r in raw_rows:
             if not r:
                 continue
             info_val = r[7] if len(r) > 7 else None
-            if info_val and SESSIONS_TAG.strip() in info_val:
-                continue
             id_val = _int(r[0])
+            if reading_id is not None and id_val == reading_id:
+                continue
             user_val = r[1] if len(r) > 1 else None
             host_val = r[2] if len(r) > 2 else None
             db_val = r[3] if len(r) > 3 else None
@@ -811,7 +823,9 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
     by_conn, every, process, trx_checked = _read_transactions(reader, notes)
     history = _history_list(reader, server, status, notes, process)
 
-    sessions = [_assess(_session(row, server.engine, source, by_conn.get(_int(row[0]))))
+    from .own_sessions import ids as own_session_ids
+    own_ids = own_session_ids(conn)
+    sessions = [_assess(_session(row, server.engine, source, by_conn.get(_int(row[0]))), own_ids)
                 for row in rows if row]
     by_id = {s["id"]: s for s in sessions}
     from .ddl_progress import read_progress, session_native_rows

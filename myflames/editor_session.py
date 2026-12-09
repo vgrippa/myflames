@@ -1250,6 +1250,18 @@ class EditorSession(EditorInsights):
         self._closing = False  # Permanent across startup attempts.
         self._owner_registry = None
         self._init_client_state()
+        # Processlist, Watch and Kill recognize this tab's session by the
+        # CONNECTION_ID() it read at login (own_sessions), never by its tag.
+        from . import own_sessions
+        self._own_endpoint = own_sessions.endpoint(options)
+        own_sessions.track(self)
+
+    def own_connection(self):
+        """``(endpoint key, connection id)`` while this tab's session is open, else None."""
+        cid = self.connection_id
+        if self.ended or not cid:
+            return None
+        return self._own_endpoint, cid
 
     def _init_client_state(self):
         """Initialize one client, preserving the tab's locks and readiness event.

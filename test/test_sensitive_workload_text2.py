@@ -204,20 +204,28 @@ class TestC4RawInfoTransactionScopeAndOwnConnection(unittest.TestCase):
         self.assertIn("[redacted]", row["info"])
         self.assertNotIn("audit_write", row["info"])
 
-    def test_own_connection_computed_from_raw_info_before_redaction(self):
+    def test_own_connection_comes_from_the_connection_id_not_the_text(self):
         secret = "own_raw_secret_555"
         rows = [
             [103, "dba", "10.0.0.5:40103", "shop", "Query", 8, "executing",
-             sessions.MYFLAMES_TAG + "variable*/ SET GLOBAL vsql_rest.jwt_secret = '%s'" % secret, 90],
+             "SET GLOBAL vsql_rest.jwt_secret = '%s'" % secret, 90],
             [104, "app", "10.0.0.5:40104", "shop", "Query", 5, "executing",
-             "SET GLOBAL vsql_rest.jwt_secret = '" + sessions.MYFLAMES_TAG + "spoof*/'", 80],
+             "/*myflames:variable*/ SET GLOBAL vsql_rest.jwt_secret = 'x'", 80],
             [105, "app", "10.0.0.5:40105", "shop", "Query", 5, "executing",
-             "SELECT '" + sessions.MYFLAMES_TAG + "spoof*/'", 50],
+             "SELECT '/*myflames:spoof*/'", 50],
         ]
         conn = _sessions_conn(rows)
-        # Even if redaction replaces the whole statement (e.g. budget exhaustion), own_connection uses raw info.
+        from myflames import own_sessions
+
+        class Owner(object):
+            def own_connection(self):
+                return own_sessions.endpoint(conn), 103
+        owner = Owner()
+        own_sessions.track(owner)
+        # Even when redaction replaces the whole statement (budget exhaustion), the flag holds.
         with mock.patch.object(sessions, "REDACT_CPU_BUDGET_S", 0.0):
             rep = sessions.sessions_report(conn, active_only=False)
+        del owner
         by_id = {s["id"]: s for s in rep["sessions"]}
         self.assertIn("own_connection", by_id[103]["flags"])
         self.assertNotIn("own_connection", by_id[104]["flags"])
