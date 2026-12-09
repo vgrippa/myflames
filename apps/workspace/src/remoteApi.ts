@@ -12,6 +12,8 @@ export type RemoteAccess = {
   unit: string | null;
   revision: number;
   valid: boolean;
+  /** Why an invalid link is stale when the SSH connection's host or port was edited; null otherwise. */
+  stale_reason?: string | null;
 };
 
 export type RemoteAccessSuggestion = {
@@ -232,8 +234,18 @@ export type RemoteLink = {
   state: "linked" | "stale" | "missing";
 };
 
-export function remoteAccessList(signal?: AbortSignal): Promise<{ links: RemoteLink[] }> {
-  return api<{ links: RemoteLink[] }>("remote/access/list", {}, signal);
+/** The Cluster place's Galera node SSH settings (Node access) of one database
+ * connection; ssh_connection_id is null when node access has no SSH link. */
+export type GaleraNodeLink = {
+  profile_id: string;
+  ssh_connection_id: string | null;
+  state: "linked" | "stale" | "missing";
+};
+
+export type RemoteLinks = { links: RemoteLink[]; galera_nodes?: GaleraNodeLink[] };
+
+export function remoteAccessList(signal?: AbortSignal): Promise<RemoteLinks> {
+  return api<RemoteLinks>("remote/access/list", {}, signal);
 }
 
 export function remoteAccessSave(

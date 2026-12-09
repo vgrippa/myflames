@@ -1908,7 +1908,7 @@ class TestProfilePasswordAPI(unittest.TestCase):
         self.assertIsNone(dbops.gate(after_leave, True))
 
         # Deleting the group also keeps the saved connections and their loop running.
-        store.save_connection_group('mf-loop', [p1['id'], p2['id']])
+        store.save_connection_group('mf-loop', [p1['id'], p2['id']], previous_name='mf-loop')
         store.delete_connection_group('mf-loop')
         after_delete_group = state['decision_reader']()
         self.assertEqual(replication._policy_key(after_delete_group), ('production', False))

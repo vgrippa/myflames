@@ -533,9 +533,17 @@ class ClusterRecoveryAPITests(GroupCase):
         self.enable_runs()
         current = self.ssh_records[self.names[0]]
         draft = {key: current[key] for key in ssh_connections._FIELDS}
-        for user in ('dbadmin', 'operator', '', 'root'):
+        for user in ('operator', '', 'root', 'dbadmin'):
             with self.subTest(user=user):
                 ssh_connections.save(self.store, {'connection': dict(draft, id=current['id'], user=user)})
+                # A login change bumps the node access revision: a report
+                # collected before it refuses until collected again.
+                with self.assertRaisesRegex(
+                        ValueError, r'Node access or installation changed\. Collect again; nothing was run\.'):
+                    self.command_rows(report, self.names[0])
+                with self.transport():
+                    report = self.collect(report['session'])
+                report = self.evidence(report, self.names[0], 'stopped')
                 with mock.patch.object(connector, 'MySQLConnection') as sql, \
                         mock.patch.object(sftp, 'SftpSession') as files, \
                         self.host_run() as runner:
@@ -915,7 +923,8 @@ class ClusterRecoveryAPITests(GroupCase):
         new_host = 'replacement.ssh.example'
         draft = {key: ssh[key] for key in ssh_connections._FIELDS}
         ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host=new_host)})
-        # A copied grastate alone must not transfer authority to another host.
+        # A host change marks the node link stale, so collect reads nothing from
+        # the new host and drops the recovered position.
         self.files[new_host] = copy.deepcopy(self.files[ssh['host']])
         key_file = ssh_connections.known_hosts_file(self.store)
         line = next(line for line in Path(key_file).read_text(encoding='ascii').splitlines()
@@ -924,11 +933,135 @@ class ClusterRecoveryAPITests(GroupCase):
             output.write(line.replace(ssh['host'], new_host, 1) + '\n')
         with self.transport():
             report = self.collect(report['session'])
-        self.assertTrue(any(session.record['host'] == new_host for session in self.file_sessions))
+        self.assertFalse(any(session.record['host'] == new_host for session in self.file_sessions))
         node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+        self.assertEqual(node['ssh'], 'none')
+        self.assertIsNone(node['evidence']['source'])
+        self.assertIsNone(node['evidence']['seqno'])
+        self.assertIsNone(node['running'])
+
+    def test_plain_collect_drops_recovered_position_after_ssh_save_that_keeps_the_node_revision(self):
+        # A non-target SSH edit (here the remote directory) changes the SSH
+        # record's hash but neither the link nor the node revision, so only the
+        # SSH-record guard in _apply_files can drop the recovered position.
+        report = self.recover_position(self.prepare_stopped(), self.names[0])
+        ssh = self.ssh_records[self.names[0]]
+        before = self.store.galera_node_effective(self.names[0])
+        draft = {key: ssh[key] for key in ssh_connections._FIELDS}
+        ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], remote_dir='/srv/other')})
+        after = self.store.galera_node_effective(self.names[0])
+        self.assertIsNotNone(after)
+        self.assertEqual(after['revision'], before['revision'])
+        with self.transport():
+            report = self.collect(report['session'])
+        node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+        self.assertEqual(node['ssh'], 'linked')
         self.assertEqual(node['evidence']['source'], 'grastate')
         self.assertEqual(node['evidence']['seqno'], '-1')
         self.assertIsNone(node['running'])
+
+    def test_stale_node_link_is_cleared_only_by_the_node_access_save(self):
+        node = self.names[0]
+        for name in self.names:
+            self.link(name, user='operator', sudo=True)
+        with self.transport():
+            report = self.collect()
+        ssh = self.ssh_records[node]
+        draft = {key: ssh[key] for key in ssh_connections._FIELDS}
+        ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host='replacement.ssh.example')})
+        for step in ('stale', 'after link save'):
+            with self.transport():
+                report = self.collect(report['session'])
+            record = self.store.galera_node_get(node)
+            self.assertEqual(record['bound'].get('stale_reason'), 'ssh_target_changed', step)
+            self.assertEqual(record['ssh_connection_id'], ssh['id'], step)
+            self.assertIsNone(self.store.galera_node_effective(node), step)
+            access = self.store.remote_access_get(node)
+            self.store.remote_access_save(node, {'ssh_connection_id': ssh['id'], 'unit': access['unit']},
+                                          expect_revision=access['revision'])
+        # Entered install facts stay in the session too: no node access save.
+        with self.transport():
+            self.evidence(report, node, 'install', facts={'kind': 'systemd', 'unit': 'mysql.service'})
+        record = self.store.galera_node_get(node)
+        self.assertEqual(record['bound'].get('stale_reason'), 'ssh_target_changed')
+        self.assertIsNone(self.store.galera_node_effective(node))
+
+    def test_node_limit_names_the_ssh_change_for_a_link_stale_by_the_ssh_edit(self):
+        node = self.names[0]
+        for name in self.names:
+            self.link(name)
+        ssh = self.ssh_records[node]
+        draft = {key: ssh[key] for key in ssh_connections._FIELDS}
+        ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host='replacement.ssh.example')})
+        with self.transport():
+            report = self.collect()
+        row = next(row for row in report['nodes'] if row['node'] == node)
+        text = json.dumps(row)
+        self.assertIn("host or port changed", text)
+        self.assertNotIn('earlier topology or endpoint', text)
+
+    def test_stale_mark_survives_ssh_edit_between_check_and_sql_save(self):
+        node = self.names[0]
+        for name in self.names:
+            self.link(name, user='operator', sudo=True)
+        ssh = self.ssh_records[node]
+        draft = {key: ssh[key] for key in ssh_connections._FIELDS}
+        # Node record is already stale for a topology change (no stale_reason, no revision guard).
+        self.store.delete_connection_group('G')
+        self.store.save_connection_group('G', self.names)
+        original = cluster_recovery._save_record
+        fired = []
+
+        def edit_then_save(workspace, profile_id, value, guard):
+            if profile_id == node and not fired:
+                fired.append(True)
+                ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host='replacement.ssh.example')})
+            return original(workspace, profile_id, value, guard)
+
+        with self.transport(), mock.patch.object(cluster_recovery, '_save_record', side_effect=edit_then_save):
+            self.collect()
+        self.assertTrue(fired)
+        stored = self.store.galera_node_get(node)
+        self.assertEqual(stored['bound'].get('stale_reason'), 'ssh_target_changed')
+        self.assertIs(stored['sudo'], False)
+        self.assertIsNone(self.store.galera_node_effective(node))
+        access = self.store.remote_access_get(node)
+        self.store.remote_access_save(node, {'ssh_connection_id': ssh['id'], 'unit': access['unit']},
+                                      expect_revision=access['revision'])
+        self.assertEqual(self.store.galera_node_get(node)['bound'].get('stale_reason'), 'ssh_target_changed')
+        self.assertIsNone(self.store.galera_node_effective(node))
+
+    def test_stale_node_install_evidence_keeps_sql_facts_and_checks_sql_identity(self):
+        control, node = self.names[1], self.names[0]
+        for name in self.names:
+            self.link(name, user='operator', sudo=True)
+        with self.transport():
+            report = self.collect()
+        ssh = self.ssh_records[node]
+        draft = {key: ssh[key] for key in ssh_connections._FIELDS}
+        ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host='replacement.ssh.example')})
+        with self.transport():
+            report = self.collect(report['session'])
+        # Entered engine/product contradicting the session's SQL read is refused just like a valid node.
+        for name in (control, node):
+            with self.subTest(name=name), self.transport(), \
+                    self.assertRaisesRegex(ValueError, 'installation identity differs from the last SQL read'):
+                self.evidence(report, name, 'install', facts={'kind': 'unknown', 'engine': 'mysql', 'product': 'pxc'})
+        # One entered fact merges with the session's SQL facts instead of clearing them.
+        for name in (control, node):
+            with self.transport():
+                report = self.evidence(report, name, 'install', facts={'kind': 'systemd', 'unit': 'entered.service'})
+        rows = {row['node']: row['install'] for row in report['nodes']}
+        self.assertEqual(rows[node]['unit'], 'entered.service')
+        self.assertEqual(rows[node]['datadir'], rows[control]['datadir'])
+        self.assertIsNotNone(rows[node]['datadir'])
+        self.assertEqual(rows[node]['state_dir'], rows[control]['state_dir'])
+        self.assertIsNotNone(rows[node]['state_dir'])
+        self.assertEqual(rows[node]['config'].get('pc.recovery'), rows[control]['config'].get('pc.recovery'))
+        self.assertIsNotNone(rows[node]['config'].get('pc.recovery'))
+        stored = self.store.galera_node_get(node)
+        self.assertEqual(stored['bound'].get('stale_reason'), 'ssh_target_changed')
+        self.assertIsNone(self.store.galera_node_effective(node))
 
     def test_plain_collect_drops_recovered_position_when_sql_answers(self):
         report = self.recover_position(self.prepare_stopped(), self.names[0])
@@ -2637,6 +2770,36 @@ class ClusterRecoveryAPITests(GroupCase):
         path.write_text(path.read_text(encoding='ascii').replace(
             saved['host'] + ' ', '[%s]:2222 ' % saved['host']), encoding='ascii')
         self.enable_runs()
+        # Before re-linking, the port change left both links stale and nothing is read from the host.
+        self.assertIsNone(self.store.remote_access_effective(self.names[0]))
+        self.assertIsNone(self.store.galera_node_effective(self.names[0]))
+        before_relink = []
+        def files_before(**kwargs):
+            before_relink.append(kwargs)
+            return FileTransport(self, {'host': kwargs['spec']['ssh_host']})
+        with self.transport(), mock.patch.object(sftp, 'SftpSession', side_effect=files_before):
+            report = self.collect(report['session'])
+        self.assertFalse([kw for kw in before_relink if kw['spec']['ssh_host'] == saved['host']])
+        stale_node = next(row for row in report['nodes'] if row['node'] == self.names[0])
+        self.assertEqual(stale_node['ssh'], 'none')
+        # Re-link in the required order: save Remote management, save Galera node access
+        # (which clears old install facts), then detect the engine again before recovery.
+        stale_access = self.store.remote_access_get(self.names[0])
+        self.store.remote_access_save(
+            self.names[0], {'ssh_connection_id': saved['id'], 'unit': stale_access['unit']},
+            expect_revision=stale_access['revision'])
+        self.request_api('node', dict(
+            connection=self.connection, profile_id=self.names[0],
+            ssh_connection_id=saved['id'], sftp_state_dir='/data', sudo=False))
+        self.assertIsNone(self.store.galera_node_effective(self.names[0])['install'])
+        with self.transport():
+            report = self.collect(report['session'])
+        self.assertTrue(any(row['id'] == 'need-engine' for row in self.command_rows(report, self.names[0])))
+        self.clients.failures.pop(self.names[0] + '.example')
+        with self.transport():
+            report = self.collect(report['session'])
+        report = self.evidence(report, self.names[0], 'install', facts=recovery_fixtures.installation())
+        self.clients.failures[self.names[0] + '.example'] = connector.ConnectorError('Connection refused')
         seen = []
         def files(**kwargs):
             seen.append(kwargs)
@@ -2650,6 +2813,9 @@ class ClusterRecoveryAPITests(GroupCase):
                                                 truncated=False, reason=None)) as runner:
                 self.run_review(report, self.names[0], review)
         self.assertTrue(seen)
+        self.assertTrue(any(
+            kw['spec']['ssh_host'] == saved['host'] and kw['spec'].get('ssh_port') == 2222
+            for kw in seen))
         for kwargs in seen:
             host = kwargs['spec']['ssh_host']
             port = kwargs['spec'].get('ssh_port') or 22

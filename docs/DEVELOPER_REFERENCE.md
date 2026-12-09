@@ -2817,7 +2817,7 @@ Saved connections and their saved passwords are managed in the Connections UI
   (`connection_groups.IDENTITY_FIELDS`: `server_uuid`, `gr_group_name`,
   `cluster_kind`, `cluster_name`, `cluster_id`, `clusterset_id`,
   `clusterset_name`, `wsrep_cluster_uuid`, `wsrep_node_uuid`, plus
-  `source_uuids` and `recorded_at`), neither secret. `group` is returned by `/api/profiles/list|save`
+  `source_uuids`, `router_hosts`, `member_role` and `recorded_at`), neither secret. `group` is returned by `/api/profiles/list|save`
   (`_present` defaults it to `""`) and accepted by
   `/api/profiles/save` (`value.group`; omitting `group` on an update preserves
   the stored value, and `forget_password` keeps both `group` and
@@ -2841,12 +2841,18 @@ Saved connections and their saved passwords are managed in the Connections UI
   `server_uuid` and `source_uuids`, never a Group Replication group name (only
   the Cluster read is authoritative for `CLUSTER_IDENTITY_FIELDS`).
   `record_topology_identity` replaces or clears only the fields the view
-  inspected (`set(identity) & (set(IDENTITY_FIELDS) | {"source_uuids"})`),
+  inspected (`set(identity) & (set(IDENTITY_FIELDS) | {"source_uuids", "router_hosts", "member_role"})`),
   leaving fields owned by the other view intact unless a previously recorded `server_uuid` changed on
   the same endpoint (which drops the previous identity first); string values
-  over 128 characters and `source_uuids` lists with more than 32 entries (or an
-  entry over 128 characters) are refused (clearing that inspected field), never
-  truncated, and an identity write error never fails the status read.
+  over 128 characters, `source_uuids` lists with more than 32 entries (or an
+  entry over 128 characters), `router_hosts` lists with more than 32 entries
+  (or an entry over 255 characters), and `member_role` values outside
+  `("primary", "secondary")` are refused (clearing that inspected field), never
+  truncated, and an identity write error never fails the status read. InnoDB
+  Cluster reads record `router_hosts` from `v2_routers.address` (other Cluster
+  reads clear `router_hosts` while Replication reads preserve it), and Group
+  Replication / InnoDB Cluster reads (excluding read replicas) record the local
+  member's `member_role` (`"primary"` or `"secondary"`).
   Existing consenting topology probes run standard database queries inside
   `dbops.TargetEvidenceConnection`, reading the identity variables,
   `server_uuid` and `wsrep_gcomm_uuid` in one bound session and recording
@@ -11961,8 +11967,9 @@ Database diagram (`SchemaDiagram.tsx`, `schema-diagram.css`): choosing a databas
 #### Connections area: Map and List
 
 Contract for the Home > Connections pane (`Connections.tsx`,
-`connectionsModel.ts`, `connectionsFilter.ts`, `ConnectionsMap.tsx`,
-`ConnectionsSections.tsx`, `ConnectionsInspector.tsx`, `ServerLinkSheet.tsx`):
+`connectionsModel.ts`, `connectionsFilter.ts`, `connectionsIdentity.ts`,
+`ConnectionsMap.tsx`, `ConnectionsSections.tsx`, `ConnectionsInspector.tsx`,
+`ServerLinkSheet.tsx`):
 
 - **No session opens**: nothing in the Connections area opens a database or SSH
   session to draw or list anything. `Connections.tsx` builds `ConnectionsData`
@@ -11985,14 +11992,29 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     `ssh_connections.get()` leaves `group` out of the transport record (open
     file transfers and host reads are not interrupted).
   - **Server connection** (`ConnServer`: `{profile_id, ssh_connection_id, unit,
-    state}` with `LinkState` `"linked" | "stale" | "missing"`): a database
-    connection whose Remote management links an SSH connection on the same
-    host (`remote/access/*`, `RemoteSettings.tsx`). Not a new stored object: it
-    is that link. At most one per database connection; one SSH connection may
-    serve several database connections (several `mysqld` instances on one host).
-    In `POST /api/remote/access/list`, a link that is both stale and missing
-    reads `"stale"`; deleting an SSH connection clears its links (phase 1), so
-    `"missing"` only appears for older records.
+    state, source?, galera?}` with `LinkState` `"linked" | "stale" | "missing"`):
+    a database connection whose Remote management links an SSH connection on the
+    same host (`remote/access/*`, `RemoteSettings.tsx`), or whose Cluster place
+    Galera node SSH settings (`galera_node` record, returned alongside `links`
+    as `galera_nodes` by `POST /api/remote/access/list` via
+    `WorkspaceStore.galera_node_links()`, without changing storage or sync
+    rules) record an SSH connection with no Remote management link
+    (`source: "galera"`). Not a new stored object: it is that link. At most one
+    per database connection; one SSH connection may serve several database
+    connections (several `mysqld` instances on one host). In
+    `POST /api/remote/access/list`, a link that is both stale and missing reads
+    `"stale"`; deleting an SSH connection clears its links (phase 1), so
+    `"missing"` only appears for older records. Both Map cards and List rows
+    surface Galera-only server connections (`Galera node SSH`, with `"Needs
+    review"` when stale) and linked Remote management rows whose Galera node
+    settings differ (`Node access differs`). When a node's Galera node SSH
+    settings and Remote management link differ (Galera-only link, stale or
+    missing Galera node binding, different SSH IDs, or stale/missing Remote
+    management link), `ServerInspector` checks the Remote management state
+    before claiming Remote management applies, notes when a stale node is
+    outside a topology, and offers the matching fix (`Link SSH connection
+    again…` or `Open topology <name>` (opens at once, so no ellipsis), keeping `Link SSH connection…` whenever no
+    link-fix button renders).
   - **Topology** (`ConnTopology`: `{name, type, read_only, profile_ids,
     ssh_ids}`): a named set of members (formerly "group connection"), with
     `type` the strictest member type and `read_only` true only when every
@@ -12145,6 +12167,41 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     (`onEditTopology`), `Delete topology…` (`onDeleteTopology`).
   - Double click (or Enter on a list row) uses a database or server connection,
     opens a topology, or edits an SSH connection.
+- **Cluster identity, roles, Router host labels and topology suggestions
+  (`connectionsIdentity.ts`)**: derived strictly from saved `topology_identity`
+  metadata on profiles (never guessed from connection names or ports, and never
+  opening a session).
+  - **Cluster kind and name**: topology cards and `TopologyInspector` show the
+    cluster kind and recorded name when every database member's saved identity
+    agrees (`Galera`, `Percona XtraDB Cluster`, `InnoDB Cluster`, `Group
+    Replication`, `InnoDB ClusterSet`, or `Replication` when all members form
+    one connected replication component through saved `server_uuid`/`source_uuids`
+    links or shared recorded `source_uuids`). When members disagree or
+    nothing has been recorded, they display `"Kind not read yet"`.
+  - **Member roles and read time**: database member cards and the inspector show
+    the member's last known role (`primary`, `secondary`, `source`, `replica`,
+    `source and replica`, or `node` for Galera/PXC) together with
+    `"Last read <time>"` when `recorded_at` is present.
+  - **InnoDB Cluster Router host labels**: in an `InnoDB Cluster` or
+    `InnoDB ClusterSet` topology, an SSH member whose host matches any member's
+    saved `router_hosts` (case-insensitive, port/brackets stripped) is labelled
+    `"Router host"`; other SSH members of that topology are labelled
+    `"SSH host"` (on Map cards, in the List SSH table, and in the Topology and
+    SSH inspectors).
+  - **Create topology from this cluster**: when two or more saved database
+    connections share `wsrep_cluster_uuid`, `gr_group_name`, `cluster_id` or
+    `clusterset_id` but are not all in one topology together, the Map shows a
+    suggestion hint (`.cmap-suggestions`, marked `data-cobs` so link lines route
+    around it) and the inspector shows a **Same cluster** section, each with a
+    **Create topology from this cluster** button that opens `GroupEditorSheet`
+    pre-filled with those members and the cluster's suggested name
+    (`initialName`). Each identity is the server's own report, so the hint
+    says the connections "reported the same" cluster, the suggestion is named
+    only when every member reports the same cluster name (otherwise the kind
+    label), the name is cleaned with the store's rule (no Cc, Cf or Cs
+    characters, trimmed, 80) before the taken-name check, and the editor shows
+    the evidence (kind, identifier and each member's own claim). Tests: `connections-filter.mjs`, `connections-hub.mjs`,
+    `test/test_connection_groups.py`, `test/test_connections_area.py`.
 - **Lazy loading and entry-chunk boundary**: `ConnectionsHub`, `ConnectionsMap`,
   `ServerConnectionsSection`, `SshConnectionsSection` and `ConnectionsInspector`
   keep the four-area UI out of the entry chunk; the views and inspector are
@@ -13719,7 +13776,45 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
   profile's `ENDPOINT_FIELDS` invalidates the link (`valid: false`, kept for
   display until saved again). Deleting a profile removes its `remote_access`
   row in the same commit; deleting an SSH connection clears
-  `ssh_connection_id` and bumps `revision` in the same commit. Record-kind
+  `ssh_connection_id` and bumps `revision` in the same commit.
+  Editing an SSH connection's `host` or `port`
+  (`_ssh_target_changed` answers `machine`) marks every Remote management
+  and Galera node link that uses it stale in the same commit (stale
+  endpoint binding, `bound.stale_reason: ssh_target_changed`, Galera
+  `sudo: false`, `revision` bumped): the link may now reach another
+  machine, so nothing reads that host until the link is saved again, and
+  saving Galera node access again clears its install facts. Editing only
+  `user` (`user`) keeps the links valid, resets the Galera `sudo` opt-in
+  and bumps every `revision`, so reviews and recovery reports collected for
+  the old login refuse with "collect again". The link lists return
+  `stale_reason`, and the Connections inspector says "The SSH connection's
+  host or port changed. Link it again." `remote_service.access` returns
+  the same `stale_reason` (null for an endpoint change); the connection
+  form's Remote management section starts with no SSH connection chosen
+  whenever `valid` is false, keeps Save link disabled until one is chosen,
+  shows the "Check tests the saved link" hint only when an SSH connection is
+  chosen and shows the sentence of the recorded reason; `ServerLinkSheet`
+  likewise names the SSH change when `stale_reason` is set, and Cluster's
+  node limit names the SSH change. Both the SSH edit cascade and the SSH
+  delete cascade (`_delete_ssh_connection`) use `_cascade_revision` (and
+  `_remove_galera_node` and `_remove_remote_access` use the same fallback),
+  so a damaged revision clock never skips a link or blocks removal. A stored
+  `remote_access` row must carry all five fields (`profile_id` included),
+  matching `_galera_stored`. `galera_node_save` enforces the stale-mark rule
+  inside its transaction, refusing to replace a record whose stored `bound`
+  carries `stale_reason` unless `clear_stale=True` (passed only from
+  Cluster's Node access save path, `_save_node`). While a node record carries
+  `stale_reason`, Cluster keeps SQL and entered install facts in the
+  session (merging entered facts against the session node's `install` and
+  `provenance` and checking identity against the session's SQL read) and
+  saves nothing over it, so only the Node access form clears the mark (one
+  Remote management save does not relink the node). Per-view identity times
+  (`cluster_recorded_at`, `replication_recorded_at`, `server_recorded_at`)
+  survive `cleanIdentity`, and a card's role shows the time of the view its
+  role came from (for `source`, the newest `replication_recorded_at` among
+  members naming it; for `source and replica`, the older of the two times;
+  no time when none is recorded). Tests: `test/test_ssh_connections.py`,
+  `test/test_remote_access_store.py`, `test/test_cluster_recovery_api.py`. Record-kind
   guards refuse collisions on both Remote management and Galera-side writes.
 - **Migration and Galera sync**: on store open, `_migrate_remote_access`
   idempotently creates a `remote_access` record (`unit: null`) for each
