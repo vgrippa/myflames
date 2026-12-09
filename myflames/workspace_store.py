@@ -3662,8 +3662,11 @@ _AUDIT_SCRUB_BUDGET_SECONDS = 0.5
 # Version 4 redacts every audit row (not only rows naming an inventory
 # variable), stores the credential message for failed credential statements,
 # and adds saved queries as a scrub source.
+# Version 5 (3.7.1) re-scrubs copies stored by 3.7.0 with the wider redaction:
+# RDS 8.4 procedure names, hex and bit call arguments, call values behind
+# balanced groups and SSL material.
 # SQL fragments here are constants, never data loaded from the marker.
-_AUDIT_SCRUB_VERSION = 4
+_AUDIT_SCRUB_VERSION = 5
 _AUDIT_SCRUB_SOURCES = (
     ('', 'audit', 'statements, target, verified, policy, message, after, operation, status, error_code', '', ()),
     ('history_', 'records', 'payload', ' AND kind = ?', (HISTORY_KIND,)),

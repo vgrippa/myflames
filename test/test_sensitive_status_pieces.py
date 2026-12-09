@@ -20,6 +20,7 @@ BARE = "SET GLOBAL vsql_rest.jwt_secret = %s" % SECRET
 # prints 30 bytes of each field of a locked record
 # (storage/innobase/rem/rem0rec.cc:1542-1547).
 _SLOW_ASC = "SET PASSWORD=0b01\\\\,SET PASSWO"
+_ORDINARY_ASC = "order 1042 shipped to Lisbon"
 
 
 def _record(fields, asc=_SLOW_ASC, heap=2):
@@ -29,9 +30,10 @@ def _record(fields, asc=_SLOW_ASC, heap=2):
     return "\n".join(out)
 
 
-def _deadlock_status(chars, statement="UPDATE t SET a = 1 WHERE id = 2"):
+def _deadlock_status(chars, statement="UPDATE t SET a = 1 WHERE id = 2", asc=_SLOW_ASC):
     """A status whose LATEST DETECTED DEADLOCK holds about *chars* characters
-    of record dumps (probe v6, v10)."""
+    of record dumps (probe v6, v10). *asc* is each field's text: the default
+    is slow to redact; ordinary row text keeps its lines."""
     head = ("=====================================\n2026-12-09 10:00:00 0x1 INNODB MONITOR OUTPUT\n"
             "=====================================\nPer second averages calculated from the last 10 seconds\n"
             "------------------------\nLATEST DETECTED DEADLOCK\n------------------------\n"
@@ -43,7 +45,7 @@ def _deadlock_status(chars, statement="UPDATE t SET a = 1 WHERE id = 2"):
             "lock_mode X locks rec but not gap\n" % statement)
     recs, size = [], 0
     while size < chars:
-        r = _record(200, heap=2 + len(recs))
+        r = _record(200, asc=asc, heap=2 + len(recs))
         recs.append(r)
         size += len(r) + 1
     tail = ("\n*** (2) TRANSACTION:\nTRANSACTION 5002, ACTIVE 3 sec starting index read\n"
@@ -99,7 +101,8 @@ class TestV1RawTextInsideTheBudget(unittest.TestCase):
         self.assertLess(max(recorder.sizes), locks.STATUS_PIECE_CHARS + locks.STATUS_STATEMENT_MAX)
 
     def test_locks_deadlock_raw_is_cut_before_redaction(self):
-        text = _deadlock_status(1000000)
+        # Ordinary row text: redaction keeps its length, so the cut shows.
+        text = _deadlock_status(1000000, asc=_ORDINARY_ASC)
         recorder = _RecordingRedact()
         with mock.patch.object(dbops, "redact", recorder):
             d = locks.parse_latest_deadlock(text)
@@ -164,7 +167,7 @@ class TestV1RawTextInsideTheBudget(unittest.TestCase):
         self.assertNotIn("raw_omitted", deadlock)
 
     def test_ordinary_text_keeps_its_lines(self):
-        text = _deadlock_status(20000, statement="UPDATE t SET a = 1 WHERE id = 2")
+        text = _deadlock_status(20000, statement="UPDATE t SET a = 1 WHERE id = 2", asc=_ORDINARY_ASC)
         rep = innodb_status.compute_report(text, {}, {}, raw=True)
         self.assertFalse(rep["raw"]["omitted"])
         self.assertEqual(rep["raw"]["text"].count("\n"), text.count("\n"))

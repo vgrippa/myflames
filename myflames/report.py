@@ -183,7 +183,10 @@ _CONFIG_SECRET_LINE = _config_secret_pattern(dbops._SECRET_VARIABLES)
 
 
 def _redact_config(text, extra_names=None):
-    redacted = dbops.redact(text)
+    # Option files are line-based: a value never continues on the next line,
+    # so each line is redacted on its own. SQL redaction reads a line break as
+    # white space and would take the next option's name as an empty value.
+    redacted = "".join(dbops.redact(line) for line in str(text).splitlines(True))
     if _CONFIG_SECRET_LINE is not None:
         redacted = _CONFIG_SECRET_LINE.sub(r"\1[redacted]", redacted)
     if extra_names:

@@ -719,10 +719,12 @@ class LifecycleTests(unittest.TestCase):
         self.jobs = []
         self.addCleanup(self.close_jobs)
 
-    def tool_script(self, source):
+    def tool_script(self, source, name='test-tool'):
         # Validate a private fixture, not the CI runner's Python installation:
         # hosted toolcache ancestors may be writable by another group.
-        tool = self.bin / 'test-tool'
+        folder = self.bin if name == 'test-tool' else (self.root / 'custom-tools')
+        folder.mkdir(mode=0o700, exist_ok=True)
+        tool = folder / name
         tool.write_text('#!' + sys.executable + '\n' + source, encoding='utf-8')
         tool.chmod(0o755)
         return str(tool)
@@ -1219,6 +1221,47 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(checks['authMethodUsage']['affected_objects'], ['legacy@%', 'root@%', 'root@localhost'])
         self.assertEqual(checks['deprecatedDefaultAuth']['severity'], 'error')
         self.assertIn('default_authentication_plugin', checks['sysVars']['affected_objects'])
+
+    def test_shell_upgrade_check_keeps_variable_names_while_redacting_secrets(self):
+        """upgrade_check() runs _report_safe() on descriptions: prose variable names stay intact, secrets do not."""
+        raw = json.loads((FIXTURES / 'shell-upgrade-8.0.46-to-8.4.0.json').read_text(encoding='utf-8'))
+        (self.bin / 'upgrade.json').write_text(json.dumps(raw), encoding='utf-8')
+        report = lc.upgrade_check(ReplayConnection(server_variables(version='8.0.46')), '8.4.0', CONNECTION, self.tools)
+        sys_vars = next(c for c in report['checks'] if c['id'] == 'sysVars')
+        desc = next(item['description'] for item in sys_vars['problems']
+                    if item.get('dbObject') == 'default_authentication_plugin')
+        self.assertIn("consider using 'authentication_policy' instead.", desc)
+        self.assertNotIn(dbops.REDACTED, desc)
+        raw_problem = next(item['description'] for item in sys_vars['details']['detectedProblems']
+                           if item.get('dbObject') == 'default_authentication_plugin')
+        self.assertIn("consider using 'authentication_policy' instead.", raw_problem)
+        self.assertNotIn(dbops.REDACTED, raw_problem)
+        # Real secrets (connection password or SQL credentials) in descriptions are still redacted.
+        injected = copy.deepcopy(raw)
+        injected['checksPerformed'][0]['detectedProblems'].append({
+            'level': 'Warning', 'dbObject': 'leak_test', 'dbObjectType': 'SystemVariable',
+            'description': ("Echo: " + PASSWORD + " ALTER USER u IDENTIFIED VIA ed25519 USING 'S3cr3t' "
+                            "EXECUTE stmt USING 'ExecSec' OPEN c USING 'OpenSec' "
+                            "near 'USING 'EchoSec''"),
+        })
+        (self.bin / 'upgrade.json').write_text(json.dumps(injected), encoding='utf-8')
+        redacted_report = lc.upgrade_check(ReplayConnection(server_variables(version='8.0.46')), '8.4.0',
+                                           CONNECTION, self.tools)
+        dumped = json.dumps(redacted_report)
+        self.assertNotIn(PASSWORD, dumped)
+        for secret in ('S3cr3t', 'ExecSec', 'OpenSec', 'EchoSec'):
+            self.assertNotIn(secret, dumped)
+        self.assertIn("consider using 'authentication_policy' instead.", dumped)
+        # Outside upgrade_check, default _report_safe and dbops.redact() keep the strict bare-USING rule.
+        sentence = "consider using 'authentication_policy' instead."
+        self.assertNotIn('authentication_policy', dbops.redact(sentence))
+        non_upgrade = lc._report_safe({'description': sentence, 'statement': sentence})
+        self.assertNotIn('authentication_policy', non_upgrade['description'])
+        self.assertNotIn('authentication_policy', non_upgrade['statement'])
+        # Even with prose=True, SQL statement fields never receive the prose exemption.
+        scoped = lc._report_safe({'description': sentence, 'statement': sentence}, prose=True)
+        self.assertEqual(scoped['description'], sentence)
+        self.assertNotIn('authentication_policy', scoped['statement'])
 
     def test_mariadb_upgrade_guidance_never_invokes_shell(self):
         report = lc.upgrade_check(ReplayConnection(server_variables('mariadb')), '11.8.0', CONNECTION, self.tools)
@@ -3120,6 +3163,375 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn(PASSWORD, text)
         self.assertNotIn('unknown-secret', text)
         self.assertIn('[redacted]', text)
+
+    def test_job_log_redacts_framed_failing_statement_block_across_lines(self):
+        probe_stderr = (
+            "--------------\n"
+            "CREATE DEFINER=`admin`@`%` PROCEDURE `provision_app`()\n"
+            "BEGIN\n"
+            "  CREATE OR REPLACE USER 'app'@'10.%'\n"
+            "    IDENTIFIED VIA unix_socket\n"
+            "    OR mysql_native_password\n"
+            "    USING '*h4sh6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9';\n"
+            "  CREATE OR REPLACE USER 'report'@'%' IDENTIFIED VIA ed25519\n"
+            "    USING 's3cr3tZIgUREUg5PVgQ6LskhXmO+eZLS0nC8be6HPjYWR4YJY';\n"
+            "  ALTER USER 'legacy'@'%' IDENTIFIED BY\n"
+            "    'pl41n-control';\n"
+            "  ALTER USER 'inline'@'%'\n"
+            "    IDENTIFIED BY 's3cr3t-inline';\n"
+            "END\n"
+            "--------------\n"
+            "\n"
+            "ERROR 1227 (42000) at line 31: Access denied; you need (at least one of) the SUPER, SET USER privilege(s) for this operation\n"
+        )
+        script = self.tool_script(
+            'import sys\n'
+            'sys.stderr.write(%r)\n'
+            'sys.stderr.flush()\n'
+            'sys.exit(1)\n' % probe_stderr,
+            name='mariadb',
+        )
+        # Exercise real pipe draining (process_tool -> drain -> emit) and confirm one _safe() call covers the whole block.
+        safe_inputs = []
+        orig_safe = lc._safe
+        def spy_safe(value, passwords=(), *, prose=False):
+            if isinstance(value, str):
+                safe_inputs.append(value)
+            return orig_safe(value, passwords, prose=prose)
+
+        job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        with mock.patch.object(lc, '_safe', side_effect=spy_safe):
+            with self.assertRaises(lc.LifecycleError):
+                job.process_tool([script], lc._clean_env(str(self.root)))
+        events = [e['text'] for e in job.snapshot()['events']]
+        self.assertEqual(len(events), 16)
+        self.assertEqual(events[0], '--------------')
+        self.assertEqual(events[14], '--------------')
+        self.assertTrue(events[15].startswith('ERROR 1227 (42000) at line 31:'))
+        self.assertTrue(any('provision_app' in line for line in events))
+        for secret in ('h4sh', 's3cr3t', 'pl41n-control', 'conn-pw'):
+            self.assertFalse(any(secret in line for line in events), (secret, events))
+        self.assertGreaterEqual(sum(line.count('[redacted]') for line in events), 4)
+        self.assertTrue(any(
+            text.startswith('--------------\n') and text.endswith('\n--------------')
+            for text in safe_inputs
+        ), safe_inputs)
+
+        # Also check direct emit() calls matching the probe harness.
+        direct = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        for line in probe_stderr.replace('\r\n', '\n').split('\n'):
+            if line:
+                direct.emit(line, 'stderr')
+        direct_events = [e['text'] for e in direct.snapshot()['events']]
+        self.assertEqual(len(direct_events), 16)
+        for secret in ('h4sh', 's3cr3t', 'pl41n-control', 'conn-pw'):
+            self.assertFalse(any(secret in line for line in direct_events), (secret, direct_events))
+
+    def test_job_log_flushes_unclosed_echo_block_redacted_at_stream_end(self):
+        unclosed = (
+            "--------------\n"
+            "CREATE PROCEDURE `p`()\n"
+            "BEGIN\n"
+            "  CREATE USER 'app'@'%' IDENTIFIED VIA mysql_native_password\n"
+            "    USING '*h4shUnclosedBlockValue';\n"
+            "  ALTER USER 'legacy'@'%' IDENTIFIED BY\n"
+            "    'unclosed-s3cr3t';\n"
+        )
+        script = self.tool_script(
+            'import sys\n'
+            'sys.stderr.write(%r)\n'
+            'sys.stderr.flush()\n'
+            'sys.exit(1)\n' % unclosed,
+            name='mariadb',
+        )
+        job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        with self.assertRaises(lc.LifecycleError):
+            job.process_tool([script], lc._clean_env(str(self.root)))
+        events = [e['text'] for e in job.snapshot()['events']]
+        self.assertEqual(len(events), 7)
+        self.assertEqual(events[0], '--------------')
+        for secret in ('h4shUnclosedBlockValue', 'unclosed-s3cr3t'):
+            self.assertFalse(any(secret in line for line in events), (secret, events))
+        self.assertGreaterEqual(sum(line.count('[redacted]') for line in events), 2)
+
+        # While still open before stream/job end, buffered lines are not emitted unredacted;
+        # finishing the job flushes them redacted.
+        def work(j):
+            for line in unclosed.splitlines():
+                j.emit(line, 'stderr')
+            self.assertEqual(j.snapshot()['events'], [])
+            return {'status': 'ok', 'verification': []}
+
+        direct_job = lc.LifecycleJob('restore', work, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        snap = direct_job.run()
+        direct_events = [e['text'] for e in snap['events']]
+        self.assertEqual(len(direct_events), 7)
+        for secret in ('h4shUnclosedBlockValue', 'unclosed-s3cr3t'):
+            self.assertFalse(any(secret in line for line in direct_events), (secret, direct_events))
+        self.assertGreaterEqual(sum(line.count('[redacted]') for line in direct_events), 2)
+
+    def test_job_log_flushes_huge_echo_block_at_line_and_byte_bounds(self):
+        # Line-count bound flushes the buffered prefix redacted, emits one
+        # truncation line, drops the rest of the block (including any split
+        # credential past the bound), and resumes on closing border + ERROR <n>.
+        line_job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        line_job.emit('--------------', 'stderr')
+        line_job.emit("ALTER USER 'a'@'%' IDENTIFIED BY", 'stderr')
+        line_job.emit("  'bound-line-s3cr3t';", 'stderr')
+        for idx in range(lc._ECHO_MAX_LINES - 3):
+            line_job.emit('SELECT %d;' % idx, 'stderr')
+        self.assertEqual(line_job.snapshot()['events'], [])
+        # The 201st line triggers truncation and drops the remainder of the block.
+        line_job.emit("ALTER USER 'late'@'%' IDENTIFIED BY", 'stderr')
+        line_job.emit("  'dropped-after-bound-s3cr3t';", 'stderr')
+        flushed = [e['text'] for e in line_job.snapshot()['events']]
+        self.assertEqual(flushed[-1], lc._ECHO_TRUNCATED_LINE)
+        self.assertFalse(any('bound-line-s3cr3t' in line for line in flushed))
+        self.assertFalse(any('dropped-after-bound-s3cr3t' in line for line in flushed))
+        self.assertTrue(any("'[redacted]';" in line for line in flushed))
+        # Closing border followed by ERROR <n> closes the truncated block immediately.
+        line_job.emit('--------------', 'stderr')
+        line_job.emit('ERROR 1227 (42000) at line 205: Access denied', 'stderr')
+        after_err = [e['text'] for e in line_job.snapshot()['events']]
+        self.assertEqual(after_err[-1], 'ERROR 1227 (42000) at line 205: Access denied')
+        self.assertEqual(after_err.count(lc._ECHO_TRUNCATED_LINE), 1)
+        line_job.emit('Loading 55%', 'stderr')
+        self.assertEqual(line_job.progress, 55.0)
+        self.assertEqual(line_job.snapshot()['events'][-1]['text'], 'Loading 55%')
+
+        # Byte-size bound flushes well below the line-count bound and drops the tail.
+        byte_job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        byte_job.emit('--------------', 'stderr')
+        byte_job.emit("ALTER USER 'b'@'%' IDENTIFIED BY", 'stderr')
+        byte_job.emit("  'bound-byte-s3cr3t';", 'stderr')
+        chunk = '/* ' + ('x' * 7990) + ' */'
+        sent = 3
+        while not byte_job.snapshot()['events'] and sent < lc._ECHO_MAX_LINES:
+            byte_job.emit(chunk, 'stderr')
+            sent += 1
+        byte_job.emit("ALTER USER 'late'@'%' IDENTIFIED BY", 'stderr')
+        byte_job.emit("  'dropped-byte-s3cr3t';", 'stderr')
+        flushed_bytes = [e['text'] for e in byte_job.snapshot()['events']]
+        self.assertGreater(len(flushed_bytes), 0)
+        self.assertLess(sent, lc._ECHO_MAX_LINES)
+        self.assertEqual(flushed_bytes[-1], lc._ECHO_TRUNCATED_LINE)
+        self.assertFalse(any('bound-byte-s3cr3t' in line for line in flushed_bytes))
+        self.assertFalse(any('dropped-byte-s3cr3t' in line for line in flushed_bytes))
+        self.assertTrue(any("'[redacted]';" in line for line in flushed_bytes))
+        byte_job.emit('--------------', 'stderr')
+        byte_job.emit('ERROR 1227 (42000) at line 12: Access denied', 'stderr')
+        self.assertEqual(byte_job.snapshot()['events'][-1]['text'], 'ERROR 1227 (42000) at line 12: Access denied')
+
+    def test_third_gate_n11_inner_border_long_body_and_non_client_progress(self):
+        """N11 abuse cases: inner 14-dash line before split credential, 230-line
+        body with immediate ERROR line before client exit, lone 14-dash line on
+        a non-client tool or stdout never stalls progress, and lone surrogates."""
+        border = '-' * 14
+        err_line = 'ERROR 1227 (42000) at line 31: Access denied; you need the SUPER privilege'
+
+        # 1. Inner 14-dash line (odd count) before split credentials stays inside
+        # one block until the real closing border + ERROR <n> line.
+        inner_body = (
+            border + '\n'
+            "CREATE PROCEDURE `p`()\n"
+            "BEGIN\n"
+            "  SET @rule = '\n" + border + "\n';\n"
+            "  CREATE OR REPLACE USER 'app'@'10.%'\n"
+            "    IDENTIFIED VIA unix_socket\n"
+            "    OR mysql_native_password\n"
+            "    USING '*h4sh-N11-Inner';\n"
+            "  ALTER USER 'legacy'@'%' IDENTIFIED BY\n"
+            "    'pl41n-N11-Inner';\n"
+            "END\n"
+            + border + '\n\n'
+            + err_line + '\n'
+        )
+        gate_inner = self.root / 'n11-inner-gate'
+        client_inner = self.tool_script(
+            'import os, sys, time\n'
+            'sys.stderr.write(%r)\n'
+            'sys.stderr.flush()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while not os.path.exists(%r) and time.monotonic() < deadline:\n'
+            '    time.sleep(0.01)\n'
+            'sys.exit(1)\n' % (inner_body, str(gate_inner)),
+            name='mariadb',
+        )
+        inner_seen_before_exit = []
+        job_inner = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        def watch_inner():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                texts = [e['text'] for e in job_inner.snapshot()['events']]
+                if any(t.startswith('ERROR 1227') for t in texts):
+                    inner_seen_before_exit.append(True)
+                    gate_inner.write_text('go', encoding='utf-8')
+                    return
+                time.sleep(0.01)
+            gate_inner.write_text('timeout', encoding='utf-8')
+        t1 = threading.Thread(target=watch_inner, daemon=True)
+        t1.start()
+        try:
+            with self.assertRaises(lc.LifecycleError):
+                job_inner.process_tool([client_inner], lc._clean_env(str(self.root)))
+        finally:
+            gate_inner.write_text('done', encoding='utf-8')
+            t1.join(5)
+        self.assertEqual(inner_seen_before_exit, [True])
+        inner_texts = [e['text'] for e in job_inner.snapshot()['events']]
+        self.assertFalse(any('h4sh-N11-Inner' in t or 'pl41n-N11-Inner' in t for t in inner_texts), inner_texts)
+        self.assertGreaterEqual(sum(t.count('[redacted]') for t in inner_texts), 2)
+
+        # 2. 230-line body with split credentials past the 200-line bound: emits
+        # one truncation line, drops the rest of the block, and delivers ERROR <n>
+        # before the client exits.
+        long_body = (
+            border + '\n'
+            "CREATE PROCEDURE `big`()\nBEGIN\n"
+            + ''.join('  SET @v%d = %d;\n' % (k, k) for k in range(230))
+            + "  ALTER USER 'legacy'@'%' IDENTIFIED BY\n"
+            + "    'pl41n-N11-Late230';\n"
+            + "END\n"
+            + border + '\n\n'
+            + err_line + '\n'
+        )
+        gate_long = self.root / 'n11-long-gate'
+        client_long = self.tool_script(
+            'import os, sys, time\n'
+            'sys.stderr.write(%r)\n'
+            'sys.stderr.flush()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while not os.path.exists(%r) and time.monotonic() < deadline:\n'
+            '    time.sleep(0.01)\n'
+            'sys.exit(1)\n' % (long_body, str(gate_long)),
+            name='mariadb',
+        )
+        long_seen_before_exit = []
+        job_long = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        def watch_long():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                texts = [e['text'] for e in job_long.snapshot()['events']]
+                if any(t.startswith('ERROR 1227') for t in texts):
+                    long_seen_before_exit.append(True)
+                    gate_long.write_text('go', encoding='utf-8')
+                    return
+                time.sleep(0.01)
+            gate_long.write_text('timeout', encoding='utf-8')
+        t2 = threading.Thread(target=watch_long, daemon=True)
+        t2.start()
+        try:
+            with self.assertRaises(lc.LifecycleError):
+                job_long.process_tool([client_long], lc._clean_env(str(self.root)))
+        finally:
+            gate_long.write_text('done', encoding='utf-8')
+            t2.join(5)
+        self.assertEqual(long_seen_before_exit, [True])
+        long_texts = [e['text'] for e in job_long.snapshot()['events']]
+        self.assertFalse(any('pl41n-N11-Late230' in t for t in long_texts), long_texts)
+        self.assertEqual(long_texts.count(lc._ECHO_TRUNCATED_LINE), 1)
+        self.assertTrue(any(t.startswith('ERROR 1227') for t in long_texts))
+
+        # 3. A lone 14-dash line from a non-client tool (e.g. a table name with
+        # newlines during a dump) never buffers or stalls progress updates before
+        # the tool exits; stdout of mariadb also never buffers.
+        gate_prog = self.root / 'n11-prog-gate'
+        tool_prog = self.tool_script(
+            'import os, sys, time\n'
+            'sys.stderr.write("NOTE: table `app`.`report\\n%s\\n2026`\\n")\n'
+            'sys.stderr.write("1 thds dumping - 42%%%% (4200 rows)\\r")\n'
+            'sys.stderr.flush()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while not os.path.exists(%r) and time.monotonic() < deadline:\n'
+            '    time.sleep(0.01)\n'
+            'sys.stderr.write("Dump finished 100%%%%\\n")\n'
+            'sys.stderr.flush()\n' % (border, str(gate_prog)),
+            name='mysqldump',
+        )
+        prog_seen = []
+        job_prog = lc.LifecycleJob('dump', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        def watch_prog():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                snap = job_prog.snapshot()
+                if any('dumping - 42%' in e['text'] for e in snap['events']):
+                    prog_seen.append(snap['progress'])
+                    gate_prog.write_text('go', encoding='utf-8')
+                    return
+                time.sleep(0.01)
+            gate_prog.write_text('timeout', encoding='utf-8')
+        t3 = threading.Thread(target=watch_prog, daemon=True)
+        t3.start()
+        try:
+            job_prog.process_tool([tool_prog], lc._clean_env(str(self.root)))
+        finally:
+            gate_prog.write_text('done', encoding='utf-8')
+            t3.join(5)
+        self.assertEqual(prog_seen, [42.0])
+        self.assertEqual(job_prog.progress, 100.0)
+
+        # Stdout never buffers 14-dash lines even on direct emit.
+        stdout_job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        stdout_job.emit(border, 'stdout')
+        stdout_job.emit('Loading 60%', 'stdout')
+        self.assertEqual([e['text'] for e in stdout_job.snapshot()['events']], [border, 'Loading 60%'])
+        self.assertEqual(stdout_job.progress, 60.0)
+
+        # Lone surrogates in emit() never raise UnicodeEncodeError.
+        stdout_job.emit('bad surrogate \ud800 line', 'stderr')
+        self.assertTrue(any('bad surrogate' in e['text'] for e in stdout_job.snapshot()['events']))
+
+    def test_job_log_streams_ordinary_progress_lines_immediately(self):
+        # Non-14-dash lines and ordinary progress lines are never held in the echo buffer.
+        job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        for line in ('-------------', '---------------', 'Loading 25%', 'Loading 75%'):
+            before = len(job.snapshot()['events'])
+            job.emit(line, 'stderr')
+            after = job.snapshot()['events']
+            self.assertEqual(len(after), before + 1)
+            self.assertEqual(after[-1]['text'], line)
+        self.assertEqual(job.progress, 75.0)
+
+        # Verify live streaming through process_tool before the child exits.
+        gate = self.root / 'progress-gate'
+        script = self.tool_script(
+            'import os, sys, time\n'
+            'sys.stderr.write("Loading 33%%\\r")\n'
+            'sys.stderr.flush()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while not os.path.exists(%r) and time.monotonic() < deadline:\n'
+            '    time.sleep(0.01)\n'
+            'sys.stderr.write("Loading 100%%\\n")\n'
+            'sys.stderr.flush()\n' % str(gate)
+        )
+        observed_mid_run = []
+        def work(j):
+            def release():
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    snap = j.snapshot()
+                    if any(e['text'] == 'Loading 33%' for e in snap['events']):
+                        observed_mid_run.append(snap['progress'])
+                        gate.write_text('go', encoding='utf-8')
+                        return
+                    time.sleep(0.01)
+                gate.write_text('timeout', encoding='utf-8')
+            watcher = threading.Thread(target=release, daemon=True)
+            watcher.start()
+            try:
+                j.process_tool([script], lc._clean_env(str(self.root)))
+            finally:
+                gate.write_text('done', encoding='utf-8')
+                watcher.join(5)
+            return {'status': 'ok', 'verification': []}
+
+        stream_job = lc.LifecycleJob('restore', work, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        snap = stream_job.run()
+        self.assertEqual(snap['state'], 'done', snap)
+        self.assertEqual(observed_mid_run, [33.0])
+        self.assertEqual(snap['progress'], 100.0)
+        self.assertIn('Loading 33%', [e['text'] for e in snap['events']])
+        self.assertIn('Loading 100%', [e['text'] for e in snap['events']])
 
     def clone_facts(self, identity='donor', version='8.4.3', engine='mysql'):
         conn = ReplayConnection(server_variables(engine, identity, version))

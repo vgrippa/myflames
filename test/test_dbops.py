@@ -1218,9 +1218,9 @@ class TestSplitterScaling(unittest.TestCase):
             "            gc.collect(); was_enabled = gc.isenabled()\n"
             "            if was_enabled: gc.disable()\n"
             "            try:\n"
-            "                began = time.perf_counter()\n"
+            "                began = time.process_time()\n"
             "                result = getattr(dbops, name)(value)\n"
-            "                samples.append(time.perf_counter() - began)\n"
+            "                samples.append(time.process_time() - began)\n"
             "            finally:\n"
             "                if was_enabled: gc.enable()\n"
             "            if name == 'redact':\n"
@@ -5386,9 +5386,9 @@ class TestRedaction(unittest.TestCase):
             "        gc.collect(); was_enabled = gc.isenabled()\n"
             "        if was_enabled: gc.disable()\n"
             "        try:\n"
-            "            began = time.perf_counter()\n"
+            "            began = time.process_time()\n"
             "            clean = dbops.redact(text)\n"
-            "            samples.append(time.perf_counter() - began)\n"
+            "            samples.append(time.process_time() - began)\n"
             "        finally:\n"
             "            if was_enabled: gc.enable()\n"
             "    timings.append(min(samples))\n"
@@ -6125,8 +6125,8 @@ class TestSecretArgumentAndPasswordLiteralRedaction(TempHome):
         ("rds_set_external_master",
          "CALL mysql.rds_set_external_master('src.example.test', 3306, 'repl', 'ReplS3cret-RDS', "
          "'mysql-bin.000012', 4, 1)", 'ReplS3cret-RDS'),
-        ("rds_set_external_master_source",
-         "CALL mysql.rds_set_external_master_source('src.example.test', 3306, 'repl', 'ReplS3cret-SRC', "
+        ("rds_set_external_source",
+         "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', 'ReplS3cret-SRC', "
          "'mysql-bin.000012', 4, 1)", 'ReplS3cret-SRC'),
         ("rds_set_external_master_with_auto_position",
          "CALL mysql.rds_set_external_master_with_auto_position('src.example.test', 3306, 'repl', "
