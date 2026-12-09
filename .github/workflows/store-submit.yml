@@ -1,0 +1,154 @@
+name: Microsoft Store
+run-name: "Microsoft Store ${{ inputs.action }} ${{ inputs.version }} (${{ inputs.commit }}, ${{ inputs.publish_mode }}${{ inputs.replace_pending && ', replace pending' || '' }}${{ inputs.dry_run && ', dry run' || '' }})"
+
+# Submits a released Windows x64 Store package (.appx) to the Microsoft Store
+# or checks the current Store submission status via scripts/store_submit.py.
+# Dry runs rehearse release checks, package verification and plan generation
+# without Store secrets; live Store actions require master and approval on the
+# microsoft-store environment.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Store action to run"
+        type: choice
+        options:
+          - submit
+          - status
+        default: submit
+        required: true
+      version:
+        description: "Release version (X.Y.Z, for example 3.7.1)"
+        type: string
+        required: true
+      commit:
+        description: "Release commit SHA (40 lowercase hex characters; required for submit)"
+        type: string
+        required: false
+      publish_mode:
+        description: "Store publish mode when submitting"
+        type: choice
+        options:
+          - manual
+          - immediate
+        default: manual
+        required: false
+      replace_pending:
+        description: "Delete an existing pending Store submission before creating a new one"
+        type: boolean
+        default: false
+        required: false
+      dry_run:
+        description: "Rehearse submit without Store secrets or Store API requests"
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: microsoft-store
+  cancel-in-progress: false
+
+jobs:
+  rehearse:
+    if: inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+      - name: Rehearse Microsoft Store submission
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STORE_ACTION: ${{ inputs.action }}
+          STORE_VERSION: ${{ inputs.version }}
+          STORE_COMMIT: ${{ inputs.commit }}
+          STORE_PUBLISH_MODE: ${{ inputs.publish_mode }}
+          STORE_REPLACE_PENDING: ${{ inputs.replace_pending }}
+        run: |
+          set -euo pipefail
+          if [ "$STORE_ACTION" != "submit" ]; then
+            echo "::error::dry_run applies only to action=submit."
+            exit 2
+          fi
+          out_dir="$RUNNER_TEMP/store-out"
+          args=(
+            scripts/store_submit.py submit
+            --commit "$STORE_COMMIT"
+            --version "$STORE_VERSION"
+            --out "$out_dir"
+            --publish-mode "$STORE_PUBLISH_MODE"
+            --dry-run
+          )
+          if [ "$STORE_REPLACE_PENDING" = "true" ]; then
+            args+=(--replace-pending)
+          fi
+          python3 -I "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: store-plan-${{ inputs.version }}
+          path: ${{ runner.temp }}/store-out/*.json
+          if-no-files-found: error
+
+  store:
+    if: github.repository == 'vgrippa/myflames' && github.ref == 'refs/heads/master' && !inputs.dry_run
+    environment: microsoft-store
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+      - name: Run Microsoft Store action
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MYFLAMES_STORE_TENANT_ID: ${{ secrets.MYFLAMES_STORE_TENANT_ID }}
+          MYFLAMES_STORE_CLIENT_ID: ${{ secrets.MYFLAMES_STORE_CLIENT_ID }}
+          MYFLAMES_STORE_CLIENT_SECRET: ${{ secrets.MYFLAMES_STORE_CLIENT_SECRET }}
+          STORE_ACTION: ${{ inputs.action }}
+          STORE_VERSION: ${{ inputs.version }}
+          STORE_COMMIT: ${{ inputs.commit }}
+          STORE_PUBLISH_MODE: ${{ inputs.publish_mode }}
+          STORE_REPLACE_PENDING: ${{ inputs.replace_pending }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/store-out"
+          case "$STORE_ACTION" in
+            submit)
+              args=(
+                scripts/store_submit.py submit
+                --commit "$STORE_COMMIT"
+                --version "$STORE_VERSION"
+                --out "$out_dir"
+                --publish-mode "$STORE_PUBLISH_MODE"
+              )
+              if [ "$STORE_REPLACE_PENDING" = "true" ]; then
+                args+=(--replace-pending)
+              fi
+              python3 -I "${args[@]}"
+              ;;
+            status)
+              python3 -I scripts/store_submit.py status --out "$out_dir"
+              ;;
+            *)
+              echo "::error::Unknown action: $STORE_ACTION"
+              exit 2
+              ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: store-${{ inputs.action }}-${{ inputs.version }}
+          path: ${{ runner.temp }}/store-out/*.json
+          if-no-files-found: ignore

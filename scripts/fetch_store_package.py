@@ -58,6 +58,34 @@ def select_run(runs, commit):
     return max(qualifying, key=lambda run: (run.get("run_number", 0), run.get("run_attempt", 0)))
 
 
+MASTER_REF = "refs/heads/master"
+
+
+def check_on_master(api_json, commit):
+    """Refuse unless commit is master itself or an ancestor of it; returns master's SHA.
+
+    A run's head_branch "master" is also what a tag named master produces, so the
+    exact branch ref is read and GitHub's compare API must report commit as the
+    merge base of commit...master (status ahead or identical). api_json(endpoint)
+    returns the parsed JSON of `gh api <endpoint>`.
+    """
+    ref = api_json("repos/%s/git/ref/heads/master" % REPOSITORY)
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    master_sha = obj.get("sha") if isinstance(obj, dict) else None
+    if (not isinstance(ref, dict) or ref.get("ref") != MASTER_REF
+            or not isinstance(obj, dict) or obj.get("type") != "commit"
+            or not isinstance(master_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", master_sha)):
+        raise Refused("cannot read %s of %s" % (MASTER_REF, REPOSITORY))
+    compare = api_json("repos/%s/compare/%s...%s" % (REPOSITORY, commit, master_sha))
+    status = compare.get("status") if isinstance(compare, dict) else None
+    base = compare.get("merge_base_commit") if isinstance(compare, dict) else None
+    base_sha = base.get("sha") if isinstance(base, dict) else None
+    if status not in ("ahead", "identical") or base_sha != commit:
+        raise Refused("commit %s is not on master (compare with master %s: %s); a run on a tag named master "
+                      "does not qualify" % (commit, master_sha[:12], status if isinstance(status, str) else "unknown"))
+    return master_sha
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -110,6 +138,7 @@ def main(argv=None):
         package_json = subprocess.run(["git", "show", commit + ":apps/desktop/package.json"],
                                       check=True, capture_output=True, text=True).stdout
         version = json.loads(package_json)["version"]
+        check_on_master(lambda endpoint: run_json(["gh", "api", endpoint]), commit)
         runs = run_json(["gh", "api", "repos/%s/actions/workflows/%s/runs?head_sha=%s&event=push&branch=master&per_page=100"
                          % (REPOSITORY, WORKFLOW_FILE, commit)])["workflow_runs"]
         run = select_run(runs, commit)
