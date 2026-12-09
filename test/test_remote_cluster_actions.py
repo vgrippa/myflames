@@ -44,6 +44,13 @@ from myflames.connector import ConnectorError
 from myflames.workspace_store import ENDPOINT_FIELDS, WorkspaceStore, _endpoint_fingerprint
 
 
+# Thread handshakes in the cancel tests: an Event wait returns as soon as the
+# other side sets it, so a long limit costs nothing when the machine is fast
+# and keeps a loaded CI runner from failing the handshake itself.
+_HANDSHAKE_S = 30.0
+_JOIN_S = 60.0
+
+
 STATE_UUID = '11111111-1111-1111-1111-111111111111'
 OTHER_STATE_UUID = '22222222-2222-2222-2222-222222222222'
 GCOMM_1 = 'aaaaaaa1-1111-1111-0001-111111111111'
@@ -969,7 +976,7 @@ class Phase3HappyPathsTests(ClusterActionsHarness):
 
         def wait_before_step1(*args, **kwargs):
             node0_done.set()
-            allow_node1.wait(2.0)
+            allow_node1.wait(_HANDSHAKE_S)
             return orig_recheck(*args, **kwargs)
 
         self.write_handler = pause_before_n3
@@ -983,17 +990,21 @@ class Phase3HappyPathsTests(ClusterActionsHarness):
                 daemon=True,
             )
             t.start()
-            self.assertTrue(node0_done.wait(2.0))
-            # Cancel via remote_actions.cancel (verifies Phase 2/3 cancel interop).
-            self.assertEqual(
-                remote_actions.cancel(
-                    {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': p2['progress_id']},
-                    self.workspace,
-                ),
-                {'cancelled': True},
-            )
-            allow_node1.set()
-            t.join(3.0)
+            try:
+                self.assertTrue(node0_done.wait(_HANDSHAKE_S), 'the rolling restart never reached node 1')
+                # Cancel via remote_actions.cancel (verifies Phase 2/3 cancel interop).
+                self.assertEqual(
+                    remote_actions.cancel(
+                        {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': p2['progress_id']},
+                        self.workspace,
+                    ),
+                    {'cancelled': True},
+                )
+            finally:
+                allow_node1.set()
+            t.join(_JOIN_S)
+            self.assertFalse(t.is_alive(), 'the run did not finish after the release')
+        self.assertEqual(len(box), 1, 'the run thread raised')
         self.assertEqual(box[0]['status'], 'partial')
         self.assertEqual(box[0]['outcome'], 'cancelled')
         self.assertEqual([c[0] for c in self.write_cmds], ['db2.example'])
@@ -1691,7 +1702,7 @@ class Phase3AbuseTests(ClusterActionsHarness):
 
         def slow_secret(rec):
             entered.set()
-            release.wait(2.0)
+            release.wait(_HANDSHAKE_S)
             return orig_secret(rec)
 
         out_box = []
@@ -1701,21 +1712,25 @@ class Phase3AbuseTests(ClusterActionsHarness):
                 daemon=True,
             )
             t.start()
-            self.assertTrue(entered.wait(2.0))
-            with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_own:
-                remote_cluster_actions.cancel(
-                    {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': 'b' * 32}, self.workspace)
-            self.assertEqual(ctx_own.exception.code, 'not_owner')
-            # Both remote_cluster_actions.cancel and remote_actions.cancel work on cluster ops.
-            self.assertEqual(
-                remote_cluster_actions.cancel(
-                    {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': p_pre['progress_id']},
-                    self.workspace,
-                ),
-                {'cancelled': True},
-            )
-            release.set()
-            t.join(3.0)
+            try:
+                self.assertTrue(entered.wait(_HANDSHAKE_S), 'the run never read its secret')
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_own:
+                    remote_cluster_actions.cancel(
+                        {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': 'b' * 32}, self.workspace)
+                self.assertEqual(ctx_own.exception.code, 'not_owner')
+                # Both remote_cluster_actions.cancel and remote_actions.cancel work on cluster ops.
+                self.assertEqual(
+                    remote_cluster_actions.cancel(
+                        {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': p_pre['progress_id']},
+                        self.workspace,
+                    ),
+                    {'cancelled': True},
+                )
+            finally:
+                release.set()
+            t.join(_JOIN_S)
+            self.assertFalse(t.is_alive(), 'the run did not finish after the release')
+        self.assertEqual(len(out_box), 1, 'the run thread raised')
         self.assertEqual(out_box[0]['status'], 'refused')
         self.assertEqual(out_box[0]['outcome'], 'cancelled')
         self.assertEqual(self.write_cmds, [])
@@ -1781,7 +1796,7 @@ class Phase3AbuseTests(ClusterActionsHarness):
 
         def slow_verify(ws, node_ctx, cancel_event):
             in_verify.set()
-            release_verify.wait(2.0)
+            release_verify.wait(_HANDSHAKE_S)
             return orig_verify(ws, node_ctx, cancel_event)
 
         self.write_handler = ok_then_slow_verify
@@ -1793,16 +1808,20 @@ class Phase3AbuseTests(ClusterActionsHarness):
                 daemon=True,
             )
             t.start()
-            self.assertTrue(in_verify.wait(2.0))
-            self.assertEqual(
-                remote_cluster_actions.cancel(
-                    {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': p_ver['progress_id']},
-                    self.workspace,
-                ),
-                {'cancelled': True},
-            )
-            release_verify.set()
-            t.join(3.0)
+            try:
+                self.assertTrue(in_verify.wait(_HANDSHAKE_S), 'the run never reached verification')
+                self.assertEqual(
+                    remote_cluster_actions.cancel(
+                        {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': p_ver['progress_id']},
+                        self.workspace,
+                    ),
+                    {'cancelled': True},
+                )
+            finally:
+                release_verify.set()
+            t.join(_JOIN_S)
+            self.assertFalse(t.is_alive(), 'the run did not finish after the release')
+        self.assertEqual(len(ver_box), 1, 'the run thread raised')
         self.assertEqual(ver_box[0]['status'], 'done')
         self.assertEqual(ver_box[0]['steps'][0]['verification']['state'], 'cancelled')
 

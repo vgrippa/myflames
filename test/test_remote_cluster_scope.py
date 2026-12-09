@@ -149,6 +149,13 @@ def _readyset_admin_sql_callable():
     return handler
 
 
+# Thread handshakes: an Event wait returns as soon as the other side sets it, so a
+# long limit costs nothing when the machine is fast and keeps a loaded CI runner
+# from failing the handshake itself.
+_HANDSHAKE_S = 30.0
+_JOIN_S = 60.0
+
+
 class R2ServiceStartGaleraMembershipTests(RemoteActionsHarness):
     """R2: service_start refuses Galera members and warns+binds when membership is unknown."""
 
@@ -736,7 +743,7 @@ class R5ClusterWideClaimAndLockTests(ClusterActionsHarness):
 
         def pause_before_sqlite_claim(*args, **kwargs):
             entered_claim.set()
-            release_claim.wait(3.0)
+            release_claim.wait(_HANDSHAKE_S)
             return orig_claim(*args, **kwargs)
 
         holder = {}
@@ -751,8 +758,8 @@ class R5ClusterWideClaimAndLockTests(ClusterActionsHarness):
 
         t1 = threading.Thread(target=worker1, daemon=True)
         t1.start()
-        self.assertTrue(entered_claim.wait(3.0))
         try:
+            self.assertTrue(entered_claim.wait(_HANDSHAKE_S), 'the first run never reached its claim')
             # At this point n1 holds the in-process cluster lock, while SQLite audit table has NO pending row yet!
             self.assertEqual(self.store.audit_records(status='pending'), [])
             r2 = remote_actions.run({
@@ -764,7 +771,9 @@ class R5ClusterWideClaimAndLockTests(ClusterActionsHarness):
             self.assertEqual(r2['outcome'], 'busy')
         finally:
             release_claim.set()
-            t1.join(5.0)
+            t1.join(_JOIN_S)
+            self.assertFalse(t1.is_alive(), 'the first run did not finish after the release')
+        self.assertIn('r1', holder, 'the first run thread raised')
         self.assertEqual(holder['r1']['status'], 'done')
 
         # 2. GR in-process cluster lock blocks ic_restart_member on n2 when GR_GROUP_UUID lock is held.

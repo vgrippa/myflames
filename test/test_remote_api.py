@@ -28,6 +28,13 @@ SUDO_OK = ('Sudoers entry: /etc/sudoers.d/operator\n'
            '    Matched: /usr/bin/systemctl restart mysql.service\n')
 
 
+# Thread handshakes: an Event wait returns as soon as the other side sets it, so a
+# long limit costs nothing when the machine is fast and keeps a loaded CI runner
+# from failing the handshake itself.
+_HANDSHAKE_S = 30.0
+_JOIN_S = 60.0
+
+
 class DatabaseTransport(object):
     def __init__(self, owner, options):
         self.owner, self.options, self.closed = owner, dict(options), False
@@ -487,17 +494,18 @@ class RemoteAPITests(unittest.TestCase):
             event = kwargs.get('cancel')
             self.assertIs(event, cancel)
             started.set()
-            self.assertTrue(event.wait(2.0))
+            self.assertTrue(event.wait(_HANDSHAKE_S), 'cancel event was never signalled')
             return {'exit_code': None, 'output': '', 'truncated': False,
                     'outcome': 'unknown', 'reason': 'SSH was cancelled; it may have run.'}
 
-        thread = threading.Thread(target=lambda: started.wait(2.0) and cancel.set(), daemon=True)
+        thread = threading.Thread(target=lambda: started.wait(_HANDSHAKE_S) and cancel.set(), daemon=True)
         thread.start()
         with mock.patch.object(galera_host, 'run', side_effect=slow_run), read_cancel.scope(cancel):
             with self.assertRaises(read_cancel.CancelledRead):
                 ui.api_response('/api/remote/service', {'connection': self.connection(self.profile)},
                                 workspace=self.workspace)
-        thread.join(2.0)
+        thread.join(_JOIN_S)
+        self.assertFalse(thread.is_alive(), 'the cancel trigger thread did not finish')
 
 
 if __name__ == '__main__':
