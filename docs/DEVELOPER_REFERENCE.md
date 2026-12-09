@@ -4815,7 +4815,19 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   parenthesized scans are memoized pass-wide, the comma-list `USING` echo walk
   runs only when `IMMEDIATE` or `FOR` is present, and plugin-name scans
   (including backslash runs) are length-bounded, so the pass stays linear.
-  Known limits: default `redact()` (`prose=False`) intentionally over-redacts
+  Gate 4 additions: the last-pass fallback gate also opens on `replace`
+  (an echo that starts at `REPLACE`); `_secret_argument_spans` accepts the
+  `N` and `_charset` introducers, escaped quotes and doubled-quote dynamic SQL
+  in RDS (`mysql.rds_set_external_master*`) and Azure
+  (`mysql.az_replication_change_master*`) replication calls; and
+  `lifecycle` redacts a native upgrade-check query error `description` in
+  default mode before the prose pass. Tests: `test/test_redact_gate4.py`,
+  `test/test_redact_gate4_low.py`.
+  Known limits: a doubled-quote value that starts with white space, a comma,
+  `)` or `;` outside the first-pass patterns stays visible (scanning past it
+  would hide empty `''` passwords, branches and prose); a quoted password word
+  that starts a statement without a query head (after a `;`) fails closed and
+  hides the text after it. Default `redact()` (`prose=False`) intentionally over-redacts
   bare `USING '...'` outside upgrade-check reports (including `SHOW GRANTS ...
   USING 'role'` and general prose); `EXECUTE ... USING` and `OPEN ... USING`
   parameter lists stop before literals preceded by comparison, boolean or

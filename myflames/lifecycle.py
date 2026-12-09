@@ -1760,7 +1760,7 @@ def _native_upgrade(conn, server, target):
                 raise
             checks.append({'id': check_id, 'title': title, 'severity': 'notice',
                            'status': 'not_checked', 'affected_objects': [],
-                           'description': str(exc), 'doc_link': doc})
+                           'description': _safe(str(exc)), 'doc_link': doc})
     removed = [name for name, gone in sorted(REMOVED_VARIABLES.items()) if source < gone <= target]
     if removed:
         values = ','.join(literal(name) for name in removed)

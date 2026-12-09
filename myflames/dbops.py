@@ -4250,6 +4250,8 @@ _SECRET_PATTERN_KEYWORDS = ('identified', 'using', 'password', 'password',
 _SECRET_ARGUMENT_STRING = re.compile(_STRING)
 _SECRET_ARGUMENT_STRING_NO_BACKSLASH = re.compile(_STRING_NO_BACKSLASH)
 _ARGUMENT_WS = re.compile(r"\s*")
+_ARGUMENT_WS_ESC = re.compile(r"(?:\s|(?-i:\\[ntr]))*")
+_SECRET_ARGUMENT_INTRODUCER = re.compile(r"(?:_[A-Za-z0-9]{1,64}(?:\s|(?-i:\\[ntr]))*|[Nn](?=['\"\\]))")
 # CALL mysql.rds_set_external_master and its _source, _with_auto_position and
 # _with_delay forms, and CALL mysql.az_replication_change_master and its
 # _with_gtid form (AWS and Microsoft manuals): hide every string argument
@@ -4287,29 +4289,109 @@ def _secret_argument_spans(text, backslash_escapes=True):
                     else _SECRET_ARGUMENT_STRING_NO_BACKSLASH).match
     option_list = (_SECRET_ARGUMENT_OPTION_LIST if backslash_escapes
                    else _SECRET_ARGUMENT_OPTION_LIST_NO_BACKSLASH)
-    ws_match = _ARGUMENT_WS.match
+    has_backslash = "\\" in text
+    ws_match = (_ARGUMENT_WS_ESC if has_backslash else _ARGUMENT_WS).match
+    intro_match = _SECRET_ARGUMENT_INTRODUCER.match
     spans = []
     n = len(text)
+    arg_memo = {}
+    no_more_qq = {}
+
+    def scan_doubled(start_at, qq):
+        limit_at = no_more_qq.get(qq, n)
+        if start_at >= limit_at:
+            return n
+        at = start_at
+        passed = []
+        while True:
+            found = text.find(qq, at)
+            if found < 0:
+                no_more_qq[qq] = min(limit_at, start_at)
+                result = n
+                break
+            key = ("doubled", qq, found)
+            known = arg_memo.get(key)
+            if known is not None:
+                result = known
+                break
+            passed.append(key)
+            if text.startswith(qq, found + 2):
+                at = found + 4
+                continue
+            result = found + 2
+            break
+        for key in passed:
+            arg_memo[key] = result
+        return result
+
+    def match_call_string(at, doubled_call):
+        qpos = at
+        intro = intro_match(text, qpos)
+        if intro is not None:
+            cand = intro.end()
+            if cand < n and (text[cand] in ("'", '"')
+                             or (backslash_escapes and text[cand] == "\\"
+                                 and cand + 1 < n and text[cand + 1] in ("'", '"'))):
+                qpos = cand
+        if qpos >= n:
+            return None
+        if backslash_escapes and text[qpos] == "\\" and qpos + 1 < n and text[qpos + 1] in ("'", '"'):
+            esc_q = "\\" + text[qpos + 1]
+            end = _clause_scan_end(text, qpos + 2, esc_q, "escaped", arg_memo)
+            if end < n:
+                end = end + 2 if text.startswith(esc_q, end) else end + 1
+            return end, esc_q, False
+        if text[qpos] not in ("'", '"'):
+            return None
+        q = text[qpos]
+        qq = q * 2
+        if text.startswith(qq, qpos):
+            if (text.startswith(qq * 2, qpos)
+                    and (qpos + 4 >= n or text[qpos + 4].isspace() or text[qpos + 4] in ",);")):
+                return qpos + 4, qq, True
+            if text[qpos + 2:qpos + 3] != q:
+                after_qq = ws_match(text, qpos + 2).end()
+                is_doubled = doubled_call or (after_qq < n and text[after_qq] not in ",)")
+                if not is_doubled and qpos + 3 < n and text[qpos + 2] in ",)":
+                    if text[qpos + 2] == ")" and not text[qpos + 3].isspace() and text[qpos + 3] not in ",);'\"":
+                        is_doubled = True
+                    elif (text[qpos + 2] == "," and not text[qpos + 3].isspace()
+                            and text[qpos + 3] not in ("'", '"')):
+                        next_q = text.find(q, qpos + 3)
+                        if next_q >= 0 and text.startswith(qq, next_q):
+                            is_doubled = True
+                if is_doubled:
+                    return scan_doubled(qpos + 2, qq), qq, True
+        matched = string_match(text, qpos)
+        if matched is not None:
+            return matched.end(), q, False
+        return None
+
     for call in _SECRET_ARGUMENT_CALL.finditer(text):
         pos = call.end()
         skipped_first = False
+        doubled_call = False
         while pos < n:
             pos = ws_match(text, pos).end()
             if pos >= n or text[pos] == ')':
                 break
-            string = string_match(text, pos)
-            if string is not None:
+            matched = match_call_string(pos, doubled_call)
+            if matched is not None:
+                end, quote, used_doubled = matched
+                if used_doubled:
+                    doubled_call = True
                 if skipped_first:
-                    spans.append((pos, string.end(), text[pos]))
+                    spans.append((pos, end, quote))
                 else:
                     skipped_first = True
-                pos = string.end()
+                pos = end
             else:
                 end = pos
                 while end < n and text[end] not in ',()':
                     end += 1
                 if end == pos or (end < n and text[end] == '('):
                     break
+                skipped_first = True
                 pos = end
             pos = ws_match(text, pos).end()
             if pos < n and text[pos] == ',':
@@ -6472,6 +6554,7 @@ def redact(text, password=None, quoted=True, *, prose=False):
         hex_pat = _HEX_SECRET_ESC if '\\' in text else _HEX_SECRET
         text = hex_pat.sub(lambda m: m.group(1) + "'" + REDACTED + "'", text)
     if (folded is None or 'identified' in folded or 'using' in folded or 'password' in folded
+            or 'replace' in folded
             or any(name in folded for name in _SECRET_VARIABLES)):
         text = _redact_clause_fallback(text, prose=prose, folded=folded)
     return text
@@ -6878,6 +6961,96 @@ class _ClauseGaps(object):
         return after >= self.size or self.text[after].isspace() or self.text[after] in _CLAUSE_VALUE_SEPARATORS
 
 
+def _phantom_escaped_break_blocked(text, opener_at, quote, escaped=False):
+    """True when a quote of *quote*'s kind (or an echo opener) is already open
+    in the 256-char walk before *opener_at*, so an escaped line break right
+    before *opener_at* cannot treat it as a fresh literal opener (G4-4)."""
+    start = max(0, opener_at - 256)
+    in_quote = False
+    in_echo = False
+    i = start
+    if escaped:
+        while i < opener_at:
+            c = text[i]
+            if c == "\n":
+                in_echo = False
+                i += 1
+                continue
+            if c == "\\" and i + 1 < opener_at:
+                nxt = text[i + 1]
+                if nxt == quote:
+                    if not in_quote and i >= 5 and text[i - 5:i].lower() == "near ":
+                        in_echo = True
+                        i += 2
+                        continue
+                    in_quote = not in_quote
+                elif not in_quote and nxt in ("n", "r"):
+                    in_echo = False
+                i += 2
+                continue
+            i += 1
+        return in_quote or in_echo
+    while i < opener_at:
+        c = text[i]
+        if in_quote:
+            if c == "\\" and i + 1 < opener_at:
+                i += 2
+                continue
+            if c == quote:
+                if i + 1 < opener_at and text[i + 1] == quote:
+                    i += 2
+                    continue
+                in_quote = False
+            i += 1
+            continue
+        if c == "\n":
+            in_echo = False
+            i += 1
+            continue
+        if text.startswith("/*", i):
+            end_c = text.find("*/", i + 2, opener_at)
+            if end_c < 0:
+                return True
+            i = end_c + 2
+            continue
+        if (text.startswith("#", i)
+                or (text.startswith("--", i) and (i + 2 >= opener_at or text[i + 2].isspace()))):
+            nl = text.find("\n", i + 2, opener_at)
+            esc_nl = text.find("\\n", i + 2, opener_at)
+            if nl < 0 and esc_nl < 0:
+                return in_echo
+            end_l = nl if esc_nl < 0 else (esc_nl + 2 if nl < 0 else min(nl, esc_nl + 2))
+            i = end_l
+            continue
+        if c == "`":
+            end_bt = i + 1
+            while end_bt < opener_at:
+                if text[end_bt] == "`":
+                    if end_bt + 1 < opener_at and text[end_bt + 1] == "`":
+                        end_bt += 2
+                        continue
+                    break
+                end_bt += 1
+            if end_bt >= opener_at:
+                return True
+            i = end_bt + 1
+            continue
+        if c == quote:
+            if _is_localized_echo_open(text, i):
+                in_echo = True
+                i += 1
+                continue
+            if i + 1 < opener_at and text[i + 1] == quote:
+                if (i + 2 < opener_at and not text[i + 2].isspace()
+                        and text[i + 2] not in _CLAUSE_VALUE_SEPARATORS and text[i + 2] != quote):
+                    in_quote = True
+                i += 2
+                continue
+            in_quote = True
+        i += 1
+    return in_quote or in_echo
+
+
 def _phantom_value(gaps, keyword_start, value_at):
     """True when the quote at *value_at* follows its keyword with nothing
     between, a separator or expression operator follows it, and the keyword
@@ -6896,7 +7069,8 @@ def _phantom_value(gaps, keyword_start, value_at):
         if before < 1 or text[before] != quote or text[before - 1] != "\\":
             return False
         return (before - 1 == 0 or text[before - 2] in " \t\r\n(,="
-                or (gaps.has_backslash and before - 1 >= 2 and text[before - 3:before - 1] in ("\\n", "\\t", "\\r")))
+                or (gaps.has_backslash and before - 1 >= 2 and text[before - 3:before - 1] in ("\\n", "\\t", "\\r")
+                    and not _phantom_escaped_break_blocked(text, before - 1, quote, escaped=True)))
     quote = text[value_at]
     if quote not in "'\"":
         return False
@@ -6918,7 +7092,8 @@ def _phantom_value(gaps, keyword_start, value_at):
     # An opening quote follows a separator or the start; a quote right after
     # a value's last character closes that value instead ('[redacted]'SET).
     return (before == 0 or text[before - 1] in " \t\r\n(,="
-            or (gaps.has_backslash and before >= 2 and text[before - 2:before] in ("\\n", "\\t", "\\r")))
+            or (gaps.has_backslash and before >= 2 and text[before - 2:before] in ("\\n", "\\t", "\\r")
+                and not _phantom_escaped_break_blocked(text, before, quote, escaped=False)))
 
 
 def _comment_closes_literal_clause(gaps, keyword_start, quote_at):
@@ -8416,6 +8591,14 @@ def _clean_value_follower(gaps, marker_at, after):
             if end_c >= size or text[end_c].isspace() or text[end_c] in _CLAUSE_VALUE_SEPARATORS:
                 return True
     if text.startswith(("-- ", "--\t", "# ", "#\t"), after):
+        q = text[after - 1]
+        if q in "'\"":
+            newlines = gaps.newlines
+            nl_idx = bisect.bisect_left(newlines, after)
+            line_end = size if nl_idx == len(newlines) else newlines[nl_idx]
+            doubled = gaps.next_quote(q * 2, after)
+            if 0 <= doubled < line_end:
+                return False
         return True
     if text[after] == "\\":
         if text.startswith(("\\G", "\\g"), after):
