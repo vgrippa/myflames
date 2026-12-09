@@ -2,6 +2,7 @@
 // <details data-section="remote"> opens on a saved connection).
 import { useEffect, useId, useRef, useState } from "react";
 import { ActionButton, Select, StatusPill, type Tone } from "./kit";
+import { SSH_STALE_TEXT } from "./connectionsIdentity";
 import { sshConnections as listSshConnections, type SshConnection } from "./filesApi";
 import {
   decidingProofDetail,
@@ -121,7 +122,9 @@ export function RemoteSettingsBody({
       setCheckReport(null);
       setCheckUnits([]);
       if (accessRes.access) {
-        setSshId(accessRes.access.ssh_connection_id || "");
+        // A link that is not valid never starts with its SSH connection chosen:
+        // one click must not bind it to a changed host or endpoint.
+        setSshId(accessRes.access.valid ? accessRes.access.ssh_connection_id || "" : "");
         setUnit(accessRes.access.unit || "");
       } else {
         const first = (accessRes.suggestions || [])[0];
@@ -292,7 +295,9 @@ export function RemoteSettingsBody({
         <>
           {access && !access.valid && (
             <p className="hint safety-hint is-warning" role="note">
-              The saved database endpoint changed. Save the SSH link again.
+              {access.stale_reason === "ssh_target_changed"
+                ? SSH_STALE_TEXT
+                : "The saved database endpoint changed. Save the SSH link again."}
             </p>
           )}
           {access && !access.ssh_connection_id && (

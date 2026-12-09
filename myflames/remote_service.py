@@ -713,10 +713,12 @@ def access(store, profile_id):
         return None
     ssh = store.get('ssh_connection', value['ssh_connection_id']) if value['ssh_connection_id'] else None
     profile = store.get('profile', profile_id)
+    current = {'endpoint_fingerprint': _endpoint_fingerprint(profile)} if profile else None
     return dict(
         ((key, value[key]) for key in ('profile_id', 'ssh_connection_id', 'unit', 'revision')),
         ssh_name=ssh.get('name') if ssh else None,
-        valid=bool(profile and value['bound'] == {'endpoint_fingerprint': _endpoint_fingerprint(profile)}))
+        valid=bool(current and value['bound'] == current),
+        stale_reason=_stale_reason(value['bound'], current))
 
 
 def suggestions(store, profile):

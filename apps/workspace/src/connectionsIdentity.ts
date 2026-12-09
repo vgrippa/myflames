@@ -20,6 +20,10 @@ export type TopologyIdentity = {
   source_uuids?: string[];
   router_hosts?: string[];
   recorded_at?: string;
+  /** When each view last read its own facts; recorded_at is only the headline time. */
+  cluster_recorded_at?: string;
+  replication_recorded_at?: string;
+  server_recorded_at?: string;
 };
 
 export type ClusterKind = "galera" | "pxc" | "innodb_cluster" | "group_replication" | "clusterset" | "replication";
@@ -53,7 +57,8 @@ export function cleanIdentity(raw: unknown): TopologyIdentity | null {
   const r = raw as Record<string, unknown>;
   const out: TopologyIdentity = {};
   for (const key of ["server_uuid", "gr_group_name", "cluster_kind", "cluster_name", "cluster_id", "clusterset_id",
-    "clusterset_name", "wsrep_cluster_uuid", "wsrep_node_uuid", "member_role", "recorded_at"] as const) {
+    "clusterset_name", "wsrep_cluster_uuid", "wsrep_node_uuid", "member_role", "recorded_at",
+    "cluster_recorded_at", "replication_recorded_at", "server_recorded_at"] as const) {
     if (text(r[key])) out[key] = text(r[key]);
   }
   if (Array.isArray(r.source_uuids)) out.source_uuids = list(r.source_uuids);
@@ -154,16 +159,20 @@ export type MemberRole = { role: string | null; at: string | null };
 /** A member's last known role from saved identities (null when none is recorded)
  * and the time of its last recorded read. */
 export function memberRole(db: ConnDatabase, members: ConnDatabase[]): MemberRole {
-  const at = db.identity?.recorded_at || null;
-  const fact = memberCluster(db.identity);
-  if (fact && (fact.kind === "galera" || fact.kind === "pxc")) return { role: "node", at };
+  const id = db.identity;
+  const headline = id?.recorded_at || null;
+  // The time beside a role is the time of the view the role came from.
+  const clusterAt = id?.cluster_recorded_at || headline;
+  const fact = memberCluster(id);
+  if (fact && (fact.kind === "galera" || fact.kind === "pxc")) return { role: "node", at: clusterAt };
   if (fact && (fact.kind === "innodb_cluster" || fact.kind === "group_replication" || fact.kind === "clusterset")) {
-    const recorded = db.identity?.member_role?.toLowerCase();
-    if (recorded === "primary" || recorded === "secondary") return { role: recorded, at };
+    const recorded = id?.member_role?.toLowerCase();
+    if (recorded === "primary" || recorded === "secondary") return { role: recorded, at: clusterAt };
   }
   const source = isSourceOf(db, members);
   const replica = isReplica(db);
-  return { role: source && replica ? "source and replica" : source ? "source" : replica ? "replica" : null, at };
+  const role = source && replica ? "source and replica" : source ? "source" : replica ? "replica" : null;
+  return { role, at: replica ? id?.replication_recorded_at || headline : headline };
 }
 
 /** "Last read <date time>" in the viewer's locale; null when nothing was recorded or the time is not valid. */
@@ -361,7 +370,7 @@ export function galeraNote(
     }
     const remoteReason = server.state === "stale"
       ? serverSshChanged
-        ? "Remote management does not apply because the SSH connection's host or port changed"
+        ? "Remote management does not apply"
         : "the Remote management link is stale because the database connection's address changed, so Remote management does not apply"
       : "the Remote management SSH connection was deleted, so Remote management does not apply";
     const suffix = serverSshChanged || gSshChanged ? ` ${SSH_STALE_TEXT}` : " Link the SSH connection again.";

@@ -282,6 +282,20 @@ assert.deepEqual(
   { role: "node", at: T },
 );
 assert.deepEqual(memberRole(idDb("u1", "u1", "", null), []), { role: null, at: null });
+// The time beside a role is the time of the view the role came from.
+{
+  const TC = "2026-12-08T11:30:00Z", TR = "2026-12-08T10:05:00Z";
+  const raw = { cluster_kind: "innodb_cluster", cluster_id: "c1", server_uuid: "u-ic", source_uuids: ["u-source"],
+    recorded_at: TC, cluster_recorded_at: TC, replication_recorded_at: TR, server_recorded_at: TC };
+  assert.deepEqual(
+    { c: cleanIdentity(raw).cluster_recorded_at, r: cleanIdentity(raw).replication_recorded_at, s: cleanIdentity(raw).server_recorded_at },
+    { c: TC, r: TR, s: TC },
+  );
+  const replica = idDb("t1", "ic-rr", "IC", cleanIdentity(raw));
+  assert.deepEqual(memberRole(replica, [replica]), { role: "replica", at: TR });
+  const primary = idDb("t2", "ic-p", "IC", cleanIdentity({ ...raw, member_role: "primary", source_uuids: undefined }));
+  assert.deepEqual(memberRole(primary, [primary]), { role: "primary", at: TC });
+}
 assert.match(lastRead(T), /^Last read /);
 assert.equal(lastRead(null), null);
 assert.equal(lastRead("not-a-date"), null);
@@ -468,6 +482,21 @@ assert.equal(sshMemberLabel({ ...sh("s1", "R", ""), host: "router1.example" }, n
   );
   assert.equal(linkedRemoteStaleGalera?.fix, "cluster");
   assert.match(linkedRemoteStaleGalera.text, /Remote management uses Host 2/);
+
+  // Both stale by an SSH host or port edit: the SSH sentence appears once.
+  const sshBoth = galeraNote(
+    { profile_id: "g2", ssh_connection_id: "s1", unit: null, state: "stale", stale_reason: "ssh_target_changed", source: "remote",
+      galera: { ssh_connection_id: "s1", state: "stale", stale_reason: "ssh_target_changed" } },
+    gData,
+  );
+  const sentence = "The SSH connection's host or port changed.";
+  assert.equal(sshBoth.text.split(sentence).length - 1, 1, `SSH sentence once: ${sshBoth.text}`);
+  const sshServerOnly = galeraNote(
+    { profile_id: "g2", ssh_connection_id: "s1", unit: null, state: "stale", stale_reason: "ssh_target_changed", source: "remote",
+      galera: { ssh_connection_id: "s1", state: "missing" } },
+    gData,
+  );
+  assert.equal(sshServerOnly.text.split(sentence).length - 1, 1, `SSH sentence once: ${sshServerOnly.text}`);
 
   // Matching linked Remote and Galera: no note.
   assert.equal(

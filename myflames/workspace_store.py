@@ -1256,24 +1256,28 @@ class WorkspaceStore:
         made for the old login are refused."""
         stale = change == 'machine'
         for key, value in self._remote_access_for_ssh(conn, ssh_connection_id):
-            try:
-                revision = self._galera_revision(conn, key, value) + 1
-            except (ValueError, TypeError):
-                continue
+            revision = self._cascade_revision(conn, key, value)
             if stale:
                 value['bound'] = dict(value['bound'], stale_reason='ssh_target_changed')
             value['revision'] = revision
             self._write_remote_access(conn, value)
         for key, value in self._galera_nodes_for_ssh(conn, ssh_connection_id):
-            try:
-                revision = self._galera_revision(conn, key, value) + 1
-            except (ValueError, TypeError):
-                continue
+            revision = self._cascade_revision(conn, key, value)
             if stale:
                 value['bound'] = dict(value['bound'], stale_reason='ssh_target_changed')
             value['sudo'] = False
             value['revision'] = revision
             self._write_galera_node(conn, key, value)
+
+    def _cascade_revision(self, conn, key, value):
+        """The next revision for a cascade write. An unreadable clock never
+        skips the link (that would leave it effective): fall back to the
+        record's own revision plus one."""
+        try:
+            return self._galera_revision(conn, key, value) + 1
+        except (ValueError, TypeError):
+            prior = value.get('revision')
+            return (prior if type(prior) is int and prior >= 1 else 0) + 1
 
     def _write_ssh_connection(self, value, key):
         """Write an SSH connection's own fields and keep its stored topology.

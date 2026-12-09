@@ -427,6 +427,50 @@ class TestGaleraLinks(Isolated):
         self.assertEqual(db_report['state'], 'invalid_link')
         self.assertEqual(db_report['reason'], 'The saved database endpoint changed. Save the SSH link again.')
 
+    def test_access_answer_carries_the_stale_reason(self):
+        from myflames import remote_service
+        self.profile('p_reason')
+        base = dict(self.draft, name='node-reason', auth='password')
+        saved = self.save(base, secret='ssh-secret')
+        self.store.galera_node_save('p_reason', {'ssh_connection_id': saved['id']})
+        self.assertIsNone(remote_service.access(self.store, 'p_reason')['stale_reason'])
+        ssh.save(self.store, {'connection': dict(base, id=saved['id'], host='other.test')})
+        answer = remote_service.access(self.store, 'p_reason')
+        self.assertFalse(answer['valid'])
+        self.assertEqual(answer['stale_reason'], 'ssh_target_changed')
+        # A database endpoint change carries no SSH reason.
+        self.profile('p_reason_db')
+        db_ssh = self.save(dict(self.draft, name='node-reason-db', auth='password'), secret='ssh-secret')
+        self.store.galera_node_save('p_reason_db', {'ssh_connection_id': db_ssh['id']})
+        profile = self.store.get('profile', 'p_reason_db')
+        self.store.save('profile', dict(profile, host='moved-db.example'), 'p_reason_db')
+        answer = remote_service.access(self.store, 'p_reason_db')
+        self.assertFalse(answer['valid'])
+        self.assertIsNone(answer['stale_reason'])
+
+    def test_ssh_host_edit_fails_closed_when_a_revision_clock_is_unreadable(self):
+        from myflames.workspace_store import _galera_key, _remote_key
+        self.profile('p_clock')
+        base = dict(self.draft, name='node-clock', auth='password')
+        saved = self.save(base, secret='ssh-secret')
+        node = self.store.galera_node_save('p_clock', {'ssh_connection_id': saved['id'], 'sudo': True})
+        access = self.store.remote_access_get('p_clock')
+        conn = sqlite3.connect(str(self.store.path))
+        try:
+            with conn:
+                for name in (_remote_key('p_clock'), _galera_key('p_clock')):
+                    conn.execute('UPDATE settings SET value=? WHERE key=?', ('not-a-number', name + '.revision'))
+        finally:
+            conn.close()
+        ssh.save(self.store, {'connection': dict(base, id=saved['id'], host='moved.test')})
+        self.assertIsNone(self.store.remote_access_effective('p_clock'))
+        self.assertIsNone(self.store.galera_node_effective('p_clock'))
+        after = self.store.galera_node_get('p_clock')
+        self.assertIs(after['sudo'], False)
+        self.assertEqual(after['bound']['stale_reason'], 'ssh_target_changed')
+        self.assertEqual(after['revision'], node['revision'] + 1)
+        self.assertEqual(self.store.remote_access_get('p_clock')['revision'], access['revision'] + 1)
+
     def test_editing_non_target_ssh_fields_keeps_links_and_sudo(self):
         key_file = self.local('id_key')
         self.profile('p1')

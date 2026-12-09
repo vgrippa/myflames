@@ -13610,7 +13610,20 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
   and bumps every `revision`, so reviews and recovery reports collected for
   the old login refuse with "collect again". The link lists return
   `stale_reason`, and the Connections inspector says "The SSH connection's
-  host or port changed. Link it again." Tests: `test/test_ssh_connections.py`,
+  host or port changed. Link it again." `remote_service.access` returns
+  the same `stale_reason` (null for an endpoint change); the connection
+  form's Remote management section starts with no SSH connection chosen
+  whenever `valid` is false, keeps Save link disabled until one is chosen
+  and shows the sentence of the recorded reason, and Cluster's node limit
+  names the SSH change. The cascade never skips a link whose revision
+  clock cannot be read: it marks the link stale and turns sudo off with
+  the record's own revision plus one. While a node record carries
+  `stale_reason`, Cluster keeps SQL and entered install facts in the
+  session and saves nothing over it, so only the Node access form clears
+  the mark (one Remote management save does not relink the node). Per-view
+  identity times (`cluster_recorded_at`, `replication_recorded_at`,
+  `server_recorded_at`) survive `cleanIdentity`, and a card's role shows
+  the time of the view its role came from. Tests: `test/test_ssh_connections.py`,
   `test/test_remote_access_store.py`, `test/test_cluster_recovery_api.py`. Record-kind
   guards refuse collisions on both Remote management and Galera-side writes.
 - **Migration and Galera sync**: on store open, `_migrate_remote_access`

@@ -147,7 +147,7 @@ What you see: the form shows **Same server: Proved** (or **Same server: Warning*
 
 Good to know:
 
-- If you change the SSH connection's host or port in **File transfer**, the link shows as stale with the reason **The SSH connection's host or port changed. Link it again.** Click **Save link** again (and, for a Galera node, save its node SSH settings again in **Cluster**) before the next check. Changing only the SSH user keeps the link but turns off **Use sudo -n**.
+- If you change the SSH connection's host or port in **File transfer**, the link shows as stale with the reason **The SSH connection's host or port changed. Link it again.** The link form then starts with no SSH connection chosen: choose one and click **Save link** (and, for a Galera node, save its node SSH settings again in **Cluster**) before the next check. Changing only the SSH user keeps the link but turns off **Use sudo -n**.
 - As a second way to link, click **Link SSH connection…** in the **Server connections** area on **Home** (or in a database connection's inspector): choose the database connection, the SSH connection and an optional `systemd` unit, then click **Save** (if the database connection already has a link, saving replaces it). Saved links appear under **Server connections** on **Home**.
 - Phase 1 is read-only and supports Linux hosts running `systemd` only. Nothing changes on the host; **Save link** and **Remove link** never open SQL or SSH.
 - Saving or removing a link is permitted on **Read-only** connections (local metadata only) and is recorded in the **Audit log** without secrets.

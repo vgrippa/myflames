@@ -16,6 +16,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 - Renamed **Group connection** to **Topology** everywhere in the workspace and documentation; saved groups, their members and settings are unchanged.
 - Editing a saved SSH connection's host or port now marks the **Remote management** and Galera node links that use it as stale, says why in **Connections**, and turns off **Use sudo -n**: link it again before the next check or action. Editing only its user keeps the links, turns off **Use sudo -n** and asks for a fresh review or recovery report.
+- A link made stale by an SSH host or port edit now opens with no SSH connection chosen and **Save link** disabled until you choose one, says the SSH connection changed (in **Connections** and in **Cluster**), is never relinked by a **Cluster** read (only **Node access** clears it) and still turns off **Use sudo -n** when its revision cannot be read. Cards show the time of the read their role came from.
 - Saving a new topology under the name of an existing topology is refused instead of changing that topology.
 - Enabled **Desync this node…**, **Resync this node…** and **Bootstrap a Primary component…** on Galera Cluster for MySQL (Codership) 8.0 and 8.4, requiring `SYSTEM_VARIABLES_ADMIN` or `SUPER` (**Start maintenance…** and **End maintenance…** remain PXC-only). Earlier versions and 8.5+ stay read-only, and **Recovery advisor** host commands remain disabled for Galera Cluster for MySQL until its packaging and systemd bootstrap helpers are verified in a live recovery lab.
 
