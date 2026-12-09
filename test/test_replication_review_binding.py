@@ -100,7 +100,7 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
         self.addCleanup(self.registry.stop_all, wait=True)
 
     def reviewed(self, report=None, **options):
-        report = copy.deepcopy(report or fixtures.fake_report(1062))
+        report = fixtures.replan(copy.deepcopy(report or fixtures.fake_report(1062)))
         name = report['channels'][0]['name']
         plan = rp.plan_skip(report, name)
         self.assertTrue(plan['available'], plan['message'])
@@ -509,7 +509,7 @@ class TestLoopReviewAbuse(fixtures.ReplicationCase):
                 if key == 'message':
                     # A fresh read binds the new raw text's token.
                     error['message_token'] = rp.error_token(value)
-        return changed
+        return fixtures.replan(changed)
 
     def test_3030_review_requires_and_binds_every_displayed_worker_field(self):
         original, _ = fixtures.status('mysql-8.4-mta-3030-error')

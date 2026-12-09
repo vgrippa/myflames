@@ -285,3 +285,40 @@ class HostOutputSecretTests(base.RemoteActionsHarness):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HostChosenFactsHideTheSecretTests(unittest.TestCase):
+    """FXSEC-AB L1: facts are parsed from the host text before the SSH secret
+    is replaced, so a state word or a host-chosen alias Id that holds the
+    secret must read as unknown, never reach an argv, a refusal or the audit."""
+
+    def _show(self, unit_id, active='active', sub='running', pid='104'):
+        return ('Id=%s\nLoadState=loaded\nActiveState=%s\nSubState=%s\nMainPID=%s\n'
+                'ExecMainStartTimestamp=Mon 2026-12-07 10:00:00 UTC\nNRestarts=0\n'
+                'FragmentPath=/usr/lib/systemd/system/%s\n' % (unit_id, active, sub, pid, unit_id))
+
+    def test_alias_id_holding_the_secret_is_not_read(self):
+        from myflames import remote_service
+        parsed = remote_service.parse_show(self._show('mariadb.service'), ('mysql.service',), hide=('maria',))
+        self.assertEqual([item['unit'] for item in parsed], [])
+        plain = remote_service.parse_show(self._show('mariadb.service'), ('mysql.service',))
+        self.assertEqual([item['unit'] for item in plain], ['mariadb.service'])
+
+    def test_requested_unit_keeps_its_facts(self):
+        from myflames import remote_service
+        parsed = remote_service.parse_show(self._show('mariadb.service'), ('mariadb.service',), hide=('maria',))
+        self.assertEqual(parsed[0]['unit'], 'mariadb.service')
+        self.assertEqual(parsed[0]['active_state'], 'active')
+
+    def test_state_word_holding_the_secret_reads_as_unknown(self):
+        from myflames import remote_service
+        parsed = remote_service.parse_show(self._show('mysql.service', active='hunter'), ('mysql.service',),
+                                           hide=('hunter',))
+        self.assertIsNone(parsed[0]['active_state'])
+        self.assertEqual(parsed[0]['sub_state'], 'running')
+        self.assertNotIn('hunter', json.dumps(parsed))
+
+    def test_numbers_still_parse_when_they_hold_the_secret(self):
+        from myflames import remote_service
+        parsed = remote_service.parse_show(self._show('mysql.service', pid='4242'), ('mysql.service',), hide=('42',))
+        self.assertEqual(parsed[0]['main_pid'], 4242)

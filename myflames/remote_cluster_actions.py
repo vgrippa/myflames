@@ -436,6 +436,7 @@ def _make_run_ro(ssh, ssh_secret, cancel_event, check_read_cancel, guard, redact
             )
         return result
 
+    run_ro.hide = (ssh_secret,)
     return run_ro
 
 
@@ -2846,7 +2847,7 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                 )
                 out = res.get('output', '')
             if res.get('outcome') != 'unknown' and res.get('exit_code') not in (None, 255):
-                parsed = remote_service.parse_show(galera_host.parse_text(res), (unit,))
+                parsed = remote_service.parse_show(galera_host.parse_text(res), (unit,), hide=(ssh_secret,))
                 svc = remote_service.choose_unit(unit, parsed, None)
         except RemoteActionRefusal as exc:
             return _stop_on_guard(exc)

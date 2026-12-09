@@ -1239,9 +1239,31 @@ class TestClusterSetReadModel(unittest.TestCase):
         report, _ = self.read_group(peer)
         dr = report['clusterset']['clusters'][1]
         self.assertNotIn('Wk3r-S3cret', json.dumps(report))
-        self.assertIn('[redacted]', dr['channel']['workers'][0]['last_error_message'])
-        self.assertIn('[redacted]', dr['channel']['last_error_message'])
+        # The statement carried a credential: only the number and the fixed
+        # sentence (replication.TEXT_HIDDEN), whatever the error number.
+        from myflames.replication import TEXT_HIDDEN
+        self.assertEqual(dr['channel']['workers'][0]['last_error_message'], 'ERROR 1396: ' + TEXT_HIDDEN)
+        self.assertEqual(dr['channel']['last_error_message'], 'ERROR 1396: ' + TEXT_HIDDEN)
         self.assertEqual(dr['channel']['workers'][0]['last_error_number'], 1396)
+
+    def test_local_channel_sentences_hide_a_credential_from_the_receiver_error(self):
+        # FXSEC-CE C4: the local read replica channel and the local ClusterSet
+        # replica channel build status_why and findings from
+        # LAST_ERROR_MESSAGE; they show the projected text, never the column.
+        failed = ("Worker 1 failed executing transaction 'ANONYMOUS' at source log binlog.000002, "
+                  "end_log_pos 1234; Error 'Operation CREATE USER failed for 'u'@'%' on query. "
+                  "Default database: ''. Query: 'CREATE USER 'u'@'%' IDENTIFIED BY 'Wk3r-S3cret''")
+        for name in ('ic-8.4-read-replica-stopped', 'ic-8.4-clusterset-replica-channel-off'):
+            for receiver in ('OFF', 'CONNECTING', 'ON'):
+                with self.subTest(scenario=name, receiver=receiver):
+                    conn = F.ScenarioConn(copy.deepcopy(F.SCENARIOS[name]))
+                    conn.scenario['extra']['performance_schema.replication_connection_status'] = (
+                        [[receiver, '1396', failed]] if 'read-replica' in name else [[receiver, '1396', failed, None]])
+                    report = m.read_status(conn)
+                    self.assertNotIn('Wk3r-S3cret', json.dumps(report))
+                    self.assertNotIn('Wk3r-S3cret', m.format_text(report))
+                    texts = ' '.join(f['text'] for f in report['findings'])
+                    self.assertIn('1396', texts)
 
     def test_live_read_keeps_clusters_separate_and_primary_facts_on_primary(self):
         peer = F.clusterset_peer()

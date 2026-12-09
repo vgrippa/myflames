@@ -3524,6 +3524,9 @@ def _read_clusterset_channel(reader, report, cs, local, primary_cluster=False):
     has_source_uuid = len(raw_row) >= 4
     row = (raw_row + [None] * 4)[:4]
     receiver, error, message, source_uuid = _text(row[0]), _number(row[1]), _text(row[2]), _text(row[3])
+    # Display text once, right after the read: the channel fields and the
+    # sentences below (status_why, findings) never carry the raw column.
+    message = _display_error(message, error)
     apply_state = _text(((applier or [[]])[0] + [None])[0]) if applier else None
     source = reader.optional(_CS_SOURCE_SQL, "performance_schema.replication_connection_configuration",
                              report["notes"])
@@ -3531,7 +3534,7 @@ def _read_clusterset_channel(reader, report, cs, local, primary_cluster=False):
     source_address = join_address(_text(source_row[0]), _number(source_row[1])) if _text(source_row[0]) else None
     base = dict((k, v) for k, v in (("receiver_state", receiver), ("applier_state", apply_state),
                                     ("last_error_number", error),
-                                    ("last_error_message", _display_error(message, error)),
+                                    ("last_error_message", message),
                                     ("source", source_address), ("source_uuid", source_uuid)) if v is not None)
     if not primary_cluster:
         cs["channel"] = base
@@ -3700,6 +3703,8 @@ def _judge_read_replica(reader, report, local):
         return
     row = ((connection or [[]])[0] + [None] * 3)[:3] if connection else [None, None, None]
     receiver, error, message = _text(row[0]), _number(row[1]), _text(row[2])
+    # Display text once, right after the read (replication.display_error).
+    message = _display_error(message, error)
     apply_state = _text(((applier or [[]])[0] + [None])[0]) if applier else None
     local["metrics"] = dict((k, v) for k, v in (("receiver_state", receiver), ("applier_state", apply_state),
                                                 ("last_error_number", error)) if v is not None)

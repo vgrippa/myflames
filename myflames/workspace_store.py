@@ -647,9 +647,13 @@ def validate_bundle(value):
                                'capture': item.get('capture')})
     if clean['baseline_id'] and clean['baseline_id'] not in ids:
         raise ValueError('The baseline must reference a plan in this investigation.')
+    from .dbops import redact
     from .live import normalize_capture
     for item in clean['plans']:
         item['capture'] = normalize_capture(item['capture'])
+        if item['capture'] and item['capture'].get('query'):
+            # The statement as typed, as the session copy of the plan stores it.
+            item['capture']['query'] = redact(item['capture']['query'])
     if 'evidence' in value and value.get('evidence') is not None:
         evidence = _validate_evidence(value.get('evidence'))
         if evidence:
@@ -890,6 +894,7 @@ class WorkspaceStore:
                         scrubbed_rowids[prefix], last_rowids[prefix] = watermark, last
                     scanned = 0
                     budget_exhausted = False
+                    retry = state.get('retry') if same_inventory and not completed else None
                     for prefix, table, columns, predicate, args in _AUDIT_SCRUB_SOURCES:
                         # Fetch one payload at a time: a batch of compressed
                         # snapshots can be much larger than the time budget.
@@ -912,8 +917,16 @@ class WorkspaceStore:
                                                  }.get(prefix, _scrub_parameter_snapshot)
                                         payload = scrub(row[1])
                                         changes = {columns: payload} if payload is not None else {}
-                                except Exception:
-                                    # One malformed row cannot block later rows.
+                                except Exception as exc:
+                                    if (not isinstance(exc, _SCRUB_DATA_ERRORS)
+                                            and retry != [prefix, rowid]):
+                                        # Maybe transient: stop before this row
+                                        # and try it once more on the next open.
+                                        retry = [prefix, rowid]
+                                        budget_exhausted = True
+                                        break
+                                    # One malformed row cannot block later rows
+                                    # (a row that failed twice counts as one).
                                     # Invalid snapshots/history stay intact; audit
                                     # details have an explicit blanking fallback.
                                     changes = ({
@@ -936,6 +949,8 @@ class WorkspaceStore:
                                                      '(SELECT id FROM records WHERE rowid = ?)', (rowid,))
                                     needs_vacuum = True
                                 last_rowids[prefix] = rowid
+                                if retry == [prefix, rowid]:
+                                    retry = None
                                 scanned += 1
                                 if time.monotonic() >= deadline:
                                     budget_exhausted = True
@@ -954,7 +969,7 @@ class WorkspaceStore:
                         done = not needs_vacuum
                         break
                     _save_scrub_state(conn, _scrub_progress_state(
-                        inventory, 'scan', last_rowids, scrubbed_rowids, needs_vacuum))
+                        inventory, 'scan', last_rowids, scrubbed_rowids, needs_vacuum, retry))
                     conn.execute('COMMIT')
                 except BaseException:
                     if conn.in_transaction:
@@ -1088,8 +1103,24 @@ class WorkspaceStore:
             return {'revision': 0, 'saved_at': '', 'state': None, 'restore': True}
         with closing(self._connect()) as conn, conn:
             revision, saved_at, state, restore, _, _ = self._session_row(conn)
+            if state and not self._scrub_certified(conn, 'session_', 1):
+                try:
+                    state = _project_uncertified(_scrub_session_state, state)
+                except _SCRUB_DATA_ERRORS:
+                    state = None  # Damaged and not yet scrubbed: nothing to restore.
         return {'revision': revision, 'saved_at': saved_at,
                 'state': json.loads(state) if state else None, 'restore': bool(restore)}
+
+    def _scrub_certified(self, conn, prefix, rowid):
+        """True when the at-rest pass of this version has rewritten the row
+        *rowid* of the source *prefix* (done, at or below its watermark; or
+        scanned by the pass under way)."""
+        state = _load_scrub_state(conn, self)
+        if not _scrub_current(state, _secret_inventory_hash()):
+            return False
+        if state.get('phase') == 'done' and state.get('done') is True:
+            return rowid <= state[prefix + 'scrubbed_rowid']
+        return rowid <= state[prefix + 'last_rowid']
 
     def save_session(self, state, revision, client_id='', seq=None):
         """Replace the stored state when *revision* is current. Returns the new
@@ -1248,9 +1279,13 @@ class WorkspaceStore:
         try:
             conn.execute('DELETE FROM investigation_summaries WHERE id IN (%s)' % _ORPHAN_SUMMARIES)
             for (key,) in conn.execute(_STALE_SUMMARIES).fetchall():
-                updated, payload = conn.execute(
-                    "SELECT updated, payload FROM records WHERE id = ? AND kind = 'investigation'", (key,)).fetchone()
+                updated, payload, rowid = conn.execute(
+                    "SELECT updated, payload, rowid FROM records WHERE id = ? AND kind = 'investigation'",
+                    (key,)).fetchone()
                 try:
+                    if not self._scrub_certified(conn, 'investigations_', rowid):
+                        # Titles and notes of a row the pass has not rewritten.
+                        payload = _project_uncertified(_scrub_investigation_row, payload)
                     _save_investigation_summary(conn, key, updated, json.loads(payload))
                 except (ValueError, TypeError, KeyError, AttributeError):
                     # Not listed, and not decoded again until it changes.
@@ -1269,8 +1304,12 @@ class WorkspaceStore:
         if not self.path.exists() or not isinstance(key, str):
             return None
         with closing(self._connect()) as conn, conn:
-            row = conn.execute('SELECT id, updated, payload FROM records WHERE id=? AND kind=?', (key, kind)).fetchone()
-        return _present(kind, dict(id=row[0], updated_at=row[1], **json.loads(row[2]))) if row else None
+            row = conn.execute('SELECT id, updated, payload, rowid FROM records WHERE id=? AND kind=?',
+                               (key, kind)).fetchone()
+            payload = row[2] if row else None
+            if row and kind == INVESTIGATION_KIND and not self._scrub_certified(conn, 'investigations_', row[3]):
+                payload = _project_uncertified(_scrub_investigation_row, payload)
+        return _present(kind, dict(id=row[0], updated_at=row[1], **json.loads(payload))) if row else None
 
     def find_profile(self, name_or_id):
         """Resolve a profile by ID, then by exact name. Raises ValueError if absent or ambiguous."""
@@ -3684,19 +3723,29 @@ _AUDIT_SCRUB_BUDGET_SECONDS = 0.5
 # balanced groups and SSL material.
 # Version 6 (3.7.1) adds saved investigations (evidence title, text, note and
 # data) and the saved session state (editor tabs) as scrub sources.
+# Version 7 (3.7.1) projects the applier texts of replication skip rows as
+# the Replication view does (_project_skip_audit): 3.7.0 stored them through
+# dbops.redact only. It also reaches stores a 3.7.1 pre-release left at 6.
 # SQL fragments here are constants, never data loaded from the marker. A
 # source other than the audit table names exactly one column: the one the
 # scrub rewrites.
-_AUDIT_SCRUB_VERSION = 6
+_AUDIT_SCRUB_VERSION = 7
+# Scan order: the small sources first, so one open cleans them even behind a
+# large audit log (FXSEC-AB L2); parameter snapshots, the largest, last.
 _AUDIT_SCRUB_SOURCES = (
-    ('', 'audit', 'statements, target, verified, policy, message, after, operation, status, error_code', '', ()),
-    ('history_', 'records', 'payload', ' AND kind = ?', (HISTORY_KIND,)),
-    ('snapshots_', 'parameter_snapshots', 'payload', '', ()),
-    ('saved_', 'records', 'payload', ' AND kind = ?', (SAVED_QUERY_KIND,)),
-    ('investigations_', 'records', 'payload', ' AND kind = ?', (INVESTIGATION_KIND,)),
     # One row (id 1, never deleted), rewritten in place by save_session.
     ('session_', 'session', 'state', '', ()),
+    ('investigations_', 'records', 'payload', ' AND kind = ?', (INVESTIGATION_KIND,)),
+    ('saved_', 'records', 'payload', ' AND kind = ?', (SAVED_QUERY_KIND,)),
+    ('history_', 'records', 'payload', ' AND kind = ?', (HISTORY_KIND,)),
+    ('', 'audit', 'statements, target, verified, policy, message, after, operation, status, error_code', '', ()),
+    ('snapshots_', 'parameter_snapshots', 'payload', '', ()),
 )
+#: What a damaged row raises while it is scrubbed: the row is skipped (an
+#: audit row blanked). Anything else (MemoryError) may pass: the pass stops
+#: before that row and the next open tries it once more (``retry``).
+_SCRUB_DATA_ERRORS = (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError,
+                      OverflowError, UnicodeError, zlib.error)
 _SENSITIVE_AUDIT_MESSAGE = 'Sensitive variable change: values are redacted.'
 
 
@@ -3744,6 +3793,11 @@ def _parse_scrub_state(raw):
                 # Invalid scan progress cannot certify that the live rows were
                 # visited. Restart them before attempting physical cleanup.
                 value.update(phase='scan', done=False, needs_vacuum=True)
+    retry = value.get('retry')
+    if not (isinstance(retry, list) and len(retry) == 2
+            and retry[0] in [prefix for prefix, *_ in _AUDIT_SCRUB_SOURCES]
+            and type(retry[1]) is int and 0 < retry[1] <= 2 ** 63 - 1):
+        value.pop('retry', None)
     return value
 
 
@@ -3763,9 +3817,11 @@ def _scrub_max_rowid(conn, source):
                         % (table, predicate), args).fetchone()[0]
 
 
-def _scrub_progress_state(inventory, phase, last_rowids, scrubbed_rowids, needs_vacuum=True):
+def _scrub_progress_state(inventory, phase, last_rowids, scrubbed_rowids, needs_vacuum=True, retry=None):
     state = {'inventory': inventory, 'version': _AUDIT_SCRUB_VERSION,
              'phase': phase, 'done': phase == 'done'}
+    if retry and phase == 'scan':
+        state['retry'] = list(retry)
     for prefix, *_ in _AUDIT_SCRUB_SOURCES:
         state[prefix + 'scrubbed_rowid'] = (last_rowids[prefix] if phase == 'done'
                                            else scrubbed_rowids[prefix])
@@ -3853,36 +3909,83 @@ def _scrub_saved_query_row(payload):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
-def _scrub_investigation_row(payload):
-    """Rewrite evidence as _validate_evidence stores it, preserving clean bytes.
+EVIDENCE_UNREADABLE_NOTE = 'This evidence item could not be read, so its details were removed.'
 
-    Title, text and note get the text redaction; data gets the session-state
-    validation and redact_value, as when the bundle is saved.
-    """
+
+def _scrub_evidence_item(item):
+    """(item as _validate_evidence stores it, changed). Title, text and note
+    get the text redaction; data gets the session-state validation and
+    redact_value. Raises one of _SCRUB_DATA_ERRORS for a damaged item."""
     from .dbops import redact, redact_value
+    if not isinstance(item, dict):
+        clean = redact_value(item)
+        return clean, clean != item
+    changed = False
+    for field in ('title', 'text', 'note'):
+        text = item.get(field)
+        if isinstance(text, str):
+            clean = redact(text)
+            if clean != text:
+                item[field] = clean
+                changed = True
+    data = item.get('data')
+    if data is not None:
+        clean = redact_value(validate_session_state(data) if isinstance(data, dict) else data)
+        if clean != data:
+            item['data'] = clean
+            changed = True
+    return item, changed
+
+
+def _blank_evidence_item(item):
+    """A damaged evidence item with its details replaced by a fixed note."""
+    from .dbops import redact
+    item = item if isinstance(item, dict) else {}
+    blank = {field: redact(item[field][:200]) for field in ('id', 'kind', 'captured_at')
+             if isinstance(item.get(field), str)}
+    kind = blank.get('kind')
+    blank.update(title=kind.capitalize() if kind in EVIDENCE_KINDS else 'Evidence',
+                 text=EVIDENCE_UNREADABLE_NOTE, data=None, note=EVIDENCE_UNREADABLE_NOTE)
+    return blank
+
+
+def _scrub_investigation_row(payload):
+    """Rewrite evidence as _validate_evidence stores it, item by item, and
+    each plan capture's statement as validate_bundle does, preserving clean
+    bytes. An evidence item that cannot be processed is blanked
+    (_blank_evidence_item) rather than kept, so it never holds back the
+    redaction of its neighbours."""
+    from .dbops import redact
     value = json.loads(payload)
-    if not isinstance(value, dict) or not isinstance(value.get('evidence'), list):
+    if not isinstance(value, dict):
         return None
     changed = False
-    for item in value['evidence']:
-        if not isinstance(item, dict):
-            continue
-        for field in ('title', 'text', 'note'):
-            text = item.get(field)
-            if isinstance(text, str):
-                clean = redact(text)
-                if clean != text:
-                    item[field] = clean
-                    changed = True
-        data = item.get('data')
-        if isinstance(data, dict):
-            clean = redact_value(validate_session_state(data))
-            if clean != data:
-                item['data'] = clean
+    evidence = value.get('evidence')
+    for index, item in enumerate(evidence if isinstance(evidence, list) else ()):
+        try:
+            evidence[index], item_changed = _scrub_evidence_item(item)
+        except _SCRUB_DATA_ERRORS:
+            evidence[index], item_changed = _blank_evidence_item(item), True
+        changed = changed or item_changed
+    plans = value.get('plans')
+    for plan in plans if isinstance(plans, list) else ():
+        capture = plan.get('capture') if isinstance(plan, dict) else None
+        if isinstance(capture, dict) and isinstance(capture.get('query'), str):
+            query = redact(capture['query'])
+            if query != capture['query']:
+                capture['query'] = query
                 changed = True
     if not changed:
         return None
     return json.dumps(value, allow_nan=False)
+
+
+def _project_uncertified(scrub, stored):
+    """What the at-rest pass would store for a row it has not rewritten yet
+    (FXSEC-AB L2): *scrub*'s answer, or the stored text when it changes
+    nothing. A damaged row raises, as reading it would."""
+    clean = scrub(stored)
+    return stored if clean is None else clean
 
 
 def _scrub_session_state(state):
@@ -4100,7 +4203,105 @@ def _audit_details(raw_fields, operation=None, always=False):
     clean = _redact_audit_fields(*fields, operation=operation,
                                  raw_fields=raw_fields, unreadable=unreadable,
                                  always=always)
+    if operation in _SKIP_OPERATIONS:
+        clean = _project_skip_audit(fields, clean, operation)
     return fields, clean, unreadable
+
+
+# Replication skips (myflames.replication OPERATION_SKIP, OPERATION_LOOP):
+# rows stored by 3.7.0 keep the applier's text as dbops.redact left it, where
+# a 1064 or 1231 echo can start at the password (FXSEC-CE N1). The text sits
+# in target and after (last_sql_error beside last_sql_errno, worker_error's
+# message beside its errno) and in three message forms of 3.7.0
+# (myflames/replication.py at v3.7.0): the skip result "(error N: <text>)."
+# (:2390-2392), the loop's "Error N: <text>" (:3316) and the refusal's
+# "<label> is now <text>" diffs (:2268-2290).
+_SKIP_OPERATIONS = ('replication_skip', 'replication_skip_loop')
+_SKIP_RESULT_TEXT = re.compile(r"(?:Skipped|The skip script completed for) .*? \(error (\d+): ", re.S)
+_SKIP_LOOP_TEXT = re.compile(r"Error (\d+): ")
+_SKIP_REFUSAL_END = '): someone may have fixed or skipped it already.'
+_SKIP_REFUSAL_NEXT = re.compile(
+    r"; the (?:error time|worker error (?:number|message|time|table)|failing GTID|relay log (?:file|position)|"
+    r"applied source (?:log file|position)|source (?:host|port|UUID|server ID)) is now ")
+#: ER_PARSE_ERROR stands in for a number the row does not hold: the echo
+#: rule for 1064 and 1231 applies.
+_SKIP_UNKNOWN_ERRNO = 1064
+
+
+def _stored_error_text(text, number):
+    """*text*, an applier error as a 3.7.0 audit row stored it, projected as
+    replication.display_error projects a raw text: the fixed credential
+    sentence when it hides the text, else None (the text stays). The stored
+    copy went through dbops.redact, so [redacted] stands where a credential
+    was; a same-length stand-in puts one back for the echo rule."""
+    from .dbops import CREDENTIAL_MESSAGE_OMITTED, REDACTED, _credential_message
+    from .replication import display_error
+    if not isinstance(text, str) or not text or CREDENTIAL_MESSAGE_OMITTED in text:
+        return None
+    known = isinstance(number, int) and not isinstance(number, bool) and number > 0
+    for probe in (text, text.replace(REDACTED, 'x' * len(REDACTED))):
+        if CREDENTIAL_MESSAGE_OMITTED in display_error(probe, number if known else _SKIP_UNKNOWN_ERRNO):
+            return _credential_message(text, number if known else None)
+    return None
+
+
+def _skip_message_spans(message, operation, target):
+    """[(start, end, number)] of the applier texts a 3.7.0 skip message quotes."""
+    target = target if isinstance(target, dict) else {}
+    worker = target.get('worker_error') if isinstance(target.get('worker_error'), dict) else {}
+    spans = []
+    loop = _SKIP_LOOP_TEXT.match(message)
+    result = _SKIP_RESULT_TEXT.match(message)
+    if operation == 'replication_skip_loop' and loop:
+        spans.append((loop.end(), len(message), int(loop.group(1))))
+    elif result and message.rfind(').') > result.end():
+        # The sentences after the text hold no ")."; a later one only hides more.
+        spans.append((result.end(), message.rfind(').'), int(result.group(1))))
+    elif ' changed since you confirmed (' in message and message.rfind(_SKIP_REFUSAL_END) > 0:
+        tail, start = message.rfind(_SKIP_REFUSAL_END), 0
+        for label, number_label, number in (
+                ('the error message is now ', 'the error number is now ', target.get('last_sql_errno')),
+                ('the worker error message is now ', 'the worker error number is now ', worker.get('errno'))):
+            begin = message.find(label, start, tail)
+            if begin < 0:
+                continue
+            given = re.compile(re.escape(number_label) + r'(\d+)').search(message, 0, begin)
+            nxt = _SKIP_REFUSAL_NEXT.search(message, begin + len(label), tail)
+            end = nxt.start() if nxt else tail
+            spans.append((begin + len(label), end, int(given.group(1)) if given else number))
+            start = end
+    return spans
+
+
+def _project_skip_audit(fields, clean, operation):
+    """*clean* with the applier texts of a replication skip row projected
+    (_stored_error_text); decisions read the stored *fields*."""
+    from .dbops import redact
+    clean = list(clean)
+    target = fields[1]
+    for index in (1, 5):
+        stored, value = fields[index], clean[index]
+        if not isinstance(stored, dict) or not isinstance(value, dict):
+            continue
+        shown = _stored_error_text(stored.get('last_sql_error'), stored.get('last_sql_errno'))
+        if shown is not None:
+            value = dict(value, last_sql_error=shown)
+        worker = stored.get('worker_error')
+        if isinstance(worker, dict) and isinstance(value.get('worker_error'), dict):
+            shown = _stored_error_text(worker.get('message'), worker.get('errno'))
+            if shown is not None:
+                value = dict(value, worker_error=dict(value['worker_error'], message=shown))
+        clean[index] = value
+    message = fields[4]
+    if isinstance(message, str) and message:
+        projected = message
+        for start, end, number in reversed(_skip_message_spans(message, operation, target)):
+            shown = _stored_error_text(projected[start:end], number)
+            if shown is not None:
+                projected = projected[:start] + shown + projected[end:]
+        if projected != message:
+            clean[4] = redact(projected)
+    return tuple(clean)
 
 
 def _scrub_audit_row(statements, target, verified, policy, message, after, *, operation=None,

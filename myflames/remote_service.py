@@ -115,7 +115,7 @@ def _duration(value):
     return total if math.isfinite(total) else None
 
 
-def parse_show(text, units):
+def parse_show(text, units, hide=()):
     """Parse systemd blocks, deduplicated by canonical Id; malformed facts stay null.
 
     systemctl prints properties in systemd's own order with a blank line
@@ -125,7 +125,20 @@ def parse_show(text, units):
     evidence. Duplicate keys invalidate that fact instead of taking the last
     value, and inconsistent duplicate blocks for the same Id provide no
     evidence.
+
+    *hide* lists the secrets in play. *text* is the host output before they
+    were replaced (galera_host.parse_text), so numbers and times read whatever
+    the secret is. A state word that holds one of them is unreadable, and so
+    is an Id the host chose (an alias target) that holds one: a requested
+    unit is part of the command, which galera_host.run refuses when it holds
+    the secret, but a host-chosen Id is not checked anywhere else.
     """
+    hidden = [form for secret in hide if isinstance(secret, str) and secret
+              for form in (secret, terminal_text(secret))]
+
+    def readable(value):
+        return not any(form in value for form in hidden)
+
     requested = tuple(units)
     if not requested:
         raise ValueError('Expected at least one service unit.')
@@ -138,7 +151,7 @@ def parse_show(text, units):
 
     def finish():
         unit = block.get('Id')
-        if not isinstance(unit, str):
+        if not isinstance(unit, str) or (unit not in requested and not readable(unit)):
             return
         try:
             remote_unit(unit)
@@ -172,7 +185,8 @@ def parse_show(text, units):
         facts = blocks.get(unit)
         if not facts:
             continue
-        state = lambda key: facts.get(key) if re.fullmatch(r'[a-z][a-z-]{0,63}', facts.get(key) or '') else None
+        state = lambda key: (facts.get(key) if re.fullmatch(r'[a-z][a-z-]{0,63}', facts.get(key) or '')
+                             and readable(facts.get(key)) else None)
         result.append({'unit': unit, 'load_state': state('LoadState'), 'active_state': state('ActiveState'),
                        'sub_state': state('SubState'), 'main_pid': _integer(facts.get('MainPID')),
                        'started_at': _iso(_epoch(facts.get('ExecMainStartTimestamp'))),
@@ -1341,7 +1355,7 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
         # "not-found" units commonly make systemctl exit nonzero. Keep their
         # structured properties and distinguish absence from transport errors.
         # Typed facts come from the text before the SSH secret is replaced.
-        services = parse_show(galera_host.parse_text(result), units)
+        services = parse_show(galera_host.parse_text(result), units, hide=(secret,))
         report['systemd'] = True if any(item['load_state'] is not None for item in services) else None
         report['units'] = [{key: item[key] for key in ('unit', 'load_state', 'active_state')} for item in services]
         if report['systemd'] is None:

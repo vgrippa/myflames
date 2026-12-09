@@ -13,6 +13,7 @@ matching ``*-skip`` fixture is skip_one's re-read, script and read after.
 with the version rewritten to 8.0.21, for the naming before 8.0.22.
 """
 import contextlib
+import copy
 import json
 import os
 import re
@@ -1180,6 +1181,22 @@ def fake_report(errno=0, running='No', gtid=U + ':1', uptime=100, source='src', 
     return {'schema_version': rp.SCHEMA_VERSION, 'engine': 'mysql', 'server_version': '8.4.11', 'available': True,
             'replica': True, 'uptime_s': uptime, 'global_skip_counter': 0, 'gtid': {'mode': mode}, 'settings': {}, 'channels': [c],
             'notes': [], 'server_identity': {'server_uuid': U}}
+
+
+def replan(report):
+    """A synthetic change to a read: rebuild each channel's skip_plan, as
+    read_status builds it for every read (review, send and the loop use that
+    plan, never one built again from the projected report). The changed
+    fixtures hide no text, so planning the changed report gives the plan the
+    raw text would."""
+    for c in report.get('channels') or ():
+        if 'skip_plan' not in c:
+            continue
+        if c.get('kind') != 'group_replication' and c['sql']['error'].get('errno') and c['sql'].get('running') != 'Yes':
+            c['skip_plan'] = rp.plan_skip(report, c['name'])
+        else:
+            del c['skip_plan']
+    return report
 
 
 def loop_review(workspace, connection, report, channel_name='', receiver_guard='off', **options):
@@ -3258,6 +3275,7 @@ class TestLoopReviewBinding(ReplicationCase):
         current['channels'][0]['sql']['error']['message'] = current['channels'][0]['sql']['error']['message'].replace(U + ':13', U + ':999')
         current['channels'][0]['worker'] = {}
         current['channels'][0]['failing_gtid'] = U + ':999'
+        replan(current)
         conn = TestReviewGateSurfaces.connection()
         with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
                 mock.patch.object(rp, 'read_status', return_value=current), \
@@ -3333,6 +3351,7 @@ class TestReviewGateRegressions(ReplicationCase):
                 with self.subTest(engine=report['engine'], relay=incomplete):
                     current = self.copy(report)
                     channel(current, name)['relay'] = incomplete
+                    replan(current)
                     plan = rp.plan_skip(current, name)
                     self.assertFalse(plan['available'], 'An unproved counter target must never be planned.')
                     conn = self.connection()
@@ -3634,6 +3653,7 @@ class TestReviewGateRegressions(ReplicationCase):
         channel(fresh)['worker']['error'] = {'errno': 3030, 'message': 'Earlier worker stopped'}
         channel(fresh)['worker']['failed'] = [{'worker_id': 2, 'errno': 3030, 'message': 'Earlier worker stopped',
                                                'timestamp': None, 'applying_transaction': None}]
+        replan(fresh)
         self.assertIsNone(rp.effective_error(channel(fresh)))
         conn, clock = self.connection(), FakeTime()
         loop = self.loop(conn, clock)
@@ -3707,6 +3727,7 @@ class TestReviewGateSurfaces(ReplicationCase):
                         report['channels'] = []
                     elif failure == 'group':
                         channel(report)['kind'] = 'group_replication'
+                        replan(report)
                     connection = {'host': 'db', 'port': 3306, 'user': 'u', 'password': 'hunter2-not-real'}
                     body = {'connection': connection, 'channel': '', 'confirmed': True,
                             'expect': plan['identity'], 'statements': plan['statements'],
@@ -4445,18 +4466,20 @@ class TestErrorTextProjection(ReplicationCase):
         return ("Error '%s' on query. Default database: 'shop'. Query: 'CREATE USER u IDENTIFIED BY '%s''"
                 % (reason or cls.REASON, secret or cls.SECRET))
 
-    def mta(self, secret=None):
+    def mta(self, secret=None, errno='1396', cause=None, applying=None):
         """MySQL multi-threaded applier: the status holds the coordinator's
-        summary and worker 1's row the query error (mysql-8.4-on-permissive-error)."""
+        summary and worker 1's row the query error (mysql-8.4-on-permissive-error),
+        or *cause* after the worker prefix; *applying* replaces the worker's
+        APPLYING_TRANSACTION."""
         owner = TestWorkerFailureDetails
-        message = owner.PREFIX + '; ' + self.query_error(secret)
+        message = owner.PREFIX + '; ' + (cause if cause is not None else self.query_error(secret))
 
         def edit(sql, text, n):
             if text is None:
                 return text
             text = text.replace(U + ':15', owner.GTID)
             if '<resultset' in text and 'STATUS' in sql:
-                for key, value in (('Last_SQL_Errno', '1396'), ('Last_SQL_Error', owner.SUMMARY)):
+                for key, value in (('Last_SQL_Errno', errno), ('Last_SQL_Error', owner.SUMMARY)):
                     text = re.sub(r'(<field name="%s">).*?(</field>)' % key,
                                   lambda match: match.group(1) + value + match.group(2), text)
             if 'replication_applier_status_by_worker' in sql:
@@ -4464,25 +4487,30 @@ class TestErrorTextProjection(ReplicationCase):
                 for line in text.splitlines():
                     row = line.split('\t')
                     if len(row) > 4 and row[1] == '1':
-                        row[2:5] = ['1396', message, '2026-12-06 11:53:25']
+                        row[2:5] = [errno, message, '2026-12-06 11:53:25']
+                        if applying is not None:
+                            row[5] = applying
                     rows.append('\t'.join(row))
                 text = '\n'.join(rows) + '\n'
             return text
         report, _ = status('mysql-8.4-on-permissive-error', edit=edit)
         return report
 
-    def applier(self, secret=None, reason=None, errno='1396'):
-        """MySQL single-threaded applier: the status and the worker 0 row hold the query error."""
+    def applier(self, secret=None, reason=None, errno='1396', text=None):
+        """MySQL single-threaded applier: the status and the worker 0 row hold
+        the query error, or *text*."""
         fields = TestServerWrittenTransactionFields
-        report, _ = status('mysql-8.4-gtid-error', edit=fields.sts84_edit(self.query_error(secret, reason), errno=errno))
+        message = text if text is not None else self.query_error(secret, reason)
+        report, _ = status('mysql-8.4-gtid-error', edit=fields.sts84_edit(message, errno=errno))
         return report
 
-    def mariadb(self, secret=None):
-        message = self.query_error(secret)
+    def mariadb(self, secret=None, errno='1396', text=None):
+        message = text if text is not None else self.query_error(secret)
+        message = message.replace('&', '&amp;').replace('<', '&lt;')
 
         def edit(sql, text, n):
             if text and 'SLAVES STATUS' in sql and '<resultset' in text:
-                for key, value in (('Last_SQL_Errno', '1396'), ('Last_Errno', '1396'),
+                for key, value in (('Last_SQL_Errno', errno), ('Last_Errno', errno),
                                    ('Last_SQL_Error', message), ('Last_Error', message)):
                     text = re.sub(r'(<field name="%s">).*?(</field>)' % key,
                                   lambda match: match.group(1) + value + match.group(2), text)
@@ -4500,13 +4528,16 @@ class TestErrorTextProjection(ReplicationCase):
                 failure = c['failure']
                 self.assertEqual(failure['errno'], 1396)
                 self.assertEqual(failure['statement'], self.SHOWN)
+                # The statement carried a credential: the server's text is
+                # hidden whatever the error number (the Sessions rule).
                 self.assertEqual((failure['reason'], failure['database'], failure['table'], failure['statement_cut']),
-                                 (self.REASON, 'shop', None, False))
-                self.assertIn(self.SHOWN, failure['message'])
+                                 (rp.TEXT_HIDDEN, 'shop', None, False))
+                self.assertEqual(failure['message'], 'ERROR 1396: ' + rp.TEXT_HIDDEN)
                 self.assertTrue(failure['redacted'])
-                self.assertIn(self.REASON, ' '.join(c['status_why']))
+                self.assertIn(rp.TEXT_HIDDEN, ' '.join(c['status_why']))
+                self.assertNotIn(self.REASON, json.dumps(report))
                 errors = [c['sql']['error']] + ([c['worker']['error']] + c['worker']['failed'] if c['worker'] else [])
-                self.assertTrue(any(self.SHOWN in (error['message'] or '') for error in errors))
+                self.assertTrue(any((error['message'] or '') == 'ERROR 1396: ' + rp.TEXT_HIDDEN for error in errors))
                 plan = c['skip_plan']
                 self.assertEqual(plan['error'], {k: v for k, v in failure.items() if k != 'status_message'})
                 self.assertNotIn('last_sql_error', plan['identity'])
@@ -4593,8 +4624,8 @@ class TestErrorTextProjection(ReplicationCase):
         report = self.applier(reason=echo, errno='1064')
         self.assertNotIn(self.SECRET, json.dumps(report))
         failure = channel(report)['failure']
-        self.assertEqual(failure['reason'], dbops.CREDENTIAL_MESSAGE_OMITTED)
-        self.assertEqual(failure['message'], 'ERROR 1064: ' + dbops.CREDENTIAL_MESSAGE_OMITTED)
+        self.assertEqual(failure['reason'], rp.TEXT_HIDDEN)
+        self.assertEqual(failure['message'], 'ERROR 1064: ' + rp.TEXT_HIDDEN)
         self.assertEqual(failure['statement'], self.SHOWN)
         self.assertTrue(failure['redacted'])
         # A syntax error whose statement holds no credential keeps its text.
@@ -4617,7 +4648,144 @@ class TestErrorTextProjection(ReplicationCase):
             final = loop.run()
         self.assertEqual(final['stop_reason'], 'unselected_error')
         self.assertNotIn('0ther!', json.dumps(final))
-        self.assertIn('[redacted]', final['error'])
+        self.assertIn(rp.TEXT_HIDDEN, final['error'])
+
+    # ---- plans come from the raw text (FXSEC-CE C1) ----------------------------
+
+    ECHO = ("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server "
+            "version for the right syntax to use near '%s'' at line 1")
+    OTHER_GTID = TestWorkerFailureDetails.GTID.rsplit(':', 1)[0] + ':148098871300'
+
+    def echo_of_secret(self):
+        """A 1064 echo that starts at the secret of a credential statement."""
+        return self.query_error(reason=self.ECHO % self.SECRET)
+
+    def loop_over(self, report, codes, name=''):
+        """The real SkipLoop and skip_one over *report* (every read returns it);
+        the final loop status and the scripts sent."""
+        sent = []
+        conn = mock.Mock()
+        conn.run_write.side_effect = lambda script, **kwargs: sent.append(script)
+        loop = rp.SkipLoop(conn, name, codes, 1, poll_s=1.0, settle_s=0, sleep=lambda seconds: None)
+        with mock.patch.object(rp, 'read_status', lambda _conn: copy.deepcopy(report)):
+            final = loop.run()
+        return final, sent
+
+    def test_review_and_send_use_the_plan_read_status_built_on_raw_text(self):
+        cases = [(name, status(name)[0]) for name in STATUS_FIXTURES]
+        cases += [('mysql worker 1396', self.mta()), ('mysql applier 1396', self.applier()),
+                  ('mariadb 1396', self.mariadb()),
+                  ('mysql worker 1064 hidden', self.mta(errno='1064', cause=self.echo_of_secret())),
+                  ('mysql applier 1064 hidden', self.applier(reason=self.ECHO % self.SECRET, errno='1064')),
+                  ('mariadb 1064 hidden', self.mariadb(errno='1064', text=self.echo_of_secret()))]
+        checked = []
+        for label, report in cases:
+            for c in report.get('channels') or ():
+                plan = c.get('skip_plan')
+                if not plan or not plan['available']:
+                    continue
+                with self.subTest(case=label, channel=c['name']):
+                    expect = rp.check_expect(plan['identity'])
+                    self.assertIsNone(rp.loop_failure_problem(report, c['name'], expect, plan['statements']))
+                    conn = mock.Mock()
+                    with mock.patch.object(rp, 'read_status', lambda _conn, report=report: copy.deepcopy(report)):
+                        result = rp.skip_one(conn, c['name'], expect, confirmed=True, statements=plan['statements'],
+                                             settle_s=0)
+                    self.assertEqual(conn.run_write.call_count, 1, result['message'])
+                    self.assertEqual(result['plan']['identity'], plan['identity'])
+                    self.assertEqual(result['plan']['statements'], plan['statements'])
+                    checked.append(label)
+        self.assertIn('mysql worker 1064 hidden', checked)
+        self.assertIn('mariadb-11.4-error', checked)
+
+    def test_loop_sends_nothing_where_the_plan_on_raw_text_refuses(self):
+        # The worker's own text names one transaction and its
+        # APPLYING_TRANSACTION another: read_status plans nothing. With the
+        # text hidden, a plan built again from the report only sees the
+        # coordinator summary's GTID.
+        for errno in ('1064', '1396'):
+            with self.subTest(errno=errno):
+                report = self.mta(errno=errno, cause=self.echo_of_secret(), applying=self.OTHER_GTID)
+                plan = channel(report)['skip_plan']
+                self.assertFalse(plan['available'])
+                self.assertIn('APPLYING_TRANSACTION', plan['message'])
+                final, sent = self.loop_over(report, [int(errno)])
+                self.assertEqual(sent, [])
+                self.assertEqual((final['stop_reason'], final['skips_done']), ('refused', 0))
+                self.assertIn('APPLYING_TRANSACTION', final['error'])
+                self.assertNotIn(self.SECRET, json.dumps(final))
+
+    def test_mariadb_counter_plan_keeps_its_source_log_file_check_for_a_hidden_row_error(self):
+        row = ("Could not execute Write_rows_v1 event on table shop.t; Variable 'sql_mode' can't be set to the "
+               "value of '%s', Error_code: 1231; handler error HA_ERR_GENERIC; the event's master log %s, "
+               "end_log_pos 0")
+        probe = channel(self.mariadb(), 'src1')
+        relay_file = (probe.get('relay') or {}).get('source_log_file') or probe['position']['exec_file']
+        other = self.mariadb(errno='1231', text=row % (self.SECRET, 'other-bin.000009'))
+        plan = channel(other, 'src1')['skip_plan']
+        self.assertFalse(plan['available'])
+        self.assertIn('different source log files', plan['message'])
+        final, sent = self.loop_over(other, [1231], name='src1')
+        self.assertEqual(sent, [])
+        self.assertEqual((final['stop_reason'], final['skips_done']), ('refused', 0))
+        self.assertIn('different source log files', final['error'])
+        same = self.mariadb(errno='1231', text=row % (self.SECRET, relay_file))
+        plan = channel(same, 'src1')['skip_plan']
+        self.assertTrue(plan['available'], plan['message'])
+        self.assertIsNone(rp.loop_failure_problem(same, 'src1', rp.check_expect(plan['identity']),
+                                                  plan['statements']))
+        self.assertNotIn(self.SECRET, json.dumps(other) + json.dumps(same))
+
+    def test_a_table_name_that_redaction_changes_reviews_normally(self):
+        table = "shop.password='x'"
+        cause = ("Could not execute Write_rows event on table %s; Duplicate entry '1' for key 't.PRIMARY', "
+                 "Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's master log mysql-bin.090021, "
+                 "end_log_pos 163086271" % table)
+        report = self.mta(errno='1062', cause=cause)
+        plan = channel(report)['skip_plan']
+        self.assertTrue(plan['available'], plan['message'])
+        self.assertEqual(plan['identity']['worker_error']['table'], table)
+        self.assertIsNone(rp.loop_failure_problem(report, '', rp.check_expect(plan['identity']), plan['statements']))
+
+    # ---- the credential rule covers every error number (FXSEC-CE C2) -------------
+
+    def test_any_error_number_hides_the_server_text_once_the_statement_carried_a_credential(self):
+        statement = "CREATE USER a IDENTIFIED BY 'first', b IDENTIFIED BY '%s'" % self.SECRET
+        echo = self.ECHO % self.SECRET
+        # The "different errors" forms carry the replica's own error text
+        # under another number: 0 on MariaDB (mariadb-server
+        # sql/log_event_server.cc:2247-2256), ER_INCONSISTENT_ERROR on MySQL
+        # (mysql-server sql/log_event.cc:4838-4846).
+        maria_diff = ("Query caused different errors on master and slave.     Error on master: message (format)='%s' "
+                      "error code=%d ; Error on slave: actual message='%s', error code=%d. Default database: '%s'. "
+                      "Query: '%s'" % ('Operation %s failed for %.256s', 1396, echo, 1064, 'shop', statement))
+        mysql_diff = ("Query caused different errors on source and replica. Error on source: message (format)='%s' "
+                      "error code=%d; Error on replica:actual message='%s', error code=%d. Default database:'%s'. "
+                      "Query:'%s'" % ('Operation %s failed for %.256s', 1396, echo, 1064, 'shop', statement))
+        # Errors 1432 and 1433 quote 64 characters of a FEDERATED connection
+        # string (mysql-server share/messages_to_clients.txt:5619-5623).
+        url = 'mysql://replication_reader:%s-generated-password-0123456789@db.internal:3306/shop/t' % self.SECRET
+        federated = ("Error '%s' on query. Default database: 'shop'. Query: '%s'" % (
+            "Can't create federated table. The data source connection string '%s' is not in the correct format"
+            % url[:64], "CREATE TABLE f (a INT) ENGINE=FEDERATED CONNECTION='%s'" % url))
+        for label, report, name in (
+                ('mariadb different errors, number 0', self.mariadb(errno='0', text=maria_diff), 'src1'),
+                ('mysql applier different errors', self.applier(errno='13112', text=mysql_diff), ''),
+                ('mysql worker different errors', self.mta(errno='13112', cause=mysql_diff), ''),
+                ('mysql applier federated 1432', self.applier(errno='1432', text=federated), ''),
+                ('mariadb federated 1432', self.mariadb(errno='1432', text=federated), 'src1'),
+                ('mysql worker 1396', self.mta(), ''),
+                ('mariadb 1396', self.mariadb(), 'src1')):
+            with self.subTest(case=label):
+                self.assertNotIn(self.SECRET, json.dumps(report))
+                c = channel(report, name)
+                failure = c['failure']
+                if failure is None:
+                    self.assertEqual(c['sql']['error']['message'], rp.TEXT_HIDDEN)
+                    continue
+                self.assertEqual(failure['message'], 'ERROR %d: %s' % (failure['errno'], rp.TEXT_HIDDEN))
+                self.assertIn(failure['reason'], (None, rp.TEXT_HIDDEN))
+                self.assertTrue(failure['redacted'])
 
 
 if __name__ == '__main__':
@@ -4641,7 +4809,8 @@ class FullAnalysisReplicationErrorTests(unittest.TestCase):
         text = json.dumps(checks)
         self.assertNotIn('Fa-S3cret', text)
         self.assertIn('applier error 1396', text)
-        self.assertIn('[redacted]', text)
+        from myflames import replication
+        self.assertIn(replication.TEXT_HIDDEN, text)
 
     def test_echo_error_shows_only_the_error_number_sentence(self):
         from myflames import replication

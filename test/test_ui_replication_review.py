@@ -64,6 +64,7 @@ class TestReplicationReviewAudit(fixtures.ReplicationCase):
                 report, body, path = self.reviewed_payload(loop)
                 changed = copy.deepcopy(report)
                 changed['channels'][0]['sql']['error']['message'] = 'A different failure appeared.'
+                fixtures.replan(changed)
                 conn = fixtures.TestReviewGateSurfaces.connection()
                 with mock.patch('myflames.connector.MySQLConnection', return_value=conn), \
                         mock.patch.object(rp, 'read_status', return_value=changed):

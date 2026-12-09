@@ -1656,7 +1656,7 @@ def _read_systemd_units(run_ro, units):
         )
     # Typed facts come from the text before the SSH secret is replaced; the
     # one free-text fact, FragmentPath, is redacted where it is shown.
-    return remote_service.parse_show(galera_host.parse_text(result), units)
+    return remote_service.parse_show(galera_host.parse_text(result), units, hide=getattr(run_ro, 'hide', ()))
 
 
 _GALERA_KINDS = ('galera', 'pxc')
@@ -1914,6 +1914,7 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
                 )
             return result
 
+        run_ro.hide = (ssh_secret,)
         units = (link['unit'],) if link['unit'] else galera_host.SERVICE_CANDIDATES
         services = _read_systemd_units(run_ro, units)
 
@@ -2580,7 +2581,7 @@ def _verify_after(workspace, pre, cancel_event):
                 )
                 out = res.get('output', '')
             if res.get('outcome') != 'unknown' and res.get('exit_code') not in (None, 255):
-                parsed = remote_service.parse_show(galera_host.parse_text(res), (unit,))
+                parsed = remote_service.parse_show(galera_host.parse_text(res), (unit,), hide=(ssh_secret,))
                 svc = remote_service.choose_unit(unit, parsed, None)
         except RemoteActionRefusal as exc:
             return refusal_verification(exc)

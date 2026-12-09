@@ -666,6 +666,10 @@ try {
     // during the scroll window.
     await page.waitForNetworkIdle({ idleTime: 150, timeout: 5000 }).catch(() => {});
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+    // Under load CodeMirror can measure the 300 lines after this point; set
+    // scrollTop only once there is room to scroll, or it stays 0.
+    await until(async () => page.$eval(".cm-scroller", (el) => el.scrollHeight - el.clientHeight > 1200),
+      "step 9: the editor measured enough lines to scroll");
     const settled = await commits();
     await page.$eval(".cm-scroller", (el) => {
       el.scrollTop = 1200;
