@@ -81,10 +81,14 @@ SQL_GALERA_STATUS = (
     "'wsrep_last_committed','wsrep_ready','wsrep_connected','wsrep_gcomm_uuid',"
     "'wsrep_local_recv_queue','wsrep_cluster_weight')"
 )
+# Engine ground truth: ../mysql-server/plugin/group_replication/src/plugin.cc:4414-4422,5367
+# defines group_replication_group_name; ps_information.cc:46-78,97-105 emits a single local
+# OFFLINE row both when unconfigured and when a configured member is OFFLINE.
 SQL_GR_VARS = (
     'SELECT @@server_uuid, @@global.group_replication_start_on_boot, '
     '@@global.group_replication_bootstrap_group, '
-    '@@global.group_replication_single_primary_mode, @@global.super_read_only'
+    '@@global.group_replication_single_primary_mode, @@global.super_read_only, '
+    '@@global.group_replication_group_name'
 )
 SQL_GR_VARS_FALLBACK = (
     "SHOW GLOBAL VARIABLES WHERE Variable_name IN "
@@ -103,6 +107,8 @@ SQL_GR_MEMBERS_57 = (
 _C_SPACE = ' \t\n\v\f\r'
 _WEIGHT_INT = re.compile(r'[0-9]{1,10}')
 _PEER_HOST_RE = re.compile(r'(?:\[([0-9a-fA-F:.]+)\]|([A-Za-z0-9_.-]+))(?::([0-9]{1,5}))?')
+# Engine ground truth: ../mysql-server/plugin/group_replication/src/member_info.cc:835-851.
+_GR_KNOWN_STATES = frozenset({'ONLINE', 'OFFLINE', 'RECOVERING', 'ERROR', 'UNREACHABLE'})
 
 
 class RemoteActionRefusal(ValueError):
@@ -262,8 +268,9 @@ def _bootstrap_cluster_address_problem(address):
             continue
         host = match.group(1) or match.group(2)
         try:
-            if ipaddress.ip_address(host).is_unspecified:
-                return 'wsrep_cluster_address uses a wildcard bootstrap address (%s). Configure explicit peer addresses first.' % stripped
+            ip = ipaddress.ip_address(host)
+            if ip.is_unspecified:
+                return 'wsrep_cluster_address uses a wildcard bootstrap address (%s). Configure explicit peer addresses first.' % ip
         except ValueError:
             pass
     return None
@@ -604,7 +611,7 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
                 gr_vars_read = False
                 try:
                     rows = conn.query_rows(SQL_GR_VARS)
-                    if rows and len(rows[0]) == 5:
+                    if rows and len(rows[0]) in (5, 6):
                         gr_vars = {
                             'server_uuid': rows[0][0],
                             'group_replication_start_on_boot': rows[0][1],
@@ -612,6 +619,8 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
                             'group_replication_single_primary_mode': rows[0][3],
                             'super_read_only': rows[0][4],
                         }
+                        if len(rows[0]) == 6:
+                            gr_vars['group_replication_group_name'] = rows[0][5]
                         gr_vars_read = True
                 except ConnectorError:
                     pass
@@ -869,8 +878,12 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
     bootstrap = _bool_var(gr_vars.get('group_replication_bootstrap_group'))
     start_on_boot = _bool_var(gr_vars.get('group_replication_start_on_boot'))
     single_primary = _bool_var(gr_vars.get('group_replication_single_primary_mode'))
-    group_name = (gr_vars.get('group_replication_group_name') or '').strip()
+    group_name_known = 'group_replication_group_name' in gr_vars
+    raw_group_name = gr_vars.get('group_replication_group_name')
+    group_name = ('' if raw_group_name is None or str(raw_group_name).strip() in ('', 'NULL')
+                  else str(raw_group_name).strip())
     has_gr_vars = any(key in gr_vars for key in (
+        'group_replication_group_name',
         'group_replication_start_on_boot',
         'group_replication_bootstrap_group',
         'group_replication_single_primary_mode',
@@ -899,14 +912,15 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
                 code='gr_bootstrap_on',
                 fix='Set GLOBAL group_replication_bootstrap_group = OFF before restarting.',
             )
-        return None, warnings
+        if not group_name:
+            return None, warnings
 
     local = next((m for m in gr_members if server_uuid and m.get('member_id') == server_uuid), None)
     if (len(gr_members) == 1 and local is not None and local.get('state') == 'OFFLINE'
-            and not group_name and bootstrap is not True):
+            and group_name_known and not group_name and bootstrap is not True):
         return None, warnings
 
-    # Active Group Replication member: enforce every guard (fail closed).
+    # Active or configured Group Replication member: enforce every guard (fail closed).
     if bootstrap is True:
         raise RemoteActionRefusal(
             'group_replication_bootstrap_group is ON. Restarting this server would create a split group.',
@@ -924,15 +938,19 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
             fix='Restore Group Replication quorum before stopping or restarting members.',
         )
     if local is None or local.get('state') != 'ONLINE':
+        raw_state = local.get('state') if local else ''
+        safe_state = raw_state if raw_state in _GR_KNOWN_STATES else 'unknown'
         raise RemoteActionRefusal(
-            'This Group Replication member is not ONLINE (state=%s).'
-            % (local.get('state') if local else 'unknown'),
+            'This Group Replication member is not ONLINE (state=%s).' % safe_state,
             code='gr_member_not_online',
             fix='Ensure this member is ONLINE before stopping or restarting it.',
         )
     unhealthy = [m for m in gr_members if m.get('state') != 'ONLINE']
     if unhealthy:
-        states = ', '.join(sorted({m.get('state') or 'UNKNOWN' for m in unhealthy}))
+        states = ', '.join(sorted({
+            m.get('state') if m.get('state') in _GR_KNOWN_STATES else 'UNKNOWN'
+            for m in unhealthy
+        }))
         raise RemoteActionRefusal(
             'Another Group Replication member is not ONLINE (%s). Refusing to %s while the group is degraded.'
             % (states, verb),
@@ -966,9 +984,11 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
             'group_replication_start_on_boot is OFF: when this service is started again, Group Replication will remain OFFLINE until started manually.'
         )
 
+    # Multi-primary GR reports every ONLINE member as PRIMARY (member_info.cc:626-628)
+    # and skips leader election when !in_primary_mode() (gcs_event_handlers.cc:1000-1002).
     member_role = local.get('role') or ''
     primary_failover = False
-    if member_role == 'PRIMARY':
+    if member_role == 'PRIMARY' and single_primary is not False:
         other_online = [m for m in online if m.get('member_id') != server_uuid]
         if not other_online:
             raise RemoteActionRefusal(
@@ -996,6 +1016,7 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
         'start_on_boot': start_on_boot,
         '_snapshot': {
             'kind': 'group_replication',
+            'group_name': group_name or None,
             'member_uuid': server_uuid,
             'single_primary_mode': single_primary,
             'start_on_boot': start_on_boot,
@@ -1930,7 +1951,7 @@ def run(payload, workspace):
     if typed is not None and (not isinstance(typed, str) or len(typed) > 512):
         raise RemoteActionRefusal('typed must be a string or null.', code='invalid_request')
     progress_id = payload['progress_id']
-    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.match(progress_id):
+    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.fullmatch(progress_id):
         raise RemoteActionRefusal('Send a valid progress_id.', code='invalid_request')
 
     store = workspace.store
@@ -2070,6 +2091,10 @@ def run(payload, workspace):
             latest_link = store.remote_access_effective(profile_id)
             if remote_service._link_core(latest_link) != pre['link_core']:
                 raise RemoteActionRefusal('Remote management changed before spawn. Review again; nothing was run.', code='link_changed')
+            latest_gnode = store.galera_node_effective(profile_id)
+            latest_gnode_rev = latest_gnode['revision'] if isinstance(latest_gnode, dict) else None
+            if latest_gnode_rev != pre['details']['galera_node_revision']:
+                raise RemoteActionRefusal('Galera node configuration changed before spawn. Review again; nothing was run.', code='galera_node_changed')
             try:
                 latest_ssh = ssh_connections.get(store, pre['ssh']['id'])
             except ValueError:
@@ -2290,7 +2315,7 @@ def cancel(payload, workspace):
     connection = _check_connection_dict(payload['connection'])
     profile_id = _check_profile_id(payload['profile_id'])
     progress_id = payload['progress_id']
-    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.match(progress_id):
+    if not isinstance(progress_id, str) or not reviewed_writes._PROGRESS_ID.fullmatch(progress_id):
         raise RemoteActionRefusal('Send a valid progress_id.', code='invalid_request')
 
     caller_owner = _owner_key(connection, profile_id, connection.get('group_name'))

@@ -10,6 +10,8 @@ double here. Responses are validated against docs/schemas/remote-action-1.0.json
 import datetime
 import io
 import json
+import os
+import tempfile
 import threading
 import unittest
 from email.message import Message
@@ -17,8 +19,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from myflames import cluster_recovery, dbops, remote_actions, secret_store, ui
-from myflames.workspace_store import remote_unit
+from myflames import cluster_recovery, dbops, remote_actions, remote_cluster_actions, secret_store, ui
+from myflames.workspace_store import WorkspaceStore, remote_unit
 from test_chart_data import validate
 from test_remote_service_actions import RemoteActionsHarness, _fake_ssh_pubkey_line, _show_block
 
@@ -520,31 +522,144 @@ class RouteClusterDispatchTests(RouteHarness):
         self.assertEqual((status, body['code']), (400, 'unavailable'))
         self.no_host_io()
 
-    def register_cluster_run(self, owner, progress_id='c' * 32, key=('t', 'rolling', 'p1')):
+    def register_cluster_run(self, owner, progress_id='c' * 32, profile_id='p1', keys=None):
         event = threading.Event()
+        entry = {
+            'owner': owner, 'profile_id': profile_id, 'progress_id': progress_id,
+            'event': event, 'kind': remote_actions.CLUSTER_OPERATION,
+        }
+        run_keys = list(keys) if keys is not None else [remote_actions._run_key(self.workspace, profile_id)]
         with cluster_recovery._RUN_LOCK:
-            cluster_recovery._RUNS[key] = {'owner': owner, 'profile_id': 'p1', 'progress_id': progress_id,
-                                           'event': event, 'kind': remote_actions.CLUSTER_OPERATION}
+            for key in run_keys:
+                cluster_recovery._RUNS[key] = entry
         return event
 
+    def _post_for_workspace(self, workspace, path, payload):
+        prev = self.workspace
+        self.workspace = workspace
+        try:
+            return self.post(path, payload)
+        finally:
+            self.workspace = prev
+
     def test_cancel_reaches_a_cluster_run_by_progress_id_and_owner(self):
+        # Single-node cluster run registered under the real remote_cluster_actions run key.
         owner = remote_actions._owner_key(self._conn_dict(), 'p1', None)
         event = self.register_cluster_run(owner)
         cancel = {'connection': self._conn_dict(), 'profile_id': 'p1', 'progress_id': 'c' * 32}
-        # Wrong progress id: nothing to cancel. Wrong endpoint: not the owner.
-        self.assertEqual(self.post(BASE + 'cancel', dict(cancel, progress_id='d' * 32)), (200, {'cancelled': False}))
+        # Wrong progress id or wrong endpoint on the active run key: not the owner.
+        status, body = self.post(BASE + 'cancel', dict(cancel, progress_id='d' * 32))
+        self.assertEqual((status, body['code']), (400, 'not_owner'))
         status, body = self.post(BASE + 'cancel', dict(cancel, connection=dict(self._conn_dict(), host='other.example')))
         self.assertEqual((status, body['code']), (400, 'not_owner'))
+        # Wrong profile id: cannot cancel or probe p1's run.
+        self.assertEqual(self.post(BASE + 'cancel', dict(cancel, profile_id='p2')), (200, {'cancelled': False}))
         self.assertFalse(event.is_set())
         self.assertEqual(self.post(BASE + 'cancel', cancel), (200, {'cancelled': True}))
         self.assertTrue(event.is_set())
 
+    def test_cancel_topology_run_keys_and_wrong_profile_id_isolation(self):
+        # Single-node cluster run inside a topology: _owner_key omits profile_id, so cancelling
+        # an unrelated profile_id in the same topology must NOT cancel or probe p1's run (RMBR-B F5).
+        topo_conn = self._conn_dict(group_name='gal1')
+        owner = remote_actions._owner_key(topo_conn, 'p1', 'gal1')
+        single_ev = self.register_cluster_run(
+            owner, progress_id='f' * 32, profile_id='p1',
+            keys=[remote_actions._run_key(self.workspace, 'p1')],
+        )
+        wrong_prof = {'connection': topo_conn, 'profile_id': 'p2', 'progress_id': 'f' * 32}
+        self.assertEqual(self.post(BASE + 'cancel', wrong_prof), (200, {'cancelled': False}))
+        self.assertFalse(single_ev.is_set())
+        self.assertEqual(
+            self.post(BASE + 'cancel', {'connection': topo_conn, 'profile_id': 'p1', 'progress_id': 'f' * 32}),
+            (200, {'cancelled': True}),
+        )
+        self.assertTrue(single_ev.is_set())
+        self._clear_runs()
+
+        # Rolling-restart / topology-scoped key registered by remote_cluster_actions.
+        topo_key = remote_cluster_actions._topology_run_key(self.workspace, 'gal1')
+        topo_ev = self.register_cluster_run(owner, progress_id='9' * 32, profile_id='p1', keys=[topo_key])
+        # Different topology name cannot cancel or probe gal1's rolling restart.
+        other_topo_conn = self._conn_dict(group_name='other-gal')
+        self.assertEqual(
+            self.post(BASE + 'cancel', {'connection': other_topo_conn, 'profile_id': 'p2', 'progress_id': '9' * 32}),
+            (200, {'cancelled': False}),
+        )
+        # Same topology with wrong endpoint or wrong progress_id is refused as not_owner.
+        bad_ep = dict(topo_conn, host='other.example')
+        status, body = self.post(BASE + 'cancel', {'connection': bad_ep, 'profile_id': 'p2', 'progress_id': '9' * 32})
+        self.assertEqual((status, body['code']), (400, 'not_owner'))
+        status, body = self.post(BASE + 'cancel', {'connection': topo_conn, 'profile_id': 'p2', 'progress_id': '8' * 32})
+        self.assertEqual((status, body['code']), (400, 'not_owner'))
+        self.assertFalse(topo_ev.is_set())
+        # Matching topology, owner and progress_id cancels the topology run.
+        self.assertEqual(
+            self.post(BASE + 'cancel', {'connection': topo_conn, 'profile_id': 'p2', 'progress_id': '9' * 32}),
+            (200, {'cancelled': True}),
+        )
+        self.assertTrue(topo_ev.is_set())
+
+    def test_cancel_is_scoped_to_this_workspace_store_path(self):
+        # A second workspace in the same process must neither cancel nor probe this workspace's cluster runs.
+        other_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(other_dir.cleanup)
+        other_store = WorkspaceStore(Path(other_dir.name) / 'private' / 'workspace.sqlite3')
+        other_ws = SimpleNamespace(
+            store=other_store,
+            origin=self.workspace.origin,
+            token=self.workspace.token,
+            cookie_name=self.workspace.cookie_name,
+            session_secret=self.workspace.session_secret,
+        )
+        topo_conn = self._conn_dict(group_name='gal1')
+        owner = remote_actions._owner_key(topo_conn, 'p1', 'gal1')
+        run_keys = [
+            remote_actions._run_key(self.workspace, 'p1'),
+            remote_cluster_actions._topology_run_key(self.workspace, 'gal1'),
+        ]
+        ev = self.register_cluster_run(owner, progress_id='7' * 32, profile_id='p1', keys=run_keys)
+        # Same connection, profile_id and progress_id from workspace 2: must not cancel workspace 1.
+        self.assertEqual(
+            self._post_for_workspace(other_ws, BASE + 'cancel', {
+                'connection': topo_conn, 'profile_id': 'p1', 'progress_id': '7' * 32,
+            }),
+            (200, {'cancelled': False}),
+        )
+        # Different endpoint from workspace 2: must not probe workspace 1 (no 400 not_owner leak).
+        self.assertEqual(
+            self._post_for_workspace(other_ws, BASE + 'cancel', {
+                'connection': dict(topo_conn, host='attacker.example'), 'profile_id': 'p1', 'progress_id': '7' * 32,
+            }),
+            (200, {'cancelled': False}),
+        )
+        self.assertFalse(ev.is_set())
+        # Workspace 1 itself can still cancel its own run.
+        self.assertEqual(
+            self.post(BASE + 'cancel', {'connection': topo_conn, 'profile_id': 'p1', 'progress_id': '7' * 32}),
+            (200, {'cancelled': True}),
+        )
+        self.assertTrue(ev.is_set())
+
+    def test_cancel_and_run_reject_progress_id_with_trailing_newline(self):
+        status, body = self.post(BASE + 'cancel', {
+            'connection': self._conn_dict(), 'profile_id': 'p1', 'progress_id': 'a' * 32 + '\n',
+        })
+        self.assertEqual((status, body.get('code')), (400, 'invalid_request'))
+        planned = self.plan()
+        status, body = self.post(
+            BASE + 'run',
+            self.run_payload(dict(planned, progress_id=planned['progress_id'] + '\n')),
+        )
+        self.assertEqual((status, body.get('code')), (400, 'invalid_request'))
+
     def test_cancel_never_stops_a_phase_2_run_through_the_cluster_fallback(self):
-        # A Phase 2 entry has its own kind: only remote_actions.cancel may stop it.
+        # A non-cluster entry has its own kind: only its own canceller may stop it.
         event = threading.Event()
         owner = remote_actions._owner_key(self._conn_dict(), 'p1', None)
+        store_path = os.path.abspath(str(self.workspace.store.path))
         with cluster_recovery._RUN_LOCK:
-            cluster_recovery._RUNS[('t', 'phase2', 'p1')] = {
+            cluster_recovery._RUNS[(store_path, 'phase2', 'p1')] = {
                 'owner': owner, 'profile_id': 'p1', 'progress_id': 'e' * 32, 'event': event,
                 'kind': 'cluster_recovery'}
         status, body = self.post(BASE + 'cancel', {'connection': self._conn_dict(), 'profile_id': 'p1',

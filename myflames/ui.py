@@ -3347,16 +3347,30 @@ def _remote_action_cluster_module():
 
 
 def _cancel_remote_cluster_run(payload, workspace):
-    """Cancel a Phase 3 run by progress id and owner; nothing is sent to the host here."""
+    """Cancel a Phase 3 run scoped to this workspace and the caller's profile or topology key."""
     from . import cluster_recovery, remote_actions
     connection = payload["connection"]
+    profile_id = payload["profile_id"]
     progress_id = payload["progress_id"]
-    caller = remote_actions._owner_key(connection, payload["profile_id"], connection.get("group_name"))
+    group_name = connection.get("group_name")
+    store_path = os.path.abspath(str(workspace.store.path))
+    caller = remote_actions._owner_key(connection, profile_id, group_name)
+    profile_key = remote_actions._run_key(workspace, profile_id)
+    topology_key = ((store_path, "remote_cluster_topology", group_name.strip())
+                    if isinstance(group_name, str) and group_name.strip() else None)
     with cluster_recovery._RUN_LOCK:
-        for active in cluster_recovery._RUNS.values():
-            if active.get("kind") != remote_actions.CLUSTER_OPERATION or active.get("progress_id") != progress_id:
+        for key, active in cluster_recovery._RUNS.items():
+            if not (isinstance(key, tuple) and key and key[0] == store_path):
                 continue
-            if active.get("owner") != caller:
+            if active.get("kind") != remote_actions.CLUSTER_OPERATION:
+                continue
+            is_topology_entry = len(key) >= 2 and key[1] == "remote_cluster_topology"
+            if is_topology_entry:
+                if key != topology_key:
+                    continue
+            elif key != profile_key and active.get("profile_id") != profile_id:
+                continue
+            if active.get("progress_id") != progress_id or active.get("owner") != caller:
                 raise remote_actions.RemoteActionRefusal(
                     "This cluster action belongs to another connection or request.", code="not_owner")
             active["event"].set()

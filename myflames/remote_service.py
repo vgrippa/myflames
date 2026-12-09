@@ -855,7 +855,7 @@ def _summarize_sudo(verbs, user, unit):
     """Combine per-verb sudo verdicts into a backward-compatible 1.1 sudo object."""
     sudoers_line = next((verbs[v]['sudoers_line'] for v in SERVICE_VERBS
                          if isinstance(verbs[v].get('sudoers_line'), str)
-                         and '/bin/systemctl ' in verbs[v]['sudoers_line']),
+                         and '/systemctl ' in verbs[v]['sudoers_line']),  # a systemctl line (/usr/bin or /bin), not galera_new_cluster
                         verbs['restart']['sudoers_line'])
     statuses = [verbs[v]['status'] for v in SERVICE_VERBS]
     if all(status == 'ok' for status in statuses):
@@ -1400,7 +1400,7 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
                 if is_bootstrap:
                     boot_line = next((verbs[v]['sudoers_line'] for v in check_verbs
                                       if isinstance(verbs[v].get('sudoers_line'), str)
-                                      and '/bin/systemctl ' in verbs[v]['sudoers_line']),
+                                      and '/systemctl ' in verbs[v]['sudoers_line']),  # a systemctl line (/usr/bin or /bin), not galera_new_cluster
                                      verbs['start']['sudoers_line'])
                     verbs['restart'] = {
                         'status': 'unknown',
