@@ -108,7 +108,7 @@ from decimal import Decimal, DecimalException, localcontext
 
 from . import dbops, mysql_sysvars
 from .connector import ConnectorError, unescape_mysql
-from .perf_common import _bytes_text, _number, _version_tuple, connection_codebase, literal, reason
+from .perf_common import _bytes_text, _number, _version_tuple, connection_codebase, ident, literal, reason
 from .reviewed_writes import client_error, same_reviewed_value
 from .server_info import percona_variable, product_identity, villagesql_variable
 
@@ -469,7 +469,9 @@ def _quote_name(name):
 
 
 def _quote_ident(name):
-    return ".".join("`%s`" % part for part in name.split("."))
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise ValueError("Invalid variable name.")
+    return ".".join(ident(part) for part in name.split("."))
 
 
 def _is_sensitive(target):
@@ -480,9 +482,6 @@ def _is_sensitive(target):
         name = target.get("name") or ""
         if target.get("sensitive") or target.get("server_sensitive"):
             return True
-        for section in ("catalog", "info", "metadata"):
-            if dbops.row_sensitive_flag(target.get(section)):
-                return True
         return bool(name) and dbops.sensitive(name)
     return False
 
@@ -537,10 +536,6 @@ def _read(conn, name):
     parts = _sections(text)
     global_rows = {r[0]: (r[1] if len(r) > 1 else "") for r in parts.get("", []) if r and r[0]}
     session_rows = {r[0]: (r[1] if len(r) > 1 else "") for r in parts.get("session", []) if r and r[0]}
-    server_sensitive = any(r and r[0] == name and dbops.row_sensitive_flag(r, 2)
-                           for r in parts.get("", []) + parts.get("session", []))
-    if server_sensitive:
-        _mark_sensitive_evidence(conn)
     version = global_rows.get("version") or ""
     comment = global_rows.get("version_comment") or ""
     product = product_identity(version, comment, connection_codebase(conn, version, comment))
@@ -567,7 +562,7 @@ def _read(conn, name):
             "session_value": session_rows.get(name), "persisted_globals_load": global_rows.get("persisted_globals_load"),
             "related": {k: v for k, v in global_rows.items() if k not in ("version", "version_comment", name)},
             "catalog": None, "info": None, "persisted": None, "metadata": None, "notes": [],
-            "server_sensitive": server_sensitive, "sensitive_observer_denied": False}
+            "server_sensitive": False, "sensitive_observer_denied": False}
     if product["flavor"] == "villagesql":
         info["server_base"] = product.get("base")
     try:
@@ -582,9 +577,6 @@ def _read(conn, name):
                 keys = ("name", "session_value", "global_value", "origin", "default", "scope", "type", "min", "max",
                         "block", "values", "read_only", "path", "comment", "command_line_argument")
                 info["catalog"] = dict(zip(keys, rows[0]))
-                if dbops.row_sensitive_flag(rows[0], len(keys)):
-                    info["server_sensitive"] = True
-                    _mark_sensitive_evidence(conn)
         elif _mysql57(info):
             # MySQL 5.7 has no variables_info, persisted_variables or SET PERSIST.
             from .config_review import MYSQL57_SOURCE_NOTE
@@ -606,9 +598,6 @@ def _read(conn, name):
             if rows:
                 info_keys = ("source", "path", "min", "max", "set_time", "set_user", "set_host")
                 info["info"] = dict(zip(info_keys, rows[0]))
-                if dbops.row_sensitive_flag(rows[0], len(info_keys)):
-                    info["server_sensitive"] = True
-                    _mark_sensitive_evidence(conn)
             rows = parts.get("persisted")
             info["persisted"] = {"present": bool(rows), "value": _decode_value(rows[0]) if rows else None,
                                  "read": rows is not None}
@@ -616,9 +605,6 @@ def _read(conn, name):
             if rows:
                 meta_keys = ("scope", "type", "min", "max", "documentation")
                 info["metadata"] = dict(zip(meta_keys, rows[0]))
-                if dbops.row_sensitive_flag(rows[0], len(meta_keys)):
-                    info["server_sensitive"] = True
-                    _mark_sensitive_evidence(conn)
     except ConnectorError as exc:
         text = str(exc)
         if "ERROR 2002" in text or "ERROR 2003" in text or "ERROR 2013" in text or "timed out" in text:
@@ -641,11 +627,7 @@ def _read(conn, name):
         # Backtick-quote each dot-separated component so reserved keywords never
         # trigger syntax error 1064 (`sql/sql_yacc.yy:15752,16734-16748`).
         try:
-            probe_rows = _sections(conn.run(TAG + ("SELECT @@%s" % _quote_ident(name)),
-                                            extra_flags=["--comments"]))[""]
-            if probe_rows and dbops.row_sensitive_flag(probe_rows[0], 1):
-                info["server_sensitive"] = True
-                _mark_sensitive_evidence(conn)
+            conn.run(TAG + ("SELECT @@%s" % _quote_ident(name)), extra_flags=["--comments"])
         except ConnectorError as exc:
             text = str(exc)
             if "ERROR 2002" in text or "ERROR 2003" in text or "ERROR 2013" in text or "timed out" in text:
@@ -1355,6 +1337,14 @@ def _caveats(v, mode, normalized):
     if mode in ("persist", "persist_only"):
         out.append("At startup the server applies mysqld-auto.cnf after the option files, so this value wins over "
                    "my.cnf until RESET PERSIST %s." % name)
+        if _is_sensitive(v):
+            # Without a keyring component, the server stores a persisted sensitive
+            # value in plain text in mysqld-auto.cnf and only emits warning 4098
+            # (M/sql/persisted_variable.cc:496-507,
+            # M/share/messages_to_clients.txt:9762-9763;
+            # villagesql-server mysql-test/suite/villagesql/extension/vsql-sys-vars/r/sys_var_sensitive.result:80-85).
+            out.append("Without a keyring component, the server stores the value in plain text in "
+                       "mysqld-auto.cnf and only warns (unless persist_sensitive_variables_in_plaintext is OFF).")
     if name == "innodb_buffer_pool_size" and mode in ("global", "persist"):
         if engine == "mysql":
             related = v.get("related") or {}
@@ -1943,6 +1933,29 @@ class _SensitiveAudit(object):
         return self.audit.attempt([dbops.REDACTED for _ in statements],
                                   target=self._safe(target), verified=self._safe(verified))
 
+    def scrub_pending(self, statements, target=None, verified=None):
+        """Scrub an already-inserted pending audit row when sensitivity is first seen after sending."""
+        inner = self.audit
+        if not getattr(inner, "pending", False):
+            return False
+        store = getattr(inner, "store", None)
+        if store is None or not hasattr(store, "audit_complete"):
+            return False
+        self._remember_problems(target)
+        redacted_statements = [dbops.REDACTED for _ in (statements or ())]
+        if hasattr(inner, "_attempt_statements"):
+            inner._attempt_statements = tuple(redacted_statements)
+        password = getattr(inner, "password", None)
+        fields = {
+            "statements": json.dumps(redacted_statements, ensure_ascii=False),
+            "target": dbops._json(self._safe(target), password),
+            "verified": dbops._json(self._safe(verified), password),
+        }
+        try:
+            return bool(store.audit_complete(inner.id, fields))
+        except Exception:
+            return False
+
     def complete(self, status, outcome=None, error=None, message=None, **kwargs):
         if 'after' in kwargs:
             self._remember_problems(kwargs['after'])
@@ -2064,12 +2077,12 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         raise
     if audit is not None:
         audit.server(v["engine"], v["server_version"])
-    fresh = build_plan(v, requested, mode)
     is_sensitive = is_sensitive or _is_sensitive(v)
     if _state is not None:
         _state["sensitive"] = is_sensitive
     if audit is not None and is_sensitive and not isinstance(audit, _SensitiveAudit):
         audit = _SensitiveAudit(audit)
+    fresh = build_plan(v, requested, mode)
     if fresh["status"] != "ready":
         return _unsent(fresh, audit, "refused", "invalid", "Nothing was sent: %s" % " ".join(
             p["message"] for p in fresh["problems"]), expect, sensitive=is_sensitive)
@@ -2197,12 +2210,16 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
     result["sent"] = [statement]
     try:
         after = _after(conn, name, mode, session_text, _state=_state)
-    except (ConnectorError, ValueError):
+    except (ConnectorError, ValueError) as exc:
+        if _state is not None and (dbops.is_sensitive_observer_error(exc)
+                                   or getattr(exc, "sensitive_variable", False)):
+            _state["sensitive"] = True
         after = None
     if _state and _state.get("sensitive") and not is_sensitive:
         is_sensitive = True
         if audit is not None and not isinstance(audit, _SensitiveAudit):
             audit = _SensitiveAudit(audit)
+            audit.scrub_pending(guard + [TAG + statement], target=expect, verified=verified)
     result["after"] = after
     normalized = normalize_value(v, requested) if mode != "reset_persist" else {}
     matched = _matches(v, mode, normalized, after) if after else None

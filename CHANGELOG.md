@@ -13,7 +13,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Improvements
 
-- Added detection and end-to-end redaction for VillageSQL and MySQL server-marked sensitive system variables (including detecting missing `SENSITIVE_VARIABLES_OBSERVER` privileges on single-variable reads and honoring optional sensitivity flags across **Parameters**, **Compare**, **Extensions**, rolling changes, **Full analysis**, exports, editor history and the **Audit log**), alongside VillageSQL's sensitive-variable catalog for releases such as 0.0.8 that do not mark variables sensitive on the server yet.
+- Added VillageSQL's sensitive-variable inventory (redacted across **Parameters**, snapshots, **Compare**, **Extensions**, rolling changes, **Full analysis**, exports, editor history, the **Audit log**, and statement text in **Sessions** and **Top statements**, including on releases such as 0.0.8 that do not mark variables sensitive on the server yet), missing-privilege detection on single-variable reads when an account lacks `SENSITIVE_VARIABLES_OBSERVER` on MySQL 8.0.29+ or VillageSQL, and a `SET PERSIST` review caveat for secrets noting that without a keyring component the server stores the value in plain text in `mysqld-auto.cnf` and only warns. Other server-marked sensitive variables outside the inventory are hidden by the server from accounts without `SENSITIVE_VARIABLES_OBSERVER` and shown in plain text to accounts that hold the privilege.
 
 ### Changes
 

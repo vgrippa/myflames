@@ -3770,19 +3770,6 @@ def parse_sensitive_flag(value):
     return False
 
 
-def row_sensitive_flag(row, min_cols=None):
-    """Read an optional sensitivity flag from a row dict or trailing tuple column."""
-    if isinstance(row, dict):
-        if 'sensitive' in row:
-            return parse_sensitive_flag(row.get('sensitive'))
-        if 'is_sensitive' in row:
-            return parse_sensitive_flag(row.get('is_sensitive'))
-        return False
-    if min_cols is not None and isinstance(row, (list, tuple)) and len(row) > min_cols:
-        return parse_sensitive_flag(row[min_cols])
-    return False
-
-
 def is_sensitive_observer_error(exc):
     """True when the server refused a read because SENSITIVE_VARIABLES_OBSERVER is missing.
 

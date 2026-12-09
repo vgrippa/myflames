@@ -119,6 +119,7 @@ export type VariableChange = {
 
 const MODE_ORDER: VariableMode[] = ["global", "persist", "persist_only", "session", "reset_persist"];
 const SECRET_SESSION_REASON = "myflames does not put secret values in a Query tab, which is saved on this computer. Run SET SESSION in your own client.";
+const SECRET_PERSIST_CAVEAT = "Without a keyring component, the server stores the value in plain text in mysqld-auto.cnf and only warns (unless persist_sensitive_variables_in_plaintext is OFF).";
 const MODES: Record<VariableMode, { label: string; hint: string; verb: string; confirm: string }> = {
   global: { label: "Now only", hint: "SET GLOBAL: until the server restarts.", verb: "SET GLOBAL", confirm: "Set globally" },
   persist: {
@@ -677,6 +678,9 @@ function VariableSheet({
           {!request.exactMode && info.sensitive && info.modes.session?.available && (
             <p className="variable-note" role="note">{SECRET_SESSION_REASON}</p>
           )}
+          {info.sensitive && (mode === "persist" || mode === "persist_only") && !(current && plan?.status === "ready" && !undoUnavailable) && (
+            <p className="variable-note" role="note">{SECRET_PERSIST_CAVEAT}</p>
+          )}
           {!request.exactMode && request.mode === "reset_persist" && !info.modes.reset_persist?.available && (
             <p className="variable-note" role="note">
               {info.modes.reset_persist?.reason} The value was loaded from it at startup; after a RESET PERSIST the
@@ -1159,7 +1163,9 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
           {plan.problems.length > 0 && <ul className="variable-problems" role="alert">{plan.problems.map(problem => <li key={problem.code + problem.message}>{problem.message}</li>)}</ul>}
           <p className="hint variable-permissions">{plan.privileges ? privilegeText(plan.privileges) : "Permission could not be verified. The server decides."}</p>
           {plan.effect && <p className="hint">{plan.effect.text}</p>}
-          {plan.undo.length > 0 && <Disclosure title="Undo and caveats"><CopySql sql={plan.undo.join("\n")} label={`Undo ${p.name}`} />{plan.caveats.map(c => <p className="hint" key={c}>{c}</p>)}</Disclosure>}
+          {plan.undo.length > 0
+            ? <Disclosure title="Undo and caveats"><CopySql sql={plan.undo.join("\n")} label={`Undo ${p.name}`} />{plan.caveats.map(c => <p className="hint" key={c}>{c}</p>)}</Disclosure>
+            : plan.caveats.length > 0 && <ul className="variable-caveats">{plan.caveats.map(c => <li key={c}>{c}</li>)}</ul>}
           {plan.engine === "mariadb" && <><p className="hint">MariaDB has no SET PERSIST. Copy this line to the option file to keep the value after restart.</p>{plan.config_line && <CopySql sql={plan.config_line} label={`Option file line for ${p.name}`} />}</>}
         </>}
       </section>;

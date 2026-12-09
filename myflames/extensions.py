@@ -8,7 +8,7 @@ import json
 import re
 
 from .connector import ConnectorError
-from .dbops import REDACTED, redact, row_sensitive_flag, sensitive
+from .dbops import REDACTED, redact, sensitive
 from .perf_common import (PREFLIGHT_VARIABLES, SYSTEM_SCHEMAS, Reader, Server,
                           base_report, reason)
 
@@ -335,7 +335,7 @@ def extensions_report(conn, sensitive_names=None):
                         owner["variables_truncated"] = True
                     continue
                 used += 1
-                is_sensitive = row[0].lower() in reported_sensitive or row_sensitive_flag(row, 2)
+                is_sensitive = row[0].lower() in reported_sensitive
                 value, was_redacted = _variable_value(
                     row[0], row[1], getattr(conn, "password", None), is_sensitive=is_sensitive)
                 redacted_variables = redacted_variables or was_redacted
