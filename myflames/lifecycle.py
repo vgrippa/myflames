@@ -177,7 +177,38 @@ _CHAIN_BANNER = re.compile(
     r'|The above exception was the direct cause of the following exception:)\s*$'
 )
 _PY_FRAME = re.compile(r'^  File ".*", line \d+')
-_PY_FRAME_REDACTED = re.compile(r'^  (?:File|.*\[redacted\].*) ".*", (?:line|.*\[redacted\].*) \d+')
+_REDACTED_MARK = '[redacted]'
+_FRAME_LINE_NUMBER = re.compile(r'", line \d')
+_FRAME_SPACE_DIGIT = re.compile(r' \d')
+
+
+def _is_redacted_frame(line):
+    """Whether *line* starts like a Python frame whose words redaction may have
+    replaced: the same answers as re.match of
+    ``^  (?:File|.*\\[redacted\\].*) ".*", (?:line|.*\\[redacted\\].*) \\d+``
+    (``.`` stops at a line break), found with str.find in linear time. That
+    pattern backtracked polynomially on one long line holding ``[redacted]``
+    and ``", `` (3.7.1, R5-2). Each step keeps the earliest position that can
+    still lead to a match, which never loses one: every later part may start
+    anywhere after it."""
+    line = line.partition('\n')[0]
+    if not line.startswith('  '):
+        return False
+    quote = 6 if line.startswith('File "', 2) else -1
+    mark = line.find(_REDACTED_MARK, 2)
+    if mark >= 0:
+        after = line.find(' "', mark + len(_REDACTED_MARK))
+        if after >= 0 and (quote < 0 or after < quote):
+            quote = after
+    if quote < 0:
+        return False
+    close = line.find('", ', quote + 2)
+    if close < 0:
+        return False
+    if _FRAME_LINE_NUMBER.search(line, quote + 2):
+        return True
+    mark = line.find(_REDACTED_MARK, close + 3)
+    return mark >= 0 and _FRAME_SPACE_DIGIT.search(line, mark + len(_REDACTED_MARK)) is not None
 _PY_EXCEPTION = re.compile(r'^[A-Za-z_][\w.]*(?::|\s*$)')
 _PY_EXCEPTION_REDACTED = re.compile(r'^(?:[A-Za-z_]|\[redacted\])(?:[\w.]|\[redacted\])*(?::|\s*$)')
 _NOTE_PREFIX = re.compile(r'(?:NOTE|WARNING|INFO):', re.I)
@@ -219,15 +250,16 @@ def _strip_stdin_location(line):
 
 
 def _pick_error_line(lines, redacted=False):
-    frame_pat = _PY_FRAME_REDACTED if redacted else _PY_FRAME
     exc_pat = _PY_EXCEPTION_REDACTED if redacted else _PY_EXCEPTION
     if redacted:
         tracebacks = [index for index, line in enumerate(lines) if _is_redacted_traceback_header(line)]
+        # The length limit keeps which line is picked as before; the check
+        # itself is linear at any length.
         frames = [index for index, line in enumerate(lines)
-                  if len(line) <= _TRACEBACK_HEADER_MAX_LEN and frame_pat.match(line)]
+                  if len(line) <= _TRACEBACK_HEADER_MAX_LEN and _is_redacted_frame(line)]
     else:
         tracebacks = [index for index, line in enumerate(lines) if _TRACEBACK_HEADER.match(line)]
-        frames = [index for index, line in enumerate(lines) if frame_pat.match(line)]
+        frames = [index for index, line in enumerate(lines) if _PY_FRAME.match(line)]
     start = None
     if tracebacks:
         start = tracebacks[-1] + 1

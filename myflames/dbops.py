@@ -4362,20 +4362,21 @@ _SECRET_PATTERN_KEYWORDS = ('identified', 'using', 'password', 'password',
 # Secret-argument rules (PW2): credentials whose position, not a keyword,
 # makes them secret, so _SECRET_PATTERNS cannot name them. One table beside
 # _SECRET_PATTERNS; every stored copy redact() touches hides these strings.
-_SECRET_ARGUMENT_STRING = re.compile(_STRING)
-_SECRET_ARGUMENT_STRING_NO_BACKSLASH = re.compile(_STRING_NO_BACKSLASH)
 _ARGUMENT_WS = re.compile(r"\s*")
 _ARGUMENT_WS_ESC = re.compile(r"(?:\s|(?-i:\\[ntr]))*")
 _SECRET_ARGUMENT_INTRODUCER = re.compile(r"(?:_[A-Za-z0-9]{1,64}(?:\s|(?-i:\\[ntr]))*|[Nn](?=['\"\\]))")
 # CALL mysql.rds_set_external_master / mysql.rds_set_external_source and their
 # _with_auto_position / _with_delay / _for_channel forms, and CALL
 # mysql.az_replication_change_master and its _with_gtid form (AWS and Microsoft
-# manuals): hide every string argument after the first (user, password, log
-# coordinates).
+# manuals): hide every string, hex and bit argument after the first (user,
+# password, log coordinates). CALL mysql.rds_import_binlog_ssl_material
+# (ssl_material), AWS Aurora manual: its one argument holds the client key, so
+# it is hidden from the first argument on.
 _SECRET_CALL_NAME = (
     r"(?:rds_set_external_(?:master|source)(?:_with_auto_position|_with_delay)?(?:_for_channel)?"
-    r"|az_replication_change_master(?:_with_gtid)?)"
+    r"|az_replication_change_master(?:_with_gtid)?|rds_import_binlog_ssl_material)"
 )
+_SECRET_CALL_ALL_ARGUMENTS = "rds_import_binlog_ssl_material"
 _SECRET_ARGUMENT_CALL = re.compile(
     _KW_BOUNDARY + r"CALL\s+(?:(?:`mysql`|mysql)\s*\.\s*)?(?:`" + _SECRET_CALL_NAME
     + r"`|" + _SECRET_CALL_NAME + r")\s*\(", re.I)
@@ -4395,6 +4396,12 @@ _SECRET_ARGUMENT_VALUES = re.compile(r"\bVALUES\b", re.I)
 # Anchors guaranteed to appear (lowercased) in any ASCII text these rules match.
 _SECRET_ARGUMENT_ANCHORS = ('rds_set_external_master', 'rds_set_external_source',
                             'az_replication_change_master', 'option_list', 'mysql_users')
+_SECRET_CALL_ANCHORS = ('rds_set_external_master', 'rds_set_external_source',
+                        'az_replication_change_master', _SECRET_CALL_ALL_ARGUMENTS)
+# A hex or bit number (0x41, 0b01) is a literal value in an argument; X'41'
+# and B'01' are strings behind a one-letter prefix.
+_SECRET_ARGUMENT_NUMBER = re.compile(r"0[xX][0-9a-fA-F]+(?![\w$])|0[bB][01]+(?![\w$])")
+_SECRET_ARGUMENT_GROUP_CHAR = re.compile(r"""['"()]""")
 # Free stage tag base for _redact_spans_pass (stages 0-8 are taken).
 _SECRET_ARGUMENT_STAGE = 9
 
@@ -4403,19 +4410,98 @@ def _may_have_secret_argument(folded):
     return any(anchor in folded for anchor in _SECRET_ARGUMENT_ANCHORS)
 
 
-def _secret_argument_spans(text, backslash_escapes=True):
-    """Sorted (start, end, quote) spans for the secret-argument rules."""
-    string_match = (_SECRET_ARGUMENT_STRING if backslash_escapes
-                    else _SECRET_ARGUMENT_STRING_NO_BACKSLASH).match
+def _secret_argument_spans(text, backslash_escapes=True, extended=False):
+    """Sorted (start, end, quote) spans for the secret-argument rules.
+
+    Every walk takes a string's end from string_end(), which is memoized per
+    quote offset (_clause_scan_end), and a parenthesized group's end from
+    group_end(), memoized per open-parenthesis offset, so repeated heads that
+    reach the same quotes or parentheses share one scan and the rules stay
+    linear (3.7.1, R5-1 and R5-3).
+
+    With *extended* (3.7.1, R5-5), only the CALL spans that the extended walk
+    finds and the 3.7.0 walk does not: hex and bit values, arguments after a
+    parenthesized group, and the SSL material call. _redact_secret_call_values
+    applies them after every other pass."""
     option_list = (_SECRET_ARGUMENT_OPTION_LIST if backslash_escapes
                    else _SECRET_ARGUMENT_OPTION_LIST_NO_BACKSLASH)
     has_backslash = "\\" in text
     ws_match = (_ARGUMENT_WS_ESC if has_backslash else _ARGUMENT_WS).match
     intro_match = _SECRET_ARGUMENT_INTRODUCER.match
+    number_match = _SECRET_ARGUMENT_NUMBER.match
+    group_char = _SECRET_ARGUMENT_GROUP_CHAR.search
     spans = []
     n = len(text)
     arg_memo = {}
     no_more_qq = {}
+    reading = "backslash" if backslash_escapes else "plain"
+
+    def string_end(qpos):
+        """End of the quoted string opened at *qpos*, the same as matching
+        _STRING (or _STRING_NO_BACKSLASH) there. Every scan starts right
+        after a quote, as _clause_scan_end requires."""
+        found = _clause_scan_end(text, qpos + 1, text[qpos], reading, arg_memo)
+        return found + 1 if found < n else n
+
+    # Offset after the ')' that closes the group a scan from this landing
+    # position is in (the text's end when none does). A landing position is
+    # where a group scan searches next: after a '(' or ')', after a string,
+    # after a jump. The answer depends on the position alone (string ends are
+    # memoized per quote offset), so scans from many heads that land on the
+    # same position share one walk, whatever string phase they started in.
+    group_after = {}
+    # The same, written only by scans that collected the strings they passed.
+    group_after_strings = {}
+
+    def group_end(open_at, collect):
+        """Offset after the ')' that closes the '(' at *open_at* (the text's
+        end when none does), skipping strings. With *collect*, every string
+        inside is added to spans once. Linear over all calls: each landing
+        position is walked at most once per mode."""
+        memo = group_after_strings if collect else group_after
+        first = open_at + 1
+        known = memo.get(first)
+        if known is not None:
+            return known
+
+        def settle(positions, close):
+            for landed in positions:
+                group_after[landed] = close
+                if collect:
+                    group_after_strings[landed] = close
+
+        frames = [[]]
+        at = first
+        while frames:
+            known = memo.get(at)
+            if known is not None:
+                settle(frames.pop(), known)
+                if known >= n:
+                    for frame in frames:
+                        settle(frame, n)
+                    break
+                at = known
+                continue
+            frames[-1].append(at)
+            found = group_char(text, at)
+            if found is None:
+                for frame in frames:
+                    settle(frame, n)
+                break
+            at = found.start()
+            char = text[at]
+            if char == "(":
+                frames.append([])
+                at += 1
+            elif char == ")":
+                settle(frames.pop(), at + 1)
+                at += 1
+            else:
+                end = string_end(at)
+                if collect:
+                    spans.append((at, end, char))
+                at = end
+        return memo[first]
 
     def scan_doubled(start_at, qq):
         limit_at = no_more_qq.get(qq, n)
@@ -4444,17 +4530,26 @@ def _secret_argument_spans(text, backslash_escapes=True):
             arg_memo[key] = result
         return result
 
-    def match_call_string(at, doubled_call):
+    def opens_string(at):
+        return at < n and (text[at] in ("'", '"')
+                           or (backslash_escapes and text[at] == "\\"
+                               and at + 1 < n and text[at + 1] in ("'", '"')))
+
+    def match_call_string(at, doubled_call, values):
         qpos = at
         intro = intro_match(text, qpos)
         if intro is not None:
             cand = intro.end()
-            if cand < n and (text[cand] in ("'", '"')
-                             or (backslash_escapes and text[cand] == "\\"
-                                 and cand + 1 < n and text[cand + 1] in ("'", '"'))):
+            if opens_string(cand) or (values and cand < n and text[cand] in "0xXbB"):
                 qpos = cand
         if qpos >= n:
             return None
+        if values:
+            if text[qpos] in "xXbB" and opens_string(qpos + 1):
+                qpos += 1
+            elif text[qpos] == "0":
+                number = number_match(text, qpos)
+                return (number.end(), "'", 0) if number is not None else None
         if backslash_escapes and text[qpos] == "\\" and qpos + 1 < n and text[qpos + 1] in ("'", '"'):
             esc_q = "\\" + text[qpos + 1]
             end = _clause_scan_end(text, qpos + 2, esc_q, "escaped", arg_memo)
@@ -4483,46 +4578,68 @@ def _secret_argument_spans(text, backslash_escapes=True):
                             is_doubled = True
                 if is_doubled:
                     return scan_doubled(qpos + 2, qq), qq, q_bit
-        matched = string_match(text, qpos)
-        if matched is not None:
-            return matched.end(), q, 0
-        return None
+        return string_end(qpos), q, 0
 
-    walked = set()
-    for call in _SECRET_ARGUMENT_CALL.finditer(text):
-        pos = call.end()
-        skipped_first = False
-        doubled_call = 0
-        while pos < n:
-            pos = ws_match(text, pos).end()
-            if pos >= n or text[pos] == ')':
-                break
-            if skipped_first:
-                state = (pos, doubled_call)
-                if state in walked:
+    def walk_calls(wide, found):
+        """One walk per call. *wide* (3.7.1, R5-5) also walks the SSL material
+        call, reads hex and bit values (0x41, 0b01, X'41', B'01') and skips
+        balanced parenthesized groups in a bare argument, (3306), CONCAT(...)
+        or LOWER(...), where the 3.7.0 walk stops."""
+        walked = set()
+        for call in calls:
+            if not wide and _SECRET_CALL_ALL_ARGUMENTS in call.group().lower():
+                continue
+            pos = call.end()
+            # The SSL material call has one argument, the client key: hide it.
+            skipped_first = _SECRET_CALL_ALL_ARGUMENTS in call.group().lower()
+            doubled_call = 0
+            while pos < n:
+                pos = ws_match(text, pos).end()
+                if pos >= n or text[pos] == ')':
                     break
-                walked.add(state)
-            matched = match_call_string(pos, doubled_call)
-            if matched is not None:
-                end, quote, used_doubled = matched
-                if used_doubled:
-                    doubled_call |= used_doubled
                 if skipped_first:
-                    spans.append((pos, end, quote))
+                    state = (pos, doubled_call)
+                    if state in walked:
+                        break
+                    walked.add(state)
+                matched = match_call_string(pos, doubled_call, wide)
+                if matched is not None:
+                    end, quote, used_doubled = matched
+                    if used_doubled:
+                        doubled_call |= used_doubled
+                    if skipped_first:
+                        found.append((pos, end, quote))
+                    else:
+                        skipped_first = True
+                    pos = end
                 else:
+                    end = pos
+                    while True:
+                        while end < n and text[end] not in ',()':
+                            end += 1
+                        if wide and end < n and text[end] == '(':
+                            end = group_end(end, False)
+                            continue
+                        break
+                    if end == pos or (end < n and text[end] == '('):
+                        break
                     skipped_first = True
-                pos = end
-            else:
-                end = pos
-                while end < n and text[end] not in ',()':
-                    end += 1
-                if end == pos or (end < n and text[end] == '('):
-                    break
-                skipped_first = True
-                pos = end
-            pos = ws_match(text, pos).end()
-            if pos < n and text[pos] == ',':
-                pos += 1
+                    pos = end
+                pos = ws_match(text, pos).end()
+                if pos < n and text[pos] == ',':
+                    pos += 1
+
+    calls = list(_SECRET_ARGUMENT_CALL.finditer(text))
+    if extended:
+        if not calls:
+            return []
+        walk_calls(False, spans)
+        known = set(spans)
+        more = []
+        walk_calls(True, more)
+        return sorted(set(span for span in more if span not in known))
+    if calls:
+        walk_calls(False, spans)
     for value in option_list.finditer(text):
         literal = value.group(1)
         base = value.start(1)
@@ -4536,36 +4653,13 @@ def _secret_argument_spans(text, backslash_escapes=True):
     for users in _SECRET_ARGUMENT_MYSQL_USERS.finditer(text):
         pos = ws_match(text, users.end()).end()
         if pos < n and text[pos] == '(':
-            depth, pos = 1, pos + 1
-            while pos < n and depth:
-                string = string_match(text, pos) if text[pos] in "'\"" else None
-                if string is not None:
-                    pos = string.end()
-                    continue
-                if text[pos] == '(':
-                    depth += 1
-                elif text[pos] == ')':
-                    depth -= 1
-                pos += 1
-            pos = ws_match(text, pos).end()
+            pos = ws_match(text, group_end(pos, False)).end()
         values = _SECRET_ARGUMENT_VALUES.match(text, pos)
         if values is None:
             continue
         pos = ws_match(text, values.end()).end()
         while pos < n and text[pos] == '(':
-            depth, pos = 1, pos + 1
-            while pos < n and depth:
-                string = string_match(text, pos) if text[pos] in "'\"" else None
-                if string is not None:
-                    spans.append((pos, string.end(), text[pos]))
-                    pos = string.end()
-                    continue
-                if text[pos] == '(':
-                    depth += 1
-                elif text[pos] == ')':
-                    depth -= 1
-                pos += 1
-            pos = ws_match(text, pos).end()
+            pos = ws_match(text, group_end(pos, True)).end()
             if pos < n and text[pos] == ',':
                 pos = ws_match(text, pos + 1).end()
     spans.sort()
@@ -6620,6 +6714,42 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
         allow_custom_boundaries=allow_custom_boundaries)
 
 
+def _redact_secret_call_values(text):
+    """Hide what only the extended CALL walk finds (3.7.1, R5-5): hex and bit
+    values, arguments after a parenthesized group such as (3306) or
+    CONCAT(...), and the argument of mysql.rds_import_binlog_ssl_material.
+    It runs last, on the text every other pass produced, under both backslash
+    readings and on the comment-blanked views, and only replaces spans with
+    ``[redacted]``, so its result never shows more than the text it gets."""
+    folded = text.lower() if text.isascii() else None
+    if folded is not None and not any(anchor in folded for anchor in _SECRET_CALL_ANCHORS):
+        return text
+    views = [text]
+    if '/*' in text or '--' in text or '#' in text:
+        for backslash_escapes in (True, False):
+            view = _comment_blanked_view(text, backslash_escapes=backslash_escapes, top_level=[])
+            if view not in views:
+                views.append(view)
+    spans = set()
+    for view in views:
+        spans.update(_secret_argument_spans(view, True, extended=True))
+        if '\\' in view:
+            spans.update(_secret_argument_spans(view, False, extended=True))
+    if not spans:
+        return text
+    parts, kept, size = [], 0, len(text)
+    for start, end, quote in sorted(spans):
+        if end <= kept:
+            continue
+        start = max(start, kept)
+        unterminated = (end == size and not text.endswith(quote, start + 1, end)
+                        and ("'" in text[start:end] or '"' in text[start:end]))
+        closing = '' if unterminated else quote
+        parts.extend((text[kept:start], quote + REDACTED + closing))
+        kept = end
+    return ''.join(parts) + text[kept:]
+
+
 def redact(text, password=None, quoted=True, *, prose=False):
     """*text* with secrets replaced by ``[redacted]``: the literals after
     IDENTIFIED BY / AS / USING, PASSWORD('...'), SET PASSWORD, SOURCE_PASSWORD,
@@ -6693,7 +6823,7 @@ def redact(text, password=None, quoted=True, *, prose=False):
             or 'replace' in folded
             or any(name in folded for name in _SECRET_VARIABLES)):
         text = _redact_clause_fallback(text, prose=prose, folded=folded)
-    return text
+    return _redact_secret_call_values(text)
 
 
 #: The keywords whose next quoted value (after whitespace and comments) is a

@@ -1,6 +1,7 @@
 """Gate 5 redaction regressions, timing bounds, and documented limits (G5-1..G5-4, P-6..P-8, H-1)."""
 import json
 import os
+import re
 import sys
 import time
 import types
@@ -64,28 +65,41 @@ class TestGate5Fixes(TempHome):
 
     def test_g5_2_rds_secret_argument_walk_stays_linear(self):
         call = "CALL mysql.rds_set_external_master("
+        bs = "\\"
         shapes = (
-            ("S1", "\\'" + call + "'"),
-            ("S2", call + "N'\\'"),
-            ("S3", call + "\\n'\\'"),
-            ("S4", call + "'\\'"),
+            ("S1", "\\'" + call + "'", ""),
+            ("S2", call + "N'\\'", ""),
+            ("S3", call + "\\n'\\'", ""),
+            ("S4", call + "'\\'", ""),
+            # R5-1: every walk reached its own string argument (the second
+            # quote of '') and ran it to the end of the text. The units '',
+            # \' and the CALL head in each of the six orders.
+            ("R1", "''" + bs + "'" + call, ""),
+            ("R1 order 2", "''" + call + bs + "'", ""),
+            ("R1 order 3", bs + "'" + "''" + call, ""),
+            ("R1 order 4", bs + "'" + call + "''", ""),
+            ("R1 order 5", call + "''" + bs + "'", ""),
+            ("R1 order 6", call + bs + "'" + "''", ""),
+            ("R2 closing quote at the end", "''" + bs + "'" + call, "'"),
+            ("R3 double quotes", '""' + bs + '"' + call, ""),
+            ("R4 backticked 8.4 name", "''" + bs + "'CALL `mysql`.`rds_set_external_source_for_channel`(", ""),
         )
-        for label, unit in shapes:
+        for label, unit, tail in shapes:
             with self.subTest(shape=label):
                 small = 4096
-                text_s = unit * (small // len(unit))
+                text_s = unit * (small // len(unit)) + tail
                 t_s = _best_cpu_time(dbops.redact, text_s)
                 while t_s < 0.05 and small < 131072:
                     small *= 2
-                    text_s = unit * (small // len(unit))
+                    text_s = unit * (small // len(unit)) + tail
                     t_s = _best_cpu_time(dbops.redact, text_s)
-                text_l = unit * ((small * 4) // len(unit))
+                text_l = unit * ((small * 4) // len(unit)) + tail
                 t_l = _best_cpu_time(dbops.redact, text_l)
                 self.assertLess(
                     t_l, 8.0 * t_s,
                     "%s non-linear: n=%d %.4fs, 4n=%d %.4fs" % (label, small, t_s, small * 4, t_l),
                 )
-                text_65 = unit * (65536 // len(unit))
+                text_65 = unit * (65536 // len(unit)) + tail
                 t_65 = _best_cpu_time(dbops.redact, text_65)
                 self.assertLess(t_65, 0.2, "%s 65536 took %.3fs" % (label, t_65))
 
@@ -208,6 +222,234 @@ class TestGate5Fixes(TempHome):
         ):
             with self.subTest(msg=msg[:30]):
                 self.assertIn("s3cr3t", dbops.redact(msg))
+
+
+# The 3.6.0 frame pattern, kept as the oracle for the find-based check. Only
+# short lines go through it here: it backtracks polynomially on long ones.
+_OLD_FRAME_REDACTED = re.compile(r'^  (?:File|.*\[redacted\].*) ".*", (?:line|.*\[redacted\].*) \d+')
+
+
+def _frame_stderr(size):
+    """A failing statement echoed by the classic client: one indented line of
+    the literal text `[redacted] ", ` (no credential needed) and a value with a
+    line break, so the redacted text has one line fewer than the raw text."""
+    unit = '[redacted] ", '
+    line = "  " + unit * (size // len(unit))
+    err = ("ERROR 1064 (42000) at line 3: You have an error in your SQL syntax; check the manual "
+           "near 'x' at line 1\n")
+    border = "-" * 14
+    return border + "\n" + line + "\nSELECT PASSWORD('two\nlines')\n" + border + "\n\n" + err
+
+
+class TestGate5Residuals(TempHome):
+    """Gate 5 confirmation residuals (R5-1 is in test_g5_2 above)."""
+
+    def _assert_linear_redact(self, label, make, bound_65):
+        small = 4096
+        t_s = _best_cpu_time(dbops.redact, make(small))
+        while t_s < 0.05 and small < 131072:
+            small *= 2
+            t_s = _best_cpu_time(dbops.redact, make(small))
+        t_l = _best_cpu_time(dbops.redact, make(small * 4))
+        self.assertLess(t_l, 8.0 * t_s, "%s non-linear: n=%d %.4fs, 4n %.4fs" % (label, small, t_s, t_l))
+        t_65 = _best_cpu_time(dbops.redact, make(65536))
+        self.assertLess(t_65, bound_65, "%s 65536 took %.3fs" % (label, t_65))
+
+    def test_r5_2_redacted_frame_check_matches_the_old_pattern(self):
+        import random
+        mark = "[redacted]"
+        tokens = ["  ", " ", "File", mark, ' "', '"', '", ', ",", "line", " 1", "7", "x", "/a/b.py",
+                  "<string>", "in f", "[", "]", "redacted", "\\d", "é", "\t"]
+        rng = random.Random(20261209)
+        matched = 0
+        for _ in range(60000):
+            line = ("  " if rng.random() < 0.85 else "") + "".join(
+                rng.choice(tokens) for _ in range(rng.randint(0, 14)))
+            want = _OLD_FRAME_REDACTED.match(line) is not None
+            matched += want
+            self.assertEqual(lc._is_redacted_frame(line), want, repr(line))
+        self.assertGreater(matched, 0)
+        for line, want in (
+            ('  File "/usr/lib/x.py", line 12, in run', True),
+            ('  [redacted] "/usr/lib/x.py", line 12, in run', True),
+            ('  File "[redacted]", [redacted] 12, in run', True),
+            ('  File "<string>", line 2, in <module>', True),
+            ('  x [redacted] y "a", z [redacted] w 3', True),
+            ('  File "a", lines 3', False),
+            ('  File"a", line 3', False),
+            ('   File "a", line 3', False),
+            (' File "a", line 3', False),
+            ('  File "a", line \u0663', True),
+            ('  File "a\r", line 3', True),
+            ('  File "a\n", line 3', False),
+            ('  x [redacted] "a", [redacted]\n 3', False),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(_OLD_FRAME_REDACTED.match(line) is not None, want)
+                self.assertEqual(lc._is_redacted_frame(line), want)
+
+    def test_r5_2_redacted_frame_check_is_linear_in_tool_error_line(self):
+        pick = lambda s: lc.tool_error_line(s, ("conn-pw",))  # noqa: E731
+        for size in (600, 1200):
+            self.assertTrue(pick(_frame_stderr(size)).startswith("ERROR 1064 (42000) at line 3"))
+        t_600 = _best_cpu_time(pick, _frame_stderr(600))
+        t_1200 = _best_cpu_time(pick, _frame_stderr(1200))
+        # The 3.6.0 pattern took about 2.8 s at 1,200 characters (exponent
+        # 4.8), and hours near the 8,192-character limit: check the ratio
+        # before timing the long line.
+        self.assertLess(t_1200, 8.0 * max(t_600, 1e-4), "t600=%.5fs t1200=%.5fs" % (t_600, t_1200))
+        t_8k = _best_cpu_time(pick, _frame_stderr(8100))
+        self.assertLess(t_8k, 0.1, "8,100 characters took %.4fs" % t_8k)
+
+    def test_r5_2_redacted_frame_check_is_linear_in_process_tool(self):
+        from _client_tools_fixture import private_client_dir
+        from unittest import mock
+        folder = os.path.join(self.temp.name, "bin")
+        private_client_dir(folder)
+        connection = {"host": "127.0.0.1", "port": 3306, "user": "operator", "password": "conn-pw"}
+        for size in (600, 1200):
+            with self.subTest(size=size):
+                script = "import sys\nsys.stderr.buffer.write(%r)\nsys.exit(1)\n" % (_frame_stderr(size).encode("utf-8"),)
+                tool = os.path.join(folder, "test-tool")
+                spent = []
+                errors = []
+
+                def work(job):
+                    started = time.process_time()
+                    try:
+                        if os.name == "nt":
+                            real_popen = lc.subprocess.Popen
+                            with mock.patch("myflames.connector.checked_program", side_effect=lambda p, **kw: p), \
+                                    mock.patch.object(lc.subprocess, "Popen",
+                                                      side_effect=lambda argv, **kw: real_popen(
+                                                          [sys.executable, "-c", script], **kw)):
+                                return job.process_tool([tool], dict(os.environ))
+                        with open(tool, "w", encoding="utf-8") as handle:
+                            handle.write("#!" + sys.executable + "\n" + script)
+                        os.chmod(tool, 0o700)
+                        return job.process_tool([tool], dict(os.environ))
+                    except lc.LifecycleError as exc:
+                        errors.append(str(exc))
+                        raise
+                    finally:
+                        spent.append(time.process_time() - started)
+
+                job = lc.LifecycleJob("restore", work, dict(connection))
+                job.run()
+                self.assertTrue(errors and "ERROR 1064" in errors[0], errors)
+                # The 3.6.0 pattern spent about 5.4 s CPU here at 1,200 characters.
+                self.assertLess(spent[0], 1.0, "process_tool took %.3fs CPU" % spent[0])
+
+    def test_r5_3_mysql_users_walks_stay_linear(self):
+        shapes = (
+            ("M1", "INSERT INTO mysql_users ("),
+            ("M2", "INSERT INTO mysql_users VALUES ("),
+            ("M3", "REPLACE INTO mysql_users(a) VALUES (1),("),
+            # Heads whose scans read strings in another phase until they meet.
+            ("M1 escaped quote, quote", "\\'INSERT INTO mysql_users ('"),
+            ("M1 quote, escaped quote", "'\\'INSERT INTO mysql_users ("),
+            ("M2 escaped quote", "\\'INSERT INTO mysql_users VALUES ('x', "),
+        )
+        for label, unit in shapes:
+            with self.subTest(shape=label):
+                self._assert_linear_redact(label, lambda size, unit=unit: unit * (size // len(unit)), 0.2)
+        # Valid statements: every VALUES string hidden, the next statement kept.
+        for sql in (
+            "INSERT INTO mysql_users (username, password, default_hostgroup) VALUES ('app', 's3cr3t-R53', 10); SELECT 'keep-R53'",
+            "REPLACE INTO main.mysql_users(username,password) VALUES ('a','s3cr3t-R53'),('b',CONCAT('x', 's3cr3t-R53')); SELECT 'keep-R53'",
+            "INSERT INTO mysql_users (username, password, comment) VALUES ('app', 's3cr3t-R53', 'note (x)'), ('b', \"s3cr3t-R53\", ''); SELECT 'keep-R53'",
+        ):
+            with self.subTest(sql=sql[:60]):
+                out = dbops.redact(sql)
+                self.assertNotIn("s3cr3t-R53", out)
+                self.assertIn("keep-R53", out)
+
+    def test_r5_5_call_groups_hex_values_and_ssl_material_are_hidden(self):
+        tail = "; SELECT 'keep-R55'"
+        hex_pw = "73336372337431"
+        rows = (
+            ("parenthesised port", "CALL mysql.rds_set_external_master('src.example.test', (3306), 'repl', 's3cr3t-P6', 'mysql-bin.000031', 107, 1)"),
+            ("nested groups", "CALL mysql.rds_set_external_source('src.example.test', ((3306)), 'repl', 's3cr3t-P6', 'mysql-bin.000031', 107, 1)"),
+            ("function call as host", "CALL mysql.rds_set_external_source(CONCAT('src', '.example.test'), 3306, 'repl', 's3cr3t-P6', 'mysql-bin.000031', 107, 1)"),
+            ("parenthesis in a string in a group", "CALL mysql.rds_set_external_source(CONCAT('src(', '.example.test'), 3306, 'repl', 's3cr3t-P6', 'f', 4, 0)"),
+            ("function call as user", "CALL mysql.rds_set_external_source('src.example.test', 3306, LOWER('REPL'), 's3cr3t-P6', 'mysql-bin.000031', 107, 1)"),
+            ("Azure, function call as host", "CALL mysql.az_replication_change_master(CONCAT('src', '.example.test'), 'repl', 's3cr3t-P6', 3306, 'mysql-bin.000002', 120, '')"),
+            ("hex password", "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', 0x" + hex_pw + ", 'mysql-bin.000031', 107, 1)"),
+            ("X'' password", "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', X'" + hex_pw + "', 'mysql-bin.000031', 107, 1)"),
+            ("introduced hex password", "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', _binary 0x" + hex_pw + ", 'f', 4, 0)"),
+            ("bit password", "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', 0b0111001101100101, 'f', 4, 0)"),
+            ("b'' password", "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', b'0111001101100101', 'f', 4, 0)"),
+            ("ssl material (Aurora)", "CALL mysql.rds_import_binlog_ssl_material('{\"ssl_ca\":\"-----BEGIN CERTIFICATE-----\\nAAA\\n-----END CERTIFICATE-----\\n\",\"ssl_cert\":\"-----BEGIN CERTIFICATE-----\\nBBB\\n-----END CERTIFICATE-----\\n\",\"ssl_key\":\"-----BEGIN RSA PRIVATE KEY-----\\ns3cr3t-P6\\n-----END RSA PRIVATE KEY-----\\n\"}')"),
+            ("ssl material backticked", "CALL `mysql`.`rds_import_binlog_ssl_material`('{\"ssl_key\":\"s3cr3t-P6\"}')"),
+            ("ssl material in dynamic SQL", "PREPARE s FROM 'CALL mysql.rds_import_binlog_ssl_material(''{\"ssl_key\":\"s3cr3t-P6\"}'')'"),
+        )
+        session = types.SimpleNamespace(tab_id="t", profile_id="p", name="n", host="db", port=3306, engine="mysql")
+        snap = {"error": {}, "counts": {"statements": 1, "run": 1, "rows": 0, "affected_rows": 0}, "duration_ms": 1, "state": "complete"}
+        for label, sql in rows:
+            with self.subTest(row=label):
+                out = dbops.redact(sql + tail)
+                self.assertNotIn("s3cr3t-P6", out)
+                self.assertNotIn(hex_pw, out)
+                self.assertNotIn("0111001101100101", out)
+                self.assertIn("keep-R55", out)
+                if "example.test" in sql:
+                    self.assertIn(".example.test", out)
+                run = types.SimpleNamespace(sql_text=sql, started_at="2026-12-09T00:00:00Z", kind="run", scope="all")
+                self.assertNotIn("s3cr3t-P6", ed.history_entry(run, snap, session, "conn-pw")["sql"])
+        # Statements that only name the procedures, or other calls, are kept.
+        for kept in (
+            "CALL mysql.rds_remove_binlog_ssl_material; SELECT 'keep-R55'",
+            "SELECT 'CALL mysql.rds_import_binlog_ssl_material' AS doc, 'keep-R55'",
+            "CALL mysql.rds_set_external_master_gtid_purged('3E11FA47-71CA-11E1-9E33-C80AA9429562:23'); SELECT 'keep-R55'",
+            "SELECT CONCAT('a', (1), 0x41, X'42'), 'keep-R55' FROM t",
+        ):
+            with self.subTest(kept=kept[:50]):
+                self.assertEqual(dbops.redact(kept), kept)
+        # Known limit, pinned: strings inside a function call in an argument
+        # are skipped with the group, not hidden; later arguments are.
+        out = dbops.redact("CALL mysql.rds_set_external_source('h', 3306, 'repl', LOWER('s3cr3t-R55'), 'f', 4, 0)")
+        self.assertIn("s3cr3t-R55", out)
+        self.assertIn("'repl'".replace("repl", dbops.REDACTED), out)
+
+    def test_r5_5_call_value_pass_only_hides_more(self):
+        # The wider CALL walk runs after every other pass and only replaces:
+        # whatever the text shows without it stays hidden with it. (Its spans
+        # inside the credential pass showed text on malformed input.)
+        import random
+        from unittest import mock
+        bs = "\\"
+        heads = ["CALL mysql.rds_set_external_master(", "CALL mysql.az_replication_change_master(",
+                 "CALL `mysql`.`rds_set_external_source_for_channel`(", "CALL mysql.rds_import_binlog_ssl_material(",
+                 "INSERT INTO mysql_users ", "VALUES ", "PREPARE s FROM ", "REPLACE INTO main.mysql_users"]
+        literals = ["'%s'", '"%s"', "''%s''", bs + "'%s" + bs + "'", "N'%s'", "X'%s'", "b'%s'", "0x%s", "'%s"]
+        other = ["'", '"', "''", bs + "'", ", ", ")", "(", " ", "3306", "@v", ";", "(3306)", "LOWER(", "0b01", "\n"]
+        rng = random.Random(20261209)
+        count = 0
+        for _ in range(3000):
+            parts = []
+            for _ in range(rng.randint(3, 20)):
+                pick = rng.random()
+                if pick < 0.2:
+                    parts.append(rng.choice(heads))
+                elif pick < 0.55:
+                    count += 1
+                    parts.append(rng.choice(literals) % ("abc%04x" % count))
+                else:
+                    parts.append(rng.choice(other))
+            text = "".join(parts)
+            out = dbops.redact(text)
+            with mock.patch.object(dbops, "_redact_secret_call_values", side_effect=lambda value: value):
+                before = dbops.redact(text)
+            shown = set(re.findall(r"abc[0-9a-f]{4}", out))
+            self.assertLessEqual(shown, set(re.findall(r"abc[0-9a-f]{4}", before)), repr(text))
+
+    def test_r5_5_call_group_walk_stays_linear(self):
+        call = "CALL mysql.rds_set_external_master('h', "
+        for label, unit in (("open groups", call + "(("), ("closed groups", call + "(1), CONCAT('a', (2)), 0x41, "),
+                            ("echo, escaped quote, call", "near '\\'CALL mysql.rds_set_external_master("),
+                            ("SSL material call", "near '\\'CALL mysql.rds_import_binlog_ssl_material(")):
+            with self.subTest(shape=label):
+                self._assert_linear_redact(label, lambda size, unit=unit: unit * (size // len(unit)), 0.2)
 
 
 if __name__ == "__main__":

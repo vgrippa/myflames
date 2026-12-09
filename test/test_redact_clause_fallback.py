@@ -50,14 +50,25 @@ class TestClauseFallback(unittest.TestCase):
 
     def test_the_pass_stays_linear_on_hostile_text(self):
         # Many keywords, comments and unclosed quotes: comment ends are looked
-        # up, never rescanned per keyword.
+        # up, never rescanned per keyword. CPU time, best of a few runs; the
+        # ratio catches non-linear growth and the bound (over 4x the time on a
+        # developer Mac) a regression back to the quadratic scans.
+        def best_cpu(text):
+            best = float("inf")
+            for _ in range(3):
+                started = time.process_time()
+                dbops._redact_clause_fallback(text)
+                best = min(best, time.process_time() - started)
+            return best
+
         for unit in ("IDENTIFIED BY /*" + "x" * 900 + " ", "USING /* " + "IDENTIFIED " * 80,
                      "PASSWORD = -- " + "y" * 900 + "\n", "IDENTIFIED BY '" + "z" * 50,
                      ("\\n'USING' " * 24) + '";" '):
-            text = unit * (400000 // len(unit))
-            started = time.process_time()
-            dbops._redact_clause_fallback(text)
-            self.assertLess(time.process_time() - started, 2.0, unit[:20])
+            with self.subTest(unit=unit[:20]):
+                t_25k = best_cpu(unit * (25000 // len(unit)))
+                t_100k = best_cpu(unit * (100000 // len(unit)))
+                self.assertLess(t_100k, 8.0 * max(t_25k, 0.01), "t25k=%.4fs t100k=%.4fs" % (t_25k, t_100k))
+                self.assertLess(t_100k, 2.0, "t100k=%.4fs" % t_100k)
 
 
 

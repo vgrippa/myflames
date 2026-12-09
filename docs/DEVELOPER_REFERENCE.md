@@ -4890,19 +4890,53 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
   (an echo that starts at `REPLACE`); `_secret_argument_spans` accepts the
   `N` and `_charset` introducers, escaped quotes and doubled-quote dynamic SQL
   in RDS (`mysql.rds_set_external_master*`, `mysql.rds_set_external_source*`
-  including `_for_channel`) and Azure (`mysql.az_replication_change_master*`)
-  replication calls with optional backticks around `mysql` and the procedure
-  name, memoizes walked `(position, doubled_quotes)` states after the first
-  argument, and tracks doubled `'` and `"` quotes separately; `lifecycle`
-  redacts a native upgrade-check query error `description` in default mode
-  before the prose pass; and `lifecycle._pick_error_line` checks redacted
-  traceback headers via `_is_redacted_traceback_header` (`endswith('(most recent call last):')`
-  on lines of at most 8,192 characters without regex backtracking, also bounding
-  redacted frame checks at 8,192 characters). Tests: `test/test_redact_gate4.py`,
-  `test/test_redact_gate4_low.py`, `test/test_redact_gate5.py`.
+  including `_with_auto_position`, `_with_delay` and `_for_channel`) and Azure
+  (`mysql.az_replication_change_master*`) replication calls with optional
+  backticks around `mysql` and the procedure name, and hides every argument
+  after the first; it memoizes walked
+  `(position, doubled_quotes)` states after the first argument and tracks
+  doubled `'` and `"` quotes separately. Every walk takes a string's end from
+  `string_end` (`_clause_scan_end` memoized per quote offset, the same end as
+  `_STRING` or `_STRING_NO_BACKSLASH`) and a parenthesized group's end from
+  `group_end` (memoized per open-parenthesis offset, strings skipped), so
+  repeated heads that reach the same quotes or parentheses share one scan:
+  the CALL walk and the ProxySQL `mysql_users` column-list and `VALUES` walks
+  are linear (3.7.1, R5-1, R5-3). In the credential pass the CALL walk is
+  the 3.7.0 walk. `redact` then ends with `_redact_secret_call_values`
+  (R5-5): on the text every other pass produced (both backslash readings
+  and the comment-blanked views) a wider walk (`extended=True`) also reads
+  hex and bit values (`0x41`, `0b01`, `X'41'`, `B'01'`, with an introducer)
+  as values, skips balanced groups in a bare argument (`(3306)`,
+  `CONCAT(...)`, `LOWER(...)`) where the 3.7.0 walk stops, and hides the one
+  argument of Aurora's `mysql.rds_import_binlog_ssl_material(ssl_material)`
+  (AWS Aurora manual, replication stored procedures; the JSON holds
+  `ssl_key`); the spans only it finds are replaced with `[redacted]`. It
+  only replaces, so its result never shows more than its input (the same
+  spans inside the credential pass changed later passes and showed text on
+  malformed input). `lifecycle` redacts a native
+  upgrade-check query error `description` in default mode before the prose
+  pass; and `lifecycle._pick_error_line` checks redacted traceback headers
+  via `_is_redacted_traceback_header` (`endswith('(most recent call last):')`
+  on lines of at most 8,192 characters without regex backtracking) and
+  redacted frame lines via `_is_redacted_frame`: `str.find` steps in linear
+  time with the same answers as the 3.6.0 pattern
+  `^  (?:File|.*\[redacted\].*) ".*", (?:line|.*\[redacted\].*) \d+`, which
+  backtracked polynomially on one long line holding `[redacted]` and `", `
+  (R5-2). Lines over 8,192 characters are still never taken as frames, which
+  keeps the picked line unchanged; that limit does not bound time. Tests:
+  `test/test_redact_gate4.py`, `test/test_redact_gate4_low.py`,
+  `test/test_redact_gate5.py`.
   Known limits: a doubled-quote value that starts with white space, a comma,
   `)` or `;` outside the first-pass patterns stays visible (scanning past it
-  would hide empty `''` passwords, branches and prose); a separator-led value
+  would hide empty `''` passwords, branches and prose); in two-level dynamic
+  SQL with mixed quote kinds (`EXECUTE IMMEDIATE "PREPARE s FROM 'CALL
+  mysql.rds_set_external_master(""h"", 3306, ""u"", '', pw'', 4, 0)'"`), a
+  separator-led value stays visible, as on 3.7.0 (one doubled-quote flag shared
+  by both quote characters hid it, but also hid parts of valid statements, so
+  the flag is per quote character, H-1); strings inside a function call or
+  parenthesized group in an RDS, Aurora or Azure call argument
+  (`LOWER('pw')`, `CONCAT('a', 'b')`) stay visible, because the walk skips
+  the group and hides the arguments after it; a separator-led value
   right after a glued keyword inside a syntax-error echo (`near 'IDENTIFIED BY',pw'`,
   `PASSWORD',pw'`, `USING',pw'`, `REPLACE',pw'`) stays visible because the PW5
   glued-and-separated check runs before `_is_localized_echo_open` (running
