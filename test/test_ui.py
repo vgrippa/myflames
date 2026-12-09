@@ -1599,7 +1599,7 @@ class TestWorkspaceHTTP(unittest.TestCase):
         from myflames.ui import ASSET_DIR
         index_path = ASSET_DIR / 'index.html'
         if not index_path.is_file():
-            self.skipTest('Workspace assets are not built')
+            self.skipTest('Workspace assets are not built; run `npm ci` and `npm run build` in apps/workspace')
         status, body, _ = self.request('GET', '/')
         self.assertEqual(status, 200)
         page = body.decode('utf-8')
