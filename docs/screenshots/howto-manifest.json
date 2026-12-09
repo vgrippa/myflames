@@ -21,12 +21,12 @@
       }
     },
     "cluster-host-actions": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-cluster-host-actions.gif",
-      "recorded_at": "2026-12-09T09:39:09Z",
+      "recorded_at": "2026-12-09T14:57:09Z",
       "sources": {
         "apps/workspace/src/ClusterPlace.tsx": "034b0811fc5ffef748f1f9627cb5f8ce9cf62076932f92ca8d61b5e4bb821a3d",
-        "apps/workspace/src/RemoteActionSheet.tsx": "0b9170d9300bf2f546c3fcaba2ac4ff27e01be7f99bbebc34d473cd23a1a09bc",
+        "apps/workspace/src/RemoteActionSheet.tsx": "efdd87ed29b335d2efdd87493dce5898548f718765bed9e0e300656a4f661524",
         "apps/workspace/src/cluster.css": "5cd92dffb652d98319dd93c194bdb80048e9460c8f82fd52267155d9fba405c8",
         "apps/workspace/src/clusterApi.ts": "35773bd03c9c0704b6464f57453d6dea3cf242852555e6bce14e6a9e34453ede",
         "apps/workspace/src/remoteApi.ts": "001683b9ff5a111130582d9ef9dda00a2587b3064c0cc76120036d87e1041b69"
@@ -87,16 +87,16 @@
       }
     },
     "connections-overview": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-connections-overview.gif",
-      "recorded_at": "2026-12-09T09:33:54Z",
+      "recorded_at": "2026-12-09T14:56:18Z",
       "sources": {
         "apps/workspace/src/ConnectionsHub.tsx": "58292293b67a1efa4674b6a9aa1e711cffded5e92e7b80115cacf24a6d1ef74d",
         "apps/workspace/src/ConnectionsInspector.tsx": "94cab595b150f58ba6d9d2cd51cca3e65e80e86e853df25b8aacac1a501f0ef8",
-        "apps/workspace/src/ConnectionsMap.tsx": "5b5c209cfff836a84baffafa17201ab9ac7340ba9ae470f48a6e7c02e5be590f",
-        "apps/workspace/src/ConnectionsSections.tsx": "bbe2c5592e586fd2a4d3b182f1c481d69f5f0c2dac5eabc8dc3bf85ba9aee0ab",
+        "apps/workspace/src/ConnectionsMap.tsx": "424b71b3b3892dcfc29cc49ca901b55c430385dd6ed3563f15fad72bb6ebca37",
+        "apps/workspace/src/ConnectionsSections.tsx": "2ee7560e289d848f58243474c25aa913f9cd8199fda8655fc4c076019dde2efb",
         "apps/workspace/src/connections-inspector.css": "fbea9ac765d1afd96803afe146beb8a0e1d1689d786a6a63ccbc4a6bc287541c",
-        "apps/workspace/src/connections-map.css": "4124240eed6eec8b53f082331ed9bce8502cdb4592c2977830dcb7da1b45e82c",
+        "apps/workspace/src/connections-map.css": "d50c9b58a822318e3d8e91faddb28b4eaebbd1bc59eefb91fc34a6543b9e9982",
         "apps/workspace/src/connections-sections.css": "4e1168dc53582425ea223bc918faafd2fe8525dc41b53d4cc2f4ad538525da78",
         "apps/workspace/src/connectionsFilter.ts": "cf76005d773ab70a67d5b640d4f40193a993cb6df524ce3a2321e97ce20d541e"
       }
@@ -216,21 +216,21 @@
       }
     },
     "group-edit": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-group-edit.gif",
-      "recorded_at": "2026-12-09T09:27:01Z",
+      "recorded_at": "2026-12-09T14:54:32Z",
       "sources": {
-        "apps/workspace/src/Connections.tsx": "224f380144f6057004c8223ec82e29146e48c83ccab7ebec3b7bb919915b3201",
+        "apps/workspace/src/Connections.tsx": "b32a23ae19619f86ceb57d1deaf7839a95833a8c0c87db5f498dd70c23977664",
         "apps/workspace/src/GroupEditorSheet.tsx": "a7d2f7c7674a0eb63fffb7e08152b4065a5cd6d3e713b53e0bc59cb553a64d4b",
         "apps/workspace/src/group-connections.css": "b8ec0d6330334dc6cc2034c19e7d53a1349e6f994f1b704f7394e9f80e103b37"
       }
     },
     "group-open": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-group-open.gif",
-      "recorded_at": "2026-12-09T09:26:47Z",
+      "recorded_at": "2026-12-09T14:54:19Z",
       "sources": {
-        "apps/workspace/src/Connections.tsx": "224f380144f6057004c8223ec82e29146e48c83ccab7ebec3b7bb919915b3201",
+        "apps/workspace/src/Connections.tsx": "b32a23ae19619f86ceb57d1deaf7839a95833a8c0c87db5f498dd70c23977664",
         "apps/workspace/src/GroupServerPicker.tsx": "c1359505bd8e46f98969ee20ffa2fc66c0bf98436096601320608f79f98b2b52",
         "apps/workspace/src/group-connections.css": "b8ec0d6330334dc6cc2034c19e7d53a1349e6f994f1b704f7394e9f80e103b37"
       }
@@ -256,11 +256,11 @@
       }
     },
     "import-connections": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-import-connections.gif",
-      "recorded_at": "2026-12-09T09:27:14Z",
+      "recorded_at": "2026-12-09T14:54:45Z",
       "sources": {
-        "apps/workspace/src/Connections.tsx": "224f380144f6057004c8223ec82e29146e48c83ccab7ebec3b7bb919915b3201",
+        "apps/workspace/src/Connections.tsx": "b32a23ae19619f86ceb57d1deaf7839a95833a8c0c87db5f498dd70c23977664",
         "apps/workspace/src/ImportConnections.tsx": "ce96a276f70110bd97d53b5c51b3dd133eaa9b03fa3f7c4ffd940ad438528bda"
       }
     },
@@ -323,14 +323,14 @@
       }
     },
     "maintenance-upgrade-dump": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-maintenance-upgrade-dump.gif",
-      "recorded_at": "2026-12-09T09:31:54Z",
+      "recorded_at": "2026-12-09T14:55:52Z",
       "sources": {
         "apps/workspace/src/Maintenance.tsx": "e45a1f4bf1f9250558f6ee84fa262dfbf820804dfe627ed626cd63ce9923cb9f",
         "apps/workspace/src/OpsShared.tsx": "c8778f26685286513d75ad184e98a36858b020f7e9e1aad7e556a82d1a7264ef",
         "apps/workspace/src/ops.css": "093a25893120225becba2ff6a186925870eff639735dc695d644b009dd7a57d0",
-        "apps/workspace/src/opsApi.ts": "5962da56a0905104a387bddf2d4b0e3c290fb50549534ef94a219b622079d1e9"
+        "apps/workspace/src/opsApi.ts": "46c08c71d379d340e4d049622d1bc54f0c18c2e85c55feae35f5805a3bf9f1b9"
       }
     },
     "multi-cursor": {
@@ -410,13 +410,13 @@
       }
     },
     "replication-skip": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-replication-skip.gif",
-      "recorded_at": "2026-12-09T09:33:09Z",
+      "recorded_at": "2026-12-09T14:55:05Z",
       "sources": {
-        "apps/workspace/src/Replication.tsx": "721edf972949f88a206c0c99db4926c2fbf3a20f2eb17d253c88ca6c37ad3b47",
+        "apps/workspace/src/Replication.tsx": "93ea100acf288d0d33c0bcc310535be466c34be840391588fe97d3475eb53bb3",
         "apps/workspace/src/ReplicationPlace.tsx": "6b43f47de5dbeae36edec77cf4b8aa8d23684c7015b1ece998d915d499c6921d",
-        "apps/workspace/src/opsApi.ts": "5962da56a0905104a387bddf2d4b0e3c290fb50549534ef94a219b622079d1e9",
+        "apps/workspace/src/opsApi.ts": "46c08c71d379d340e4d049622d1bc54f0c18c2e85c55feae35f5805a3bf9f1b9",
         "apps/workspace/src/replication.css": "a2722f37059b2bb58678f3ca9ced9736b9d17b6eefb97164bf1e72dabe719aa7"
       }
     },
@@ -485,14 +485,14 @@
       }
     },
     "service-restart-review": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-service-restart-review.gif",
-      "recorded_at": "2026-12-09T09:38:42Z",
+      "recorded_at": "2026-12-09T14:56:42Z",
       "sources": {
-        "apps/workspace/src/RemoteActionSheet.tsx": "0b9170d9300bf2f546c3fcaba2ac4ff27e01be7f99bbebc34d473cd23a1a09bc",
+        "apps/workspace/src/RemoteActionSheet.tsx": "efdd87ed29b335d2efdd87493dce5898548f718765bed9e0e300656a4f661524",
         "apps/workspace/src/ServiceView.tsx": "b58a944e7784733193a8f692cd330497cd29773937fe853ca080412df3b05981",
         "apps/workspace/src/remoteApi.ts": "001683b9ff5a111130582d9ef9dda00a2587b3064c0cc76120036d87e1041b69",
-        "apps/workspace/src/service.css": "9b8d154ea96b467271b3f2240daa7805fd8c361ded69b493bd4dfe250c6b0cee"
+        "apps/workspace/src/service.css": "ea7a43e3f5a89c4cac0f9855b8dde4536477819bbf166f75e60a0030ff50899b"
       }
     },
     "settings-theme": {
@@ -548,11 +548,11 @@
       }
     },
     "topology-new-group": {
-      "app_version": "3.7.0",
+      "app_version": "3.7.1",
       "file": "howto-topology-new-group.gif",
-      "recorded_at": "2026-12-09T09:33:28Z",
+      "recorded_at": "2026-12-09T14:55:23Z",
       "sources": {
-        "apps/workspace/src/Connections.tsx": "224f380144f6057004c8223ec82e29146e48c83ccab7ebec3b7bb919915b3201",
+        "apps/workspace/src/Connections.tsx": "b32a23ae19619f86ceb57d1deaf7839a95833a8c0c87db5f498dd70c23977664",
         "apps/workspace/src/GroupEditorSheet.tsx": "a7d2f7c7674a0eb63fffb7e08152b4065a5cd6d3e713b53e0bc59cb553a64d4b",
         "apps/workspace/src/group-connections.css": "b8ec0d6330334dc6cc2034c19e7d53a1349e6f994f1b704f7394e9f80e103b37"
       }
