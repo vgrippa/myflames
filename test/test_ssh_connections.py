@@ -471,6 +471,40 @@ class TestGaleraLinks(Isolated):
         self.assertEqual(after['revision'], node['revision'] + 1)
         self.assertEqual(self.store.remote_access_get('p_clock')['revision'], access['revision'] + 1)
 
+    def test_ssh_transport_edit_clears_proof_even_when_a_revision_clock_is_unreadable(self):
+        # An auth-only edit is not a target change, so the links stay valid,
+        # but the saved same-machine proof was made over the old transport:
+        # it is cleared, and an unreadable revision clock never keeps it.
+        from myflames.workspace_store import _endpoint_fingerprint, _remote_key
+        key_file = self.local('id_key_proof')
+        self.profile('p_proof')
+        base = dict(self.draft, name='node-proof', auth='password')
+        saved = self.save(base, secret='ssh-secret')
+        self.store.remote_access_save('p_proof', {'ssh_connection_id': saved['id'], 'unit': 'mariadb.service'})
+        current = self.store.remote_access_get('p_proof')
+        self.store.remote_access_record_proof('p_proof', {
+            'proved_at': '2026-12-09T01:00:00+00:00',
+            'endpoint_fingerprint': _endpoint_fingerprint(self.store.get('profile', 'p_proof')),
+            'ssh_connection_id': saved['id'],
+            'unit': 'mariadb.service',
+            'host_key_fingerprint': 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            'hostname': 'node-proof',
+        }, expect_revision=current['revision'])
+        proved = self.store.remote_access_get('p_proof')
+        self.assertIsNotNone(proved['last_proved'])
+        conn = sqlite3.connect(str(self.store.path))
+        try:
+            with conn:
+                conn.execute('UPDATE settings SET value=? WHERE key=?',
+                             ('not-a-number', _remote_key('p_proof') + '.revision'))
+        finally:
+            conn.close()
+        ssh.save(self.store, {'connection': dict(base, id=saved['id'], auth='key', key_path=key_file)})
+        after = self.store.remote_access_get('p_proof')
+        self.assertIsNone(after['last_proved'])
+        self.assertEqual(after['revision'], proved['revision'] + 1)
+        self.assertIsNotNone(self.store.remote_access_effective('p_proof'))
+
     def test_ssh_delete_and_profile_delete_succeed_when_revision_clocks_are_damaged(self):
         from myflames.workspace_store import _galera_key, _remote_key
         self.profile('p_del_ssh')

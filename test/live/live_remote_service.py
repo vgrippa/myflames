@@ -308,6 +308,10 @@ class RemoteServiceLiveTest(unittest.TestCase):
         self.assertEqual(status, 200, "%s: %s" % (path, self._redact(body)))
         return body
 
+    def _current_revision(self, profile_id):
+        access = self.ok("/api/remote/access/get", {"profile_id": profile_id})["access"]
+        return access["revision"] if access else None
+
     def _assert_untrusted_host_key_ssh_error(self, host):
         """Verify in a clean throwaway HOME that an untrusted host key yields ssh_error."""
         fresh_home = tempfile.mkdtemp(prefix="mf-live-remote-untrusted-")
@@ -393,7 +397,7 @@ class RemoteServiceLiveTest(unittest.TestCase):
         rev = access["revision"]
 
         report = self.ok("/api/remote/service", {"connection": conn_for(profile)})
-        self.assertEqual(report.get("schema"), "remote-service-1.0")
+        self.assertEqual(report.get("schema"), "remote-service-1.1")
         self.assertEqual(report.get("state"), "ready", self._redact(report))
         self.assertIs(report.get("systemd"), True)
         self.assertEqual((report.get("ssh") or {}).get("host_key"), "trusted")
@@ -440,8 +444,9 @@ class RemoteServiceLiveTest(unittest.TestCase):
         sudo = report.get("sudo") or {}
         expected_sudoers_ops = (
             "ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart %s, "
-            "/usr/bin/systemctl start %s, /usr/bin/systemctl stop %s"
-            % (canonical, canonical, canonical)
+            "/usr/bin/systemctl start %s, /usr/bin/systemctl stop %s, "
+            "/usr/bin/systemctl start --no-block %s"
+            % (canonical, canonical, canonical, canonical)
         )
         self.assertEqual(sudo.get("status"), "ok", self._redact(sudo))
         self.assertEqual(sudo.get("sudoers_line"), expected_sudoers_ops)
@@ -462,7 +467,7 @@ class RemoteServiceLiveTest(unittest.TestCase):
                 "profile_id": profile["id"],
                 "ssh_connection_id": ops_ssh["id"],
                 "unit": alias_unit,
-                "expect_revision": rev,
+                "expect_revision": self._current_revision(profile["id"]),
             })
             rev = saved["access"]["revision"]
             alias_report = self.ok("/api/remote/service", {"connection": conn_for(profile)})
@@ -477,7 +482,7 @@ class RemoteServiceLiveTest(unittest.TestCase):
             "profile_id": profile["id"],
             "ssh_connection_id": nosudo_ssh["id"],
             "unit": canonical,
-            "expect_revision": rev,
+            "expect_revision": self._current_revision(profile["id"]),
         })
         rev = saved["access"]["revision"]
         nosudo_report = self.ok("/api/remote/service", {"connection": conn_for(profile)})
@@ -492,8 +497,9 @@ class RemoteServiceLiveTest(unittest.TestCase):
         self.assertEqual(
             nosudo_sudo.get("sudoers_line"),
             "nosudo ALL=(root) NOPASSWD: /usr/bin/systemctl restart %s, "
-            "/usr/bin/systemctl start %s, /usr/bin/systemctl stop %s"
-            % (canonical, canonical, canonical),
+            "/usr/bin/systemctl start %s, /usr/bin/systemctl stop %s, "
+            "/usr/bin/systemctl start --no-block %s"
+            % (canonical, canonical, canonical, canonical),
         )
         self.assertNotIn(" -- ", nosudo_sudo.get("sudoers_line") or "")
 
@@ -522,7 +528,7 @@ class RemoteServiceLiveTest(unittest.TestCase):
         # 6. Delete the link: state no_link.
         deleted = self.ok("/api/remote/access/delete", {
             "profile_id": profile["id"],
-            "expect_revision": rev,
+            "expect_revision": self._current_revision(profile["id"]),
         })
         self.assertEqual(deleted, {"deleted": True})
         no_link_svc = self.ok("/api/remote/service", {"connection": conn_for(profile)})
@@ -561,7 +567,7 @@ class RemoteServiceLiveTest(unittest.TestCase):
         self.assertEqual(final_svc.get("restarts"), initial_restarts)
         self.ok("/api/remote/access/delete", {
             "profile_id": profile["id"],
-            "expect_revision": final_rev,
+            "expect_revision": self._current_revision(profile["id"]),
         })
 
     def test_01_mysql80_remote_service(self):

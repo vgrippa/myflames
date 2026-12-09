@@ -2073,6 +2073,16 @@ _WRITE_PATHS = _WRITE_PATHS + _CSV_IMPORT_WRITE_PATHS
 # and _CONNECTION_PATHS: _remote_response fills credentials only after
 # validating the saved link, group consent and endpoint.
 from .remote_service import PATHS as _REMOTE_PATHS
+#: Remote management actions (remote_actions.py for the three service actions,
+#: remote_cluster_actions.py for the Galera and InnoDB Cluster actions). plan reads
+#: the host and issues a one-use review token; run is a risky host write that owns
+#: policy, token and audit checks; cancel and acknowledge act on this node's claim.
+_REMOTE_ACTION_OPERATIONS = ("plan", "run", "cancel", "acknowledge")
+_REMOTE_ACTION_PATHS = tuple("/api/remote/action/" + operation for operation in _REMOTE_ACTION_OPERATIONS)
+_WRITE_PATHS = _WRITE_PATHS + ("/api/remote/action/run",)
+#: Cluster action ids are routed by this fixed set, never by anything the client sends
+#: as a module, command or unit; the Phase 2 ids live in remote_actions.ACTIONS.
+_REMOTE_CLUSTER_ACTIONS = ("galera_bootstrap", "galera_rejoin", "galera_rolling_restart", "ic_restart_member")
 #: Files uses SSH credentials in its own endpoint-bound namespace. These
 #: host-level file operations are independent of database write policy.
 _SSH_CONNECTION_PATHS = ("/api/ssh/connections/list", "/api/ssh/connections/save",
@@ -2095,7 +2105,8 @@ _CANCELLABLE_READ_PATHS = (_SERVER_VIEW_PATHS + _REPLICATION_READ_PATHS + _CATAL
                          + ("/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
                             "/api/live/cluster/recovery/collect",
                             "/api/live/readiness",
-                            "/api/remote/service", "/api/remote/check"))
+                            "/api/remote/service", "/api/remote/check",
+                            "/api/remote/action/plan"))
 _ACTION_PROGRESS_LOCK = threading.Lock()
 #: Maximum database names returned by /api/connection/test.
 _TEST_DATABASES_LIMIT = 1000
@@ -3515,6 +3526,80 @@ def _remote_response(path, payload, workspace):
         _reraise_redacted(exc, options.get('password'))
 
 
+def _remote_action_cluster_module():
+    """Import the Phase 3 module on first use; its absence refuses, never guesses."""
+    try:
+        from . import remote_cluster_actions
+    except ImportError:
+        from .remote_actions import RemoteActionRefusal
+        raise RemoteActionRefusal("Cluster host actions are not available in this build.",
+                                  code="unavailable") from None
+    return remote_cluster_actions
+
+
+def _cancel_remote_cluster_run(payload, workspace):
+    """Cancel a Phase 3 run scoped to this workspace and the caller's profile or topology key."""
+    from . import cluster_recovery, remote_actions
+    connection = payload["connection"]
+    profile_id = payload["profile_id"]
+    progress_id = payload["progress_id"]
+    group_name = connection.get("group_name")
+    store_path = os.path.abspath(str(workspace.store.path))
+    caller = remote_actions._owner_key(connection, profile_id, group_name)
+    profile_key = remote_actions._run_key(workspace, profile_id)
+    topology_key = ((store_path, "remote_cluster_topology", group_name.strip())
+                    if isinstance(group_name, str) and group_name.strip() else None)
+    with cluster_recovery._RUN_LOCK:
+        for key, active in cluster_recovery._RUNS.items():
+            if not (isinstance(key, tuple) and key and key[0] == store_path):
+                continue
+            if active.get("kind") != remote_actions.CLUSTER_OPERATION:
+                continue
+            is_topology_entry = len(key) >= 2 and key[1] == "remote_cluster_topology"
+            if is_topology_entry:
+                if key != topology_key:
+                    continue
+            elif key != profile_key and active.get("profile_id") != profile_id:
+                continue
+            if active.get("progress_id") != progress_id or active.get("owner") != caller:
+                raise remote_actions.RemoteActionRefusal(
+                    "This cluster action belongs to another connection or request.", code="not_owner")
+            active["event"].set()
+            return {"cancelled": True}
+    return {"cancelled": False}
+
+
+def _remote_action_response(path, payload, workspace):
+    """Authenticated dispatch for /api/remote/action/*.
+
+    The outer keys are checked here before any module, store or secret is
+    touched. The client names an action id and an opaque review token only: the
+    server builds every argv at plan, the token binds it, and run never
+    re-plans or changes a command.
+    """
+    from . import remote_actions
+    refusal = remote_actions.RemoteActionRefusal
+    operation = path[len("/api/remote/action/"):]
+    fields = {"plan": remote_actions.PLAN_FIELDS, "run": remote_actions.RUN_FIELDS,
+              "cancel": remote_actions.CANCEL_FIELDS, "acknowledge": remote_actions.ACK_FIELDS}[operation]
+    if set(payload) != fields:
+        raise refusal("Send exactly these remote action fields: %s." % ", ".join(sorted(fields)),
+                      code="invalid_request")
+    if operation in ("plan", "run"):
+        action = payload["action"]
+        cluster = isinstance(action, str) and action in _REMOTE_CLUSTER_ACTIONS
+        if not (isinstance(action, str) and (cluster or action in remote_actions.ACTIONS)):
+            raise refusal("Unknown remote action.", code="invalid_action")
+        module = _remote_action_cluster_module() if cluster else remote_actions
+        return getattr(module, operation)(payload, workspace)
+    if operation == "cancel":
+        result = remote_actions.cancel(payload, workspace)
+        if not result.get("cancelled"):
+            result = _cancel_remote_cluster_run(payload, workspace)
+        return result
+    return remote_actions.acknowledge(payload, workspace)
+
+
 @request_secrets.scoped
 def api_response(path, payload, workspace=None):
     if not isinstance(payload, dict):
@@ -3524,6 +3609,10 @@ def api_response(path, payload, workspace=None):
         if workspace is None:
             raise ValueError("This operation requires a running workspace.")
         return _remote_response(path, payload, workspace)
+    if path in _REMOTE_ACTION_PATHS:
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        return _remote_action_response(path, payload, workspace)
     if path == "/api/connections/import":
         from .connection_import import response
         return response(payload)
@@ -4383,7 +4472,7 @@ _PLAN_PATHS = ("/api/analyze", "/api/render", "/api/report", "/api/compare")
 _SQL_OUTCOME_PATHS = _WRITE_PATHS + ("/api/table-data/apply", "/api/table-data/cancel", "/api/table-data/close",
                                      "/api/editor/rollback", "/api/editor/stop", "/api/editor/close",
                                      "/api/editor/use", "/api/lifecycle/cancel", "/api/live/cancel",
-                                     "/api/live/cluster/recovery/cancel",
+                                     "/api/live/cluster/recovery/cancel", "/api/remote/action/cancel",
                                      "/api/import/csv/stop")
 
 
@@ -4889,7 +4978,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/analysis/prepare-query") + _LIFECYCLE_PATHS \
                 + _REPLICATION_PATHS + _CATALOG_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_PATHS + _TOPOLOGY_CHANGE_PATHS + _ACTION_PATHS + _ACCOUNT_PATHS + _DIAGRAM_PATHS + _SCHEMA_VERSION_PATHS + _COMPARE_PATHS + _APP_UPDATE_PATHS \
                 + _CLIENT_PATHS + _MANAGED_SHELL_PATHS + _NEWS_PATHS + _SETTINGS_PATHS + _PARAM_VERSION_PATHS + _CSV_IMPORT_PATHS + _SLOW_LOG_PATHS \
-                + _SSH_CONNECTION_PATHS + _FILES_PATHS + _CLUSTER_RECOVERY_PATHS + _REMOTE_PATHS + ("/api/live/readiness", "/api/connections/import") \
+                + _SSH_CONNECTION_PATHS + _FILES_PATHS + _CLUSTER_RECOVERY_PATHS + _REMOTE_PATHS + _REMOTE_ACTION_PATHS + ("/api/live/readiness", "/api/connections/import") \
                 + _BASELINE_PATHS \
                 + (_ACTION_PROGRESS_PATH, "/api/live/proxysql/digests", "/api/live/readyset",
                    "/api/live/readyset/explain-cache", "/api/live/readyset/export-caches"):
@@ -4950,7 +5039,14 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self._send_error(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
                              {"error": str(exc), "code": exc.code})
         except Exception as exc:
-            if self.path == '/api/live/cluster/recovery/run':
+            if self.path in _REMOTE_ACTION_PATHS:
+                from .remote_actions import RemoteActionRefusal
+                if isinstance(exc, RemoteActionRefusal):
+                    # A refusal sent nothing to the host and issued no token. The code
+                    # and fix let the sheet explain it; none of them carries a secret.
+                    self._send_error(400, exc.to_error_dict())
+                    return
+            if self.path in ('/api/live/cluster/recovery/run', '/api/remote/action/run'):
                 from .cluster_recovery import RunOutcomeUnknown
                 if isinstance(exc, RunOutcomeUnknown):
                     self._send_error(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',

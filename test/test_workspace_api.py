@@ -209,7 +209,8 @@ class TestWorkspaceAPI(unittest.TestCase):
                                   '/api/editor/rollback', '/api/editor/stop', '/api/editor/close', '/api/editor/use',
                                   '/api/lifecycle/cancel', '/api/live/cancel',
                                   # Cancelling a host command cannot prove that it did not run.
-                                  '/api/live/cluster/recovery/cancel', '/api/import/csv/stop')
+                                  '/api/live/cluster/recovery/cancel', '/api/remote/action/cancel',
+                                  '/api/import/csv/stop')
         self.assertEqual(set(paths), set(ui._SQL_OUTCOME_PATHS))
         for path in paths:
             for error_type in (TypeError, KeyError, AttributeError, RecursionError,

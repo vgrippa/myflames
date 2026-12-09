@@ -1,28 +1,59 @@
 // Presentational inspector for the Connections area (Home > Connections):
 // displays details, related items (clickable via onSelect) and actions for a
 // selected database connection, SSH connection, server connection, or topology.
-// Reads saved metadata from props only; never opens a session or calls the API.
-import type { ReactNode } from "react";
-import { SafetyTags, TypeDot } from "./Connections";
+// Stays metadata-only on open and selection: never opens a database or SSH
+// session until the user clicks Check service or a host service/cluster action.
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { revokeReview, type Connection } from "./api";
+import { ActionGroup } from "./CatalogActions";
+import { Commands } from "./Commands";
+import { SafetyTags, TypeDot, useConnectionsRemote } from "./Connections";
 import { Icon } from "./components";
-import type {
-  ConnDatabase,
-  ConnKind,
-  ConnRef,
-  ConnServer,
-  ConnSsh,
-  ConnTopology,
-  ConnectionsData,
-  LinkState,
+import {
+  applyRemoteRevision,
+  serverServiceActions,
+  topologyMemberActions,
+  topologyRemoteActions,
+  type ConnDatabase,
+  type ConnKind,
+  type ConnRef,
+  type ConnServer,
+  type ConnSsh,
+  type ConnTopology,
+  type ConnectionsActionEntry,
+  type ConnectionsData,
+  type ConnectionsMemberActionId,
+  type ConnectionsServiceActionId,
+  type ConnectionsTopologyActionId,
+  type LinkState,
 } from "./connectionsModel";
 import type { SshAuth } from "./filesApi";
 import { Fields, InspectorSection, StatusPill, type Tone } from "./kit";
+import { lazyComponent } from "./lazy";
+import {
+  decidingProofDetail,
+  remoteActionAcknowledge,
+  remoteActionErrorInfo,
+  remoteActionPlan,
+  remoteCheck,
+  remoteStateReason,
+  sudoDetailSentence,
+  type RemoteActionId,
+  type RemoteActionPlan,
+  type RemoteActionResult,
+  type RemoteServiceDetails,
+  type RemoteServiceReport,
+} from "./remoteApi";
 import {
   CLUSTER_LABEL, SSH_STALE_TEXT, clusterText, galeraNote, lastRead, memberCluster, memberRole, membersOf,
   sshMemberLabel, staleReason, topologyCluster,
   type ClusterSuggestion,
 } from "./connectionsIdentity";
 export { galeraNote };
+
+const RemoteActionSheet = lazyComponent(() =>
+  import("./RemoteActionSheet").then((m) => m.RemoteActionSheet),
+);
 
 export type InspectorActions = {
   onUse(profileId: string): void;
@@ -111,6 +142,253 @@ function serverDisplayName(
   const left = db ? dbDisplayName(db) : server.profile_id;
   if (!ssh) return left;
   return `${left} · ${sshDisplayName(ssh)}`;
+}
+
+// ---- Inline feedback helpers for Connections remote actions -----------------
+
+type InlinePlanError = {
+  scopeKey: string;
+  profileId: string;
+  connection: Connection | null;
+  targetLabel?: string;
+  message: string;
+  code: string;
+  fix: string | null;
+  sudoers_line: string | null;
+};
+
+type ActiveInspectorPlan = {
+  scopeKey: string;
+  profileId: string;
+  label: string;
+  connection: Connection;
+  plan: RemoteActionPlan;
+};
+
+type InlineOutcomeState = {
+  scopeKey: string;
+  targetLabel?: string;
+  result: RemoteActionResult;
+};
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as { name?: string }).name === "AbortError");
+}
+
+function checkServicePill(service: RemoteServiceDetails | null): { tone: Tone; label: string } {
+  if (!service) return { tone: "unknown", label: "Service not detected" };
+  const active = (service.active_state || "").toLowerCase();
+  const sub = (service.sub_state || "").toLowerCase();
+  if (active === "active") {
+    if (!sub || sub === "running") return { tone: "ok", label: sub ? `Active (${sub})` : "Active" };
+    return { tone: "watch", label: `Active (${sub})` };
+  }
+  if (active === "activating" || active === "reloading" || active === "deactivating") {
+    const cap = active.charAt(0).toUpperCase() + active.slice(1);
+    return { tone: "watch", label: sub && sub !== active ? `${cap} (${sub})` : cap };
+  }
+  if (active === "failed") return { tone: "problem", label: sub && sub !== "failed" ? `Failed (${sub})` : "Failed" };
+  if (active === "inactive") {
+    return { tone: "problem", label: sub && sub !== "inactive" ? `Inactive (${sub})` : "Inactive" };
+  }
+  return { tone: "unknown", label: active ? active.charAt(0).toUpperCase() + active.slice(1) : "Unknown" };
+}
+
+function checkProofPill(status: RemoteServiceReport["proof"]["status"]): { tone: Tone; label: string } {
+  if (status === "proved") return { tone: "ok", label: "Same server: Proved" };
+  if (status === "warning") return { tone: "watch", label: "Same server: Warning" };
+  if (status === "failed") return { tone: "problem", label: "Same server: Failed" };
+  return { tone: "unknown", label: "Same server: Unknown" };
+}
+
+function checkSudoPill(status: RemoteServiceReport["sudo"]["status"] | undefined): { tone: Tone; label: string } {
+  if (status === "ok") return { tone: "ok", label: "Sudo ready" };
+  if (status === "denied") return { tone: "watch", label: "Sudo denied" };
+  if (status === "missing") return { tone: "watch", label: "sudo missing" };
+  return { tone: "unknown", label: "Sudo unknown" };
+}
+
+function actionOutcomePill(result: RemoteActionResult): { tone: Tone; label: string } {
+  if (result.status === "done") {
+    if (result.steps.some((s) => s.verification?.state === "joining")) {
+      return { tone: "watch", label: "Done (still syncing)" };
+    }
+    if (result.steps.some((s) => s.verification && s.verification.state !== "verified")) {
+      return { tone: "watch", label: "Done (not fully verified)" };
+    }
+    return { tone: "ok", label: "Done" };
+  }
+  if (result.status === "unknown") return { tone: "watch", label: "Outcome unknown" };
+  if (result.status === "partial") return { tone: "problem", label: "Partial" };
+  if (result.status === "refused") return { tone: "unknown", label: "Nothing sent" };
+  return { tone: "problem", label: "Failed" };
+}
+
+function InlineProgress({ text, onCancel }: { text: string; onCancel: () => void }) {
+  return (
+    <div className="service-action-outcome" role="status" data-testid="conn-inspector-progress">
+      <span className="spinner" aria-hidden="true" />
+      <span className="service-action-outcome-text">{text}</span>
+      <button type="button" className="text-button" onClick={onCancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
+function InlineCheckResult({
+  report,
+  onDismiss,
+}: {
+  report: RemoteServiceReport;
+  onDismiss: () => void;
+}) {
+  const unitLabel = report.service?.unit || report.unit;
+  return (
+    <div className="remote-check-result" role="status" data-check-state={report.state} data-testid="conn-inspector-check-result">
+      {report.state === "ready" ? (
+        <>
+          <p className="remote-check-line">
+            {(() => {
+              const sm = checkServicePill(report.service);
+              const pid =
+                report.service && typeof report.service.main_pid === "number" && report.service.main_pid > 0
+                  ? ` · PID ${report.service.main_pid}`
+                  : "";
+              return (
+                <>
+                  <StatusPill tone={sm.tone} label={sm.label} />
+                  <span>
+                    {unitLabel ? <code className="conn-inspector-code">{unitLabel}</code> : "No unit selected"}
+                    {pid}
+                  </span>
+                </>
+              );
+            })()}
+          </p>
+          <p className="remote-check-line">
+            {(() => {
+              const pm = checkProofPill(report.proof.status);
+              const detail = decidingProofDetail(report.proof);
+              return (
+                <>
+                  <StatusPill tone={pm.tone} label={pm.label} />
+                  {detail && <span>{detail}</span>}
+                </>
+              );
+            })()}
+          </p>
+          <p className="remote-check-line">
+            {(() => {
+              const su = checkSudoPill(report.sudo?.status);
+              return (
+                <>
+                  <StatusPill tone={su.tone} label={su.label} />
+                  <span>{sudoDetailSentence(report)}</span>
+                </>
+              );
+            })()}
+          </p>
+          {report.sudo?.status !== "ok" && report.sudo?.sudoers_line && (
+            <Commands text={report.sudo.sudoers_line} label="sudoers entry for systemctl" />
+          )}
+        </>
+      ) : (
+        <p className="remote-check-line">
+          <StatusPill
+            tone={report.state === "ssh_error" ? "problem" : report.state === "invalid_link" ? "watch" : "unknown"}
+            label={
+              report.state === "ssh_error"
+                ? "SSH error"
+                : report.state === "not_systemd"
+                  ? "Not systemd"
+                  : report.state === "invalid_link"
+                    ? "Link needs review"
+                    : "Not linked"
+            }
+          />
+          <span>{remoteStateReason(report)}</span>
+        </p>
+      )}
+      <div>
+        <button type="button" className="text-button" onClick={onDismiss}>
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function InlineActionRefusal({
+  error,
+  ackBusy,
+  onAcknowledge,
+  onDismiss,
+}: {
+  error: InlinePlanError;
+  ackBusy: boolean;
+  onAcknowledge?: () => void;
+  onDismiss: () => void;
+}) {
+  return (
+    <div
+      className="service-action-refusal"
+      role="alert"
+      data-testid="conn-inspector-refusal"
+      data-error-code={error.code || undefined}
+    >
+      <p className="form-error">
+        {error.targetLabel ? `${error.targetLabel}: ` : ""}
+        {error.message}
+      </p>
+      {error.fix && <p className="hint">{error.fix}</p>}
+      {error.sudoers_line && (
+        <Commands text={error.sudoers_line} label="sudoers entry for remote action" />
+      )}
+      <div className="button-row">
+        {error.code === "pending_audit" && onAcknowledge && (
+          <button
+            type="button"
+            className="button"
+            disabled={ackBusy}
+            onClick={onAcknowledge}
+          >
+            {ackBusy ? "Acknowledging…" : "Acknowledge unknown outcome"}
+          </button>
+        )}
+        <button type="button" className="text-button" onClick={onDismiss}>
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function InlineActionOutcome({
+  outcome,
+  onDismiss,
+}: {
+  outcome: InlineOutcomeState;
+  onDismiss: () => void;
+}) {
+  const pill = actionOutcomePill(outcome.result);
+  return (
+    <div
+      className="service-action-outcome"
+      role="status"
+      data-testid="conn-inspector-outcome"
+      data-action-status={outcome.result.status}
+    >
+      <StatusPill tone={pill.tone} label={pill.label} />
+      <span className="service-action-outcome-text">
+        {outcome.targetLabel ? `${outcome.targetLabel}: ` : ""}
+        {outcome.result.message}
+      </span>
+      <button type="button" className="text-button" onClick={onDismiss}>
+        Dismiss
+      </button>
+    </div>
+  );
 }
 
 function RelatedButton({
@@ -474,6 +752,7 @@ function ServerInspector({
   busy: boolean;
   actions: InspectorActions;
 }) {
+  const remoteCtx = useConnectionsRemote();
   const db = data.databases.find((d) => d.id === server.profile_id);
   const ssh = data.ssh.find((s) => s.id === server.ssh_connection_id);
   const topologyName = db?.topology.trim() || "";
@@ -482,6 +761,196 @@ function ServerInspector({
   const explanation = fromGalera ? "" : linkStateExplanation(server);
   const statePill = linkStatePill(server.state);
   const galera = galeraNote(server, data);
+  const serviceActions = serverServiceActions(server, db, ssh);
+  const serverName = db ? dbDisplayName(db) : server.profile_id;
+
+  const [planningId, setPlanningId] = useState("");
+  const [progressText, setProgressText] = useState("");
+  const [checkReport, setCheckReport] = useState<RemoteServiceReport | null>(null);
+  const [planError, setPlanError] = useState<InlinePlanError | null>(null);
+  const [activePlan, setActivePlan] = useState<ActiveInspectorPlan | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<InlineOutcomeState | null>(null);
+  const [ackBusy, setAckBusy] = useState(false);
+  const [ackNotice, setAckNotice] = useState("");
+  const [lastRevision, setLastRevision] = useState<number | null>(null);
+
+  const reqAbort = useRef<AbortController | null>(null);
+  const reqSeq = useRef(0);
+  const profileRef = useRef(server.profile_id);
+  profileRef.current = server.profile_id;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeq.current += 1;
+      reqAbort.current?.abort();
+      reqAbort.current = null;
+    };
+  }, []);
+
+  // Switching to another server connection aborts any in-flight click request and clears inline results.
+  useEffect(() => {
+    reqSeq.current += 1;
+    reqAbort.current?.abort();
+    reqAbort.current = null;
+    setPlanningId("");
+    setProgressText("");
+    setCheckReport(null);
+    setPlanError(null);
+    setActivePlan(null);
+    setLastOutcome(null);
+    setAckBusy(false);
+    setAckNotice("");
+    setLastRevision(null);
+  }, [server.profile_id]);
+
+  const knownRevision = applyRemoteRevision(
+    lastRevision,
+    { profile_id: server.profile_id, revision: remoteCtx?.revisions[server.profile_id] ?? null },
+    server.profile_id,
+  );
+
+  function cancelInFlight() {
+    reqSeq.current += 1;
+    reqAbort.current?.abort();
+    reqAbort.current = null;
+    setPlanningId("");
+    setProgressText("");
+  }
+
+  async function handleServiceAction(entry: ConnectionsActionEntry<ConnectionsServiceActionId>) {
+    if (planningId || activePlan || busy) return;
+    reqAbort.current?.abort();
+    const controller = new AbortController();
+    reqAbort.current = controller;
+    const seq = ++reqSeq.current;
+    const targetId = server.profile_id;
+    setPlanningId(entry.id);
+    setPlanError(null);
+    setAckNotice("");
+
+    if (entry.id === "check_service") {
+      setProgressText(`Checking service on ${serverName}…`);
+      try {
+        const report = await remoteCheck(targetId, controller.signal);
+        if (!mountedRef.current || reqSeq.current !== seq || profileRef.current !== targetId) return;
+        setCheckReport(report);
+        const nextRev = applyRemoteRevision(lastRevision, report, targetId);
+        if (nextRev !== null) {
+          setLastRevision(nextRev);
+          remoteCtx?.recordRevision(targetId, nextRev);
+        }
+      } catch (err) {
+        if (isAbortError(err) || !mountedRef.current || reqSeq.current !== seq || profileRef.current !== targetId) return;
+        const info = remoteActionErrorInfo(err);
+        setPlanError({
+          scopeKey: "service",
+          profileId: targetId,
+          connection: null,
+          message: info.message,
+          code: info.code,
+          fix: info.fix,
+          sudoers_line: info.sudoers_line,
+        });
+      } finally {
+        if (mountedRef.current && reqSeq.current === seq) {
+          setPlanningId("");
+          setProgressText("");
+          reqAbort.current = null;
+        }
+      }
+      return;
+    }
+
+    const reqConn = remoteCtx?.buildConnection(targetId) ?? null;
+    if (!reqConn) {
+      setPlanningId("");
+      setProgressText("");
+      reqAbort.current = null;
+      setPlanError({
+        scopeKey: "service",
+        profileId: targetId,
+        connection: null,
+        message: "The saved database connection settings are not loaded.",
+        code: "unsaved_profile",
+        fix: "Reload the Connections list and try again.",
+        sudoers_line: null,
+      });
+      return;
+    }
+
+    setProgressText(`Planning ${entry.label.replace(/[….]+$/, "")} on ${serverName}…`);
+    try {
+      const plan = await remoteActionPlan(
+        {
+          connection: reqConn,
+          profile_id: targetId,
+          action: entry.id as RemoteActionId,
+          options: {},
+        },
+        controller.signal,
+      );
+      if (!mountedRef.current || reqSeq.current !== seq || profileRef.current !== targetId) {
+        revokeReview(plan.review_token);
+        return;
+      }
+      setActivePlan({
+        scopeKey: "service",
+        profileId: targetId,
+        label: serverName,
+        connection: reqConn,
+        plan,
+      });
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current || reqSeq.current !== seq || profileRef.current !== targetId) return;
+      const info = remoteActionErrorInfo(err);
+      setPlanError({
+        scopeKey: "service",
+        profileId: targetId,
+        connection: reqConn,
+        message: info.message,
+        code: info.code,
+        fix: info.fix,
+        sudoers_line: info.sudoers_line,
+      });
+    } finally {
+      if (mountedRef.current && reqSeq.current === seq) {
+        setPlanningId("");
+        setProgressText("");
+        reqAbort.current = null;
+      }
+    }
+  }
+
+  async function handleAcknowledgePending(errState: InlinePlanError) {
+    if (ackBusy || !errState.connection) return;
+    const targetId = errState.profileId;
+    setAckBusy(true);
+    setAckNotice("");
+    try {
+      const ack = await remoteActionAcknowledge({
+        connection: errState.connection,
+        profile_id: targetId,
+      });
+      if (!mountedRef.current || profileRef.current !== targetId) return;
+      setPlanError(null);
+      setAckNotice(`Recorded unknown outcome for audit ${String(ack.audit_id)}. You can plan an action again.`);
+    } catch (err) {
+      if (!mountedRef.current || profileRef.current !== targetId) return;
+      const info = remoteActionErrorInfo(err);
+      setPlanError({
+        ...errState,
+        message: info.message,
+        code: info.code,
+        fix: info.fix,
+        sudoers_line: info.sudoers_line,
+      });
+    } finally {
+      if (mountedRef.current) setAckBusy(false);
+    }
+  }
 
   return (
     <>
@@ -546,6 +1015,46 @@ function ServerInspector({
             ssh && ["SSH target", <code className="conn-inspector-code">{ssh.target || "No host set"}</code>],
           ]}
         />
+      </InspectorSection>
+      <InspectorSection title="Service actions">
+        <div
+          className="service-actions-section"
+          data-testid="conn-inspector-service-actions"
+          data-remote-revision={knownRevision !== null ? String(knownRevision) : undefined}
+        >
+          <ActionGroup
+            list={serviceActions}
+            label="Service actions"
+            blocked=""
+            planning={planningId}
+            busy={busy || !!planningId || !!activePlan}
+            onStart={(a) => void handleServiceAction(a)}
+          />
+          {progressText && <InlineProgress text={progressText} onCancel={cancelInFlight} />}
+          {planError && (
+            <InlineActionRefusal
+              error={planError}
+              ackBusy={ackBusy}
+              onAcknowledge={
+                planError.code === "pending_audit" && planError.connection
+                  ? () => void handleAcknowledgePending(planError)
+                  : undefined
+              }
+              onDismiss={() => setPlanError(null)}
+            />
+          )}
+          {ackNotice && (
+            <p className="hint service-action-notice" role="status">
+              {ackNotice}
+            </p>
+          )}
+          {checkReport && (
+            <InlineCheckResult report={checkReport} onDismiss={() => setCheckReport(null)} />
+          )}
+          {lastOutcome && !planError && (
+            <InlineActionOutcome outcome={lastOutcome} onDismiss={() => setLastOutcome(null)} />
+          )}
+        </div>
       </InspectorSection>
       <InspectorSection title="Related connections">
         <ul className="conn-inspector-rel-list">
@@ -647,6 +1156,30 @@ function ServerInspector({
           </button>
         )}
       </div>
+      {activePlan && (
+        <RemoteActionSheet
+          plan={activePlan.plan}
+          connection={activePlan.connection}
+          connectionLabel={activePlan.label}
+          onDone={(result) => {
+            if (!mountedRef.current || profileRef.current !== activePlan.profileId) return;
+            setLastOutcome({ scopeKey: "service", result });
+            if (result.after_report) {
+              setCheckReport(result.after_report);
+              const nextRev = applyRemoteRevision(lastRevision, result.after_report, activePlan.profileId);
+              if (nextRev !== null) {
+                setLastRevision(nextRev);
+                remoteCtx?.recordRevision(activePlan.profileId, nextRev);
+              }
+            }
+          }}
+          onAcknowledged={(ack) => {
+            if (!mountedRef.current || profileRef.current !== activePlan.profileId) return;
+            setAckNotice(`Recorded unknown outcome for audit ${String(ack.audit_id)}. You can plan an action again.`);
+          }}
+          onClose={() => setActivePlan(null)}
+        />
+      )}
     </>
   );
 }
@@ -666,6 +1199,7 @@ function TopologyInspector({
   busy: boolean;
   actions: InspectorActions;
 }) {
+  const remoteCtx = useConnectionsRemote();
   const dbById = new Map(data.databases.map((d) => [d.id, d]));
   const sshById = new Map(data.ssh.map((s) => [s.id, s]));
   const serverByProfileId = new Map(data.servers.map((s) => [s.profile_id, s]));
@@ -673,6 +1207,236 @@ function TopologyInspector({
   const resolvedType = topology.type === "development" ? "development" : "production";
   const members = membersOf(topology, data.databases);
   const cluster = topologyCluster(members);
+  const topoActions = topologyRemoteActions(
+    topology,
+    cluster?.kind ?? null,
+    members,
+    serverByProfileId,
+    sshById,
+  );
+
+  const [planningKey, setPlanningKey] = useState("");
+  const [progress, setProgress] = useState<{ scopeKey: string; text: string } | null>(null);
+  const [planError, setPlanError] = useState<InlinePlanError | null>(null);
+  const [activePlan, setActivePlan] = useState<ActiveInspectorPlan | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<InlineOutcomeState | null>(null);
+  const [ackBusy, setAckBusy] = useState(false);
+  const [ackNotice, setAckNotice] = useState<{ scopeKey: string; text: string } | null>(null);
+
+  const reqAbort = useRef<AbortController | null>(null);
+  const reqSeq = useRef(0);
+  const topoNameRef = useRef(topology.name);
+  topoNameRef.current = topology.name;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeq.current += 1;
+      reqAbort.current?.abort();
+      reqAbort.current = null;
+    };
+  }, []);
+
+  // Switching to another topology aborts any in-flight click request and clears inline results.
+  useEffect(() => {
+    reqSeq.current += 1;
+    reqAbort.current?.abort();
+    reqAbort.current = null;
+    setPlanningKey("");
+    setProgress(null);
+    setPlanError(null);
+    setActivePlan(null);
+    setLastOutcome(null);
+    setAckBusy(false);
+    setAckNotice(null);
+  }, [topology.name]);
+
+  function cancelInFlight() {
+    reqSeq.current += 1;
+    reqAbort.current?.abort();
+    reqAbort.current = null;
+    setPlanningKey("");
+    setProgress(null);
+  }
+
+  async function runPlanRequest({
+    scopeKey,
+    actionKey,
+    profileId,
+    actionId,
+    actionLabel,
+    targetLabel,
+  }: {
+    scopeKey: string;
+    actionKey: string;
+    profileId: string;
+    actionId: RemoteActionId;
+    actionLabel: string;
+    targetLabel: string;
+  }) {
+    if (planningKey || activePlan || busy) return;
+    const reqConn = remoteCtx?.buildConnection(profileId, topology.name) ?? null;
+    if (!reqConn) {
+      setPlanError({
+        scopeKey,
+        profileId,
+        connection: null,
+        targetLabel,
+        message: "The saved database connection settings are not loaded.",
+        code: "unsaved_profile",
+        fix: "Reload the Connections list and try again.",
+        sudoers_line: null,
+      });
+      return;
+    }
+
+    reqAbort.current?.abort();
+    const controller = new AbortController();
+    reqAbort.current = controller;
+    const seq = ++reqSeq.current;
+    const topoName = topology.name;
+    setPlanningKey(actionKey);
+    setProgress({
+      scopeKey,
+      text: `Planning ${actionLabel.replace(/[….]+$/, "")} on ${targetLabel}…`,
+    });
+    setPlanError(null);
+    setAckNotice(null);
+
+    try {
+      const plan = await remoteActionPlan(
+        {
+          connection: reqConn,
+          profile_id: profileId,
+          action: actionId,
+          options: {},
+        },
+        controller.signal,
+      );
+      if (!mountedRef.current || reqSeq.current !== seq || topoNameRef.current !== topoName) {
+        revokeReview(plan.review_token);
+        return;
+      }
+      setActivePlan({
+        scopeKey,
+        profileId,
+        label: targetLabel,
+        connection: reqConn,
+        plan,
+      });
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current || reqSeq.current !== seq || topoNameRef.current !== topoName) return;
+      const info = remoteActionErrorInfo(err);
+      setPlanError({
+        scopeKey,
+        profileId,
+        connection: reqConn,
+        targetLabel,
+        message: info.message,
+        code: info.code,
+        fix: info.fix,
+        sudoers_line: info.sudoers_line,
+      });
+    } finally {
+      if (mountedRef.current && reqSeq.current === seq) {
+        setPlanningKey("");
+        setProgress(null);
+        reqAbort.current = null;
+      }
+    }
+  }
+
+  function handleTopologyAction(entry: ConnectionsActionEntry<ConnectionsTopologyActionId>) {
+    const target =
+      entry.id === "galera_bootstrap"
+        ? members.find((m) => !m.read_only) || members[0]
+        : members[0];
+    if (!target) return;
+    void runPlanRequest({
+      scopeKey: "topology",
+      actionKey: `topology:${entry.id}`,
+      profileId: target.id,
+      actionId: entry.id,
+      actionLabel: entry.label,
+      targetLabel: topology.name,
+    });
+  }
+
+  function handleMemberAction(
+    memberId: string,
+    memberName: string,
+    entry: ConnectionsActionEntry<ConnectionsMemberActionId>,
+  ) {
+    void runPlanRequest({
+      scopeKey: `member:${memberId}`,
+      actionKey: `member:${memberId}:${entry.id}`,
+      profileId: memberId,
+      actionId: entry.id,
+      actionLabel: entry.label,
+      targetLabel: memberName,
+    });
+  }
+
+  async function handleAcknowledgePending(errState: InlinePlanError) {
+    if (ackBusy || !errState.connection) return;
+    const topoName = topology.name;
+    setAckBusy(true);
+    setAckNotice(null);
+    try {
+      const ack = await remoteActionAcknowledge({
+        connection: errState.connection,
+        profile_id: errState.profileId,
+      });
+      if (!mountedRef.current || topoNameRef.current !== topoName) return;
+      setPlanError(null);
+      setAckNotice({
+        scopeKey: errState.scopeKey,
+        text: `Recorded unknown outcome for audit ${String(ack.audit_id)}. You can plan an action again.`,
+      });
+    } catch (err) {
+      if (!mountedRef.current || topoNameRef.current !== topoName) return;
+      const info = remoteActionErrorInfo(err);
+      setPlanError({
+        ...errState,
+        message: info.message,
+        code: info.code,
+        fix: info.fix,
+        sudoers_line: info.sudoers_line,
+      });
+    } finally {
+      if (mountedRef.current) setAckBusy(false);
+    }
+  }
+
+  const renderScopeFeedback = (scopeKey: string) => (
+    <>
+      {progress?.scopeKey === scopeKey && (
+        <InlineProgress text={progress.text} onCancel={cancelInFlight} />
+      )}
+      {planError?.scopeKey === scopeKey && (
+        <InlineActionRefusal
+          error={planError}
+          ackBusy={ackBusy}
+          onAcknowledge={
+            planError.code === "pending_audit" && planError.connection
+              ? () => void handleAcknowledgePending(planError)
+              : undefined
+          }
+          onDismiss={() => setPlanError(null)}
+        />
+      )}
+      {ackNotice?.scopeKey === scopeKey && (
+        <p className="hint service-action-notice" role="status">
+          {ackNotice.text}
+        </p>
+      )}
+      {lastOutcome?.scopeKey === scopeKey && planError?.scopeKey !== scopeKey && (
+        <InlineActionOutcome outcome={lastOutcome} onDismiss={() => setLastOutcome(null)} />
+      )}
+    </>
+  );
 
   return (
     <>
@@ -692,6 +1456,21 @@ function TopologyInspector({
           ]}
         />
       </InspectorSection>
+      {topoActions.length > 0 && (
+        <InspectorSection title="Cluster actions">
+          <div className="service-actions-section" data-testid="conn-inspector-cluster-actions">
+            <ActionGroup
+              list={topoActions}
+              label={`Cluster actions for ${topology.name}`}
+              blocked=""
+              planning={planningKey.startsWith("topology:") ? planningKey.slice("topology:".length) : ""}
+              busy={busy || !!planningKey || !!activePlan}
+              onStart={handleTopologyAction}
+            />
+            {renderScopeFeedback("topology")}
+          </div>
+        </InspectorSection>
+      )}
       {suggestion && (
         <ClusterSuggestionSection suggestion={suggestion} busy={busy} onCreate={actions.onCreateTopologyFrom} />
       )}
@@ -702,6 +1481,7 @@ function TopologyInspector({
               const db = dbById.get(id);
               const srv = serverByProfileId.get(id);
               const linkedSsh = srv ? sshById.get(srv.ssh_connection_id) : undefined;
+              const memberName = db ? dbDisplayName(db) : id;
               const detailParts: string[] = [];
               if (db?.target && db.name && db.name !== db.target) detailParts.push(db.target);
               const role = db ? memberRole(db, members) : { role: null, at: null };
@@ -713,11 +1493,19 @@ function TopologyInspector({
                   linkedSsh ? `SSH: ${sshDisplayName(linkedSsh)}` : "SSH link missing",
                 );
               }
+              const memberActions = topologyMemberActions(
+                cluster?.kind ?? null,
+                db,
+                srv,
+                linkedSsh,
+              );
+              const memberScopeKey = `member:${id}`;
+              const memberPrefix = `${memberScopeKey}:`;
               return (
                 <li key={id}>
                   <RelatedButton
                     icon="database"
-                    title={db ? dbDisplayName(db) : id}
+                    title={memberName}
                     detail={detailParts.join(" · ") || undefined}
                     badge={
                       db ? (
@@ -729,6 +1517,27 @@ function TopologyInspector({
                     }
                     onClick={() => actions.onSelect({ kind: "database", id })}
                   />
+                  {memberActions.length > 0 && (
+                    <div
+                      className="service-actions-section"
+                      data-member-actions={id}
+                      style={{ marginTop: "var(--space-1)", paddingInlineStart: "var(--space-2)" }}
+                    >
+                      <ActionGroup
+                        list={memberActions}
+                        label={`Node actions for ${memberName}`}
+                        blocked=""
+                        planning={
+                          planningKey.startsWith(memberPrefix)
+                            ? planningKey.slice(memberPrefix.length)
+                            : ""
+                        }
+                        busy={busy || !!planningKey || !!activePlan}
+                        onStart={(a) => handleMemberAction(id, memberName, a)}
+                      />
+                      {renderScopeFeedback(memberScopeKey)}
+                    </div>
+                  )}
                 </li>
               );
             })}
@@ -789,6 +1598,34 @@ function TopologyInspector({
           Delete topology…
         </button>
       </div>
+      {activePlan && (
+        <RemoteActionSheet
+          plan={activePlan.plan}
+          connection={activePlan.connection}
+          connectionLabel={activePlan.label}
+          onDone={(result) => {
+            if (!mountedRef.current || topoNameRef.current !== topology.name) return;
+            setLastOutcome({
+              scopeKey: activePlan.scopeKey,
+              targetLabel: activePlan.label,
+              result,
+            });
+            const rev = result.after_report?.revision;
+            if (typeof rev === "number" && Number.isInteger(rev)) {
+              const targetProfile = result.after_report?.profile_id || activePlan.profileId;
+              remoteCtx?.recordRevision(targetProfile, rev);
+            }
+          }}
+          onAcknowledged={(ack) => {
+            if (!mountedRef.current || topoNameRef.current !== topology.name) return;
+            setAckNotice({
+              scopeKey: activePlan.scopeKey,
+              text: `Recorded unknown outcome for audit ${String(ack.audit_id)}. You can plan an action again.`,
+            });
+          }}
+          onClose={() => setActivePlan(null)}
+        />
+      )}
     </>
   );
 }

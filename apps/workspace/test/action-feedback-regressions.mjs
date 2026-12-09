@@ -131,7 +131,7 @@ for (const file of ['ClusterPlace.tsx', 'ProxySqlPlace.tsx']) {
   const marker = React.createElement('pending-review');
   const rendered = executable(`() => (${status.initializer.expression.getText(tree)})`, {
     React, reads: {}, digestReads: {}, actions: { sheet: marker }, failed: '', shownResult: null,
-    peersHere: null, windowHere: null,
+    peersHere: null, windowHere: null, planningHost: '', activeHostOutcome: null,
     ViewStatus: 'ViewStatus', ActionResult: 'ActionResult',
   })();
   const ViewLayout = executable(named(kit, 'ViewLayout'), {
