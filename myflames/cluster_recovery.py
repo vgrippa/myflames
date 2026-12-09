@@ -262,7 +262,7 @@ def _ssh_stale(stored):
     return isinstance(bound, dict) and bound.get('stale_reason') == 'ssh_target_changed'
 
 
-def _save_record(workspace, profile_id, value, guard):
+def _save_record(workspace, profile_id, value, guard, *, clear_stale=False):
     """Reuse the store writer with consent checked under its write lock.
 
     Only this private store copy replaces the transaction factory. The shared
@@ -286,7 +286,7 @@ def _save_record(workspace, profile_id, value, guard):
     writer._transaction = transaction
     # The store writes the shared Remote management SSH link in this same
     # transaction; Galera's sudo flag and review binding stay node-owned.
-    return writer.galera_node_save(profile_id, value)
+    return writer.galera_node_save(profile_id, value, clear_stale=clear_stale)
 
 
 def _node_record(session, node, workspace):
@@ -660,7 +660,7 @@ def _save_node(payload, workspace):
     audit.attempt([], target={'node': profile_id, 'scope': 'local_metadata'},
                   verified={'before': before, 'requested': requested})
     try:
-        record = _save_record(workspace, profile_id, value, consent)
+        record = _save_record(workspace, profile_id, value, consent, clear_stale=True)
     except BaseException as exc:
         audit.complete('error', outcome='error', message=str(exc))
         raise
@@ -1288,8 +1288,13 @@ def _install_evidence(session, node, facts, workspace):
     if not isinstance(facts, dict):
         raise ValueError('Enter the installation facts for this node.')
     record = _node_record(session, node, workspace)
-    previous = (record or {}).get('install') or {}
-    previous_provenance = (record or {}).get('install_provenance') or {}
+    ssh_stale = _ssh_stale(workspace.store.galera_node_get(node['profile_id']))
+    if record is None and ssh_stale:
+        previous = node.get('install') or {}
+        previous_provenance = node.get('provenance') or {}
+    else:
+        previous = (record or {}).get('install') or {}
+        previous_provenance = (record or {}).get('install_provenance') or {}
     if previous_provenance.get('engine') == 'sql':
         for key in _GALERA_INSTALL_IDENTITY_FIELDS:
             if key in facts and facts[key] != previous.get(key):
@@ -1322,7 +1327,7 @@ def _install_evidence(session, node, facts, workspace):
     provenance.update(at=_now(), gcomm_uuid=node.get('last_proved_gcomm_uuid'))
     value.update(install=install, install_provenance=provenance,
                  bound=workspace.store._galera_profile_bound(workspace.store.get('profile', node['profile_id'])))
-    if _ssh_stale(workspace.store.galera_node_get(node['profile_id'])):
+    if ssh_stale or _ssh_stale(workspace.store.galera_node_get(node['profile_id'])):
         # The entered facts stay in this session: a save would replace the
         # stale record with a fresh binding and relink the edited SSH target.
         record = {'revision': node['revision']}

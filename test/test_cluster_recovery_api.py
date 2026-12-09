@@ -1000,6 +1000,69 @@ class ClusterRecoveryAPITests(GroupCase):
         self.assertIn("host or port changed", text)
         self.assertNotIn('earlier topology or endpoint', text)
 
+    def test_stale_mark_survives_ssh_edit_between_check_and_sql_save(self):
+        node = self.names[0]
+        for name in self.names:
+            self.link(name, user='operator', sudo=True)
+        ssh = self.ssh_records[node]
+        draft = {key: ssh[key] for key in ssh_connections._FIELDS}
+        # Node record is already stale for a topology change (no stale_reason, no revision guard).
+        self.store.delete_connection_group('G')
+        self.store.save_connection_group('G', self.names)
+        original = cluster_recovery._save_record
+        fired = []
+
+        def edit_then_save(workspace, profile_id, value, guard):
+            if profile_id == node and not fired:
+                fired.append(True)
+                ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host='replacement.ssh.example')})
+            return original(workspace, profile_id, value, guard)
+
+        with self.transport(), mock.patch.object(cluster_recovery, '_save_record', side_effect=edit_then_save):
+            self.collect()
+        self.assertTrue(fired)
+        stored = self.store.galera_node_get(node)
+        self.assertEqual(stored['bound'].get('stale_reason'), 'ssh_target_changed')
+        self.assertIs(stored['sudo'], False)
+        self.assertIsNone(self.store.galera_node_effective(node))
+        access = self.store.remote_access_get(node)
+        self.store.remote_access_save(node, {'ssh_connection_id': ssh['id'], 'unit': access['unit']},
+                                      expect_revision=access['revision'])
+        self.assertEqual(self.store.galera_node_get(node)['bound'].get('stale_reason'), 'ssh_target_changed')
+        self.assertIsNone(self.store.galera_node_effective(node))
+
+    def test_stale_node_install_evidence_keeps_sql_facts_and_checks_sql_identity(self):
+        control, node = self.names[1], self.names[0]
+        for name in self.names:
+            self.link(name, user='operator', sudo=True)
+        with self.transport():
+            report = self.collect()
+        ssh = self.ssh_records[node]
+        draft = {key: ssh[key] for key in ssh_connections._FIELDS}
+        ssh_connections.save(self.store, {'connection': dict(draft, id=ssh['id'], host='replacement.ssh.example')})
+        with self.transport():
+            report = self.collect(report['session'])
+        # Entered engine/product contradicting the session's SQL read is refused just like a valid node.
+        for name in (control, node):
+            with self.subTest(name=name), self.transport(), \
+                    self.assertRaisesRegex(ValueError, 'installation identity differs from the last SQL read'):
+                self.evidence(report, name, 'install', facts={'kind': 'unknown', 'engine': 'mysql', 'product': 'pxc'})
+        # One entered fact merges with the session's SQL facts instead of clearing them.
+        for name in (control, node):
+            with self.transport():
+                report = self.evidence(report, name, 'install', facts={'kind': 'systemd', 'unit': 'entered.service'})
+        rows = {row['node']: row['install'] for row in report['nodes']}
+        self.assertEqual(rows[node]['unit'], 'entered.service')
+        self.assertEqual(rows[node]['datadir'], rows[control]['datadir'])
+        self.assertIsNotNone(rows[node]['datadir'])
+        self.assertEqual(rows[node]['state_dir'], rows[control]['state_dir'])
+        self.assertIsNotNone(rows[node]['state_dir'])
+        self.assertEqual(rows[node]['config'].get('pc.recovery'), rows[control]['config'].get('pc.recovery'))
+        self.assertIsNotNone(rows[node]['config'].get('pc.recovery'))
+        stored = self.store.galera_node_get(node)
+        self.assertEqual(stored['bound'].get('stale_reason'), 'ssh_target_changed')
+        self.assertIsNone(self.store.galera_node_effective(node))
+
     def test_plain_collect_drops_recovered_position_when_sql_answers(self):
         report = self.recover_position(self.prepare_stopped(), self.names[0])
         self.clients.failures.pop(self.active['host'])

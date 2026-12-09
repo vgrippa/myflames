@@ -351,6 +351,23 @@ class RemoteAccessLastProvedTests(unittest.TestCase):
                 self.assertIsNone(self.store.remote_access_get('p1'))
                 self.assertIsNone(self.store.remote_access_effective('p1'))
 
+    def test_profile_endpoint_edit_clears_proof_when_the_revision_clock_is_unreadable(self):
+        self.profile()
+        ssh = self.ssh()
+        proved = self.prove(self.link(ssh['id']))
+        self.assertIsNotNone(proved['last_proved'])
+        conn = sqlite3.connect(str(self.path))
+        try:
+            with conn:
+                conn.execute('UPDATE settings SET value=? WHERE key=?',
+                             ('not-a-number', workspace_store._remote_key('p1') + '.revision'))
+        finally:
+            conn.close()
+        self.profile(port=3307)
+        after = self.store.remote_access_get('p1')
+        self.assertIsNone(after['last_proved'])
+        self.assertEqual(after['revision'], proved['revision'] + 1)
+
 
 if __name__ == '__main__':
     unittest.main()

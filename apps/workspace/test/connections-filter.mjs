@@ -295,6 +295,44 @@ assert.deepEqual(memberRole(idDb("u1", "u1", "", null), []), { role: null, at: n
   assert.deepEqual(memberRole(replica, [replica]), { role: "replica", at: TR });
   const primary = idDb("t2", "ic-p", "IC", cleanIdentity({ ...raw, member_role: "primary", source_uuids: undefined }));
   assert.deepEqual(memberRole(primary, [primary]), { role: "primary", at: TC });
+  // Role "source" takes the newest replication_recorded_at among the members naming it;
+  // "source and replica" takes the older of the two times; none recorded shows no time.
+  const T1 = "2026-12-08T09:15:00Z", T2 = "2026-12-08T10:30:00Z", T3 = "2026-12-08T11:00:00Z";
+  const src = idDb("s0", "src", "R", cleanIdentity({
+    cluster_kind: "innodb_cluster", cluster_id: "c1", server_uuid: "u-src",
+    recorded_at: TC, cluster_recorded_at: TC, server_recorded_at: TC,
+  }));
+  const repOld = idDb("r1", "rep-old", "R", cleanIdentity({
+    server_uuid: "u-r1", source_uuids: ["u-src"],
+    recorded_at: TC, cluster_recorded_at: TC, replication_recorded_at: T1,
+  }));
+  const repNew = idDb("r2", "rep-new", "R", cleanIdentity({
+    server_uuid: "u-r2", source_uuids: ["u-src"],
+    recorded_at: TC, cluster_recorded_at: TC, replication_recorded_at: T2,
+  }));
+  assert.deepEqual(memberRole(src, [src, repOld]), { role: "source", at: T1 });
+  assert.deepEqual(memberRole(src, [src, repOld, repNew]), { role: "source", at: T2 });
+  // Source and replica: older of own replication_recorded_at and naming replicas' newest replication_recorded_at.
+  const midNewer = idDb("m-hi", "mid-hi", "R", cleanIdentity({
+    server_uuid: "u-mid", source_uuids: ["u-up"],
+    recorded_at: TC, replication_recorded_at: T3,
+  }));
+  const midOlder = idDb("m-lo", "mid-lo", "R", cleanIdentity({
+    server_uuid: "u-mid", source_uuids: ["u-up"],
+    recorded_at: TC, replication_recorded_at: T1,
+  }));
+  const leaf = idDb("leaf", "leaf", "R", cleanIdentity({
+    server_uuid: "u-leaf", source_uuids: ["u-mid"],
+    recorded_at: TC, replication_recorded_at: T2,
+  }));
+  assert.deepEqual(memberRole(midNewer, [midNewer, leaf]), { role: "source and replica", at: T2 });
+  assert.deepEqual(memberRole(midOlder, [midOlder, leaf]), { role: "source and replica", at: T1 });
+  // No replication_recorded_at on naming members -> no time.
+  const untimedRep = idDb("r-no-t", "rep-no-t", "R", cleanIdentity({
+    server_uuid: "u-rnt", source_uuids: ["u-src"],
+    recorded_at: TC, cluster_recorded_at: TC,
+  }));
+  assert.deepEqual(memberRole(src, [src, untimedRep]), { role: "source", at: null });
 }
 assert.match(lastRead(T), /^Last read /);
 assert.equal(lastRead(null), null);

@@ -13855,17 +13855,29 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
   host or port changed. Link it again." `remote_service.access` returns
   the same `stale_reason` (null for an endpoint change); the connection
   form's Remote management section starts with no SSH connection chosen
-  whenever `valid` is false, keeps Save link disabled until one is chosen
-  and shows the sentence of the recorded reason, and Cluster's node limit
-  names the SSH change. The cascade never skips a link whose revision
-  clock cannot be read: it marks the link stale and turns sudo off with
-  the record's own revision plus one. While a node record carries
+  whenever `valid` is false, keeps Save link disabled until one is chosen,
+  shows the "Check tests the saved link" hint only when an SSH connection is
+  chosen and shows the sentence of the recorded reason; `ServerLinkSheet`
+  likewise names the SSH change when `stale_reason` is set, and Cluster's
+  node limit names the SSH change. Both the SSH edit cascade and the SSH
+  delete cascade (`_delete_ssh_connection`) use `_cascade_revision` (and
+  `_remove_galera_node` and `_remove_remote_access` use the same fallback),
+  so a damaged revision clock never skips a link or blocks removal. A stored
+  `remote_access` row must carry all five fields (`profile_id` included),
+  matching `_galera_stored`. `galera_node_save` enforces the stale-mark rule
+  inside its transaction, refusing to replace a record whose stored `bound`
+  carries `stale_reason` unless `clear_stale=True` (passed only from
+  Cluster's Node access save path, `_save_node`). While a node record carries
   `stale_reason`, Cluster keeps SQL and entered install facts in the
-  session and saves nothing over it, so only the Node access form clears
-  the mark (one Remote management save does not relink the node). Per-view
-  identity times (`cluster_recorded_at`, `replication_recorded_at`,
-  `server_recorded_at`) survive `cleanIdentity`, and a card's role shows
-  the time of the view its role came from. Tests: `test/test_ssh_connections.py`,
+  session (merging entered facts against the session node's `install` and
+  `provenance` and checking identity against the session's SQL read) and
+  saves nothing over it, so only the Node access form clears the mark (one
+  Remote management save does not relink the node). Per-view identity times
+  (`cluster_recorded_at`, `replication_recorded_at`, `server_recorded_at`)
+  survive `cleanIdentity`, and a card's role shows the time of the view its
+  role came from (for `source`, the newest `replication_recorded_at` among
+  members naming it; for `source and replica`, the older of the two times;
+  no time when none is recorded). Tests: `test/test_ssh_connections.py`,
   `test/test_remote_access_store.py`, `test/test_cluster_recovery_api.py`. Record-kind
   guards refuse collisions on both Remote management and Galera-side writes.
 - **`last_proved` persistence and validation (`myflames/workspace_store.py`, `myflames/remote_service.py`)**:

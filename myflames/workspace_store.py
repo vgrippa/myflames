@@ -281,6 +281,9 @@ def _remote_value(profile_id, value, stored=False):
     allowed = _REMOTE_STORED_FIELDS if stored else _REMOTE_ACCESS_FIELDS
     if not isinstance(value, dict) or set(value) - allowed:
         raise ValueError('Remote management must contain only remote access fields.')
+    # A stored row carries every access field (last_proved stays optional).
+    if stored and not _REMOTE_ACCESS_FIELDS <= set(value):
+        raise ValueError('The saved remote access record is incomplete.')
     if 'profile_id' in value and value['profile_id'] != profile_id:
         raise ValueError('Remote management belongs to a different saved profile.')
     ssh_id = value.get('ssh_connection_id')
@@ -1335,7 +1338,7 @@ class WorkspaceStore:
         try:
             return self._galera_revision(conn, key, value) + 1
         except (ValueError, TypeError):
-            prior = value.get('revision')
+            prior = value.get('revision') if isinstance(value, dict) else None
             return (prior if type(prior) is int and prior >= 1 else 0) + 1
 
     def _write_ssh_connection(self, value, key):
@@ -2188,10 +2191,8 @@ class WorkspaceStore:
         previous = self._remote_access_read(conn, profile_id)
         if previous is None or previous.get('last_proved') is None:
             return
-        try:
-            revision = self._galera_revision(conn, key, previous) + 1
-        except (ValueError, TypeError):
-            return
+        # An unreadable revision clock never keeps the proof (fail closed).
+        revision = self._cascade_revision(conn, key, previous)
         previous.update(last_proved=None, revision=revision)
         self._write_remote_access(conn, previous)
 
@@ -2400,8 +2401,8 @@ class WorkspaceStore:
         kind, previous = self._record(conn, key)
         if kind not in (None, REMOTE_ACCESS_KIND):
             raise ValueError('Record type does not match.')
-        if previous is not None:
-            revision = self._galera_revision(conn, key, previous) + 1
+        if kind == REMOTE_ACCESS_KIND:
+            revision = self._cascade_revision(conn, key, previous)
             conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, REMOTE_ACCESS_KIND))
             conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))
 
@@ -2505,12 +2506,14 @@ class WorkspaceStore:
         conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
                      (key + '.revision', str(value['revision'])))
 
-    def galera_node_save(self, profile_id, value):
+    def galera_node_save(self, profile_id, value, *, clear_stale=False):
         """Replace node access with validated facts and bump its revision.
 
         Missing fields use safe defaults (including sudo=False). The binding
         is derived from the saved profile in this transaction. Optional bound
         and revision fields are compare-and-save guards, never overrides.
+        A record whose stored bound carries stale_reason is refused unless
+        clear_stale=True (passed only from Cluster's Node access save path).
         Saving links reads only local records and never retrieves credentials.
         """
         key = _galera_key(profile_id)
@@ -2526,6 +2529,12 @@ class WorkspaceStore:
             old_kind, previous = self._record(conn, key)
             if old_kind not in (None, GALERA_NODE_KIND):
                 raise ValueError('Record type does not match.')
+            if not clear_stale and isinstance(previous, dict):
+                prev_bound = previous.get('bound')
+                if isinstance(prev_bound, dict) and 'stale_reason' in prev_bound:
+                    if prev_bound.get('stale_reason') == 'ssh_target_changed':
+                        raise ValueError("The SSH connection's host or port changed. Link it again.")
+                    raise ValueError('This node access is stale; link it again from Node access.')
             revision = self._galera_revision(conn, key, previous)
             if 'revision' in value and value['revision'] != revision:
                 raise ValueError('Node access changed; read it again before saving.')
@@ -2561,12 +2570,15 @@ class WorkspaceStore:
         kind, previous = self._record(conn, key)
         if kind not in (None, GALERA_NODE_KIND):
             raise ValueError('Record type does not match.')
-        revision = self._galera_revision(conn, key, previous)
         if kind == GALERA_NODE_KIND:
-            revision += 1
+            revision = self._cascade_revision(conn, key, previous)
             conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, GALERA_NODE_KIND))
             conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))
-        return revision
+            return revision
+        try:
+            return self._galera_revision(conn, key, None)
+        except (ValueError, TypeError):
+            return 0
 
     def galera_node_delete(self, profile_id):
         """Remove access and advance its durable revision, without a login."""
@@ -2637,17 +2649,11 @@ class WorkspaceStore:
         try:
             conn.execute("DELETE FROM records WHERE id=? AND kind='ssh_connection'", (ssh_connection_id,))
             for key, value in self._remote_access_for_ssh(conn, ssh_connection_id):
-                try:
-                    revision = self._galera_revision(conn, key, value) + 1
-                except (ValueError, TypeError):
-                    continue
+                revision = self._cascade_revision(conn, key, value)
                 value.update(ssh_connection_id=None, last_proved=None, revision=revision)
                 self._write_remote_access(conn, value)
             for key, value in self._galera_nodes_for_ssh(conn, ssh_connection_id):
-                try:
-                    revision = self._galera_revision(conn, key, value) + 1
-                except (ValueError, TypeError):
-                    continue
+                revision = self._cascade_revision(conn, key, value)
                 value.update(ssh_connection_id=None, sudo=False, revision=revision)
                 self._write_galera_node(conn, key, value)
             conn.execute('COMMIT')

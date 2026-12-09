@@ -505,6 +505,48 @@ class TestGaleraLinks(Isolated):
         self.assertEqual(after['revision'], proved['revision'] + 1)
         self.assertIsNotNone(self.store.remote_access_effective('p_proof'))
 
+    def test_ssh_delete_and_profile_delete_succeed_when_revision_clocks_are_damaged(self):
+        from myflames.workspace_store import _galera_key, _remote_key
+        self.profile('p_del_ssh')
+        saved = self.save(dict(self.draft, name='node-del', auth='password'), secret='ssh-secret')
+        node = self.store.galera_node_save('p_del_ssh', {'ssh_connection_id': saved['id'], 'sudo': True})
+        access = self.store.remote_access_get('p_del_ssh')
+        conn = sqlite3.connect(str(self.store.path))
+        try:
+            with conn:
+                for name in (_remote_key('p_del_ssh'), _galera_key('p_del_ssh')):
+                    conn.execute('UPDATE settings SET value=? WHERE key=?', ('not-a-number', name + '.revision'))
+        finally:
+            conn.close()
+        ssh.delete(self.store, saved['id'])
+        after_access = self.store.remote_access_get('p_del_ssh')
+        after_node = self.store.galera_node_get('p_del_ssh')
+        self.assertIsNone(after_access['ssh_connection_id'])
+        self.assertEqual(after_access['revision'], access['revision'] + 1)
+        self.assertIsNone(after_node['ssh_connection_id'])
+        self.assertIs(after_node['sudo'], False)
+        self.assertEqual(after_node['revision'], node['revision'] + 1)
+        self.store.delete('profile', 'p_del_ssh')
+        self.assertIsNone(self.store.get('profile', 'p_del_ssh'))
+        self.assertIsNone(self.store.remote_access_get('p_del_ssh'))
+        self.assertIsNone(self.store.galera_node_get('p_del_ssh'))
+
+        # Removing a profile whose revision clocks are still damaged never blocks removal.
+        self.profile('p_del_prof')
+        other = self.save(dict(self.draft, name='node-del-prof', auth='password'), secret='ssh-secret')
+        self.store.galera_node_save('p_del_prof', {'ssh_connection_id': other['id'], 'sudo': True})
+        conn = sqlite3.connect(str(self.store.path))
+        try:
+            with conn:
+                for name in (_remote_key('p_del_prof'), _galera_key('p_del_prof')):
+                    conn.execute('UPDATE settings SET value=? WHERE key=?', ('not-a-number', name + '.revision'))
+        finally:
+            conn.close()
+        self.store.delete('profile', 'p_del_prof')
+        self.assertIsNone(self.store.get('profile', 'p_del_prof'))
+        self.assertIsNone(self.store.remote_access_get('p_del_prof'))
+        self.assertIsNone(self.store.galera_node_get('p_del_prof'))
+
     def test_editing_non_target_ssh_fields_keeps_links_and_sudo(self):
         key_file = self.local('id_key')
         self.profile('p1')
