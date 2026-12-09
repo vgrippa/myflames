@@ -248,13 +248,17 @@ class TestGate4BackslashRunLinearity(unittest.TestCase):
         return best
 
     def _assert_linear_cpu(self, label, make, small):
-        small_text = make(small)
-        large_text = make(small * 4)
-        t_small = self._best_cpu_time(dbops.redact, small_text)
-        t_large = self._best_cpu_time(dbops.redact, large_text)
+        # Grow the small input until one sample costs at least 50 ms of CPU, so
+        # timer and cache noise cannot dominate the ratio. Linear growth is
+        # about 4x per 4x size and quadratic about 16x; 8x separates them.
+        t_small = self._best_cpu_time(dbops.redact, make(small))
+        while t_small < 0.05 and small < 400000:
+            small *= 2
+            t_small = self._best_cpu_time(dbops.redact, make(small))
+        t_large = self._best_cpu_time(dbops.redact, make(small * 4))
         ratio = t_large / max(t_small, 1e-9)
         self.assertLess(
-            t_large, 6.0 * t_small,
+            t_large, 8.0 * t_small,
             "%s non-linear growth: n=%d took %.5fs, 4n=%d took %.5fs (%.2fx)"
             % (label, small, t_small, small * 4, t_large, ratio),
         )

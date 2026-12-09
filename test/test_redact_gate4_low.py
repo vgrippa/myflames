@@ -281,7 +281,7 @@ class TestGate4LowRegressions(TempHome):
                 t_large = cpu_best(make(n * 4))
                 self.assertGreaterEqual(t_small, 0.05)
                 self.assertLess(
-                    t_large, 6.0 * t_small,
+                    t_large, 8.0 * t_small,
                     "%s non-linear: n=%d %.4fs, 4n=%d %.4fs (%.2fx)"
                     % (label, n, t_small, n * 4, t_large, t_large / max(t_small, 1e-9)),
                 )
