@@ -558,6 +558,7 @@ class RemoteGaleraActionsLiveTest(_RemoteClusterActionsBase):
     def test_02_galera_stop_quorum_refusal_and_rejoin(self):
         self._ensure_galera_healthy()
         self._prove_all()
+        self._record_galera_recovery_facts()
         try:
             # 1. Stop node 3 through /api/remote/action/plan and /run.
             stop_plan = self._plan_ok("service_stop", target_name="mf-rgal-3", active_name="mf-rgal-1")

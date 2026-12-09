@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -528,6 +529,195 @@ class RemoteServiceActionsLiveTest(unittest.TestCase):
 
         after = self.ok("/api/remote/service", {"connection": conn_for(profile)})
         self.assertEqual(after["service"]["main_pid"], initial_pid)
+
+    def test_03_failed_verification_does_not_record_last_proved(self):
+        name = MYSQL_HOST["name"]
+        unit = MYSQL_HOST["unit"]
+        db_port = MYSQL_HOST["db_port"]
+        profile = self.profiles[name]
+        ops_ssh = self.ssh_by_host[name]["ops"]
+
+        # Start with a clean link whose last_proved is None.
+        cur = self.ok("/api/remote/access/get", {"profile_id": profile["id"]})["access"]
+        if cur is not None:
+            self.ok("/api/remote/access/delete", {
+                "profile_id": profile["id"],
+                "expect_revision": cur["revision"],
+            })
+        self.ok("/api/remote/access/save", {
+            "profile_id": profile["id"],
+            "ssh_connection_id": ops_ssh["id"],
+            "unit": unit,
+            "expect_revision": None,
+        })
+        self.assertIsNone(self.server.store.remote_access_get(profile["id"])["last_proved"])
+
+        planned = self.ok("/api/remote/action/plan", self._plan_payload(profile, "service_restart"))
+        self.assertIsNone(self.server.store.remote_access_get(profile["id"])["last_proved"])
+        before_audit_ids = {rec["id"] for rec in self.server.store.audit_records()}
+
+        run_result = {}
+        run_error = []
+
+        def do_run():
+            try:
+                run_result["status"], run_result["body"] = self.post(
+                    "/api/remote/action/run",
+                    self._run_payload(profile, planned, typed=None),
+                )
+            except BaseException as exc:
+                run_error.append(exc)
+
+        worker = threading.Thread(target=do_run, daemon=True)
+        try:
+            worker.start()
+
+            # Wait until on_spawn stamps spawned_at on the pending audit row,
+            # while the real systemctl restart mysql.service is executing.
+            spawned = False
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and worker.is_alive():
+                for rec in self.server.store.audit_records():
+                    if rec["id"] in before_audit_ids:
+                        continue
+                    target = rec.get("target") or {}
+                    if target.get("action") == "service_restart" and target.get("spawned_at"):
+                        spawned = True
+                        break
+                if spawned:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(spawned, "service_restart did not record spawned_at within 30s")
+
+            # Mutate a non-transport SSH metadata field (remote_dir) while the
+            # real restart is in flight so verification poll_guard fails on
+            # ssh_record_hash drift without clearing last_proved via transport edit.
+            self.ok("/api/ssh/connections/save", {
+                "connection": {
+                    "id": ops_ssh["id"],
+                    "name": ops_ssh["name"],
+                    "host": "127.0.0.1",
+                    "port": MYSQL_HOST["ssh_port"],
+                    "user": "ops",
+                    "auth": "key",
+                    "key_path": self.key_path,
+                    "remote_dir": "/tmp",
+                    "local_dir": "",
+                }
+            })
+
+            worker.join(timeout=180)
+            self.assertFalse(worker.is_alive(), "service_restart run thread did not finish")
+            if run_error:
+                raise run_error[0]
+
+            self.assertEqual(run_result["status"], 200, self._redact(run_result.get("body")))
+            body = run_result["body"]
+            self.assertEqual(body["status"], "done", self._redact(body))
+            self.assertEqual(body["steps"][0]["outcome"], "ok", self._redact(body))
+            self.assertEqual(body["steps"][0]["exit_code"], 0, self._redact(body))
+            ver = body["steps"][0]["verification"] or {}
+            self.assertEqual(ver.get("state"), "failed", self._redact(body))
+            self.assertIsNone(body.get("after_report"), self._redact(body))
+            self.assertIsNone(
+                self.server.store.remote_access_get(profile["id"])["last_proved"],
+                "failed verification must never record last_proved",
+            )
+        finally:
+            self.ok("/api/ssh/connections/save", {
+                "connection": {
+                    "id": ops_ssh["id"],
+                    "name": ops_ssh["name"],
+                    "host": "127.0.0.1",
+                    "port": MYSQL_HOST["ssh_port"],
+                    "user": "ops",
+                    "auth": "key",
+                    "key_path": self.key_path,
+                    "remote_dir": "",
+                    "local_dir": "",
+                }
+            })
+            # Wait for mysql.service to finish coming back up after the restart.
+            deadline = time.monotonic() + 60.0
+            while time.monotonic() < deadline and not self._sql_answers(db_port):
+                time.sleep(0.5)
+            self.assertTrue(self._sql_answers(db_port), "mysql80 SQL did not recover after restart")
+
+    def test_04_ssh_port_edit_clears_proof_and_refuses_actions(self):
+        name = MYSQL_HOST["name"]
+        unit = MYSQL_HOST["unit"]
+        profile = self.profiles[name]
+        ops_ssh = self.ssh_by_host[name]["ops"]
+
+        # 1. Establish live proof and saved last_proved on the real mysql80 SSH port.
+        self._link(name, "ops", unit=unit)
+        before_report = self.ok("/api/remote/service", {"connection": conn_for(profile)})
+        self.assertEqual(before_report.get("state"), "ready", self._redact(before_report))
+        self.assertEqual((before_report.get("proof") or {}).get("status"), "proved", self._redact(before_report))
+        self.assertTrue((before_report.get("last_proved") or {}).get("valid"), self._redact(before_report))
+        initial_pid = before_report["service"]["main_pid"]
+        rev_before = self.ok("/api/remote/access/get", {"profile_id": profile["id"]})["access"]["revision"]
+
+        # 2. Plan service_restart before editing the SSH connection's port.
+        planned = self.ok("/api/remote/action/plan", self._plan_payload(profile, "service_restart"))
+
+        try:
+            # 3. Edit the SSH connection's port to the MariaDB container's trusted SSH port.
+            self.ok("/api/ssh/connections/save", {
+                "connection": {
+                    "id": ops_ssh["id"],
+                    "name": ops_ssh["name"],
+                    "host": "127.0.0.1",
+                    "port": MARIADB_HOST["ssh_port"],
+                    "user": "ops",
+                    "auth": "key",
+                    "key_path": self.key_path,
+                    "remote_dir": "",
+                    "local_dir": "",
+                }
+            })
+
+            # Editing the SSH transport clears saved last_proved and bumps revision.
+            after_edit = self.server.store.remote_access_get(profile["id"])
+            self.assertIsNone(after_edit["last_proved"])
+            self.assertGreater(after_edit["revision"], rev_before)
+
+            # The previously planned review token is refused without sending anything.
+            run_res = self.ok("/api/remote/action/run", self._run_payload(profile, planned, typed=None))
+            self.assertEqual(run_res["status"], "refused", self._redact(run_res))
+            self.assertEqual(run_res["steps"][0]["outcome"], "not_sent", self._redact(run_res))
+
+            # Reading /api/remote/service against the edited SSH port cannot prove the
+            # wrong host and never records last_proved; planning actions refuses.
+            wrong_report = self.ok("/api/remote/service", {"connection": conn_for(profile)})
+            self.assertNotEqual((wrong_report.get("proof") or {}).get("status"), "proved", self._redact(wrong_report))
+            self.assertIsNone(self.server.store.remote_access_get(profile["id"])["last_proved"])
+            for action in ("service_restart", "service_stop"):
+                status, body = self.post("/api/remote/action/plan", self._plan_payload(profile, action))
+                self.assertEqual(status, 400, self._redact(body))
+                self.assertNotIn("review_token", body)
+        finally:
+            # Restore the original SSH port and re-link.
+            self.ok("/api/ssh/connections/save", {
+                "connection": {
+                    "id": ops_ssh["id"],
+                    "name": ops_ssh["name"],
+                    "host": "127.0.0.1",
+                    "port": MYSQL_HOST["ssh_port"],
+                    "user": "ops",
+                    "auth": "key",
+                    "key_path": self.key_path,
+                    "remote_dir": "",
+                    "local_dir": "",
+                }
+            })
+            self._link(name, "ops", unit=unit)
+
+        restored = self.ok("/api/remote/service", {"connection": conn_for(profile)})
+        self.assertEqual(restored.get("state"), "ready", self._redact(restored))
+        self.assertEqual((restored.get("proof") or {}).get("status"), "proved", self._redact(restored))
+        self.assertTrue((restored.get("last_proved") or {}).get("valid"), self._redact(restored))
+        self.assertEqual(restored["service"]["main_pid"], initial_pid)
 
 
 if __name__ == "__main__":

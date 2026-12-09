@@ -258,6 +258,10 @@ class _RemoteClusterSmokeBase(unittest.TestCase):
         self.assertEqual(status, 200, "%s: %s" % (path, self._redact(body)))
         return body
 
+    def _current_revision(self, profile_id):
+        access = self._ok("/api/remote/access/get", {"profile_id": profile_id})["access"]
+        return access["revision"] if access else None
+
     def _save_ssh_and_trust(self, name, port, user):
         saved = self._ok("/api/ssh/connections/save", {
             "connection": {
@@ -349,6 +353,7 @@ class _RemoteClusterSmokeBase(unittest.TestCase):
         self.assertTrue(saved["access"]["valid"])
 
         report = self._ok("/api/remote/service", {"connection": conn_for(profile)})
+        self.assertEqual(report.get("schema"), "remote-service-1.1")
         self.assertEqual(report.get("state"), "ready", self._redact(report))
         self.assertIs(report.get("systemd"), True)
         self.assertEqual((report.get("ssh") or {}).get("host_key"), "trusted")
@@ -383,7 +388,7 @@ class _RemoteClusterSmokeBase(unittest.TestCase):
             "profile_id": profile["id"],
             "ssh_connection_id": nosudo_ssh["id"],
             "unit": unit,
-            "expect_revision": rev,
+            "expect_revision": self._current_revision(profile["id"]),
         })
         rev = saved["access"]["revision"]
         nosudo_report = self._ok("/api/remote/service", {"connection": conn_for(profile)})
@@ -396,7 +401,7 @@ class _RemoteClusterSmokeBase(unittest.TestCase):
 
         self._ok("/api/remote/access/delete", {
             "profile_id": profile["id"],
-            "expect_revision": rev,
+            "expect_revision": self._current_revision(profile["id"]),
         })
 
 
