@@ -81,14 +81,21 @@ SQL_GALERA_STATUS = (
     "'wsrep_last_committed','wsrep_ready','wsrep_connected','wsrep_gcomm_uuid',"
     "'wsrep_local_recv_queue','wsrep_cluster_weight')"
 )
-# Engine ground truth: ../mysql-server/plugin/group_replication/src/plugin.cc:4414-4422,5367
-# defines group_replication_group_name; ps_information.cc:46-78,97-105 emits a single local
-# OFFLINE row both when unconfigured and when a configured member is OFFLINE.
+# Engine ground truth: ../mysql-server/plugin/group_replication/src/plugin.cc:4414-4422,4471-4479,5367
+# defines group_replication_group_name and group_replication_bootstrap_group
+# (PLUGIN_VAR_PERSIST_AS_READ_ONLY); ../mysql-server/sql/persisted_variable.cc:318-321,353-363,523-533
+# stores persisted bootstrap_group in mysqld-auto.cnf static variables;
+# ../mysql-server/storage/perfschema/pfs_variable.cc:505-597 and table_persisted_variables.cc:58-85
+# expose dynamic and static entries through perpetual world-readable
+# performance_schema.persisted_variables (MySQL 8.0+); ps_information.cc:46-78,97-105 emits a single
+# local OFFLINE row both when unconfigured and when a configured member is OFFLINE.
 SQL_GR_VARS = (
     'SELECT @@server_uuid, @@global.group_replication_start_on_boot, '
     '@@global.group_replication_bootstrap_group, '
     '@@global.group_replication_single_primary_mode, @@global.super_read_only, '
-    '@@global.group_replication_group_name'
+    '@@global.group_replication_group_name, '
+    "(SELECT VARIABLE_VALUE FROM performance_schema.persisted_variables "
+    "WHERE VARIABLE_NAME = 'group_replication_bootstrap_group')"
 )
 SQL_GR_VARS_FALLBACK = (
     "SHOW GLOBAL VARIABLES WHERE Variable_name IN "
@@ -628,9 +635,10 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
                 except ConnectorError:
                     pass
                 gr_vars_read = False
+                gr_vars_error = None
                 try:
                     rows = conn.query_rows(SQL_GR_VARS)
-                    if rows and len(rows[0]) in (5, 6):
+                    if rows and len(rows[0]) in (5, 6, 7):
                         gr_vars = {
                             'server_uuid': rows[0][0],
                             'group_replication_start_on_boot': rows[0][1],
@@ -638,11 +646,14 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
                             'group_replication_single_primary_mode': rows[0][3],
                             'super_read_only': rows[0][4],
                         }
-                        if len(rows[0]) == 6:
+                        if len(rows[0]) >= 6:
                             gr_vars['group_replication_group_name'] = rows[0][5]
+                        if len(rows[0]) == 7:
+                            gr_vars['persisted_group_replication_bootstrap_group'] = rows[0][6]
+                            gr_vars['persisted_bootstrap_group_status'] = 'checked'
                         gr_vars_read = True
-                except ConnectorError:
-                    pass
+                except ConnectorError as exc:
+                    gr_vars_error = str(exc)
                 if not gr_vars_read:
                     try:
                         for row in conn.query_rows(SQL_GR_VARS_FALLBACK):
@@ -650,6 +661,16 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
                                 gr_vars[str(row[0]).lower()] = row[1]
                     except ConnectorError:
                         pass
+                    # Fail closed: the persisted check counts as done only when
+                    # SQL_GR_VARS answered. A missing table (MySQL 5.7 has no
+                    # performance_schema.persisted_variables) is 'unsupported';
+                    # every other failure, privilege errors included, is
+                    # 'unreadable' and refuses an active member's stop or restart.
+                    err_lower = (gr_vars_error or '').lower()
+                    if '1146' in err_lower or '42s02' in err_lower or "doesn't exist" in err_lower:
+                        gr_vars['persisted_bootstrap_group_status'] = 'unsupported'
+                    else:
+                        gr_vars['persisted_bootstrap_group_status'] = 'unreadable'
                 try:
                     rows = conn.query_rows(SQL_GR_MEMBERS)
                     gr_members = [
@@ -895,6 +916,14 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
     warnings = []
     server_uuid = gr_vars.get('server_uuid')
     bootstrap = _bool_var(gr_vars.get('group_replication_bootstrap_group'))
+    persisted_status = gr_vars.get('persisted_bootstrap_group_status')
+    raw_persisted_bootstrap = gr_vars.get('persisted_group_replication_bootstrap_group')
+    persisted_present = (
+        raw_persisted_bootstrap is not None
+        and str(raw_persisted_bootstrap).strip().upper() not in ('', 'NULL')
+    )
+    persisted_bootstrap = _bool_var(raw_persisted_bootstrap) if persisted_present else None
+    persisted_bootstrap_unsafe = bool(persisted_present and persisted_bootstrap is not False)
     start_on_boot = _bool_var(gr_vars.get('group_replication_start_on_boot'))
     single_primary = _bool_var(gr_vars.get('group_replication_single_primary_mode'))
     group_name_known = 'group_replication_group_name' in gr_vars
@@ -908,13 +937,37 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
         'group_replication_single_primary_mode',
     ))
 
-    if gr_members is None:
+    def _raise_if_bootstrap_on(stop_or_restart=True):
+        when = 'stopping or restarting' if stop_or_restart else 'restarting'
+        if bootstrap is True and persisted_bootstrap_unsafe:
+            raise RemoteActionRefusal(
+                'group_replication_bootstrap_group is ON at runtime and persisted in '
+                'performance_schema.persisted_variables. Restarting this server would create a split group.',
+                code='gr_bootstrap_on',
+                fix='Run SET GLOBAL group_replication_bootstrap_group = OFF and '
+                    'RESET PERSIST IF EXISTS group_replication_bootstrap_group '
+                    '(and check my.cnf, which cannot be read over SQL) before %s.' % when,
+            )
+        if persisted_bootstrap_unsafe:
+            raise RemoteActionRefusal(
+                'group_replication_bootstrap_group is persisted ON (or not OFF) in '
+                'performance_schema.persisted_variables. Restarting this server would bootstrap a new '
+                'single-member split group even when the runtime global value is OFF.',
+                code='gr_bootstrap_on',
+                fix='Run RESET PERSIST IF EXISTS group_replication_bootstrap_group '
+                    '(and check my.cnf, which cannot be read over SQL) before %s.' % when,
+            )
         if bootstrap is True:
             raise RemoteActionRefusal(
                 'group_replication_bootstrap_group is ON. Restarting this server would create a split group.',
                 code='gr_bootstrap_on',
-                fix='Set GLOBAL group_replication_bootstrap_group = OFF before restarting.',
+                fix='Set GLOBAL group_replication_bootstrap_group = OFF '
+                    '(and run RESET PERSIST IF EXISTS group_replication_bootstrap_group and check my.cnf '
+                    'if set there) before %s.' % when,
             )
+
+    if gr_members is None:
+        _raise_if_bootstrap_on(stop_or_restart=False)
         if has_gr_vars:
             raise RemoteActionRefusal(
                 'Group Replication is installed on this server, but performance_schema.replication_group_members '
@@ -925,27 +978,37 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
         return None, warnings
 
     if not gr_members:
-        if bootstrap is True:
-            raise RemoteActionRefusal(
-                'group_replication_bootstrap_group is ON. Restarting this server would create a split group.',
-                code='gr_bootstrap_on',
-                fix='Set GLOBAL group_replication_bootstrap_group = OFF before restarting.',
-            )
+        _raise_if_bootstrap_on(stop_or_restart=False)
         if not group_name:
+            if has_gr_vars and persisted_status == 'unreadable':
+                raise RemoteActionRefusal(
+                    'Could not read performance_schema.persisted_variables to check whether '
+                    'group_replication_bootstrap_group is persisted ON.',
+                    code='gr_unreadable',
+                    fix='Grant SELECT on performance_schema.persisted_variables before %s this server.'
+                        % ('stopping' if action == 'service_stop' else 'restarting'),
+                )
             return None, warnings
 
     local = next((m for m in gr_members if server_uuid and m.get('member_id') == server_uuid), None)
     if (len(gr_members) == 1 and local is not None and local.get('state') == 'OFFLINE'
-            and group_name_known and not group_name and bootstrap is not True):
+            and group_name_known and not group_name
+            and bootstrap is not True and not persisted_bootstrap_unsafe):
+        # An unconfigured plugin (one OFFLINE row, no group name) is not a
+        # member, unless SET PERSIST_ONLY left a group name and bootstrap ON
+        # for the next boot: without the persisted read, refuse.
+        if persisted_status == 'unreadable':
+            raise RemoteActionRefusal(
+                'Could not read performance_schema.persisted_variables to check whether '
+                'group_replication_bootstrap_group is persisted ON.',
+                code='gr_unreadable',
+                fix='Grant SELECT on performance_schema.persisted_variables before %s this server.'
+                    % ('stopping' if action == 'service_stop' else 'restarting'),
+            )
         return None, warnings
 
     # Active or configured Group Replication member: enforce every guard (fail closed).
-    if bootstrap is True:
-        raise RemoteActionRefusal(
-            'group_replication_bootstrap_group is ON. Restarting this server would create a split group.',
-            code='gr_bootstrap_on',
-            fix='Set GLOBAL group_replication_bootstrap_group = OFF before stopping or restarting.',
-        )
+    _raise_if_bootstrap_on(stop_or_restart=True)
     total = len(gr_members)
     reachable = [m for m in gr_members if m.get('state') not in ('UNREACHABLE', 'OFFLINE', 'ERROR', '')]
     online = [m for m in gr_members if m.get('state') == 'ONLINE']
@@ -990,6 +1053,17 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
             fix='Ensure enough ONLINE members exist so at least a strict majority remains while this member is down.',
         )
 
+    # Checked after the group's own state so a quorum or health problem is
+    # reported first; any failed read of the persisted value refuses.
+    if persisted_status == 'unreadable':
+        raise RemoteActionRefusal(
+            'Could not read performance_schema.persisted_variables to check whether '
+            'group_replication_bootstrap_group is persisted ON.',
+            code='gr_unreadable',
+            fix='Grant SELECT on performance_schema.persisted_variables before %s this Group Replication member.'
+                % ('stopping' if action == 'service_stop' else 'restarting'),
+        )
+
     if action in ('service_restart', 'ic_restart_member') and start_on_boot is not True:
         raise RemoteActionRefusal(
             'group_replication_start_on_boot is OFF (or unknown). Restarting the service would boot this server '
@@ -1021,6 +1095,43 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
             'consider running Make primary in Cluster first.' % label
         )
 
+    # Engine ground truth: ../mysql-server/storage/perfschema/table_variables_info.cc:49-68 and
+    # ../mysql-server/sql/set_var.cc:1851-1856 record only the current runtime variable source
+    # (overwritten to DYNAMIC by SET GLOBAL); MySQL exposes no SQL view of option files (my.cnf) on disk.
+    if persisted_status == 'checked':
+        bootstrap_check = 'runtime_and_persisted'
+        if persisted_bootstrap is False:
+            my_cnf_note = (
+                'group_replication_bootstrap_group is OFF at runtime and persisted OFF in '
+                'performance_schema.persisted_variables; an option-file (my.cnf) setting cannot be '
+                'read over SQL, so confirm my.cnf does not set group_replication_bootstrap_group = ON '
+                'before restarting.'
+            )
+        else:
+            my_cnf_note = (
+                'group_replication_bootstrap_group is OFF at runtime and not set in '
+                'performance_schema.persisted_variables; an option-file (my.cnf) setting cannot be '
+                'read over SQL, so confirm my.cnf does not set group_replication_bootstrap_group = ON '
+                'before restarting.'
+            )
+    elif persisted_status == 'unsupported':
+        bootstrap_check = 'runtime_only'
+        my_cnf_note = (
+            'group_replication_bootstrap_group is OFF at runtime; this server has no '
+            'performance_schema.persisted_variables and an option-file (my.cnf) setting cannot be '
+            'read over SQL, so confirm my.cnf does not set group_replication_bootstrap_group = ON '
+            'before restarting.'
+        )
+    else:
+        bootstrap_check = 'runtime_only'
+        my_cnf_note = (
+            'group_replication_bootstrap_group is OFF at runtime; persisted variables were not '
+            'checked and an option-file (my.cnf) setting cannot be read over SQL, so confirm '
+            'my.cnf does not set group_replication_bootstrap_group = ON before restarting.'
+        )
+    if action in ('service_restart', 'ic_restart_member') and persisted_status in ('checked', 'unsupported'):
+        warnings.append(my_cnf_note)
+
     impact = {
         'kind': 'group_replication',
         'total_members': total,
@@ -1033,12 +1144,17 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
         'single_primary_mode': single_primary,
         'primary_failover': primary_failover,
         'start_on_boot': start_on_boot,
+        'bootstrap_group_persisted': persisted_bootstrap,
+        'bootstrap_group_check': bootstrap_check,
+        'bootstrap_group_my_cnf_note': my_cnf_note,
         '_snapshot': {
             'kind': 'group_replication',
             'group_name': group_name or None,
             'member_uuid': server_uuid,
             'single_primary_mode': single_primary,
             'start_on_boot': start_on_boot,
+            'bootstrap_group_persisted': persisted_bootstrap,
+            'persisted_bootstrap_group_status': persisted_status,
             'members': sorted([m.get('member_id'), m.get('state'), m.get('role')] for m in gr_members),
         },
     }
@@ -1614,12 +1730,14 @@ def _verify_after(workspace, pre, cancel_event):
     before_started = pre['service'].get('started_at')
     cluster_kind = pre['cluster_kind']
     before_gr_role = (pre['cluster_impact'] or {}).get('member_role')
+    before_gr_total = _int_val((pre['cluster_impact'] or {}).get('total_members'))
     before_galera_uuid = (pre['cluster_impact'] or {}).get('cluster_state_uuid')
     verify_timeout = VERIFY_GALERA_TIMEOUT_S if cluster_kind == 'galera' else VERIFY_TIMEOUT_S
     deadline = time.monotonic() + verify_timeout
     last_galera_joining = False
     last_snapshot = {}
     recorded_proof = None
+    cluster_mod = None
 
     profile_id = pre['ctx']['profile']['id']
     expected_link_core = dict(pre['link_core'])
@@ -1750,11 +1868,15 @@ def _verify_after(workspace, pre, cancel_event):
                     sql_answered = True
             except RemoteActionRefusal as exc:
                 return refusal_verification(exc)
+            except PartialReadError:
+                sql_answered = True
+            except ConnectorError as exc:
+                sql_answered = galera_peers._server_answered(exc)
             except ValueError as exc:
                 return value_error_verification(exc)
             except Exception:
                 sql_ping_ok = False
-            if sql_ping_ok:
+            if sql_ping_ok or cluster_kind == 'galera' or sql_answered:
                 try:
                     poll_guard()
                     sql_state = _read_sql_state(workspace, pre['ctx']['route'], guard=poll_guard,
@@ -1763,6 +1885,9 @@ def _verify_after(workspace, pre, cancel_event):
                     return refusal_verification(exc)
                 except ValueError as exc:
                     return value_error_verification(exc)
+                except Exception:
+                    sql_state = None
+            if sql_ping_ok and sql_state is not None and sql_state['sql'].get('answered'):
                 pid = sql_state['pid']
                 pid_source = sql_state['pid_source']
                 open_sftp = cluster_recovery._transport_function(sftp, 'SftpSession', ('host_key_alias', 'pin_known_hosts'))
@@ -1787,24 +1912,68 @@ def _verify_after(workspace, pre, cancel_event):
                 except Exception:
                     pass
 
+            svc_active = svc.get('active_state') if svc else None
+            g_status_now = (sql_state.get('galera_status') or {}) if sql_state is not None else {}
+            g_vars_now = (sql_state.get('galera_vars') or {}) if sql_state is not None else {}
+            g_comment_now = str(g_status_now.get('wsrep_local_state_comment') or '').strip()
+            # Engine ground truth: ../mariadb-server/sql/wsrep_mysqld.cc:287 and mysqld.cc:8074
+            # expose wsrep_cluster_status='Disconnected' on standalone MariaDB with wsrep_on='OFF'.
+            wsrep_on_now = _bool_var(g_vars_now.get('wsrep_on'))
+            is_galera_now = (
+                cluster_kind == 'galera'
+                or wsrep_on_now is True
+                or (wsrep_on_now is not False
+                    and g_status_now.get('wsrep_cluster_status') in ('Primary', 'non-Primary', 'Disconnected'))
+            )
+            if is_galera_now and cluster_mod is None:
+                from . import remote_cluster_actions as cluster_mod
+            # Recompute active Galera joining state on every poll; never keep stale joining across a failed/stopped unit.
+            last_galera_joining = bool(
+                is_galera_now
+                and svc_active in ('active', 'activating')
+                and sql_state is not None
+                and cluster_mod._is_galera_joining_state(g_status_now)
+            )
+
             active_ok = bool(
-                svc and svc.get('active_state') == 'active' and svc.get('sub_state') == 'running'
+                svc and svc_active == 'active' and svc.get('sub_state') == 'running'
                 and svc.get('main_pid') is not None and svc.get('main_pid') > 0
             )
             restarted_ok = True
             if action == 'service_restart' and svc is not None:
                 restarted_ok = (svc.get('main_pid') != before_pid) or (svc.get('started_at') != before_started)
             proof = (remote_service.prove(sql_state['sql'], svc, pid, host_hostname, pid_source=pid_source, ssh_user=ssh['user'])
-                     if sql_state is not None and svc is not None else {'status': 'unknown'})
+                     if sql_ping_ok and sql_state is not None and svc is not None else {'status': 'unknown'})
             proof_ok = proof.get('status') == 'proved'
             last_snapshot = {
-                'active_state': svc.get('active_state') if svc else None,
+                'active_state': svc_active,
                 'sub_state': svc.get('sub_state') if svc else None,
                 'main_pid': svc.get('main_pid') if svc else None,
                 'started_at': svc.get('started_at') if svc else None,
                 'sql_answered': sql_ping_ok,
                 'proof_status': proof.get('status'),
             }
+
+            if is_galera_now:
+                if 'failed' in g_comment_now.lower():
+                    known_comment = cluster_mod._GALERA_STATE_COMMENTS.get(g_comment_now.casefold())
+                    detail = (
+                        'Galera state transfer failed (%s).' % known_comment
+                        if known_comment is not None
+                        else 'Galera state transfer failed (unrecognized server state comment).'
+                    )
+                    return dict(
+                        last_snapshot,
+                        state='failed',
+                        local_state=_int_val(g_status_now.get('wsrep_local_state')),
+                        detail=detail,
+                    ), None
+                if svc is not None and svc_active == 'failed':
+                    return dict(
+                        last_snapshot,
+                        state='failed',
+                        detail='The service %s entered failed state during verification.' % unit,
+                    ), None
 
             if active_ok and restarted_ok and sql_ping_ok and proof_ok:
                 try:
@@ -1841,18 +2010,13 @@ def _verify_after(workspace, pre, cancel_event):
                             except RemoteActionRefusal as exc:
                                 return refusal_verification(exc)
 
-                # Cluster-specific post-verification when applicable.
-                g_status = sql_state['galera_status']
-                g_vars = sql_state['galera_vars']
-                is_galera = (cluster_kind == 'galera' or _bool_var(g_vars.get('wsrep_on')) is True
-                             or g_status.get('wsrep_cluster_status') in ('Primary', 'non-Primary', 'Disconnected'))
-                if is_galera:
+                # Cluster-specific post-verification when applicable (using preflight classification for GR).
+                if is_galera_now:
+                    g_status = sql_state['galera_status']
                     comp = g_status.get('wsrep_cluster_status')
                     lstate = _int_val(g_status.get('wsrep_local_state'))
                     ready = _bool_var(g_status.get('wsrep_ready'))
                     cuuid = g_status.get('wsrep_cluster_state_uuid')
-                    if lstate in (2, 3):
-                        last_galera_joining = True
                     uuid_ok = not before_galera_uuid or not cuuid or cuuid == before_galera_uuid
                     if comp == 'Primary' and ready is True and lstate == 4 and uuid_ok:
                         return dict(
@@ -1862,12 +2026,16 @@ def _verify_after(workspace, pre, cancel_event):
                             local_state=lstate,
                             detail='The service is running, proved, and Synced in the Primary Galera component.',
                         ), proved_record
-                elif cluster_kind == 'group_replication' or (sql_state['gr_members'] and len(sql_state['gr_members']) > 0):
+                elif cluster_kind == 'group_replication':
                     members = sql_state['gr_members'] or []
                     suuid = sql_state['gr_vars'].get('server_uuid')
                     local_m = next((m for m in members if suuid and m.get('member_id') == suuid), None)
                     online = [m for m in members if m.get('state') == 'ONLINE']
-                    if local_m and local_m.get('state') == 'ONLINE' and len(online) > len(members) // 2:
+                    before_total = before_gr_total if before_gr_total is not None and before_gr_total > 0 else 0
+                    min_members = max(2, before_total // 2 + 1)
+                    quorum_base = max(len(members), before_total)
+                    if (local_m and local_m.get('state') == 'ONLINE'
+                            and len(members) >= min_members and len(online) > quorum_base // 2):
                         new_role = local_m.get('role') or None
                         switched = bool(before_gr_role == 'PRIMARY' and new_role and new_role != 'PRIMARY')
                         detail = 'The service is running, proved, and ONLINE in Group Replication (%s).' % (new_role or 'ONLINE')
