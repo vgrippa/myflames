@@ -1070,6 +1070,8 @@ export type LockNode = {
   state: string | null;
   time_s: number | null;
   query: string | null;
+  statement_token?: string | null;
+  info_omitted?: boolean;
   last_statement: string | null;
   idle_in_transaction: boolean;
   trx_state: string | null;
@@ -1119,6 +1121,8 @@ export type LockTransaction = {
   command: string | null;
   time_s: number | null;
   current_statement: string | null;
+  statement_token?: string | null;
+  info_omitted?: boolean;
   last_statement: string | null;
   query_truncated: boolean;
   idle_in_transaction: boolean;
@@ -1272,6 +1276,8 @@ export type DdlBlocker = {
   state: string | null;
   time_s: number | null;
   statement: string | null;
+  statement_token?: string | null;
+  info_omitted?: boolean;
   last_statement: string | null;
   ps_thread_id: number | null;
   trx_id: string | null;
@@ -1398,6 +1404,7 @@ export type KillTargetRead = {
   command: string | null;
   state: string | null;
   info: string | null;
+  statement_token?: string | null;
   time_s: number | null;
   trx: {
     trx_id: string | null;
@@ -1416,6 +1423,8 @@ export type KillAfter = {
   command?: string | null;
   state?: string | null;
   statement?: string | null;
+  statement_token?: string | null;
+  info_omitted?: boolean;
   trx_state?: string | null;
   rows_modified?: number | null;
   /** Whether INNODB_TRX was read for this answer. */
@@ -2209,7 +2218,11 @@ export type Session = {
   info: string | null;
   info_short: string | null;
   info_truncated: boolean;
+  info_redacted?: boolean;
+  info_omitted?: boolean;
+  statement_token?: string | null;
   last_statement: string | null;
+  last_statement_redacted?: boolean;
   thread_kind: "client" | "daemon" | "replication";
   trx: SessionTrx | null;
   /** innodb: a row lock or an InnoDB table lock (INNODB_TRX LOCK WAIT); metadata; table (table-level lock). */

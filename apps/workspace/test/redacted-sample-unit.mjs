@@ -17,12 +17,13 @@ async function loadTs(relPath) {
 }
 
 const placeholders = await loadTs("../src/placeholders.ts");
-const { digestQuery, fillNotice, skeleton, isRedactedSql, REDACTED_SQL_NOTICE } = placeholders;
+const { digestQuery, fillNotice, skeleton, isRedactedSql, planDigestOpen, REDACTED_SQL_NOTICE } = placeholders;
 const { csvCell } = await loadTs("../src/reportTableExport.ts");
 
 const queryLabSrc = await fs.readFile(new URL("../src/QueryLab.tsx", import.meta.url), "utf8");
 const sessionsSrc = await fs.readFile(new URL("../src/Sessions.tsx", import.meta.url), "utf8");
 const queryDigestSrc = await fs.readFile(new URL("../src/QueryDigest.tsx", import.meta.url), "utf8");
+const slowQueriesSrc = await fs.readFile(new URL("../src/SlowQueries.tsx", import.meta.url), "utf8");
 
 let passed = 0;
 function test(name, body) {
@@ -192,7 +193,8 @@ test("QueryLab shows the saved-queries notice for redacted Open in Query editor 
   assert.ok(openDigestStart > 0 && openDigestEnd > openDigestStart);
   const openDigestBody = queryLabSrc.slice(openDigestStart, openDigestEnd);
   assert.match(openDigestBody, /REDACTED_SQL_NOTICE/);
-  assert.match(openDigestBody, /isRedactedSql/);
+  // The [redacted] check lives in placeholders.planDigestOpen (tested below).
+  assert.match(openDigestBody, /planDigestOpen\(/);
 
   // openStatement must show REDACTED_SQL_NOTICE when opening redacted SQL (e.g. from Sessions).
   const openStmtStart = queryLabSrc.indexOf("function openStatement(");
@@ -237,6 +239,107 @@ test("C1 Statement cell, CSV and text export stay clean for a projected bare-ide
     assert.equal(out.includes(secret), false);
     assert.equal(out.includes("[redacted]"), true);
   }
+});
+
+test("N5: Explain on a row whose SQL holds [redacted] or the omitted placeholder loads with notice and runs nothing", () => {
+  assert.equal(typeof planDigestOpen, "function", "planDigestOpen is exported from placeholders.ts");
+  const cases = [
+    {
+      name: "MySQL bare-identifier SET",
+      row: {
+        digest: "b".repeat(64),
+        digest_text: "SET GLOBAL `vsql_rest` . `jwt_secret` = [redacted]",
+        sample_text: "SET GLOBAL vsql_rest.jwt_secret = [redacted]",
+        sample_truncated: false,
+        sample_redacted: true,
+        schema: "shop",
+        capture_problem: "Capture accepts one SELECT or WITH ... SELECT statement.",
+      },
+    },
+    {
+      name: "MariaDB bare-identifier SET (no sample)",
+      row: {
+        digest: "c".repeat(64),
+        digest_text: "SET GLOBAL `vsql_rest` . `jwt_secret` = [redacted]",
+        sample_text: null,
+        sample_truncated: false,
+        sample_redacted: false,
+        schema: "shop",
+        capture_problem: "Capture accepts one SELECT or WITH ... SELECT statement.",
+      },
+    },
+    {
+      name: "Budget-omitted placeholder row (no capture_problem)",
+      row: {
+        digest: "d".repeat(64),
+        digest_text: "[redacted] (statement omitted)",
+        sample_text: "[redacted] (statement omitted)",
+        sample_truncated: false,
+        sample_redacted: true,
+        schema: "shop",
+        capture_problem: null,
+      },
+    },
+  ];
+  for (const { name, row } of cases) {
+    const exp = planDigestOpen(row, "explain");
+    assert.equal(exp.mode, "load_redacted", `${name}: explain never runs SQL holding [redacted]`);
+    assert.equal(exp.redactedSql, true, `${name}: redactedSql flagged`);
+    const open = planDigestOpen(row, "open");
+    assert.equal(open.mode, "load_redacted", `${name}: open loads with redacted notice`);
+    const an = planDigestOpen(row, "analyze");
+    assert.ok(an.mode === "refused" || an.mode === "load_redacted", `${name}: analyze never runs SQL holding [redacted]`);
+  }
+
+  // Ordinary non-redacted UPDATE still runs Explain as before.
+  const normalUpdate = planDigestOpen({
+    digest: "e".repeat(64),
+    digest_text: "UPDATE `orders` SET `status` = ? WHERE `id` = ?",
+    sample_text: "UPDATE orders SET status = 'paid' WHERE id = 1",
+    sample_truncated: false,
+    sample_redacted: false,
+    schema: "shop",
+    capture_problem: "Capture accepts one SELECT or WITH ... SELECT statement.",
+  }, "explain");
+  assert.equal(normalUpdate.mode, "explain");
+  assert.equal(normalUpdate.redactedSql, false);
+  const normalRow = {
+    digest: "e".repeat(64),
+    digest_text: "UPDATE `orders` SET `status` = ? WHERE `id` = ?",
+    sample_text: "UPDATE orders SET status = 'paid' WHERE id = 1",
+    sample_truncated: false,
+    sample_redacted: false,
+    schema: "shop",
+    capture_problem: "Capture accepts one SELECT or WITH ... SELECT statement.",
+  };
+  assert.equal(planDigestOpen(normalRow, "analyze").mode, "refused");
+  // A quoted secret: the normalized text has ? markers and no [redacted], so it waits for values.
+  const quoted = planDigestOpen({
+    digest: "f".repeat(64),
+    digest_text: "SELECT * FROM `users` WHERE `token` = ?",
+    sample_text: "SELECT * FROM users WHERE token = '[redacted]'",
+    sample_truncated: false,
+    sample_redacted: true,
+    schema: "shop",
+    capture_problem: null,
+  }, "explain");
+  assert.equal(quoted.mode, "fill");
+  assert.equal(quoted.sql.includes("[redacted]"), false);
+
+  // QueryLab.openDigest delegates to planDigestOpen and returns on load_redacted before runSql.
+  const openDigestStart = queryLabSrc.indexOf("function openDigest(");
+  const openDigestEnd = queryLabSrc.indexOf("function editParametersByHand(");
+  const openDigestBody = queryLabSrc.slice(openDigestStart, openDigestEnd);
+  assert.match(openDigestBody, /planDigestOpen\(/);
+  assert.match(openDigestBody, /load_redacted/);
+  assert.ok(openDigestBody.indexOf("load_redacted") < openDigestBody.indexOf("runSql("),
+    "load_redacted returns before runSql");
+
+  // SlowQueries Explain top N skips rows whose projected SQL still holds [redacted].
+  const explainTopStart = slowQueriesSrc.indexOf("const picked:");
+  const explainTopEnd = slowQueriesSrc.indexOf("const ctl: BatchControl");
+  assert.ok(explainTopStart > 0 && explainTopEnd > explainTopStart);
+  assert.match(slowQueriesSrc.slice(explainTopStart, explainTopEnd), /isRedactedSql/);
 });
 
 console.log(`redacted-sample-unit: ${passed} tests passed`);

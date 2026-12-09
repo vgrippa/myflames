@@ -193,7 +193,10 @@ export function reconcileKillNote(note: KillNote, report: SessionsReport): KillN
   const outcome = sessionOutcome(report, note.outcome.map(o => o.id));
   const row = report.sessions.find(s => s.id === note.connectionId);
   const after = reconcileTransaction(note, row ? {
-    present: true, connectionEvidence: "present", command: row.command, state: row.state, statement: row.info,
+    present: true, connectionEvidence: "present", command: row.command, state: row.state,
+    statement: row.info_omitted ? undefined : row.info,
+    statement_token: row.info_omitted ? undefined : row.statement_token,
+    info_omitted: row.info_omitted,
     trx_checked: report.trx_checked === true,
     transactionEvidence: report.trx_checked !== true ? "unknown" : !row.trx ? "none"
       : row.trx.state === "ROLLING BACK" || row.command === "Killed" ? "rolling_back" : "open",

@@ -789,7 +789,7 @@ def _bulk_kill_response(payload, workspace):
     from .live import connection_options
     from .connector import MySQLConnection
     from .locks import (KILL_TAG, kill_session, _confirmed, _kill_context,
-                        _kill_batch_after, _after_view, _kill_message)
+                        _kill_batch_after, _after_view, _redact_after, _kill_message)
     details = _bulk_kill_review_details(payload)
     targets, mode = details["targets"], details["mode"]
     connection = payload.get("connection")
@@ -863,9 +863,10 @@ def _bulk_kill_response(payload, workspace):
                 if accepted:
                     snapshot = _kill_batch_after(conn, context, [row["connection_id"] for row, _, _ in accepted])
                     for row, res, audit in accepted:
-                        row["after"] = _after_view(snapshot.get(row["connection_id"])) if snapshot is not None else None
+                        raw_after = _after_view(snapshot.get(row["connection_id"]), redact=False) if snapshot is not None else None
+                        row["after"] = _redact_after(raw_after)
                         row["message"] = _kill_message(mode, row["connection_id"], res.get("target"),
-                                                       row["after"])
+                                                       raw_after)
             finally:
                 # An interrupted after-read cannot turn an accepted KILL into a failed send.
                 for row, _res, audit in accepted:

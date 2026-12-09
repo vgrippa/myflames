@@ -455,4 +455,81 @@ const sessionEndedRedacted = sessions.reconcileKillNote(redactedNote, {
 assert.equal(locks.killStateLine(sessionEndedRedacted)?.text, "Query ended; transaction and locks still open.");
 assert.equal(locks.killEvidence(sessionEndedRedacted).find(r => r.label === "Statement").after, "none");
 
+// 7. Token-based comparison (N4, P2, N2a): compare statement_token, treat missing tokens
+// or info_omitted rows as unknown (no "Query ended" line).
+const tokA = "a".repeat(32);
+const tokB = "b".repeat(32);
+const longFull = "UPDATE orders SET note = CONCAT(note, 'x') WHERE id IN (" + Array.from({ length: 400 }, (_, i) => i + 1).join(", ") + ")";
+const longCut = longFull.slice(0, 1024);
+assert.notEqual(longFull, longCut, "P2 fixture texts differ in length (1,024 vs >1,024)");
+const p2Note = {
+  ...note,
+  target: { connection_id: 41, info: longCut, statement_token: tokA, trx_checked: true, trx: before },
+  after: {
+    present: true, command: "Query", trx_checked: true, trx_started: before.started,
+    trx_state: "RUNNING", same_trx: true, statement: longCut, statement_token: tokA,
+  },
+  outcome: [],
+};
+assert.equal(locks.killStateLine(p2Note), null, "P2: matching statement_token on initial kill-1.0 gives null");
+const p2SessionsReRead = sessions.reconcileKillNote(p2Note, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: longFull, statement_token: tokA,
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(p2SessionsReRead.after.same_trx, true);
+assert.equal(locks.killStateLine(p2SessionsReRead), null, "P2: 1,024-byte kill-1.0 vs full Sessions statement with same statement_token gives killStateLine null");
+
+const p2LocksReRead = locks.reconcileKillNote(p2Note, {
+  ...fresh,
+  transactions: [{ ...fresh.transactions[0], current_statement: longFull, statement_token: tokA }],
+  blocking_tree: [{ ...fresh.blocking_tree[0], query: longFull, statement_token: tokA }],
+});
+assert.equal(p2LocksReRead.after.same_trx, true);
+assert.equal(locks.killStateLine(p2LocksReRead), null, "P2: 1,024-byte kill-1.0 vs full Locks statement with same statement_token gives killStateLine null");
+
+// Different raw statement with identical redacted copy (different statement_token) proves Query ended.
+const diffSecretNote = {
+  ...note,
+  target: { connection_id: 41, info: redactedStmt, statement_token: tokA, trx_checked: true, trx: before },
+  after: {
+    present: true, command: "Query", trx_checked: true, trx_started: before.started,
+    trx_state: "RUNNING", same_trx: true, statement: redactedStmt, statement_token: tokB,
+  },
+  outcome: [],
+};
+assert.equal(locks.killStateLine(diffSecretNote)?.text, "Query ended; transaction and locks still open.");
+const diffSecretSessions = sessions.reconcileKillNote(diffSecretNote, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: redactedStmt, statement_token: tokB,
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(locks.killStateLine(diffSecretSessions)?.text, "Query ended; transaction and locks still open.");
+
+// N2a: placeholder row (info_omitted: true, or missing statement_token) is treated as unknown.
+const omittedSessions = sessions.reconcileKillNote(p2Note, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: "[redacted] (statement omitted)",
+    info_omitted: true, statement_token: tokB, trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(omittedSessions.after.same_trx, true);
+assert.equal(locks.killStateLine(omittedSessions), null, "N2a: Sessions row with info_omitted gives killStateLine null");
+assert.equal(locks.killEvidence(omittedSessions).find(r => r.label === "Statement").after, "unknown");
+
+const omittedLocks = locks.reconcileKillNote(p2Note, {
+  ...fresh,
+  transactions: [{ ...fresh.transactions[0], current_statement: "[redacted] (statement omitted)", info_omitted: true, statement_token: tokB }],
+  blocking_tree: [{ ...fresh.blocking_tree[0], query: "[redacted] (statement omitted)", info_omitted: true, statement_token: tokB }],
+});
+assert.equal(locks.killStateLine(omittedLocks), null, "N2a: Locks row with info_omitted gives killStateLine null");
+assert.equal(locks.killEvidence(omittedLocks).find(r => r.label === "Statement").after, "unknown");
+
+// Missing statement_token with different displayed text is treated as unknown (never compares text).
+const missingTokenSessions = sessions.reconcileKillNote(p2Note, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: "[redacted] (statement omitted)",
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(locks.killStateLine(missingTokenSessions), null, "missing statement_token gives killStateLine null even when text differs");
+
 console.log("Kill reconciliation unit tests passed.");

@@ -299,6 +299,126 @@ class TestSensitiveKillResult(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(response))
         self.assertNotIn(secret, json.dumps(self.store.audit_records()))
 
+    def test_bulk_kill_query_different_secret_after_uses_raw_comparison(self):
+        secret1 = "jwtBulkBefore111"
+        secret2 = "jwtBulkAfter222"
+        stmt1 = "UPDATE accounts SET password = '%s' WHERE id = 1" % secret1
+        stmt2 = "UPDATE accounts SET password = '%s' WHERE id = 1" % secret2
+        self.assertEqual(dbops.redact(stmt1), dbops.redact(stmt2))
+        workspace = SimpleNamespace(store=self.store, review_tokens=ReviewTokens())
+        conn_cfg = {"host": "127.0.0.1", "port": 3306, "user": "dba", "password": "conn-password"}
+        identity = ui._review_identity(conn_cfg, workspace)
+        body = {
+            "connection": conn_cfg,
+            "mode": "query",
+            "confirmed": True,
+            "targets": [{
+                "connection_id": 1,
+                "expect": {
+                    "user": "app", "host": "10.0.0.5:40001", "ps_thread_id": 101,
+                    "connection_identity": identity, "server_identity": {"server_uuid": UUID},
+                },
+            }],
+        }
+        body["review_token"] = ui._bulk_kill_prepare(body, workspace)["review_token"]
+        fake_conn = _BulkKillFakeConn(stmt1, after_statement=stmt2)
+        with mock.patch("myflames.connector.MySQLConnection", return_value=fake_conn):
+            response = ui._bulk_kill_response(body, workspace)
+        self.assertEqual(response["killed"], 1)
+        row = response["results"][0]
+        self.assertEqual(row["status"], "killed")
+        self.assertIn("Stopped the running statement on connection 1", row["message"])
+        self.assertNotIn("still stopping", row["message"])
+        self.assertEqual(row["after"]["statement"], "UPDATE accounts SET password = '[redacted]' WHERE id = 1")
+        self.assertEqual(row["after"]["statement_token"], locks.statement_token(stmt2))
+        self.assertNotEqual(locks.statement_token(stmt1), locks.statement_token(stmt2))
+        blob = json.dumps(response) + json.dumps(self.store.audit_records())
+        self.assertNotIn(secret1, blob)
+        self.assertNotIn(secret2, blob)
+
+    def test_statement_token_format_cut_parity_and_report_rows(self):
+        from myflames import sessions as sessions_mod
+        from test_sensitive_workload_text import _sessions_conn
+
+        self.assertIsNone(locks.statement_token(None))
+        self.assertIsNone(locks.statement_token(""))
+        # A lone surrogate (text decoded from JSON) never breaks a report.
+        self.assertRegex(locks.statement_token("SELECT '\ud800'"), r"^[0-9a-f]{32}$")
+        full = "UPDATE orders SET note = CONCAT(note, 'x') WHERE id IN (" + ", ".join(str(i) for i in range(1, 400)) + ")"
+        cut = full.encode("utf-8")[:1024].decode("utf-8")
+        self.assertGreater(len(full), 1500)
+        tok_full = locks.statement_token(full)
+        tok_cut = locks.statement_token(cut)
+        self.assertRegex(tok_full, r"^[0-9a-f]{32}$")
+        self.assertEqual(tok_full, tok_cut)
+        # Multi-byte UTF-8 boundary past 1,000 bytes still matches across a 1,024-byte cut.
+        utf8_full = "SELECT '" + ("a" * 985) + "éééé" + ("z" * 200) + "'"
+        utf8_cut = utf8_full.encode("utf-8")[:1024].decode("utf-8", errors="ignore")
+        self.assertEqual(locks.statement_token(utf8_full), locks.statement_token(utf8_cut))
+
+        # kill-1.0 target and after carry statement_token built from raw text before cut/redaction.
+        row_before = [77, 301, "app", "10.0.0.5:40301", "shop", "Query", 20, "updating", cut, 99]
+        conn = _KillFakeConn(target_row=row_before, after_row=row_before)
+        res = locks.kill_session(
+            conn, 301, mode="query", settle_s=0, confirmed=True,
+            expect=_make_expect(self.connection),
+        )
+        self.assertEqual(res["target"]["statement_token"], tok_full)
+        self.assertEqual(res["after"]["statement_token"], tok_full)
+        self.assertIn("still stopping", res["message"])
+
+        # sessions-1.0 rows carry statement_token built from raw text before redaction.
+        secret_stmt = "SET GLOBAL vsql_rest.jwt_secret = 'sessTokenSecret99'"
+        pl_rows = [
+            [41, "app", "10.0.0.5:40301", "shop", "Query", 20, "updating", full, len(full)],
+            [42, "app", "10.0.0.5:40302", "shop", "Query", 10, "executing", secret_stmt, len(secret_stmt)],
+            [43, "app", "10.0.0.5:40303", "shop", "Sleep", 5, "", None, None],
+        ]
+        sconn = _sessions_conn(pl_rows, pl_rows=[r[:8] for r in pl_rows])
+        rep = sessions_mod.sessions_report(sconn, source_mode="show_processlist", active_only=False)
+        by_id = {s["id"]: s for s in rep["sessions"]}
+        self.assertEqual(by_id[41]["statement_token"], tok_full)
+        self.assertEqual(by_id[42]["statement_token"], locks.statement_token(secret_stmt))
+        self.assertNotIn("sessTokenSecret99", json.dumps(rep))
+        self.assertIsNone(by_id[43]["statement_token"])
+
+        # locks-1.1 rows (blocking_tree, transactions, ddl_waits.blockers) carry raw-built statement_token.
+        raw_blocker = "UPDATE accounts SET password = 'lockTokSecret1' WHERE id = 1"
+        raw_waiter = "ALTER TABLE accounts ADD COLUMN c INT"
+        thread_rows = [
+            [101, 801, "app", "10.0.0.5:40801", "shop", "Query", 20, "updating", raw_blocker],
+            [102, 802, "app", "10.0.0.5:40802", "shop", "Query", 15, "Waiting for table metadata lock", raw_waiter],
+        ]
+        lock_conn = _LocksFakeConn("8.4.11", [
+            ("SELECT @@version, @@performance_schema", _batch([["8.4.11", 1]])),
+            ("information_schema.INNODB_TRX", _batch([
+                ["501", "RUNNING", "2026-12-08 10:00:00", 20, None, None, None, 801, raw_blocker, None, 1, 1, 1, 2, 1, "REPEATABLE READ", 0],
+            ])),
+            ("performance_schema.data_lock_waits", ""),
+            ("performance_schema.data_locks", ""),
+            ("setup_instruments", _batch([
+                ["instrument", "YES"],
+                ["global_instrumentation", "YES"],
+                ["thread_instrumentation", "YES"],
+                ["events_statements_current", "YES"],
+            ])),
+            ("performance_schema.metadata_locks", _batch([
+                ["TABLE", "shop", "accounts", "SHARED_WRITE", "TRANSACTION", "GRANTED", "sql_parse.cc:1", 101, 801],
+                ["TABLE", "shop", "accounts", "EXCLUSIVE", "TRANSACTION", "PENDING", "sql_parse.cc:2", 102, 802],
+            ])),
+            ("performance_schema.events_statements_current", ""),
+            ("performance_schema.threads", lambda sql: _batch([thread_rows[1]]) if "metadata lock" in sql else _batch(thread_rows)),
+            ("events_transactions_current", ""),
+            ("SELECT USER(), CURRENT_USER()", _batch([["dba@localhost", "dba@%"]])),
+            ("SHOW GRANTS", _batch([["GRANT PROCESS, CONNECTION_ADMIN ON *.* TO `dba`@`%`"]])),
+            ("SHOW ENGINE INNODB STATUS", ""),
+        ])
+        lrep = locks.lock_report(lock_conn)
+        self.assertNotIn("lockTokSecret1", json.dumps(lrep))
+        self.assertEqual(lrep["transactions"][0]["statement_token"], locks.statement_token(raw_blocker))
+        self.assertEqual(lrep["blocking_tree"][0]["statement_token"], locks.statement_token(raw_blocker))
+        self.assertEqual(lrep["ddl_waits"][0]["blockers"][0]["statement_token"], locks.statement_token(raw_blocker))
+
     def test_single_kill_redacts_bare_identifier_secret(self):
         secret = "jwtBareKill555"
         stmt = "SET GLOBAL vsql_rest.jwt_secret = %s" % secret

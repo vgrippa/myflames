@@ -76,7 +76,8 @@ from .discover import _processlist_source
 from .health import CONNECTIONS_USED_PCT, _grade
 from .perf_common import _count_text, _duration_text, _number, _round
 from .locks import (transaction_scope, is_mdl_wait_state, is_group_replication_command,
-                    GROUP_REPLICATION_KILL_REASON, _identity_projection, _identity_row)
+                    GROUP_REPLICATION_KILL_REASON, _identity_projection, _identity_row,
+                    statement_token)
 from .perf_common import Reader, Server, base_report, denied, reason, show_variables
 
 
@@ -503,6 +504,7 @@ def _session(row, engine, source, trx):
         "client_port": client_port, "db": row[3], "command": command,
         "time_s": _round(float(seconds), 3) if seconds is not None else None, "state": state,
         "info": raw_info, "info_short": None, "info_truncated": truncated,
+        "statement_token": statement_token(raw_info),
         "thread_kind": kind, "trx": None, "lock_wait": None, "last_statement": None, "progress": None,
         "memory_used": None, "rows_examined": None, "ddl": None,
         "kill_blocked_reason": GROUP_REPLICATION_KILL_REASON if is_group_replication_command(command) else None,

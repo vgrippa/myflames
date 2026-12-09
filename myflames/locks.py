@@ -123,7 +123,10 @@ Verified against server source (mysql-server 9.7 trunk "M/", mariadb-server
   privilege check (Ma/plugin/metadata_lock_info/metadata_lock_info.cc).
 """
 import datetime
+import hashlib
+import hmac
 import re
+import secrets
 import time
 
 from . import dbops
@@ -1134,7 +1137,7 @@ def _session_from_row(row):
         seconds = None
     return {"connection_id": _int(row[1]) or None, "ps_thread_id": _int(row[0]), "user": row[2],
             "host": row[3], "db": row[4], "command": row[5], "time_s": seconds,
-            "state": row[7], "info": row[8],
+            "state": row[7], "info": row[8], "statement_token": statement_token(row[8]),
             "info_truncated": bool(row[0] is not None and row[8] and
                                    len(row[8].encode("utf-8")) >= PS_INFO_BYTES)}
 
@@ -1503,6 +1506,7 @@ def _view(r, cid, last, trx_by_conn, holds_trx_lock=False, redacted=None):
         "connection_id": cid, "user": session.get("user"), "host": session.get("host"),
         "db": session.get("db"), "command": command, "state": session.get("state"),
         "time_s": session.get("time_s"), "statement": _redact_sql(info, redacted),
+        "statement_token": statement_token(info),
         "last_statement": _redact_sql(last.get(cid), redacted) if not info else None,
         "ps_thread_id": session.get("ps_thread_id"),
         "trx_id": trx.get("trx_id"), "trx_state": trx.get("state"), "trx_started": trx.get("started"),
@@ -1593,6 +1597,7 @@ def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits, redacted=None):
             threads[lock["ps_thread_id"]] = {
                 "connection_id": None, "ps_thread_id": lock["ps_thread_id"], "user": None, "host": None,
                 "db": None, "command": None, "state": None, "time_s": None, "statement": None,
+                "statement_token": None,
                 "last_statement": None, "trx_id": None, "trx_state": None, "trx_started": None,
                 "trx_age_s": None, "rows_locked": None, "rows_modified": None,
                 "idle_in_transaction": False, "running": False, "kill_allowed": None, "xa_prepared": None,
@@ -2064,6 +2069,7 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements, redacted=None):
                 "user": session.get("user"), "host": session.get("host"), "db": session.get("db"),
                 "command": command, "state": session.get("state"), "time_s": session.get("time_s"),
                 "query": _redact_sql(query, redacted),
+                "statement_token": statement_token(query),
                 "last_statement": _redact_sql(last_statements.get(cid), redacted) if not query else None,
                 "idle_in_transaction": False,
                 "trx_scope": scope, "trx_scope_source": scope_source,
@@ -2236,6 +2242,7 @@ def _assemble(r, deadlock, waits_only):
             "user": session.get("user"), "host": session.get("host"), "db": session.get("db"),
             "command": command, "time_s": session.get("time_s"), "session_state": session.get("state"),
             "current_statement": _redact_sql(raw_stmt, redacted),
+            "statement_token": statement_token(raw_stmt),
             "last_statement": _redact_sql(last.get(t["connection_id"]), redacted) if not raw_stmt else None,
             "idle_in_transaction": command == "Sleep" and not raw_stmt,
             "blocking": sorted(e["to"] for e in (nodes.get(key) or {}).get("_edges", [])),
@@ -2957,10 +2964,42 @@ def _kill_error(engine, exc, cid, ver=None):
     raise ValueError("Could not end connection %d: %s" % (cid, _reason(exc)))
 
 
+# Prefix length hashed by statement_token(): under P_S's 1,024-byte cap so
+# P_S threads and SHOW FULL PROCESSLIST hash identical bytes even past multi-byte boundaries.
+STATEMENT_TOKEN_BYTES = 1000
+_STATEMENT_TOKEN_KEY = secrets.token_bytes(32)
+
+
+def statement_token(text):
+    """Keyed token (HMAC-SHA256, first 16 bytes in hex) of the first 1,000 raw UTF-8 bytes.
+
+    Built from the raw server text before any redaction or cut, so two reads
+    of one statement match even when one source cut it at 1,024 bytes and
+    the other did not. The key lives only in this process: a token proves
+    equality within one backend run and cannot be tested offline.
+    """
+    if not isinstance(text, str) or not text:
+        return None
+    # surrogatepass: text decoded from JSON may hold a lone surrogate.
+    raw = text.encode("utf-8", "surrogatepass")[:STATEMENT_TOKEN_BYTES]
+    return hmac.new(_STATEMENT_TOKEN_KEY, raw, hashlib.sha256).digest()[:16].hex()
+
+
+def _same_statement(target, after):
+    """Compare statement tokens built from raw text, never redacted copies."""
+    if not target or not after:
+        return False
+    before_tok = target["statement_token"] if "statement_token" in target else statement_token(target.get("info"))
+    after_tok = after["statement_token"] if "statement_token" in after else statement_token(after.get("statement"))
+    return bool(before_tok and after_tok) and hmac.compare_digest(before_tok, after_tok)
+
+
 def _redact_target(target):
     if target is None:
         return None
-    return dict(target, info=_redact_sql(target.get("info")))
+    raw_info = target.get("info")
+    tok = target["statement_token"] if "statement_token" in target else statement_token(raw_info)
+    return dict(target, info=_redact_sql(raw_info), statement_token=tok)
 
 
 def _redact_after(after):
@@ -2989,9 +3028,11 @@ def _after_view(session, target=None, redact=True):
               "trx_started": trx.get("started"), "rows_locked": trx.get("rows_locked"),
               "same_trx": same, "trx_survived": None}
     if session is not None:
-        statement = _redact_sql(session.get("info")) if redact else session.get("info")
+        raw_info = session.get("info")
+        tok = session["statement_token"] if "statement_token" in session else statement_token(raw_info)
+        statement = _redact_sql(raw_info) if redact else raw_info
         fields.update({"command": session.get("command"), "state": session.get("state"),
-                       "statement": statement, "trx_state": trx.get("state"),
+                       "statement": statement, "statement_token": tok, "trx_state": trx.get("state"),
                        "rows_modified": trx.get("rows_modified")})
     return fields
 
@@ -3041,7 +3082,7 @@ def _kill_message(mode, cid, target, after):
                 "transaction; otherwise it was rolled back and its locks were released." % cid)
     if mode == "query":
         if after.get("present") and _running(_after_session(after)) and \
-                after.get("statement") == (target or {}).get("info"):
+                _same_statement(target, after):
             return ("Sent KILL QUERY %d. The statement is still stopping (it rolls back its own changes "
                     "first). If it ran inside a transaction, that transaction stays open with its locks."
                     % cid)

@@ -158,6 +158,43 @@ export function digestQuery(row: DigestRow): DigestQuery {
   return { ...p, sql: p.sql.trim(), text, fromSample: !!sample, reason };
 }
 
+/**
+ * What opening a statement row does for one action. `load_redacted`: the
+ * SQL holds [redacted] (a hidden value, or a statement the server omitted),
+ * so it loads with REDACTED_SQL_NOTICE and nothing runs, Explain included;
+ * `refused`: capture refuses it, so it loads as recorded; `warning`: Run
+ * analysis asks first; `fill`: it waits for parameter values; `open`,
+ * `explain` and `run` do what the action names.
+ */
+export type DigestOpenMode = "load_redacted" | "refused" | "warning" | "fill" | "open" | "explain" | "run";
+
+export type DigestOpenPlan = {
+  mode: DigestOpenMode;
+  q: DigestQuery;
+  /** The SQL the new tab holds. */
+  sql: string;
+  /** Why capture refuses the statement, for actions other than Explain. */
+  refused: string;
+  redactedSql: boolean;
+};
+
+export function planDigestOpen(
+  row: DigestRow & { capture_problem?: string | null; analysis_warning?: string | null },
+  action: string,
+): DigestOpenPlan {
+  const refused = action === "explain" ? "" : row.capture_problem || "";
+  const q = digestQuery(row);
+  const sql = refused ? q.text.trim() : q.sql;
+  // Only the marker the server wrote decides: SQL that holds it never runs.
+  const redactedSql = isRedactedSql(sql);
+  const mode: DigestOpenMode = redactedSql ? "load_redacted"
+    : refused ? "refused"
+    : row.analysis_warning && action !== "explain" ? "warning"
+    : q.names.length ? "fill"
+    : action === "open" ? "open" : action === "explain" ? "explain" : "run";
+  return { mode, q, sql, refused, redactedSql };
+}
+
 /** The first 12 hex characters of a digest. */
 export function shortDigest(digest: string | null | undefined) {
   return (digest || "").slice(0, 12);
