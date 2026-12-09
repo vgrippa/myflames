@@ -716,6 +716,24 @@ try {
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("SSH Moved DB"));
   const sshMvWarning = await page.$eval("p.conn-inspector-warning.is-stale", (e) => e.textContent.trim());
   assert.equal(sshMvWarning, "The SSH connection's host or port changed. Link it again.");
+  // R4: ServerLinkSheet names the SSH change when stale_reason is set.
+  await page.locator('.conn-inspector-actions [data-action="link-ssh"]').click();
+  await page.waitForSelector(".server-link-sheet select");
+  await page.waitForFunction(() => !/Reading the current link/.test(document.querySelector(".server-link-sheet")?.textContent || ""));
+  const sshStaleSheet = await page.evaluate(() => {
+    const selects = [...document.querySelectorAll(".server-link-sheet select")];
+    const save = [...document.querySelectorAll(".server-link-sheet button")].find((b) => b.textContent.trim() === "Save link");
+    return {
+      ssh: selects[1]?.value,
+      saveDisabled: save ? save.disabled : null,
+      note: document.querySelector(".server-link-replace-note")?.textContent?.trim() || "",
+    };
+  });
+  assert.equal(sshStaleSheet.ssh, "", "SSH-stale link must open with no SSH connection chosen");
+  assert.equal(sshStaleSheet.saveDisabled, true, "Save link must stay disabled until an SSH connection is chosen");
+  assert.equal(sshStaleSheet.note, "The SSH connection's host or port changed. Link it again.");
+  await page.locator(".server-link-sheet button ::-p-text(Cancel)").click();
+  await page.waitForFunction(() => !document.querySelector(".server-link-sheet"));
 
   // H5: Open topology has no ellipsis; Remove link confirmation warns about clearing the Galera node's SSH connection and sudo opt-in.
   await pick3("ShopGalera");

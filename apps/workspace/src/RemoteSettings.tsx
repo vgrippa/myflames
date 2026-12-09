@@ -275,7 +275,8 @@ export function RemoteSettingsBody({
   const activeSuggestion = !access && sshId
     ? suggestions.find((s) => s.ssh_connection_id === sshId) || null
     : null;
-  const linkDirty = !!access && (
+  const linkDirty = !!access && !!sshId && (
+    !access.valid ||
     (access.ssh_connection_id || "") !== sshId ||
     (access.unit || "") !== trimmedUnit
   );

@@ -83,10 +83,10 @@ export function memberCluster(id: TopologyIdentity | null | undefined): ClusterF
   return null;
 }
 
-/** True when another member's saved identity lists this member as a replication source. */
-function isSourceOf(db: ConnDatabase, members: ConnDatabase[]): boolean {
+/** Other members whose saved identity lists this member as a replication source. */
+function replicasNaming(db: ConnDatabase, members: ConnDatabase[]): ConnDatabase[] {
   const uuid = db.identity?.server_uuid;
-  return !!uuid && members.some((m) => m.id !== db.id && (m.identity?.source_uuids ?? []).includes(uuid));
+  return uuid ? members.filter((m) => m.id !== db.id && (m.identity?.source_uuids ?? []).includes(uuid)) : [];
 }
 
 const isReplica = (db: ConnDatabase) => (db.identity?.source_uuids ?? []).length > 0;
@@ -156,6 +156,34 @@ export function topologyCluster(members: ConnDatabase[]): TopologyCluster | null
 
 export type MemberRole = { role: string | null; at: string | null };
 
+function parsedTime(at: string | null | undefined): number | null {
+  if (!at) return null;
+  const ms = new Date(at).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function replicationReadAt(id: TopologyIdentity | null | undefined): string | null {
+  if (!id) return null;
+  if (id.replication_recorded_at) return id.replication_recorded_at;
+  // Identities saved before per-view times carry only recorded_at.
+  if (!id.cluster_recorded_at && !id.server_recorded_at) return id.recorded_at || null;
+  return null;
+}
+
+function newestReplicationAt(members: ConnDatabase[]): string | null {
+  let best: string | null = null;
+  let bestMs = -Infinity;
+  for (const m of members) {
+    const at = replicationReadAt(m.identity);
+    const ms = parsedTime(at);
+    if (at && ms !== null && ms > bestMs) {
+      best = at;
+      bestMs = ms;
+    }
+  }
+  return best;
+}
+
 /** A member's last known role from saved identities (null when none is recorded)
  * and the time of its last recorded read. */
 export function memberRole(db: ConnDatabase, members: ConnDatabase[]): MemberRole {
@@ -169,10 +197,26 @@ export function memberRole(db: ConnDatabase, members: ConnDatabase[]): MemberRol
     const recorded = id?.member_role?.toLowerCase();
     if (recorded === "primary" || recorded === "secondary") return { role: recorded, at: clusterAt };
   }
-  const source = isSourceOf(db, members);
+  const namingMembers = replicasNaming(db, members);
+  const source = namingMembers.length > 0;
   const replica = isReplica(db);
-  const role = source && replica ? "source and replica" : source ? "source" : replica ? "replica" : null;
-  return { role, at: replica ? id?.replication_recorded_at || headline : headline };
+  if (source && replica) {
+    const sourceAt = newestReplicationAt(namingMembers);
+    const replicaAt = replicationReadAt(id);
+    const sMs = parsedTime(sourceAt);
+    const rMs = parsedTime(replicaAt);
+    const at = sourceAt && replicaAt && sMs !== null && rMs !== null
+      ? (sMs <= rMs ? sourceAt : replicaAt)
+      : null;
+    return { role: "source and replica", at };
+  }
+  if (source) {
+    return { role: "source", at: newestReplicationAt(namingMembers) };
+  }
+  if (replica) {
+    return { role: "replica", at: replicationReadAt(id) };
+  }
+  return { role: null, at: headline };
 }
 
 /** "Last read <date time>" in the viewer's locale; null when nothing was recorded or the time is not valid. */
