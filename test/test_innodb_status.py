@@ -302,7 +302,7 @@ class TestReport(unittest.TestCase):
         self.assertNotIn('INNODB MONITOR OUTPUT', json.dumps(report))
         self.assertNotIn('PHYSICAL RECORD', json.dumps(report))
         raw = compute_report(status, MYSQL_VARS, {}, raw=True)
-        self.assertEqual(raw['raw'], {'text': status, 'truncated': False})
+        self.assertEqual(raw['raw'], {'text': status, 'truncated': False, 'omitted': False})
 
     def test_idle_servers_need_no_attention(self):
         for name, variables, status in (('mysql-8.4.11-idle', MYSQL_VARS, {}),

@@ -2681,8 +2681,8 @@ class TestKillSession(LockCase):
         cases = (
             (KillScenario(target=[]), 'gone', 'no longer connected'),
             (KillScenario(target=target(c9=41)), 'refused', 'the session myflames is using'),
-            (KillScenario(target=target(c5='Query', c8='/*myflames:capture*/ SELECT 1')), 'refused',
-             'running a myflames statement'),
+            # A /*myflames: comment no longer refuses; sessions myflames opened
+            # are refused by connection id (test_own_sessions).
             (KillScenario(target=target(c2='system user', c5='Connect')), 'refused', 'is a server thread (system user)'),
             (KillScenario(target=target(c2=None, c5='Daemon')), 'refused', 'is a server thread'),
         )
@@ -2837,7 +2837,8 @@ class TestKillSession(LockCase):
         after_trx = [['1837', 'ROLLING BACK', '2026-10-14 10:00:00', 121, 1, 250000]]
         result, _ = self.kill(KillScenario(after=after, after_trx=after_trx))
         self.assertEqual(result['after'], {'present': True, 'command': 'Killed', 'state': 'rolling back',
-                                           'statement': None, 'trx_state': 'ROLLING BACK', 'rows_modified': 250000,
+                                           'statement': None, 'statement_token': None,
+                                           'trx_state': 'ROLLING BACK', 'rows_modified': 250000,
                                            'trx_checked': True, 'trx_started': '2026-10-14 10:00:00',
                                            'rows_locked': 1, 'same_trx': True, 'trx_survived': None})
         self.assertIn('is ending: it is rolling back its transaction (about 250,000 changes left to undo)', result['message'])

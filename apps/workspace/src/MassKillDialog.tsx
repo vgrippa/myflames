@@ -55,6 +55,33 @@ function waitingNote(count: number, label: string): KillNote {
   };
 }
 
+/** Text the server returned whole, or null when it is a projection: a value
+ * shown as [redacted] or the whole statement omitted by the redaction budget.
+ * A selection that leads to a KILL never matches on projected text. */
+export function readableText(text: string | null | undefined, redacted?: boolean, omitted?: boolean): string | null {
+  if (!text) return null;
+  if (redacted || omitted || text.includes("[redacted]")) return null;
+  return text;
+}
+
+/** The text the query pattern (pt-kill --match-info) tests: the running
+ * statement, else the idle session's last statement; "" when the server has
+ * none; null when that text is a projection, so the pattern cannot test it. */
+export function patternText(s: Session): string | null {
+  if (s.info) return readableText(s.info, s.info_redacted, s.info_omitted);
+  if (s.info_short) return readableText(s.info_short, s.info_redacted, s.info_omitted);
+  if (s.last_statement) return readableText(s.last_statement, s.last_statement_redacted, s.last_statement_omitted);
+  return "";
+}
+
+/** "unread" for a row whose text is a projection: it never matches, and the
+ * dialog counts it as not tested. */
+export function patternVerdict(regex: RegExp, s: Session): "match" | "no-match" | "unread" {
+  const text = patternText(s);
+  if (text === null) return "unread";
+  return regex.test(text) ? "match" : "no-match";
+}
+
 export function MassKillDialog({
   sessions,
   connection,
@@ -261,10 +288,13 @@ export function MassKillDialog({
     catch { return { regex: null, invalid: true }; }
   }, [matchInfo]);
 
-  // Compute matched sessions based on active pt-kill filters
-  const matchedSessions = useMemo(() => {
-    if (queryPattern.invalid) return [];
-    return clientSessions.filter((s) => {
+  // Compute matched sessions based on active pt-kill filters; with a query
+  // pattern, count the rows that pass every other filter but whose text is a
+  // projection (never tested, never selected).
+  const { matchedSessions, unreadCount } = useMemo(() => {
+    if (queryPattern.invalid) return { matchedSessions: [] as Session[], unreadCount: 0 };
+    let unread = 0;
+    const matched = clientSessions.filter((s) => {
       // User match
       if (selectedUser !== "all" && s.user !== selectedUser) return false;
 
@@ -307,11 +337,17 @@ export function MassKillDialog({
         if (!isWaiting) return false;
       }
 
-      // Query pattern match (pt-kill --match-info)
-      if (queryPattern.regex && !queryPattern.regex.test(s.info || s.info_short || s.last_statement || "")) return false;
+      // Query pattern match (pt-kill --match-info), on text the server
+      // returned whole only.
+      if (queryPattern.regex) {
+        const verdict = patternVerdict(queryPattern.regex, s);
+        if (verdict === "unread") unread += 1;
+        if (verdict !== "match") return false;
+      }
 
       return true;
     });
+    return { matchedSessions: matched, unreadCount: unread };
   }, [
     clientSessions,
     selectedUser,
@@ -790,6 +826,13 @@ export function MassKillDialog({
               }}
             />
             {queryPattern.invalid && <span id="mk-query-error" role="alert">Not a valid pattern</span>}
+            {!queryPattern.invalid && queryPattern.regex && unreadCount > 0 && (
+              <p className="hint mass-kill-unread" role="status">
+                {unreadCount === 1
+                  ? "1 session was not tested: its statement text is hidden (a value redacted or the text omitted), so the pattern cannot match it."
+                  : `${unreadCount} sessions were not tested: their statement text is hidden (a value redacted or the text omitted), so the pattern cannot match them.`}
+              </p>
+            )}
           </div>
 
           <div className="mass-kill-field">

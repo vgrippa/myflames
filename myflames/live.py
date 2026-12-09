@@ -505,6 +505,16 @@ class LiveJob:
         self._cancel_lock = threading.Lock()
         self._cancel_thread = None
         self.created = time.monotonic()
+        # Processlist, Watch and Kill recognize the capture's session by the
+        # CONNECTION_ID() its script reads first (own_sessions), never by its tag.
+        from . import own_sessions
+        self._own_endpoint = own_sessions.endpoint(self.options)
+        own_sessions.track(self)
+
+    def own_connection(self):
+        """``(endpoint key, connection id)`` while the capture's client runs, else None."""
+        cid = self.connection_id
+        return (self._own_endpoint, cid) if cid else None
 
     def snapshot(self):
         return {'id': self.id, 'state': self.state, 'error': self.error,
@@ -710,8 +720,9 @@ class LiveJob:
                     if self.cancelled.is_set(): raise ConnectorError('Capture cancelled.')
                     marker = '__myflames_' + uuid.uuid4().hex
                     tag = 'myflames:' + uuid.uuid4().hex
-                    # Every helper statement carries the capture tag so Top statements
-                    # can drop them from MySQL's digest samples (discover._excluded).
+                    # Every helper statement carries the capture tag so a reader of the
+                    # server's lists can tell them apart. Top statements leaves them out by
+                    # digest shape (discover._excluded), never by this comment.
                     own = '/*myflames:capture*/ '
                     section = lambda key: "%sSELECT '%s:%s';\n" % (own, marker, key)
                     stmt = ('ANALYZE FORMAT=JSON ' if maria else 'EXPLAIN ANALYZE FORMAT=JSON ') if self.mode == 'analyze' else 'EXPLAIN FORMAT=JSON '

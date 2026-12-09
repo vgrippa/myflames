@@ -592,11 +592,12 @@ class TestAggregation(unittest.TestCase):
         self.assertEqual((full['tmp_tables'], full['tmp_disk_tables'], full['sort_merge_passes']), (2, 1, 0))
         self.assertEqual((mixed['rows_sent'], mixed['rows_examined']), (2, 20))
 
-    def test_own_statements_are_left_out_and_counted(self):
+    def test_a_myflames_comment_never_leaves_a_statement_out(self):
+        # Any client can write the comment, so it is ordinary text (test_own_sessions).
         text = self.log([('a', 's', '0.1', 'SELECT 1'), ('a', 's', '0.1', '/*myflames:discover*/ SELECT 2')])
         report = parse(text)
-        self.assertEqual(report['totals']['executions'], 1)
-        self.assertEqual(report['parse']['excluded_own'], 1)
+        self.assertEqual(report['totals']['executions'], 2)
+        self.assertEqual(report['parse']['excluded_own'], 0)
 
     def test_too_many_fingerprints_are_summed_apart(self):
         text = self.log([('a', 's', '0.1', 'SELECT %d FROM t%d' % (n, n)) for n in range(5)])
@@ -707,7 +708,7 @@ class TestTableSource(unittest.TestCase):
         self.assertIn('CHAR_LENGTH(sql_text)', read, 'the cut check counts what LEFT counts on both engines')
         self.assertIn("start_time >= '2026-10-31 10:00:00.000000'", read)
         self.assertIn("start_time <= '2026-10-31 10:59:59.999999'", read)
-        self.assertIn("LOCATE('/*myflames:', sql_text) = 0", read)
+        self.assertNotIn('myflames', read[len(slow_queries.TAG):])
         self.assertIn('ORDER BY start_time DESC LIMIT %d' % (slow_queries.MAX_ROWS + 1), read)
         for sql in conn.sent:
             self.assertRegex(sql[len(slow_queries.TAG):], r'^SELECT ')

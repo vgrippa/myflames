@@ -964,6 +964,12 @@
       "safety": "Readyset writes send the review token apart from the plan (lines 416-417).",
       "reason": "Readyset place on mocked endpoints answering backend-computed reports and plans (readyset-fixtures.py); no Readyset contacted."
     },
+    "redacted-sample-unit.mjs": {
+      "kind": "suite",
+      "script": "test:redacted-sample-unit",
+      "timeout": 180,
+      "reason": "Redacted statement placeholders and digest open plans executed from the AST; header: no browser, network or database."
+    },
     "release-notes-unit.mjs": {
       "kind": "suite",
       "script": "test:update-check",

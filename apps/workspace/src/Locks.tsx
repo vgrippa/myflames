@@ -315,6 +315,7 @@ function killSessionState(report: LocksReport, id: number): KillObservation {
   const node = nodes.find(n => n.connection_id === id);
   const blocker = (report.ddl_waits || []).flatMap(d => d.blockers).find(b => b.connection_id === id);
   const t = report.transactions.find(x => x.connection_id === id);
+  const omitted = node ? node.info_omitted : blocker ? blocker.info_omitted : t ? t.info_omitted : undefined;
   const complete = completeLockTransactions(report);
   return {
     present: !!(t || node || blocker), connectionEvidence: "unknown",
@@ -323,7 +324,9 @@ function killSessionState(report: LocksReport, id: number): KillObservation {
     trx_checked: report.trx_checked === true,
     trx_state: t?.state ?? null, trx_started: t?.started ?? null,
     rows_modified: t?.rows_modified ?? null, rows_locked: t?.rows_locked ?? null,
-    statement: node ? node.query : blocker ? blocker.statement : t ? t.current_statement : undefined,
+    statement: omitted ? undefined : (node ? node.query : blocker ? blocker.statement : t ? t.current_statement : undefined),
+    statement_token: omitted ? undefined : (node ? node.statement_token : blocker ? blocker.statement_token : t ? t.statement_token : undefined),
+    info_omitted: omitted,
   };
 }
 
@@ -986,8 +989,10 @@ export function killStateLine(note: KillNote): { tone: "warn" | "ok"; text: stri
       ? { tone: "warn", text: `Rolling back: about ${number(left)} changes left to undo.` }
       : { tone: "warn", text: "Rolling back." };
   }
-  if (note.mode === "query" && after?.same_trx === true &&
-      (after.statement === null || after.statement === "" || (after.statement !== undefined && after.statement !== note.target?.info)))
+  if (note.mode === "query" && after?.same_trx === true && !after.info_omitted &&
+      (after.statement === null || after.statement === "" ||
+        (!!note.target?.statement_token && !!after.statement_token &&
+          after.statement_token !== note.target.statement_token)))
     return { tone: "warn", text: "Query ended; transaction and locks still open." };
   if (!killHeld(note) && note.outcome.length > 0) {
     const ids = note.outcome.map((o) => o.id);

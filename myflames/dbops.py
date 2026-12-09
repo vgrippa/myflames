@@ -63,7 +63,7 @@ import time
 import uuid
 
 from .live import DASH_CONTROL
-from .server_info import parse_version_tuple
+from .server_info import VILLAGESQL_SENSITIVE_VARIABLES, parse_version_tuple
 from .workspace_store import CONNECTION_TYPES
 
 KINDS = ("read", "write", "risky")
@@ -3866,12 +3866,24 @@ _SECRET_VARIABLES = frozenset((
     'telemetry.otel_exporter_otlp_logs_secret_headers',
     'telemetry.otel_exporter_otlp_metrics_secret_headers',
     'telemetry.otel_exporter_otlp_traces_secret_headers',
-    'vsql_rest.jwt_secret'))
+    'vsql_rest.jwt_secret')) | VILLAGESQL_SENSITIVE_VARIABLES
 
 
 def sensitive(name):
     """Whether a system variable's value is always treated as a secret."""
     return name.lower() in _SECRET_VARIABLES
+
+
+def is_sensitive_observer_error(exc):
+    """True when the server refused a read because SENSITIVE_VARIABLES_OBSERVER is missing.
+
+    Upstream MySQL (`sql/item_func.cc:8382-8425`, `sql/set_var.cc:776,787,807,833,1367-1380`)
+    raises ER_SPECIFIC_ACCESS_DENIED_ERROR (1227, SQLSTATE 42000) naming
+    SENSITIVE_VARIABLES_OBSERVER, whereas unknown names raise 1193.
+    """
+    upper = str(exc or '').upper()
+    return 'SENSITIVE_VARIABLES_OBSERVER' in upper and (
+        '1227' in upper or '42000' in upper or 'ACCESS DENIED' in upper or 'PRIVILEGE' in upper)
 
 
 _STRING = r"""(?:'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*(?:'|\\?\Z)|"[^"\\]*(?:(?:""|\\[\s\S])[^"\\]*)*(?:"|\\?\Z))"""
@@ -5829,6 +5841,20 @@ def _redact_secret_variable_literals(text, pattern, folded=None):
     return _redact_spans_pass(text, _secret_literal_readings(text, pattern, _REPLACE_STAGE, folded=folded))[0]
 
 
+_GUARD_FOLD_CHARS = ('\u0130', '\u0131', '\u017f', '\u212a')
+_GUARD_FOLD = str.maketrans({'\u0130': 'i', '\u0131': 'i', '\u017f': 's', '\u212a': 'k'})
+
+
+def _fold_for_guard(text):
+    """Lowercase *text* while folding the four non-ASCII letters Python re.I
+    equates with ASCII before .lower(), keeping 1:1 character offsets."""
+    if text.isascii():
+        return text.lower()
+    if any(ch in text for ch in _GUARD_FOLD_CHARS):
+        return text.translate(_GUARD_FOLD).lower()
+    return text.lower()
+
+
 def _redact_variable_errors(text, folded=None):
     """Hide rejected secrets without consuming another variable's diagnostic.
 
@@ -5851,7 +5877,7 @@ def _redact_variable_errors(text, folded=None):
         if parts:
             text = ''.join(parts) + text[kept:]
             if folded is not None:
-                folded = text.lower() if text.isascii() else None
+                folded = _fold_for_guard(text)
     # The English fallback also handles diagnostics without an error code.
     # Numbered messages cannot depend on lc_messages or the word "Variable".
     # Values are printed verbatim, not SQL-escaped: hide from the first value
@@ -6078,7 +6104,7 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
                             custom_boundaries=None, pass1_redacted=None, folded=_UNSET):
     """Run credential scans on *text* and apply their merged union once."""
     if folded is _UNSET:
-        folded = text.lower() if text.isascii() else None
+        folded = _fold_for_guard(text)
     has_eq = '=' in text
     has_backslash = '\\' in text
     set_inventory = has_eq and (
@@ -6116,12 +6142,13 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
     elif custom_boundaries is not None:
         boundaries = custom_boundaries
 
-    def pattern_scans(sql, top_level=None):
+    def pattern_scans(sql, top_level=None, sql_folded=_UNSET):
         """Keyword-driven credential scans over *sql* (the text or its
         comment-blanked view; the view has the same length, so spans share
         coordinates with the text)."""
         first_scan = len(scans)
-        sql_folded = sql.lower() if sql.isascii() else None
+        if sql_folded is _UNSET:
+            sql_folded = _fold_for_guard(sql)
         sql_has_eq = '=' in sql
         if sql_folded is None or _may_have_secret_argument(sql_folded):
             scans.append((start, end, quote, (_SECRET_ARGUMENT_STAGE << 1) | 1)
@@ -6169,7 +6196,7 @@ def _redact_credential_pass(text, allow_custom_boundaries=True, semicolon_only=F
                 scans[index] = _without_commented_values(scans[index], sql, comment_starts, quote_positions)
 
     pattern_scan_count = len(scans)
-    pattern_scans(text)
+    pattern_scans(text, sql_folded=folded)
     if len(scans) > pattern_scan_count and ('/*' in text or '--' in text or '#' in text):
         # Credentials separated from their keyword by SQL comments: the
         # patterns above use white space only, so run them once more on the
@@ -6223,20 +6250,21 @@ def redact(text, password=None, quoted=True):
                 text = text.replace(variant, REDACTED)
     # These are candidate checks, not SQL parsing. The substitutions insert
     # only [redacted] and quotes, so they cannot create a missing keyword.
-    # Preserve Python re.I's non-ASCII equivalences by disabling all guards
-    # on non-ASCII input, just as the inventory guard does.
-    folded = text.lower() if text.isascii() else None
+    # Preserve Python re.I's non-ASCII equivalences by folding the four
+    # codepoints it equates with ASCII (U+0130, U+0131, U+017F, U+212A)
+    # before lowercasing, keeping keyword guards active on non-ASCII text.
+    folded = _fold_for_guard(text)
     if (folded is None or ('variable' in folded and "can't" in folded)
             or ('1231' in folded and 'error' in folded)):
         updated = _redact_variable_errors(text, folded=folded)
         if updated is not text:
             text = updated
-            folded = text.lower() if text.isascii() else None
+            folded = _fold_for_guard(text)
     text1, overlapped, needs_followup, remapped, unquoted_redacted, had_stage01 = _redact_credential_pass(
         text, folded=folded)
     if text1 is not text:
         text = text1
-        folded = text.lower() if text.isascii() else None
+        folded = _fold_for_guard(text)
     if needs_followup:
         # One bounded follow-up pass (without re-running split_statements to
         # open new custom delimiter boundaries) handles secrets exposed after
@@ -6247,7 +6275,7 @@ def redact(text, password=None, quoted=True):
             custom_boundaries=remapped, pass1_redacted=unquoted_redacted, folded=folded)
         if text2 is not text:
             text = text2
-            folded = text.lower() if text.isascii() else None
+            folded = _fold_for_guard(text)
     if (needs_followup or had_stage01) and (
             folded is None or ('replace' in folded
                                and ('random' in folded or '[redacted]' in folded))):
@@ -6255,7 +6283,7 @@ def redact(text, password=None, quoted=True):
         updated = _redact_secret_variable_literals(text, _SECRET_PATTERNS[-1], folded=folded)
         if updated is not text:
             text = updated
-            folded = text.lower() if text.isascii() else None
+            folded = _fold_for_guard(text)
     parts, kept = [], 0
     if folded is None or '://' in folded:
         for start, end in _URL_SECRET(text, quoted=quoted):
@@ -6269,6 +6297,74 @@ def redact(text, password=None, quoted=True):
             or any(name in folded for name in _SECRET_VARIABLES)):
         text = _redact_clause_fallback(text)
     return text
+
+
+#: CPU-time budget, in seconds of the calling thread's CPU, for redacting the
+#: statement text of one report (Processlist, Top statements, slow log, Locks,
+#: InnoDB status). Once spent, or on an unexpected redaction error, the
+#: remaining text fails closed to REDACT_OMITTED.
+REDACT_CPU_BUDGET_S = 0.5
+REDACT_OMITTED = "[redacted] (statement omitted)"
+#: The calling thread's CPU clock: other request threads (Refresh all) must not
+#: spend this report's budget, as time.process_time() would.
+_thread_cpu = getattr(time, "thread_time", time.process_time)
+
+
+class RedactBudget(object):
+    """Bound the CPU time one report spends projecting statement text through
+    :func:`redact`. :meth:`prime` redacts the report's texts shortest first,
+    so a few long statements cannot spend the budget ordinary rows need;
+    :meth:`redact` answers ``(projected_text, changed, omitted)`` from that
+    work, or redacts a text it has not seen while the budget lasts."""
+
+    def __init__(self, limit_s=None, redact_fn=None):
+        self.limit_s = REDACT_CPU_BUDGET_S if limit_s is None else limit_s
+        self._redact_fn = redact_fn
+        self.used_s = 0.0
+        self.exhausted = self.limit_s <= 0.0
+        self._done = {}
+
+    def prime(self, texts):
+        """Redact *texts* (None and empty ones skipped) shortest first."""
+        pending = [t for t in dict.fromkeys(texts) if isinstance(t, str) and t and t not in self._done]
+        pending.sort(key=len)
+        for text in pending:
+            self.redact(text)
+
+    def redact(self, text):
+        """Return ``(projected_text, changed, omitted)``; None stays None."""
+        if text is None:
+            return None, False, False
+        done = self._done.get(text)
+        if done is None:
+            done = self._run(text)
+            self._done[text] = done
+        return done
+
+    def _run(self, text):
+        if self.exhausted:
+            return REDACT_OMITTED, True, True
+        fn = self._redact_fn if self._redact_fn is not None else redact
+        t0 = _thread_cpu()
+        try:
+            out = fn(text)
+        except Exception:
+            return REDACT_OMITTED, True, True
+        finally:
+            self.used_s += _thread_cpu() - t0
+            if self.used_s >= self.limit_s:
+                self.exhausted = True
+        if not isinstance(out, str):
+            return REDACT_OMITTED, True, True
+        return out, out != text, False
+
+
+def redact_omitted_note(count):
+    """The report note for *count* rows whose statement text RedactBudget
+    omitted."""
+    return ("Statement text of %d row%s was omitted: redacting it took longer than the report's %s s CPU "
+            "limit. Refresh, or narrow the list, to read it." % (
+                count, "" if count == 1 else "s", ("%.2f" % REDACT_CPU_BUDGET_S).rstrip("0").rstrip(".")))
 
 
 #: The keywords whose next quoted value (after whitespace and comments) is a
