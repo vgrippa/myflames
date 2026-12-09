@@ -1418,7 +1418,8 @@ def build_plan(v, value, mode, grants=None):
     if dbops.sensitive(name):
         plan["expect"]["value_bindings"] = dict(v.get("value_bindings") or {})
     try:
-        plan["session_guard"] = dbops.target_session_guard(v["engine"], v.get("server_identity"))
+        plan["session_guard"] = dbops.session_guard_for_statements(
+            dbops.target_session_guard(v["engine"], v.get("server_identity")), [statement])
     except ValueError as exc:
         plan["session_guard"] = []
         plan["problems"].append(_problem("identity_unavailable", str(exc)))
@@ -1978,7 +1979,8 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         return _unsent(fresh, audit, "refused", drift_outcome, problem, expect, verified)
     statement = expect["statement"]
     try:
-        guard = dbops.target_session_guard(expect["engine"], expect["server_identity"])
+        guard = dbops.session_guard_for_statements(
+            dbops.target_session_guard(expect["engine"], expect["server_identity"]), [statement])
         body = TAG + statement
         if mode == "session":
             # The readback must stay with this SET, in its guarded packet.

@@ -747,14 +747,14 @@ class WorkspaceStore:
         from . import secret_store
         secret_store.register_private_folder(self.path.parent)
 
-    def _connect(self):
+    def _connect(self, timeout=10):
         from .secret_store import _ensure_private_directory, _open_private_file
         directory = self.path.parent
         _ensure_private_directory(directory)
         fd, _created = _open_private_file(self.path, os.O_RDWR, create=True)
         os.close(fd)
         self._protect_sidecars()
-        conn = sqlite3.connect(str(self.path), timeout=10)
+        conn = sqlite3.connect(str(self.path), timeout=timeout)
         try:
             conn.execute('CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, updated TEXT NOT NULL, payload TEXT NOT NULL)')
             conn.execute('CREATE TABLE IF NOT EXISTS session (id INTEGER PRIMARY KEY CHECK (id = 1), '
@@ -1053,8 +1053,8 @@ class WorkspaceStore:
     def _session_transaction(self):
         return self._transaction()
 
-    def _transaction(self):
-        conn = self._connect()
+    def _transaction(self, timeout=None):
+        conn = self._connect() if timeout is None else self._connect(timeout=timeout)
         conn.isolation_level = None
         # IMMEDIATE takes the write lock first, so the revision check and the
         # write are atomic across server threads and processes.

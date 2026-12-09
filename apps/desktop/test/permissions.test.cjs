@@ -8,23 +8,58 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { sameOrigin, externalLink } = require('../backend.cjs');
+const { allowFullscreen } = require('../web-contents-guard.cjs');
 
 const main = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
-const rule = /const fullscreenOnly = (\(permission, url\) => [^;]+);/.exec(main);
 
-test('main.cjs grants only fullscreen, only to the workspace origin', () => {
-  assert.ok(rule, 'the fullscreenOnly rule is in main.cjs');
+test('main.cjs grants only fullscreen, only to the workspace main frame and never to /preview/ URLs or opaque origins', () => {
   const origin = 'http://127.0.0.1:41234';
-  const fullscreenOnly = new Function('sameOrigin', 'origin', `return ${rule[1]};`)(sameOrigin, origin);
-  assert.equal(fullscreenOnly('fullscreen', `${origin}/`), true);
-  assert.equal(fullscreenOnly('fullscreen', origin), true);
-  for (const url of ['http://127.0.0.1:9/', 'https://example.com/', '', 'not a url', `http://user:pw@127.0.0.1:41234/`])
-    assert.equal(fullscreenOnly('fullscreen', url), false, url);
-  for (const permission of ['media', 'display-capture', 'geolocation', 'notifications', 'clipboard-read', 'openExternal', 'pointerLock'])
-    assert.equal(fullscreenOnly(permission, `${origin}/`), false, permission);
-  // Both handlers use the rule; the device handler still refuses everything.
-  assert.match(main, /setPermissionRequestHandler\(\(_contents, permission, callback, details\) =>\s*callback\(fullscreenOnly\(permission, details && details\.requestingUrl\)\)\)/);
-  assert.match(main, /setPermissionCheckHandler\(\(_contents, permission, requestingOrigin\) => fullscreenOnly\(permission, requestingOrigin\)\)/);
+  const mainFrame = { isMainFrame: true };
+  assert.equal(allowFullscreen('fullscreen', `${origin}/`, { isMainFrame: true, requestingUrl: `${origin}/` }, origin, sameOrigin, origin), true);
+  assert.equal(allowFullscreen('fullscreen', origin, mainFrame, origin, sameOrigin, origin), true);
+  // Requesting contents' main frame origin must equal the workspace origin.
+  for (const frameOrigin of ['null', '', null, undefined, 'http://127.0.0.1:9', 'https://example.com', `${origin}/`]) {
+    assert.equal(allowFullscreen('fullscreen', `${origin}/`, { isMainFrame: true, requestingUrl: `${origin}/` }, origin, sameOrigin, frameOrigin), false, `frameOrigin ${String(frameOrigin)}`);
+    assert.equal(allowFullscreen('fullscreen', origin, mainFrame, origin, sameOrigin, frameOrigin), false, `check frameOrigin ${String(frameOrigin)}`);
+  }
+  // Subframes (including the workspace origin itself) are refused.
+  assert.equal(allowFullscreen('fullscreen', `${origin}/`, { isMainFrame: false, requestingUrl: `${origin}/` }, origin, sameOrigin, origin), false);
+  assert.equal(allowFullscreen('fullscreen', origin, { isMainFrame: false }, origin, sameOrigin, origin), false);
+  assert.equal(allowFullscreen('fullscreen', `${origin}/`, null, origin, sameOrigin, origin), false);
+  assert.equal(allowFullscreen('fullscreen', `${origin}/`, {}, origin, sameOrigin, origin), false);
+  // Preview URLs (including leading-slash aliases, as main frame or subframe,
+  // via url or details.requestingUrl) and opaque origins are refused.
+  for (const previewUrl of [
+    `${origin}/preview/abc123`,
+    `${origin}/preview/`,
+    `${origin}/preview`,
+    `${origin}//preview/x`,
+    `${origin}///preview/x`,
+    `${origin}//preview/`,
+    `${origin}//preview`,
+    `${origin}/a/../preview/x`,
+  ]) {
+    assert.equal(allowFullscreen('fullscreen', previewUrl, { isMainFrame: true, requestingUrl: previewUrl }, origin, sameOrigin, origin), false, previewUrl);
+    assert.equal(allowFullscreen('fullscreen', origin, { isMainFrame: true, requestingUrl: previewUrl }, origin, sameOrigin, origin), false, `check ${previewUrl}`);
+    assert.equal(allowFullscreen('fullscreen', previewUrl, { isMainFrame: false, requestingUrl: previewUrl }, origin, sameOrigin, origin), false, `subframe ${previewUrl}`);
+  }
+  assert.equal(allowFullscreen('fullscreen', 'null', { isMainFrame: true, requestingUrl: `${origin}/` }, origin, sameOrigin, origin), false, 'opaque url');
+  for (const url of ['http://127.0.0.1:9/', 'https://example.com/', '', 'not a url', 'http://user:pw@127.0.0.1:41234/'])
+    assert.equal(allowFullscreen('fullscreen', url, mainFrame, origin, sameOrigin, origin), false, url);
+  for (const permission of ['media', 'automatic-fullscreen', 'display-capture', 'geolocation', 'notifications', 'clipboard-read', 'openExternal', 'pointerLock'])
+    assert.equal(allowFullscreen(permission, `${origin}/`, { isMainFrame: true, requestingUrl: `${origin}/` }, origin, sameOrigin, origin), false, permission);
+  // Both handlers pass contents and details through fullscreenOnly; run the
+  // expression from main.cjs directly to verify how it reads mainFrame.origin.
+  const match = /const fullscreenOnly = (\([\s\S]*?\n  \));/.exec(main);
+  assert.ok(match, 'fullscreenOnly is defined in main.cjs');
+  const fullscreenOnly = new Function('allowFullscreen', 'origin', 'sameOrigin', `return (${match[1]});`)(allowFullscreen, origin, sameOrigin);
+  assert.equal(fullscreenOnly({ mainFrame: { origin } }, 'fullscreen', `${origin}/`, { isMainFrame: true, requestingUrl: `${origin}/` }), true);
+  assert.equal(fullscreenOnly({ mainFrame: { origin: 'null' } }, 'fullscreen', `${origin}/`, { isMainFrame: true, requestingUrl: `${origin}/` }), false, 'opaque mainFrame.origin');
+  assert.equal(fullscreenOnly({ mainFrame: { origin } }, 'fullscreen', `${origin}//preview/x`, { isMainFrame: true, requestingUrl: `${origin}//preview/x` }), false, 'leading-slash preview alias');
+  assert.equal(fullscreenOnly(null, 'fullscreen', `${origin}/`, { isMainFrame: true, requestingUrl: `${origin}/` }), false, 'null contents');
+  assert.equal(fullscreenOnly({ isDestroyed: () => true, mainFrame: { origin } }, 'fullscreen', `${origin}/`, { isMainFrame: true, requestingUrl: `${origin}/` }), false, 'destroyed contents');
+  assert.match(main, /setPermissionRequestHandler\(\(contents, permission, callback, details\) =>\s*callback\(fullscreenOnly\(contents, permission, details && details\.requestingUrl, details\)\)\)/);
+  assert.match(main, /setPermissionCheckHandler\(\(contents, permission, requestingOrigin, details\) =>\s*fullscreenOnly\(contents, permission, requestingOrigin, details\)\)/);
   assert.match(main, /setDevicePermissionHandler\(\(\) => false\)/);
 });
 

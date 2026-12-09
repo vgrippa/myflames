@@ -127,8 +127,10 @@ def clusterset_report():
                               'server_uuid': cluster['primary']['server_uuid']})
     cs.update(name='production-set', view_id='4294967301', status='AVAILABLE', from_local_copy=False,
               metadata_read_on=copy.deepcopy(cs['clusters'][0]['route']),
-              routers=[{'id': 1, 'name': 'router-host::rw', 'address': 'router-host', 'version': '9.7.0',
-                        'cluster_name': None, 'options': {}, 'stored_configuration': True}],
+              routers=[m._ClusterSetRouter(
+                  {'id': 1, 'name': 'router-host::rw', 'address': 'router-host', 'version': '9.7.0',
+                   'cluster_name': None, 'options': {}, 'stored_configuration': True},
+                  clusterset_id=report._clusterset_id, cluster_id=None)],
               routing_options={'stored_configuration': True, 'options': {}})
     return report
 
@@ -658,8 +660,12 @@ class TestClusterSetPlans(Home):
         report = clusterset_report()
         cs = report['clusterset']
         cs['routing_options']['options']['target_cluster'] = report._clusterset_groups['drcluster']
-        explicit = dict(cs['routers'][0], id=2, name='explicit-host::rw', options={'target_cluster': 'drcluster'})
-        other = dict(cs['routers'][0], id=3, name='other-host::rw', options={'target_cluster': 'primary'})
+        explicit = m._ClusterSetRouter(
+            dict(cs['routers'][0], id=2, name='explicit-host::rw', options={'target_cluster': 'drcluster'}),
+            clusterset_id=report._clusterset_id, cluster_id=None)
+        other = m._ClusterSetRouter(
+            dict(cs['routers'][0], id=3, name='other-host::rw', options={'target_cluster': 'primary'}),
+            clusterset_id=report._clusterset_id, cluster_id=None)
         cs['routers'] += [explicit, other]
         for aid in ('remove_cluster:drcluster', 'remove_cluster_keep:drcluster'):
             with self.subTest(action=aid):
@@ -691,11 +697,45 @@ class TestClusterSetPlans(Home):
                 cs['routing_options']['options'] = {'target_cluster': 'primary', 'tags': {'active': False}}
                 cs['routers'][0]['options'] = {'target_cluster': 'drcluster', 'read_only_targets': 'all'}
                 plan = self.plan(report, action, checks)
-                snapshot = copy.deepcopy({'defaults': cs['routing_options'], 'routers': cs['routers']})
+                snapshot = copy.deepcopy({
+                    'defaults': cs['routing_options'],
+                    'clusters': report._clusterset_cluster_options,
+                    'routers': [dict(r, clusterset_id=r._clusterset_id, cluster_id=r._cluster_id)
+                                for r in cs['routers']],
+                    'guidelines': {},
+                    'guideline_attributes': None,
+                })
                 self.assertEqual(plan['expect']['routing_configuration'], snapshot)
+                self.assertEqual(plan['expect']['server_identity']['adminapi']['routing']['guidelines'], {})
                 cs['routing_options']['options']['tags']['active'] = True
                 cs['routers'][0]['options']['target_cluster'] = 'primary'
                 self.assertEqual(plan['expect']['routing_configuration'], snapshot)
+
+    def test_active_routing_guideline_hash_is_bound_and_missing_hash_disables_actions(self):
+        doc_hash = m._guideline_content_hash('{"version":"1.0","destinations":[],"routes":[]}')
+        for action in ('set_primary_cluster:drcluster', 'force_primary_cluster:drcluster',
+                       'remove_cluster:drcluster', 'remove_cluster_keep:drcluster', 'set_routing_option'):
+            with self.subTest(action=action):
+                report = clusterset_report()
+                checks = clusterset_checks(report)
+                if action.startswith('force_primary_cluster'):
+                    clusterset_unreachable(report, checks, 'maincluster')
+                report['clusterset']['routing_options']['options'] = {'guideline': 'guid-1'}
+                # Without a verified guideline document hash, actions stay disabled and planning refuses.
+                report._clusterset_guideline_hashes = {}
+                entry = {item['id']: item for item in m._clusterset_actions(report, checks)}[action]
+                self.assertFalse(entry['enabled'], entry)
+                self.assertIn('guideline', entry['why_not'].lower())
+                params = {'option': 'target_cluster', 'value': 'primary'} if action == 'set_routing_option' else None
+                with self.assertRaises(ValueError):
+                    self.plan(report, action, checks, parameters=params)
+                # With a valid content hash and guideline attributes, both routing_configuration and Shell identity bind it.
+                report._clusterset_guideline_hashes = {'guid-1': doc_hash}
+                report._clusterset_guideline_attributes = {'instances': [], 'routers': []}
+                plan = self.plan(report, action, checks, parameters=params)
+                self.assertEqual(plan['expect']['routing_configuration']['guidelines'], {'guid-1': doc_hash})
+                self.assertEqual(plan['expect']['server_identity']['adminapi']['routing']['guidelines'],
+                                 {'guid-1': doc_hash})
 
     def test_force_is_not_accepted_for_a_reachable_target(self):
         report = clusterset_report()

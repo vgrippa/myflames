@@ -397,6 +397,8 @@ def _send(session, sql, timeout=STATEMENT_TIMEOUT, progress=None, options=None):
     ``(step, "unknown")`` when no answer arrived (the session is then ended)."""
     try:
         step = session._send("helper", sql, results=1)
+    except ed.EditorError as exc:
+        return None, {"code": None, "message": str(exc)}
     except ConnectorError:
         return None, "unknown"
     if progress is not None and options is not None:
@@ -410,6 +412,11 @@ def _send(session, sql, timeout=STATEMENT_TIMEOUT, progress=None, options=None):
         if not session.ended:
             session.end("protocol", "The MySQL client stopped answering. " + ed.SESSION_ENDED_TEXT)
         return step, "unknown"
+    if getattr(step, "guarded", False):
+        try:
+            session._check_helper_guard(step)
+        except ed.EditorError as exc:
+            return step, {"code": None, "message": str(exc)}
     errors = step.real_errors()
     if errors and errors[0].get("code") in ed.LOST_CONNECTION_CODES:
         # The client lost the server (2013, 2006, ...): the statement may have

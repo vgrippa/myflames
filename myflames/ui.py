@@ -35,9 +35,62 @@ MAX_BODY = 12 * 1024 * 1024
 # A session snapshot may reach SESSION_MAX_BYTES (64 MiB) plus request framing.
 MAX_SESSION_BODY = 65 * 1024 * 1024
 VIEWS = ("flamegraph", "diagram", "tree", "bargraph", "workbench")
-# Minimal policy for the workspace page; script-src and default-src come with
-# the stricter policy planned for the next release.
-CONTENT_SECURITY_POLICY = "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+# Strict policy for the workspace page. All scripts and workers load from
+# 'self' (no inline scripts, no eval, no blob: workers). Style elements and
+# attributes keep 'unsafe-inline' because the launch-refusal fallback,
+# CodeMirror's style-mod, Mermaid and native SVG charts inject dynamic styles
+# at runtime; external CSS exfiltration is blocked by default-src 'none',
+# img-src, font-src and connect-src.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "frame-src 'self'; "
+    "worker-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'none'"
+)
+MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+MAX_PREVIEW_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_PREVIEWS = 16
+_PREVIEW_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,64}")
+# Sandboxed preview policies for Learn lessons, fallback charts and baseline
+# comparisons. Served over HTTP so the iframe gets its own CSP instead of
+# inheriting the workspace's script-src 'self', while the HTTP sandbox
+# directive (no allow-same-origin) keeps an opaque origin even if opened
+# directly, and frame-ancestors 'self' limits embedding to this workspace.
+PREVIEW_CSP_MODES = {
+    "comparison": (
+        "sandbox allow-scripts; "
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src data:; "
+        "font-src data:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'self'"
+    ),
+    "interactive": (
+        "sandbox allow-scripts allow-downloads allow-modals; "
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src data:; "
+        "font-src data:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'self'"
+    ),
+}
+WORKER_CONTENT_SECURITY_POLICY = "default-src 'none'"
 
 #: Bundled asset names only: drive-qualified names (D:x.js), alternate data
 #: streams (app.js:s.js) and device names (CON.js) never reach the filesystem.
@@ -3782,6 +3835,10 @@ def api_response(path, payload, workspace=None):
                 raise ValueError("Only the 2D lesson view is available.")
             return {"html": render_lesson(key)}
         raise ValueError("Unknown Teach endpoint.")
+    if path == "/api/preview":
+        if workspace is None or not hasattr(workspace, "register_preview"):
+            raise ValueError("Preview storage is not available.")
+        return {"url": workspace.register_preview(payload.get("html"), payload.get("mode", "comparison"))}
     if path == "/api/report/export":
         return _export_response(payload)
     if path == "/api/compare":
@@ -3946,6 +4003,9 @@ class WorkspaceServer(ThreadingHTTPServer):
         # instead of a 503.
         self._pending_lock = threading.Lock()
         self._pending = {}
+        self._previews_lock = threading.Lock()
+        self._previews = {}
+        self._previews_bytes = 0
         super().__init__(("127.0.0.1", port), WorkspaceHandler)
         self.origin = "http://127.0.0.1:%s" % self.server_address[1]
         self.launch_url = self.origin + "/#launch=" + self.bootstrap_secret
@@ -4011,6 +4071,38 @@ class WorkspaceServer(ThreadingHTTPServer):
         """Leave the reap registry: the request is read and authenticated."""
         with self._pending_lock:
             self._pending.pop(connection, None)
+
+    def register_preview(self, html_text, mode="comparison"):
+        """Store a bounded sandboxed HTML preview and return its local URL."""
+        if not isinstance(html_text, str) or not html_text:
+            raise ValueError("Preview HTML must be a non-empty string.")
+        if not isinstance(mode, str) or mode not in PREVIEW_CSP_MODES:
+            raise ValueError("Choose a supported preview mode.")
+        data = html_text.encode("utf-8")
+        if len(data) > MAX_PREVIEW_BYTES:
+            raise ValueError("Preview HTML exceeds the 4 MiB size limit.")
+        token = secrets.token_urlsafe(32)
+        with self._previews_lock:
+            while self._previews and (
+                    len(self._previews) >= MAX_PREVIEWS or
+                    self._previews_bytes + len(data) > MAX_PREVIEW_TOTAL_BYTES):
+                oldest = next(iter(self._previews))
+                old_data, _ = self._previews.pop(oldest)
+                self._previews_bytes -= len(old_data)
+            self._previews[token] = (data, mode)
+            self._previews_bytes += len(data)
+        return "/preview/" + token
+
+    def get_preview(self, token):
+        """Return (html_bytes, mode) for a registered preview token, or None."""
+        if not isinstance(token, str) or not _PREVIEW_TOKEN.fullmatch(token):
+            return None
+        encoded = token.encode("ascii")
+        with self._previews_lock:
+            for key, entry in self._previews.items():
+                if secrets.compare_digest(key.encode("ascii"), encoded):
+                    return entry
+        return None
 
     def handle_error(self, request, client_address):
         # socketserver's default handle_error writes the full traceback,
@@ -4099,6 +4191,14 @@ class WorkspaceServer(ThreadingHTTPServer):
             lifecycle = getattr(self, "lifecycle", None)
             if lifecycle is not None:
                 lifecycle.shutdown()
+            # Stop running Galera SSH recovery commands and mark spawned runs
+            # Outcome unknown before the backend exits. Never let a failure
+            # here skip closing the editor, jobs or lifecycle tools.
+            try:
+                from . import cluster_recovery
+                cluster_recovery.shutdown(self)
+            except Exception:
+                pass
             # Stop tool process groups before giving the optional downloader
             # a bounded cleanup window within the desktop supervisor's grace.
             from . import managed_shell
@@ -4126,6 +4226,11 @@ class WorkspaceServer(ThreadingHTTPServer):
             warmup = getattr(self, "_tools_warmup", None)
             if warmup is not None:
                 warmup.join(self.TOOLS_WARMUP_WAIT_SECONDS)
+            previews_lock = getattr(self, "_previews_lock", None)
+            if previews_lock is not None:
+                with previews_lock:
+                    self._previews.clear()
+                    self._previews_bytes = 0
             super().server_close()
 
 
@@ -4410,7 +4515,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 self.send_header(name, value)
         super().end_headers()
 
-    def _send(self, status, body, content_type="application/json; charset=utf-8", cookie=None):
+    def _send(self, status, body, content_type="application/json; charset=utf-8", cookie=None,
+              csp=None, frame_options="DENY"):
         if isinstance(body, dict):
             body = json.dumps(body, allow_nan=False).encode("utf-8")
         elif isinstance(body, str):
@@ -4420,9 +4526,11 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", frame_options)
         self.send_header("Referrer-Policy", "no-referrer")
-        if content_type.startswith("text/html"):
+        if csp is not None:
+            self.send_header("Content-Security-Policy", csp)
+        elif content_type.startswith("text/html"):
             self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
@@ -4486,12 +4594,25 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             index = index.replace('<div id="root"></div>', '<div id="root">' + _LAUNCH_REFUSAL_HTML + '</div>')
             self._send(200, index, "text/html; charset=utf-8")
             return
+        if path.startswith("/preview/"):
+            if headers.get("Sec-Fetch-Dest") != "iframe" or headers.get("Sec-Fetch-Site") != "same-origin":
+                self._send(403, {"error": "Previews may only be loaded in a workspace frame."})
+                return
+            preview = self.server.get_preview(path[len("/preview/"):])
+            if preview is not None:
+                data, mode = preview
+                self._send(200, data, "text/html; charset=utf-8",
+                           csp=PREVIEW_CSP_MODES[mode], frame_options="SAMEORIGIN")
+                return
+            self._send(404, {"error": "Not found."})
+            return
         # Only exact members of the bundled assets folder are exposed, never
         # request text joined into a path (_asset_candidate).
         name = path[len("/assets/"):] if path.startswith("/assets/") else ""
         asset = _asset_candidate(name)
         if asset is not None:
-            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8")
+            asset_csp = WORKER_CONTENT_SECURITY_POLICY if asset.name.lower() == "find-worker.js" else None
+            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8", csp=asset_csp)
             return
         self._send(404, {"error": "Not found."})
 
@@ -4637,7 +4758,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         # still being written).
         self._end_request_read()
         if self.path not in ("/api/analyze", "/api/render", "/api/report", "/api/compare",
-                             "/api/teach/catalog", "/api/teach/lesson",
+                             "/api/teach/catalog", "/api/teach/lesson", "/api/preview",
                              "/api/investigations/list", "/api/investigations/get", "/api/investigations/save", "/api/investigations/delete",
                              "/api/profiles/list", "/api/profiles/save", "/api/profiles/delete", "/api/profiles/group",
                              "/api/profiles/groups/save", "/api/profiles/groups/delete",
