@@ -8437,7 +8437,7 @@ ids and labels as eligibility changes:
 - InnoDB Cluster: the same two overview actions, plus the `clusterset`-scope families below; each member keeps `switchover`, `stop_member`, `start_member`, `rejoin_instance`. Read replicas keep their disabled member actions. Every ClusterSet family remains listed, with a disabled bare id when there is no qualifying target.
 - MariaDB Galera: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`.
 - PXC: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`.
-- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` stay listed disabled, with `Not checked against Galera Cluster for MySQL 8 sources yet.` No actions on servers outside a cluster.
+- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` are enabled on MySQL 8.0 and 8.4 only, `(8, 0, 0) <= version < (8, 5, 0)` in `cluster._codership_actions_supported` (checked against `mysql-wsrep-8.0.43-26.24` and `8.4.6-26.24`, Galera 4 `release_26.4.29`, and live on `codership/mysql-galera:8.0.42`, Galera 4.23); other versions stay listed disabled with `Galera Cluster for MySQL actions require MySQL 8.0 or 8.4.` Recovery advisor host commands stay disabled for Galera Cluster for MySQL because its packaging and systemd bootstrap helpers have not been verified in a live recovery lab. No actions on servers outside a cluster.
 
 Each `cluster-action-1.1` entry has `schema_version, id, label, scope, kind,
 via, danger, description, member_key, member_name, member_uuid, cluster_name,
@@ -8623,9 +8623,9 @@ recorded with the tables, separate from fixture or live-test evidence.
 | `desync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `resync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `bootstrap_pc`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_provider_options` | `myflames/cluster.py:3635`; `myflames/dbops.py:3294` |
-| `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`, SQL | PXC 8.0 and 8.4 | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_action_privileges`; `myflames/dbops.py` variable requirements |
-| Same five actions, SQL | PXC 5.7 | `SUPER` | Same variable requirements; server-side checks only for Galera 3 |
-| All listed Galera actions | Galera Cluster for MySQL | Disabled; no privilege list inferred | `myflames/cluster.py` `_evaluate_action` |
+| `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`, SQL | PXC 8.0 and 8.4 | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_action_privileges`; `myflames/dbops.py` variable requirements; peer keys upgrade from `pxc_cluster_view` on PXC whenever the member list comes from `wsrep_incoming_addresses` |
+| Same five actions, SQL | PXC 5.7 | `SUPER` | Verified live on PXC 5.7.44-48-57 (Galera 3.65); peer keys upgrade from `pxc_cluster_view` on PXC whenever the member list comes from `wsrep_incoming_addresses`, and detached-WSREP reads/writes anchor marker `SELECT`s to `information_schema.SCHEMATA` on `ERROR 1047` (or when `non-Primary` or `wsrep_ready` is OFF on `mysql` below 8.0) |
+| `desync_node`, `resync_node`, `bootstrap_pc`, SQL | Galera Cluster for MySQL 8.0 and 8.4 (`(8, 0, 0) <= version < (8, 5, 0)`) | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_codership_actions_supported`, `_tool_issue`, `_privilege_requirements`, `_action_privileges`; live on `codership/mysql-galera:8.0.42` (earlier versions and 8.5+ disabled; `maint_on`/`maint_off` remain PXC-only) |
 
 For the three Shell topology actions, the global list is cumulative by
 **server** version, with `WITH GRANT OPTION` for every required privilege:
@@ -8775,9 +8775,9 @@ actions" comment in `cluster.py`:
 | `stop_member` Stop Group Replication… | `STOP GROUP_REPLICATION;` | the connected member (or in a topology a member with a confirmed saved connection in the topology), ONLINE, RECOVERING or ERROR | when it is the primary or the last ONLINE member (`target.profile_name` on a routed topology member plan) |
 | `start_member` Start Group Replication… | `START GROUP_REPLICATION;` | the connected member (or in a topology a member with a confirmed saved connection in the topology), OFFLINE, and `@@global.group_replication_bootstrap_group` OFF (read in preflight and again at plan and send time; ON or unreadable refuses); ERROR requires stopping Group Replication first | no |
 | `switch_to_multi_primary`, `switch_to_single_primary` | `SELECT group_replication_switch_to_multi_primary_mode();` / `..._single_primary_mode();` | plain Group Replication (InnoDB Cluster uses MySQL Shell below), from the connected member, group ready as for switchover; the other mode is active; multi-primary is disabled while `group_replication_preemptive_garbage_collection` is ON (read in preflight when present, absent variables tolerated) | the connected member's name |
-| `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` OFF and Synced, and on MariaDB global `wsrep_on` ON | no |
-| `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` ON | no |
-| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (on MariaDB when the bound read exposes `wsrep_provider_pc_bootstrap`: `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`) | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), component `non-Primary`, `wsrep_connected` ON, not joining, and on MariaDB global `wsrep_on` ON; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed topology member plan) |
+| `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` OFF and Synced, and global `wsrep_on` ON for every kind except PXC | no |
+| `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` ON, and global `wsrep_on` ON for every kind except PXC | no |
+| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (on MariaDB when the bound read exposes `wsrep_provider_pc_bootstrap`: `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`) | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), component `non-Primary`, `wsrep_connected` ON, not joining, and global `wsrep_on` ON for every kind except PXC; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed topology member plan) |
 | `maint_on` Start maintenance… | `SET GLOBAL pxc_maint_mode = 'MAINTENANCE';` | PXC, local or confirmed saved topology route, current mode DISABLED, readable nonnegative `pxc_maint_transition_period` at most 600 s | no |
 | `maint_off` End maintenance… | `SET GLOBAL pxc_maint_mode = 'DISABLED';` | PXC, local or confirmed saved topology route, current mode MAINTENANCE | no |
 
@@ -8822,8 +8822,12 @@ compared and warns that nodes outside this component without a saved
 connection here were not checked. Outside a topology, it warns that
 other nodes were not compared. Peers never select the write target.
 
-The Galera-side action behavior was checked against Galera 4.x. PXC 5.7
-uses Galera 3 and its actions are checked on the server side only.
+Galera 4.x action behavior was checked against Galera 4 (`release_26.4.29`)
+and live on MariaDB Galera, PXC 8.4 and Codership `codership/mysql-galera:8.0.42`
+(Galera 4.23; `wsrep_sync_server_uuid=ON` shares `server_uuid` across nodes,
+while `wsrep_gcomm_uuid` uniquely pins each node). PXC 5.7 (`5.7.44-48-57`,
+Galera 3.65) was verified live for all five PXC actions through
+`scripts/cluster-matrix.sh up pxc --version 5.7`.
 
 MySQL Shell actions stay in the catalog when `mysqlsh` is missing, too old,
 or the connection uses SSH; each condition has its own reason and fix.
@@ -9259,7 +9263,9 @@ cannot establish an internal precondition stage.
 Use "write-set cache" in user-facing text. There are no catalog actions for
 `SET GLOBAL wsrep_on` (sessions opened later stop replicating their writes)
 or direct SQL mode switches on InnoDB Cluster. Galera Cluster for MySQL
-actions remain listed disabled until checked against Codership 8.x sources.
+enables `desync_node`, `resync_node` and `bootstrap_pc` on 8.0 and later;
+versions earlier than 8.0 and Recovery advisor host commands stay disabled
+until verified in a live lab.
 Start remains visible but disabled on an ERROR Group Replication member
 because the plugin still runs.
 
