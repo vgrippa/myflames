@@ -355,8 +355,9 @@ class RemoteProofBindingTests(unittest.TestCase):
 
         self.write_handler = post_restart_hook
         res = self._run(planned)
-        self.assertEqual(res['status'], 'done')
-        self.assertEqual(res['outcome'], 'ok')
+        # OPUS N3: a failed verification fails the action (the command exited 0).
+        self.assertEqual(res['status'], 'failed')
+        self.assertEqual(res['outcome'], 'failed')
         self.assertEqual(res['steps'][0]['verification']['state'], 'failed')
         self.assertIsNone(self.store.remote_access_get('p1')['last_proved'])
         self.assertEqual(self.store.audit_records()[0]['status'], 'ok')
@@ -407,7 +408,7 @@ class RemoteProofBindingTests(unittest.TestCase):
 
         self.write_handler = restart_then_mutate_sftp
         restart_res = self._run(restart_plan)
-        self.assertEqual(restart_res['status'], 'done')
+        self.assertEqual(restart_res['status'], 'failed')
         self.assertEqual(restart_res['steps'][0]['verification']['state'], 'failed')
         self.assertIsNone(self.store.remote_access_get('p1')['last_proved'])
 
@@ -574,7 +575,7 @@ class RemoteProofBindingTests(unittest.TestCase):
 
         self.write_handler = arm_on_spawn
         res = self._run(planned)
-        self.assertEqual(res['status'], 'done')
+        self.assertEqual(res['status'], 'failed')
         self.assertEqual(res['steps'][0]['verification']['state'], 'failed')
         self.assertIsNone(res['after_report'])
         self.assertIsNone(self.store.remote_access_get('p1')['last_proved'])
@@ -627,7 +628,7 @@ class RemoteProofBindingTests(unittest.TestCase):
 
         self.write_handler = arm_kh_on_spawn
         res = self._run(planned)
-        self.assertEqual(res['status'], 'done')
+        self.assertEqual(res['status'], 'failed')
         self.assertEqual(res['steps'][0]['verification']['state'], 'failed')
         self.assertIsNone(res['after_report'])
         self.assertIsNone(self.store.remote_access_get('p1')['last_proved'])
@@ -666,7 +667,7 @@ class RemoteProofBindingTests(unittest.TestCase):
 
         self.write_handler = arm_link_on_spawn
         res2 = self._run(planned2)
-        self.assertEqual(res2['status'], 'done')
+        self.assertEqual(res2['status'], 'failed')
         self.assertEqual(res2['steps'][0]['verification']['state'], 'failed')
         self.assertIsNone(res2['after_report'])
         self.assertIsNone(self.store.remote_access_get('p1')['last_proved'])

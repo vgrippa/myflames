@@ -842,6 +842,15 @@ def _preflight_ic_restart_member(workspace, connection, profile_id, cancel_event
             )
         cluster_snapshot = gr_impact.pop('_snapshot')
         member_uuid = gr_impact.get('member_uuid')
+        # Exact rejoin: verification compares this VIEW_ID fixed part (bound through
+        # the snapshot hash) and the reviewed member IDs.
+        gr_view_fixed = remote_actions._read_gr_view_fixed(workspace, ctx['route'], guard=current,
+                                                          session_password=session_password)
+        cluster_snapshot['view_id_fixed'] = gr_view_fixed
+        gr_member_ids_before = sorted(
+            m[0] for m in cluster_snapshot.get('members') or [] if isinstance(m[0], str) and m[0])
+        if gr_view_fixed is None:
+            gr_warnings = list(gr_warnings) + [remote_actions._gr_view_unreadable_warning()]
 
         current()
         latest_keys = cluster_recovery._host_keys(ssh)
@@ -934,6 +943,8 @@ def _preflight_ic_restart_member(workspace, connection, profile_id, cancel_event
             'require_pid_change': True,
             'expected_galera_uuid': None,
             'expected_min_cluster_size': None,
+            'gr_view_fixed': gr_view_fixed,
+            'gr_member_ids_before': gr_member_ids_before,
         }
     except (RemoteActionRefusal, read_cancel.CancelledRead):
         raise
@@ -2664,6 +2675,8 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
     expected_link_core = dict(node_ctx.get('link_core') or remote_service._link_core(node_ctx['link']))
     expected_ssh_hash = node_ctx.get('ssh_record_hash') or cluster_recovery._hash(ssh)
     expected_trust = node_ctx['trust']
+    no_block_start = action == 'galera_rejoin'
+    seen_not_failed = False
 
     def poll_guard():
         if cancel_event.is_set():
@@ -2838,12 +2851,19 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                     local_state=_int_val(g_status_now.get('wsrep_local_state')),
                     detail=detail,
                 ), None
-            if svc is not None and svc_active == 'failed':
-                return dict(
-                    last_snapshot,
-                    state='failed',
-                    detail='The service %s entered failed state during verification.' % unit,
-                ), None
+        # A failed unit after the command exited 0 is a failure on every kind. A
+        # blocking systemctl start or restart finished its start job, so the state
+        # is new; galera_rejoin starts with --no-block, so a unit that was already
+        # failed counts only once it changed (another start time, or seen not failed).
+        if svc is not None and svc_active != 'failed':
+            seen_not_failed = True
+        if svc is not None and svc_active == 'failed' and (
+                not no_block_start or seen_not_failed or svc.get('started_at') != before_started):
+            return dict(
+                last_snapshot,
+                state='failed',
+                detail='The service %s entered failed state during verification.' % unit,
+            ), None
 
         if active_ok and restarted_ok and sql_ping_ok and proof_ok:
             try:
@@ -2907,8 +2927,22 @@ def _verify_cluster_node(workspace, node_ctx, cancel_event):
                 before_total = before_gr_total if before_gr_total is not None and before_gr_total > 0 else 0
                 min_members = max(2, before_total // 2 + 1)
                 quorum_base = max(len(members), before_total)
-                if (local_m and local_m.get('state') == 'ONLINE'
-                        and len(members) >= min_members and len(online) > quorum_base // 2):
+                quorum_ok = bool(local_m and local_m.get('state') == 'ONLINE'
+                                 and len(members) >= min_members and len(online) > quorum_base // 2)
+                rejoin = None
+                if quorum_ok:
+                    try:
+                        rejoin = remote_actions._gr_rejoin_problem(
+                            sql_state, node_ctx.get('gr_view_fixed'), node_ctx.get('gr_member_ids_before'),
+                            lambda: remote_actions._read_gr_view_fixed(
+                                workspace, route, guard=poll_guard,
+                                session_password=node_ctx.get('session_password')),
+                        )
+                    except RemoteActionRefusal as exc:
+                        return _stop_on_guard(exc)
+                    if rejoin is not None and rejoin[0] == 'failed':
+                        return dict(last_snapshot, state='failed', member_state='ONLINE', detail=rejoin[1]), None
+                if quorum_ok and rejoin is None:
                     new_role = local_m.get('role') or None
                     switched = bool(before_gr_role == 'PRIMARY' and new_role and new_role != 'PRIMARY')
                     detail = 'The service is running, proved, and ONLINE in Group Replication (%s).' % (new_role or 'ONLINE')
@@ -3446,6 +3480,8 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
             'expected_min_cluster_size': pre['expected_min_cluster_size'],
             'require_pid_change': pre['require_pid_change'],
             'verify_timeout': pre['verify_timeout'],
+            'gr_view_fixed': pre.get('gr_view_fixed'),
+            'gr_member_ids_before': pre.get('gr_member_ids_before'),
             'profile': pre['ctx']['profile'],
             'route': pre['ctx']['route'],
             'link': pre['link'],

@@ -131,6 +131,22 @@ export function sudoMark(status: RemoteSudoStatus | undefined): { tone: Tone; la
 }
 
 /** Local time for display, keeping the raw timestamp for hover tooltip. */
+/** The status mark kept after the review sheet closes, in the order the sheet's
+ * outcome summary uses: a failed verification is checked before any Done label
+ * (the command exited 0, but the action failed). */
+export function serviceOutcomeMark(result: RemoteActionResult): { tone: Tone; label: string } {
+  if (result.status === "unknown") return { tone: "watch", label: "Outcome unknown" };
+  if (result.status === "partial") return { tone: "problem", label: "Partial" };
+  if (result.status === "refused") return { tone: "unknown", label: "Nothing sent" };
+  const states = result.steps.map((s) => s.verification?.state);
+  if (result.status !== "done" || states.includes("failed")) return { tone: "problem", label: "Failed" };
+  if (states.includes("joining")) return { tone: "watch", label: "Done (still syncing)" };
+  if (result.steps.some((s) => s.verification && s.verification.state !== "verified")) {
+    return { tone: "watch", label: "Done (not fully verified)" };
+  }
+  return { tone: "ok", label: "Done" };
+}
+
 export function formatStartedAt(raw: string | null | undefined): { text: string; raw: string } | null {
   const trimmed = (raw || "").trim();
   if (!trimmed) return null;
@@ -483,36 +499,8 @@ export function ServiceView({
             {shownOutcome && !activeError && (
               <div className="service-action-outcome" role="status" data-action-status={shownOutcome.status}>
                 <StatusPill
-                  tone={
-                    shownOutcome.status === "done"
-                      ? shownOutcome.steps.some((s) =>
-                          s.verification && s.verification.state !== "verified",
-                        )
-                        ? "watch"
-                        : "ok"
-                      : shownOutcome.status === "unknown"
-                        ? "watch"
-                        : shownOutcome.status === "refused"
-                          ? "unknown"
-                          : "problem"
-                  }
-                  label={
-                    shownOutcome.status === "done"
-                      ? shownOutcome.steps.some((s) => s.verification?.state === "joining")
-                        ? "Done (still syncing)"
-                        : shownOutcome.steps.some(
-                              (s) => s.verification && s.verification.state !== "verified",
-                            )
-                          ? "Done (not fully verified)"
-                          : "Done"
-                      : shownOutcome.status === "unknown"
-                        ? "Outcome unknown"
-                        : shownOutcome.status === "partial"
-                          ? "Partial"
-                          : shownOutcome.status === "refused"
-                            ? "Nothing sent"
-                            : "Failed"
-                  }
+                  tone={serviceOutcomeMark(shownOutcome).tone}
+                  label={serviceOutcomeMark(shownOutcome).label}
                 />
                 <span className="service-action-outcome-text">{shownOutcome.message}</span>
                 <button

@@ -880,6 +880,50 @@ async function mountSheet({ plan, conn = { profile_id: "g-1", name: "galera-1", 
   h.unmount();
 }
 
+// OPUS N3. The persistent host outcome mark in Cluster checks a failed verification
+// first: ic_restart_member returns status done with outcome failed, and Phase 2
+// returns status failed; both show Failed.
+{
+  const step = (state) => ({
+    profile_id: "n2",
+    unit: "mysqld.service",
+    command: "sudo -n -- systemctl restart mysqld.service",
+    exit_code: 0,
+    outcome: "ok",
+    output: "",
+    truncated: false,
+    reason: null,
+    verification: state ? { state, detail: `verification ${state}` } : null,
+  });
+  const result = (action, status, outcome, states) => ({
+    schema: "remote-action-result-1.0",
+    action,
+    status,
+    outcome,
+    message: "m",
+    audit_id: 51,
+    progress_id: "b".repeat(32),
+    steps: states.map(step),
+    after_report: null,
+  });
+  assert.equal(typeof clusterPlaceMod.hostOutcomeMark, "function", "ClusterPlace exports hostOutcomeMark");
+  for (const [label, r, tone, text] of [
+    ["ic_restart_member failed verification", result("ic_restart_member", "done", "failed", ["failed"]), "problem", "Failed"],
+    ["Phase 2 failed verification", result("service_restart", "failed", "failed", ["failed"]), "problem", "Failed"],
+    ["failed beats joining", result("galera_rolling_restart", "done", "ok", ["joining", "failed"]), "problem", "Failed"],
+    ["joining", result("galera_rejoin", "done", "ok", ["joining"]), "watch", "Done (still syncing)"],
+    ["timeout", result("ic_restart_member", "done", "timeout", ["timeout"]), "watch", "Done (not fully verified)"],
+    ["verified", result("ic_restart_member", "done", "ok", ["verified"]), "ok", "Done"],
+    ["partial", result("galera_rolling_restart", "partial", "timeout", ["verified", "timeout"]), "problem", "Partial"],
+    ["partial with a failed node keeps Partial, as the sheet does", result("galera_rolling_restart", "partial", "failed", ["verified", "failed"]), "problem", "Partial"],
+    ["unknown", result("ic_restart_member", "unknown", "unknown", [null]), "watch", "Outcome unknown"],
+  ]) {
+    const mark = clusterPlaceMod.hostOutcomeMark(r);
+    assert.equal(mark.tone, tone, `${label}: tone`);
+    assert.equal(mark.label, text, `${label}: label`);
+  }
+}
+
 // Assert no em dashes were introduced in remote/cluster host-action modules or this test.
 const thisSrc = await fs.readFile(new URL(import.meta.url), "utf8");
 for (const [name, text] of [

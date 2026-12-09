@@ -1147,6 +1147,51 @@ assert.equal(
   "",
 );
 
+// 4b (OPUS N3). The persistent ServiceView status mark checks a failed verification
+// first: a Phase 2 result (status failed) and a done result whose verification failed
+// both show Failed, never an amber "Done (not fully verified)".
+{
+  const step = (state) => ({
+    profile_id: "p-db1",
+    unit: "mysql.service",
+    command: "sudo -n -- systemctl restart mysql.service",
+    exit_code: 0,
+    outcome: "ok",
+    output: "",
+    truncated: false,
+    reason: null,
+    verification: state ? { state, detail: `verification ${state}` } : null,
+  });
+  const result = (status, outcome, states) => ({
+    schema: "remote-action-result-1.0",
+    action: "service_restart",
+    status,
+    outcome,
+    message: "m",
+    audit_id: 41,
+    progress_id: "a".repeat(32),
+    steps: states.map(step),
+    after_report: null,
+  });
+  assert.equal(typeof svHelpers.serviceOutcomeMark, "function", "ServiceView exports serviceOutcomeMark");
+  for (const [label, r, tone, text] of [
+    ["Phase 2 failed verification", result("failed", "failed", ["failed"]), "problem", "Failed"],
+    ["done with failed verification", result("done", "ok", ["failed"]), "problem", "Failed"],
+    ["failed beats joining", result("done", "ok", ["joining", "failed"]), "problem", "Failed"],
+    ["joining", result("done", "ok", ["joining"]), "watch", "Done (still syncing)"],
+    ["timeout", result("done", "ok", ["timeout"]), "watch", "Done (not fully verified)"],
+    ["verified", result("done", "ok", ["verified"]), "ok", "Done"],
+    ["unknown", result("unknown", "unknown", [null]), "watch", "Outcome unknown"],
+    ["refused", result("refused", "busy", []), "unknown", "Nothing sent"],
+    ["exit status", result("failed", "error", [null]), "problem", "Failed"],
+    ["partial with a failed node keeps Partial, as the sheet does", result("partial", "failed", ["verified", "failed"]), "problem", "Partial"],
+  ]) {
+    const mark = svHelpers.serviceOutcomeMark(r);
+    assert.equal(mark.tone, tone, `${label}: tone`);
+    assert.equal(mark.label, text, `${label}: label`);
+  }
+}
+
 // Check no em dashes exist in any of the three UI modules' text literals.
 for (const [name, text] of [
   ["remoteApi.ts", remoteApiSrc],

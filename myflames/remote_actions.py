@@ -110,6 +110,19 @@ SQL_GR_MEMBERS_57 = (
     'SELECT MEMBER_ID, MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, NULL '
     'FROM performance_schema.replication_group_members'
 )
+# The local member's group view, "<fixed_part>:<monotonic_part>"
+# (../mysql-server/plugin/group_replication/libmysqlgcs/src/bindings/xcom/gcs_xcom_view_identifier.cc:33-41).
+# A member that rejoins a running group adopts the members' view and keeps its
+# fixed part; a member that boots a group picks a new time-based fixed part
+# (gcs_xcom_state_exchange.cc:481-512 and 1068-1096). Every row of
+# replication_group_member_stats reports the local view (plugin/group_replication/
+# src/ps_information.cc:211-219); MySQL 5.7 has only the local row, with the same
+# VIEW_ID and MEMBER_ID columns.
+SQL_GR_VIEW_ID = (
+    'SELECT VIEW_ID FROM performance_schema.replication_group_member_stats '
+    'WHERE MEMBER_ID = @@server_uuid'
+)
+_VIEW_ID_RE = re.compile(r'([0-9]{1,20}):([0-9]{1,10})')
 
 _C_SPACE = ' \t\n\v\f\r'
 _WEIGHT_INT = re.compile(r'[0-9]{1,10}')
@@ -182,22 +195,38 @@ def _check_profile_id(profile_id):
     return profile_id
 
 
+def _secret_forms(secrets_to_hide):
+    """Each secret as sent, plus its terminal_text form.
+
+    galera_host.run escapes control characters (terminal_text) after it
+    redacts only the SSH secret, so a database or peer password with ESC, BEL
+    or a C1 character reaches this module already escaped: hide both forms.
+    """
+    forms = []
+    for secret in secrets_to_hide:
+        if not isinstance(secret, str) or not secret:
+            continue
+        for form in (secret, terminal_text(secret)):
+            if form and form not in forms:
+                forms.append(form)
+    return forms
+
+
 def _redact_text(text, *secrets_to_hide, truncated=False):
     value = '' if text is None else str(text)
+    forms = _secret_forms(secrets_to_hide)
     if truncated:
         raw = value.encode('utf-8', 'replace')
-        for secret in secrets_to_hide:
-            if not isinstance(secret, str) or not secret:
-                continue
+        for secret in forms:
             encoded_sec = secret.encode('utf-8')
             for length in range(min(len(raw), len(encoded_sec) - 1), 0, -1):
                 if raw.endswith(encoded_sec[:length]):
                     raw = raw[:-length] + b'[redacted]'
                     break
         value = raw.decode('utf-8', 'replace')
-    for secret in secrets_to_hide:
-        if isinstance(secret, str) and secret:
-            value = dbops.redact(value, secret)
+    # Longest first, so a secret that contains another one is hidden whole.
+    for secret in sorted(forms, key=len, reverse=True):
+        value = dbops.redact(value, secret)
     return terminal_text(dbops.redact(value))
 
 
@@ -531,16 +560,42 @@ def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uu
 
 def _check_no_pending(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None,
                       galera_cluster_uuid=None, gr_group_name=None):
-    for _row in _pending_rows(
+    for row in _pending_rows(
         profile_id, ssh_id, unit, workspace, connection=connection, gcomm_uuid=gcomm_uuid,
         galera_cluster_uuid=galera_cluster_uuid, gr_group_name=gr_group_name,
     ):
+        where = _pending_row_label(workspace, row)
         raise RemoteActionRefusal(
-            'This node or cluster has an unacknowledged pending host-command audit. '
-            'Check its outcome or acknowledge it after timeout before running another action. Nothing was run.',
+            'This node or cluster has an unacknowledged pending host-command audit (%s). '
+            'Check its outcome, or acknowledge it after timeout from this member or from %s, '
+            'before running another action. Nothing was run.' % (where['text'], where['member']),
             code='pending_audit',
             fix='Wait for the running command to finish or acknowledge an abandoned claim after timeout.',
         )
+
+
+def _pending_row_label(workspace, row):
+    """Name the audit id and the member (or topology) of a pending claim, for refusals."""
+    target = row.get('target') if isinstance(row.get('target'), dict) else {}
+    member_id = target.get('profile_id') or target.get('node')
+    member = None
+    if isinstance(member_id, str) and member_id:
+        try:
+            profile = workspace.store.get('profile', member_id)
+        except Exception:
+            profile = None
+        name = profile.get('name') if isinstance(profile, dict) else None
+        member = name if isinstance(name, str) and name.strip() else member_id
+    elif isinstance(target.get('group_name'), str) and target.get('group_name'):
+        member = 'topology %s' % target['group_name']
+    member = terminal_text(str(member or 'the member that ran it'))[:200]
+    action = target.get('action') if isinstance(target.get('action'), str) else None
+    action = ACTIONS.get(action, {}).get('label') or (action if action and re.fullmatch(r'[a-z_]{1,40}', action) else None)
+    text = 'audit %s' % terminal_text(str(row.get('id')))[:64]
+    if action:
+        text += ', %s' % action
+    text += ' on %s' % member
+    return {'text': text, 'member': member}
 
 
 def _claim_attempt(audit, profile_id, ssh_id, unit, workspace, command, target, verified,
@@ -1846,6 +1901,8 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
         member_uuid = None
         galera_cluster_uuid = None
         gr_group_name = None
+        gr_view_fixed = None
+        gr_member_ids_before = None
 
         safe_fragment = (_redact_text(chosen['fragment_path'], ssh_secret, db_password)
                          if chosen.get('fragment_path') else None)
@@ -1923,6 +1980,16 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
                             profile_id, ssh['id'], unit, workspace,
                             gr_group_name=gr_group_name,
                         )
+                    if action == 'service_restart':
+                        # Exact rejoin: verification compares this fixed part (bound in the
+                        # token through the snapshot) and the reviewed member IDs.
+                        gr_view_fixed = _read_gr_view_fixed(workspace, ctx['route'], guard=current,
+                                                            session_password=session_password)
+                        cluster_snapshot['view_id_fixed'] = gr_view_fixed
+                        gr_member_ids_before = sorted(
+                            m[0] for m in cluster_snapshot.get('members') or [] if isinstance(m[0], str) and m[0])
+                        if gr_view_fixed is None:
+                            warnings.append(_gr_view_unreadable_warning())
         else:
             if chosen.get('active_state') not in ('inactive', 'failed') or chosen.get('main_pid') != 0:
                 raise RemoteActionRefusal(
@@ -2137,6 +2204,8 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
             'details': details,
             'sql_version': sql.get('version'),
             'host_hostname': host_hostname,
+            'gr_view_fixed': gr_view_fixed,
+            'gr_member_ids_before': gr_member_ids_before,
         }
     except RemoteActionRefusal:
         raise
@@ -2198,6 +2267,101 @@ def plan(payload, workspace):
         'expires_in': tokens.ttl,
         'policy': policy_out,
     }
+
+
+def _view_id_fixed_part(value):
+    """The fixed part of a Group Replication VIEW_ID, or None when the value is not one."""
+    if not isinstance(value, str):
+        return None
+    match = _VIEW_ID_RE.fullmatch(value)
+    return match.group(1) if match else None
+
+
+def _read_gr_view_fixed(workspace, route, guard=None, session_password=None):
+    """Read the local member's VIEW_ID fixed part over one guarded connection.
+
+    Returns None when it could not be read. A failed read is never evidence:
+    callers never treat None as a match.
+    """
+    try:
+        conn, _pw = _open_sql(workspace, route, guard=guard, session_password=session_password)
+        with conn:
+            rows = conn.query_rows(SQL_GR_VIEW_ID)
+    except RemoteActionRefusal:
+        raise
+    except Exception:
+        return None
+    if len(rows) != 1 or len(rows[0]) != 1:
+        return None
+    return _view_id_fixed_part(rows[0][0])
+
+
+def _gr_view_unreadable_warning():
+    return ('The Group Replication VIEW_ID of this member could not be read, so verification compares '
+            'member IDs only: it checks that a member of the reviewed group is ONLINE beside it, not that '
+            'it rejoined the same group view.')
+
+
+def _gr_rejoin_problem(sql_state, before_view_fixed, before_member_ids, read_view):
+    """Return (state, detail) when a GR restart did not rejoin the reviewed group, else None.
+
+    *read_view* reads the VIEW_ID fixed part now (None when unreadable).
+    A member that boots its own group can come back ONLINE with peers that
+    joined it; the fixed part of VIEW_ID then differs from the reviewed one.
+    """
+    if before_member_ids:
+        suuid = (sql_state.get('gr_vars') or {}).get('server_uuid')
+        peers_back = [m for m in (sql_state.get('gr_members') or [])
+                      if m.get('state') == 'ONLINE' and m.get('member_id') != suuid
+                      and m.get('member_id') in before_member_ids]
+        if not peers_back:
+            return 'pending', None
+    if before_view_fixed:
+        now_fixed = read_view()
+        if now_fixed is None:
+            return 'pending', None
+        if now_fixed != before_view_fixed:
+            return 'failed', ('The member is ONLINE in another group view (VIEW_ID fixed part %s, reviewed %s): '
+                              'it booted a new group instead of rejoining the reviewed one.'
+                              % (now_fixed, before_view_fixed))
+    return None
+
+
+def _verify_poll_calls():
+    """Every bounded call one verification poll can make, with its own bound in seconds.
+
+    A poll (``_verify_after``, ``_verify_cluster_node``) reads systemd twice
+    at most (the second form without --timestamp), runs SELECT 1, the
+    ``_read_sql_state`` statements one client call each, the Group
+    Replication VIEW_ID, then one SFTP session for the pid file and
+    /etc/hostname. A client call is bounded by its query timeout plus process
+    cleanup; an SSH read by its timeout plus galera_host cleanup; an SFTP
+    request by a send wait and a reply wait (packet timeout each); a small
+    file read by LSTAT, OPEN, FSTAT and CLOSE requests plus its READ loop
+    deadline and the request in flight at that deadline.
+    """
+    from . import connector
+    ssh_call = SSH_READ_TIMEOUT + galera_host._CLEANUP_SECONDS
+    sql_call = SQL_TIMEOUT + connector.PROCESS_CLEANUP_TIMEOUT
+    request = 2 * SSH_READ_TIMEOUT
+    sftp_sign_in = 2 * SSH_READ_TIMEOUT + request
+    sftp_small_read = 4 * request + sftp.READ_SMALL_DEADLINE + request
+    sftp_close = 2 + 3 * 2
+    return (
+        ('systemctl show, then the form without --timestamp', 2, ssh_call),
+        ('SELECT 1', 1, sql_call),
+        ('_read_sql_state statements (identity, uptime, main PID, Galera variables and status, '
+         'GR variables and fallback, GR members and the 5.7 form)', 9, sql_call),
+        ('Group Replication VIEW_ID', 1, sql_call),
+        ('SFTP sign-in (INIT, VERSION, limits@openssh.com)', 1, sftp_sign_in),
+        ('SFTP small reads (pid file, /etc/hostname)', 2, sftp_small_read),
+        ('SFTP close (process wait and three reader joins)', 1, sftp_close),
+    )
+
+
+def _verify_poll_bound_s():
+    """Seconds one verification poll can take: the sum of its bounded calls."""
+    return int(math.ceil(sum(count * seconds for _name, count, seconds in _verify_poll_calls())))
 
 
 def _verify_after(workspace, pre, cancel_event):
@@ -2449,12 +2613,14 @@ def _verify_after(workspace, pre, cancel_event):
                         local_state=_int_val(g_status_now.get('wsrep_local_state')),
                         detail=detail,
                     ), None
-                if svc is not None and svc_active == 'failed':
-                    return dict(
-                        last_snapshot,
-                        state='failed',
-                        detail='The service %s entered failed state during verification.' % unit,
-                    ), None
+            # systemctl restart and start block until the start job finishes, so after
+            # exit 0 a failed unit is a new failure on every kind, not a stale state.
+            if svc is not None and svc_active == 'failed':
+                return dict(
+                    last_snapshot,
+                    state='failed',
+                    detail='The service %s entered failed state during verification.' % unit,
+                ), None
 
             if active_ok and restarted_ok and sql_ping_ok and proof_ok:
                 try:
@@ -2515,8 +2681,21 @@ def _verify_after(workspace, pre, cancel_event):
                     before_total = before_gr_total if before_gr_total is not None and before_gr_total > 0 else 0
                     min_members = max(2, before_total // 2 + 1)
                     quorum_base = max(len(members), before_total)
-                    if (local_m and local_m.get('state') == 'ONLINE'
-                            and len(members) >= min_members and len(online) > quorum_base // 2):
+                    quorum_ok = bool(local_m and local_m.get('state') == 'ONLINE'
+                                     and len(members) >= min_members and len(online) > quorum_base // 2)
+                    rejoin = None
+                    if quorum_ok:
+                        try:
+                            rejoin = _gr_rejoin_problem(
+                                sql_state, pre.get('gr_view_fixed'), pre.get('gr_member_ids_before'),
+                                lambda: _read_gr_view_fixed(workspace, pre['ctx']['route'], guard=poll_guard,
+                                                            session_password=pre.get('session_password')),
+                            )
+                        except RemoteActionRefusal as exc:
+                            return refusal_verification(exc)
+                        if rejoin is not None and rejoin[0] == 'failed':
+                            return dict(last_snapshot, state='failed', member_state='ONLINE', detail=rejoin[1]), None
+                    if quorum_ok and rejoin is None:
                         new_role = local_m.get('role') or None
                         switched = bool(before_gr_role == 'PRIMARY' and new_role and new_role != 'PRIMARY')
                         detail = 'The service is running, proved, and ONLINE in Group Replication (%s).' % (new_role or 'ONLINE')
@@ -2970,11 +3149,13 @@ def run(payload, workspace):
         audit_outcome = vstate if vstate in ('failed', 'timeout', 'cancelled', 'joining') else 'ok'
         prog_states = ['failed'] if vstate == 'failed' else ['done']
         prog_status = 'failed' if vstate == 'failed' else 'done'
+        # The command exited 0 (the step outcome stays ok), but a failed verification
+        # fails the action: status and outcome say so, like the progress and audit.
         response = {
             'schema': RESULT_SCHEMA,
             'action': action,
-            'status': 'done',
-            'outcome': 'ok',
+            'status': 'failed' if vstate == 'failed' else 'done',
+            'outcome': 'failed' if vstate == 'failed' else 'ok',
             'message': msg,
             'audit_id': audit.id,
             'progress_id': progress_id,
@@ -3057,6 +3238,44 @@ def cancel(payload, workspace):
     return {'cancelled': True}
 
 
+def _acknowledge_cluster_scope(workspace, connection, profile_id, ctx):
+    """The Galera cluster UUID or Group Replication group of this member, read live.
+
+    The same reads plan uses: wsrep_cluster_state_uuid of a Galera member and
+    group_replication_group_name, plus the group this server's own saved
+    identity names (Service Start uses it for a stopped member). A failed read
+    is not a negative: ``readable`` is False and only node-scoped claims match.
+    """
+    scope = {'galera_cluster_uuid': None, 'gr_group_name': None, 'readable': False}
+    saved_group = galera_recovery._uuid(_saved_identity(ctx['profile']).get('gr_group_name'))
+    session_password = (connection.get('password')
+                        if isinstance(connection.get('password'), str) and connection.get('password')
+                        and ctx['active']['id'] == profile_id else None)
+
+    def guard():
+        _recheck_consent(workspace.store, connection, profile_id, ctx)
+
+    try:
+        state = _read_sql_state(workspace, ctx['route'], guard=guard, read_cluster=True,
+                                session_password=session_password)
+    except RemoteActionRefusal:
+        raise
+    except Exception:
+        state = None
+    if state is not None and state['sql'].get('answered'):
+        scope['readable'] = True
+        g_vars = state.get('galera_vars') or {}
+        g_status = state.get('galera_status') or {}
+        wsrep_on = _bool_var(g_vars.get('wsrep_on'))
+        if wsrep_on is True or (wsrep_on is not False
+                                and g_status.get('wsrep_cluster_status') in ('Primary', 'non-Primary')):
+            scope['galera_cluster_uuid'] = galera_recovery._uuid(g_status.get('wsrep_cluster_state_uuid'))
+        scope['gr_group_name'] = galera_recovery._uuid((state.get('gr_vars') or {}).get('group_replication_group_name'))
+    if scope['gr_group_name'] is None:
+        scope['gr_group_name'] = saved_group
+    return scope
+
+
 def acknowledge(payload, workspace):
     """Resolve abandoned pending host-command audits after SSH, verification and after-report wait."""
     _check_workspace(workspace)
@@ -3070,6 +3289,7 @@ def acknowledge(payload, workspace):
     unit = (link.get('unit') or (link.get('last_proved') or {}).get('unit')) if isinstance(link, dict) else None
     galera_node = workspace.store.galera_node_effective(profile_id)
     gcomm_uuid = ((galera_node or {}).get('install_provenance') or {}).get('gcomm_uuid')
+    scope = _acknowledge_cluster_scope(workspace, connection, profile_id, ctx)
 
     store_path = os.path.abspath(str(workspace.store.path))
     busy_keys = [_run_key(workspace, profile_id)]
@@ -3087,12 +3307,19 @@ def acknowledge(payload, workspace):
         conn = workspace.store._transaction()
         try:
             _recheck_consent(workspace.store, connection, profile_id, ctx)
-            rows = list(_pending_rows(profile_id, ssh_id, unit, workspace, connection=conn, gcomm_uuid=gcomm_uuid))
+            # A cluster-scoped claim blocks every member of its cluster (plan refuses
+            # pending_audit), so the member it blocks may acknowledge it too, under
+            # the same wait rule.
+            rows = list(_pending_rows(
+                profile_id, ssh_id, unit, workspace, connection=conn, gcomm_uuid=gcomm_uuid,
+                galera_cluster_uuid=scope['galera_cluster_uuid'], gr_group_name=scope['gr_group_name'],
+            ))
             if not rows:
-                raise RemoteActionRefusal(
-                    'This node has no pending host-command audit to acknowledge.',
-                    code='no_pending',
-                )
+                message = 'This node has no pending host-command audit to acknowledge.'
+                if not scope['readable']:
+                    message += (' Its cluster could not be read, so claims on other members of its cluster '
+                                'were not checked: acknowledge such a claim from the member the refusal names.')
+                raise RemoteActionRefusal(message, code='no_pending')
             for row in rows:
                 target = row.get('target') or {}
                 if not isinstance(target, dict):
@@ -3116,7 +3343,9 @@ def acknowledge(payload, workspace):
                     is_galera = (ckind == 'galera'
                                  or (isinstance(action_name, str) and action_name.startswith('galera_')))
                     verify_wait = VERIFY_GALERA_TIMEOUT_S if is_galera else VERIFY_TIMEOUT_S
-                    verify_poll_grace = 2 * SSH_READ_TIMEOUT + 2 * SQL_TIMEOUT + SSH_READ_TIMEOUT
+                    # The last poll can start just before the verification deadline and
+                    # then make every bounded call of a poll (SEC N6).
+                    verify_poll_grace = _verify_poll_bound_s()
                     after_report_wait = SQL_TIMEOUT + 11 * remote_service.TIMEOUT
                     wait += verify_wait + verify_poll_grace + after_report_wait
                 if spawned_at is None:

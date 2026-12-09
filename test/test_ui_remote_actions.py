@@ -369,7 +369,7 @@ class RoutePlanRunTests(RouteHarness):
         self.assertEqual((status, body['code']), (400, 'pending_audit'))
         status, body = self.post(BASE + 'acknowledge', {'connection': self._conn_dict(), 'profile_id': 'p1'})
         self.assertEqual((status, body['code']), (400, 'too_soon'))
-        old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=2000)).isoformat()
+        old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=3000)).isoformat()
         connection = self.store._transaction()
         try:
             row = connection.execute('SELECT target FROM audit WHERE id = ?', (pending_id,)).fetchone()

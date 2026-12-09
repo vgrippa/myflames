@@ -120,7 +120,7 @@ class Phase2ReReviewFixesTests(unittest.TestCase):
         self.write_handler = arm_drift
         with mock.patch.object(remote_service, 'read_service', side_effect=spy_read):
             res2 = self._run(planned2)
-        self.assertEqual(res2['status'], 'done')
+        self.assertEqual(res2['status'], 'failed')
         self.assertEqual(res2['steps'][0]['verification']['state'], 'failed')
         self.assertIsNone(res2['after_report'])
         self.assertEqual(read_calls, [])
@@ -666,7 +666,7 @@ class ClusterReReviewFixesTests(ClusterActionsHarness):
         # Age attempted_at and spawned_at past SSH + verification + after-report + PENDING_MARGIN.
         old_iso = (
             datetime.datetime.now(datetime.timezone.utc)
-            - datetime.timedelta(seconds=2000)
+            - datetime.timedelta(seconds=3000)
         ).isoformat()
         conn = store1._transaction()
         try:

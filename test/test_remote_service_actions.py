@@ -1277,7 +1277,7 @@ class Phase2LifecycleAndAbuseTests(RemoteActionsHarness):
         self.assertEqual(ctx_soon.exception.code, 'too_soon')
 
         # Age the pending claim past RUN_TIMEOUT + PENDING_MARGIN -> acknowledge succeeds!
-        old_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=2000)).isoformat()
+        old_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=3000)).isoformat()
         conn = self.store._transaction()
         try:
             row = conn.execute('SELECT target FROM audit WHERE id = ?', (pending_id,)).fetchone()

@@ -1044,7 +1044,7 @@ class RMBR_A_F2_BootstrapConcurrencyTests(BootstrapRejoinHarness):
             connection=self._conn_dict('n1'), safety={'type': 'production', 'read_only': False},
         )
         old_ts = (datetime.datetime.now(datetime.timezone.utc)
-                  - datetime.timedelta(seconds=2000)).isoformat()
+                  - datetime.timedelta(seconds=3000)).isoformat()
         stale.attempt(
             ['sudo -n -- galera_new_cluster'],
             target={

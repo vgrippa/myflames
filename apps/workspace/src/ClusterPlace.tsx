@@ -973,7 +973,14 @@ type HostOutcomeRecord = {
   result: RemoteActionResult;
 };
 
-function hostOutcomeMark(result: RemoteActionResult): { tone: Tone; label: string } {
+/** The status mark kept after the review sheet closes, in the order the sheet's
+ * outcome summary uses: a failed verification is checked before any Done label.
+ * Phase 2 returns status failed, ic_restart_member status done with outcome
+ * failed; the command itself exited 0 in both. */
+export function hostOutcomeMark(result: RemoteActionResult): { tone: Tone; label: string } {
+  if (result.status === "done" && result.steps.some((s) => s.verification?.state === "failed")) {
+    return { tone: "problem", label: "Failed" };
+  }
   if (result.status === "done") {
     if (result.steps.some((s) => s.verification?.state === "joining")) {
       return { tone: "watch", label: "Done (still syncing)" };

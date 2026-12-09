@@ -278,6 +278,12 @@ class _FakeSqlConn(object):
             if isinstance(val, Exception):
                 raise val
             return val if val is not None else []
+        if sql == remote_actions.SQL_GR_VIEW_ID:
+            # A Group Replication member reports its group view; other servers have no row.
+            val = state.get('gr_view_id', [['17000000001234567:3']] if state.get('gr_members') else [])
+            if isinstance(val, Exception):
+                raise val
+            return val
         raise AssertionError('Unexpected SQL: ' + sql)
 
 
@@ -1651,7 +1657,7 @@ class Phase3AbuseTests(ClusterActionsHarness):
 
         # Backdate spawned_at past SSH + verification + after-report + PENDING_MARGIN -> acknowledge clears claim.
         old_ts = (datetime.datetime.now(datetime.timezone.utc)
-                  - datetime.timedelta(seconds=2000)).isoformat()
+                  - datetime.timedelta(seconds=3000)).isoformat()
         conn = self.store._transaction()
         try:
             row = conn.execute('SELECT target FROM audit WHERE id = ?', (stale_audit.id,)).fetchone()

@@ -237,21 +237,27 @@ class RemoteOutcomesTests(ClusterActionsHarness):
         self.assertEqual(ctx_ic.exception.code, 'too_soon')
         dbops.complete(self.store, aid_ic, 'unknown', outcome='unknown')
 
-        # 2b. With production verify timeouts (120 s vs 300 s), 1450 s clears non-Galera but still blocks Galera.
+        # 2b. With production verify timeouts (120 s vs 300 s), an age between the two waits
+        # clears non-Galera but still blocks Galera. The last poll's bound is the sum of its
+        # bounded calls (SEC N6), so the waits are 2143 s and 2323 s with today's timeouts.
+        base = (cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN
+                + remote_actions._verify_poll_bound_s() + remote_actions.SQL_TIMEOUT
+                + 11 * remote_service.TIMEOUT)
+        between = base + 120 + 10
         with mock.patch.object(remote_actions, 'VERIFY_TIMEOUT_S', 120), \
              mock.patch.object(remote_actions, 'VERIFY_GALERA_TIMEOUT_S', 300):
-            aid_gal = _insert_pending('galera_rejoin', 'galera', 1450)
+            aid_gal = _insert_pending('galera_rejoin', 'galera', between)
             with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_gal:
                 remote_actions.acknowledge({'connection': self._conn_dict('n1'), 'profile_id': 'n1'}, self.workspace)
             self.assertEqual(ctx_gal.exception.code, 'too_soon')
             dbops.complete(self.store, aid_gal, 'unknown', outcome='unknown')
 
-            aid_svc = _insert_pending('service_restart', None, 1450)
+            aid_svc = _insert_pending('service_restart', None, between)
             svc_ack = remote_actions.acknowledge({'connection': self._conn_dict('n1'), 'profile_id': 'n1'}, self.workspace)
             self.assertEqual(svc_ack, {'acknowledged': True, 'audit_id': aid_svc})
 
         # 3. Once aged past SSH + verification + after-report + PENDING_MARGIN, acknowledge succeeds.
-        aid_ok = _insert_pending('galera_rejoin', 'galera', 1800)
+        aid_ok = _insert_pending('galera_rejoin', 'galera', base + remote_actions.VERIFY_GALERA_TIMEOUT_S + 10)
         ack_res = remote_actions.acknowledge({'connection': self._conn_dict('n1'), 'profile_id': 'n1'}, self.workspace)
         self.assertEqual(ack_res, {'acknowledged': True, 'audit_id': aid_ok})
 
