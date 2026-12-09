@@ -67,16 +67,50 @@ Verified against server source (mysql-server 9.7 "M/", mariadb-server 13.0
   reset (see health.py for both engines' refusal counters).
 """
 import re
+import time
 
 from .server_info import product_name, server_label
 from .connector import ConnectorError
-from .dbops import redact
+from .dbops import CREDENTIAL_MESSAGE_OMITTED, _credential_message, redact
 from .discover import _processlist_source
 from .health import CONNECTIONS_USED_PCT, _grade
 from .perf_common import _count_text, _duration_text, _number, _round
 from .locks import (transaction_scope, is_mdl_wait_state, is_group_replication_command,
                     GROUP_REPLICATION_KILL_REASON, _identity_projection, _identity_row)
 from .perf_common import Reader, Server, base_report, denied, reason, show_variables
+
+#: CPU-time budget for redacting one report's statement text; once spent (or on
+#: an unexpected redaction error), remaining text fails closed to REDACT_OMITTED.
+REDACT_CPU_BUDGET_S = 0.5
+REDACT_OMITTED = "[redacted] (statement omitted)"
+
+
+class _RedactBudget(object):
+    """Bound CPU time spent projecting statement text through redaction."""
+
+    def __init__(self, limit_s=None):
+        self.limit_s = REDACT_CPU_BUDGET_S if limit_s is None else limit_s
+        self.used_s = 0.0
+        self.exhausted = self.limit_s <= 0.0
+
+    def redact(self, text):
+        """Return ``(projected_text, changed, omitted)``."""
+        if text is None:
+            return None, False, False
+        if self.exhausted:
+            return REDACT_OMITTED, True, True
+        t0 = time.process_time()
+        try:
+            out = redact(text)
+        except Exception:
+            return REDACT_OMITTED, True, True
+        finally:
+            self.used_s += time.process_time() - t0
+            if self.used_s >= self.limit_s:
+                self.exhausted = True
+        if not isinstance(out, str):
+            return REDACT_OMITTED, True, True
+        return out, out != text, False
 
 SCHEMA_VERSION = "sessions-1.0"
 #: Sessions statements carry the myflames prefix so ``top`` excludes them.
@@ -313,7 +347,7 @@ def _last_statements(reader, server, idle, notes):
     for row in rows:
         session = by_id.get(_int(row[0]) if row else None)
         if session is not None and len(row) > 1 and row[1]:
-            session["last_statement"] = redact(row[1])
+            session["last_statement"] = row[1]
     if not rows and server.engine == "mariadb":
         notes.append("The last statement of a session idle in a transaction needs the events_statements_current "
                      "consumer, which MariaDB ships off even with Performance Schema on.")
@@ -415,14 +449,31 @@ def sessions_history(conn, connection_id):
         if denied(exc) or _needs_process(exc):
             return unavailable("This account cannot read Performance Schema statement history or its setup.")
         raise
+    budget = _RedactBudget()
     for row in rows[:HISTORY_LIMIT]:
         row = list(row) + [None] * (8 - len(row))
         timer = _number(row[2])
-        result["statements"].append({"event_id": row[0], "sql": redact(row[1][:TEXT_CAP]) if row[1] else None,
+        raw_sql = row[1][:TEXT_CAP] if row[1] else None
+        sql_text, sql_changed, _ = budget.redact(raw_sql)
+        errors = _int(row[5])
+        errno = _int(row[6])
+        raw_msg = row[7]
+        has_error = bool((errors and errors > 0) or (errno and errno > 0))
+        if raw_msg:
+            if sql_changed and has_error:
+                # Follow AuditTrail.complete: localized ER_WRONG_VALUE_FOR_VAR
+                # and 1064 syntax echoes can carry the rejected credential in
+                # any lc_messages language, so keep only the error number.
+                message = _credential_message(raw_msg, errno)
+            else:
+                message, _, _ = budget.redact(raw_msg)
+        else:
+            message = raw_msg
+        result["statements"].append({"event_id": row[0], "sql": sql_text,
                                      "duration_ms": timer / 1000000000.0 if timer is not None else None,
                                      "rows_examined": _int(row[3]), "rows_sent": _int(row[4]),
-                                     "errors": _int(row[5]), "errno": _int(row[6]),
-                                     "message": redact(row[7]) if row[7] else row[7]})
+                                     "errors": errors, "errno": errno,
+                                     "message": message})
     result["available"] = True
     if not rows:
         result["reason"] = "No completed statements are retained for this session."
@@ -437,18 +488,18 @@ def _session(row, engine, source, trx):
     user, host, command, state = row[1], row[2], row[4] or "", row[6] or None
     seconds = _number(row[5])
     raw_info = row[7]
-    info = redact(raw_info) if raw_info else raw_info
     length = _int(row[8])
     client_host, client_port = split_host(host)
     kind = thread_kind(user, command, state)
-    # Check raw byte length before redacting so shortened secrets keep truncation status.
+    # Keep raw_info here so transaction_scope and own_connection run on raw
+    # text; _project_sessions redacts only the rows the report returns.
     truncated = bool(raw_info and length is not None and length > len(raw_info.encode("utf-8"))) or bool(
         raw_info and source == "performance_schema.processlist" and len(raw_info.encode("utf-8")) >= PS_INFO_BYTES)
     session = {
         "id": _int(row[0]), "user": user, "host": host, "client_host": client_host,
         "client_port": client_port, "db": row[3], "command": command,
         "time_s": _round(float(seconds), 3) if seconds is not None else None, "state": state,
-        "info": info, "info_short": _short(info) if info else None, "info_truncated": truncated,
+        "info": raw_info, "info_short": None, "info_truncated": truncated,
         "thread_kind": kind, "trx": None, "lock_wait": None, "last_statement": None, "progress": None,
         "memory_used": None, "rows_examined": None, "ddl": None,
         "kill_blocked_reason": GROUP_REPLICATION_KILL_REASON if is_group_replication_command(command) else None,
@@ -476,7 +527,7 @@ def _assess(session):
     trx = session["trx"]
     seconds = session["time_s"]
     system = session["thread_kind"] != "client"
-    own = bool(session["info"] and MYFLAMES_TAG in session["info"])
+    own = bool(session["info"] and session["info"].lstrip().startswith(MYFLAMES_TAG))
     if system:
         flags.append("system_thread")
     if own:
@@ -551,6 +602,30 @@ def _assess(session):
         session["lock_status"] = None
         session["lock_detail"] = None
     return session
+
+
+def _project_sessions(listed):
+    """Project info, info_short and last_statement through budgeted redaction
+    for the rows a report returns."""
+    budget = _RedactBudget()
+    for s in listed:
+        raw_info = s["info"]
+        if raw_info:
+            info, info_changed, _ = budget.redact(raw_info)
+            s["info"] = info
+            s["info_short"] = _short(info) if info else None
+            s["info_redacted"] = info_changed
+        else:
+            s["info_short"] = None
+            s["info_redacted"] = False
+        raw_last = s["last_statement"]
+        if raw_last:
+            last, last_changed, _ = budget.redact(raw_last)
+            s["last_statement"] = last
+            s["last_statement_redacted"] = last_changed
+        else:
+            s["last_statement_redacted"] = False
+    return listed
 
 
 def _matches(session, filters):
@@ -801,7 +876,7 @@ def sessions_report(conn, active_only=True, user=None, host=None, db=None, min_s
     matched.sort(key=lambda s: (-SEVERITY.get(s["status"], 0), -(s["time_s"] or 0), s["id"] or 0))
     if locked_only:
         matched.sort(key=lambda s: (not s["root_blocker"], -s["blocks_total"]))
-    listed = matched[:limit]
+    listed = _project_sessions(matched[:limit])
 
     def ids(flag, seconds):
         chosen = [s for s in matched if flag in s["flags"] and "own_connection" not in s["flags"]]

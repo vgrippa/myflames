@@ -59,6 +59,43 @@ import hashlib
 import math
 import os
 import re
+import time
+
+from .dbops import redact
+from .discover import _restore_digest_placeholders
+
+#: CPU-time budget for redacting one slow-log report's shown statements; once
+#: spent (or on an unexpected redaction error), remaining text fails closed.
+REDACT_CPU_BUDGET_S = 0.5
+REDACT_OMITTED = "[redacted] (statement omitted)"
+
+
+class _RedactBudget(object):
+    """Bound CPU time spent projecting statement text through redaction."""
+
+    def __init__(self, limit_s=None):
+        self.limit_s = REDACT_CPU_BUDGET_S if limit_s is None else limit_s
+        self.used_s = 0.0
+        self.exhausted = self.limit_s <= 0.0
+
+    def redact(self, text):
+        """Return ``(projected_text, changed, omitted)``."""
+        if text is None:
+            return None, False, False
+        if self.exhausted:
+            return REDACT_OMITTED, True, True
+        t0 = time.process_time()
+        try:
+            out = redact(text)
+        except Exception:
+            return REDACT_OMITTED, True, True
+        finally:
+            self.used_s += time.process_time() - t0
+            if self.used_s >= self.limit_s:
+                self.exhausted = True
+        if not isinstance(out, str):
+            return REDACT_OMITTED, True, True
+        return out, out != text, False
 
 SCHEMA_VERSION = "slow-log-1.0"
 #: The largest file read (bytes).
@@ -1240,18 +1277,47 @@ def build_report(aggregator, stats, source, order="total", limit=DEFAULT_LIMIT, 
     items.sort(key=lambda s: (-_sort_value(s, key), -s["total_ms"], s["digest_text"]))
     shown = items[:limit]
     rest = items[limit:]
+    budget = _RedactBudget()
     for item in shown:
-        text = item["sample_text"] or item["digest_text"]
+        raw_digest = item["digest_text"]
+        raw_sample = item["sample_text"]
+        redacted_sample, sample_changed, sample_omitted = budget.redact(raw_sample)
+        redacted_digest, digest_changed, digest_omitted = budget.redact(raw_digest)
+        if digest_changed and not digest_omitted:
+            redacted_digest = _restore_digest_placeholders(raw_digest, redacted_digest)
+            digest_changed = redacted_digest != raw_digest
         if item["admin"]:
             item["capture_problem"] = "Administrator commands are not statements a plan can be read for."
             item["analysis_sql"] = None
             item["analysis_warning"] = ""
+        elif digest_omitted or (sample_omitted and raw_sample is not None):
+            item["capture_problem"] = "Statement text was omitted after the redaction time limit."
+            item["analysis_sql"] = None
+            item["analysis_warning"] = ""
         else:
-            projection = prepare(text if not item["sample_truncated"] else item["digest_text"],
-                                 engine=engine, server_version=server_version)
+            # Check raw text; when the sample was redacted, prepare() uses the
+            # normalized raw fingerprint so secrets or '[redacted]' never enter
+            # analysis_sql.
+            source_sql = (
+                raw_sample if raw_sample and not item["sample_truncated"] and not sample_changed
+                else raw_digest
+            )
+            projection = prepare(source_sql, engine=engine, server_version=server_version)
             item["capture_problem"] = projection["problem"] or None
-            item["analysis_sql"] = projection["sql"] if projection["converted"] else None
+            analysis_sql = projection["sql"] if projection["converted"] else None
+            if analysis_sql is not None and (digest_changed or sample_changed):
+                analysis_sql, _, analysis_omitted = budget.redact(analysis_sql)
+                if analysis_omitted:
+                    analysis_sql = None
+                    item["capture_problem"] = "Statement text was omitted after the redaction time limit."
+            item["analysis_sql"] = analysis_sql
             item["analysis_warning"] = projection["warning"]
+        item["digest_text"] = redacted_digest
+        if digest_changed:
+            item["fingerprint_id"] = fingerprint_id(redacted_digest)
+        item["sample_text"] = redacted_sample
+        if item["sample"] is not None:
+            item["sample"]["text"] = redacted_sample
         item["source"] = source.get("kind_name")
     total_us = sum(g.total for g in aggregator.groups.values()) + aggregator.overflow["total_us"]
     executions = aggregator.matched

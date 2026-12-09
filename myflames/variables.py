@@ -104,6 +104,7 @@ import json
 import math
 import re
 import secrets
+import time
 from decimal import Decimal, DecimalException, localcontext
 
 from . import dbops, mysql_sysvars
@@ -1338,13 +1339,18 @@ def _caveats(v, mode, normalized):
         out.append("At startup the server applies mysqld-auto.cnf after the option files, so this value wins over "
                    "my.cnf until RESET PERSIST %s." % name)
         if _is_sensitive(v):
-            # Without a keyring component, the server stores a persisted sensitive
-            # value in plain text in mysqld-auto.cnf and only emits warning 4098
-            # (M/sql/persisted_variable.cc:496-507,
+            # SET PERSIST writes to mysqld-auto.cnf; the server encrypts the
+            # value only when it marks the variable SENSITIVE and a keyring
+            # component is loaded, otherwise storing plain text (for a
+            # SENSITIVE variable it then warns 4098 or refuses when
+            # persist_sensitive_variables_in_plaintext is OFF;
+            # M/sql/persisted_variable.cc:494-507, 529-545, 741-800,
             # M/share/messages_to_clients.txt:9762-9763;
             # villagesql-server mysql-test/suite/villagesql/extension/vsql-sys-vars/r/sys_var_sensitive.result:80-85).
-            out.append("Without a keyring component, the server stores the value in plain text in "
-                       "mysqld-auto.cnf and only warns (unless persist_sensitive_variables_in_plaintext is OFF).")
+            out.append("SET PERSIST writes the value to mysqld-auto.cnf. The server encrypts it there only "
+                       "when it marks the variable SENSITIVE and a keyring component is loaded; otherwise it "
+                       "is stored in plain text (for a SENSITIVE variable the server then warns, or refuses "
+                       "when persist_sensitive_variables_in_plaintext is OFF).")
     if name == "innodb_buffer_pool_size" and mode in ("global", "persist"):
         if engine == "mysql":
             related = v.get("related") or {}
@@ -1891,12 +1897,13 @@ class _SensitiveAudit(object):
     def __init__(self, audit):
         self.audit = audit
         self._problem_messages = []
+        self._pending_scrub = None
 
     def __getattr__(self, name):
         return getattr(self.audit, name)
 
     def __setattr__(self, name, value):
-        if name in ('audit', '_problem_messages'):
+        if name in ('audit', '_problem_messages', '_pending_scrub'):
             object.__setattr__(self, name, value)
         else:
             setattr(self.audit, name, value)
@@ -1952,15 +1959,45 @@ class _SensitiveAudit(object):
             "verified": dbops._json(self._safe(verified), password),
         }
         try:
-            return bool(store.audit_complete(inner.id, fields))
+            ok = bool(store.audit_complete(inner.id, fields))
         except Exception:
-            return False
+            ok = False
+        self._pending_scrub = None if ok else fields
+        return ok
 
     def complete(self, status, outcome=None, error=None, message=None, **kwargs):
         if 'after' in kwargs:
             self._remember_problems(kwargs['after'])
             kwargs['after'] = self._safe(kwargs['after'])
         code = dbops.error_code(str(error)) if error is not None else None
+        pending_scrub = self._pending_scrub
+        inner = self.audit
+        if pending_scrub is not None:
+            if getattr(inner, "id", None) is None or getattr(inner, "finished", False):
+                return None
+            store = getattr(inner, "store", None)
+            if store is not None and hasattr(store, "audit_complete"):
+                inner.finished = True
+                started = getattr(inner, "started", None)
+                duration = (time.monotonic() - started) * 1000.0 if started is not None else None
+                password = getattr(inner, "password", None)
+                fields = dbops._finish_fields(
+                    status,
+                    outcome=outcome,
+                    error=code,
+                    message=self._message(),
+                    rows_affected=kwargs.get("rows_affected"),
+                    after=kwargs.get("after"),
+                    duration_ms=duration,
+                    password=password,
+                )
+                fields.update(pending_scrub)
+                try:
+                    store.audit_complete(inner.id, fields)
+                    self._pending_scrub = None
+                except Exception:
+                    pass
+                return None
         return self.audit.complete(status, outcome=outcome, error=code,
                                    message=self._message(), **kwargs)
 

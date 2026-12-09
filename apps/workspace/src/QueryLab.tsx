@@ -48,6 +48,8 @@ import { delimiterAt, describeTarget, insertDefaults, runTarget, selectColumnRef
 import {
   digestName,
   digestQuery,
+  isRedactedSql,
+  REDACTED_SQL_NOTICE,
   fillNotice,
   shortDigest,
   skeleton,
@@ -1002,7 +1004,7 @@ export const QueryLab = forwardRef<
     },
     openSql: (sql: string, options?: SqlOpenOptions) =>
       options?.append && !options.indexOrigin && (!options.from || options.from === connectionKey(tabConnection))
-        ? appendStatement(sql) : openStatement(sql, options?.indexOrigin, options?.from),
+        ? appendStatement(sql) : openStatement(sql, options?.indexOrigin, options?.from, options?.notice),
     openShowCreate: (kind: "procedure" | "function" | "trigger" | "event", schema: string, name: string) =>
       openStatement(showCreateSql(kind, schema, name)),
     closeTab: (id: string) => {
@@ -1144,7 +1146,7 @@ export const QueryLab = forwardRef<
     setError("");
     setStatus("");
     if (refused) {
-      setStatus(`Loaded the statement into a new tab. Run analysis cannot run it: ${refused}. Explain can ask the server for its plan.`);
+      setStatus(`Loaded the statement into a new tab. Run analysis cannot run it: ${refused}. Explain can ask the server for its plan.${isRedactedSql(next.sql) ? ` ${REDACTED_SQL_NOTICE} Review it before running.` : ""}`);
       window.setTimeout(() => editor.current?.focus());
       return;
     }
@@ -1161,9 +1163,10 @@ export const QueryLab = forwardRef<
     }
     if (action === "open") {
       setStatus(
-        q.fromSample
+        (q.fromSample
           ? "Loaded the sample statement into a new tab. Review it, then run Explain."
-          : "Loaded the normalized statement into a new tab. Review it, then run Explain.",
+          : "Loaded the normalized statement into a new tab. Review it, then run Explain.")
+        + (isRedactedSql(q.sql) ? ` ${REDACTED_SQL_NOTICE} It is never run as is.` : ""),
       );
       window.setTimeout(() => {
         editor.current?.focus();
@@ -2485,7 +2488,7 @@ export const QueryLab = forwardRef<
     if (narrow) setSheet("");
   }
   /** Open *statement* in a new tab, selected, without running it. */
-  function openStatement(statement: string, indexOrigin?: SuggestedIndexOrigin, from?: string) {
+  function openStatement(statement: string, indexOrigin?: SuggestedIndexOrigin, from?: string, notice?: string) {
     const opened = openingTarget(indexOrigin?.target.key || from);
     if (!opened) {
       setError("The connection changed. Refresh the statements before opening the suggested index.");
@@ -2508,6 +2511,8 @@ export const QueryLab = forwardRef<
       },
     ]);
     setTabId(id);
+    // Text that holds [redacted] is not what the server ran: say so, run nothing.
+    if (notice || isRedactedSql(body)) setStatus(`Opened in a new tab. ${notice || REDACTED_SQL_NOTICE} Review it before running.`);
     window.requestAnimationFrame(() => {
       editor.current?.setSelection(0, normalizeEol(body).length, { focus: true });
     });

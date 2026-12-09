@@ -854,6 +854,8 @@ export type TopStatement = {
   sort_merge_passes: number;
   sample_text: string | null;
   sample_truncated: boolean;
+  /** True when the server replaced a credential in the sample with [redacted]. */
+  sample_redacted?: boolean;
   first_seen: string | null;
   last_seen: string | null;
   flags: string[];

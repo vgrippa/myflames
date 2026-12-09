@@ -119,7 +119,7 @@ export type VariableChange = {
 
 const MODE_ORDER: VariableMode[] = ["global", "persist", "persist_only", "session", "reset_persist"];
 const SECRET_SESSION_REASON = "myflames does not put secret values in a Query tab, which is saved on this computer. Run SET SESSION in your own client.";
-const SECRET_PERSIST_CAVEAT = "Without a keyring component, the server stores the value in plain text in mysqld-auto.cnf and only warns (unless persist_sensitive_variables_in_plaintext is OFF).";
+const SECRET_PERSIST_CAVEAT = "SET PERSIST writes the value to mysqld-auto.cnf. The server encrypts it there only when it marks the variable SENSITIVE and a keyring component is loaded; otherwise it is stored in plain text (for a SENSITIVE variable the server then warns, or refuses when persist_sensitive_variables_in_plaintext is OFF).";
 const MODES: Record<VariableMode, { label: string; hint: string; verb: string; confirm: string }> = {
   global: { label: "Now only", hint: "SET GLOBAL: until the server restarts.", verb: "SET GLOBAL", confirm: "Set globally" },
   persist: {

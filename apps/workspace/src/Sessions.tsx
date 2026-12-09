@@ -12,6 +12,8 @@ import { api, number, sessionHistory, type SessionHistory, type Connection, type
 import type { ServerKind } from "./session";
 import { connectionKey, useConnectionReads, type Bound } from "./binding";
 import { PriorityTable, Duration, engineLabel, ms } from "./PerfShared";
+import { isRedactedSql, REDACTED_SQL_NOTICE } from "./placeholders";
+import type { SqlOpenOptions } from "./statementThread";
 import { durationText } from "./duration";
 import { KillDialog, KillResultNote, followKill, useKillReport, killRollingBack, killPollDone, killReportMatches, manualKillRefresh, reconcileTransaction, reconcileKillState, killVia, useKillPrivilege, seconds, sendKill, type KillNote, type KillTarget, type Outcome } from "./Locks";
 import { MassKillDialog } from "./MassKillDialog";
@@ -266,7 +268,7 @@ export function SessionsView({
   onShowPlan: (id: number, from: Connection) => Promise<void>;
   onOpenView: (view: ServerKind) => void;
   /** Put a statement in the Query editor's current tab, without running it. */
-  onOpenSql?: (sql: string) => void;
+  onOpenSql?: (sql: string, options?: SqlOpenOptions) => void;
 }) {
   const [sourceMode, setSourceMode] = useState<"auto" | "show_processlist">("show_processlist");
   const [massKillOpen, setMassKillOpen] = useState(false);
@@ -1088,8 +1090,9 @@ export function SessionsView({
                     ...(v.explainable
                       ? [{ label: "Show plan", icon: "plan", disabled: actionsOff, onClick: () => { close(); void showPlan(v.id); } }]
                       : []),
+                    // A redacted statement opens with the saved-queries notice, never run as is.
                     ...(statement && onOpenSql
-                      ? [{ label: "Open in Query editor", icon: "query", onClick: () => { close(); onOpenSql(statement); } }]
+                      ? [{ label: "Open in Query editor", icon: "query", onClick: () => { close(); onOpenSql(statement, isRedactedSql(statement) ? { notice: REDACTED_SQL_NOTICE } : undefined); } }]
                       : []),
                     ...(isLocked(v) || v.trx
                       ? [{ label: "Open in Locks", icon: "lock", onClick: () => { close(); onOpenView("locks"); } }]

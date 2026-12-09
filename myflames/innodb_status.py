@@ -114,6 +114,7 @@ and 26.7.0 and MariaDB 11.4.13 and 13.0.2:
 """
 import re
 
+from . import dbops
 from .server_info import product_name, server_label
 from .connector import ConnectorError
 from .health import (HIT_RATIO_PCT, MIN_DISK_READS_PER_S, MIN_PAGE_REQUESTS, REDO_POINTS_MARIADB,
@@ -241,6 +242,15 @@ def _cap(text, limit):
     if text is None:
         return None, False
     return (text[:limit - 1] + "…", True) if len(text) > limit else (text, False)
+
+
+def _redact_cap(text, limit):
+    """Redact *text* and cap it to *limit* characters, preserving raw truncation."""
+    if text is None:
+        return None, False
+    raw_cut = len(text) > limit
+    capped, cut = _cap(dbops.redact(text), limit)
+    return capped, raw_cut or cut
 
 
 # ---- splitting -------------------------------------------------------------------
@@ -449,7 +459,7 @@ def parse_transactions(lines, engine="mysql"):
     def close():
         if trx is not None:
             body = "\n".join(statement).strip()
-            trx["statement"], trx["statement_truncated"] = _cap(body, TEXT_CAP) if body else (None, False)
+            trx["statement"], trx["statement_truncated"] = _redact_cap(body, TEXT_CAP) if body else (None, False)
 
     for raw in lines:
         line = raw.rstrip("\n")
@@ -549,7 +559,7 @@ def parse_foreign_key_error(lines, engine="mysql"):
                 continue
             statement.append(line)
     body = "\n".join(statement).strip()
-    out["statement"] = _cap(body, TEXT_CAP)[0] if body else None
+    out["statement"] = _redact_cap(body, TEXT_CAP)[0] if body else None
     match = _FK_TABLE.search(text)
     if match:
         out["table"] = match.group(1)
@@ -582,7 +592,8 @@ def parse_foreign_key_error(lines, engine="mysql"):
         out["kind"] = "other"
     else:
         out["kind"] = "other"
-        out["message"] = next((l.strip() for l in lines[1:] if l.strip()), None)
+        msg = next((l.strip() for l in lines[1:] if l.strip()), None)
+        out["message"] = dbops.redact(msg) if msg else None
     return out
 
 
@@ -1481,7 +1492,7 @@ def compute_report(text, variables, status, extra=None, raw=False):
         "parse": {"complete": parsed["ended"] and not missing, "sections_found": parsed["found"],
                   "unknown_sections": parsed["unknown"], "truncated_by_server": parsed["truncated_by_server"]},
         "rules": dict(RULES), "notes": notes,
-        "raw": {"text": _cap(text, RAW_CAP)[0], "truncated": len(text or "") > RAW_CAP} if raw else None,
+        "raw": (lambda text_cut: {"text": text_cut[0], "truncated": text_cut[1]})(_redact_cap(text, RAW_CAP)) if raw else None,
     })
     return report
 

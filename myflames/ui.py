@@ -4363,6 +4363,16 @@ def _log_unexpected_error(path, exc_info, payload=None):
     """
     import traceback
     from .dbops import redact, sensitive
+    from .variables import check_name
+
+    def _is_sensitive_var_name(raw):
+        if not isinstance(raw, str):
+            return False
+        try:
+            return sensitive(check_name(raw))
+        except ValueError:
+            return sensitive(raw.strip())
+
     try:
         text = "".join(traceback.format_exception(*exc_info))
         secrets = _secret_values(payload) | request_secrets.values()
@@ -4377,12 +4387,12 @@ def _log_unexpected_error(path, exc_info, payload=None):
                 variable = node.get("variable") if isinstance(node.get("variable"), dict) else None
                 plan = node.get("plan") if isinstance(node.get("plan"), dict) else None
                 is_secret_var = (
-                    (isinstance(name, str) and sensitive(name.strip()))
+                    _is_sensitive_var_name(name)
                     or bool(node.get("sensitive"))
                     or (expect is not None and ("value_bindings" in expect or bool(expect.get("sensitive"))))
                     or (variable is not None and (
                         bool(variable.get("sensitive"))
-                        or (isinstance(variable.get("name"), str) and sensitive(variable["name"].strip()))
+                        or _is_sensitive_var_name(variable.get("name"))
                     ))
                     or (plan is not None and bool(plan.get("sensitive")))
                 )

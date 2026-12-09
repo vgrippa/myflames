@@ -410,4 +410,49 @@ for (const rejected of [{ ...emptyLocks, captured_at: "2026-11-13T12:00:00Z" },
   assert.equal(guardedCurrent.current, beforeGuard, "the bound-report effect ignores stale or other-server evidence");
 }
 guardedHook.unmount();
+
+// 6. Redacted running statements stay equal across kill-1.0, Sessions, and Locks re-reads.
+const secretValue = "S3cretHash9f8e7d";
+const redactedStmt = "UPDATE accounts SET password = '[redacted]' WHERE region = 'eu'";
+const redactedNote = {
+  ...note,
+  target: { connection_id: 41, info: redactedStmt, trx_checked: true, trx: before },
+  after: {
+    present: true, command: "Query", trx_checked: true, trx_started: before.started,
+    trx_state: "RUNNING", same_trx: true, statement: redactedStmt,
+  },
+  outcome: [],
+};
+assert.equal(locks.killStateLine(redactedNote), null, "redacted kill-1.0 initial read does not claim Query ended");
+const sessionStillRedacted = sessions.reconcileKillNote(redactedNote, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: redactedStmt,
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(sessionStillRedacted.after.same_trx, true);
+assert.equal(locks.killStateLine(sessionStillRedacted), null, "redacted Sessions re-read of same running statement gives killStateLine null");
+const stmtRowSessions = locks.killEvidence(sessionStillRedacted).find(r => r.label === "Statement");
+assert.equal(stmtRowSessions.before, redactedStmt);
+assert.equal(stmtRowSessions.after, redactedStmt);
+assert.ok(!stmtRowSessions.before.includes(secretValue) && !stmtRowSessions.after.includes(secretValue));
+
+const locksStillRedacted = locks.reconcileKillNote(redactedNote, {
+  ...fresh,
+  transactions: [{ ...fresh.transactions[0], current_statement: redactedStmt }],
+  blocking_tree: [{ ...fresh.blocking_tree[0], query: redactedStmt }],
+});
+assert.equal(locksStillRedacted.after.same_trx, true);
+assert.equal(locks.killStateLine(locksStillRedacted), null, "redacted Locks re-read of same running statement gives killStateLine null");
+const stmtRowLocks = locks.killEvidence(locksStillRedacted).find(r => r.label === "Statement");
+assert.equal(stmtRowLocks.before, redactedStmt);
+assert.equal(stmtRowLocks.after, redactedStmt);
+
+const sessionEndedRedacted = sessions.reconcileKillNote(redactedNote, {
+  ...full,
+  sessions: [{ id: 41, command: "Sleep", state: "", info: null,
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(locks.killStateLine(sessionEndedRedacted)?.text, "Query ended; transaction and locks still open.");
+assert.equal(locks.killEvidence(sessionEndedRedacted).find(r => r.label === "Statement").after, "none");
+
 console.log("Kill reconciliation unit tests passed.");

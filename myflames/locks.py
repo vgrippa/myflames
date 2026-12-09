@@ -346,6 +346,26 @@ def _cap(text, limit):
     return text, False
 
 
+def _redact_sql(text, cache=None):
+    """Project SQL text through dbops.redact, preserving None/empty strings."""
+    if not text:
+        return text
+    if cache is not None:
+        if text not in cache:
+            cache[text] = dbops.redact(text)
+        return cache[text]
+    return dbops.redact(text)
+
+
+def _redact_cap(text, limit):
+    """Redact *text* and cap it to *limit* characters, preserving raw truncation."""
+    if text is None:
+        return None, False
+    raw_cut = len(text) > limit
+    capped, cut = _cap(dbops.redact(text), limit)
+    return capped, raw_cut or cut
+
+
 def innodb_lock_tables(engine, ver):
     """True when row locks come from information_schema.INNODB_LOCKS and
     INNODB_LOCK_WAITS: on MariaDB, and on MySQL before 8.0.1 (MySQL 5.7),
@@ -626,14 +646,18 @@ def alter_table_preflight(conn, schema, table, engine, version, ps_on, limit=500
     # lower_case_table_names can normalize the user's identifier casing.
     target_locks = list(r.mdl_locks)
     owners = {m["connection_id"] for m in target_locks if m["status"] == "GRANTED"}
+    redacted = {}
     result.update(metadata_locks=target_locks,
-                  transactions=[t for t in r.trx if t["connection_id"] in owners],
-                  unattributed_transactions=[t for t in r.trx if t["connection_id"] not in owners],
+                  transactions=[dict(t, query=_redact_sql(t["query"], redacted))
+                                for t in r.trx if t["connection_id"] in owners],
+                  unattributed_transactions=[dict(t, query=_redact_sql(t["query"], redacted))
+                                             for t in r.trx if t["connection_id"] not in owners],
                   metadata_known=r.caps["metadata_locks"], transactions_known=r.caps["transactions"],
                   truncated=any(r.truncated.values()))
     try:
         _read_sessions(conn, r)
-        result["sessions"] = [v for k, v in r.sessions.items() if k in owners]
+        result["sessions"] = [dict(v, info=_redact_sql(v["info"], redacted))
+                              for k, v in r.sessions.items() if k in owners]
     except (ConnectorError, ValueError) as exc:
         r.note("Current statements could not be read: " + str(exc))
     if not result["metadata_known"] or not result["transactions_known"] or result["truncated"]:
@@ -1442,7 +1466,7 @@ def _mentions(sql, table):
     return re.search(r"(?<![\w$])`?%s`?(?![\w$])" % re.escape(table), sql, re.I) is not None
 
 
-def _view(r, cid, last, trx_by_conn, holds_trx_lock=False):
+def _view(r, cid, last, trx_by_conn, holds_trx_lock=False, redacted=None):
     """One session as the DDL section and the Kill dialog show it."""
     session = r.sessions.get(cid) or {}
     trx = trx_by_conn.get(cid) or {}
@@ -1453,8 +1477,8 @@ def _view(r, cid, last, trx_by_conn, holds_trx_lock=False):
         "trx_scope": scope, "trx_scope_source": scope_source,
         "connection_id": cid, "user": session.get("user"), "host": session.get("host"),
         "db": session.get("db"), "command": command, "state": session.get("state"),
-        "time_s": session.get("time_s"), "statement": info,
-        "last_statement": last.get(cid) if not info else None,
+        "time_s": session.get("time_s"), "statement": _redact_sql(info, redacted),
+        "last_statement": _redact_sql(last.get(cid), redacted) if not info else None,
         "ps_thread_id": session.get("ps_thread_id"),
         "trx_id": trx.get("trx_id"), "trx_state": trx.get("state"), "trx_started": trx.get("started"),
         "trx_age_s": trx.get("age_s"), "rows_locked": trx.get("rows_locked"),
@@ -1481,7 +1505,7 @@ def _upstream_roots(nodes, key):
     return roots
 
 
-def _ddl_waits(r, nodes, last):
+def _ddl_waits(r, nodes, last, redacted=None):
     trx_by_conn = {t["connection_id"]: t for t in r.trx if t["connection_id"]}
     pending = {}
     for w in r.mdl_waits:
@@ -1502,7 +1526,7 @@ def _ddl_waits(r, nodes, last):
         kind, schema, table = ddl_statement(session["info"])
         entry = {
             "connection_id": cid, "user": session.get("user"), "host": session.get("host"),
-            "db": session.get("db"), "statement": session.get("info"), "kind": kind,
+            "db": session.get("db"), "statement": _redact_sql(session.get("info"), redacted), "kind": kind,
             "state": session.get("state"), "wait_s": session.get("time_s"),
             "object_type": "TABLE" if table else None, "schema": schema or (session.get("db") if table else None),
             "table": table, "statement_schema": schema or (session.get("db") if table else None),
@@ -1511,17 +1535,17 @@ def _ddl_waits(r, nodes, last):
         }
         exact = [w for w in pending.get(cid, []) if w["blocked_by"]] or pending.get(cid, [])
         if exact:
-            _ddl_exact(r, nodes, last, trx_by_conn, entry, exact)
+            _ddl_exact(r, nodes, last, trx_by_conn, entry, exact, redacted=redacted)
         elif r.mli_locks and table:
-            _ddl_granted(r, last, trx_by_conn, entry)
+            _ddl_granted(r, last, trx_by_conn, entry, redacted=redacted)
         if not entry["blockers"] and entry["precision"] != "exact":
-            _ddl_likely(r, last, trx_by_conn, entry, waiter_ids)
-        _ddl_queued(r, entry, pending, len(candidates))
+            _ddl_likely(r, last, trx_by_conn, entry, waiter_ids, redacted=redacted)
+        _ddl_queued(r, entry, pending, len(candidates), redacted=redacted)
         out.append(entry)
     return out
 
 
-def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
+def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits, redacted=None):
     entry["precision"] = "exact"
     w = next((w for w in waits if w["waiting"]["object_type"] == "TABLE"), waits[0])
     entry["blockers_total"] = w.get("blockers_total", len(w["blocked_by"]))
@@ -1555,7 +1579,7 @@ def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
             seen[bcid]["locks"].append({"lock_type": lock["lock_type"], "short": lock["short"],
                                         "duration": lock["duration"], "status": lock["status"]})
             continue
-        view = _view(r, bcid, last, trx_by_conn, lock["duration"] == "TRANSACTION")
+        view = _view(r, bcid, last, trx_by_conn, lock["duration"] == "TRANSACTION", redacted=redacted)
         view.update({"reason": "holds" if b["reason"] == "granted" else "queued", "certain": w["certain"],
                      "locks": [{"lock_type": lock["lock_type"], "short": lock["short"],
                                 "duration": lock["duration"], "status": lock["status"]}],
@@ -1572,7 +1596,7 @@ def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
             root_cid = nodes[key]["connection_id"]
             if not root_cid or root_cid in seen or root_cid == entry["connection_id"]:
                 continue
-            up = _view(r, root_cid, last, trx_by_conn, nodes[key]["_in_trx"])
+            up = _view(r, root_cid, last, trx_by_conn, nodes[key]["_in_trx"], redacted=redacted)
             up.update({"reason": "chain", "certain": True, "locks": [], "started_before_ddl": None,
                        "via": view["connection_id"], "waits_for": []})
             seen[root_cid] = up
@@ -1581,7 +1605,7 @@ def _ddl_exact(r, nodes, last, trx_by_conn, entry, waits):
         view["culprit"] = view["idle_in_transaction"]
 
 
-def _ddl_granted(r, last, trx_by_conn, entry):
+def _ddl_granted(r, last, trx_by_conn, entry, redacted=None):
     """METADATA_LOCK_INFO: the sessions holding any lock on the table the DDL names."""
     seen = {}
     for m in r.mli_locks:
@@ -1594,7 +1618,7 @@ def _ddl_granted(r, last, trx_by_conn, entry):
         if mcid in seen:
             seen[mcid]["locks"].append(lock)
             continue
-        view = _view(r, mcid, last, trx_by_conn)
+        view = _view(r, mcid, last, trx_by_conn, redacted=redacted)
         view.update({"reason": "holds", "certain": False, "locks": [lock], "started_before_ddl": None,
                      "via": None, "waits_for": [], "culprit": view["idle_in_transaction"]})
         seen[mcid] = view
@@ -1607,7 +1631,7 @@ def _ddl_granted(r, last, trx_by_conn, entry):
 DDL_LIKELY_MAX = 20
 
 
-def _ddl_likely(r, last, trx_by_conn, entry, waiter_ids):
+def _ddl_likely(r, last, trx_by_conn, entry, waiter_ids, redacted=None):
     """Without metadata lock data: open transactions, idle ones and older ones first."""
     entry["precision"] = "likely"
     wait = entry["wait_s"]
@@ -1616,7 +1640,7 @@ def _ddl_likely(r, last, trx_by_conn, entry, waiter_ids):
         tcid = t["connection_id"]
         if not tcid or tcid == entry["connection_id"] or tcid in waiter_ids:
             continue
-        view = _view(r, tcid, last, trx_by_conn)
+        view = _view(r, tcid, last, trx_by_conn, redacted=redacted)
         before = None if t["age_s"] is None or wait is None else t["age_s"] >= wait - 1
         view.update({"reason": "open_transaction", "certain": False, "locks": [],
                      "started_before_ddl": before, "via": None, "waits_for": [],
@@ -1628,7 +1652,7 @@ def _ddl_likely(r, last, trx_by_conn, entry, waiter_ids):
     entry["blockers_truncated"] = len(found) > DDL_LIKELY_MAX
 
 
-def _ddl_queued(r, entry, pending, ddl_count):
+def _ddl_queued(r, entry, pending, ddl_count, redacted=None):
     """Sessions waiting because the DDL waits: exact from metadata_locks, else by state and statement."""
     cid = entry["connection_id"]
     queued = []
@@ -1640,7 +1664,7 @@ def _ddl_queued(r, entry, pending, ddl_count):
             if any(b["lock"]["connection_id"] == cid for b in w["blocked_by"]):
                 session = r.sessions.get(wcid) or {}
                 queued.append({"connection_id": wcid, "user": session.get("user"),
-                               "host": session.get("host"), "statement": session.get("info"),
+                               "host": session.get("host"), "statement": _redact_sql(session.get("info"), redacted),
                                "wait_s": session.get("time_s"), "lock_type": w["waiting"]["lock_type"],
                                "short": w["waiting"]["short"], "certain": True})
     else:
@@ -1653,8 +1677,8 @@ def _ddl_queued(r, entry, pending, ddl_count):
             if not (_mentions(s["info"], entry["table"]) or (ddl_count == 1 and not entry["table"])):
                 continue
             queued.append({"connection_id": scid, "user": s.get("user"), "host": s.get("host"),
-                           "statement": s.get("info"), "wait_s": s.get("time_s"), "lock_type": None,
-                           "short": None, "certain": False})
+                           "statement": _redact_sql(s.get("info"), redacted), "wait_s": s.get("time_s"),
+                           "lock_type": None, "short": None, "certain": False})
     queued.sort(key=lambda q: (-(q["wait_s"] or 0), q["connection_id"]))
     entry["queued"] = queued
 
@@ -1761,7 +1785,7 @@ def parse_latest_deadlock(status, engine="mysql"):
     nxt = _SECTION.search("\n" + body)
     if nxt:
         body = body[:max(nxt.start() - 1, 0)]
-    raw, raw_cut = _cap(body.rstrip("\n"), RAW_DEADLOCK_CAP)
+    raw, raw_cut = _redact_cap(body.rstrip("\n"), RAW_DEADLOCK_CAP)
     when = re.match(r"\s*(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})", body)
     result = {"detected_at": when.group(1) if when else None, "transactions": [],
               "victim": None, "victim_trx_id": None, "raw": raw, "raw_truncated": raw_cut}
@@ -1892,7 +1916,7 @@ def _parse_trx_block(lines, i, trx):
             statement.append(line)
         i += 1
     text = "\n".join(statement).strip()
-    trx["statement"], _ = _cap(text, TEXT_CAP) if text else (None, False)
+    trx["statement"], _ = _redact_cap(text, TEXT_CAP) if text else (None, False)
     return i
 
 
@@ -1931,7 +1955,7 @@ def _edge_wait(edge):
     return edge.get("wait_s") if edge.get("wait_s") is not None else edge.get("statement_s")
 
 
-def _build_tree(r, rows_waits, mdl_waits, last_statements):
+def _build_tree(r, rows_waits, mdl_waits, last_statements, redacted=None):
     nodes = {}
     trx_by_conn = {t["connection_id"]: t for t in r.trx if t["connection_id"]}
 
@@ -1951,7 +1975,8 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
                 "key": key, "connection_id": cid, "trx_id": (trx or {}).get("trx_id") or trx_id,
                 "user": session.get("user"), "host": session.get("host"), "db": session.get("db"),
                 "command": command, "state": session.get("state"), "time_s": session.get("time_s"),
-                "query": query, "last_statement": last_statements.get(cid) if not query else None,
+                "query": _redact_sql(query, redacted),
+                "last_statement": _redact_sql(last_statements.get(cid), redacted) if not query else None,
                 "idle_in_transaction": False,
                 "trx_scope": scope, "trx_scope_source": scope_source,
                 "trx_state": (trx or {}).get("state"), "trx_age_s": (trx or {}).get("age_s"),
@@ -1962,7 +1987,7 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
                 "kill_allowed": kill_allowed(r.kill_privilege, session.get("user")) if cid else None,
                 "xa_prepared": r.xa.get(cid) if cid else None,
                 "root": False, "cycle": False, "blocked_count": 0, "kill": None,
-                "_edges": [], "_parents": set(), "_in_trx": bool(trx or trx_id),
+                "_edges": [], "_parents": set(), "_in_trx": bool(trx or trx_id), "_has_query": bool(query),
             }
         return nodes[key]
 
@@ -2000,7 +2025,7 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
 
     for n in nodes.values():
         # Sleep with an open transaction: it waits for its client, not the server.
-        n["idle_in_transaction"] = n["_in_trx"] and n["command"] == "Sleep" and not n["query"]
+        n["idle_in_transaction"] = n["_in_trx"] and n["command"] == "Sleep" and not n["_has_query"]
 
     # Roots: blockers that wait for nobody. A cycle (deadlock detection off) has
     # no such node, so its oldest transaction stands in as the root.
@@ -2035,7 +2060,7 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
         root["blocked_count"] = len(walk(root["key"])) - 1
         cid = root["connection_id"]
         if cid:
-            running = root["command"] not in (None, "Sleep") and bool(root["query"])
+            running = root["command"] not in (None, "Sleep") and root["_has_query"]
             root["kill"] = {"query": "KILL QUERY %d" % cid if running else None,
                             "connection": "KILL %d" % cid}
     roots.sort(key=lambda n: (-n["blocked_count"], -(n["trx_age_s"] or 0)))
@@ -2093,8 +2118,9 @@ def _build_tree(r, rows_waits, mdl_waits, last_statements):
 
 def _assemble(r, deadlock, waits_only):
     last = getattr(r, "last_statements", {})
-    tree, roots, nodes = _build_tree(r, r.waits, r.mdl_waits, last)
-    ddl_waits = _ddl_waits(r, nodes, last) if r.scope != "deadlock" else []
+    redacted = {}
+    tree, roots, nodes = _build_tree(r, r.waits, r.mdl_waits, last, redacted=redacted)
+    ddl_waits = _ddl_waits(r, nodes, last, redacted=redacted) if r.scope != "deadlock" else []
     involved = set()
     for n in nodes.values():
         if n["_edges"] or n["_parents"]:
@@ -2112,19 +2138,21 @@ def _assemble(r, deadlock, waits_only):
         scope, scope_source = transaction_scope(session, t, r.trx_autocommit.get(session.get("ps_thread_id")))
         item.update({"trx_scope": scope, "trx_scope_source": scope_source})
         command = session.get("command")
+        raw_stmt = session.get("info") or t["query"]
         item.update({
+            "query": _redact_sql(t["query"], redacted),
             "user": session.get("user"), "host": session.get("host"), "db": session.get("db"),
             "command": command, "time_s": session.get("time_s"), "session_state": session.get("state"),
-            "current_statement": session.get("info") or t["query"],
-            "last_statement": last.get(t["connection_id"]) if not (session.get("info") or t["query"]) else None,
-            "idle_in_transaction": command == "Sleep" and not (session.get("info") or t["query"]),
+            "current_statement": _redact_sql(raw_stmt, redacted),
+            "last_statement": _redact_sql(last.get(t["connection_id"]), redacted) if not raw_stmt else None,
+            "idle_in_transaction": command == "Sleep" and not raw_stmt,
             "blocking": sorted(e["to"] for e in (nodes.get(key) or {}).get("_edges", [])),
             "blocked_by": sorted((nodes.get(key) or {}).get("_parents", set())),
             "kill": None, "ps_thread_id": session.get("ps_thread_id"),
             "kill_allowed": kill_allowed(r.kill_privilege, session.get("user")) if t["connection_id"] else None,
         })
         if t["connection_id"]:
-            running = command not in (None, "Sleep") and bool(item["current_statement"])
+            running = command not in (None, "Sleep") and bool(raw_stmt)
             item["kill"] = {"query": "KILL QUERY %d" % t["connection_id"] if running else None,
                             "connection": "KILL %d" % t["connection_id"]}
         transactions.append(item)
@@ -2146,20 +2174,22 @@ def _assemble(r, deadlock, waits_only):
         session = r.sessions.get(w["requesting"]["connection_id"]) or {}
         waits.append({"requesting": w["requesting"], "blocking": w["blocking"],
                       "wait_s": trx.get("wait_s"), "wait_started": trx.get("wait_started"),
-                      "statement": session.get("info"), "statement_s": session.get("time_s")})
+                      "statement": _redact_sql(session.get("info"), redacted),
+                      "statement_s": session.get("time_s")})
     waits.sort(key=lambda w: -(w["wait_s"] if w["wait_s"] is not None else w["statement_s"] or 0))
     mdl_waits = []
     for w in r.mdl_waits:
         p = w["waiting"]
         session = r.sessions.get(p["connection_id"]) or {}
         mdl_waits.append({
-            "waiting": p, "statement": session.get("info"), "state": session.get("state"),
+            "waiting": p, "statement": _redact_sql(session.get("info"), redacted), "state": session.get("state"),
             "statement_s": session.get("time_s"), "certain": w["certain"],
             "blocker_groups": w.get("blocker_groups", []),
             "blockers_total": w.get("blockers_total", len(w["blocked_by"])),
             "blockers_omitted": w.get("blockers_omitted", 0), "truncated": w.get("truncated", False),
             "blocked_by": [{"reason": b["reason"], "lock": b["lock"],
-                            "statement": (r.sessions.get(b["lock"]["connection_id"]) or {}).get("info")}
+                            "statement": _redact_sql(
+                                (r.sessions.get(b["lock"]["connection_id"]) or {}).get("info"), redacted)}
                            for b in w["blocked_by"]],
         })
     mdl = sorted(r.mdl_locks, key=lambda m: (m["status"] != "PENDING", m["object_type"] or "",
@@ -2832,7 +2862,19 @@ def _kill_error(engine, exc, cid, ver=None):
     raise ValueError("Could not end connection %d: %s" % (cid, _reason(exc)))
 
 
-def _after_view(session, target=None):
+def _redact_target(target):
+    if target is None:
+        return None
+    return dict(target, info=_redact_sql(target.get("info")))
+
+
+def _redact_after(after):
+    if after is None or "statement" not in after:
+        return after
+    return dict(after, statement=_redact_sql(after.get("statement")))
+
+
+def _after_view(session, target=None, redact=True):
     """Describe only observed transaction state; a batch may lack a trx read."""
     trx = (session or {}).get("trx") or {}
     checked = bool((session or {}).get("trx_checked"))
@@ -2852,8 +2894,9 @@ def _after_view(session, target=None):
               "trx_started": trx.get("started"), "rows_locked": trx.get("rows_locked"),
               "same_trx": same, "trx_survived": None}
     if session is not None:
+        statement = _redact_sql(session.get("info")) if redact else session.get("info")
         fields.update({"command": session.get("command"), "state": session.get("state"),
-                       "statement": session.get("info"), "trx_state": trx.get("state"),
+                       "statement": statement, "trx_state": trx.get("state"),
                        "rows_modified": trx.get("rows_modified")})
     return fields
 
@@ -3150,7 +3193,7 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
         # Bind the target row, transaction and optional XA reads to one
         # node. A routing change or an unreadable prefix invalidates the
         # entire recheck, even when an optional reader catches that error.
-        target, own = dbops.target_evidence(read_target)(conn, engine, ps_on, connection_id, server_identity=True)
+        raw_target, own = dbops.target_evidence(read_target)(conn, engine, ps_on, connection_id, server_identity=True)
     except ConnectorError as exc:
         password = getattr(conn, "password", None) or getattr(audit, "password", None)
         reason = dbops.redact(dbops.target_error_text(exc), password)
@@ -3158,16 +3201,16 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
             return refuse(reason, "identity_unavailable", error=reason)
         return refuse("The identity check could not run: %s. Nothing was sent. Refresh and review again."
                       % reason.rstrip("."), "identity_unavailable", error=reason)
-    result["target"] = target
+    result["target"] = _redact_target(raw_target)
     # Each run opens a new client connection. Keep the server check in the
     # existing target SELECT so routing changes cannot reuse another server's
     # matching process id, even though batch metadata is read only once.
-    if target is not None and not target.get("server_identity"):
+    if raw_target is not None and not raw_target.get("server_identity"):
         return refuse("The identity check could not run: the target row has no complete server identity. "
                       "Nothing was sent. Refresh and review again.", "identity_unavailable")
-    if target is not None and not same_reviewed_value(target.get("server_identity"), identity):
+    if raw_target is not None and not same_reviewed_value(raw_target.get("server_identity"), identity):
         return refuse("The server identity is missing or changed after confirmation; nothing was sent.")
-    problem = _kill_problem(target, own, connection_id, mode, expect)
+    problem = _kill_problem(raw_target, own, connection_id, mode, expect)
     if problem:
         result["status"], result["message"] = problem
         if audit is not None:
@@ -3175,9 +3218,9 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
                                                message=problem[1], target=confirmed_target)
         return result
     verified = ["connection", "server identity", "user", "host", "not this session"]
-    if expect["ps_thread_id"] is not None and target.get("ps_thread_id") is not None:
+    if expect["ps_thread_id"] is not None and raw_target.get("ps_thread_id") is not None:
         verified.append("server thread")
-    if expect["trx_started"] is not None and target.get("trx_checked"):
+    if expect["trx_started"] is not None and raw_target.get("trx_checked"):
         verified.append("transaction")
     result["verified"] = verified
     result["statement"] = statement
@@ -3232,17 +3275,20 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
     result["sent"] = [statement]
     if _defer_after:
         # The batch owner completes the pending audit after its shared snapshot.
-        result["message"] = _kill_message(mode, connection_id, target, None)
+        result["message"] = _kill_message(mode, connection_id, raw_target, None)
         return result
+    raw_after = None
     try:
         if settle_s:
             time.sleep(settle_s)
         try:
             after, _ = read_target(conn, engine, ps_on, connection_id)
-            result["after"] = _after_view(after, target)
+            raw_after = _after_view(after, raw_target, redact=False)
             if after is None:
-                _check_trx_survived(conn, target, result["after"])
+                _check_trx_survived(conn, raw_target, raw_after)
+            result["after"] = _redact_after(raw_after)
         except (ConnectorError, ValueError):
+            raw_after = None
             result["after"] = None
     except KeyboardInterrupt:
         # The KILL was sent and accepted; only the check afterwards was cut short.
@@ -3250,7 +3296,7 @@ def kill_session(conn, connection_id, mode="connection", expect=None, settle_s=0
             audit.complete("ok", outcome="killed", message="Sent %s; interrupted before checking the session again."
                            % statement)
         raise
-    result["message"] = _kill_message(mode, connection_id, target, result["after"])
+    result["message"] = _kill_message(mode, connection_id, raw_target, raw_after)
     if audit is not None:
         audit.complete("ok", outcome="killed", message=result["message"], after=result["after"])
     return result
