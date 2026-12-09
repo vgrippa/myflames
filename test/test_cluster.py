@@ -1225,6 +1225,24 @@ class TestClusterSetReadModel(unittest.TestCase):
                       open_profile=scope.opener(opener), current_profile_id='local')
         self.assertEqual(opened, ['remote'])
 
+    def test_clusterset_channel_errors_hide_a_credential_from_the_failed_statement(self):
+        # Release gate F4 variant: applier and receiver errors quote the
+        # failed statement, which can carry IDENTIFIED BY 'x'.
+        peer = F.clusterset_peer()
+        failed = ("Worker 1 failed executing transaction 'ANONYMOUS' at source log binlog.000002, "
+                  "end_log_pos 1234; Error 'Operation CREATE USER failed for 'u'@'%' on query. "
+                  "Default database: ''. Query: 'CREATE USER 'u'@'%' IDENTIFIED BY 'Wk3r-S3cret''")
+        peer.scenario['extra']['performance_schema.replication_applier_status_by_worker'] = [
+            ['1', 'OFF', '1396', failed]]
+        peer.scenario['extra']['performance_schema.replication_connection_status'] = [
+            ['ON', '1396', failed]]
+        report, _ = self.read_group(peer)
+        dr = report['clusterset']['clusters'][1]
+        self.assertNotIn('Wk3r-S3cret', json.dumps(report))
+        self.assertIn('[redacted]', dr['channel']['workers'][0]['last_error_message'])
+        self.assertIn('[redacted]', dr['channel']['last_error_message'])
+        self.assertEqual(dr['channel']['workers'][0]['last_error_number'], 1396)
+
     def test_live_read_keeps_clusters_separate_and_primary_facts_on_primary(self):
         peer = F.clusterset_peer()
         report, opened = self.read_group(peer)

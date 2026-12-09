@@ -15,7 +15,9 @@ export type MissingPrivileges = Partial<Record<OpsOperation, string>>;
 /** Optional policy envelope for integration. Current handlers return gate
  * text in message/error; they do not currently include this object. */
 export type OpsPolicy = { text?: string; title?: string; action?: string };
-export type ReplicationError = { errno: number; message: string | null; timestamp: string | null; table?: string | null; end_log_pos?: number | null };
+/** `message` is display text (server text through dbops.redact); `message_token`
+ * is the backend's keyed token of the raw text, compared only by Python. */
+export type ReplicationError = { errno: number; message: string | null; timestamp: string | null; table?: string | null; end_log_pos?: number | null; message_token?: string | null };
 export type ReplicationFailure = {
   errno: number;
   message: string | null;
@@ -28,6 +30,8 @@ export type ReplicationFailure = {
   table: string | null;
   end_log_pos: number | null;
   status_message: string | null;
+  /** True when a credential in this server text shows as [redacted] or was not kept. */
+  redacted?: boolean;
 };
 export type SkipPlanError = ReplicationError & {
   worker_id?: number | null;
@@ -35,6 +39,7 @@ export type SkipPlanError = ReplicationError & {
   database?: string | null;
   statement?: string | null;
   statement_cut?: boolean;
+  redacted?: boolean;
 };
 export type ReceiverGuard = {
   receiver_guard: "on" | "off";
@@ -46,7 +51,8 @@ export type SkipIdentity = {
   channel: string;
   method: string | null;
   last_sql_errno: number;
-  last_sql_error: string | null;
+  /** Keyed token of the raw error text (never the text): round-tripped intact. */
+  last_sql_error_token: string | null;
   last_sql_error_timestamp: string | null;
   gtid: string | null;
   position: Facts;

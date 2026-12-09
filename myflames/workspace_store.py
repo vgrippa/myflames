@@ -95,6 +95,8 @@ def _secret_session_key(key, value):
 HISTORY_KIND = 'editor_history'
 #: Records of the Query editor's saved queries (editor_session.py).
 SAVED_QUERY_KIND = 'saved_query'
+#: Records of saved investigations (validate_bundle).
+INVESTIGATION_KIND = 'investigation'
 _RECORD_ID = re.compile(r'[0-9a-f]{32}')
 
 #: The Query editor's persisted settings (the Settings page's Query editor
@@ -816,7 +818,10 @@ class WorkspaceStore:
         return conn
 
     def _scrub_audit_secrets(self, conn):
-        """Rewrite legacy audit, editor history and parameter snapshot secrets.
+        """Rewrite legacy secrets in every _AUDIT_SCRUB_SOURCES copy.
+
+        Sources: the audit log, editor history, parameter snapshots, saved
+        queries, saved investigations and the saved session state.
 
         Each inventory gets a full scan and physical cleanup. Subsequent opens
         scan only newly appended rowids, with another cleanup if rows changed.
@@ -902,9 +907,11 @@ class WorkspaceStore:
                                     else:
                                         scrub = {'history_': _scrub_history_row,
                                                  'saved_': _scrub_saved_query_row,
+                                                 'investigations_': _scrub_investigation_row,
+                                                 'session_': _scrub_session_state,
                                                  }.get(prefix, _scrub_parameter_snapshot)
                                         payload = scrub(row[1])
-                                        changes = {'payload': payload} if payload is not None else {}
+                                        changes = {columns: payload} if payload is not None else {}
                                 except Exception:
                                     # One malformed row cannot block later rows.
                                     # Invalid snapshots/history stay intact; audit
@@ -921,6 +928,12 @@ class WorkspaceStore:
                                             table, ', '.join('%s = ?' % c for c in cols)),
                                         [changes[c] for c in cols] + [rowid],
                                     )
+                                    if prefix == 'investigations_':
+                                        # The list cache copies evidence titles and
+                                        # notes: drop it so the next list rebuilds it
+                                        # from the scrubbed record.
+                                        conn.execute('DELETE FROM investigation_summaries WHERE id = '
+                                                     '(SELECT id FROM records WHERE rowid = ?)', (rowid,))
                                     needs_vacuum = True
                                 last_rowids[prefix] = rowid
                                 scanned += 1
@@ -1294,9 +1307,11 @@ class WorkspaceStore:
             existing = conn.execute('SELECT kind FROM records WHERE id=?', (key,)).fetchone()
             if existing and existing[0] != kind:
                 raise ValueError('Record type does not match.')
-            conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)', (key, kind, updated, json.dumps(value, allow_nan=False)))
-            if kind == 'investigation':
+            cursor = conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
+                                  (key, kind, updated, json.dumps(value, allow_nan=False)))
+            if kind == INVESTIGATION_KIND:
                 _save_investigation_summary(conn, key, updated, value)
+                _certify_scrubbed_write(conn, 'investigations_', cursor.lastrowid, self)
         return _present(kind, dict(id=key, updated_at=updated, **value))
 
     @staticmethod
@@ -2039,7 +2054,9 @@ class WorkspaceStore:
                     _reset_scrub_source(conn, 'history_')
                 if count and kind == SAVED_QUERY_KIND:
                     _reset_scrub_source(conn, 'saved_')
-                if kind == 'investigation':
+                if count and kind == INVESTIGATION_KIND:
+                    _reset_scrub_source(conn, 'investigations_')
+                if kind == INVESTIGATION_KIND:
                     conn.execute('DELETE FROM investigation_summaries WHERE id=?', (str(key),))
         return {'deleted': True}
 
@@ -3665,13 +3682,20 @@ _AUDIT_SCRUB_BUDGET_SECONDS = 0.5
 # Version 5 (3.7.1) re-scrubs copies stored by 3.7.0 with the wider redaction:
 # RDS 8.4 procedure names, hex and bit call arguments, call values behind
 # balanced groups and SSL material.
-# SQL fragments here are constants, never data loaded from the marker.
-_AUDIT_SCRUB_VERSION = 5
+# Version 6 (3.7.1) adds saved investigations (evidence title, text, note and
+# data) and the saved session state (editor tabs) as scrub sources.
+# SQL fragments here are constants, never data loaded from the marker. A
+# source other than the audit table names exactly one column: the one the
+# scrub rewrites.
+_AUDIT_SCRUB_VERSION = 6
 _AUDIT_SCRUB_SOURCES = (
     ('', 'audit', 'statements, target, verified, policy, message, after, operation, status, error_code', '', ()),
     ('history_', 'records', 'payload', ' AND kind = ?', (HISTORY_KIND,)),
     ('snapshots_', 'parameter_snapshots', 'payload', '', ()),
     ('saved_', 'records', 'payload', ' AND kind = ?', (SAVED_QUERY_KIND,)),
+    ('investigations_', 'records', 'payload', ' AND kind = ?', (INVESTIGATION_KIND,)),
+    # One row (id 1, never deleted), rewritten in place by save_session.
+    ('session_', 'session', 'state', '', ()),
 )
 _SENSITIVE_AUDIT_MESSAGE = 'Sensitive variable change: values are redacted.'
 
@@ -3771,6 +3795,32 @@ def _reset_scrub_source(conn, prefix):
         _save_scrub_state(conn, state)
 
 
+def _certify_scrubbed_write(conn, prefix, rowid, store=None):
+    """Move a completed source's watermark over a row this version just wrote.
+
+    The save path applied the redaction the scrub would, so the next open
+    need not decode the row again (a bundle can be 10 MiB). Called inside the
+    write's transaction. The watermark moves only when no row of the source
+    lies between it and *rowid*: a row an older process appended stays
+    unscanned until the next open reaches it.
+    """
+    state = _load_scrub_state(conn)
+    if not _scrub_done(state, _secret_inventory_hash()):
+        return
+    table, _columns, predicate, args = next(source[1:] for source in _AUDIT_SCRUB_SOURCES
+                                            if source[0] == prefix)
+    watermark = state[prefix + 'scrubbed_rowid']
+    if not isinstance(rowid, int) or rowid <= watermark or conn.execute(
+            'SELECT 1 FROM %s WHERE rowid > ? AND rowid < ?%s LIMIT 1' % (table, predicate),
+            (watermark, rowid) + args).fetchone() is not None:
+        return
+    state[prefix + 'scrubbed_rowid'] = rowid
+    _save_scrub_state(conn, state)
+    if store is not None:
+        # The cache is keyed on the raw text: a rolled-back write never matches.
+        store._audit_secret_scrub_state = (json.dumps(state, sort_keys=True), dict(state))
+
+
 def _scrub_history_row(payload):
     """Rewrite only the stored SQL, preserving run metadata and clean bytes."""
     from .dbops import redact
@@ -3801,6 +3851,51 @@ def _scrub_saved_query_row(payload):
     if not changed:
         return None
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _scrub_investigation_row(payload):
+    """Rewrite evidence as _validate_evidence stores it, preserving clean bytes.
+
+    Title, text and note get the text redaction; data gets the session-state
+    validation and redact_value, as when the bundle is saved.
+    """
+    from .dbops import redact, redact_value
+    value = json.loads(payload)
+    if not isinstance(value, dict) or not isinstance(value.get('evidence'), list):
+        return None
+    changed = False
+    for item in value['evidence']:
+        if not isinstance(item, dict):
+            continue
+        for field in ('title', 'text', 'note'):
+            text = item.get(field)
+            if isinstance(text, str):
+                clean = redact(text)
+                if clean != text:
+                    item[field] = clean
+                    changed = True
+        data = item.get('data')
+        if isinstance(data, dict):
+            clean = redact_value(validate_session_state(data))
+            if clean != data:
+                item['data'] = clean
+                changed = True
+    if not changed:
+        return None
+    return json.dumps(value, allow_nan=False)
+
+
+def _scrub_session_state(state):
+    """Re-apply save_session's validation to the stored state, preserving clean bytes."""
+    if state is None:
+        return None
+    value = json.loads(state)
+    if not isinstance(value, dict):
+        return None
+    clean = validate_session_state(value)
+    if clean == value:
+        return None
+    return json.dumps(clean, allow_nan=False, separators=(',', ':'))
 
 
 def _parameter_snapshot_json(payload):

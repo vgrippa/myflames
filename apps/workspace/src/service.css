@@ -305,6 +305,12 @@
   margin-bottom: 0;
 }
 
+/* A sheet warning is a block like the proof and impact sections above it:
+   full width, not the 70ch measure of a warning line in a view. */
+.remote-action-sheet .ops-warning {
+  max-width: none;
+}
+
 .remote-nodes-disclosure {
   margin: 0 0 var(--space-3);
 }

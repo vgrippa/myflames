@@ -978,7 +978,7 @@ class TestSkipOne(ReplicationCase):
 
     def test_refuses_a_changed_error(self):
         plan = self.confirmed('mysql-8.4-gtid-error', '')
-        for key, value in (('last_sql_errno', 1032), ('last_sql_error', 'something else'),
+        for key, value in (('last_sql_errno', 1032), ('last_sql_error_token', rp.error_token('something else')),
                            ('last_sql_error_timestamp', '261015 00:00:00'),
                            ('gtid', '7256d98a-c8b1-11f1-be59-aa9276ea306a:1'), ('method', 'skip_counter')):
             with self.subTest(changed=key):
@@ -1441,7 +1441,7 @@ class TestWorkerStoppedBehindAFailure(unittest.TestCase):
         self.assertTrue(any('The status reports error 3030:' in note for note in plan['notes']))
         self.assertFalse(any("The status shows the coordinator's summary" in note for note in plan['notes']))
         self.assertEqual(plan['identity']['worker_error'], {
-            'errno': plan['error']['errno'], 'message': plan['error']['message'],
+            'errno': plan['error']['errno'], 'message_token': rp.error_token(plan['error']['message']),
             'timestamp': c['worker']['error']['timestamp'], 'table': plan['error']['table']})
         self.assertEqual(plan['error']['timestamp'], rp._error_time(c['worker']['error']['timestamp']))
 
@@ -1479,7 +1479,8 @@ class TestWorkerStoppedBehindAFailure(unittest.TestCase):
                 self.assertTrue(plan['available'], plan['message'])
                 self.assertEqual(plan['statements'][0], "SET GTID_NEXT = '%s:15'" % self.U3)
                 self.assertEqual(plan['identity']['gtid'], self.U3 + ':15')
-                self.assertEqual(plan['identity']['worker_error']['message'], c['worker']['error']['message'])
+                self.assertEqual(plan['identity']['worker_error']['message_token'],
+                                 c['worker']['error']['message_token'])
                 self.assertIn("Workers 1 and 3 failed; myflames skips the one earliest in the source's binary log "
                               "(worker 1, %s:15). The other fails again after the restart and needs its own review."
                               % self.U3, plan['notes'])
@@ -1610,7 +1611,7 @@ class TestRecordedPartitionFailure(unittest.TestCase):
             'database': None,
             'statement': 'ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127',
             'statement_cut': False, 'table': None, 'end_log_pos': end_log_pos,
-            'status_message': c['sql']['error']['message']}
+            'status_message': c['sql']['error']['message'], 'redacted': False}
         self.assertEqual(c['failure'], expected)
         self.assertTrue(expected['status_message'].startswith(
             'Coordinator stopped because there were error(s) in the worker(s)'))
@@ -1620,7 +1621,7 @@ class TestRecordedPartitionFailure(unittest.TestCase):
         self.assertEqual(plan['method'], 'empty_gtid_transaction')
         self.assertEqual(plan['error'], {key: value for key, value in expected.items() if key != 'status_message'})
         self.assertEqual(plan['identity']['worker_error'], {
-            'errno': expected['errno'], 'message': expected['message'],
+            'errno': expected['errno'], 'message_token': rp.error_token(expected['message']),
             'timestamp': c['worker']['error']['timestamp'], 'table': expected['table']})
         self.assertEqual(rp.check_expect(plan['identity']), plan['identity'])
         self.assertTrue(any('worker 1' in why.lower() and reason in why for why in c['status_why']),
@@ -1743,7 +1744,7 @@ class TestWorkerFailureDetails(unittest.TestCase):
             'timestamp': '2026-10-15 16:12:04', 'worker_id': 1,
             'reason': "Duplicate entry '31' for key 't.PRIMARY'", 'database': None,
             'statement': None, 'statement_cut': False, 'table': 'shop.t', 'end_log_pos': 2832,
-            'status_message': c['sql']['error']['message']})
+            'status_message': c['sql']['error']['message'], 'redacted': False})
         self.assertEqual(c['worker']['failed'], [dict(c['worker']['error'], worker_id=1, applying_transaction=U + ':15')])
         self.assertEqual(c['failing_gtid'], U + ':15')
         self.assertIn("stopped with error 1062 (worker 1): Duplicate entry '31' for key 't.PRIMARY'",
@@ -1753,7 +1754,7 @@ class TestWorkerFailureDetails(unittest.TestCase):
             if key != 'status_message':
                 self.assertEqual(plan['error'][key], failure[key], key)
         self.assertEqual(plan['identity']['worker_error'], {
-            'errno': failure['errno'], 'message': failure['message'],
+            'errno': failure['errno'], 'message_token': rp.error_token(failure['message']),
             'timestamp': c['worker']['error']['timestamp'], 'table': failure['table']})
         self.assertEqual(c['worker']['error']['timestamp'], '2026-10-15 16:12:04.671133')
         self.assertEqual(rp.check_expect(plan['identity']), plan['identity'])
@@ -1769,7 +1770,7 @@ class TestWorkerFailureDetails(unittest.TestCase):
         c = channel(report)
         self.assertEqual(c['failure'], dict(rp.error_parts(self.MESSAGE), errno=1507,
             message=self.MESSAGE, timestamp='2026-12-06 11:53:25', worker_id=1,
-            status_message=self.SUMMARY))
+            status_message=self.SUMMARY, redacted=False))
         self.assertEqual(c['failing_gtid'], self.GTID)
         self.assertEqual(c['skip_plan']['error']['statement'], self.STATEMENT)
         text = rp.format_text(report)
@@ -2049,7 +2050,8 @@ class TestServerWrittenTransactionFields(ReplicationCase):
         self.assertIsNone(plan['identity']['gtid'])
         self.assertEqual(plan['identity']['worker_error']['errno'], 1062)
         self.assertEqual(plan['identity']['worker_error']['table'], 'shop.t')
-        self.assertIn("transaction 'ANONYMOUS'", plan['identity']['worker_error']['message'])
+        self.assertIn("transaction 'ANONYMOUS'", plan['error']['message'])
+        self.assertEqual(plan['identity']['worker_error']['message_token'], rp.error_token(plan['error']['message']))
         self.assertNotIn(':14', ' '.join(plan['statements']))
         self.assertFalse(plan['available'])
         self.assertIn('anonymous', plan['message'])
@@ -4427,5 +4429,226 @@ class TestReplicationAttachTiers(ReplicationCase):
         self.assertEqual(disc.call_args[1].get('observer_host'), '127.0.0.1')
 
 
+class TestErrorTextProjection(ReplicationCase):
+    """Applier error text goes through dbops.redact before display (release
+    gate F4). MariaDB writes CREATE USER, ALTER USER and GRANT to the binary
+    log as typed (mariadb-server sql/sql_acl.cc:11373, :11748, :8159), so an
+    applier error can quote IDENTIFIED BY 'x'. The reviewed identity binds
+    keyed tokens of the raw text, never the redacted display text."""
+
+    SECRET = 'S3cret!'
+    REASON = "Operation CREATE USER failed for 'u'@'%'"
+    SHOWN = "CREATE USER u IDENTIFIED BY '[redacted]'"
+
+    @classmethod
+    def query_error(cls, secret=None, reason=None):
+        return ("Error '%s' on query. Default database: 'shop'. Query: 'CREATE USER u IDENTIFIED BY '%s''"
+                % (reason or cls.REASON, secret or cls.SECRET))
+
+    def mta(self, secret=None):
+        """MySQL multi-threaded applier: the status holds the coordinator's
+        summary and worker 1's row the query error (mysql-8.4-on-permissive-error)."""
+        owner = TestWorkerFailureDetails
+        message = owner.PREFIX + '; ' + self.query_error(secret)
+
+        def edit(sql, text, n):
+            if text is None:
+                return text
+            text = text.replace(U + ':15', owner.GTID)
+            if '<resultset' in text and 'STATUS' in sql:
+                for key, value in (('Last_SQL_Errno', '1396'), ('Last_SQL_Error', owner.SUMMARY)):
+                    text = re.sub(r'(<field name="%s">).*?(</field>)' % key,
+                                  lambda match: match.group(1) + value + match.group(2), text)
+            if 'replication_applier_status_by_worker' in sql:
+                rows = []
+                for line in text.splitlines():
+                    row = line.split('\t')
+                    if len(row) > 4 and row[1] == '1':
+                        row[2:5] = ['1396', message, '2026-12-06 11:53:25']
+                    rows.append('\t'.join(row))
+                text = '\n'.join(rows) + '\n'
+            return text
+        report, _ = status('mysql-8.4-on-permissive-error', edit=edit)
+        return report
+
+    def applier(self, secret=None, reason=None, errno='1396'):
+        """MySQL single-threaded applier: the status and the worker 0 row hold the query error."""
+        fields = TestServerWrittenTransactionFields
+        report, _ = status('mysql-8.4-gtid-error', edit=fields.sts84_edit(self.query_error(secret, reason), errno=errno))
+        return report
+
+    def mariadb(self, secret=None):
+        message = self.query_error(secret)
+
+        def edit(sql, text, n):
+            if text and 'SLAVES STATUS' in sql and '<resultset' in text:
+                for key, value in (('Last_SQL_Errno', '1396'), ('Last_Errno', '1396'),
+                                   ('Last_SQL_Error', message), ('Last_Error', message)):
+                    text = re.sub(r'(<field name="%s">).*?(</field>)' % key,
+                                  lambda match: match.group(1) + value + match.group(2), text)
+            return text
+        report, _ = status('mariadb-11.4-error', edit=edit)
+        return report
+
+    def test_failed_statement_and_message_show_redacted_with_correct_parts(self):
+        for label, build, name in (('mysql worker', self.mta, ''), ('mysql applier', self.applier, ''),
+                                   ('mariadb', self.mariadb, 'src1')):
+            with self.subTest(case=label):
+                report = build()
+                self.assertNotIn(self.SECRET, json.dumps(report))
+                c = channel(report, name)
+                failure = c['failure']
+                self.assertEqual(failure['errno'], 1396)
+                self.assertEqual(failure['statement'], self.SHOWN)
+                self.assertEqual((failure['reason'], failure['database'], failure['table'], failure['statement_cut']),
+                                 (self.REASON, 'shop', None, False))
+                self.assertIn(self.SHOWN, failure['message'])
+                self.assertTrue(failure['redacted'])
+                self.assertIn(self.REASON, ' '.join(c['status_why']))
+                errors = [c['sql']['error']] + ([c['worker']['error']] + c['worker']['failed'] if c['worker'] else [])
+                self.assertTrue(any(self.SHOWN in (error['message'] or '') for error in errors))
+                plan = c['skip_plan']
+                self.assertEqual(plan['error'], {k: v for k, v in failure.items() if k != 'status_message'})
+                self.assertNotIn('last_sql_error', plan['identity'])
+                self.assertRegex(plan['identity']['last_sql_error_token'], r'\A[0-9a-f]{32}\Z')
+                if label == 'mysql worker':
+                    self.assertTrue(plan['available'], plan['message'])
+                    self.assertEqual(failure['worker_id'], 1)
+                    self.assertEqual(set(plan['identity']['worker_error']),
+                                     {'errno', 'message_token', 'timestamp', 'table'})
+                    self.assertEqual(plan['identity']['worker_error']['message_token'],
+                                     c['worker']['failed'][0]['message_token'])
+                if label == 'mysql applier':
+                    self.assertTrue(plan['available'], plan['message'])
+                    self.assertEqual(plan['identity']['gtid'], TestServerWrittenTransactionFields.SRC84 + ':13')
+                self.assertEqual(rp.check_expect(plan['identity']), plan['identity'])
+
+    def test_unredacted_text_keeps_its_parts_and_no_flag(self):
+        report, _ = status('mysql-8.4-on-permissive-error')
+        failure = channel(report)['failure']
+        self.assertFalse(failure['redacted'])
+        self.assertEqual(failure['message'], channel(report)['worker']['error']['message'])
+
+    def test_tokens_bind_the_raw_text_so_other_secrets_and_changes_refuse(self):
+        for label, build, name, field in (('mysql worker', self.mta, '', 'worker'),
+                                          ('mysql applier', self.applier, '', 'status'),
+                                          ('mariadb', self.mariadb, 'src1', 'status')):
+            with self.subTest(case=label):
+                reviewed, again, other = build(), build(), build('0ther!')
+                c_reviewed, c_other = channel(reviewed, name), channel(other, name)
+                # Two secrets look the same once redacted ...
+                self.assertEqual(c_reviewed['failure'], c_other['failure'])
+                identity = c_reviewed['skip_plan']['identity']
+                # ... but bind different tokens; the same raw text binds the same one.
+                self.assertEqual(channel(again, name)['skip_plan']['identity'], identity)
+                other_identity = c_other['skip_plan']['identity']
+                if field == 'worker':
+                    self.assertEqual(other_identity['last_sql_error_token'], identity['last_sql_error_token'])
+                    self.assertNotEqual(other_identity['worker_error']['message_token'],
+                                        identity['worker_error']['message_token'])
+                    label_text = 'the worker error message changed'
+                else:
+                    self.assertNotEqual(other_identity['last_sql_error_token'], identity['last_sql_error_token'])
+                    label_text = 'the error message changed'
+                self.assertEqual(identity['last_sql_error_token'], rp.error_token(self.raw_status(build)))
+                self.assertEqual(c_reviewed['sql']['error']['message_token'], identity['last_sql_error_token'])
+                plan = rp.plan_skip(other, name)
+                _verified, refusal = rp.verify_identity(c_other, plan, rp.check_expect(identity))
+                self.assertIn(label_text, refusal or '')
+                self.assertNotIn(self.SECRET, refusal or '')
+                self.assertNotIn('0ther!', refusal or '')
+                if plan['available']:
+                    problem = rp.loop_failure_problem(other, name, rp.check_expect(identity), plan['statements'])
+                    self.assertIn(label_text, problem or '')
+
+    def raw_status(self, build):
+        """The status text the server sent for *build* (before projection)."""
+        if build == self.mta:
+            return TestWorkerFailureDetails.SUMMARY
+        return self.query_error()
+
+    def test_identity_from_before_tokens_is_refused_not_rescoped(self):
+        report = self.mta()
+        identity = channel(report)['skip_plan']['identity']
+        raw_worker = TestWorkerFailureDetails.PREFIX + '; ' + self.query_error()
+        old = {k: v for k, v in identity.items() if k != 'last_sql_error_token'}
+        old['last_sql_error'] = TestWorkerFailureDetails.SUMMARY
+        with self.assertRaisesRegex(ValueError, 'complete identity'):
+            rp.check_expect(old)
+        old = json.loads(json.dumps(identity))
+        old['worker_error'] = {'errno': 1396, 'message': raw_worker,
+                               'timestamp': identity['worker_error']['timestamp'], 'table': None}
+        with self.assertRaisesRegex(ValueError, 'complete identity'):
+            rp.check_expect(old)
+        for bad in ('x' * 32, raw_worker, 'A' * 32, 7):
+            with self.subTest(token=bad):
+                malformed = json.loads(json.dumps(identity))
+                malformed['last_sql_error_token'] = bad
+                with self.assertRaisesRegex(ValueError, 'complete identity'):
+                    rp.check_expect(malformed)
+
+    def test_parse_error_echo_of_a_credential_hides_the_server_text(self):
+        echo = ("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server "
+                "version for the right syntax to use near '%s'' at line 1" % self.SECRET)
+        report = self.applier(reason=echo, errno='1064')
+        self.assertNotIn(self.SECRET, json.dumps(report))
+        failure = channel(report)['failure']
+        self.assertEqual(failure['reason'], dbops.CREDENTIAL_MESSAGE_OMITTED)
+        self.assertEqual(failure['message'], 'ERROR 1064: ' + dbops.CREDENTIAL_MESSAGE_OMITTED)
+        self.assertEqual(failure['statement'], self.SHOWN)
+        self.assertTrue(failure['redacted'])
+        # A syntax error whose statement holds no credential keeps its text.
+        plain = "near 'x' at line 1"
+        fields = TestServerWrittenTransactionFields
+        text = "Error '%s' on query. Default database: 'shop'. Query: 'CREATE TABLE x'" % plain
+        report, _ = status('mysql-8.4-gtid-error', edit=fields.sts84_edit(text, errno='1064'))
+        failure = channel(report)['failure']
+        self.assertEqual((failure['reason'], failure['message'], failure['redacted']), (plain, text, False))
+
+    def test_skip_result_loop_status_and_refusals_carry_no_secret(self):
+        reviewed, other = self.mta(), self.mta('0ther!')
+        plan = rp.plan_skip(reviewed, '')
+        after = rp._after_view(reviewed, channel(reviewed), plan)
+        self.assertNotIn(self.SECRET, json.dumps(after) + rp._skip_message(plan, after))
+        h = LoopHarness([other])
+        loop = rp.SkipLoop(NoConn(), '', [1062], 5, poll_s=1.0, settle_s=0)
+        with mock.patch.object(rp, 'read_status', h.read_status), \
+                mock.patch.object(rp, 'read_receiver_identity', return_value=((1, 'version-check', 1),)):
+            final = loop.run()
+        self.assertEqual(final['stop_reason'], 'unselected_error')
+        self.assertNotIn('0ther!', json.dumps(final))
+        self.assertIn('[redacted]', final['error'])
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
+class FullAnalysisReplicationErrorTests(unittest.TestCase):
+    """Release gate F4 variant: the Full analysis replication check prints
+    the applier and receiver errors through the replication projection."""
+
+    def test_applier_and_receiver_errors_hide_the_credential(self):
+        from myflames import server_checks
+        from myflames.perf_common import Server
+        server = Server({'version': '8.4.11', 'performance_schema': 'ON'}, {'Uptime': '500'})
+        failed = ("Error 'Operation CREATE USER failed for 'u'@'%' on query. Default database: ''. "
+                  "Query: 'CREATE USER 'u'@'%' IDENTIFIED BY 'Fa-S3cret''")
+        row = {'Channel_Name': '', 'Replica_IO_Running': 'No', 'Replica_SQL_Running': 'No',
+               'Seconds_Behind_Source': None, 'Last_IO_Errno': '1396', 'Last_IO_Error': failed,
+               'Last_SQL_Errno': '1396', 'Last_SQL_Error': failed}
+        checks = server_checks._replication(server, {'replicas': [row]})
+        text = json.dumps(checks)
+        self.assertNotIn('Fa-S3cret', text)
+        self.assertIn('applier error 1396', text)
+        self.assertIn('[redacted]', text)
+
+    def test_echo_error_shows_only_the_error_number_sentence(self):
+        from myflames import replication
+        echo = ("You have an error in your SQL syntax; check the manual that corresponds to your "
+                "MySQL server version for the right syntax to use near 'S3cret!'' at line 1")
+        shown = replication.display_error(
+            "Error '%s' on query. Default database: ''. Query: 'ALTER USER u IDENTIFIED BY 'S3cret!''" % echo, 1064)
+        self.assertNotIn('S3cret!', shown)
+        self.assertIsNone(replication.display_error(None, None))
+

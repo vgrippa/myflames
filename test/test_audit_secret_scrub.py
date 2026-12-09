@@ -354,7 +354,7 @@ class TestAuditSecretScrub(unittest.TestCase):
                 self._assert_pw34_secrets_gone(store, ids)
                 marker = self._scrub_marker()
                 self.assertEqual(marker['version'], workspace_store._AUDIT_SCRUB_VERSION)
-                self.assertEqual(marker['version'], 5)
+                self.assertEqual(marker['version'], 6)
                 self.assertTrue(marker['done'])
                 self.assertEqual(marker['phase'], 'done')
                 self.assertIn('saved_scrubbed_rowid', marker)
@@ -368,7 +368,7 @@ class TestAuditSecretScrub(unittest.TestCase):
         store = WorkspaceStore(self.path)
         store._connect().close()
         marker = self._scrub_marker()
-        self.assertEqual(marker['version'], 5)
+        self.assertEqual(marker['version'], 6)
         self.assertTrue(marker['done'])
 
         with mock.patch.object(workspace_store, '_scrub_audit_row',
@@ -1327,6 +1327,228 @@ class TestAuditSecretScrub(unittest.TestCase):
             trig_conn.execute('DROP TRIGGER fail_audit_scrub')
         self._assert_no_marker_in_reads(store2)
         self.assertNotIn(MARKER_BYTES, self.path.read_bytes())
+
+
+# Statements 3.7.0 stored in investigation evidence and editor tabs without
+# hiding the password (release gate F1).
+RDS_PW = 'RdsPw-1'
+UNQUOTED_PW = 'Sup3rSecret'
+RDS_CALL = "CALL mysql.rds_set_external_source('h', 3306, 'repl', '%s', 0)" % RDS_PW
+ALTER_UNQUOTED = 'ALTER USER app IDENTIFIED BY %s' % UNQUOTED_PW
+F1_SECRETS = (RDS_PW, UNQUOTED_PW)
+CLEAN_SQL = 'SELECT id, name FROM app.users WHERE id = 42;'
+
+
+class TestInvestigationAndSessionScrub(unittest.TestCase):
+    """At-rest re-scrub of saved investigations and the saved session state."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        env = mock.patch.dict(os.environ, {
+            'HOME': self.temp.name,
+            'USERPROFILE': self.temp.name,
+            'MYFLAMES_SECRET_BACKEND': 'vault',
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
+        self.path = Path(self.temp.name) / '.myflames' / 'workspace.sqlite3'
+
+    def _marker(self):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            row = conn.execute('SELECT value FROM settings WHERE key = ?',
+                               (workspace_store._AUDIT_REDACTION_SETTING,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _seed(self, version, secret=True):
+        """A store as 3.7.0 (version 4) or a 3.7.1 pre-release (version 5) left it."""
+        from myflames.watch import format_evidence_text
+        WorkspaceStore(self.path)._connect().close()
+        rds = RDS_CALL if secret else CLEAN_SQL
+        alter = ALTER_UNQUOTED if secret else 'SHOW PROCESSLIST'
+        data = {'schema_version': 'sessions-1.0', 'sessions': [
+            {'id': 41, 'user': 'admin', 'host': '10.0.0.9', 'command': 'Query', 'time_s': 2, 'info': rds},
+            {'id': 42, 'user': 'admin', 'host': '10.0.0.9', 'command': 'Query', 'time_s': 1, 'info': alter}]}
+        bundle = {'schema_version': 'investigation-1.0', 'name': 'incident 42', 'notes': '', 'tags': [],
+                  'baseline_id': '', 'plans': [],
+                  'evidence': [{'id': 'e1', 'kind': 'sessions', 'captured_at': '2026-12-01T10:00:00Z',
+                                'title': 'Sessions ' + alter, 'text': format_evidence_text('sessions', data),
+                                'data': data, 'note': rds}]}
+        state = {'version': 1, 'editor': {'tabs': [
+            {'id': 't1', 'name': 'replication', 'sql': rds + ';'},
+            {'id': 't2', 'name': 'rotate', 'sql': alter + '; -- typed without quotes'},
+            {'id': 't3', 'name': 'clean', 'sql': CLEAN_SQL}]}}
+        key = uuid.uuid4().hex
+        updated = '2026-12-01T10:00:00.000000+00:00'
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            conn.execute("INSERT INTO records VALUES (?, 'investigation', ?, ?)",
+                         (key, updated, json.dumps(bundle, allow_nan=False)))
+            workspace_store._save_investigation_summary(conn, key, updated, bundle)
+            conn.execute("INSERT OR REPLACE INTO session VALUES (1, 3, ?, ?, 1, 'c1', 1)",
+                         (updated, json.dumps(state, allow_nan=False, separators=(',', ':'))))
+            marker = {'inventory': workspace_store._secret_inventory_hash(),
+                      'version': version, 'phase': 'done', 'done': True}
+            for prefix, table, predicate, args in (
+                    ('', 'audit', '', ()),
+                    ('history_', 'records', ' AND kind = ?', ('editor_history',)),
+                    ('snapshots_', 'parameter_snapshots', '', ()),
+                    ('saved_', 'records', ' AND kind = ?', ('saved_query',))):
+                marker[prefix + 'scrubbed_rowid'] = conn.execute(
+                    'SELECT COALESCE(MAX(rowid), 0) FROM %s WHERE 1 = 1%s' % (table, predicate),
+                    args).fetchone()[0]
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                         (workspace_store._AUDIT_REDACTION_SETTING, json.dumps(marker, sort_keys=True)))
+            conn.commit()
+            raw = {'payload': conn.execute("SELECT payload FROM records WHERE id = ?", (key,)).fetchone()[0],
+                   'state': conn.execute('SELECT state FROM session').fetchone()[0]}
+        return key, raw
+
+    def _raw(self, key):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            session = conn.execute('SELECT state FROM session').fetchone()
+            return {'payload': conn.execute('SELECT payload FROM records WHERE id = ?', (key,)).fetchone()[0],
+                    'state': session[0] if session else None,
+                    'summaries': ' '.join(r[0] for r in conn.execute(
+                        'SELECT payload FROM investigation_summaries'))}
+
+    def _assert_secrets_gone(self, store, key):
+        from myflames import ui
+        raw = self._raw(key)
+        ws = type('WS', (), {})()
+        ws.store = store
+        via_api = json.dumps(ui.api_response('/api/investigations/get', {'id': key}, ws), ensure_ascii=False)
+        via_store = json.dumps(store.get('investigation', key), ensure_ascii=False)
+        listed = json.dumps(store.list_investigations(), ensure_ascii=False)
+        session = store.load_session()
+        loaded = json.dumps(session, ensure_ascii=False)
+        for secret in F1_SECRETS:
+            for label, text in (('raw payload', raw['payload']), ('raw session', raw['state']),
+                                ('raw summaries', raw['summaries']), ('investigations/get', via_api),
+                                ('store.get', via_store), ('list_investigations', listed),
+                                ('load_session', loaded)):
+                self.assertNotIn(secret, text, '%s holds %s' % (label, secret))
+        # Physically gone too: secure delete plus VACUUM, as for the other sources.
+        db_bytes = self.path.read_bytes()
+        for secret in F1_SECRETS:
+            self.assertNotIn(secret.encode('utf-8'), db_bytes, secret)
+        # The restored state is still a valid session, and a clean tab is untouched.
+        state = session['state']
+        self.assertEqual(workspace_store.validate_session_state(state), state)
+        tabs = {tab['id']: tab for tab in state['editor']['tabs']}
+        self.assertEqual(tabs['t3']['sql'], CLEAN_SQL)
+        self.assertIn('[redacted]', tabs['t1']['sql'])
+        self.assertIn('[redacted]', tabs['t2']['sql'])
+        evidence = store.get('investigation', key)['evidence'][0]
+        self.assertIn('[redacted]', evidence['title'])
+        self.assertIn('[redacted]', evidence['text'])
+        self.assertIn('[redacted]', evidence['note'])
+        self.assertIn('[redacted]', evidence['data']['sessions'][0]['info'])
+        marker = self._marker()
+        self.assertEqual(marker['version'], workspace_store._AUDIT_SCRUB_VERSION)
+        self.assertTrue(marker['done'])
+        self.assertEqual(marker['phase'], 'done')
+
+    def test_version4_store_from_3_7_0_rescrubs_investigations_and_session(self):
+        key, raw = self._seed(version=4)
+        for secret in F1_SECRETS:
+            self.assertIn(secret, raw['payload'])
+            self.assertIn(secret, raw['state'])
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        self._assert_secrets_gone(store, key)
+
+    def test_version5_prerelease_store_rescrubs_new_sources_once(self):
+        key, _raw = self._seed(version=5)
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        self._assert_secrets_gone(store, key)
+        marker, after = self._marker(), self._raw(key)
+        # One pass per version: the next open neither redacts nor writes.
+        with mock.patch.object(dbops, 'redact', wraps=dbops.redact) as redact:
+            WorkspaceStore(self.path)._connect().close()
+        self.assertEqual(redact.call_count, 0)
+        self.assertEqual(self._marker(), marker)
+        self.assertEqual(self._raw(key)['payload'], after['payload'])
+        self.assertEqual(self._raw(key)['state'], after['state'])
+
+    def test_clean_investigation_and_session_read_back_byte_for_byte(self):
+        key, raw = self._seed(version=4, secret=False)
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        after = self._raw(key)
+        self.assertEqual(after['payload'], raw['payload'])
+        self.assertEqual(after['state'], raw['state'])
+        self.assertEqual(self._marker()['version'], workspace_store._AUDIT_SCRUB_VERSION)
+        tabs = store.load_session()['state']['editor']['tabs']
+        self.assertEqual([tab['sql'] for tab in tabs], [CLEAN_SQL + ';', 'SHOW PROCESSLIST; -- typed without quotes',
+                                                        CLEAN_SQL])
+
+    def test_investigation_delete_resets_investigation_scrub_source(self):
+        key, _raw = self._seed(version=4, secret=False)
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        marker = self._marker()
+        self.assertGreater(marker['investigations_scrubbed_rowid'], 0)
+        self.assertEqual(marker['session_scrubbed_rowid'], 1)
+        store.delete('investigation', key)
+        self.assertEqual(self._marker()['investigations_scrubbed_rowid'], 0)
+
+    def _bundle(self, name, note=''):
+        return {'schema_version': 'investigation-1.0', 'name': name, 'notes': '', 'tags': [],
+                'baseline_id': '', 'plans': [],
+                'evidence': [{'id': 'e1', 'kind': 'sessions', 'captured_at': '2026-12-01T10:00:00Z',
+                              'title': 'Sessions', 'text': 'one session', 'note': note}]}
+
+    def test_own_investigation_save_is_not_decoded_again_on_next_open(self):
+        # validate_bundle already redacted it: a 10 MiB bundle is not re-read.
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        saved = store.save('investigation', self._bundle('mine', note=RDS_CALL))
+        self.assertNotIn(RDS_PW, json.dumps(saved))
+        marker = self._marker()
+        self.assertTrue(marker['done'])
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            rowid = conn.execute('SELECT rowid FROM records WHERE id = ?', (saved['id'],)).fetchone()[0]
+        self.assertEqual(marker['investigations_scrubbed_rowid'], rowid)
+        with mock.patch.object(workspace_store, '_scrub_investigation_row',
+                               wraps=workspace_store._scrub_investigation_row) as scrub:
+            store._connect().close()
+        self.assertEqual(scrub.call_count, 0)
+        self.assertEqual(self._marker(), marker)
+
+    def test_raw_row_below_own_save_is_still_scrubbed(self):
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        older = uuid.uuid4().hex
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            # An older process appends a raw bundle after the scrub completed.
+            conn.execute("INSERT INTO records VALUES (?, 'investigation', '2026-12-01T10:00:00+00:00', ?)",
+                         (older, json.dumps(self._bundle('older', note=RDS_CALL))))
+            conn.commit()
+        # This save's own open does not reach the raw row (the scrub is held back),
+        # so its watermark must not move over the raw row either.
+        with mock.patch.object(WorkspaceStore, '_scrub_audit_secrets'):
+            saved = store.save('investigation', self._bundle('mine'))
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            rowids = dict(conn.execute("SELECT id, rowid FROM records WHERE kind = 'investigation'"))
+        self.assertLess(self._marker()['investigations_scrubbed_rowid'], rowids[older])
+        store._connect().close()
+        self.assertNotIn(RDS_PW, self._raw(older)['payload'])
+        self.assertIn('[redacted]', store.get('investigation', older)['evidence'][0]['note'])
+        self.assertEqual(self._marker()['investigations_scrubbed_rowid'], rowids[saved['id']])
+
+    def test_unreadable_session_state_does_not_fail_open(self):
+        key, _raw = self._seed(version=4)
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn:
+            conn.execute("UPDATE session SET state = '{not json'")
+            conn.commit()
+        store = WorkspaceStore(self.path)
+        store._connect().close()
+        # The malformed row is left as it is; the investigation is still scrubbed.
+        self.assertEqual(self._raw(key)['state'], '{not json')
+        self.assertNotIn(RDS_PW, self._raw(key)['payload'])
+        self.assertTrue(self._marker()['done'])
 
 
 if __name__ == '__main__':

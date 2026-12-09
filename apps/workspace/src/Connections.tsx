@@ -1020,7 +1020,10 @@ export function Connections({
         setSelected(ids => checked ? [...new Set([...ids, row.key])] : ids.filter(id => id !== row.key));
       }}><span className="visually-hidden">Select {row.fields.name || connectionTarget(row.fields)}</span></Checkbox>
     ) },
-    { key: "name", label: "Name", primary: true, flex: true, width: 128, minWidth: 120, sort: row => row.fields.name,
+    // At 1440 px every column fits the table frame (842 px beside Recent work): the columns
+    // from Type to Last used sit at what their header or badge needs, so Name (the flexible
+    // column, which takes any width left) starts at 120 and Server at the width of "MySQL 8.4.11".
+    { key: "name", label: "Name", primary: true, flex: true, width: 120, minWidth: 120, sort: row => row.fields.name,
       render: row => <span className="cell-name">
         <TypeDot type={row.profile?.type || "production"} readOnly={row.fields.read_only} />
         <strong className="cell-truncate" title={row.fields.name || connectionTarget(row.fields)}>{row.fields.name || connectionTarget(row.fields)}</strong>
@@ -1039,7 +1042,7 @@ export function Connections({
       render: row => row.fields.database
         ? <span className="cell-truncate" title={row.fields.database}>{row.fields.database}</span>
         : <span className="cell-truncate cell-empty" title="No default database">—<span className="visually-hidden">No default database</span></span> },
-    { key: "server", label: "Server", width: 108, minWidth: 108,
+    { key: "server", label: "Server", width: 103, minWidth: 103,
       render: row => <ReadinessFacts connection={{ ...row.fields, profile_id: row.profile?.id, type: row.profile?.type }} /> },
     { key: "password", label: "Password", width: 80, sort: row => row.profile?.has_saved_password ? 1 : 0,
       render: row => <span className="cell-truncate" title={passwordStatus(row.profile)}>{row.profile?.has_saved_password ? "Saved" : "Not saved"}</span> },
@@ -1374,13 +1377,14 @@ export function Connections({
   };
   const databasesNodeFor = (f: ListFilter | null) => {
     const visibleRows = rowsFor(f);
-    // Count saved database connections only: the unsaved "in use" row is not one.
+    // Count saved database connections; the unsaved "in use" row, while it shows, is named apart.
     const savedShown = visibleRows.filter(row => row.profile).length, savedTotal = profiles.filter(p => !deletedIds.includes(p.id)).length;
+    const unsavedShown = visibleRows.some(row => !row.profile);
     return (
   <>
         <div className="connections-table-toolbar">
           {!loading && !loadError && <h3 className="group-connections-title saved-connections-title">Database connections</h3>}
-          <span className="connections-count">{f ? f.count(savedShown, f.totalDatabases, "connection") : `${savedTotal} ${savedTotal === 1 ? "connection" : "connections"}`}</span>
+          <span className="connections-count">{f ? f.count(savedShown, f.totalDatabases, "connection") : `${savedTotal} ${savedTotal === 1 ? "connection" : "connections"}`}{unsavedShown && " · 1 not saved"}</span>
           {editingId === null && selectedSaved.length > 0 && <button className="button" disabled={deleting || saving} onClick={() => openNewGroup(selectedSaved.map(row => row.key))}>Topology ({selectedSaved.length})…</button>}
           {editingId === null && !!selectedRows.length && <button className="button" disabled={deleting || saving} onClick={() => askDelete(selectedRows)}>Delete ({selectedRows.length})</button>}
           <button ref={addButtonRef} type="button" className="button small primary" disabled={deleting || saving} onClick={() => openForm()}><Icon name="plus" size={14} /> Add connection</button>

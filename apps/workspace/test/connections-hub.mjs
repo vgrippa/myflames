@@ -54,6 +54,32 @@ try {
     await page.select(".connections-filter select", value);
   };
   const options = () => page.$$eval(".connections-filter select option", (os) => os.map((o) => o.textContent.split(" (")[0]));
+  // FX-D: no Map line crosses a tier heading or its count, runs between them, or passes within
+  // 8 px of an Add button (sampled along every drawn path).
+  const linesClearOfHeaders = (label) => page.evaluate(() => {
+    const svg = document.querySelector(".connections .cmap-lines");
+    const o = svg.getBoundingClientRect();
+    const bad = [];
+    const heads = [...document.querySelectorAll(".connections .cmap-tier-head")].map((h) => {
+      const t = h.querySelector("h3").getBoundingClientRect();
+      const c = h.querySelector(".cmap-count").getBoundingClientRect();
+      const b = h.querySelector(".cmap-add").getBoundingClientRect();
+      return { name: h.querySelector("h3").textContent, label: { l: t.left, r: c.right, t: Math.min(t.top, c.top), b: Math.max(t.bottom, c.bottom) }, add: { l: b.left - 8, r: b.right + 8, t: b.top, b: b.bottom } };
+    });
+    for (const path of svg.querySelectorAll("path")) {
+      const len = path.getTotalLength();
+      for (let at = 0; at <= len; at += 1) {
+        const p = path.getPointAtLength(at);
+        const x = p.x + o.left, y = p.y + o.top;
+        for (const h of heads) {
+          for (const [what, r] of [["heading", h.label], ["Add button", h.add]]) {
+            if (x > r.l && x < r.r && y > r.t && y < r.b) bad.push(`${h.name} ${what} at ${Math.round(x)},${Math.round(y)}`);
+          }
+        }
+      }
+    }
+    return [...new Set(bad)].slice(0, 6);
+  }).then((bad) => assert.deepEqual(bad, [], `${label}: lines clear of headings and Add buttons`));
 
   // 1. Map by default, four areas, nothing stored yet; first topology by name is shown.
   await page.waitForSelector(".connections .cmap [data-ckey]");
@@ -69,6 +95,9 @@ try {
   // 2. Picking a topology shows only its cards; the choice is remembered per view.
   await pick("Prod");
   await page.waitForFunction(() => document.querySelectorAll(".connections .cmap [data-ckey^='database:']").length === 2);
+  await pause(300);
+  assert.ok(await page.$$eval(".connections .cmap-lines path", (p) => p.length) > 0, "the Prod map draws lines");
+  await linesClearOfHeaders("Prod topology");
   assert.deepEqual(await kinds("topology"), ["Prod"]);
   assert.deepEqual((await kinds("ssh")).sort(), ["ssh-1"]);
   assert.equal((await kinds("server")).length, 1, "the server connection of a shown database connection");
@@ -158,7 +187,29 @@ try {
   assert.deepEqual(order, ["Topologies", "Server connections", "Connections table", "SSH connections"]);
   assert.ok(await page.$$eval(".connections h3", (els) => els.some((e) => e.textContent.trim() === "Database connections")));
   assert.equal(await page.$$eval("#connections-table tbody [data-row-key]", (r) => r.filter((e) => e.dataset.rowKey !== "active").length), 4);
-  assert.match(await page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent), /^4 connections$/, "saved database connections only");
+  // RL1: the count is the saved database connections; while the unsaved connection in use has a row, the count names it apart.
+  const dbCount = () => page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent);
+  assert.equal(await page.$$eval('#connections-table tbody [data-row-key="active"]', (r) => r.length), 1, "the unsaved connection in use has its row");
+  assert.equal(await dbCount(), "4 connections · 1 not saved", "saved database connections, plus the unsaved row shown");
+  // FX-D item 6: at 1440 px every column of the Database connections table stays and the table fits its frame (no sideways scroll).
+  // (The inspector left open by the Map step makes the table compact: close it first.)
+  if (await page.$(".conn-inspector-actions")) {
+    await page.focus("#connections-table");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".conn-inspector-actions"));
+  }
+  await page.waitForFunction(() => !!document.querySelector('#connections-table thead th[data-col="last-used"]'));
+  const dbFrame = await page.$eval("#connections-table .data-table-wrap", (w) => ({ viewport: innerWidth, scroll: w.scrollWidth, client: w.clientWidth,
+    cols: [...w.querySelectorAll("thead th[data-col]")].map((th) => `${th.dataset.col}:${Math.round(th.getBoundingClientRect().width)}`) }));
+  assert.equal(dbFrame.viewport, 1440);
+  assert.deepEqual(dbFrame.cols.map((c) => c.split(":")[0]), ["select", "name", "type", "endpoint", "schema", "server", "password", "last-used"], "every column shows");
+  assert.ok(dbFrame.scroll <= dbFrame.client, `the Database connections table fits at 1440 px: ${JSON.stringify(dbFrame)}`);
+  await page.type('.connections-filter input[type="search"]', "Conn ");
+  await page.waitForFunction(() => !document.querySelector('#connections-table tbody [data-row-key="active"]') && document.querySelectorAll("#connections-table tbody [data-row-key]").length === 4);
+  assert.equal(await dbCount(), "4 connections", "saved database connections only when the unsaved row is not shown");
+  await page.click('.connections-filter input[type="search"]', { count: 3 });
+  await page.keyboard.press("Backspace");
+  await page.waitForFunction(() => !!document.querySelector('#connections-table tbody [data-row-key="active"]'));
   // N1: in the List a server connection shown through one side keeps both names.
   await page.type('.connections-filter input[type="search"]', "bastion");
   await page.waitForFunction(() => document.querySelectorAll('[aria-label="Server connections table"] tbody [data-row-key]').length === 1);
@@ -412,6 +463,11 @@ try {
   assert.ok((await page.$eval(".connections .cmap [data-ckey='topology:ShopGalera']", (e) => e.textContent)).includes("Galera · shop"));
   const g1Meta = await page.$$eval(`.connections .cmap [data-ckey='database:${cIds.g1}'] .cluster-meta`, (els) => els.map((e) => e.textContent.trim()));
   assert.ok(g1Meta.some((m) => /^node · Last read /.test(m)), `Galera node card meta: ${JSON.stringify(g1Meta)}`);
+  // FX-D: the role and Last read line wraps to a second line inside the card instead of being cut.
+  const readLines = await page.$$eval(".connections .cmap [data-ckey^='database:'] .cluster-meta", (els) => els
+    .filter((e) => /Last read /.test(e.textContent)).map((e) => ({ text: e.textContent, cut: e.scrollWidth > e.clientWidth + 1,
+      inCard: e.getBoundingClientRect().right <= e.closest(".cmap-card").getBoundingClientRect().right + 0.5 })));
+  assert.ok(readLines.length > 0 && readLines.every((l) => !l.cut && l.inCard), `Last read lines are whole: ${JSON.stringify(readLines)}`);
   // Galera-only node SSH appears as a server connection card; inspector says which applies + fix button.
   await page.waitForSelector(`.connections .cmap [data-ckey='server:${cIds.g1}']`);
   assert.ok((await page.$eval(`.connections .cmap [data-ckey='server:${cIds.g1}']`, (e) => e.textContent)).includes("Galera node SSH"));

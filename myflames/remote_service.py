@@ -1340,7 +1340,8 @@ def read_service(store, profile_id, conn, guard=None, database_password=None, re
             return report
         # "not-found" units commonly make systemctl exit nonzero. Keep their
         # structured properties and distinguish absence from transport errors.
-        services = parse_show(output, units)
+        # Typed facts come from the text before the SSH secret is replaced.
+        services = parse_show(galera_host.parse_text(result), units)
         report['systemd'] = True if any(item['load_state'] is not None for item in services) else None
         report['units'] = [{key: item[key] for key in ('unit', 'load_state', 'active_state')} for item in services]
         if report['systemd'] is None:

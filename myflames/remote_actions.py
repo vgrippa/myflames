@@ -635,6 +635,46 @@ def _pending_row_label(workspace, row):
     return {'text': text, 'member': member}
 
 
+#: Target fields the claim rules read (_pending_rows,
+#: remote_cluster_actions._topology_pending_rows and
+#: cluster_recovery._node_matches_audit_row), with the shape each must have.
+_CLAIM_ID_FIELDS = (
+    ('profile_id', 'id'), ('node', 'id'), ('ssh_id', 'id'), ('unit', 'unit'),
+    ('member_uuid', 'uuid'), ('gcomm_uuid', 'uuid'),
+)
+
+
+def _restore_claim_ids(clean_target, target):
+    """Put the claim identifiers back into a target the audit trail redacted.
+
+    The audit trail stores the target through dbops.redact_value with the SSH
+    secret, a literal replace: a short secret made of hex digits ("9e") or one
+    character rewrites a profile id, an SSH connection id or a UUID, and the
+    claim rules would then miss this pending command on the same node. These
+    are ids the workspace made (the audit row's profile_id column stores the
+    same id as given), a unit that is part of the command (refused when it
+    holds the secret) and server UUIDs, so they are stored as given, like
+    host_claim. A value of any other shape keeps its redaction.
+    """
+    if not isinstance(target, dict) or not isinstance(clean_target, dict):
+        return clean_target
+    for field, shape in _CLAIM_ID_FIELDS:
+        value = target.get(field)
+        if not isinstance(value, str) or not value:
+            continue
+        if shape == 'uuid' and not galera_recovery._uuid(value, allow_nil=True):
+            continue
+        if shape == 'unit':
+            try:
+                remote_unit(value)
+            except ValueError:
+                continue
+        if shape == 'id' and (len(value) > 200 or terminal_text(value) != value):
+            continue
+        clean_target[field] = value
+    return clean_target
+
+
 def _claim_attempt(audit, profile_id, ssh_id, unit, workspace, command, target, verified,
                    gcomm_uuid=None, galera_cluster_uuid=None, gr_group_name=None):
     """Write cross-process BEGIN IMMEDIATE pending host-command claim under SQLite write lock."""
@@ -663,7 +703,7 @@ def _claim_attempt(audit, profile_id, ssh_id, unit, workspace, command, target, 
 
     def insert(row):
         row = dict(row)
-        clean_target = json.loads(row['target'])
+        clean_target = _restore_claim_ids(json.loads(row['target']), target)
         clean_target['host_claim'] = claim
         if norm_galera_uuid:
             clean_target['galera_cluster_uuid'] = norm_galera_uuid
@@ -1614,7 +1654,9 @@ def _read_systemd_units(run_ro, units):
             code='not_systemd',
             fix='Manage this service directly on the host.',
         )
-    return remote_service.parse_show(output, units)
+    # Typed facts come from the text before the SSH secret is replaced; the
+    # one free-text fact, FragmentPath, is redacted where it is shown.
+    return remote_service.parse_show(galera_host.parse_text(result), units)
 
 
 _GALERA_KINDS = ('galera', 'pxc')
@@ -2538,7 +2580,7 @@ def _verify_after(workspace, pre, cancel_event):
                 )
                 out = res.get('output', '')
             if res.get('outcome') != 'unknown' and res.get('exit_code') not in (None, 255):
-                parsed = remote_service.parse_show(out, (unit,))
+                parsed = remote_service.parse_show(galera_host.parse_text(res), (unit,))
                 svc = remote_service.choose_unit(unit, parsed, None)
         except RemoteActionRefusal as exc:
             return refusal_verification(exc)

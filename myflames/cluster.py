@@ -354,6 +354,13 @@ _CS_SOURCE_SQL = ("SELECT HOST, PORT FROM performance_schema.replication_connect
                   "WHERE CHANNEL_NAME = '%s'" % CLUSTERSET_CHANNEL)
 # Column definitions: mysql-server/storage/perfschema/
 # table_replication_applier_status_by_worker.cc:55 (factsheet, SQL verification).
+def _display_error(message, errno):
+    """Replication error text for display (replication.display_error): an
+    applier error can quote a statement that carries a credential."""
+    from .replication import display_error  # lazy: keeps the import graph acyclic
+    return display_error(message, errno)
+
+
 _CS_WORKERS_SQL = ("SELECT WORKER_ID, SERVICE_STATE, LAST_ERROR_NUMBER, LAST_ERROR_MESSAGE "
                    "FROM performance_schema.replication_applier_status_by_worker "
                    "WHERE CHANNEL_NAME = '%s'" % CLUSTERSET_CHANNEL)
@@ -3523,7 +3530,8 @@ def _read_clusterset_channel(reader, report, cs, local, primary_cluster=False):
     source_row = (list(source[0]) + [None, None])[:2] if source else [None, None]
     source_address = join_address(_text(source_row[0]), _number(source_row[1])) if _text(source_row[0]) else None
     base = dict((k, v) for k, v in (("receiver_state", receiver), ("applier_state", apply_state),
-                                    ("last_error_number", error), ("last_error_message", message),
+                                    ("last_error_number", error),
+                                    ("last_error_message", _display_error(message, error)),
                                     ("source", source_address), ("source_uuid", source_uuid)) if v is not None)
     if not primary_cluster:
         cs["channel"] = base
@@ -3536,7 +3544,8 @@ def _read_clusterset_channel(reader, report, cs, local, primary_cluster=False):
                           source_uuid=(source_uuid if source_uuid is not None
                                        else ("" if (has_source_uuid and receiver == "ON") else None)),
                           workers=[dict(worker_id=_number(w[0]), state=_text(w[1]),
-                                        last_error_number=_number(w[2]), last_error_message=_text(w[3]))
+                                        last_error_number=_number(w[2]),
+                                        last_error_message=_display_error(_text(w[3]), _number(w[2])))
                                    for w in worker_rows],
                           read_error=("The replication channel could not be read in full."
                                       if any(rows is None for rows in (connection, applier, source, workers)) else None))

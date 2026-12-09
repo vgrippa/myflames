@@ -254,6 +254,21 @@ export function isDuplicateTypedGuardPolicyText(
   return /^\s*type\b.*\bto\s+confirm[.!]?\s*$/i.test(policyText.trim());
 }
 
+/** The plan's PRIMARY failover line (remote_actions._check_gr_quorum) is shown
+ * once, under Cluster impact beside Member role PRIMARY, and left out of the
+ * warnings list below it. The plan and its audit keep the line unchanged; the
+ * sheet's own note is the fallback when the plan carries none. */
+const PRIMARY_FAILOVER_LINE = /current Group Replication PRIMARY\b.*\bprimary failover\b/i;
+export function splitPrimaryFailoverWarning(
+  plan: Pick<RemoteActionPlan, "cluster_impact" | "warnings">,
+): { failover: string | null; warnings: string[] } {
+  const warnings = plan.warnings || [];
+  if (!plan.cluster_impact?.primary_failover) return { failover: null, warnings };
+  const index = warnings.findIndex((line) => PRIMARY_FAILOVER_LINE.test(line));
+  if (index < 0) return { failover: null, warnings };
+  return { failover: warnings[index], warnings: warnings.filter((_, i) => i !== index) };
+}
+
 export type RollingNodeSummaryEntry = {
   profile_id: string;
   profile_name: string;
@@ -1127,6 +1142,7 @@ export function RemoteActionSheet({
   const rolling = isRollingRemotePlan(plan);
   const commandBlockText = plan.commands.map((c) => c.command).join("\n");
   const impact = plan.cluster_impact;
+  const { failover: failoverWarning, warnings: planWarnings } = splitPrimaryFailoverWarning(plan);
   const summary = result ? remoteOutcomeSummary(result) : null;
   const rollingSummary = rolling && result ? summarizeRollingResult(plan, result) : null;
   const beforeAfterRows = result ? buildBeforeAfterRows(plan, result) : [];
@@ -1635,7 +1651,8 @@ export function RemoteActionSheet({
 
                 {impact.primary_failover && (
                   <p className="ops-warning" role="note">
-                    Primary failover: this member is currently PRIMARY. Stopping or restarting it will elect a new primary; consider running Make primary in Cluster first.
+                    {failoverWarning ||
+                      "Primary failover: this member is currently PRIMARY. Stopping or restarting it will elect a new primary; consider running Make primary in Cluster first."}
                   </p>
                 )}
               </section>
@@ -1646,7 +1663,7 @@ export function RemoteActionSheet({
                 {blocked}
               </p>
             )}
-            {plan.warnings.map((line, i) => (
+            {planWarnings.map((line, i) => (
               <p className="ops-warning" role="note" key={i}>
                 {line}
               </p>

@@ -91,6 +91,13 @@
   min-width: 0;
 }
 
+.cmap-tier-label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
 .cmap-tier-title {
   margin: 0;
   font-size: var(--text-sm);
@@ -161,6 +168,12 @@
 }
 
 .cmap-card .cluster-name { font-size: var(--text-md); line-height: var(--leading-md); }
+
+/* A member's role and Last read time wrap to a second line instead of being cut. */
+.cmap-card .cluster-meta.is-wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 .cmap-card .cmap-glyph {
   display: inline-flex;
