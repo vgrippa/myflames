@@ -231,7 +231,8 @@ try { if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-O
 '''
             system_root = os.environ.get('SystemRoot') or r'C:\Windows'
             executable = os.path.join(system_root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-            return folder_picker._run_dialog([executable, '-NoProfile', '-NonInteractive', '-STA', '-Command', script])
+            return folder_picker._run_dialog([executable, '-NoProfile', '-NonInteractive', '-STA', '-Command', script],
+                                             env=folder_picker.chooser_environment())
         if sys.platform.startswith('linux'):
             return folder_picker._run_dialog(['zenity', '--file-selection', '--title=Choose a connection file',
                                              '--file-filter=Connection files | connections.xml data-sources.json'], cancel_codes=(1,))

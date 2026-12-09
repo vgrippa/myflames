@@ -161,8 +161,11 @@ function backendEnvironment(dataDirectory, inherited = process.env, platform = p
   // Python injection paths, profile overrides or vault secrets.
   // ProgramFiles* and LOCALAPPDATA: where a database client chosen in the
   // workspace may live on Windows (connector._check_client_trust).
+  // ProgramData: Windows OpenSSH (ssh, ssh-keygen) exits 255 at start without
+  // it, before it logs anything. ssh_tunnel.ssh_environment passes it to ssh;
+  // the database clients' own allowlists leave it out.
   for (const key of ['PATH', 'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL',
-    'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'LOCALAPPDATA']) {
+    'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'LOCALAPPDATA', 'ProgramData']) {
     if (inherited[key] != null) env[key] = inherited[key];
   }
   // The bundled client is searched last, after PATH and every installed

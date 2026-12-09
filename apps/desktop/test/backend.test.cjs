@@ -111,6 +111,17 @@ test('ssh gets the real home and agent socket, kept apart from the isolated HOME
   assert.equal(windows.MYFLAMES_SSH_HOME, 'C:\\Users\\jane');
   assert.equal(windows.MYFLAMES_SSH_AUTH_SOCK, undefined);
 });
+test('Windows keeps ProgramData for OpenSSH and still drops keys outside the allowlist', () => {
+  const none = { readdirSync: () => { throw new Error('missing'); }, statSync: () => { throw new Error('missing'); } };
+  const env = backendEnvironment('C:\\desktop', { PATH: 'C:\\Windows\\System32', USERPROFILE: 'C:\\Users\\jane',
+    ProgramData: 'C:\\ProgramData', ALLUSERSPROFILE: 'C:\\ProgramData', APPDATA: 'C:\\Users\\jane\\AppData\\Roaming',
+    MYSQL_HOME: 'C:\\evil', PYTHONPATH: 'C:\\evil' }, 'win32', none);
+  // Without it Windows OpenSSH exits 255 before it logs anything.
+  assert.equal(env.ProgramData, 'C:\\ProgramData');
+  for (const key of ['ALLUSERSPROFILE', 'APPDATA', 'MYSQL_HOME', 'PYTHONPATH']) assert.equal(env[key], undefined, key);
+  assert.equal(env.USERPROFILE, path.join('C:\\desktop', 'backend-home'));
+  assert.equal(backendEnvironment('C:\\desktop', { PATH: 'C:\\x' }, 'win32', none).ProgramData, undefined);
+});
 test('Finder client discovery appends fixed locations without shell execution or duplicate entries', () => {
   const env = backendEnvironment('/desktop', { PATH: '/usr/bin:/opt/homebrew/bin' }, 'darwin');
   assert.equal(env.PATH.split(':')[0], '/usr/bin');

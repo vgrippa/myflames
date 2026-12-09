@@ -315,6 +315,51 @@ class TestUpdateDownloadRegression(unittest.TestCase):
                 self.browser.assert_called_once_with(expected)
                 self.assertEqual(list(self.downloads.iterdir()), [])
 
+    def release_pages(self, platform, profile):
+        """(release_page answer, fallback_browser answer) on *platform* with
+        MYFLAMES_USER_PROFILE set to *profile* (None: unset)."""
+        release = app_update.GITHUB_RELEASES_URL + '/tag/v3.1.0'
+        self.browser.reset_mock()
+        with patch.dict(os.environ, {}):
+            os.environ.pop('MYFLAMES_USER_PROFILE', None)
+            if profile is not None:
+                os.environ['MYFLAMES_USER_PROFILE'] = profile
+            with patch.object(app_update.sys, 'platform', platform):
+                page = download_binary_update(None, release_url=release)
+                self.response([b'partial', OSError('connection lost')])
+                failed = download_binary_update(self.URL, release_url=release)
+        for answer in (page, failed):
+            self.assertEqual(answer['html_url'], release)
+        self.assertEqual((page['status'], failed['status']), ('release_page', 'fallback_browser'))
+        return page, failed
+
+    def test_windows_desktop_leaves_the_release_page_to_the_dialog_link(self):
+        # A browser started from the backend (os.startfile) would inherit its
+        # isolated USERPROFILE; the dialog's link opens through the desktop
+        # shell with the real environment.
+        page, failed = self.release_pages('win32', 'C:\\Users\\name')
+        self.browser.assert_not_called()
+        self.assertEqual(page['message'], 'Open the release page to download the update.')
+        self.assertTrue(failed['message'].startswith('Could not download directly ('), failed['message'])
+        self.assertTrue(failed['message'].endswith('). Open the release page to download it.'), failed['message'])
+        # A checked release names its version.
+        release = app_update.GITHUB_RELEASES_URL + '/tag/v3.1.0'
+        with patch.dict(app_update._CACHE, {'result': {'html_url': release, 'latest_version': '3.1.0'}}):
+            page, _ = self.release_pages('win32', 'C:\\Users\\name')
+        self.browser.assert_not_called()
+        self.assertEqual(page['message'], 'Open the release page to download myflames 3.1.0.')
+
+    def test_release_page_opens_in_the_browser_outside_the_windows_desktop_app(self):
+        # macOS and Linux (any profile variable), the Windows CLI (none), and a
+        # profile the chooser rule refuses (a network share) keep today's behavior.
+        for platform, profile in (('darwin', 'C:\\Users\\name'), ('linux', None), ('win32', None),
+                                  ('win32', '\\\\attacker\\share')):
+            with self.subTest(platform=platform, profile=profile):
+                page, failed = self.release_pages(platform, profile)
+                self.assertEqual(self.browser.call_count, 2)
+                self.assertTrue(page['message'].startswith('Opened release page: '))
+                self.assertTrue(failed['message'].endswith('Opened release page.'))
+
     def test_download_cut_at_eof_is_not_published(self):
         response = self.response([])
         with patch.object(app_update, 'Watchdog') as watchdog:

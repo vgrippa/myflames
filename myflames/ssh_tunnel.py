@@ -376,9 +376,12 @@ def forward_failed(text):
     return any(marker in (text or '') for marker in _FORWARD_FAILED)
 
 
-def failure_message(text, spec):
+def failure_message(text, spec, returncode=None):
     """ssh's standard error at an exit before the tunnel was ready, in plain
-    words. Debug lines never decide the message or appear in it."""
+    words. Debug lines never decide the message or appear in it. When ssh
+    wrote nothing, its exit status (*returncode*, when known) is named: on
+    Windows, OpenSSH exits 255 before it logs anything when its environment
+    lacks ProgramData."""
     text = _without_debug(text)
     host = spec.ssh_host
     port = ' on port %d' % spec.ssh_port if spec.ssh_port else ''
@@ -409,7 +412,13 @@ def failure_message(text, spec):
     if forward_failed(text):
         return 'Could not open the local end of the SSH tunnel through %s (%s).' % (
             host, next((line for line in connect if forward_failed(line)), 'port in use'))
-    detail = connect[-1] if connect else 'ssh stopped without a message'
+    if connect:
+        detail = connect[-1]
+    elif isinstance(returncode, int) and not isinstance(returncode, bool):
+        detail = 'ssh stopped (%s %d) without a message' % (
+            'signal' if returncode < 0 else 'exit status', abs(returncode))
+    else:
+        detail = 'ssh stopped without a message'
     return 'The SSH tunnel through %s did not open: %s' % (host, detail[:300])
 
 
@@ -779,8 +788,8 @@ class TunnelManager(object):
                 raise TunnelError('The SSH tunnel through %s did not open within %d seconds.%s' % (
                     spec.ssh_host, int(self.ready_timeout),
                     (' ssh said: ' + lines[-1][:300]) if lines else ' Check the SSH host and the network.'))
-            raise TunnelError(failure_message(text, spec))
-        raise TunnelError(failure_message(tunnel.stderr_text(), spec))
+            raise TunnelError(failure_message(text, spec, _exit_status(tunnel)))
+        raise TunnelError(failure_message(tunnel.stderr_text(), spec, _exit_status(tunnel)))
 
     def _wait_ready(self, tunnel, announcement):
         """'ready', 'exited', 'no-forward' (ssh signed in without setting up
@@ -940,6 +949,12 @@ def watchdog_argv():
         return None
     # -I: no PYTHON* variables, user site or script folder on sys.path.
     return [sys.executable, '-I', os.path.abspath(script)]
+
+
+def _exit_status(tunnel):
+    """The exit status of a tunnel's stopped ssh (or of the watchdog, which
+    exits with ssh's), or None when it is not known."""
+    return getattr(tunnel.process, 'returncode', None)
 
 
 def _close_pipes(process):
