@@ -5038,6 +5038,71 @@ sys.exit(0)
         clone_executed = log_path.read_text(encoding='utf-8') if log_path.exists() else ''
         self.assertNotIn('CLONE INSTANCE', clone_executed)
 
+    def test_restore_sql_load_client_passes_skip_reconnect(self):
+        self.assertIn('--skip-reconnect', lc._sql_load_args({}))
+        self.assertIn('--skip-reconnect', lc._sql_load_args({'schema': 'app'}))
+        self.make_dump()
+        tools, target = self.native_tools(), self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+        self.assertIn('--skip-reconnect', plan['commands'][-1])
+        with mock.patch.object(lc, 'detect_tools', return_value=tools):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'done', result)
+        self.assertIn('--skip-reconnect', self.calls()[-1]['argv'])
+
+    def test_review_and_audit_list_guard_and_acknowledgement_for_create_database_and_clone(self):
+        guard = dbops.charset_session_guard()[0]
+        # Non-ASCII CREATE DATABASE: review and audit list the guard and acknowledgement.
+        self.make_picked_dump()
+        target, tools = self.target(), self.native_tools()
+        target.schema_defaults = {}
+        plan = lc.prepare_restore(target, CONNECTION, self.output, schema='app_中', tools=tools)
+        self.assertTrue(plan['ready'])
+        self.assertIn(guard, plan['commands'][0])
+        self.assertIn("[identity acknowledgement]", plan['commands'][0])
+        self.assertIn('CREATE DATABASE `app_中`', plan['commands'][0])
+        with mock.patch.object(lc, 'detect_tools', return_value=tools):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'done', result)
+        restore_audit = [r for r in self.store.audit_records() if r['operation'] == 'restore'][-1]
+        self.assertEqual(restore_audit['statements'], plan['commands'])
+        self.assertNotIn('myflames_guard_ok_', json.dumps(restore_audit))
+
+        # CLONE INSTANCE: ASCII and non-ASCII donor passwords produce identical review and audit
+        # statements listing the guard, acknowledgement and redacted CLONE INSTANCE.
+        captured_scripts = []
+        original_invoke = lc._invoke
+
+        def record_invoke(job, tool, conn_opt, args, script=None, **kw):
+            captured_scripts.append(script)
+            return original_invoke(job, tool, conn_opt, args, script=script, **kw)
+
+        clone_audits = []
+        for pw in ('donor-pass', 'donor-päss'):
+            donor_opts = dict(CONNECTION, password=pw)
+            donor, recipient = ReplayConnection(), self.target()
+            cplan = lc.prepare_clone(donor, recipient, donor_opts, CONNECTION, tools=self.tools)
+            self.assertEqual(len(cplan['commands']), 1)
+            self.assertIn(guard, cplan['commands'][0])
+            self.assertIn('[identity acknowledgement]', cplan['commands'][0])
+            self.assertIn("IDENTIFIED BY '[redacted]'", cplan['commands'][0])
+            audit = self.audit('clone')
+            conns = iter([recipient, donor])
+            with mock.patch.object(lc, '_invoke', side_effect=record_invoke):
+                cres = lc.clone_job(donor_opts, CONNECTION, cplan, True, cplan['target'], audit,
+                                    factory=lambda **kw: next(conns), start=False).run()
+            self.assertEqual(cres['state'], 'done', cres)
+            row = next(r for r in self.store.audit_records() if r['id'] == audit.id)
+            self.assertEqual(row['statements'], cplan['commands'])
+            self.assertNotIn(pw, json.dumps(row))
+            self.assertNotIn('myflames_guard_ok_', json.dumps(row))
+            clone_audits.append(row['statements'])
+            self.assertIn(guard, captured_scripts[-1])
+            self.assertIn('myflames_guard_ok_', captured_scripts[-1])
+        self.assertEqual(clone_audits[0], clone_audits[1])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1564,8 +1564,8 @@ def plan_change(conn, operation, name, host='%', role=False, actor=None, connect
               'policy': {k: decision.get(k) for k in ('action', 'tone', 'title', 'text', 'connection_type', 'read_only')},
               'status': 'blocked' if guards['blocked'] or hint['allowed'] is False else 'ready'}
     try:
-        public['session_guard'] = dbops.session_guard_for_statements(
-            dbops.target_session_guard(engine, public['actor_server']), statements)
+        public['session_guard'] = _plan_session_guard(
+            dbops.target_session_guard(engine, public['actor_server']), passwords, display)
     except ValueError as exc:
         public['session_guard'] = []
         public['guards']['blocked'].append(str(exc))
@@ -1577,6 +1577,14 @@ def plan_change(conn, operation, name, host='%', role=False, actor=None, connect
     plan._generated = generated
     plan._connection = copy.deepcopy(connection or _connection(conn))
     return plan
+
+
+def _plan_session_guard(base_guard, passwords, display_statements):
+    """One guard per account plan, carrying the charset clause whenever the
+    plan holds any password or a shown statement is non-ASCII."""
+    if base_guard and any(passwords):
+        return dbops.with_charset_guard(base_guard)
+    return dbops.session_guard_for_statements(base_guard, display_statements)
 
 
 def _safe_error(exc, passwords):
@@ -1815,7 +1823,8 @@ def apply(conn, plan, expect, confirmed=False, typed_name='', store=None, surfac
         return refuse(gated[0], gated[1])
     try:
         base_guard = dbops.target_session_guard(plan['engine'], plan['actor_server'])
-        out['session_guard'] = dbops.session_guard_for_statements(base_guard, plan._statements)
+        plan_guard = _plan_session_guard(base_guard, plan._passwords, plan['statements'])
+        out['session_guard'] = plan_guard
     except ValueError as exc:
         out['outcome'] = 'identity_unavailable'
         return refuse('refused', str(exc))
@@ -1881,7 +1890,7 @@ def apply(conn, plan, expect, confirmed=False, typed_name='', store=None, surfac
     readback_audit = None
     try:
         for i, (sql, display) in enumerate(zip(plan._statements, plan['statements'])):
-            stmt_guard = dbops.session_guard_for_statements(base_guard, [sql])
+            stmt_guard = plan_guard
             audit = trail()
             audit_id = audit.attempt(stmt_guard + [display], target=target,
                                      verified=['policy', 'connection', 'server', 'actor', 'account', 'guards'])

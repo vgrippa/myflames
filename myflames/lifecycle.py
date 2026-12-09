@@ -1558,6 +1558,14 @@ def _is_sql_client_tool(tool):
     return name in ('mysql', 'mariadb') or base in ('mysql', 'mysql.exe', 'mariadb', 'mariadb.exe')
 
 
+_GUARD_ACK_DISPLAY = "SELECT '[identity acknowledgement]';"
+
+
+def _charset_guarded_command(statement):
+    """Review and audit text matching _invoke_charset_guarded_sql's packet."""
+    return '%s %s %s' % (dbops.charset_session_guard()[0], _GUARD_ACK_DISPLAY, statement)
+
+
 def _invoke_charset_guarded_sql(job, tool, connection, args, statement, prefix_sql=None):
     """Send a non-ASCII SQL statement through _invoke behind
     @@SESSION.character_set_client in one DELIMITER-framed COM_QUERY packet."""
@@ -3206,7 +3214,7 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
             else:
                 warnings.append('The dump manifest has no source database character set and collation; '
                                 'database %s will use the server defaults.' % schema)
-            commands.insert(0, create_database)
+            commands.insert(0, create_database if create_database.isascii() else _charset_guarded_command(TAG + create_database))
             checks.append(_verification('target_schema', 'passed',
                                         'Creates database %s first; it does not exist on this server.' % schema))
         else:
@@ -3241,7 +3249,10 @@ def _load_expression(request, dry_run=False):
 
 
 def _sql_load_args(request):
-    args = ['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered'] + list(dbops.WRITE_CLIENT_FLAGS)
+    # Disable automatic reconnect (opt_reconnect defaults to true in mysql
+    # client/mysql.cc:176,1945-1949 and retries at :3429-3435; --batch clears
+    # it at :2299, and --skip-reconnect keeps it explicit on argv).
+    args = ['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered', '--skip-reconnect'] + list(dbops.WRITE_CLIENT_FLAGS)
     if request.get('schema'):
         args.append('--database=' + request['schema'])
     return args
@@ -3600,7 +3611,7 @@ def prepare_clone(donor_conn, recipient_conn, donor_connection, recipient_connec
     tool = _load_tool(tools, 'mysql')
     expect = _clone_expect(donor_connection, recipient_connection, require_ssl, donor_address)
     plan = _plan('clone', recipient['server'], recipient_connection, request, tool, target,
-                 [clone_statement(donor_connection, data_directory, require_ssl, donor_address=donor_address)],
+                 [_charset_guarded_command(clone_statement(donor_connection, data_directory, require_ssl, donor_address=donor_address))],
                  checks, warnings, binding_extra={'donor_identity': donor['server']['identity'], 'expect': expect})
     plan['donor'] = donor['server']
     plan['expect'] = expect
@@ -3704,11 +3715,8 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
             clone_args = (['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered', '--skip-reconnect']
                           + list(dbops.WRITE_CLIENT_FLAGS))
             try:
-                if clone_sql.isascii():
-                    _invoke(job, tool, recipient_connection, clone_args, marker_stmt + clone_sql + ';\n')
-                else:
-                    _invoke_charset_guarded_sql(job, tool, recipient_connection, clone_args, clone_sql,
-                                                prefix_sql=marker_stmt)
+                _invoke_charset_guarded_sql(job, tool, recipient_connection, clone_args, clone_sql,
+                                            prefix_sql=marker_stmt)
             except Exception as exc:
                 if (not isinstance(exc, LifecycleError) or request.get('data_directory') or
                         job.cancelled.is_set() or not _restart_expected(exc)):
