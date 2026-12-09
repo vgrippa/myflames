@@ -637,6 +637,48 @@ try {
   // Unsaved connection shows "Save the connection first." and makes no /api/remote/* requests.
   await page.locator('.connection-panel button ::-p-text(Cancel)').click();
   await page.waitForSelector("#connections-table", { visible: true });
+  // ---- 13b. A link that is not valid starts with no SSH connection chosen ----
+  const savesBefore13b = calls.accessSave.length;
+  for (const [reason, sentence] of [
+    ["ssh_target_changed", "The SSH connection's host or port changed. Link it again."],
+    [null, "The saved database endpoint changed. Save the SSH link again."],
+  ]) {
+    remoteStore.set("p-tunnel", {
+      profile_id: "p-tunnel", ssh_connection_id: SSH_BASTION_ID, ssh_name: "bastion-host", unit: null,
+      revision: 4, valid: false, stale_reason: reason,
+    });
+    await connectionAction(page, "tunnel-db", "Edit");
+    await page.waitForSelector('details[data-section="remote"]', { visible: true });
+    const remoteOpen = await page.$eval('details[data-section="remote"]', (e) => e.open);
+    if (!remoteOpen) await page.click('details[data-section="remote"] summary');
+    await page.waitForFunction((want) => document.querySelector('details[data-section="remote"] [role="note"]')?.textContent?.trim() === want, {}, sentence);
+    const invalidState = await page.evaluate(() => ({
+      ssh: document.querySelector('details[data-section="remote"] select[aria-label="SSH connection"]')?.value,
+      saveDisabled: [...document.querySelectorAll('details[data-section="remote"] button')].find((b) => b.textContent.trim() === "Save link")?.disabled,
+      suggested: !!document.querySelector('details[data-section="remote"] [data-remote-suggestion]'),
+      dirtyHint: (document.querySelector('details[data-section="remote"]')?.textContent || "").includes(
+        "Check tests the saved link. Click Save link first to apply changes.",
+      ),
+    }));
+    assert.equal(invalidState.ssh, "", `invalid link (${reason}) starts with no SSH connection chosen`);
+    assert.equal(invalidState.saveDisabled, true, `Save link stays disabled until one is chosen (${reason})`);
+    assert.equal(invalidState.suggested, false, "no suggestion is pre-selected over an invalid link");
+    assert.equal(invalidState.dirtyHint, false, `dirty hint is hidden while no SSH connection is chosen (${reason})`);
+    await page.select('details[data-section="remote"] select[aria-label="SSH connection"]', SSH_BASTION_ID);
+    const chosenState = await page.evaluate(() => ({
+      saveDisabled: [...document.querySelectorAll('details[data-section="remote"] button')].find((b) => b.textContent.trim() === "Save link")?.disabled,
+      dirtyHint: (document.querySelector('details[data-section="remote"]')?.textContent || "").includes(
+        "Check tests the saved link. Click Save link first to apply changes.",
+      ),
+    }));
+    assert.equal(chosenState.saveDisabled, false, "choosing an SSH connection enables Save link");
+    assert.equal(chosenState.dirtyHint, true, `choosing an SSH connection shows the Save link hint (${reason})`);
+    await page.locator('.connection-panel button ::-p-text(Cancel)').click();
+    await page.waitForSelector("#connections-table", { visible: true });
+  }
+  remoteStore.delete("p-tunnel");
+  assert.equal(calls.accessSave.length, savesBefore13b, "no invalid-link scenario saved anything");
+
   const getBeforeUnsaved = calls.accessGet.length;
   await page.locator('.connections button ::-p-text(Add connection)').click();
   await page.waitForSelector('details[data-section="remote"]', { visible: true });

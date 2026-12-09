@@ -83,8 +83,10 @@ class CatalogAndPlanTests(unittest.TestCase):
                 cs = report["clusterset"]
                 cs["routing_options"]["options"] = {"tags": {"active": False}}
                 cs["routers"] = [
-                    {"id": 2, "name": "other::rw", "options": {"tags": {"b": 1, "a": False}}},
-                    {"id": 1, "name": "router::rw", "options": {}},
+                    cluster._ClusterSetRouter({"id": 2, "name": "other::rw", "options": {"tags": {"b": 1, "a": False}}},
+                                              clusterset_id=report._clusterset_id, cluster_id=None),
+                    cluster._ClusterSetRouter({"id": 1, "name": "router::rw", "options": {}},
+                                              clusterset_id=report._clusterset_id, cluster_id=None),
                 ]
                 parameters = {"option": "target_cluster", "value": "primary"} if action.startswith(
                     "set_routing_option") else {}
@@ -148,8 +150,10 @@ class RoutingReviewExecutionTests(execution_fixtures.EndpointHarness):
                 self.sent.clear()
                 cs = self.report["clusterset"]
                 cs["routers"] = [
-                    {"id": 2, "name": "other::rw", "options": {"tags": {"b": 1, "a": False}}},
-                    {"id": 1, "name": "router::rw", "options": {}},
+                    cluster._ClusterSetRouter({"id": 2, "name": "other::rw", "options": {"tags": {"b": 1, "a": False}}},
+                                              clusterset_id=self.report._clusterset_id, cluster_id=None),
+                    cluster._ClusterSetRouter({"id": 1, "name": "router::rw", "options": {}},
+                                              clusterset_id=self.report._clusterset_id, cluster_id=None),
                 ]
                 plan = self.plan(action)
                 cs["routers"].reverse()
@@ -162,7 +166,9 @@ class RoutingReviewExecutionTests(execution_fixtures.EndpointHarness):
             with self.subTest(action=action):
                 self.report = copy.deepcopy(self.baseline)
                 cs = self.report["clusterset"]
-                cs["routers"].append({"id": 2, "name": "unselected::rw", "options": {}})
+                cs["routers"].append(cluster._ClusterSetRouter(
+                    {"id": 2, "name": "unselected::rw", "options": {}},
+                    clusterset_id=self.report._clusterset_id, cluster_id=None))
                 plan = self.plan(action)
                 cs["routers"][1]["options"] = None
                 result = self.apply(plan)

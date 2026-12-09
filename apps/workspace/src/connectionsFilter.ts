@@ -118,6 +118,7 @@ export function buildLookup(data: ConnectionsData): ConnLookup {
   return {
     databases: new Map(data.databases.map((d) => [d.id, d])),
     ssh: new Map(data.ssh.map((s) => [s.id, s])),
+    topologies: new Map(data.topologies.map((t) => [t.name, t])),
   };
 }
 

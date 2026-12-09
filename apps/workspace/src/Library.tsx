@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  api, download, getInvestigation, listInvestigations, safePreview,
+  api, createPreview, download, getInvestigation, listInvestigations, safePreview,
   type Bundle, type Comparison, type InvestigationCursor, type InvestigationEvidence, type InvestigationSummary,
 } from "./api";
 import { Icon } from "./components";
@@ -77,7 +77,7 @@ export function Library({
   // The Delete sheet was closed while the deletion had no reply yet.
   const [deleteLeft, setDeleteLeft] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [comparison, setComparison] = useState<Comparison | null>(null);
+  const [comparison, setComparison] = useState<(Comparison & { previewUrl: string }) | null>(null);
   const [comparing, setComparing] = useState(false);
   const comparingSince = useSince(comparing);
   const actionLock = useRef(false);
@@ -258,7 +258,9 @@ export function Library({
       if (!before || !after) throw new Error("This investigation changed after the list was loaded. Open Investigations again to see it.");
       if (controller.signal.aborted) return;
       const result = await api<Comparison>("compare", { before: before.raw, after: after.raw }, controller.signal);
-      if (!controller.signal.aborted) setComparison(result);
+      if (controller.signal.aborted) return;
+      const previewUrl = await createPreview(safePreview(withFrameCopySanitizer(result.html)), "comparison", controller.signal);
+      if (!controller.signal.aborted) setComparison({ ...result, previewUrl });
     } catch (e) { if (!controller.signal.aborted) setError((e as Error).message); }
     finally { if (!controller.signal.aborted) setComparing(false); }
   }
@@ -470,7 +472,7 @@ export function Library({
             {comparison && <section className="library-comparison" aria-label="Baseline comparison">
               <div className="library-comparison-head"><h3>{baseline?.name} compared to {target?.name}</h3>
                 <button className="text-button" onClick={() => setComparison(null)}>Close comparison</button></div>
-              <iframe title="Baseline comparison" sandbox="allow-scripts" srcDoc={safePreview(withFrameCopySanitizer(comparison.html))} />
+              <iframe title="Baseline comparison" sandbox="allow-scripts" src={comparison.previewUrl} />
             </section>}
           </> : !loading && anySaved === false && !error ? <EmptyState icon="investigation" title="No investigations yet"
             action={openPlanCount > 0 && onSaveInvestigation ? (

@@ -227,10 +227,16 @@ and isolated, with no Node integration or broad IPC bridge; the one bridge is
 the updater's (`preload.cjs` exposes `window.myflamesDesktop.update` with
 `support()`, `prepare()` and `restart()`, over the IPC channels
 `myflames:update-support`, `myflames:update-prepare` and
-`myflames:update-restart`, with no arguments; the main process answers only the
-workspace origin's top frame and refuses anything else). Its session refuses
-every permission request except the Fullscreen API for the workspace origin
-(Learn's Full screen). A packaged build refuses to start when
+`myflames:update-restart`, with no arguments; `updater.isWorkspaceSender`
+answers only the workspace origin's top frame whose `senderFrame.origin` equals
+the workspace origin, refusing opaque `"null"` origins and anything else). Its
+session refuses every permission request except the Fullscreen API for the
+workspace's main frame (`allowFullscreen` in `apps/desktop/web-contents-guard.cjs`,
+requiring `contents.mainFrame.origin === origin` and refusing subframes,
+`/preview/` URLs including leading-slash aliases, and opaque `"null"` origins,
+for Learn's Full screen). Its `webRequest.onBeforeRequest` origin filter (`allowSessionRequest`)
+permits only the workspace origin, same-origin `blob:` URLs and non-main-frame
+`data:`/`about:blank` loads. A packaged build refuses to start when
 `--remote-debugging-port` or `--remote-debugging-pipe` is present (an
 unauthenticated loopback DevTools endpoint), unless the launch sets
 `MYFLAMES_DESKTOP_AUTOMATION=1`, the explicit opt-in the editor-settings and
@@ -1260,7 +1266,7 @@ the window-open handler always denies a new app window. Tests:
   `--no-restore` skips restore and autosave for one launch without deleting the
   session. Test with `test/test_session.py` and `npm run test:session`.
   Its Learn catalog and lesson player use the existing `LESSONS` registry
-  and `CURRICULUM` order. The Learn place uses a view toolbar (Search lessons, Family filter, Start learning), a one-line summary ("23 lessons, 16 in the learning path") and grouped rows by family, ordered by the learning path, each with its summary and "Lesson n of 16" ("Additional topic" off the path; never "Step", which is a beat of a lesson's own step bar). An open lesson has one thin toolbar, one control high (`.teach-toolbar.is-lesson`: All lessons, Previous lesson, Lesson n of 16, Next lesson, Download lesson, Full screen; it stays out of the top bar, which has no room for them at the 720 px minimum) and fills exactly the remaining height; the top bar shows the lesson title. `render_page` orders every lesson through `arrange_lesson(controls_html, stage_html)`: the banner, `section.controls` (parameters), `section.stage` (toolbar, scrubber, step bar, drawing and simplified code), `section.about-example#about-example` ("About this example": the `query_card`, then the `explainer`, side by side when there is room; lessons keep writing both cards in their stage HTML and `arrange_lesson` moves them by the exact markup the two helpers write), then the readout and Learn more; DOM order is the visual order. It also turns each control's `div.hint` into a `span.help-tip` (?) in a `.control-head` beside, never inside, its label, and appends its id to the control's `aria-describedby` (a hint keeps its own id, else `hint-<control id>`, never colliding with an id on the page); the tip opens on hover of the (?) or while the control has keyboard focus, and the controls heading gets `a.about-link` to `#about-example`. In-page `#` links are handled by the runtime (`teachFocus`: scrollIntoView, smooth unless reduced motion, focus to the section's h2) because an srcdoc frame resolves them against the workspace's address. Stage drawings fit the frame through the shared fit rule in `_BASE_CSS` (`max-height: max(160px, calc(100vh - var(--stage-chrome, 96px)))`); `teachFocus.fit()` measures `--stage-chrome` from the stage toolbar to the drawing plus captions and 24 px, and also counts what sits above the toolbar (page margin, banner, the one-row parameters) while that is at most a quarter of the window height and costs every stage drawing at most 15% of its scale; otherwise (wrapped parameters, a short window) the drawing fits under its toolbar as before. `test_teach.TestLessonPageOrder` checks the order for all 23 lessons. Full screen: `Teach.tsx` requests the browser's full screen on the lesson host (the desktop app grants only this permission, `fullscreenOnly` in `apps/desktop/main.cjs`; a refused request falls back to an overlay over the window, and one that settles after the lesson was left changes nothing) and posts `{type: "myflames-lesson-focus", focus}` to the frame; `teachFocus` in `myflames/teach/_html.py` accepts it only from its parent and switches to `html[data-focus="true"]`, moving the stage toolbar, scrubber, stage, phase label and readout grid into a fixed shell and back to their exact places on exit (lesson code keeps its element references); `main#lesson-main` becomes the Details panel. Escape in the lesson posts `focus: false`, which the workspace accepts only from that frame. A standalone page uses its own `#btn-fullscreen`. Covered by `test/learn-fullscreen.mjs` and `test_teach.TestLessonFitAndFullScreen`. The workspace adds `data-embedded="true"` to the lesson page, which hides its own header and footer. Lesson pages and the standalone catalog page (`teach.render_catalog_html`, which includes a lesson filter) use the workspace's light and dark tokens (`prefers-color-scheme`, `data-theme` overrides, and `?theme=` / `?embedded=1` URL parameters), restyled controls, and semantic `--svg-*` drawing colors resolved by `anim.cssVar` and `anim.palette`, so drawings redraw when the appearance changes and keep their meaning (descent path, arrival pulse, PK hop, build vs probe, hit, spill). Lesson titles use a colon ("B+tree lookup: how InnoDB finds a row"). See `docs/LOCAL_UI.md` and `docs/QUERY_WORKSPACE.md`. Test with `test/test_ui.py`.
+  and `CURRICULUM` order. The Learn place uses a view toolbar (Search lessons, Family filter, Start learning), a one-line summary ("23 lessons, 16 in the learning path") and grouped rows by family, ordered by the learning path, each with its summary and "Lesson n of 16" ("Additional topic" off the path; never "Step", which is a beat of a lesson's own step bar). An open lesson has one thin toolbar, one control high (`.teach-toolbar.is-lesson`: All lessons, Previous lesson, Lesson n of 16, Next lesson, Download lesson, Full screen; it stays out of the top bar, which has no room for them at the 720 px minimum) and fills exactly the remaining height; the top bar shows the lesson title. `render_page` orders every lesson through `arrange_lesson(controls_html, stage_html)`: the banner, `section.controls` (parameters), `section.stage` (toolbar, scrubber, step bar, drawing and simplified code), `section.about-example#about-example` ("About this example": the `query_card`, then the `explainer`, side by side when there is room; lessons keep writing both cards in their stage HTML and `arrange_lesson` moves them by the exact markup the two helpers write), then the readout and Learn more; DOM order is the visual order. It also turns each control's `div.hint` into a `span.help-tip` (?) in a `.control-head` beside, never inside, its label, and appends its id to the control's `aria-describedby` (a hint keeps its own id, else `hint-<control id>`, never colliding with an id on the page); the tip opens on hover of the (?) or while the control has keyboard focus, and the controls heading gets `a.about-link` to `#about-example`. In-page `#` links are handled by the runtime (`teachFocus`: scrollIntoView, smooth unless reduced motion, focus to the section's h2) because an srcdoc frame resolves them against the workspace's address. Stage drawings fit the frame through the shared fit rule in `_BASE_CSS` (`max-height: max(160px, calc(100vh - var(--stage-chrome, 96px)))`); `teachFocus.fit()` measures `--stage-chrome` from the stage toolbar to the drawing plus captions and 24 px, and also counts what sits above the toolbar (page margin, banner, the one-row parameters) while that is at most a quarter of the window height and costs every stage drawing at most 15% of its scale; otherwise (wrapped parameters, a short window) the drawing fits under its toolbar as before. `test_teach.TestLessonPageOrder` checks the order for all 23 lessons. Full screen: `Teach.tsx` requests the browser's full screen on the lesson host in the parent page (the lesson `<iframe>` omits `allow="fullscreen"`, and the desktop app grants only this permission to the workspace main frame via `fullscreenOnly` / `allowFullscreen` in `apps/desktop/web-contents-guard.cjs`, requiring `contents.mainFrame.origin === origin` and refusing subframes, `/preview/` URLs including leading-slash aliases, and opaque `"null"` origins; a refused request falls back to an overlay over the window, and one that settles after the lesson was left changes nothing) and posts `{type: "myflames-lesson-focus", focus}` to the frame; `teachFocus` in `myflames/teach/_html.py` accepts it only from its parent and switches to `html[data-focus="true"]`, moving the stage toolbar, scrubber, stage, phase label and readout grid into a fixed shell and back to their exact places on exit (lesson code keeps its element references); `main#lesson-main` becomes the Details panel. Escape in the lesson posts `focus: false`, which the workspace accepts only from that frame. A standalone page uses its own `#btn-fullscreen`. Covered by `test/learn-fullscreen.mjs` and `test_teach.TestLessonFitAndFullScreen`. The workspace adds `data-embedded="true"` to the lesson page, which hides its own header and footer. Lesson pages and the standalone catalog page (`teach.render_catalog_html`, which includes a lesson filter) use the workspace's light and dark tokens (`prefers-color-scheme`, `data-theme` overrides, and `?theme=` / `?embedded=1` URL parameters), restyled controls, and semantic `--svg-*` drawing colors resolved by `anim.cssVar` and `anim.palette`, so drawings redraw when the appearance changes and keep their meaning (descent path, arrival pulse, PK hop, build vs probe, hit, spill). Lesson titles use a colon ("B+tree lookup: how InnoDB finds a row"). See `docs/LOCAL_UI.md` and `docs/QUERY_WORKSPACE.md`. Test with `test/test_ui.py`.
   Lessons use SVG only. The catalog exposes each lesson's key, title, summary
   and family; the workspace requests a lesson by key. The lesson API accepts
   an omitted `view` or `"2d"` for older clients and rejects any other value with
@@ -2096,6 +2102,61 @@ old pair and requires its new launch URL. If browser storage is unavailable,
 the authenticated current tab still works; a reload requires a fresh launch.
 There is no CORS access. Responses use no-store and no-referrer policies.
 
+The workspace HTML page (`GET /`) sends a strict `Content-Security-Policy`
+(`ui.CONTENT_SECURITY_POLICY`):
+`default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
+together with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `Cache-Control: no-store` and
+`Cross-Origin-Resource-Policy: same-origin` (`end_headers` adds the baseline
+security headers to stdlib error responses as well). `/assets/find-worker.js`
+sends `Content-Security-Policy: default-src 'none'`
+(`ui.WORKER_CONTENT_SECURITY_POLICY`); other non-HTML API and asset responses
+omit `Content-Security-Policy`. `script-src 'self'` allows neither
+`'unsafe-inline'` nor `'unsafe-eval'`: the pre-paint theme script is emitted by
+`apps/workspace/vite.config.ts` as `/assets/theme-boot.js` (loaded via
+`<script src="/assets/theme-boot.js">`), and the Query editor's regex find
+worker is emitted as `/assets/find-worker.js` so `worker-src 'self'` needs no
+`blob:` exception. `style-src` retains `'unsafe-inline'` because the
+launch-refusal `<style>` fallback, CodeMirror's runtime `style-mod` sheets,
+Mermaid diagrams and native SVG charts inject dynamic styles at runtime that
+static hashes cannot cover; external CSS exfiltration remains blocked by
+`default-src 'none'`, `img-src 'self' data:`, `font-src 'self'` and
+`connect-src 'self'` (and by Electron's `onBeforeRequest` origin filter).
+
+Sandboxed previews inside the workspace (Learn lessons, fallback `FrameChart`
+pages and Library baseline comparisons) need their own inline scripts, which an
+`srcdoc` iframe would inherit from the workspace's `script-src 'self'` and
+block. Instead, authenticated sessions register preview HTML through
+`POST /api/preview` (`{html, mode}`, bounded to `MAX_PREVIEW_BYTES = 4 MiB` per
+preview, `MAX_PREVIEW_TOTAL_BYTES = 16 MiB` total and `MAX_PREVIEWS = 16`
+entries in a FIFO ring cleared on shutdown) and load the returned
+`/preview/<token>` URL inside a sandboxed `<iframe>`. `GET /preview/<token>` is
+a token-only `GET` exception (no session cookie or `X-Myflames-Token` header:
+256-bit random token, loopback only, frames only): `do_GET` checks
+`_local_request()` and requires both `Sec-Fetch-Dest: iframe` and
+`Sec-Fetch-Site: same-origin` (returning `403` otherwise, including direct
+top-level navigation), validates the 256-bit random token with constant-time
+comparison, and answers with `X-Frame-Options: SAMEORIGIN` and
+`ui.PREVIEW_CSP_MODES[mode]` (`sandbox allow-scripts` for `comparison` or
+`sandbox allow-scripts allow-downloads allow-modals` for `interactive`, never
+`allow-same-origin`, plus `default-src 'none'; script-src 'unsafe-inline';
+style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none';
+form-action 'none'; base-uri 'none'; frame-ancestors 'self'`). Direct top-level
+navigation to `/preview/<token>` is refused with `403`, and because the HTTP
+response itself carries `sandbox` without `allow-same-origin`, even an `<iframe>`
+without an HTML `sandbox` attribute stays in an opaque `"null"` origin with no
+access to storage, cookies or `/api/`. Workspace `<iframe>` elements never carry
+`allow` or `allowfullscreen` attributes so fullscreen requests stay owned by the
+workspace main frame (`apps/workspace/test/iframe-attributes-unit.mjs`).
+Exported standalone HTML reports
+(`output_html_report.REPORT_CSP` and `reportTableExport.htmlReport`) keep their
+own self-contained `<meta http-equiv="Content-Security-Policy">` policies so
+offline files continue working unchanged. Tests: `test/test_ui.py`,
+`test/test_workspace_api.py`, `apps/desktop/test/web-contents-guard.test.cjs`,
+`apps/desktop/test/permissions.test.cjs`, `apps/desktop/test/updater.test.cjs`,
+`apps/workspace/test/csp.mjs`, `apps/workspace/test/themes.mjs` and
+`apps/workspace/test/iframe-attributes-unit.mjs`.
+
 The server admits at most 32 request workers and listens with a backlog of 128
 to absorb bursts of parallel connections. When every worker is busy, it
 first closes the oldest connection that has not yet sent a complete, authenticated
@@ -2590,8 +2651,9 @@ guard is reviewed, token-bound and audited like the SQL prefix, and later error
 line numbers exclude it.
 ProxySQL Admin checks its persisted UUID with an Admin-local SQLite guard
 in the same batch login as the changes (see [ProxySQL](#proxysql)). Readyset
-retains its separate status re-read; its public-key `SHOW` cannot serve as a
-conditional identity guard in the batch sender (see [Readyset](#readyset)).
+retains its separate status re-read (known issue K15, checked for 3.7.1): its
+statements cannot express a conditional identity guard and the batch sender
+cannot read a reply between statements (see [Readyset](#readyset)).
 
 Topology Cluster reviews also bind `expect.target`: the target's saved
 `profile_id`, `profile_name`, every stored endpoint field (host, port, user,
@@ -2755,7 +2817,7 @@ Saved connections and their saved passwords are managed in the Connections UI
   (`connection_groups.IDENTITY_FIELDS`: `server_uuid`, `gr_group_name`,
   `cluster_kind`, `cluster_name`, `cluster_id`, `clusterset_id`,
   `clusterset_name`, `wsrep_cluster_uuid`, `wsrep_node_uuid`, plus
-  `source_uuids` and `recorded_at`), neither secret. `group` is returned by `/api/profiles/list|save`
+  `source_uuids`, `router_hosts`, `member_role` and `recorded_at`), neither secret. `group` is returned by `/api/profiles/list|save`
   (`_present` defaults it to `""`) and accepted by
   `/api/profiles/save` (`value.group`; omitting `group` on an update preserves
   the stored value, and `forget_password` keeps both `group` and
@@ -2779,12 +2841,18 @@ Saved connections and their saved passwords are managed in the Connections UI
   `server_uuid` and `source_uuids`, never a Group Replication group name (only
   the Cluster read is authoritative for `CLUSTER_IDENTITY_FIELDS`).
   `record_topology_identity` replaces or clears only the fields the view
-  inspected (`set(identity) & (set(IDENTITY_FIELDS) | {"source_uuids"})`),
+  inspected (`set(identity) & (set(IDENTITY_FIELDS) | {"source_uuids", "router_hosts", "member_role"})`),
   leaving fields owned by the other view intact unless a previously recorded `server_uuid` changed on
   the same endpoint (which drops the previous identity first); string values
-  over 128 characters and `source_uuids` lists with more than 32 entries (or an
-  entry over 128 characters) are refused (clearing that inspected field), never
-  truncated, and an identity write error never fails the status read.
+  over 128 characters, `source_uuids` lists with more than 32 entries (or an
+  entry over 128 characters), `router_hosts` lists with more than 32 entries
+  (or an entry over 255 characters), and `member_role` values outside
+  `("primary", "secondary")` are refused (clearing that inspected field), never
+  truncated, and an identity write error never fails the status read. InnoDB
+  Cluster reads record `router_hosts` from `v2_routers.address` (other Cluster
+  reads clear `router_hosts` while Replication reads preserve it), and Group
+  Replication / InnoDB Cluster reads (excluding read replicas) record the local
+  member's `member_role` (`"primary"` or `"secondary"`).
   Existing consenting topology probes run standard database queries inside
   `dbops.TargetEvidenceConnection`, reading the identity variables,
   `server_uuid` and `wsrep_gcomm_uuid` in one bound session and recording
@@ -3313,8 +3381,9 @@ desktop launcher.
 ProxySQL Admin changes bind the persisted instance UUID and prepend a
 conditional SQLite identity check to the same non-reconnecting client login.
 A guard error stops the batch before any reviewed change and finishes the
-audit as `refused`. Readyset still has a separate-login status re-read, so a
-target swap after that read is not covered. Replication skip-loop startup
+audit as `refused`. Readyset still has a separate-login status re-read (K15),
+so a target swap after that read is not covered; the limit is pinned by
+`test_k15_readyset_send_is_the_reviewed_statements_only_and_the_swap_after_the_reread_is_the_stated_limit`. Replication skip-loop startup
 requires its own one-use review token and checks the reviewed server identity
 before adopting the first loop baseline; individual skips retain their
 existing guarded write packets.
@@ -5022,25 +5091,68 @@ and [MariaDB manual](https://mariadb.com/docs/server/reference/sql-statements/da
 
 ### Query editor sessions
 
-- **Client character set (3.7.0).** The editor classifies statements as UTF-8
-  and sends UTF-8. Only the UTF-8 family (`dbops.UTF8_CLIENT_CHARSETS`:
-  `utf8mb4`, `utf8mb3`, `utf8`, unquoted or as a quoted name the lexer's string
-  facts prove, with a matching `COLLATE`) keeps a client character set change
-  a read. `SET NAMES`, `SET CHARACTER SET` / `CHARSET` or `SET
-  character_set_client` to anything else is a session write
+- **Client character set (3.7.0, hardened in 3.7.1 / K6).** myflames classifies
+  and builds SQL as UTF-8 and sends UTF-8. Only the UTF-8 family
+  (`dbops.UTF8_CLIENT_CHARSETS`: `utf8mb4`, `utf8mb3`, `utf8`, unquoted or as a
+  quoted name the lexer's string facts prove, with a matching `COLLATE`) keeps a
+  client character set change a read. `SET NAMES`, `SET CHARACTER SET` /
+  `CHARSET` or `SET character_set_client` to anything else is a session write
   (`CLIENT_CHARSET_REASON`): it confirms like other session changes and a
-  Read-only connection refuses it. Each session reads `@@character_set_client`
-  with its state (`client_charset`) and marks it stale after every sent unit.
-  Before sending, `_client_charset_problem` refuses a run with non-ASCII text
-  while that character set is outside the family or unknown, and
-  `_multi_statement_text_problem` refuses a unit the server runs as several
+  Read-only connection refuses it. Each editor session reads
+  `@@character_set_client` with its state (`client_charset`) and marks it stale
+  after every sent unit. Before sending, `_client_charset_problem` refuses a run
+  with non-ASCII text while that character set is outside the family or unknown,
+  and `_multi_statement_text_problem` refuses a unit the server runs as several
   statements with non-ASCII text, except one standalone procedure, function,
-  trigger, event or package definition. The session guard of a unit with
-  non-ASCII text also asserts `LOWER(@@SESSION.character_set_client)` is in the
-  family, so a change earlier in the same run stops it at the server. Known
-  limit: reads sent without a session guard, and tabs routed through a
-  statement-routing proxy, carry no in-run assertion; the check before sending
-  still applies.
+  trigger, event or package definition.
+  - **In-packet server assertion across MySQL and MariaDB paths (3.7.1):**
+    `dbops.CHARSET_CLIENT_CLAUSE` asserts
+    `LOWER(@@SESSION.character_set_client) IN ('utf8', 'utf8mb3', 'utf8mb4')`
+    through a `SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT
+    1) AS g WHERE ...)` guard (`DO` cannot be used because MariaDB clears errors
+    in `sql/sql_do.cc:42-54`). Because MySQL (`sql/sql_parse.cc:2152,2167-2243`,
+    `sql/sql_class.h:3431`, `sql/sql_lex.cc:1037-1056,1176-1183,1782-1806`) and
+    MariaDB (`sql/sql_parse.cc:1900-1906`, `sql/sql_lex.cc:1577,1655`) stop a
+    multi-statement `COM_QUERY` at its first error before lexing later
+    statements, placing this ASCII guard first in the same `DELIMITER`-framed
+    packet stops multibyte tail-byte escapes (`gbk` `strings/ctype-gbk.cc:50-53`,
+    `sjis` `strings/ctype-sjis.cc:245-256`, `big5`
+    `strings/ctype-big5.cc:42-45`) before the server lexes non-ASCII SQL. Pure
+    ASCII SQL reads identically across all legal client character sets (MySQL
+    `sql/sys_vars.cc:1930-1939` forbids `mbminlen > 1`) and stays unguarded.
+    This guard applies to: every non-ASCII unit on a bound Query editor tab
+    (including lone plain reads, which keep row-limit `KILL QUERY` killability;
+    pure ASCII lone reads stay unguarded and killable), every non-ASCII `EditorSession._send` / `_helper` call (`_alter_review`,
+    `table_data.query`, `csv_import_api._send`, `run_plan`, `_use_database`),
+    all non-ASCII reviewed SQL writes via `dbops.target_guarded_script`,
+    non-ASCII evidence packets in `dbops.TargetEvidenceConnection.run`, one-shot
+    non-ASCII calls in `connector.MySQLConnection` (`run`, `run_script` per
+    non-ASCII statement with line remapping and marker verification, `run_write`
+    / `run_stdin`, parsing every `DELIMITER` packet so multi-packet
+    `target_guarded_script` scripts with ASCII staging packets are not double-wrapped
+    while every unguarded non-ASCII packet is guarded or refused on ambiguous
+    boundaries), `lifecycle.LifecycleConnection.run`, `lifecycle._invoke` (adds
+    `CLIENT_CHARSET_FLAGS` for `mysql` and `mariadb` clients only, never dump
+    tools or `mysqlsh`, and guards non-ASCII Maintenance `CREATE DATABASE` and
+    `CLONE INSTANCE` statements in one delimited packet while streamed
+    `dump.sql` restores rely on `CLIENT_CHARSET_FLAGS` and dump headers), and
+    non-ASCII queries in `live.LiveJob`. Strip-safe batch `run` paths (`MySQLConnection.run`,
+    `LifecycleConnection.run`), `run_write` and `live.LiveJob` emit a private
+    post-guard `SELECT '<marker>';` acknowledgement and strip it from stdout,
+    mapping `ERROR 1242` at a guarded packet line to `CHARSET_GUARD_REFUSAL` only
+    when that packet's marker is absent (preserving real query `ERROR 1242` errors
+    under `utf8mb4`).
+  - **Statement-routing proxies and non-MySQL protocols:** Query editor tabs
+    behind a statement-routing proxy (`_routed_startup`) or without a session
+    guard refuse non-ASCII SQL before sending (`ROUTED_CHARSET_PROBLEM`) while
+    still allowing ASCII reads without `SET @myflames_target`. ProxySQL Admin
+    (`proxysql.py`) sends ASCII-only SQLite queries. Readyset (`readyset.py`)
+    parses cache DDL and `EXPLAIN CREATE CACHE` in Rust UTF-8 and does not
+    accept MySQL multi-statement `SET @myflames_target` packets, so `readyset.py`
+    opts out (`charset_guard=False`) and relies on `CLIENT_CHARSET_FLAGS`
+    (`--default-character-set=utf8mb4` and `--init-command=SET NAMES utf8mb4`)
+    after verifying the endpoint is Readyset. Tests: `test/test_charset_guard.py`,
+    `test/test_connector_charset.py`, `test/test_editor_charset.py`.
 
 
 For topology member DDL and table-data requests, consent is checked before transport setup and again immediately before the persistent client or any helper client spawns; an already open session keeps its existing per-write policy checks.
@@ -7942,9 +8054,9 @@ Backend `myflames/lifecycle.py` (contract and evidence: the server-lifecycle ski
 - Logical dump options: `dump_options.capability_catalog` exposes tool/scope-specific descriptors, each with `group` (one of `groups`: performance, contents, output, compression, the sections of the Dump form) and, for a boolean, `row` (the label its checkbox shares: Chunking, Include, Write, Connection); `encryption` has a one-line `summary` and the full `message`. `normalize` rejects unknown names and invalid values. Shell supports compression default/none/gzip/zstd, levels from Shell 8.4 (gzip 0..9, zstd 0..22), chunking, decimal byte sizes (minimum 128k per chunk) and max rate per thread. SQL tools expose hex blobs, add-drop-table and network compression. Triggers/routines/events follow scope, with no routines/events toggle for Shell table dumps. Local file encryption is unsupported; TLS and connection compression affect transport only. Selected options bind the plan, execution and manifest; CLI flags are unchanged.
 - Plans (`lifecycle-plan-1.0`: `operation, request, server, connection_key, tool, target, commands[], checks[], warnings[], ready, binding`) come from `prepare_dump`, `prepare_restore`, `prepare_clone`; a table dump adds the check `tables`, failed (with `missing`) when a named table or view is not in the schema's catalog read (names match exactly, or without case only when `SELECT @@lower_case_table_names` reads 1 or 2, so a missing `orders` is never taken for an existing `Orders` on a case-sensitive server); endpoint `POST /api/lifecycle/prepare` with `operation` dump|restore|clone (reads only; the Shell's `dryRun` runs here). Dump dry runs use a private temporary destination, and restore dry runs use a private temporary progress file, both removed afterwards; they cannot create the requested output directory or modify the saved load progress before confirmation. Each plan's `tool` retains `name`, `path`, `realpath`, `version`, `version_tuple`, `engine`, `installation`, `origin`, `origin_label`, `reason`, `warning`, `available` and `deprecated` when present, without release-update metadata. Dump, restore, clone, upgrade check and physical backup read the server before selecting tools; job rebuilds pass those fresh server facts through detection. SQL restore and CLONE use the load client from the selected dump installation. An automatic older-than-server dump/load warning is also in `plan.warnings`. A plan is never authority: `_write_job` rebuilds it on a fresh connection and first compares the entire tool record. A mismatch refuses with `The tool for this server changed since the review (Settings > Client tools or an installed program changed). Review it again; nothing was run.` Binding, target and commands must then match, every check must pass, the server identity must be unchanged and the typed target must equal `plan.target`. Lifecycle rechecks trust and the pinned target immediately before executing the resolved program. Tests: `test/test_lifecycle.py` (`LifecycleTests`: per-server copies/choice, tool-change refusal, load installation and older warnings; `ClientToolTrustTests`: launch rechecks).
 - Output directories (`_output_path`, `_empty_directory`): parent links resolved once and bound in the plan (macOS `/tmp`, `/var`), the directory itself must not be a link, a parent swapped for a link after the preflight refuses; absent or empty only. A missing output parent still refuses with `Output parent directory must exist.`, except exactly the backend default dump parent (absolute, realpath-normalized comparison). For that exception, its own parent (Documents or home) must already exist and must not be a symbolic link. Preflight creates nothing, reads free space from that existing parent, and adds an `output_parent` check saying `Creates the folder <path>.`; the creation intent participates in the plan binding, so repeating preflight before Start is stable while a changed intent requires a fresh review. Only the reviewed dump Start creates that one folder with `os.mkdir(..., 0o700)`, then applies the usual output checks. It never creates arbitrary intermediate folders. Dump writes `myflames-manifest.json` (`lifecycle-manifest-1.0`: files with SHA-256, exact `COUNT(*)` of up to 3 tables under 1 MiB, the object catalog, `schema_defaults` keyed by schema with `character_set` and `collation` (including selected empty databases), `complete`); `read_manifest` re-hashes every file before a restore, capped by `MAX_RESTORE_FILES` (10,000), `MAX_RESTORE_BYTES` (10 GiB), and `MAX_RESTORE_DIRECTORIES` (10,000). Exceeding a limit refuses preflight with the limit named. Bytes are counted while reading as well as checked against file size, so growth during hashing also refuses. Successful logical dumps hash files once and reuse those records for verification and the manifest. Interrupted dumps skip further hashing and retain an incomplete manifest. Confirmed dump manifest creation is not capped by these restore preflight limits; larger backups require another restore tool.
-- Restore: API and direct restore callers reject a mismatched typed target synchronously, before creating or registering a job or opening its connection; the API checks before saved-password lookup. The CLI checks before job creation. A mismatch says `Nothing was restored: the typed target does not match <target>.`, is audited as unsent, and never carries a partial-restore warning. Policy checks retain precedence, and all server identity and preflight rechecks still run for a matching target. Shell dumps through `util.load_dump` (`local_infile=ON` is a failed check, never set; progress file beside the dump; `--resume`; `--existing ignore|drop`), SQL dumps through the client with `--binary-mode --comments` reading a staged copy whose hash is checked again. Picked-tables SQL restores inspect the checksum-verified `dump.sql` using `_sql_schema_scan`: skip string data and ordinary comments, inspect executable MySQL/MariaDB version comments, and recognize CREATE DATABASE, CREATE SCHEMA, statement-start USE and source-qualified references. This recognizes generated dump constructs, not arbitrary SQL semantics, and never rewrites the dump. The plan adds `sql_scan`, `remap_allowed` and `remap_reason`. A single-schema picked-tables SQL dump can use another default database only when none of those constructs occurs. Refusals are `dump.sql contains <CREATE DATABASE, CREATE SCHEMA, USE>, so it cannot load into another database.` or `dump.sql names <source> in qualified references (such as view definitions), so it cannot load into another database.` A whole-database SQL dump refuses remapping with `This dump creates its own databases (CREATE DATABASE and USE), so it restores into them; choose As in the dump.` Shell remapping remains limited to single-schema table dumps; otherwise `Shell schema remapping is offered only for single-schema table dumps.`
-  When a SQL table restore has a selected target database that does not exist and the dump supplies no CREATE DATABASE/CREATE SCHEMA, `create_database` contains the exact reviewed CREATE DATABASE command before the load command. It uses the source's manifest `schema_defaults`; older manifests without both defaults warn that server defaults will be used. Existing databases need no extra CREATE. The plan binding includes the manifest hash, creation SQL and scan result. Execution creates the database under the same consumed review, policy and audit before starting the client with `--database`; it never creates during preflight or Shell load preparation. Before the load's connection-id marker, failure/cancellation guidance is `Nothing was loaded: the client stopped before running any statement.` After that marker it changes to the SQL or Shell partial-load guidance; database creation is a separate step and is not itself proof of loaded data. Verification: object presence and the recorded row counts (`passed`, `failed`, `not_checked`; a successful child process is never evidence). Tests: `test/test_lifecycle.py` (`LifecycleTests`: missing/existing database, charset quoting/defaults, review failure, remap content and version comments, typed target, SQL/Shell marker guidance and remap endpoint fields).
-- CLONE (MySQL only): `clone_preflight` (engine, version series, plugin on both, BACKUP_ADMIN donor, CLONE_ADMIN recipient or BACKUP_ADMIN with DATA DIRECTORY, platform and character set variables, collations, plugins, `max_allowed_packet`, `clone_valid_donor_list` containing the donor address, different servers; DATA DIRECTORY absolute and not under `@@datadir` as text, existence `not_checked` without a recipient-host probe because the server refuses an existing or in-datadir path before copying). `donor_address` (`--donor-address`) is the donor as the recipient reaches it, used in the statement and the donor-list check. The statement goes on the client's stdin (`clone_statement(..., redact=False)`), shown and audited redacted. Clone plans add `expect` with `donor` and `recipient` objects (`endpoint`, `connection_key`, `type`, `read_only`), `donor_address` and `require_ssl`, all included in the binding. The workspace evaluates both saved profiles with `dbops.connection_safety`; a read-only donor is allowed. Before sending a remembered donor password, it verifies negotiated TLS on the recipient connection. Start checks the reviewed pair before retrieving the saved donor password, and rejects TLS downgrades when the donor profile requires TLS. Both passwords are scrubbed from errors, audit records, logs and manifest free text. Progress: a second connection polls `performance_schema.clone_progress` (job `progress` percent and `detail`). In place: ERROR 3707 (no supervisor, the server shuts down) or a lost connection is expected; the job waits up to `restart_wait` (`--restart-wait`, default `RESTART_WAIT` 180 s) and then reads `clone_status`, tied to this clone by `BEGIN_TIME`, `SOURCE` and `DESTINATION` (the table keeps the previous clone's row); result `needs_restart` when it does not come back, `needs_verification` when the recipient account is refused (it now has the donor's accounts). GTID: donor `gtid_executed` at preflight against `clone_status.GTID_EXECUTED` (empty for DATA DIRECTORY clones, `not_checked`).
+- Restore: API and direct restore callers reject a mismatched typed target synchronously, before creating or registering a job or opening its connection; the API checks before saved-password lookup. The CLI checks before job creation. A mismatch says `Nothing was restored: the typed target does not match <target>.`, is audited as unsent, and never carries a partial-restore warning. Policy checks retain precedence, and all server identity and preflight rechecks still run for a matching target. Shell dumps through `util.load_dump` (`local_infile=ON` is a failed check, never set; progress file beside the dump; `--resume`; `--existing ignore|drop`), SQL dumps through the client with `--binary-mode --comments --skip-reconnect` (`_sql_load_args`, matching the default `opt_reconnect = true` disabled by `--batch` and explicit `--skip-reconnect`: `mysql-server client/mysql.cc:176,1945-1949,2299,3429-3435`) reading a staged copy whose hash is checked again. Picked-tables SQL restores inspect the checksum-verified `dump.sql` using `_sql_schema_scan`: skip string data and ordinary comments, inspect executable MySQL/MariaDB version comments, and recognize CREATE DATABASE, CREATE SCHEMA, statement-start USE and source-qualified references. This recognizes generated dump constructs, not arbitrary SQL semantics, and never rewrites the dump. The plan adds `sql_scan`, `remap_allowed` and `remap_reason`. A single-schema picked-tables SQL dump can use another default database only when none of those constructs occurs. Refusals are `dump.sql contains <CREATE DATABASE, CREATE SCHEMA, USE>, so it cannot load into another database.` or `dump.sql names <source> in qualified references (such as view definitions), so it cannot load into another database.` A whole-database SQL dump refuses remapping with `This dump creates its own databases (CREATE DATABASE and USE), so it restores into them; choose As in the dump.` Shell remapping remains limited to single-schema table dumps; otherwise `Shell schema remapping is offered only for single-schema table dumps.`
+  When a SQL table restore has a selected target database that does not exist and the dump supplies no CREATE DATABASE/CREATE SCHEMA, `create_database` contains the exact reviewed CREATE DATABASE command before the load command (and when `create_database` is non-ASCII, `plan['commands'][0]` and the audit list `dbops.charset_session_guard()[0]`, `SELECT '[identity acknowledgement]';`, and `/*myflames:lifecycle*/ CREATE DATABASE ...`, matching the packet `_invoke_charset_guarded_sql` sends). It uses the source's manifest `schema_defaults`; older manifests without both defaults warn that server defaults will be used. Existing databases need no extra CREATE. The plan binding includes the manifest hash, creation SQL and scan result. Execution creates the database under the same consumed review, policy and audit before starting the client with `--database`; it never creates during preflight or Shell load preparation. Before the load's connection-id marker, failure/cancellation guidance is `Nothing was loaded: the client stopped before running any statement.` After that marker it changes to the SQL or Shell partial-load guidance; database creation is a separate step and is not itself proof of loaded data. Verification: object presence and the recorded row counts (`passed`, `failed`, `not_checked`; a successful child process is never evidence). Tests: `test/test_lifecycle.py` (`LifecycleTests`: missing/existing database, charset quoting/defaults, review failure, remap content and version comments, typed target, SQL/Shell marker guidance and remap endpoint fields).
+- CLONE (MySQL only): `clone_preflight` (engine, version series, plugin on both, BACKUP_ADMIN donor, CLONE_ADMIN recipient or BACKUP_ADMIN with DATA DIRECTORY, platform and character set variables, collations, plugins, `max_allowed_packet`, `clone_valid_donor_list` containing the donor address, different servers; DATA DIRECTORY absolute and not under `@@datadir` as text, existence `not_checked` without a recipient-host probe because the server refuses an existing or in-datadir path before copying). `donor_address` (`--donor-address`) is the donor as the recipient reaches it, used in the statement and the donor-list check. Every clone sends `dbops.charset_session_guard()[0]` and its per-run acknowledgement before the statement in one delimited packet on the client's stdin (`_invoke_charset_guarded_sql` with `clone_statement(..., redact=False)`), and both `plan['commands']` and the audit list that guard, `SELECT '[identity acknowledgement]';`, and the redacted `CLONE INSTANCE` statement so ASCII and non-ASCII donor passwords share the same review and audit text. Clone plans add `expect` with `donor` and `recipient` objects (`endpoint`, `connection_key`, `type`, `read_only`), `donor_address` and `require_ssl`, all included in the binding. The workspace evaluates both saved profiles with `dbops.connection_safety`; a read-only donor is allowed. Before sending a remembered donor password, it verifies negotiated TLS on the recipient connection. Start checks the reviewed pair before retrieving the saved donor password, and rejects TLS downgrades when the donor profile requires TLS. Both passwords are scrubbed from errors, audit records, logs and manifest free text. Progress: a second connection polls `performance_schema.clone_progress` (job `progress` percent and `detail`). In place: ERROR 3707 (no supervisor, the server shuts down) or a lost connection is expected; the job waits up to `restart_wait` (`--restart-wait`, default `RESTART_WAIT` 180 s) and then reads `clone_status`, tied to this clone by `BEGIN_TIME`, `SOURCE` and `DESTINATION` (the table keeps the previous clone's row); result `needs_restart` when it does not come back, `needs_verification` when the recipient account is refused (it now has the donor's accounts). GTID: donor `gtid_executed` at preflight against `clone_status.GTID_EXECUTED` (empty for DATA DIRECTORY clones, `not_checked`).
 - Jobs (`LifecycleJob`, `lifecycle-job-1.0`: `id, operation, state queued|running|done|failed|refused|cancelled, started_on {host: string, port: integer, ssh_host?: string, ssh_port?: integer}, progress, detail, events[] (last 200), phase, elapsed_s, output, result {status, verification[], partial_state, cancel_error, audit_id}, error`): every actual job snapshot carries `started_on`, copied from the start connection (the recipient for clone), with the database host and port and, for SSH connections, only the SSH destination host and port (`ssh_host`, `ssh_port`, default 22), never a database or SSH user, key or password. It stays unchanged after a saved endpoint edit and is display metadata, not an ownership check. A policy refusal before job creation has `id: null` and no starting endpoint. `progress` is a percent only when the tool printed one (MySQL Shell's `showProgress`); `phase` names the step in words (`LifecycleJob.step`, also a `status` event, never with a percent sign): the repeated preflight, reading the table list, counting rows, dumping with the tool, checksumming, counting again, writing the manifest, and for restore copying to staging, loading and verifying. `elapsed_s` counts from the start of the job and stops when it ends. `output` is set for SQL dumps only (`mysqldump`, `mariadb-dump`, which print no progress): `written_bytes` is the size of `dump.sql`, sampled from its file descriptor every 0.5 s while the tool runs and once after it ends, and `estimated_bytes` the sum of `DATA_LENGTH` of the dumped tables (`BASE TABLE`, and MariaDB's `SYSTEM VERSIONED`) (None when unknown or structure only). On MySQL 8.0.3 and later the sizes are read from the storage engine, not the information_schema cache, in one bounded call (`SET SESSION information_schema_stats_expiry=0` first: information_schema caches table sizes for a day by default and the variable is not settable with `SET_VAR`); on MariaDB, MySQL 5.7 or when that read fails, the catalog's sizes stand. The estimate only feeds a progress bar; the written size can end above or below it. tool output drained on threads, CR progress parsed, ANSI colors stripped, secrets redacted. Cancel: SIGTERM then SIGKILL to the process group (EPERM from a zombie group tolerated), and `KILL QUERY` on the session the job printed on its own stdout (marker line; Python `print(..., flush=True)` ends and flushes the line). `partial_state` names what may remain. `LifecycleJobs` (the workspace's registry: two running at most, never two on one target, finished ones kept an hour, closed with the server). Shutdown: `LifecycleJobs.shutdown()` runs first in `WorkspaceServer.server_close`, before replication loops, table data, live jobs and editor sessions (whose cleanup can block on `KILL QUERY`). It refuses new jobs and preflight runners, cancels every running job and runner, starts `KILL QUERY` on threads with the session id read before the tool stops, sends SIGTERM to every tool process group and SIGKILL after 1 s, then gives jobs 1.5 s to write their audit record (cancelled, outcome unknown, as for Cancel); `close()` finishes the rest. `ToolGroups` lists a tool's process group from just after it starts until the group is gone. Tools start through `ToolGroups.start`, serialized with shutdown (`close_spawning`): a tool being started is listed before shutdown's snapshot, and none starts afterwards. With `MYFLAMES_TOOL_GROUPS_FILE` (set only by the desktop app, in a 0700 directory it owns; a missing or shared directory refuses startup with exit 2) the list is also kept in an owner-only `tool-groups-1.0` file (`{"schema_version", "groups"}`), written before the launch line, replaced atomically and kept (empty) after a clean close. When it cannot be rewritten it is removed, so it never names a group that may have ended, and the desktop treats a missing file after launch as unconfirmed; a tool whose group cannot be recorded is stopped at once and reported as cancelled. Shell dryRun and upgrade check tools run under `LifecycleJobs.runner()`, so shutdown stops them too.
 - Writes: dump, restore and clone are `risky` for `dbops.decide` (a read-only connection refuses, Production and Development confirm). CLI: policy from `--profile` before any prompt or connection; plan and commands on stderr; dump asks `[y/N]`, restore and clone ask to type the target; non-TTY needs `--yes` (plus `--confirm-target TARGET` for restore and clone); `--preflight` prints the plan (exit 0 ready, 1 not); Ctrl+C cancels the job. Exit 0 completed, 1 a started job failed, was cancelled or was not verified, 2 an unsent refusal, decline, bad input or connection failure. Failed-job text names the reason once in the operation heading, omits duplicate or empty `not_checked operation` rows and repeated status words, and retains distinct verification and partial-state guidance; JSON evidence is unchanged. UI: `POST /api/lifecycle/start` (`operation`, `plan`, `typed_target`, `confirmed: true`, `connection`, and `donor` for clone) is in `ui._WRITE_PATHS`: `dbops.gate` first (refused envelope with `audit_id`), then saved passwords (`connection.profile_id`, `donor.profile_id`), then the job; `POST /api/lifecycle/status` and `/api/lifecycle/cancel` take `id` and `connection`. Every attempt has an `AuditTrail` record (`surface` cli or ui; refused, declined, `unknown` after a cancel, `ok` or `error`).
 - Job ownership and replies: `_lifecycle_add` records an `(endpoint, saved_connection_id)` owner before the job starts. `endpoint` is `dbops.identity_endpoint(dbops.connection_identity(connection))`: saved-connection id, host, port, user, TLS settings and SSH target, without type, read-only or topology name. The saved id is recorded only when Start's `dbops.connection_safety(_request_profile(connection, store), connection, store=store)` reports `endpoint_matches`; an unsaved, unknown or mismatched profile keeps endpoint ownership only. On every jobs, status and cancel request, `_lifecycle_profile_id` repeats that same store check. A `ValueError` means no verified saved id, and `profile_id` is used only when `endpoint_matches` is true. Merely carrying profile A's id with unsaved edits to its host, port, user, TLS or SSH settings grants no access through A's id. After those settings are saved to A, the same request can manage A's existing jobs. The original endpoint still matches independently, including after a policy or topology-name change; another saved connection stays refused even when its address is identical.
@@ -8446,9 +8558,23 @@ sanitized retained output. One command per session/node may run, with a
 cross-process pending audit claim before spawn. Audit records the reviewed
 command, target and outcome. Timeout, cancellation, disconnect, truncated
 output or any post-spawn failure leaves outcome unknown and invalidates
-stale recovery authority. A post-spawn local exception returns HTTP 500 with
+stale recovery authority. On a clean workspace quit on macOS/POSIX (on Windows, `apps/desktop/backend.cjs` stops the backend tree with `taskkill /T /F` so `server_close` does not run and interrupted runs keep the full time-limit wait), `WorkspaceServer.server_close` wraps `cluster_recovery.shutdown(self)` so an error never aborts later cleanup: it refuses new runs on that workspace, signals cancellation to every active SSH recovery run, waits boundedly for SSH cleanup (`SHUTDOWN_JOIN_SECONDS`, 2.5 s), and resolves any still-pending claimed audit (`run_state['audit']` is bound before `_claim_attempt`, and `audit_insert` runs atomically under `run_state['lock']`): runs proven pre-spawn (before the locked `may_spawn` gate immediately ahead of `galera_host.run`) finish as `refused`; runs that reached `may_spawn` or `spawned` are marked `status: unknown` (`outcome: unknown`) immediately with `after.interrupted_by_shutdown: true` and `after.acknowledged_outcome_unknown: false` only once the SSH client's exit is confirmed (`run_state['ssh_exited']`, falling back to a direct SQLite update bounded by `SHUTDOWN_SQLITE_TIMEOUT`, 1.0 s, and isolated per run so a database error on one run never aborts later runs or the rest of `server_close`); if the SSH client's exit has not been confirmed (SSH runs in its own session, `sftp._ssh_process_options`), the row stays `pending` so a restart keeps the full time-limit wait. If shutdown
+finalized a run as `unknown` while its worker thread was building `_public`,
+the worker detects `shutdown_outcome` under `run_state['lock']` and raises
+`RunOutcomeUnknown` instead of returning HTTP 200 `ok`/`error`. On restart, `_public`
+reports that unknown state in the node's `limits`, and `_pending` still blocks
+new reviews and runs on that node (matching by node key, proved `gcomm_uuid`
+or `host_claim`) until the operator checks the node and sends `evidence`
+`kind: outcome_unknown`; acknowledging a clean-quit unknown record requires no
+time-limit wait, clears stale session evidence and keeps the audit `unknown`
+with `acknowledged_outcome_unknown: true`, while still-`pending` records from
+an abrupt crash or another live process retain the full time-limit wait
+(checked atomically across all matching records). A post-spawn local exception returns HTTP 500 with
 `status: unknown`, audit id and progress id. Only a proven pre-spawn refusal
-can say nothing ran. Run mode still needs live proof on systemd hosts.
+can say nothing ran. Run mode still needs live proof on systemd hosts. Known limit:
+shutdown's fallback can wait on `run['lock']` while a concurrent claim insert sits
+in SQLite's 10 s busy wait (`cluster_recovery.py:1709-1714`), in which case the row
+stays `pending`.
 
 Galera JSON schemas:
 
@@ -8469,7 +8595,7 @@ ids and labels as eligibility changes:
 - InnoDB Cluster: the same two overview actions, plus the `clusterset`-scope families below; each member keeps `switchover`, `stop_member`, `start_member`, `rejoin_instance`. Read replicas keep their disabled member actions. Every ClusterSet family remains listed, with a disabled bare id when there is no qualifying target.
 - MariaDB Galera: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`.
 - PXC: no overview actions; each node `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`.
-- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` stay listed disabled, with `Not checked against Galera Cluster for MySQL 8 sources yet.` No actions on servers outside a cluster.
+- Galera Cluster for MySQL: `desync_node`, `resync_node`, `bootstrap_pc` are enabled on MySQL 8.0 and 8.4 only, `(8, 0, 0) <= version < (8, 5, 0)` in `cluster._codership_actions_supported` (checked against `mysql-wsrep-8.0.43-26.24` and `8.4.6-26.24`, Galera 4 `release_26.4.29`, and live on `codership/mysql-galera:8.0.42`, Galera 4.23); other versions stay listed disabled with `Galera Cluster for MySQL actions require MySQL 8.0 or 8.4.` Recovery advisor host commands stay disabled for Galera Cluster for MySQL because its packaging and systemd bootstrap helpers have not been verified in a live recovery lab. No actions on servers outside a cluster.
 
 Each `cluster-action-1.1` entry has `schema_version, id, label, scope, kind,
 via, danger, description, member_key, member_name, member_uuid, cluster_name,
@@ -8655,9 +8781,9 @@ recorded with the tables, separate from fixture or live-test evidence.
 | `desync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `resync_node`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_desync` | `myflames/cluster.py:3634`; `myflames/dbops.py:3294` |
 | `bootstrap_pc`, SQL | MariaDB Galera 10.11+, including 11.4+ | `SUPER` for `SET GLOBAL wsrep_provider_options` | `myflames/cluster.py:3635`; `myflames/dbops.py:3294` |
-| `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`, SQL | PXC 8.0 and 8.4 | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_action_privileges`; `myflames/dbops.py` variable requirements |
-| Same five actions, SQL | PXC 5.7 | `SUPER` | Same variable requirements; server-side checks only for Galera 3 |
-| All listed Galera actions | Galera Cluster for MySQL | Disabled; no privilege list inferred | `myflames/cluster.py` `_evaluate_action` |
+| `desync_node`, `resync_node`, `bootstrap_pc`, `maint_on`, `maint_off`, SQL | PXC 8.0 and 8.4 | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_action_privileges`; `myflames/dbops.py` variable requirements; peer keys upgrade from `pxc_cluster_view` on PXC whenever the member list comes from `wsrep_incoming_addresses` |
+| Same five actions, SQL | PXC 5.7 | `SUPER` | Verified live on PXC 5.7.44-48-57 (Galera 3.65); peer keys upgrade from `pxc_cluster_view` on PXC whenever the member list comes from `wsrep_incoming_addresses`, and detached-WSREP reads/writes anchor marker `SELECT`s to `information_schema.SCHEMATA` on `ERROR 1047` (or when `non-Primary` or `wsrep_ready` is OFF on `mysql` below 8.0) |
+| `desync_node`, `resync_node`, `bootstrap_pc`, SQL | Galera Cluster for MySQL 8.0 and 8.4 (`(8, 0, 0) <= version < (8, 5, 0)`) | `SYSTEM_VARIABLES_ADMIN` or `SUPER` | `myflames/cluster.py` `GALERA_ACTION_VARIABLES`, `_codership_actions_supported`, `_tool_issue`, `_privilege_requirements`, `_action_privileges`; live on `codership/mysql-galera:8.0.42` (earlier versions and 8.5+ disabled; `maint_on`/`maint_off` remain PXC-only) |
 
 For the three Shell topology actions, the global list is cumulative by
 **server** version, with `WITH GRANT OPTION` for every required privilege:
@@ -8807,9 +8933,9 @@ actions" comment in `cluster.py`:
 | `stop_member` Stop Group Replication… | `STOP GROUP_REPLICATION;` | the connected member (or in a topology a member with a confirmed saved connection in the topology), ONLINE, RECOVERING or ERROR | when it is the primary or the last ONLINE member (`target.profile_name` on a routed topology member plan) |
 | `start_member` Start Group Replication… | `START GROUP_REPLICATION;` | the connected member (or in a topology a member with a confirmed saved connection in the topology), OFFLINE, and `@@global.group_replication_bootstrap_group` OFF (read in preflight and again at plan and send time; ON or unreadable refuses); ERROR requires stopping Group Replication first | no |
 | `switch_to_multi_primary`, `switch_to_single_primary` | `SELECT group_replication_switch_to_multi_primary_mode();` / `..._single_primary_mode();` | plain Group Replication (InnoDB Cluster uses MySQL Shell below), from the connected member, group ready as for switchover; the other mode is active; multi-primary is disabled while `group_replication_preemptive_garbage_collection` is ON (read in preflight when present, absent variables tolerated) | the connected member's name |
-| `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` OFF and Synced, and on MariaDB global `wsrep_on` ON | no |
-| `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` ON | no |
-| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (on MariaDB when the bound read exposes `wsrep_provider_pc_bootstrap`: `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`) | MariaDB Galera or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), component `non-Primary`, `wsrep_connected` ON, not joining, and on MariaDB global `wsrep_on` ON; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed topology member plan) |
+| `desync_node` Desync this node… | `SET GLOBAL wsrep_desync = ON;` | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` OFF and Synced, and global `wsrep_on` ON for every kind except PXC | no |
+| `resync_node` Resync this node… | `SET GLOBAL wsrep_desync = OFF;` | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), `wsrep_desync` ON, and global `wsrep_on` ON for every kind except PXC | no |
+| `bootstrap_pc` Bootstrap a Primary component… | `SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';` (on MariaDB when the bound read exposes `wsrep_provider_pc_bootstrap`: `SET GLOBAL wsrep_provider_pc_bootstrap = ON;`) | MariaDB Galera, Galera Cluster for MySQL (8.0 and 8.4) or PXC, the connected node (or in a topology a node with a confirmed saved connection in the topology), component `non-Primary`, `wsrep_connected` ON, not joining, and global `wsrep_on` ON for every kind except PXC; `expect` also binds `last_committed` and `component_view` (`cluster_uuid`, `conf_id` from `wsrep_cluster_conf_id`, `size`, `members`), carrying `last_committed` and `conf_id` as exact decimal text (or `null` when absent), so a node joining or leaving needs another review | the node's name (`target.profile_name` on a routed topology member plan) |
 | `maint_on` Start maintenance… | `SET GLOBAL pxc_maint_mode = 'MAINTENANCE';` | PXC, local or confirmed saved topology route, current mode DISABLED, readable nonnegative `pxc_maint_transition_period` at most 600 s | no |
 | `maint_off` End maintenance… | `SET GLOBAL pxc_maint_mode = 'DISABLED';` | PXC, local or confirmed saved topology route, current mode MAINTENANCE | no |
 
@@ -8854,8 +8980,12 @@ compared and warns that nodes outside this component without a saved
 connection here were not checked. Outside a topology, it warns that
 other nodes were not compared. Peers never select the write target.
 
-The Galera-side action behavior was checked against Galera 4.x. PXC 5.7
-uses Galera 3 and its actions are checked on the server side only.
+Galera 4.x action behavior was checked against Galera 4 (`release_26.4.29`)
+and live on MariaDB Galera, PXC 8.4 and Codership `codership/mysql-galera:8.0.42`
+(Galera 4.23; `wsrep_sync_server_uuid=ON` shares `server_uuid` across nodes,
+while `wsrep_gcomm_uuid` uniquely pins each node). PXC 5.7 (`5.7.44-48-57`,
+Galera 3.65) was verified live for all five PXC actions through
+`scripts/cluster-matrix.sh up pxc --version 5.7`.
 
 MySQL Shell actions stay in the catalog when `mysqlsh` is missing, too old,
 or the connection uses SSH; each condition has its own reason and fix.
@@ -9053,17 +9183,38 @@ Plans keep the existing server UUID and AdminAPI group-UUID bindings, and add
 route server UUID and view_id), metadata source, normalized parameters and
 any required reachability evidence. Creation binds its preflight identity;
 switchover, failover, both removal choices and routing changes bind
-`expect.routing_configuration` (stored global and per-Router options, which can
-change without advancing `view_id`, compared with type-strict canonical JSON at
-pre-send in `execute_action`). Known limits on routing binding: a replicated
-metadata copy read can lag behind the primary, the in-session Shell guard does
-not recheck routing options after the fresh pre-send SQL read, and a Routing
-Guideline's document content can change without its stored guideline ID
-changing. `review_details` binds all of this, the exact call, warnings, effects
-and typed guard in the existing token. A fresh plan with a changed view, route
-or routing configuration differs in `expect` and is refused before send. The
-legacy bare `force_primary_cluster` remains a plan-only alias for the local
-named target; the catalog lists each candidate by name.
+`expect.routing_configuration` (stored global ClusterSet options, per-cluster
+`v2_clusters.router_options` including `unreachable_quorum_allowed_traffic`
+from `mysql-shell/modules/adminapi/common/router.h:87-105` and
+`mysql-server/router/src/metadata_cache/src/router_options.cc:363-410`,
+per-Router options with each Router's `clusterset_id`/`cluster_id` scope, plus
+canonical SHA-256 content hashes of active Routing Guideline documents from
+`mysql_innodb_cluster_metadata.routing_guidelines`, metadata 2.3.0+,
+`mysql-server/router/src/metadata_cache/src/cluster_metadata.h:178-191`, and
+guideline-evaluated `v2_instances.attributes` (`tags`, `instance_type`, `label`,
+`endpoint`) and `v2_routers.attributes` (`ROEndpoint`, `RWEndpoint`,
+`RWSplitEndpoint`, `ROXEndpoint`, `RWXEndpoint`, `LocalCluster`) from
+`rpn.cc:316-345,432-443` and `cluster_metadata.cc:567-609,647-722`, all read
+in the same `REPEATABLE READ` consistent snapshot whenever any ClusterSet,
+cluster or per-Router `guideline` ID is non-null, compared with type-strict
+canonical JSON at pre-send in `execute_action`) and bind the same routing
+defaults, per-cluster options, per-Router scope and overrides, active guideline
+content hashes and guideline-evaluated attributes into
+`expect.server_identity.adminapi.routing` so MySQL Shell's line-1 guard rechecks
+them inside one `REPEATABLE READ` read-only snapshot transaction immediately
+before the AdminAPI call. Missing, duplicate, non-object or unreadable cluster
+options, active guideline documents or guideline attributes fail closed
+(disabling the catalog entries and refusing execution). Remaining inherent
+limit on routing binding: a replicated metadata copy read can still lag behind
+the primary cluster, and Shell opens its own internal metadata session separate
+from the guarded global session (connect ClusterSet members directly). In addition,
+`v2_instances.xendpoint` is outside the routing binding (changing it requires a
+cluster administrator). `review_details` binds all of this, the exact
+call, warnings, effects and typed guard in the existing token. A fresh plan
+with a changed view, route, routing option or Routing Guideline body differs in
+`expect` and is refused before send. The legacy bare `force_primary_cluster`
+remains a plan-only alias for the local named target; the catalog lists each
+candidate by name.
 
 The review names Routers with explicit or inherited pins before removal.
 Default removal dissolves the cluster; keeping it running creates divergent
@@ -9201,9 +9352,22 @@ profile aliases. The same first line then selects `domain_name` and
 `CAST(view_id AS CHAR)` from `mysql_innodb_cluster_metadata.v2_cs_clustersets`
 on the global session. Python requires exactly one matching domain and
 the exact reviewed decimal view string, preserving unsigned 64-bit values.
-The SQL contains no name interpolation or parameters, so Shell's SQL string
-escaping cannot depend on `NO_BACKSLASH_ESCAPES` here. A missing or changed
-identity raises the same mismatch marker before any action. The reviewed action calls
+When `adminapi.routing` is present (switchover, failover, removal and routing
+changes), line 1 also runs a static `REPEATABLE READ` read-only snapshot
+transaction (`_ROUTING_GUARD_CODE`, always `COMMIT`ted in `finally`) on the
+global session that rechecks `clusterset_id`, `domain_name`, `view_id`,
+`v2_cs_clustersets.router_options`, `v2_clusters.router_options` (including
+`unreachable_quorum_allowed_traffic`), `v2_routers` options and
+`clusterset_id`/`cluster_id` scope for this ClusterSet and, when any ClusterSet,
+cluster or per-Router `guideline` ID is active, canonical SHA-256 hashes of the
+matching `mysql_innodb_cluster_metadata.routing_guidelines` documents plus the
+guideline-evaluated `v2_instances` (`tags`, `instance_type`, `label`, `endpoint`)
+and `v2_routers` (`ROEndpoint`, `RWEndpoint`, `RWSplitEndpoint`, `ROXEndpoint`,
+`RWXEndpoint`, `LocalCluster`) attributes using type-strict canonical JSON. The
+SQL contains no name interpolation or parameters, so Shell's SQL string escaping
+cannot depend on `NO_BACKSLASH_ESCAPES` here. A missing or changed identity,
+routing option, Router scope, Routing Guideline body or guideline-evaluated
+attribute raises the same mismatch marker before any action. The reviewed action calls
 `myflames_cluster` or `myflames_cluster_set`, reusing the checked object instead
 of obtaining another object with new unchecked connections. Shell's
 `mysqlshdk/shellcore/shell_core.cc:140–177` and
@@ -9291,7 +9455,9 @@ cannot establish an internal precondition stage.
 Use "write-set cache" in user-facing text. There are no catalog actions for
 `SET GLOBAL wsrep_on` (sessions opened later stop replicating their writes)
 or direct SQL mode switches on InnoDB Cluster. Galera Cluster for MySQL
-actions remain listed disabled until checked against Codership 8.x sources.
+enables `desync_node`, `resync_node` and `bootstrap_pc` on 8.0 and later;
+versions earlier than 8.0 and Recovery advisor host commands stay disabled
+until verified in a live lab.
 Start remains visible but disabled on an ERROR Group Replication member
 because the plugin still runs.
 
@@ -9398,6 +9564,17 @@ separate semicolon-terminated statements in one non-reconnecting batch session
 comments), a statement-routing proxy placed in front of ProxySQL Admin could
 route the guard and a following statement to different instances (ProxySQL Admin
 exposes no SQL-level instance-pinning guard across separate statements).
+K16 (checked against ProxySQL `lib/Admin_Handler.cpp` and `lib/sqlite3db.cpp`):
+a single guarded statement is not possible. Admin dispatches every `LOAD` and
+`SAVE` as a fixed command matched by its text (`is_admin_command_or_alias`
+against the `LOAD MYSQL SERVERS ...` lists, `Admin_Handler.cpp:209-218` and
+`:523`), so no guard can be put in or around one. Admin runs one statement per
+request (`SQLite3DB::execute_statement` prepares with no tail,
+`sqlite3db.cpp:393`, so anything after the first statement is ignored), and a
+reviewed `UPDATE` carrying its own `WHERE (SELECT ... uuid) = '...'` would
+change the reviewed text and, on a mismatch, match no rows and report success.
+The guard therefore stays the statement right before the reviewed ones in the
+same non-reconnecting login (`test_k16_reviewed_statements_carry_no_identity_check_and_load_save_stay_exact_commands`).
 Connect directly to the ProxySQL Admin interface (or over SSH), not through a
 statement-routing intermediary.
 
@@ -9476,6 +9653,19 @@ That `SHOW` result is not an SQL expression usable in a conditional guard.
 The current batch sender cannot compare it before supplying the changes;
 closing this gap requires a persistent read/check/send connection facility.
 Keep the current re-read and review-token checks until that facility exists.
+K15 (re-checked for 3.7.1): the re-read stays in a separate login because no
+Readyset statement can make a send conditional (Readyset's `SHOW READYSET ...`
+commands print rows; a proxied `@@server_uuid` names the upstream), and the
+batch client of `MySQLConnection.run_write` reads each reply but cannot branch
+on a result (it can only stop on an error). Adding the same status read in front
+of the send in that login
+would only report a swap after the change ran, so it is not done. The send
+therefore carries no session guard (`plan["session_guard"]` is absent) and
+exactly the reviewed statements. Tests: `test_target_changed_between_review_and_send_is_refused_before_any_write`
+(the re-read refuses a changed version, status or replication state with
+nothing sent and one audit row) and
+`test_k15_readyset_send_is_the_reviewed_statements_only_and_the_swap_after_the_reread_is_the_stated_limit`
+(pins the limit).
 
 Topology status, explain-cache, cache export and plan reads use the
 read consent guard; reviewed actions use the same per-login check with the
@@ -9565,8 +9755,8 @@ Backend `myflames/privileges.py` (the one SHOW GRANTS parser, `has`, `requiremen
 - `POST /api/accounts/list {connection}` (`accounts-1.0`: `engine, version, accounts[] {name, host, plugin, locked, expired, password_last_changed, password_lifetime, no_password, role, system, public (MariaDB)}, role_grants[] {role, grantee, admin_option}, default_roles[] {account, role}, warnings, complete`): MySQL `mysql.user` (`authentication_string = ''` compared on the server), `role_edges`, `default_roles`; MariaDB `global_priv` read key by key with `JSON_VALUE` (never `Priv`; PUBLIC is `User='PUBLIC'`, `Host=''`; expired is `password_last_changed = 0`), `roles_mapping`. Without SELECT on mysql: the connected account only, `complete: false`.
 - `POST /api/accounts/read {connection, user, host, role?}` (`account-1.0`: `name, host, role, engine, version, exists, grants[], partial_revokes, model, roles[], default_roles[], attributes {locked, expired, plugins, limits, password_options}, role_grants[], effective_model, dangerous[], protected, system, warnings, fingerprint`): SHOW GRANTS FOR (1141 means `exists: false`), SHOW CREATE USER (MySQL 8.0.17+ with `print_identified_with_as_hex = ON` in the same call, every row joined because MariaDB prints a second `ALTER USER ... PASSWORD EXPIRE INTERVAL` row; parsed into attributes and discarded), MySQL default roles from its `DEFAULT ROLE` clause, MariaDB from `SET DEFAULT ROLE`, and SHOW GRANTS FOR every role reached (at most 256). `fingerprint` is SHA-256 over the credential-free grants (order ignored), roles, default roles and attributes: the plan's `expect`.
   CLI account show/grant commands diagnose a missing MariaDB user that matches a role and suggest `--role`; `show --json` adds `role_hint` to its missing-account result. Denied role reads do not assert that a role exists. MySQL roles share the account namespace and need no extra probe. Regression coverage: `test/test_accounts_cli.py`.
-- `POST /api/accounts/plan {connection, operation, user, host, role?, ...}` (`account-plan-1.0`): reads only. `operation` create, drop, rename (`new_user` or `new_name`, `new_host`), lock, unlock, expire, password (`password` or `random_password`, MySQL `current_password` for REPLACE), grant and revoke (`privileges[]`, `level` global|database|table|column|routine|proxy, `database`, `table`, `columns[]`, `routine`, `kind`, `pattern`, `proxy {name, host}`, `grant_option`), roles (`mode` grant|revoke|default, `roles[] {name, host}`, `admin_option`, `special` ALL|NONE), options (`limits`, `expire`, `password_options`). `password` is accepted only for create and password and never echoed. Response: `schema_version, plan_id (= change_set_id), operation, request (the non-secret request), name, host, role, engine, version, account, action, before (account-1.0), expect, connection_identity, actor, actor_server, statements[] (passwords as '[redacted]'), warnings[], guards {blocked[], typed_name, self_lockout, protected, after_management}, privileges (the can() answer for the actor), effects {sessions[], definers[], warnings[]} (drop, rename), dependencies[] (granted roles), generates_password, classification, policy {action, tone, title, text, connection_type, read_only}, status ready|blocked`. Plans live on the workspace server as `_account_plans` (request and redacted statements only, no secret; 30 minutes, 200 at most per server, single use). Non-server callers of the plan helpers use a separate fallback store. Apply claims the plan atomically before opening a connection; a missing typed name restores it with its original expiry. Policy refusals leave it usable.
-- `POST /api/accounts/apply {connection, plan_id, expect, confirmed, typed_name?, password?, current_password?}` (`account-change-1.0`, in `ui._WRITE_PATHS`): `dbops.gate` on the connection's policy first (account changes are risky: a read-only connection refuses and nothing is opened, Production and Development need `confirmed: true`; the refusal is audited and returned with `audit_id`), then the saved password, then a fresh account fingerprint is compared with both `expect` and the reviewed fingerprint before rebuilding the plan. When consent is revoked at the second or a later statement of a multi-statement plan, `apply` returns `partial` with outcome `changed` and skips the post-write readback (it would log in again over the revoked connection). On a topology, consent and the topology's strictest policy are re-read from the store right before the password lookup, right after it, at every client login (`conn._login_guard`, raising `ProfileReadError`), and right before the first statement (`accounts.apply`'s `before_send`): a member removed from the topology or made Read-only in between gets an audited `refused` with outcome `changed` and nothing sent; a refusal after an earlier accepted statement reports `partial`. A typed password does not skip the membership check (`connection_with_saved_password` checks it before returning). A dropped or newly created account, or revoked privileges that invalidate planning, returns `status: stale` with audit `status: refused, outcome: stale`. Drift during a failed rebuild is checked again; unchanged invalid input remains an error. Rebuilt statements must equal the reviewed ones; `accounts.apply` then re-checks the connection identity, server version and identity, actor (`read_privileges`), every granted role's fingerprint, the account against `expect`, the rename destination, the guards and the privilege answer, and sends each statement with `connector.run_stdin` (stdin, `dbops.WRITE_CLIENT_FLAGS`, `--skip-reconnect`, empty temporary HOME, allowlisted environment), stopping at the first error. Response: `schema_version, change_set_id, operation, account, status, message, statements[] {index, statement, status ok|denied|refused_by_server|interrupted|unknown|not_sent, error, message}, before, after, diff {added[], removed[], levels, attributes_before/after, defaults_before/after, exists_before/after}, warnings[], audit_ids[], generated_password (once, MySQL RANDOM PASSWORD or the MariaDB generated one)`. Statuses: `applied`, `partial` (a later statement failed; a MariaDB create that stopped at SET PASSWORD leaves the account locked), `refused`, `needs_confirmation`, `needs_typed_name` (the plan stays usable), `stale`, `denied`, `refused_by_server`, `interrupted`, `unknown`. One `AuditTrail` record per statement (operation `accounts.<operation>`, `target.change_set_id`); refusals one finished record; a cancelled sheet calls `/api/audit/declined`. Server text is kept only for errors that never quote the statement (`accounts._SAFE_ERROR_TEXT`), redacted; others by number.
+- `POST /api/accounts/plan {connection, operation, user, host, role?, ...}` (`account-plan-1.0`): reads only. `operation` create, drop, rename (`new_user` or `new_name`, `new_host`), lock, unlock, expire, password (`password` or `random_password`, MySQL `current_password` for REPLACE), grant and revoke (`privileges[]`, `level` global|database|table|column|routine|proxy, `database`, `table`, `columns[]`, `routine`, `kind`, `pattern`, `proxy {name, host}`, `grant_option`), roles (`mode` grant|revoke|default, `roles[] {name, host}`, `admin_option`, `special` ALL|NONE), options (`limits`, `expire`, `password_options`). `password` is accepted only for create and password and never echoed. Response: `schema_version, plan_id (= change_set_id), operation, request (the non-secret request), name, host, role, engine, version, account, action, before (account-1.0), expect, connection_identity, actor, actor_server, statements[] (passwords as '[redacted]'), session_guard[] (one guard per account plan, adding dbops.CHARSET_CLIENT_CLAUSE whenever the plan carries a password or any shown statement is non-ASCII so redacted passwords never alter the guard), warnings[], guards {blocked[], typed_name, self_lockout, protected, after_management}, privileges (the can() answer for the actor), effects {sessions[], definers[], warnings[]} (drop, rename), dependencies[] (granted roles), generates_password, classification, policy {action, tone, title, text, connection_type, read_only}, status ready|blocked`. Plans live on the workspace server as `_account_plans` (request and redacted statements only, no secret; 30 minutes, 200 at most per server, single use). Non-server callers of the plan helpers use a separate fallback store. Apply claims the plan atomically before opening a connection; a missing typed name restores it with its original expiry. Policy refusals leave it usable.
+- `POST /api/accounts/apply {connection, plan_id, expect, confirmed, typed_name?, password?, current_password?}` (`account-change-1.0`, in `ui._WRITE_PATHS`): `dbops.gate` on the connection's policy first (account changes are risky: a read-only connection refuses and nothing is opened, Production and Development need `confirmed: true`; the refusal is audited and returned with `audit_id`), then the saved password, then a fresh account fingerprint is compared with both `expect` and the reviewed fingerprint before rebuilding the plan. When consent is revoked at the second or a later statement of a multi-statement plan, `apply` returns `partial` with outcome `changed` and skips the post-write readback (it would log in again over the revoked connection). On a topology, consent and the topology's strictest policy are re-read from the store right before the password lookup, right after it, at every client login (`conn._login_guard`, raising `ProfileReadError`), and right before the first statement (`accounts.apply`'s `before_send`): a member removed from the topology or made Read-only in between gets an audited `refused` with outcome `changed` and nothing sent; a refusal after an earlier accepted statement reports `partial`. A typed password does not skip the membership check (`connection_with_saved_password` checks it before returning). A dropped or newly created account, or revoked privileges that invalidate planning, returns `status: stale` with audit `status: refused, outcome: stale`. Drift during a failed rebuild is checked again; unchanged invalid input remains an error. Rebuilt statements must equal the reviewed ones; `accounts.apply` then re-checks the connection identity, server version and identity, actor (`read_privileges`), every granted role's fingerprint, the account against `expect`, the rename destination, the guards and the privilege answer, and sends each statement behind that same plan-level `session_guard` (reused in `out['session_guard']`, every `AuditTrail` attempt row and every `connector.run_stdin` packet, so multi-statement plans such as MariaDB `create` carry the same guard on every packet) with `connector.run_stdin` (stdin, `dbops.WRITE_CLIENT_FLAGS`, `--skip-reconnect`, empty temporary HOME, allowlisted environment), stopping at the first error. Response: `schema_version, change_set_id, operation, account, status, message, statements[] {index, statement, status ok|denied|refused_by_server|interrupted|unknown|not_sent, error, message}, before, after, diff {added[], removed[], levels, attributes_before/after, defaults_before/after, exists_before/after}, warnings[], audit_ids[], generated_password (once, MySQL RANDOM PASSWORD or the MariaDB generated one)`. Statuses: `applied`, `partial` (a later statement failed; a MariaDB create that stopped at SET PASSWORD leaves the account locked), `refused`, `needs_confirmation`, `needs_typed_name` (the plan stays usable), `stale`, `denied`, `refused_by_server`, `interrupted`, `unknown`. One `AuditTrail` record per statement (operation `accounts.<operation>`, `target.change_set_id`); refusals one finished record; a cancelled sheet calls `/api/audit/declined`. Server text is kept only for errors that never quote the statement (`accounts._SAFE_ERROR_TEXT`), redacted; others by number.
 - Generated passwords: once a password-setting statement succeeds, apply returns `generated_password` even when a subsequent identity guard refuses and the outcome is partial. On MariaDB create, this means SET PASSWORD succeeded before ACCOUNT UNLOCK was refused; the password is still returned while the account stays locked. A refusal before the password-setting statement succeeds returns no generated password. The plan is consumed and its private password and SQL fields are cleared; the returned secret is never added to audit records or after-state reads. Regression tests: `test/test_accounts.py`.
 - Workspace batch review (`Accounts.tsx`, `accountsApi.ts`): compact compatible edits into groups and plan every group sequentially, retaining errors beside their group. One sheet lists every exact statement, warning and guard; an error or blocked plan disables Apply until fixed or removed. Typed-name fields are deduplicated by account. Apply re-plans each group immediately before its one-shot apply, using that fresh plan's `plan_id` and `expect`; it re-checks the connection before planning and sending. New statements, warnings or typed/self-lockout guards stop the batch for another review. Stop at the first refusal, partial result, failure or lost response; show every group's applied/failed/not-sent status, then refresh the list, selected account and privilege model. Earlier groups are not rolled back. Cancel, Escape and removal each post one declined audit per planned group; backend apply retains per-statement audit records. Browser suite `accounts.mjs` and its `--unit` adapter tests cover batch ordering, fresh fingerprints, per-group errors, cancel audits and stopping.
 
@@ -11809,8 +11999,9 @@ Database diagram (`SchemaDiagram.tsx`, `schema-diagram.css`): choosing a databas
 #### Connections area: Map and List
 
 Contract for the Home > Connections pane (`Connections.tsx`,
-`connectionsModel.ts`, `connectionsFilter.ts`, `ConnectionsMap.tsx`,
-`ConnectionsSections.tsx`, `ConnectionsInspector.tsx`, `ServerLinkSheet.tsx`):
+`connectionsModel.ts`, `connectionsFilter.ts`, `connectionsIdentity.ts`,
+`ConnectionsMap.tsx`, `ConnectionsSections.tsx`, `ConnectionsInspector.tsx`,
+`ServerLinkSheet.tsx`):
 
 - **No session opens**: nothing in the Connections area opens a database or SSH
   session to draw or list anything. `Connections.tsx` builds `ConnectionsData`
@@ -11833,14 +12024,29 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     `ssh_connections.get()` leaves `group` out of the transport record (open
     file transfers and host reads are not interrupted).
   - **Server connection** (`ConnServer`: `{profile_id, ssh_connection_id, unit,
-    state}` with `LinkState` `"linked" | "stale" | "missing"`): a database
-    connection whose Remote management links an SSH connection on the same
-    host (`remote/access/*`, `RemoteSettings.tsx`). Not a new stored object: it
-    is that link. At most one per database connection; one SSH connection may
-    serve several database connections (several `mysqld` instances on one host).
-    In `POST /api/remote/access/list`, a link that is both stale and missing
-    reads `"stale"`; deleting an SSH connection clears its links (phase 1), so
-    `"missing"` only appears for older records.
+    state, source?, galera?}` with `LinkState` `"linked" | "stale" | "missing"`):
+    a database connection whose Remote management links an SSH connection on the
+    same host (`remote/access/*`, `RemoteSettings.tsx`), or whose Cluster place
+    Galera node SSH settings (`galera_node` record, returned alongside `links`
+    as `galera_nodes` by `POST /api/remote/access/list` via
+    `WorkspaceStore.galera_node_links()`, without changing storage or sync
+    rules) record an SSH connection with no Remote management link
+    (`source: "galera"`). Not a new stored object: it is that link. At most one
+    per database connection; one SSH connection may serve several database
+    connections (several `mysqld` instances on one host). In
+    `POST /api/remote/access/list`, a link that is both stale and missing reads
+    `"stale"`; deleting an SSH connection clears its links (phase 1), so
+    `"missing"` only appears for older records. Both Map cards and List rows
+    surface Galera-only server connections (`Galera node SSH`, with `"Needs
+    review"` when stale) and linked Remote management rows whose Galera node
+    settings differ (`Node access differs`). When a node's Galera node SSH
+    settings and Remote management link differ (Galera-only link, stale or
+    missing Galera node binding, different SSH IDs, or stale/missing Remote
+    management link), `ServerInspector` checks the Remote management state
+    before claiming Remote management applies, notes when a stale node is
+    outside a topology, and offers the matching fix (`Link SSH connection
+    again…` or `Open topology <name>` (opens at once, so no ellipsis), keeping `Link SSH connection…` whenever no
+    link-fix button renders).
   - **Topology** (`ConnTopology`: `{name, type, read_only, profile_ids,
     ssh_ids}`): a named set of members (formerly "group connection"), with
     `type` the strictest member type and `read_only` true only when every
@@ -11993,6 +12199,41 @@ Contract for the Home > Connections pane (`Connections.tsx`,
     (`onEditTopology`), `Delete topology…` (`onDeleteTopology`).
   - Double click (or Enter on a list row) uses a database or server connection,
     opens a topology, or edits an SSH connection.
+- **Cluster identity, roles, Router host labels and topology suggestions
+  (`connectionsIdentity.ts`)**: derived strictly from saved `topology_identity`
+  metadata on profiles (never guessed from connection names or ports, and never
+  opening a session).
+  - **Cluster kind and name**: topology cards and `TopologyInspector` show the
+    cluster kind and recorded name when every database member's saved identity
+    agrees (`Galera`, `Percona XtraDB Cluster`, `InnoDB Cluster`, `Group
+    Replication`, `InnoDB ClusterSet`, or `Replication` when all members form
+    one connected replication component through saved `server_uuid`/`source_uuids`
+    links or shared recorded `source_uuids`). When members disagree or
+    nothing has been recorded, they display `"Kind not read yet"`.
+  - **Member roles and read time**: database member cards and the inspector show
+    the member's last known role (`primary`, `secondary`, `source`, `replica`,
+    `source and replica`, or `node` for Galera/PXC) together with
+    `"Last read <time>"` when `recorded_at` is present.
+  - **InnoDB Cluster Router host labels**: in an `InnoDB Cluster` or
+    `InnoDB ClusterSet` topology, an SSH member whose host matches any member's
+    saved `router_hosts` (case-insensitive, port/brackets stripped) is labelled
+    `"Router host"`; other SSH members of that topology are labelled
+    `"SSH host"` (on Map cards, in the List SSH table, and in the Topology and
+    SSH inspectors).
+  - **Create topology from this cluster**: when two or more saved database
+    connections share `wsrep_cluster_uuid`, `gr_group_name`, `cluster_id` or
+    `clusterset_id` but are not all in one topology together, the Map shows a
+    suggestion hint (`.cmap-suggestions`, marked `data-cobs` so link lines route
+    around it) and the inspector shows a **Same cluster** section, each with a
+    **Create topology from this cluster** button that opens `GroupEditorSheet`
+    pre-filled with those members and the cluster's suggested name
+    (`initialName`). Each identity is the server's own report, so the hint
+    says the connections "reported the same" cluster, the suggestion is named
+    only when every member reports the same cluster name (otherwise the kind
+    label), the name is cleaned with the store's rule (no Cc, Cf or Cs
+    characters, trimmed, 80) before the taken-name check, and the editor shows
+    the evidence (kind, identifier and each member's own claim). Tests: `connections-filter.mjs`, `connections-hub.mjs`,
+    `test/test_connection_groups.py`, `test/test_connections_area.py`.
 - **Lazy loading and entry-chunk boundary**: `ConnectionsHub`, `ConnectionsMap`,
   `ServerConnectionsSection`, `SshConnectionsSection` and `ConnectionsInspector`
   keep the four-area UI out of the entry chunk; the views and inspector are
@@ -13567,7 +13808,45 @@ and noninteractive `sudo` permission checks (`myflames/remote_service.py`,
   profile's `ENDPOINT_FIELDS` invalidates the link (`valid: false`, kept for
   display until saved again). Deleting a profile removes its `remote_access`
   row in the same commit; deleting an SSH connection clears
-  `ssh_connection_id` and bumps `revision` in the same commit. Record-kind
+  `ssh_connection_id` and bumps `revision` in the same commit.
+  Editing an SSH connection's `host` or `port`
+  (`_ssh_target_changed` answers `machine`) marks every Remote management
+  and Galera node link that uses it stale in the same commit (stale
+  endpoint binding, `bound.stale_reason: ssh_target_changed`, Galera
+  `sudo: false`, `revision` bumped): the link may now reach another
+  machine, so nothing reads that host until the link is saved again, and
+  saving Galera node access again clears its install facts. Editing only
+  `user` (`user`) keeps the links valid, resets the Galera `sudo` opt-in
+  and bumps every `revision`, so reviews and recovery reports collected for
+  the old login refuse with "collect again". The link lists return
+  `stale_reason`, and the Connections inspector says "The SSH connection's
+  host or port changed. Link it again." `remote_service.access` returns
+  the same `stale_reason` (null for an endpoint change); the connection
+  form's Remote management section starts with no SSH connection chosen
+  whenever `valid` is false, keeps Save link disabled until one is chosen,
+  shows the "Check tests the saved link" hint only when an SSH connection is
+  chosen and shows the sentence of the recorded reason; `ServerLinkSheet`
+  likewise names the SSH change when `stale_reason` is set, and Cluster's
+  node limit names the SSH change. Both the SSH edit cascade and the SSH
+  delete cascade (`_delete_ssh_connection`) use `_cascade_revision` (and
+  `_remove_galera_node` and `_remove_remote_access` use the same fallback),
+  so a damaged revision clock never skips a link or blocks removal. A stored
+  `remote_access` row must carry all five fields (`profile_id` included),
+  matching `_galera_stored`. `galera_node_save` enforces the stale-mark rule
+  inside its transaction, refusing to replace a record whose stored `bound`
+  carries `stale_reason` unless `clear_stale=True` (passed only from
+  Cluster's Node access save path, `_save_node`). While a node record carries
+  `stale_reason`, Cluster keeps SQL and entered install facts in the
+  session (merging entered facts against the session node's `install` and
+  `provenance` and checking identity against the session's SQL read) and
+  saves nothing over it, so only the Node access form clears the mark (one
+  Remote management save does not relink the node). Per-view identity times
+  (`cluster_recorded_at`, `replication_recorded_at`, `server_recorded_at`)
+  survive `cleanIdentity`, and a card's role shows the time of the view its
+  role came from (for `source`, the newest `replication_recorded_at` among
+  members naming it; for `source and replica`, the older of the two times;
+  no time when none is recorded). Tests: `test/test_ssh_connections.py`,
+  `test/test_remote_access_store.py`, `test/test_cluster_recovery_api.py`. Record-kind
   guards refuse collisions on both Remote management and Galera-side writes.
 - **Migration and Galera sync**: on store open, `_migrate_remote_access`
   idempotently creates a `remote_access` record (`unit: null`) for each

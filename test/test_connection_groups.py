@@ -879,6 +879,105 @@ class TestReviewRegressions(GroupCase):
         self.assertFalse(any(row['evidence'] in ('same_group_replication_group',
                          'same_innodb_cluster', 'same_clusterset') for row in suggestions))
 
+    def test_innodb_cluster_read_records_router_hosts_for_the_connections_area(self):
+        current = self.save('current')
+        clustered = CF.report('ic-8.4-healthy')
+        stored = self.finish(current, clustered)
+        self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
+        # A later read without routers clears the list; other views leave it alone.
+        replication = {'schema_version': 'replication-1.0', 'channels': []}
+        stored = self.finish(current, replication, {'server_uuid': stored['server_uuid']})
+        self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
+        stored = self.finish(current, dict(clustered, routers=[]))
+        self.assertEqual(stored['router_hosts'], [])
+        # Only InnoDB Cluster reports populate routers; non-IC cluster reads explicitly clear them.
+        self.assertIsNone(cg.identity_from_report(dict(clustered, kind='group_replication'))['router_hosts'])
+        # A dissolved standalone or non-IC cluster read on the same server_uuid clears recorded routers.
+        stored = self.finish(current, clustered)
+        self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
+        standalone = CF.report('mysql-8.4-standalone')
+        standalone['server']['server_uuid'] = stored['server_uuid']
+        stored = self.finish(current, standalone)
+        self.assertNotIn('router_hosts', stored)
+        stored = self.finish(current, clustered)
+        self.assertEqual(stored['router_hosts'], ['mf-ic-router'])
+        stored = self.finish(current, dict(clustered, kind='group_replication'))
+        self.assertNotIn('router_hosts', stored)
+        # Oversized or malformed lists are refused, never truncated.
+        self.store.record_topology_identity('current', {'router_hosts': ['h' * 256]})
+        self.assertNotIn('router_hosts', self.store._profile('current')['topology_identity'])
+        self.store.record_topology_identity('current', {'router_hosts': ['r%d' % i for i in range(33)]})
+        self.assertNotIn('router_hosts', self.store._profile('current')['topology_identity'])
+
+    def test_gr_and_innodb_cluster_reads_record_local_member_role(self):
+        current = self.save('current')
+        clustered = CF.report('ic-8.4-healthy')
+        stored = self.finish(current, clustered)
+        self.assertEqual(stored['member_role'], 'secondary')
+        # A later read where the local member is PRIMARY updates the role.
+        promoted = copy.deepcopy(clustered)
+        for member in promoted['members']:
+            if member.get('local'):
+                member['role'] = 'PRIMARY'
+        stored = self.finish(current, promoted)
+        self.assertEqual(stored['member_role'], 'primary')
+        # Non-cluster reads (Replication) leave the recorded role alone.
+        replication = {'schema_version': 'replication-1.0', 'channels': []}
+        stored = self.finish(current, replication, {'server_uuid': stored['server_uuid']})
+        self.assertEqual(stored['member_role'], 'primary')
+        # A standalone Cluster read clears member_role.
+        standalone = CF.report('mysql-8.4-standalone')
+        standalone['server']['server_uuid'] = stored['server_uuid']
+        stored = self.finish(current, standalone)
+        self.assertNotIn('member_role', stored)
+        # A read replica does not record a GR primary/secondary role.
+        rr = copy.deepcopy(promoted)
+        rr['metadata'] = dict(rr.get('metadata') or {}, local_copy='read_replica')
+        self.assertIsNone(cg.identity_from_report(rr).get('member_role'))
+        # Arbitrary or unknown role values are refused.
+        self.store.record_topology_identity('current', {'member_role': 'leader'})
+        self.assertNotIn('member_role', self.store._profile('current')['topology_identity'])
+
+    def test_replication_read_after_cluster_read_keeps_role_recorded_at_unchanged(self):
+        from myflames import workspace_store
+        current = self.save('current')
+        clustered = CF.report('ic-8.4-healthy')
+        t1 = '2026-12-08T10:00:00+00:00'
+        t2 = '2026-12-08T10:05:00+00:00'
+        t3 = '2026-12-08T10:10:00+00:00'
+        t4 = '2026-12-08T10:15:00+00:00'
+        with mock.patch.object(workspace_store, '_now', return_value=t1):
+            first = self.finish(current, clustered)
+        self.assertEqual(first['member_role'], 'secondary')
+        self.assertEqual(first['recorded_at'], t1)
+        self.assertEqual(first['cluster_recorded_at'], t1)
+        replication = {'schema_version': 'replication-1.0', 'channels': [{'source': {'uuid': 'src-1'}}]}
+        with mock.patch.object(workspace_store, '_now', return_value=t2):
+            after_repl = self.finish(current, replication, {'server_uuid': first['server_uuid']})
+        self.assertEqual(after_repl['member_role'], 'secondary')
+        self.assertEqual(after_repl['router_hosts'], ['mf-ic-router'])
+        self.assertEqual(after_repl['recorded_at'], t1)
+        self.assertEqual(after_repl['cluster_recorded_at'], t1)
+        self.assertEqual(after_repl['replication_recorded_at'], t2)
+        # A probe or action identity update without cluster fields also preserves the cluster role time.
+        with mock.patch.object(workspace_store, '_now', return_value=t3):
+            self.store.record_topology_identity(current['id'], {'server_uuid': first['server_uuid']})
+        after_probe = self.store._profile('current')['topology_identity']
+        self.assertEqual(after_probe['recorded_at'], t1)
+        self.assertEqual(after_probe['cluster_recorded_at'], t1)
+        self.assertEqual(after_probe['server_recorded_at'], t3)
+        # A subsequent Cluster read advances the cluster role time while keeping the replication time.
+        promoted = copy.deepcopy(clustered)
+        for member in promoted['members']:
+            if member.get('local'):
+                member['role'] = 'PRIMARY'
+        with mock.patch.object(workspace_store, '_now', return_value=t4):
+            after_failover = self.finish(current, promoted)
+        self.assertEqual(after_failover['member_role'], 'primary')
+        self.assertEqual(after_failover['recorded_at'], t4)
+        self.assertEqual(after_failover['cluster_recorded_at'], t4)
+        self.assertEqual(after_failover['replication_recorded_at'], t2)
+
     def test_each_identity_view_preserves_uninspected_fields(self):
         current = self.save('current')
         clustered = CF.report('ic-8.4-healthy')
@@ -904,7 +1003,7 @@ class TestReviewRegressions(GroupCase):
         self.assertTrue(initial['gr_group_name'])
         replication = {'schema_version': 'replication-1.0', 'channels': [{'source': {'uuid': 'new-source'}}]}
         stored = self.finish(current, replication, {'server_uuid': 'new-server-uuid'})
-        self.assertEqual({key: value for key, value in stored.items() if key != 'recorded_at'},
+        self.assertEqual({key: value for key, value in stored.items() if not key.endswith('recorded_at')},
                          {'server_uuid': 'new-server-uuid', 'source_uuids': ['new-source']})
         self.assertEqual(cg.describe(clustered, [self.store.get('profile', 'current')])['suggestions'], [])
 
@@ -1297,12 +1396,19 @@ class TestReviewRegressions(GroupCase):
         with self.assertRaisesRegex(ValueError, 'already exists'):
             ui.api_response('/api/profiles/groups/save',
                             {'name': 'other-group', 'profile_ids': ['prof-b']}, workspace)
-        # Saving the same group name (with or without previous_name) succeeds.
+        # Saving the same group name with previous_name edits it; without previous_name
+        # an unchanged member list is accepted and a member change is refused.
         res = ui.api_response('/api/profiles/groups/save',
                               {'name': 'beta', 'previous_name': 'beta', 'profile_ids': ['prof-a', 'prof-b']}, workspace)
         self.assertEqual({p['id'] for p in res['profiles'] if p['group'] == 'beta'}, {'prof-a', 'prof-b'})
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            ui.api_response('/api/profiles/groups/save',
+                            {'name': 'beta', 'profile_ids': ['prof-a', 'prof-c']}, workspace)
         res = ui.api_response('/api/profiles/groups/save',
-                              {'name': 'beta', 'profile_ids': ['prof-a', 'prof-c']}, workspace)
+                              {'name': 'beta', 'profile_ids': ['prof-a', 'prof-b']}, workspace)
+        self.assertEqual({p['id'] for p in res['profiles'] if p['group'] == 'beta'}, {'prof-a', 'prof-b'})
+        res = ui.api_response('/api/profiles/groups/save',
+                              {'name': 'beta', 'previous_name': 'beta', 'profile_ids': ['prof-a', 'prof-c']}, workspace)
         self.assertEqual({p['id'] for p in res['profiles'] if p['group'] == 'beta'}, {'prof-a', 'prof-c'})
 
         # 16-member cap: 16 succeeds, 17 or 20 is refused atomically.

@@ -210,7 +210,7 @@ def recorded(name, edit=None):
         for statement in statements[2:-1]:
             if statement in markers:
                 result.append(batch([[statement[len("SELECT '"):-1]]]))
-            elif statement == cluster._CS_ROUTERS_SQL:
+            elif statement in (cluster._CS_ROUTERS_SQL, cluster._CS_CLUSTER_OPTIONS_SQL):
                 # No captured server belonged to a ClusterSet.
                 result.append('')
             elif statement in projections:
@@ -439,9 +439,10 @@ DERIVED = {
     "pxc-8.4-member-primary": ("pxc-8.4-healthy", _pxc_member("PRIMARY")),
     "pxc-8.4-maintenance": ("pxc-8.4-healthy", _pxc_maint),
     # Galera Cluster for MySQL (Codership): a MySQL server with a wsrep
-    # provider that is not Percona XtraDB Cluster.
+    # provider that is not Percona XtraDB Cluster; Codership 8.0/8.4 exposes
+    # global wsrep_on (sys_vars.cc Sys_wsrep_on SESSION_VAR, verified live 8.0.42).
     "galera-mysql-8.4-healthy": ("pxc-8.4-healthy", lambda data: editor((VARIABLES, pairs(
-        version_comment="MySQL Community Server - GPL, wsrep_26.22")))),
+        version_comment="MySQL Community Server - GPL, wsrep_26.22", wsrep_on="ON")))),
     # The address list as other deployments write it: node IPs (MariaDB's
     # basic example), FQDNs against a short host name, a seed list naming one
     # peer, a single DNS service name (Kubernetes headless service).
@@ -780,11 +781,45 @@ class ScenarioConn(object):
             # A standalone server has information_schema even if a synthetic
             # scenario omits its empty metadata-schema result.
             return ''
-        if body.startswith("SELECT r.router_id, r.clusterset_id"):
+        if body.startswith("SELECT r.router_id, r.clusterset_id, r.cluster_id, r.router_name"):
             routers = sc.get("clusterset_routers", [])
             if isinstance(routers, Exception):
                 raise routers
             return batch(routers)
+        if body.startswith("SELECT r.router_id, r.clusterset_id, r.cluster_id, r.attributes->"):
+            routers = sc.get("guideline_routers")
+            if isinstance(routers, Exception):
+                raise routers
+            if routers is None:
+                base = sc.get("clusterset_routers", [])
+                if isinstance(base, Exception):
+                    raise base
+                routers = [[r[0], r[1], r[2], None, None, None, None, None, None] for r in base]
+            return batch(routers)
+        if body.startswith("SELECT instance_id, cluster_id, mysql_server_uuid, CONCAT('=', label)"):
+            insts = sc.get("guideline_instances")
+            if isinstance(insts, Exception):
+                raise insts
+            if insts is None:
+                base = sc.get("tables", {}).get("mysql_innodb_cluster_metadata.v2_instances", [])
+                if isinstance(base, Exception):
+                    raise base
+                insts = [[r[0], r[1], r[3], ("=" + str(r[2])) if r[2] is not None else None,
+                          r[5], None, json.dumps(r[6]) if len(r) > 6 and r[6] is not None else None]
+                         for r in base]
+            return batch(insts)
+        if body == "SELECT cluster_id, router_options FROM mysql_innodb_cluster_metadata.v2_clusters":
+            tables = dict(sc.get("tables", {}))
+            tables.update(sc.get("extra", {}))
+            if "mysql_innodb_cluster_metadata.v2_clusters" in tables:
+                ans = tables["mysql_innodb_cluster_metadata.v2_clusters"]
+                if isinstance(ans, Exception):
+                    raise ans
+                return batch(ans)
+            groups = tables.get("mysql_innodb_cluster_metadata.v2_gr_clusters", [])
+            if isinstance(groups, Exception):
+                raise groups
+            return batch([[r[0], None] for r in groups])
         if body.startswith("SELECT 'myflames_grants_begin'"):
             from _grants_fixtures import grants_batch
             return grants_batch(ADMIN_GRANTS, version=self.version)
@@ -853,7 +888,9 @@ def install_clusterset_batch_replay():
     def answer(conn, body):
         markers = ('__myflames_clusterset_version__', '__myflames_clusterset_membership__',
                    '__myflames_clusterset_instances__', '__myflames_clusterset_groups__',
-                   '__myflames_clusterset_routers__')
+                   '__myflames_clusterset_routers__', '__myflames_clusterset_cluster_options__',
+                   '__myflames_clusterset_guideline_instances__', '__myflames_clusterset_guideline_routers__',
+                   '__myflames_clusterset_guidelines__')
         for marker in markers:
             if body.strip() == "SELECT '%s'" % marker:
                 return batch([[marker]])
@@ -892,7 +929,11 @@ def install_clusterset_batch_replay():
                 try:
                     output.append(answer(conn, statement))
                 except ConnectorError as exc:
-                    if statement == m._CS_ROUTERS_SQL and 'ERROR 1142' in str(exc) and 'at line' not in str(exc):
+                    if (statement in (m._CS_ROUTERS_SQL, m._CS_CLUSTER_OPTIONS_SQL,
+                                      m._CS_GUIDELINE_INSTANCES_SQL, m._CS_GUIDELINE_ROUTERS_SQL,
+                                      m._CS_ROUTING_GUIDELINES_SQL)
+                            and ('ERROR 1142' in str(exc) or 'ERROR 1146' in str(exc))
+                            and 'at line' not in str(exc)):
                         raise ConnectorError('%s at line %d' % (exc, index + 1))
                     raise
             return ''.join(output)

@@ -14,6 +14,7 @@ import {
   type ConnViewProps,
   type LinkState,
 } from "./connectionsModel";
+import { galeraDiffers, membersOf, sshMemberLabel, topologyCluster } from "./connectionsIdentity";
 import type { SshAuth } from "./filesApi";
 
 type WidthBand = "wide" | "medium" | "narrow" | "compact" | "tiny";
@@ -65,6 +66,24 @@ const LINK_STATE_META: Record<LinkState, { label: string; tone: Tone; title?: st
   },
 };
 
+function serverStateMeta(server: ConnServer): { label: string; tone: Tone; title?: string } {
+  if (server.state === "stale" && server.source === "galera") {
+    return {
+      label: "Needs review",
+      tone: "watch",
+      title: "The Galera node SSH settings belong to an earlier address or topology.",
+    };
+  }
+  if (server.state === "linked" && galeraDiffers(server)) {
+    return {
+      label: "Node access differs",
+      tone: "watch",
+      title: "Galera node SSH settings differ from Remote management.",
+    };
+  }
+  return LINK_STATE_META[server.state];
+}
+
 const SSH_AUTH_LABEL: Record<SshAuth, string> = {
   agent: "SSH agent",
   key: "Key file",
@@ -109,6 +128,7 @@ type ServerRow = {
   unit: string;
   topology: string;
   stateMeta: { label: string; tone: Tone; title?: string };
+  fromGalera: boolean;
   isActive: boolean;
 };
 
@@ -181,7 +201,8 @@ export function ServerConnectionsSection({
         sshMissing,
         unit: server.unit || "",
         topology: db?.topology || "",
-        stateMeta: LINK_STATE_META[server.state],
+        stateMeta: serverStateMeta(server),
+        fromGalera: server.source === "galera",
         isActive: activeProfileId !== null && server.profile_id === activeProfileId,
       };
     });
@@ -243,6 +264,11 @@ export function ServerConnectionsSection({
                   <bdi>{row.sshName}</bdi>
                 </span>
               </span>
+              {row.fromGalera && (
+                <Pill tone="neutral" title="From Cluster place Galera node SSH settings">
+                  Galera node SSH
+                </Pill>
+              )}
               {row.isActive && <Pill tone="info">In use</Pill>}
             </span>
           );
@@ -413,7 +439,7 @@ export function ServerConnectionsSection({
             onActivate={(row) => onOpen(row.ref)}
             rowClass={(row) => `connection-row${row.isActive ? " is-active" : ""}`}
             rowAttrs={(row) => ({
-              "aria-label": `${row.dbName} with ${row.sshName}, ${row.stateMeta.label}${row.unit ? `, service ${row.unit}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.isActive ? ", in use" : ""}`,
+              "aria-label": `${row.dbName} with ${row.sshName}, ${row.stateMeta.label}${row.fromGalera ? ", from Galera node SSH settings" : ""}${row.unit ? `, service ${row.unit}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.isActive ? ", in use" : ""}`,
             })}
             compact={compact}
             detailColumns={detailColumns}
@@ -430,6 +456,7 @@ type SshRow = {
   name: string;
   target: string;
   authLabel: string;
+  hostLabel: string | null;
   topology: string;
   usedByNames: string[];
   usedByText: string;
@@ -466,6 +493,8 @@ export function SshConnectionsSection({
 
   const rows = useMemo<SshRow[]>(() => {
     const dbById = lookup?.databases ?? new Map<string, ConnDatabase>(databases.map((db) => [db.id, db]));
+    const topoByName = lookup?.topologies ?? new Map(topologies.map((t) => [t.name, t]));
+    const allDatabases = [...dbById.values()];
 
     const usedByMap = new Map<string, string[]>();
     for (const server of servers) {
@@ -481,18 +510,23 @@ export function SshConnectionsSection({
 
     return ssh.map((conn) => {
       const usedByNames = usedByMap.get(conn.id) || [];
+      const topo = conn.topology ? topoByName.get(conn.topology) : undefined;
+      const topoMembers = topo ? membersOf(topo, allDatabases) : [];
+      const cluster = topo ? topologyCluster(topoMembers) : null;
+      const hostLabel = sshMemberLabel(conn, cluster?.kind ?? null, topoMembers);
       return {
         ssh: conn,
         ref: { kind: "ssh", id: conn.id },
         name: conn.name || conn.target || conn.id,
         target: conn.target || "",
         authLabel: SSH_AUTH_LABEL[conn.auth],
+        hostLabel,
         topology: conn.topology || "",
         usedByNames,
         usedByText: usedByNames.join(", "),
       };
     });
-  }, [databases, ssh, servers, lookup]);
+  }, [databases, ssh, servers, topologies, lookup]);
 
   const sortedRows = useMemo(() => {
     const sign = sort.dir === "asc" ? 1 : -1;
@@ -533,6 +567,7 @@ export function SshConnectionsSection({
             <strong className="cell-truncate" title={row.name}>
               <bdi>{row.name}</bdi>
             </strong>
+            {row.hostLabel && <Pill tone={row.hostLabel === "Router host" ? "info" : "neutral"}>{row.hostLabel}</Pill>}
           </span>
         ),
       },
@@ -691,7 +726,7 @@ export function SshConnectionsSection({
             onActivate={(row) => onOpen(row.ref)}
             rowClass={() => "connection-row"}
             rowAttrs={(row) => ({
-              "aria-label": `${row.name}, ${row.authLabel}${row.target ? `, ${row.target}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.usedByText ? `, used by ${row.usedByText}` : ""}`,
+              "aria-label": `${row.name}${row.hostLabel ? `, ${row.hostLabel}` : ""}, ${row.authLabel}${row.target ? `, ${row.target}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.usedByText ? `, used by ${row.usedByText}` : ""}`,
             })}
             compact={compact}
             detailColumns={detailColumns}

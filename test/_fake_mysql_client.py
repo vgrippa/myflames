@@ -349,7 +349,7 @@ class Client(object):
                 time.sleep(0.01)
             self.result(statement, ["SLEEP(%s)" % m.group(1)], [[value]])
             return
-        m = re.match(r"SELECT n FROM big_table(?: LIMIT (\d+))?$", text, re.I)
+        m = re.match(r"SELECT n FROM big_table(?: AS `[^`]+`)?(?: LIMIT (\d+))?$", text, re.I)
         if m:
             self.big(statement, line, int(m.group(1) or 200000))
             return

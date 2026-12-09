@@ -221,12 +221,19 @@ test('a Microsoft Store copy is updated by the Store, never in place', () => {
 
 test('the bridge answers only the workspace page in its top frame', () => {
   const origin = 'http://127.0.0.1:54321';
-  const mainFrame = { url: origin + '/' };
+  const mainFrame = { url: origin + '/', origin };
   const contents = { mainFrame };
   assert.equal(updater.isWorkspaceSender({ sender: contents, senderFrame: mainFrame }, contents, origin), true);
-  assert.equal(updater.isWorkspaceSender({ sender: contents, senderFrame: { url: origin + '/' } }, contents, origin), false, 'a subframe');
+  assert.equal(updater.isWorkspaceSender({ sender: contents, senderFrame: { url: origin + '/', origin } }, contents, origin), false, 'a subframe');
   assert.equal(updater.isWorkspaceSender({ sender: {}, senderFrame: mainFrame }, contents, origin), false, 'another page');
-  assert.equal(updater.isWorkspaceSender({ sender: contents, senderFrame: { ...mainFrame, url: 'https://evil.test/' } }, { mainFrame: { url: 'https://evil.test/' } }, origin), false);
+  const evilMain = { url: 'https://evil.test/', origin: 'https://evil.test' };
+  assert.equal(updater.isWorkspaceSender({ sender: contents, senderFrame: evilMain }, { mainFrame: evilMain }, origin), false);
+  const previewMain = { url: origin + '/preview/x', origin: 'null' };
+  const previewContents = { mainFrame: previewMain };
+  assert.equal(updater.isWorkspaceSender({ sender: previewContents, senderFrame: previewMain }, previewContents, origin), false, 'a sandboxed top-level preview');
+  const missingOriginMain = { url: origin + '/' };
+  const missingOriginContents = { mainFrame: missingOriginMain };
+  assert.equal(updater.isWorkspaceSender({ sender: missingOriginContents, senderFrame: missingOriginMain }, missingOriginContents, origin), false, 'missing frame origin');
   assert.equal(updater.isWorkspaceSender({ sender: contents, senderFrame: null }, contents, origin), false);
   assert.equal(updater.isWorkspaceSender(null, contents, origin), false);
 });
