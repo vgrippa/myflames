@@ -635,7 +635,8 @@ try {
   // while a disabled message is open closes the message, and Escape closes
   // About Cluster; opening a disabled message while About Cluster is open
   // closes About Cluster.
-  await page.focus(thirdWhyButton);
+  // Focus can move to an opening dialog on a slow runner: focus until it sticks.
+  await page.waitForFunction((sel) => { const b = document.querySelector(sel); b?.focus(); return !!b && document.activeElement === b; }, {}, thirdWhyButton);
   await page.keyboard.press("Enter");
   await page.waitForSelector(openWhy, { visible: true });
   await page.click(`${view} button[aria-label="About Cluster"]`);
@@ -647,7 +648,8 @@ try {
     "Escape closes About Cluster and returns focus to its button");
   await page.click(`${view} button[aria-label="About Cluster"]`);
   await page.waitForSelector('[role=dialog][aria-label="About Cluster"]', { visible: true });
-  await page.focus(thirdWhyButton);
+  // Focus can move to an opening dialog on a slow runner: focus until it sticks.
+  await page.waitForFunction((sel) => { const b = document.querySelector(sel); b?.focus(); return !!b && document.activeElement === b; }, {}, thirdWhyButton);
   await page.keyboard.press("Enter");
   await page.waitForSelector(openWhy, { visible: true });
   await page.waitForFunction(() => !document.querySelector('[role=dialog][aria-label="About Cluster"]'));

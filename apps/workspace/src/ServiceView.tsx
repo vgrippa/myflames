@@ -7,7 +7,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { revokeReview, type Connection } from "./api";
 import { useConnectionReads, type Bound } from "./binding";
-import { ActionGroup } from "./CatalogActions";
 import { Commands } from "./Commands";
 import { useWritePolicy } from "./Connections";
 import {
@@ -41,6 +40,11 @@ import {
 } from "./remoteApi";
 import { useOpenRead } from "./viewOnScreen";
 import "./service.css";
+
+// Loaded lazily: CatalogActions imports WhyDisabled, and the Server place
+// keeps WhyDisabled out of its static imports so a failed chunk never
+// blocks Workload or Setup (why-disabled-chunk.mjs).
+const ActionGroup = lazyComponent(() => import("./CatalogActions").then((m) => m.ActionGroup));
 
 const RemoteActionSheet = lazyComponent(() =>
   import("./RemoteActionSheet").then((m) => m.RemoteActionSheet),

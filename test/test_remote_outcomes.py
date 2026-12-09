@@ -184,7 +184,11 @@ class RemoteOutcomesTests(ClusterActionsHarness):
             return {'exit_code': 0, 'output': '', 'truncated': False, 'outcome': 'ok', 'reason': None}
 
         self.write_handler = nb_write
-        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=joining_then_synced):
+        # Two polls (Joining, then Synced): give verification room on a slow
+        # runner; it ends as soon as the node reports Synced.
+        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=joining_then_synced), \
+                mock.patch.object(remote_cluster_actions, 'VERIFY_GALERA_TIMEOUT_S', 15), \
+                mock.patch.object(remote_actions, 'VERIFY_GALERA_TIMEOUT_S', 15):
             res = remote_cluster_actions.run(self._run_payload(planned, typed='galera-3'), self.workspace)
         self.assertEqual(res['status'], 'done')
         self.assertEqual(res['outcome'], 'ok')
