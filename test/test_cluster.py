@@ -2648,9 +2648,9 @@ class TestActionCatalog(unittest.TestCase):
                         self.assertEqual((action['member_key'], action['member_name'], action['member_uuid']),
                                          (target['key'], target['name'], target['uuid']))
                         if kind == 'galera' and report['engine'] == 'mysql':
-                            self.assertFalse(action['enabled'])
-                            self.assertEqual(action['why_not'],
-                                             'Not checked against Galera Cluster for MySQL 8 sources yet.')
+                            self.assertNotIn(action['id'], ('maint_on', 'maint_off'))
+                            if target['local'] and action['id'] == 'desync_node':
+                                self.assertTrue(action['enabled'], action)
                     all_actions.extend(target['actions'])
                 for action in report['actions']:
                     base = action['id'].split(':', 1)[0]
@@ -3388,6 +3388,7 @@ class TestPerconaXtraDBCluster(unittest.TestCase):
                          ('Donor/Desynced', 'DONOR'))
         self.assertEqual((report['status'], ids(report)), ('watch', ['member_state']))
         self.assertTrue(all(x['uuid'] for x in report['members']))
+        self.assertTrue(all(x['key'] == 'node:' + x['uuid'] for x in report['members']))
 
     def test_pxc_without_provider_is_not_a_cluster(self):
         report = F.report('pxc-8.4-standalone')

@@ -1385,7 +1385,7 @@ class ClusterRecoveryAPITests(GroupCase):
                                           engine='mysql', product='galera'))
         rows = self.command_rows(report, self.names[2])
         self.assertFalse(any(row['runnable'] for row in rows))
-        self.assertIn('Not checked against Galera Cluster for MySQL 8 sources yet.', json.dumps(rows))
+        self.assertIn('Recovery commands are not supported for Galera Cluster for MySQL', json.dumps(rows))
 
     def test_install_evidence_rejects_unknown_or_conflicting_engine_product(self):
         with self.transport():
