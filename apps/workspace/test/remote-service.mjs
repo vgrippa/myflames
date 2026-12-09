@@ -17,9 +17,14 @@
 // Topology GroupServerPicker member routing, keyboard reachability, and light/
 // dark layout at 1440 px and 720 px with zero horizontal overflow.
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { layoutMatrix, openConnectionPicker } from "./chrome-helpers.mjs";
 import { connectionAction } from "./connection-helpers.mjs";
 import { load, open, pause } from "./perf-harness.mjs";
+
+const RMUI_SHOTS_DIR = fileURLToPath(new URL("../../../local/rel371/shots-rmui", import.meta.url));
 
 const FIXTURES = {
   readyProved: await load("remote-service-ready-proved.json"),
@@ -85,13 +90,18 @@ const sshConnectionsList = [
   },
 ];
 
-// Exact key allowlists matching contract revision 2.
+// Exact key allowlists matching contract revisions 2-3 and remote-action-1.0.
 const CONTRACT_KEYS = {
   "/api/remote/access/get": ["profile_id"],
   "/api/remote/access/save": ["expect_revision", "profile_id", "ssh_connection_id", "unit"],
   "/api/remote/access/delete": ["expect_revision", "profile_id"],
   "/api/remote/service": ["connection"],
   "/api/remote/check": ["profile_id"],
+  "/api/remote/action/plan": ["action", "connection", "options", "profile_id"],
+  "/api/remote/action/run": ["action", "connection", "options", "profile_id", "progress_id", "review_token", "typed"],
+  "/api/remote/action/cancel": ["connection", "profile_id", "progress_id"],
+  "/api/remote/action/acknowledge": ["connection", "profile_id"],
+  "/api/review/revoke": ["review_token"],
 };
 
 function assertExactKeys(pathname, body) {
@@ -113,6 +123,11 @@ const calls = {
   accessDelete: [],
   check: [],
   service: [],
+  actionPlan: [],
+  actionRun: [],
+  actionCancel: [],
+  actionAck: [],
+  reviewRevoke: [],
 };
 
 let nextCheckReply = FIXTURES.readyProved;
@@ -120,6 +135,158 @@ let checkDelay = 150;
 let saveDelay = 80;
 let forceSaveConflict = false;
 let forceDeleteConflict = false;
+let nextActionPlanReply = null;
+let nextActionRunHandler = null;
+let nextProgressReply = {
+  schema_version: "1.0",
+  phase: "sending",
+  states: ["sent"],
+  status: null,
+  elapsed_s: 1,
+  waiting_s: 1,
+  timeout_s: 180,
+};
+
+function makeService11Report(base, {
+  restartEnabled = true,
+  stopEnabled = false,
+  startEnabled = false,
+  stopSudoers = null,
+  mainPid = base.service?.main_pid ?? 104,
+} = {}) {
+  const unit = base.unit || "mysql.service";
+  const sudoLine =
+    stopSudoers ||
+    `operator ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${unit}, /usr/bin/systemctl start ${unit}, /usr/bin/systemctl stop ${unit}, /usr/bin/systemctl start --no-block ${unit}`;
+  return {
+    ...base,
+    schema: "remote-service-1.1",
+    service: base.service ? { ...base.service, main_pid: mainPid } : null,
+    sudo: {
+      ...base.sudo,
+      verbs: {
+        restart: { status: restartEnabled ? "ok" : "denied", detail: "restart check", sudoers_line: sudoLine },
+        start: { status: "ok", detail: "start check", sudoers_line: sudoLine },
+        stop: { status: stopEnabled ? "ok" : "denied", detail: stopEnabled ? "stop check" : `operator cannot run systemctl stop ${unit} through sudo without a password on this host.`, sudoers_line: sudoLine },
+      },
+    },
+    last_proved: {
+      proved_at: "2026-12-08T19:00:00+00:00",
+      unit,
+      ssh_connection_id: SSH_DB1_ID,
+      host_key_fingerprint: "SHA256:FakeHostKeyFingerprintForTests",
+      hostname: "db1",
+      valid: true,
+    },
+    actions: [
+      {
+        id: "service_restart",
+        label: "Restart…",
+        scope: "service",
+        danger: true,
+        description: "Restart this systemd database service via passwordless sudo.",
+        enabled: restartEnabled,
+        why_not: restartEnabled ? null : "Cannot restart right now.",
+        fix: restartEnabled ? null : "Resolve blockers first.",
+        sudoers_line: restartEnabled ? null : sudoLine,
+      },
+      {
+        id: "service_stop",
+        label: "Stop…",
+        scope: "service",
+        danger: true,
+        description: "Stop this systemd database service via passwordless sudo.",
+        enabled: stopEnabled,
+        why_not: stopEnabled ? null : `operator cannot run systemctl stop ${unit} through sudo without a password on this host.`,
+        fix: stopEnabled ? null : `Grant passwordless sudo for systemctl stop ${unit} on this host.`,
+        sudoers_line: stopEnabled ? null : sudoLine,
+      },
+      {
+        id: "service_start",
+        label: "Start…",
+        scope: "service",
+        danger: true,
+        description: "Start this stopped systemd database service via passwordless sudo.",
+        enabled: startEnabled,
+        why_not: startEnabled ? null : "The database service is already running.",
+        fix: startEnabled ? null : "Use Restart or Stop instead.",
+        sudoers_line: null,
+      },
+    ],
+  };
+}
+
+function makePlanResponse({
+  action = "service_restart",
+  token = "tok-rmui-1",
+  progressId = "a".repeat(32),
+  typedGuard = "db1-prod",
+  mainPid = 104,
+} = {}) {
+  return {
+    schema: "remote-action-plan-1.0",
+    action,
+    label: action === "service_stop" ? "Stop service" : action === "service_start" ? "Start service" : "Restart service",
+    danger: true,
+    profile_id: "p-db1",
+    profile_name: "db1-prod",
+    unit: "mysql.service",
+    ssh_target: "operator@db1.example:22",
+    host_key_fingerprint: "SHA256:FakeHostKeyFingerprintForTests",
+    runs_as: "root via sudo -n",
+    commands: [
+      {
+        profile_id: "p-db1",
+        profile_name: "db1-prod",
+        unit: "mysql.service",
+        argv: ["sudo", "-n", "--", "systemctl", "restart", "mysql.service"],
+        command: "sudo -n -- systemctl restart mysql.service",
+      },
+    ],
+    proof: {
+      mode: "live",
+      status: "proved",
+      detail: "The process ID and service start time identify the SQL server on this host.",
+      main_pid: mainPid,
+      started_at: "2026-12-06T19:59:23+00:00",
+      fragment_path: "/usr/lib/systemd/system/mysql.service",
+      timeout_stop_s: 90,
+      timeout_start_s: 600,
+      checks: FIXTURES.readyProved.proof.checks,
+    },
+    sudo: {
+      status: "ok",
+      verb: "restart",
+      detail: "operator can run systemctl restart mysql.service through sudo without a password on this host.",
+      sudoers_line: FIXTURES.readyProved.sudo.sudoers_line,
+      matched_command: "/usr/bin/systemctl restart mysql.service",
+    },
+    cluster_impact: {
+      kind: "galera",
+      cluster_size: 3,
+      weight_before: 3,
+      weight_after: 2,
+      quorum_before: true,
+      quorum_after: true,
+      primary_failover: false,
+    },
+    warnings: ["Restarting briefly interrupts connections on db1-prod."],
+    typed_guard: typedGuard,
+    progress_id: progressId,
+    review_token: token,
+    expires_in: 300,
+    policy: {
+      action: "confirm",
+      kind: "risky",
+      category: "remote_service_action",
+      connection_type: "production",
+      read_only: false,
+      tone: "danger",
+      title: "Production",
+      text: "Type the connection name to confirm.",
+    },
+  };
+}
 
 const h = await open("/api/remote/service", "remote-service", {
   "/api/profiles/list": () => ({
@@ -224,6 +391,72 @@ const h = await open("/api/remote/service", "remote-service", {
     calls.check.push(body);
     return { status: 200, delay: checkDelay, body: nextCheckReply };
   },
+  "/api/remote/action/plan": (body) => {
+    assertExactKeys("/api/remote/action/plan", body);
+    calls.actionPlan.push(body);
+    return nextActionPlanReply ? nextActionPlanReply(body) : { status: 200, body: makePlanResponse() };
+  },
+  "/api/remote/action/run": (body, request) => {
+    assertExactKeys("/api/remote/action/run", body);
+    calls.actionRun.push(body);
+    if (nextActionRunHandler) return nextActionRunHandler(body, request);
+    return {
+      status: 200,
+      body: {
+        schema: "remote-action-result-1.0",
+        action: body.action,
+        status: "done",
+        outcome: "ok",
+        message: "Restarted mysql.service and re-proved.",
+        audit_id: "audit-1",
+        progress_id: body.progress_id,
+        steps: [
+          {
+            profile_id: body.profile_id,
+            unit: "mysql.service",
+            command: "sudo -n -- systemctl restart mysql.service",
+            exit_code: 0,
+            outcome: "ok",
+            output: "",
+            truncated: false,
+            reason: null,
+            verification: {
+              state: "verified",
+              active_state: "active",
+              sub_state: "running",
+              main_pid: 208,
+              started_at: "2026-12-08T20:10:00+00:00",
+              sql_answered: true,
+              proof_status: "proved",
+              cluster_status: "Primary",
+              local_state: 4,
+              cluster_size: 3,
+            },
+          },
+        ],
+        after_report: null,
+      },
+    };
+  },
+  "/api/remote/action/cancel": (body) => {
+    assertExactKeys("/api/remote/action/cancel", body);
+    calls.actionCancel.push(body);
+    return { status: 200, body: { cancelled: true } };
+  },
+  "/api/remote/action/acknowledge": (body) => {
+    assertExactKeys("/api/remote/action/acknowledge", body);
+    calls.actionAck.push(body);
+    return { status: 200, body: { acknowledged: true, audit_id: "audit-ack-1" } };
+  },
+  "/api/review/revoke": (body) => {
+    assertExactKeys("/api/review/revoke", body);
+    calls.reviewRevoke.push(body);
+    return { status: 200, body: { revoked: true } };
+  },
+  "/api/live/action/progress": () => ({
+    status: 200,
+    body: nextProgressReply,
+  }),
   "/api/live/readiness": () => ({
     status: 200,
     body: {
@@ -332,12 +565,6 @@ try {
   const sinceTitle = await page.$eval(`${view} .service-since`, (e) => e.getAttribute("title"));
   assert.equal(sinceTitle, FIXTURES.readyProved.service.started_at, "Since shows full raw started_at on hover");
   assert.equal(await page.$(`${view} .service-sudo`), null, "no sudo warning when sudo status is ok");
-
-  // No restart/start/stop buttons in phase 1.
-  const buttonLabels = await page.$$eval(`${view} button`, (els) => els.map((e) => (e.textContent || "").trim()));
-  for (const label of buttonLabels) {
-    assert.doesNotMatch(label, /\b(Restart|Start|Stop)\b/i, `no phase 2 action button allowed: ${label}`);
-  }
 
   // Checks list is collapsed by default and opens on demand (keyboard Enter).
   const checksOpenBefore = await page.$eval(`${view} .service-checks-disclosure`, (e) => e.open);
@@ -760,6 +987,216 @@ try {
   );
   await page.click(`${view} button[data-action="open-file-transfer"]`);
   await page.waitForSelector('.main-nav button[data-place="files"][aria-current="page"]');
+
+  // ---- 16. Phase 2 Service actions and shared RemoteActionSheet ----
+  // Switch back to standalone db1-prod on Service view.
+  await h.button("Home", ".main-nav ");
+  await page.waitForSelector("#connections-table", { visible: true });
+  await connectionAction(page, "db1-prod", "Use");
+  await h.server();
+  const report11 = makeService11Report(FIXTURES.readyProved, {
+    restartEnabled: true,
+    stopEnabled: false,
+    startEnabled: false,
+    mainPid: 104,
+  });
+  await h.view("service");
+  await refreshServiceWith(report11);
+  await page.waitForSelector(`${view} .service-actions-section .review-actions`, { visible: true });
+
+  // 16a. All three Service action buttons stay visible; ineligible actions use aria-disabled
+  // and open WhyDisabled with why_not + fix + copyable sudoers_line on click.
+  const actionButtons = await page.$$eval(`${view} .service-actions-section .review-actions button`, (els) =>
+    els.map((e) => ({
+      text: (e.textContent || "").trim(),
+      disabled: e.disabled,
+      ariaDisabled: e.getAttribute("aria-disabled"),
+    })),
+  );
+  assert.deepEqual(actionButtons, [
+    { text: "Restart…", disabled: false, ariaDisabled: "false" },
+    { text: "Stop…", disabled: false, ariaDisabled: "true" },
+    { text: "Start…", disabled: false, ariaDisabled: "true" },
+  ]);
+
+  await page.locator(`${view} .service-actions-section button ::-p-text(Stop…)`).click();
+  await page.waitForSelector(".why-disabled:popover-open", { visible: true });
+  const whyText = await text(".why-disabled:popover-open");
+  assert.match(whyText, /cannot run systemctl stop mysql\.service/);
+  assert.match(whyText, /Grant passwordless sudo/);
+  const whySudoCode = await text(".why-disabled:popover-open .ops-pre code");
+  assert.match(whySudoCode, /\/usr\/bin\/systemctl stop mysql\.service/);
+  await page.click(".why-disabled:popover-open .ops-commands button");
+  await page.waitForSelector('.why-disabled:popover-open .ops-commands [role="status"]', { visible: true });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".why-disabled:popover-open"));
+
+  // 16b. Click Restart… -> plans and opens modal RemoteActionSheet, checks typed guard,
+  // captures 1440/720 light/dark screenshots, and revokes token on Cancel before confirming.
+  nextActionPlanReply = () => ({
+    status: 200,
+    body: makePlanResponse({ token: "tok-rmui-cancel-1", progressId: "1".repeat(32) }),
+  });
+  await page.locator(`${view} .service-actions-section button ::-p-text(Restart…)`).click();
+  const sheetSel = "dialog.remote-action-sheet[open]";
+  await page.waitForSelector(sheetSel, { visible: true });
+  assert.equal(calls.actionPlan.length, 1);
+  assert.equal(calls.actionPlan[0].action, "service_restart");
+  assert.equal(calls.actionPlan[0].profile_id, "p-db1");
+
+  const sheetTextOpen = await text(sheetSel);
+  assert.match(sheetTextOpen, /Restart service/);
+  assert.match(sheetTextOpen, /Risky/);
+  assert.match(sheetTextOpen, /sudo -n -- systemctl restart mysql\.service/);
+  assert.match(sheetTextOpen, /operator@db1\.example:22/);
+  assert.match(sheetTextOpen, /SHA256:FakeHostKeyFingerprintForTests/);
+  assert.match(sheetTextOpen, /root via sudo -n/);
+  assert.match(sheetTextOpen, /\/usr\/lib\/systemd\/system\/mysql\.service/);
+  assert.match(sheetTextOpen, /Cluster impact/);
+  assert.match(sheetTextOpen, /Has quorum/);
+  assert.equal(sheetTextOpen.includes("\u2014"), false, "no em dashes in open RemoteActionSheet");
+
+  // Typed guard gates the confirm button.
+  const confirmSel = `${sheetSel} .sheet-buttons button.danger-solid`;
+  const typedSel = `${sheetSel} .action-typed input`;
+  assert.equal(await page.$eval(confirmSel, (b) => b.disabled), true, "Confirm disabled before typed guard");
+  await page.type(typedSel, "db1");
+  assert.equal(await page.$eval(confirmSel, (b) => b.disabled), true, "Confirm stays disabled on partial typed guard");
+  await page.type(typedSel, "-prod");
+  assert.equal(await page.$eval(confirmSel, (b) => b.disabled), false, "Confirm enables when typed guard matches");
+
+  // Layout check + screenshots at 1440 px and 720 px, light and dark, saved in local/rel371/shots-rmui.
+  await fs.mkdir(RMUI_SHOTS_DIR, { recursive: true });
+  await layoutMatrix(page, RMUI_SHOTS_DIR, "remote-action-sheet", { frame: sheetSel });
+  await page.setViewport({ width: 1440, height: 900 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+
+  // Cancel before confirming revokes the review token and runs nothing.
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
+  for (let i = 0; i < 40 && calls.reviewRevoke.length < 1; i++) await pause(25);
+  assert.equal(calls.reviewRevoke.length, 1);
+  assert.deepEqual(calls.reviewRevoke[0], { review_token: "tok-rmui-cancel-1" });
+  assert.equal(calls.actionRun.length, 0, "pre-run Cancel sends no /run");
+
+  // 16c. Run + live progress + in-flight Cancel -> sends /api/remote/action/cancel.
+  let releaseCancelledRun;
+  nextActionPlanReply = () => ({
+    status: 200,
+    body: makePlanResponse({ token: "tok-rmui-run-cancel", progressId: "2".repeat(32) }),
+  });
+  nextActionRunHandler = (_body, request) => {
+    void new Promise((resolve) => {
+      releaseCancelledRun = resolve;
+    }).then((payload) => {
+      request.respond(payload).catch(() => {});
+    });
+    return null;
+  };
+  await page.locator(`${view} .service-actions-section button ::-p-text(Restart…)`).click();
+  await page.waitForSelector(sheetSel, { visible: true });
+  await page.type(typedSel, "db1-prod");
+  await page.click(confirmSel);
+  await page.waitForSelector(`${sheetSel} .action-phase`, { visible: true });
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  for (let i = 0; i < 60 && calls.actionCancel.length < 1; i++) await pause(25);
+  assert.equal(calls.actionCancel.length, 1);
+  assert.equal(calls.actionCancel[0].progress_id, "2".repeat(32));
+
+  // Push refreshed report before releasing run so post-action refresh consumes it cleanly.
+  state.queue.push({ status: 200, body: report11 });
+  const serviceReadsBeforeDone = state.seen.length;
+  releaseCancelledRun({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      schema: "remote-action-result-1.0",
+      action: "service_restart",
+      status: "refused",
+      outcome: "cancelled",
+      message: "Cancelled before SSH started. Nothing was run.",
+      audit_id: "audit-cancel-1",
+      progress_id: "2".repeat(32),
+      steps: [
+        {
+          profile_id: "p-db1",
+          unit: "mysql.service",
+          command: "sudo -n -- systemctl restart mysql.service",
+          exit_code: null,
+          outcome: "not_sent",
+          output: "",
+          truncated: false,
+          reason: "Cancelled before SSH started. Nothing was run.",
+          verification: null,
+        },
+      ],
+      after_report: null,
+    }),
+  });
+  await page.waitForSelector(`${sheetSel} .action-outcome[data-status="refused"]`, { visible: true });
+  assert.match(await text(`${sheetSel} .action-outcome`), /Nothing sent/);
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
+  for (let i = 0; i < 60 && state.seen.length <= serviceReadsBeforeDone; i++) await pause(25);
+  assert.ok(state.seen.length > serviceReadsBeforeDone, "service report refreshes after action ends");
+
+  // 16d. Complete run shows Before/After verification table and refreshes ServiceView PID.
+  nextActionPlanReply = () => ({
+    status: 200,
+    body: makePlanResponse({ token: "tok-rmui-done", progressId: "3".repeat(32), mainPid: 104 }),
+  });
+  nextActionRunHandler = null;
+  state.queue.push({
+    status: 200,
+    body: makeService11Report(FIXTURES.readyProved, { restartEnabled: true, stopEnabled: false, startEnabled: false, mainPid: 208 }),
+  });
+  await page.locator(`${view} .service-actions-section button ::-p-text(Restart…)`).click();
+  await page.waitForSelector(sheetSel, { visible: true });
+  await page.type(typedSel, "db1-prod");
+  await page.click(confirmSel);
+  await page.waitForSelector(`${sheetSel} .action-outcome[data-status="done"]`, { visible: true });
+  const tableText = await text(`${sheetSel} .remote-before-after`);
+  assert.match(tableText, /Main PID/);
+  assert.match(tableText, /104/);
+  assert.match(tableText, /208/);
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
+  await page.waitForFunction((sel) => document.querySelector(sel)?.textContent?.includes("208"), {}, view);
+
+  // 16e. Unknown outcome (HTTP 500 RunOutcomeUnknown) renders plainly that it may have run.
+  nextActionPlanReply = () => ({
+    status: 200,
+    body: makePlanResponse({ token: "tok-rmui-unknown", progressId: "4".repeat(32), mainPid: 208 }),
+  });
+  nextActionRunHandler = (body) => ({
+    status: 500,
+    body: {
+      error: "SSH stream interrupted after host command started.",
+      status: "unknown",
+      outcome: "unknown",
+      audit_id: "audit-unk-1",
+      progress_id: body.progress_id,
+    },
+  });
+  state.queue.push({
+    status: 200,
+    body: makeService11Report(FIXTURES.readyProved, { restartEnabled: true, stopEnabled: false, startEnabled: false, mainPid: 208 }),
+  });
+  await page.locator(`${view} .service-actions-section button ::-p-text(Restart…)`).click();
+  await page.waitForSelector(sheetSel, { visible: true });
+  await page.type(typedSel, "db1-prod");
+  await page.click(confirmSel);
+  await page.waitForSelector(`${sheetSel} .action-outcome[data-status="unknown"]`, { visible: true });
+  const unknownText = await text(`${sheetSel} .action-outcome`);
+  assert.match(unknownText, /Outcome unknown/);
+  assert.match(unknownText, /may have run/i);
+  assert.doesNotMatch(unknownText, /Nothing sent/);
+  assert.equal((await text(sheetSel)).includes("\u2014"), false, "no em dashes in unknown outcome sheet");
+  await layoutMatrix(page, RMUI_SHOTS_DIR, "remote-action-sheet-unknown", { frame: sheetSel });
+  await page.setViewport({ width: 1440, height: 900 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+  await page.locator(`${sheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, sheetSel);
 
   assert.deepEqual(h.errors, [], "no uncaught page errors");
   console.log("remote-service: ok");
