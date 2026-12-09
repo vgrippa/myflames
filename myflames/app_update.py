@@ -888,15 +888,18 @@ def _mark_downloaded_from_internet(path, source_url, platform=None, runner=None)
 
 
 def _desktop_shell_opens_links():
-    """True on Windows under the desktop app (folder_picker.real_user_profile
-    names the real profile). webbrowser.open runs os.startfile in this
-    process, so a browser it starts would inherit the backend's isolated
-    USERPROFILE; the update dialog shows html_url as a link instead, which the
-    desktop shell opens with the real environment."""
+    """True on Windows under the desktop app: the packaged (frozen) backend,
+    which ships only inside it, or a development backend the desktop started
+    (MYFLAMES_DESKTOP_PARENT, set by main.cjs for every launch). webbrowser.open
+    runs os.startfile in this process, so a browser it starts would inherit
+    the backend's isolated USERPROFILE; the update dialog shows html_url as a
+    link instead, which the desktop shell opens with the real environment.
+    This holds whatever the real profile is, a network share included."""
     if sys.platform != "win32":
         return False
-    from . import folder_picker
-    return folder_picker.real_user_profile() is not None
+    # The marker alone is not enough: the packaged entry
+    # (apps/desktop/scripts/backend-entry.py) pops it before main() runs.
+    return bool(getattr(sys, "frozen", False) or os.environ.get("MYFLAMES_DESKTOP_PARENT"))
 
 
 def _open_release_page(url):

@@ -24,6 +24,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import Mock, call as mock_call, patch
 import urllib.error
@@ -1718,8 +1719,30 @@ class LongPathErrorTests(unittest.TestCase):
         self.assertEqual(stream.getvalue().splitlines(), [
             'myflames: MySQL Shell install failed (FileNotFoundError, errno 2, winerror 3, '
             'path of 263 characters, longer than Windows allows).',
-            'myflames: MySQL Shell install failed (OSError, errno None).',
+            'myflames: MySQL Shell install failed (OSError).',
             'myflames: MySQL Shell install failed (BadZipFile).'])
+
+    def test_log_line_prints_only_numeric_codes_never_exception_text(self):
+        # OSError('a', 'b') stores its first argument as errno and the second
+        # as strerror; a winerror can be anything a caller assigned.
+        odd = OSError(2, 'x')
+        odd.winerror = 'secret three'
+        flag = OSError(True, 'secret four')
+        flag.winerror = False
+        for nt in (True, False):
+            with self.subTest(nt=nt):
+                stream = io.StringIO()
+                with patch.object(shell.sys, 'stderr', stream):
+                    shell._log_failure(OSError('secret one C:\\Users\\jane', 'secret two'), nt=nt)
+                    shell._log_failure(odd, nt=nt)
+                    shell._log_failure(flag, nt=nt)
+                text = stream.getvalue()
+                for leak in ('secret', 'jane', 'True', 'False'):
+                    self.assertNotIn(leak, text)
+                self.assertEqual(text.splitlines(), [
+                    'myflames: MySQL Shell install failed (OSError).',
+                    'myflames: MySQL Shell install failed (FileNotFoundError, errno 2).',
+                    'myflames: MySQL Shell install failed (PermissionError).'])
 
     def test_failed_worker_reports_the_long_path_and_logs_its_cause(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1835,6 +1858,180 @@ class ShellTreeWalkLongPathTests(unittest.TestCase):
                 resolved[oci] = target
                 with self.subTest(target=target), self.assertRaisesRegex(ValueError, reason):
                     shell.connector._check_shell_tree_trust(program)
+
+
+
+def win32_normalized(path):
+    r"""What Windows makes of an ordinary drive path: dot segments resolved, a
+    middle segment's single trailing period and the last segment's trailing
+    periods and spaces dropped. A \\?\ path is never normalized."""
+    drive, parts, out = path[:2], [part for part in path[2:].replace('/', '\\').split('\\') if part], []
+    for index, part in enumerate(parts):
+        if part == '.':
+            continue
+        if part == '..':
+            if out:
+                out.pop()
+            continue
+        if index == len(parts) - 1:
+            part = part.rstrip('. ')
+        elif part.endswith('.') and not part.endswith('..'):
+            part = part[:-1]
+        if part:
+            out.append(part)
+    return drive + '\\' + '\\'.join(out)
+
+
+class WindowsTreeModel(object):
+    r"""A small Windows file system: folders, files and junctions, ordinary
+    paths normalized as Win32 does, \\?\ paths literal, realpath keeping a
+    given prefix (ntpath.realpath 3.8+)."""
+
+    ROOT = r'C:\Users\tester\AppData\Local'
+    PROGRAM = ROOT + r'\tools\mysqlsh\mysqlsh-9.7.0-win32-x64\bin\mysqlsh.exe'
+    OUTSIDE = r'C:\Users\Public\evil'
+
+    def __init__(self):
+        self.folders, self.files, self.links = {'C:\\'}, set(), {}
+        prefix = ntpath.dirname(ntpath.dirname(self.PROGRAM))
+        for folder in (prefix + r'\bin', prefix + r'\lib\mysqlsh', prefix + r'\share\mysqlsh', self.OUTSIDE):
+            self.folder(folder)
+        self.files.update({self.PROGRAM, self.OUTSIDE + r'\evil.py'})
+
+    def folder(self, path):
+        while len(path) > 3:
+            self.folders.add(path)
+            path = ntpath.dirname(path)
+
+    def literal(self, path):
+        return path[4:] if path.startswith('\\\\?\\') else win32_normalized(path)
+
+    def follow(self, literal, last=True):
+        for unused in range(40):
+            parts = [part for part in literal[3:].split('\\') if part]
+            current = literal[:2]
+            for index, part in enumerate(parts):
+                current += '\\' + part
+                if current in self.links and (last or index < len(parts) - 1):
+                    literal = self.links[current] + ''.join('\\' + rest for rest in parts[index + 1:])
+                    break
+            else:
+                return literal
+        raise OSError(1921, 'The name of the file cannot be resolved by the system.', literal)
+
+    def missing(self, path):
+        error = FileNotFoundError(2, 'No such file or directory', path)
+        error.winerror = 2
+        return error
+
+    def lstat(self, path):
+        literal = self.follow(self.literal(path), last=False)
+        if literal in self.links:
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o777, st_file_attributes=0x410, st_uid=0)
+        if literal in self.folders:
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x10, st_uid=0)
+        if literal in self.files:
+            return types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_file_attributes=0x20, st_uid=0)
+        raise self.missing(path)
+
+    def realpath(self, path):
+        literal = self.follow(self.literal(path))
+        if literal not in self.folders | self.files:
+            return path
+        # An ordinary path round-trips here: the model only builds real names.
+        return '\\\\?\\' + literal if path.startswith('\\\\?\\') else literal
+
+    def scandir(self, path):
+        literal = self.follow(self.literal(path))
+        names = sorted({ntpath.basename(child) for child in self.folders | self.files | set(self.links)
+                        if ntpath.dirname(child) == literal and child != literal})
+        context = Mock()
+        context.__enter__ = Mock(return_value=iter(
+            types.SimpleNamespace(name=name, path=ntpath.join(path, name)) for name in names))
+        context.__exit__ = Mock(return_value=False)
+        return context
+
+    def isdir(self, path):
+        return self.follow(self.literal(path)) in self.folders
+
+    def check(self):
+        windows = Mock(wraps=os)
+        windows.name = 'nt'
+        windows.path = Mock(wraps=ntpath)
+        windows.path.realpath.side_effect = self.realpath
+        windows.path.isdir.side_effect = self.isdir
+        windows.lstat.side_effect = self.lstat
+        windows.scandir.side_effect = self.scandir
+        windows.environ = {'LOCALAPPDATA': self.ROOT}
+        real_abspath = ntpath.abspath
+
+        def abspath(path):
+            return win32_normalized(path) if re.match(r'[A-Za-z]:\\', path) else real_abspath(path)
+        with patch.object(shell.connector, 'os', windows), patch.object(shell.connector, '_NT_HOST', True), \
+                patch.object(ntpath, 'abspath', side_effect=abspath):
+            shell.connector._check_shell_tree_trust(self.PROGRAM)
+
+
+class ShellTreeWalkTrailingAliasTests(unittest.TestCase):
+    r"""Windows drops trailing periods and spaces from an ordinary path, so a
+    name "foo." (creatable only through \\?\) reads as its twin "foo". The walk
+    must never check the twin in place of what Shell loads."""
+
+    PLUG = ntpath.dirname(ntpath.dirname(WindowsTreeModel.PROGRAM)) + r'\lib\mysqlsh\plug'
+    STASH = WindowsTreeModel.ROOT + r'\stash'
+
+    def layout(self, dotted, clean):
+        """*dotted* holds a junction out of the trusted root; its twin *clean* does not."""
+        model = WindowsTreeModel()
+        model.folder(dotted)
+        model.folder(clean)
+        model.links[dotted + r'\inner'] = WindowsTreeModel.OUTSIDE
+        return model
+
+    def test_a_link_to_a_dotted_or_spaced_folder_with_a_twin_is_refused(self):
+        for dotted, clean in ((self.STASH + r'\foo.', self.STASH + r'\foo'),
+                              (self.STASH + '\\foo ', self.STASH + r'\foo'),
+                              (self.STASH + r'\bar.\sub', self.STASH + r'\bar\sub')):
+            with self.subTest(target=dotted):
+                model = self.layout(dotted, clean)
+                model.links[self.PLUG] = dotted
+                self.assertEqual(model.realpath('\\\\?\\' + self.PLUG), '\\\\?\\' + dotted)
+                with self.assertRaisesRegex(ValueError, 'must be local'):
+                    model.check()
+                # The same link to the twin itself is an ordinary, trusted folder.
+                model.links[self.PLUG] = clean
+                model.check()
+
+    def test_a_plain_entry_ending_in_a_period_or_space_is_refused(self):
+        folder = ntpath.dirname(self.PLUG)
+        lib = ntpath.dirname(folder)
+        for dotted, clean in ((folder + r'\foo.', folder + r'\foo'), (folder + '\\foo ', folder + r'\foo'),
+                              (lib + r'\Python3.13.', lib + r'\Python3.13')):
+            with self.subTest(entry=dotted):
+                model = self.layout(dotted, clean)
+                with self.assertRaisesRegex(ValueError, 'ends in a period or a space'):
+                    model.check()
+                # Without the dotted twin the tree passes.
+                model = WindowsTreeModel()
+                model.folder(clean)
+                model.check()
+
+    def test_posix_names_ending_in_a_period_or_space_stay_allowed(self):
+        with tempfile.TemporaryDirectory(prefix='myflames-shell-walk-') as temp:
+            root = os.path.realpath(temp)
+            prefix = os.path.join(root, 'mysqlsh')
+            for folder in ('bin', os.path.join('lib', 'mysqlsh', 'foo.'), os.path.join('lib', 'mysqlsh', 'foo '),
+                           os.path.join('share', 'mysqlsh')):
+                os.makedirs(os.path.join(prefix, folder), 0o755)
+            for folder, unused, names in os.walk(root):
+                os.chmod(folder, 0o755)
+            binary = os.path.join(prefix, 'bin', 'mysqlsh')
+            with open(binary, 'wb') as handle:
+                handle.write(b'x')
+            if os.name == 'nt':
+                self.skipTest('POSIX names are literal; Windows refuses them')
+            with patch.object(shell.connector, 'MYSQLSH_SYSTEM_CONFIG_DIR', os.path.join(root, 'etc-mysql')):
+                shell.connector._check_shell_tree_trust(binary)
 
 
 if __name__ == '__main__':

@@ -21,6 +21,7 @@ import io
 import os
 import ssl
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -31,6 +32,10 @@ from myflames import managed_shell as shell
 
 WINDOWS_ONLY = 'Windows long-path coverage runs only on Windows'
 LONG_PATHS_ON = 'LongPathsEnabled is 1 on this machine; the lab checks the Windows default (0)'
+NO_LINK = 'this Windows runner cannot create the directory link the test needs'
+# The walk's allowed roots (connector._check_shell_tree_trust); the link tests
+# leave only MYFLAMES_USER_PROFILE so "outside" is outside for certain.
+WALK_ROOTS = ('ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'LOCALAPPDATA', 'USERPROFILE')
 STORE_TOOLS_LENGTH = 122
 # Real Shell 9.7.0 members: the longest one (in the bundled OCI Python SDK),
 # the one that failed first in the lab, and a folder that passes 248.
@@ -228,6 +233,145 @@ class DeepShellTreeTests(unittest.TestCase):
         os.close(fd)
         shell._remove(folder)
         self.assertFalse(os.path.lexists(native(folder)))
+
+
+
+def literal(path):
+    """The \\\\?\\ spelling of an absolute drive path, without the trimming of
+    trailing periods and spaces that extended_path (GetFullPathNameW) applies."""
+    return path if path.startswith('\\\\?\\') else '\\\\?\\' + path
+
+
+def make_junction(link, target):
+    """A directory junction at *link* (any length, any name) to the ordinary
+    folder *target*: True when made."""
+    try:
+        import _winapi
+        _winapi.CreateJunction(target, literal(link))
+    except (ImportError, AttributeError, OSError):
+        cmd = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32', 'cmd.exe')
+        subprocess.run([cmd, '/c', 'mklink', '/J', literal(link), target], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    try:
+        info = os.lstat(literal(link))
+    except OSError:
+        return False
+    return bool(getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def make_link_to(link, target):
+    """A directory link at *link* whose final path is exactly *target*, a name
+    Windows would otherwise trim (a trailing period or space): a symbolic link
+    with an extended target, else mklink /J. True when one resolves there."""
+    attempts = [lambda: os.symlink(literal(target), literal(link), target_is_directory=True)]
+    cmd = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32', 'cmd.exe')
+    attempts.append(lambda: subprocess.run([cmd, '/c', 'mklink', '/J', literal(link), literal(target)],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, timeout=30))
+    for attempt in attempts:
+        try:
+            attempt()
+            if os.path.normcase(os.path.realpath(literal(link))) == os.path.normcase(literal(target)):
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+        shell._remove(link)  # A link that names the twin must not stay (*link* is an ordinary name).
+    return False
+
+
+@unittest.skipUnless(os.name == 'nt', WINDOWS_ONLY)
+class WindowsShellLinkTests(unittest.TestCase):
+    """Real junctions and links in a Shell tree on the Windows file system."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='myflames-longlink-')
+        self.addCleanup(temp.cleanup)
+        self.base = os.path.realpath(temp.name)
+        self.trusted = os.path.join(self.base, 'trusted')
+        self.outside = os.path.join(self.base, 'outside')
+        padding = 'p' * max(1, STORE_TOOLS_LENGTH - len(self.trusted) - 1)
+        self.prefix = os.path.join(self.trusted, padding, 'mysqlsh-9.7.0-win32-x64')
+        # Remove links and deep folders before TemporaryDirectory does.
+        self.addCleanup(shell._remove, self.trusted)
+        for folder in ('bin', os.path.join('lib', 'mysqlsh'), os.path.join('share', 'mysqlsh')):
+            os.makedirs(native(os.path.join(self.prefix, folder)))
+        self.binary = os.path.join(self.prefix, 'bin', 'mysqlsh.exe')
+        os.makedirs(self.outside)
+        self.canary = os.path.join(self.outside, 'canary.txt')
+        for path in (self.binary, self.canary):
+            with open(native(path), 'wb') as handle:
+                handle.write(b'x')
+        roots = patch.dict(os.environ, {'MYFLAMES_USER_PROFILE': self.trusted})
+        roots.start()
+        self.addCleanup(roots.stop)
+
+    def walk(self):
+        saved = {key: os.environ.pop(key) for key in WALK_ROOTS if key in os.environ}
+        try:
+            connector._check_shell_tree_trust(os.path.realpath(self.binary))
+        finally:
+            os.environ.update(saved)
+
+    def deep_folder(self):
+        folder = os.path.join(self.prefix, 'lib', 'mysqlsh', 'plugins', *['d' * 40] * 4)
+        os.makedirs(native(folder))
+        return folder
+
+    def test_the_tree_passes_without_links(self):
+        self.deep_folder()
+        self.walk()
+
+    def test_a_deep_junction_out_of_the_trusted_root_is_refused(self):
+        link = os.path.join(self.deep_folder(), 'plug')
+        self.assertGreater(len(link), 260)
+        if not make_junction(link, self.outside):
+            self.skipTest(NO_LINK)
+        with self.assertRaisesRegex(ValueError, 'outside its trusted installation root'):
+            self.walk()
+
+    def test_remove_leaves_a_junction_target_and_its_files_intact(self):
+        deep = os.path.join(self.deep_folder(), 'plug')
+        shallow = os.path.join(self.prefix, 'lib', 'mysqlsh', 'plug')
+        for link in (deep, shallow):
+            if not make_junction(link, self.outside):
+                self.skipTest(NO_LINK)
+        shell._remove(self.prefix)
+        self.assertFalse(os.path.lexists(native(self.prefix)))
+        self.assertTrue(os.path.isdir(self.outside))
+        with open(self.canary, 'rb') as handle:
+            self.assertEqual(handle.read(), b'x')
+
+    def test_a_link_to_a_name_windows_would_trim_is_refused(self):
+        # Created through \\?\ (Win32 trims these names otherwise); the twin
+        # without the period or space is clean, the trimmed name holds a
+        # junction out of the trusted root.
+        stash = os.path.join(self.trusted, 'stash')
+        plug = os.path.join(self.prefix, 'lib', 'mysqlsh', 'plug')
+        for trimmed, twin in ((os.path.join(stash, 'foo.'), os.path.join(stash, 'foo')),
+                              (os.path.join(stash, 'foo '), os.path.join(stash, 'foo')),
+                              (os.path.join(stash, 'bar.', 'sub'), os.path.join(stash, 'bar', 'sub'))):
+            with self.subTest(target=trimmed):
+                for folder in (trimmed, twin):
+                    os.makedirs(literal(folder), exist_ok=True)
+                if not make_junction(os.path.join(trimmed, 'inner'), self.outside):
+                    self.skipTest(NO_LINK)
+                if not make_link_to(plug, trimmed):
+                    self.skipTest(NO_LINK)
+                with self.assertRaisesRegex(ValueError, 'must be local'):
+                    self.walk()
+                shell._remove(plug)
+                self.walk()  # The same tree without the link passes.
+
+    def test_an_entry_windows_would_trim_is_refused(self):
+        folder = os.path.join(self.prefix, 'lib', 'mysqlsh')
+        for name in ('foo.', 'foo '):
+            with self.subTest(name=name):
+                os.makedirs(literal(os.path.join(folder, 'foo')), exist_ok=True)
+                os.makedirs(literal(os.path.join(folder, name)))
+                with self.assertRaisesRegex(ValueError, 'ends in a period or a space'):
+                    self.walk()
+                os.rmdir(literal(os.path.join(folder, name)))  # extended_path would name the twin.
+                self.walk()
 
 
 if __name__ == '__main__':

@@ -155,6 +155,12 @@ function bundledClientDirectory(resources, platform) {
   const paths = platform === 'win32' ? path.win32 : path.posix;
   return paths.isAbsolute(resources) ? paths.join(resources, 'mysql-client', 'bin') : null;
 }
+// A drive-letter absolute path (C:\ or C:/), never a UNC share, device path,
+// drive-relative or relative value, nor text with control characters.
+function localDrivePath(value) {
+  return typeof value === 'string' && /^[A-Za-z]:[\\/]/.test(value) && path.win32.isAbsolute(value)
+    && !/[\u0000-\u001f\u007f]/.test(value);
+}
 function backendEnvironment(dataDirectory, inherited = process.env, platform = process.platform, fileSystem = fs, resources = null) {
   const env = {};
   // Preserve tool discovery and OS necessities, never inherited MySQL defaults,
@@ -163,10 +169,14 @@ function backendEnvironment(dataDirectory, inherited = process.env, platform = p
   // workspace may live on Windows (connector._check_client_trust).
   // ProgramData: Windows OpenSSH (ssh, ssh-keygen) exits 255 at start without
   // it, before it logs anything. ssh_tunnel.ssh_environment passes it to ssh;
-  // the database clients' own allowlists leave it out.
+  // the database clients' own allowlists leave it out. Only a local drive path
+  // (C:\ProgramData) is passed: ssh reads its system config there, so a UNC
+  // share or a relative value is dropped.
   for (const key of ['PATH', 'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL',
     'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'LOCALAPPDATA', 'ProgramData']) {
-    if (inherited[key] != null) env[key] = inherited[key];
+    if (inherited[key] == null) continue;
+    if (key === 'ProgramData' && platform === 'win32' && !localDrivePath(inherited[key])) continue;
+    env[key] = inherited[key];
   }
   // The bundled client is searched last, after PATH and every installed
   // client folder below, so an installed client always wins. The backend also

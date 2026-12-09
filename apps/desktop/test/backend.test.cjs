@@ -122,6 +122,20 @@ test('Windows keeps ProgramData for OpenSSH and still drops keys outside the all
   assert.equal(env.USERPROFILE, path.join('C:\\desktop', 'backend-home'));
   assert.equal(backendEnvironment('C:\\desktop', { PATH: 'C:\\x' }, 'win32', none).ProgramData, undefined);
 });
+test('Windows passes ProgramData only as a local drive path', () => {
+  const none = { readdirSync: () => { throw new Error('missing'); }, statSync: () => { throw new Error('missing'); } };
+  const programData = value => backendEnvironment('C:\\desktop', { PATH: 'C:\\x', ProgramData: value }, 'win32', none).ProgramData;
+  for (const kept of ['C:\\ProgramData', 'd:/ProgramData', 'C:\\']) assert.equal(programData(kept), kept, kept);
+  // ssh reads its system config there: never a share, a device path, a
+  // drive-relative or relative value, or text with control characters.
+  for (const dropped of ['\\\\server\\share\\ProgramData', '//server/share/ProgramData', '\\\\?\\C:\\ProgramData',
+    '\\\\.\\C:\\ProgramData', '\\\\?\\UNC\\server\\share', 'C:ProgramData', 'ProgramData', '.\\ProgramData',
+    '\\ProgramData', '', 'C:\\Program\nData', 'C:\\ProgramData\u0000', 'C:\\ProgramData\u007f']) {
+    assert.equal(programData(dropped), undefined, JSON.stringify(dropped));
+  }
+  // Other platforms never use it; the value passes as before.
+  assert.equal(backendEnvironment('/desktop', { ProgramData: 'relative' }, 'linux').ProgramData, 'relative');
+});
 test('Finder client discovery appends fixed locations without shell execution or duplicate entries', () => {
   const env = backendEnvironment('/desktop', { PATH: '/usr/bin:/opt/homebrew/bin' }, 'darwin');
   assert.equal(env.PATH.split(':')[0], '/usr/bin');

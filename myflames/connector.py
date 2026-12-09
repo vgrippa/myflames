@@ -725,7 +725,25 @@ def _check_shell_tree_trust(real):
         return os.lstat(extended_path(path))
 
     def resolve(path):
-        return logical_path(os.path.realpath(extended_path(path)))
+        # realpath keeps the prefix it was given. Drop it only when the logical
+        # spelling names the same path again: Windows strips trailing periods
+        # and spaces from an ordinary path, so a final path ending in "foo."
+        # would otherwise be read as its twin "foo". A path that does not
+        # round-trip keeps its prefix, and the "must be local" check refuses it.
+        final = os.path.realpath(extended_path(path))
+        logical = logical_path(final)
+        if logical != final and (ntpath.normcase(extended_path(logical, nt=True)) !=
+                                 ntpath.normcase(final)):
+            return final
+        return logical
+
+    def trailing_alias(name):
+        # Windows drops trailing periods and spaces from an ordinary path, so
+        # an entry "foo." (creatable only through \\?\) would be checked as
+        # its twin "foo". POSIX names are literal.
+        if os.name == 'nt' and name.endswith(('.', ' ')):
+            raise ValueError('A MySQL Shell file name ends in a period or a space, '
+                             'which Windows cannot check safely.')
 
     windows_root = None
     if os.name == 'nt':
@@ -813,6 +831,7 @@ def _check_shell_tree_trust(real):
             # Windows; build each child from the logical folder instead.
             with os.scandir(extended_path(current)) as entries:
                 for entry in entries:
+                    trailing_alias(entry.name)
                     path = os.path.join(current, entry.name)
                     child = check_node(path)
                     if (stat.S_ISDIR(child.st_mode) or stat.S_ISLNK(child.st_mode) or
@@ -839,6 +858,7 @@ def _check_shell_tree_trust(real):
             if os.name == 'nt' and os.path.isdir(extended_path(lib)):
                 with os.scandir(extended_path(lib)) as entries:
                     for entry in entries:
+                        trailing_alias(entry.name)
                         if entry.name.lower().startswith('python'):
                             walk(os.path.join(lib, entry.name))
         if os.name != 'nt':

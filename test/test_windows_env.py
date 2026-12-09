@@ -23,7 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
-from myflames import folder_picker, ssh_tunnel  # noqa: E402
+from myflames import connector, editor_session, folder_picker, lifecycle, ssh_tunnel  # noqa: E402
 
 BACKEND_CJS = Path(__file__).resolve().parents[1] / 'apps' / 'desktop' / 'backend.cjs'
 WINDOWS_ONLY = 'Windows only: runs Windows OpenSSH and the chooser environment on Windows'
@@ -76,6 +76,42 @@ class BackendEnvironmentTest(unittest.TestCase):
         self.assertEqual(env['USERPROFILE'], 'C:\\Users\\name')
         self.assertEqual(env['HOME'], 'C:\\data\\backend-home')
         self.assertEqual(backend['USERPROFILE'], 'C:\\data\\backend-home', 'the given environment is not changed')
+
+
+class DatabaseClientEnvironmentTest(unittest.TestCase):
+    """Portable pin: ProgramData and the real profile reach ssh and the
+    choosers only. Database clients (connector, Query editor sessions, dump,
+    restore, clone and MySQL Shell) keep their own allowlists and a private
+    HOME and USERPROFILE."""
+
+    REAL = 'C:\\Users\\name'
+    LEAVES_OUT = ('PROGRAMDATA', 'ProgramData', 'ALLUSERSPROFILE', 'MYFLAMES_USER_PROFILE', 'MYFLAMES_SSH_HOME')
+
+    def client_environments(self, environ):
+        home = os.path.join(tempfile.gettempdir(), 'myflames-client-home')
+        with mock.patch.dict(os.environ, environ, clear=True):
+            with connector.client_environment() as env:
+                yield 'connector.client_environment', dict(env), env['HOME']
+            yield 'editor_session._clean_env', editor_session._clean_env(home), home
+            yield 'lifecycle._clean_env', lifecycle._clean_env(home), home
+            yield 'lifecycle._clean_env(shell=True)', lifecycle._clean_env(home, shell=True), home
+
+    def test_clients_never_get_programdata_or_the_real_profile(self):
+        desktop = backend_environment(BackendEnvironmentTest.INHERITED, 'C:\\data\\backend-home', self.REAL)
+        # Every spelling at once (POSIX keeps case; Windows folds it), plus a
+        # CLI run where USERPROFILE itself is the real profile.
+        desktop.update(PROGRAMDATA='C:\\ProgramData', ProgramData='C:\\ProgramData',
+                       ALLUSERSPROFILE='C:\\ProgramData', LOCALAPPDATA=self.REAL + '\\AppData\\Local')
+        cli = dict(desktop, USERPROFILE=self.REAL, HOME=self.REAL)
+        self.assertEqual(desktop['PROGRAMDATA'], 'C:\\ProgramData', 'backend.cjs must pass ProgramData on')
+        for label, environ in (('desktop', desktop), ('cli', cli)):
+            for name, env, home in self.client_environments(environ):
+                with self.subTest(run=label, environment=name):
+                    for key in self.LEAVES_OUT:
+                        self.assertNotIn(key, env)
+                    self.assertEqual((env['HOME'], env['USERPROFILE']), (home, home))
+                    self.assertEqual([key for key, value in env.items() if self.REAL.lower() in value.lower()], [])
+                    self.assertEqual([key for key, value in env.items() if 'programdata' in value.lower()], [])
 
 
 @unittest.skipUnless(os.name == 'nt', WINDOWS_ONLY)

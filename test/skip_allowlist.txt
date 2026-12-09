@@ -8,6 +8,8 @@
 ^Windows long-path coverage runs only on Windows$
 # The Windows-default (LongPathsEnabled=0) case skips where the machine sets 1; the lab checks it (test_windows_long_paths).
 ^LongPathsEnabled is 1 on this machine; the lab checks the Windows default \(0\)$
+# Junction and link coverage of the MySQL Shell tree walk needs a runner that can create directory links (test_windows_long_paths).
+^this Windows runner cannot create the directory link the test needs$
 # The opt-in SSH/SFTP lab must be started explicitly (test_files_live).
 ^set MYFLAMES_SSH_LAB \(scripts/ssh-lab\.sh up\) to run the live SFTP tests$
 # The opt-in local sshd tests require MYFLAMES_SSH_LIVE=1 (test_ssh_tunnel).

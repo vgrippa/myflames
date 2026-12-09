@@ -547,6 +547,11 @@ def _parents(native_stage, parts, seen):
 def _extract(handle, stage, entry, key, job):
     """Write regular files/dirs, create sibling links, then validate all targets."""
     stage = os.path.realpath(stage)
+    # Given an ordinary path, realpath (3.8+) drops the \\?\ prefix only when
+    # the plain spelling opens the same folder again, else keeps it, and
+    # extended_path leaves a prefixed path unchanged; so a trailing period or
+    # space cannot make the stage name its twin here (connector's tree walk
+    # applies the same round-trip rule itself, as it resolves prefixed paths).
     # OS calls below use this extended spelling on Windows. Member names were
     # refused unless they are plain names (no separators, drive letters, dot
     # segments, trailing dots or spaces, or device names), so joining them
@@ -947,9 +952,11 @@ def _log_failure(exc, nt=None):
     try:
         detail = [type(exc).__name__]
         if isinstance(exc, OSError):
-            detail.append('errno %s' % exc.errno)
-            if getattr(exc, 'winerror', None) is not None:
-                detail.append('winerror %s' % exc.winerror)
+            # OSError('text', 'more text') puts the first argument in errno:
+            # print each code only when it really is a number.
+            for label, code in (('errno', exc.errno), ('winerror', getattr(exc, 'winerror', None))):
+                if isinstance(code, int) and not isinstance(code, bool):
+                    detail.append('%s %d' % (label, code))
             lengths = [len(connector.logical_path(name, nt)) for name in (exc.filename, exc.filename2)
                        if isinstance(name, str)]
             if lengths:
