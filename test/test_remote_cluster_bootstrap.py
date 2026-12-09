@@ -179,6 +179,13 @@ def _galera_sql_state(hostname, pid, gcomm_uuid, state_uuid=STATE_UUID, cluster_
     }
 
 
+# Thread handshakes: an Event wait returns as soon as the other side sets it, so a
+# long limit costs nothing when the machine is fast and keeps a loaded CI runner
+# from failing the handshake itself.
+_HANDSHAKE_S = 30.0
+_JOIN_S = 60.0
+
+
 class _FakeSqlConn(object):
     def __init__(self, owner, options):
         self.owner = owner
@@ -814,7 +821,7 @@ class RMBR_A_F2_BootstrapConcurrencyTests(BootstrapRejoinHarness):
             if on_spawn:
                 on_spawn()
             in_write.set()
-            release_write.wait(2.0)
+            release_write.wait(_HANDSHAKE_S)
             info = self.nodes[self.host_to_pid[host]]
             self.host_show[host] = _show_block(unit='mariadb.service', pid=701, started='@1700000200')
             self.host_sql[host] = _galera_sql_state(
@@ -827,7 +834,7 @@ class RMBR_A_F2_BootstrapConcurrencyTests(BootstrapRejoinHarness):
         results = {}
 
         def run_one(pid, planned, typed):
-            start_barrier.wait(2.0)
+            start_barrier.wait(_HANDSHAKE_S)
             results[pid] = remote_cluster_actions.run(
                 self._run_payload(planned, typed=typed, options={'ack': True}),
                 self.workspace,
@@ -837,10 +844,14 @@ class RMBR_A_F2_BootstrapConcurrencyTests(BootstrapRejoinHarness):
         t2 = threading.Thread(target=run_one, args=('n2', p2, 'galera-2'), daemon=True)
         t1.start()
         t2.start()
-        self.assertTrue(in_write.wait(3.0))
-        release_write.set()
-        t1.join(5.0)
-        t2.join(5.0)
+        try:
+            self.assertTrue(in_write.wait(_HANDSHAKE_S), 'no bootstrap reached its SSH write')
+        finally:
+            release_write.set()
+        t1.join(_JOIN_S)
+        t2.join(_JOIN_S)
+        self.assertFalse(t1.is_alive() or t2.is_alive(), 'a run did not finish after the release')
+        self.assertEqual(len(results), 2, 'a run thread raised')
 
         self.assertEqual(len(self.write_cmds), 1)
         statuses = sorted(r['status'] for r in results.values())
@@ -902,7 +913,7 @@ class RMBR_A_F2_BootstrapConcurrencyTests(BootstrapRejoinHarness):
             if on_spawn:
                 on_spawn()
             p1_claimed.set()
-            release_p1.wait(3.0)
+            release_p1.wait(_HANDSHAKE_S)
             info = self.nodes[self.host_to_pid[host]]
             self.host_show[host] = _show_block(unit='mariadb.service', pid=702, started='@1700000200')
             self.host_sql[host] = _galera_sql_state(
@@ -919,45 +930,49 @@ class RMBR_A_F2_BootstrapConcurrencyTests(BootstrapRejoinHarness):
             daemon=True,
         )
         t1.start()
-        self.assertTrue(p1_claimed.wait(3.0))
-
-        # Verify the pending audit row carries a topology claim, then clear in-memory _RUNS
-        # to simulate a second OS process hitting the same SQLite store.
-        pending_rows = self.store.audit_records(status='pending')
-        self.assertEqual(len(pending_rows), 1)
-        self.assertTrue(pending_rows[0]['target'].get('topology_claim'))
-
-        saved_runs = {}
-        with cluster_recovery._RUN_LOCK:
-            saved_runs.update(cluster_recovery._RUNS)
-            cluster_recovery._RUNS.clear()
         try:
-            with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_plan:
-                remote_cluster_actions.plan(
-                    self._plan_payload('galera_bootstrap', pid='n2', options={'ack': True}),
-                    self.workspace,
-                )
-            self.assertEqual(ctx_plan.exception.code, 'pending_audit')
+            self.assertTrue(p1_claimed.wait(_HANDSHAKE_S), 'the first run never claimed its attempt')
 
-            r2 = remote_cluster_actions.run(
-                self._run_payload(p2, typed='galera-2', options={'ack': True}),
-                self.workspace,
-            )
-            self._assert_audited_refusal(r2, 'pending_audit')
+            # Verify the pending audit row carries a topology claim, then clear in-memory _RUNS
+            # to simulate a second OS process hitting the same SQLite store.
+            pending_rows = self.store.audit_records(status='pending')
+            self.assertEqual(len(pending_rows), 1)
+            self.assertTrue(pending_rows[0]['target'].get('topology_claim'))
 
-            # Rejoin on peer n3 is also blocked by the topology-scoped pending claim.
-            self.host_sql['db1.example'] = _galera_sql_state('db1.example', 702, GCOMM_1, cluster_size=1, cluster_weight=1)
-            with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_rejoin:
-                remote_cluster_actions.plan(
-                    self._plan_payload('galera_rejoin', pid='n3'),
-                    self.workspace,
-                )
-            self.assertEqual(ctx_rejoin.exception.code, 'pending_audit')
-        finally:
+            saved_runs = {}
             with cluster_recovery._RUN_LOCK:
-                cluster_recovery._RUNS.update(saved_runs)
+                saved_runs.update(cluster_recovery._RUNS)
+                cluster_recovery._RUNS.clear()
+            try:
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_plan:
+                    remote_cluster_actions.plan(
+                        self._plan_payload('galera_bootstrap', pid='n2', options={'ack': True}),
+                        self.workspace,
+                    )
+                self.assertEqual(ctx_plan.exception.code, 'pending_audit')
+
+                r2 = remote_cluster_actions.run(
+                    self._run_payload(p2, typed='galera-2', options={'ack': True}),
+                    self.workspace,
+                )
+                self._assert_audited_refusal(r2, 'pending_audit')
+
+                # Rejoin on peer n3 is also blocked by the topology-scoped pending claim.
+                self.host_sql['db1.example'] = _galera_sql_state('db1.example', 702, GCOMM_1, cluster_size=1, cluster_weight=1)
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_rejoin:
+                    remote_cluster_actions.plan(
+                        self._plan_payload('galera_rejoin', pid='n3'),
+                        self.workspace,
+                    )
+                self.assertEqual(ctx_rejoin.exception.code, 'pending_audit')
+            finally:
+                with cluster_recovery._RUN_LOCK:
+                    cluster_recovery._RUNS.update(saved_runs)
+        finally:
             release_p1.set()
-            t1.join(5.0)
+        t1.join(_JOIN_S)
+        self.assertFalse(t1.is_alive(), 'the first run did not finish after the release')
+        self.assertEqual(len(out_p1), 1, 'the first run thread raised')
 
         self.assertEqual(len(self.write_cmds), 1)
         self.assertEqual(out_p1[0]['status'], 'done')
@@ -981,7 +996,7 @@ class RMBR_A_F2_BootstrapConcurrencyTests(BootstrapRejoinHarness):
         orig_claim = remote_cluster_actions._claim_cluster_attempt
 
         def racing_claim(*args, **kwargs):
-            barrier.wait(3.0)
+            barrier.wait(_HANDSHAKE_S)
             return orig_claim(*args, **kwargs)
 
         def fake_bootstrap_write(host, argv, record, secret, timeout_s, cancel=None, on_spawn=None):
@@ -1029,8 +1044,10 @@ class RMBR_A_F2_BootstrapConcurrencyTests(BootstrapRejoinHarness):
             )
             t1.start()
             t2.start()
-            t1.join(5.0)
-            t2.join(5.0)
+            t1.join(_JOIN_S)
+            t2.join(_JOIN_S)
+            self.assertFalse(t1.is_alive() or t2.is_alive(), 'a racing run did not finish')
+        self.assertEqual(len(results), 2, 'a racing run thread raised')
 
         self.assertEqual(len(self.write_cmds), 1)
         self.assertEqual(sorted(r['status'] for r in results.values()), ['done', 'refused'])

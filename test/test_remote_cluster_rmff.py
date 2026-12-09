@@ -215,9 +215,11 @@ class C2QuitKeepsSpawnedClaimTests(B.BootstrapRejoinHarness):
         worker = threading.Thread(target=lambda: results.append(run_call()))
         worker.start()
         self.addCleanup(worker.join, 15)
-        self.assertTrue(spawned.wait(10))
+        self.assertTrue(spawned.wait(30), 'the run never spawned its command')
         cluster_recovery.shutdown(self.workspace, join_wait=cluster_recovery.SHUTDOWN_JOIN_SECONDS)
-        worker.join(5)
+        # An Event or join returns as soon as the other side is done; the
+        # long limits only keep a loaded CI runner from failing the wait itself.
+        worker.join(60)
         self.assertFalse(worker.is_alive())
         cluster_recovery._registry(self.workspace).closed = False
         return results[0]
@@ -264,10 +266,13 @@ class C2QuitKeepsSpawnedClaimTests(B.BootstrapRejoinHarness):
             remote_actions.run(self._run_payload(planned, typed='galera-1'), self.workspace)))
         worker.start()
         self.addCleanup(worker.join, 15)
-        self.assertTrue(spawned.wait(10))
+        self.assertTrue(spawned.wait(30), 'the run never spawned its command')
         remote_actions.cancel({'connection': self._conn_dict('n1'), 'profile_id': 'n1',
                                'progress_id': planned['progress_id']}, self.workspace)
-        worker.join(5)
+        # An Event or join returns as soon as the other side is done; the
+        # long limits only keep a loaded CI runner from failing the wait itself.
+        worker.join(60)
+        self.assertFalse(worker.is_alive(), 'the run did not finish after the cancel')
         self.assertEqual(results[0]['status'], 'unknown')
         self.assertEqual(self.store.audit_records(status='pending'), [])
 

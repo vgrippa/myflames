@@ -369,9 +369,11 @@ class SharedRunRegistryTests(B.BootstrapRejoinHarness):
             self._run_payload(planned, typed='galera-3'), self.workspace)))
         worker.start()
         self.addCleanup(worker.join, 15)
-        self.assertTrue(spawned.wait(10))
+        self.assertTrue(spawned.wait(30), 'the run never spawned its command')
         cluster_recovery.shutdown(self.workspace, join_wait=5)
-        worker.join(5)
+        # An Event or join returns as soon as the other side is done; the
+        # long limits only keep a loaded CI runner from failing the wait itself.
+        worker.join(60)
         self.assertFalse(worker.is_alive())
         self.assertEqual(results[0]['status'], 'unknown')
         self.assertEqual(results[0]['message'], remote_actions.QUIT_PENDING_MESSAGE)
