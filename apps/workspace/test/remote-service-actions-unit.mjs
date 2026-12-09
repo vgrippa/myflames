@@ -531,7 +531,13 @@ assert.match(rollingRows[1].after, /Not sent \(PID 202\)/);
 
 // ---- 3. Interactive RemoteActionSheet cancel, token revocation, unknown -----
 
-async function mountSheetHarness({ runImpl }) {
+async function mountSheetHarness({
+  runImpl,
+  progressImpl,
+  cancelImpl,
+  plan: customPlan,
+  realTimers = false,
+}) {
   const revoked = [];
   const posted = [];
   const doneResults = [];
@@ -556,9 +562,10 @@ async function mountSheetHarness({ runImpl }) {
     module: { exports: {} },
     exports: {},
     window: {
-      setInterval: () => 1,
-      clearInterval: () => {},
-      setTimeout: () => 1,
+      setInterval: realTimers ? globalThis.setInterval.bind(globalThis) : () => 1,
+      clearInterval: realTimers ? globalThis.clearInterval.bind(globalThis) : () => {},
+      setTimeout: realTimers ? globalThis.setTimeout.bind(globalThis) : () => 1,
+      clearTimeout: realTimers ? globalThis.clearTimeout.bind(globalThis) : () => {},
       dispatchEvent: () => {},
       CustomEvent: function CustomEvent(type, init) {
         this.type = type;
@@ -613,6 +620,8 @@ async function mountSheetHarness({ runImpl }) {
           api: async (path, body) => {
             posted.push({ path, body });
             if (path === "remote/action/run") return runImpl(body);
+            if (path === "live/action/progress") return progressImpl ? progressImpl(body) : {};
+            if (path === "remote/action/cancel") return cancelImpl ? cancelImpl(body) : { cancelled: true };
             return {};
           },
           revokeReview: (tok) => {
@@ -627,6 +636,8 @@ async function mountSheetHarness({ runImpl }) {
             api: async (path, body) => {
               posted.push({ path, body });
               if (path === "remote/action/run") return runImpl(body);
+              if (path === "live/action/progress") return progressImpl ? progressImpl(body) : {};
+              if (path === "remote/action/cancel") return cancelImpl ? cancelImpl(body) : { cancelled: true };
               return { cancelled: true };
             },
           },
@@ -654,7 +665,7 @@ async function mountSheetHarness({ runImpl }) {
   };
   vm.runInNewContext(jsxSource, ctx);
   const Component = ctx.module.exports.RemoteActionSheet;
-  const plan = makePlan();
+  const plan = customPlan || makePlan();
   function render(overridePlan = plan) {
     cursor = 0;
     const tree = Component({
@@ -863,6 +874,235 @@ async function mountSheetHarness({ runImpl }) {
   await new Promise(setImmediate);
   tree = h.render();
   assert.equal(h.posted.at(-1).path, "remote/action/acknowledge");
+  h.unmount();
+}
+
+// 3f (R7). Verification state "failed" renders problem tone + Failed label (even if status is done).
+{
+  for (const [label, status, outcome] of [
+    ["rejoin failed", "failed", "failed"],
+    ["verification failed with done status", "done", "ok"],
+  ]) {
+    const s = sheetHelpers.remoteOutcomeSummary({
+      schema: "remote-action-result-1.0",
+      action: "galera_rejoin",
+      status,
+      outcome,
+      message: "Galera state transfer failed (Joining: State Transfer failed).",
+      audit_id: 31,
+      progress_id: "a".repeat(32),
+      steps: [
+        {
+          profile_id: "p-db1",
+          unit: "mariadb.service",
+          command: "sudo -n -- systemctl start --no-block mariadb.service",
+          exit_code: 0,
+          outcome: "ok",
+          output: "",
+          truncated: false,
+          reason: null,
+          verification: { state: "failed", detail: "Galera state transfer failed (Joining: State Transfer failed)." },
+        },
+      ],
+      after_report: null,
+    });
+    assert.equal(s.tone, "problem", `${label}: tone must be problem`);
+    assert.equal(s.label, "Failed", `${label}: label must be Failed`);
+    assert.match(s.detail, /State Transfer failed/, `${label}: keeps detail`);
+  }
+  const mixed = sheetHelpers.remoteOutcomeSummary({
+    schema: "remote-action-result-1.0",
+    action: "galera_rolling_restart",
+    status: "done",
+    outcome: "ok",
+    message: "Node 2 failed verification.",
+    audit_id: 32,
+    progress_id: "a".repeat(32),
+    steps: [
+      { profile_id: "p-db1", unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "joining", detail: "Still syncing" } },
+      { profile_id: "p-db2", unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "failed", detail: "State Transfer failed" } },
+    ],
+    after_report: null,
+  });
+  assert.equal(mixed.tone, "problem", "failed verification takes precedence over joining");
+  assert.equal(mixed.label, "Failed");
+}
+
+// 3g (R10). Lost /run reply while rolling restart is still active keeps polling and says "may still run".
+{
+  const nonFinished = sheetHelpers.unknownRemoteActionResult(
+    rollingPlan,
+    new Error("Socket hang up"),
+    ["sent", "not_sent"],
+    "sending",
+  );
+  assert.deepEqual(
+    nonFinished.steps.map((s) => s.outcome),
+    ["unknown", "unknown"],
+    "non-finished progress states must not be trusted as not_sent",
+  );
+
+  let pollPhase = "sending";
+  let pollStates = ["sent", "not_sent"];
+  const h = await mountSheetHarness({
+    plan: rollingPlan,
+    realTimers: true,
+    runImpl: async () => {
+      throw new Error("Connection reset before /run reply arrived");
+    },
+    progressImpl: async () => ({
+      phase: pollPhase,
+      states: pollStates,
+      status: pollPhase === "finished" ? "partial" : null,
+    }),
+  });
+  let tree = h.render(rollingPlan);
+  h.findAll(tree, (n) => n.type === "input")[0].props.onChange({ target: { value: "prod-topo" } });
+  tree = h.render(rollingPlan);
+  h.findAll(tree, (n) => n.type === "button" && h.textOf(n).includes("Rolling restart"))[0].props.onClick();
+  await new Promise((r) => setTimeout(r, 30));
+  tree = h.render(rollingPlan);
+  assert.equal(h.doneResults.length, 0, "must keep running and polling while phase != finished");
+  const liveText = h.textOf(tree);
+  assert.match(liveText, /may still run/i, "shows may still run while polling after lost /run reply");
+  assert.doesNotMatch(liveText, /Stopped before this node/i, "does not label nodes stopped before finished");
+  assert.doesNotMatch(liveText, /Not sent/i, "does not trust not_sent before finished");
+  assert.match(liveText, /Outcome unknown/i, "marks per-node live states unknown while reply lost and unfinished");
+
+  pollPhase = "finished";
+  pollStates = ["done", "not_sent"];
+  await new Promise((r) => setTimeout(r, 500));
+  tree = h.render(rollingPlan);
+  assert.equal(h.doneResults.length, 1, "finishes once server reports phase finished");
+  assert.deepEqual(
+    h.doneResults[0].steps.map((s) => s.outcome),
+    ["ok", "not_sent"],
+    "trusts per-node states once phase is finished",
+  );
+  h.unmount();
+}
+
+// 3h (R11). Cancel arriving before /run registers gets {cancelled:false} and retries until cancelled.
+{
+  let resolveRun;
+  let cancelCalls = 0;
+  const h = await mountSheetHarness({
+    realTimers: true,
+    runImpl: () =>
+      new Promise((res) => {
+        resolveRun = res;
+      }),
+    cancelImpl: async () => {
+      cancelCalls += 1;
+      return { cancelled: cancelCalls >= 3 };
+    },
+  });
+  let tree = h.render();
+  h.findAll(tree, (n) => n.type === "input")[0].props.onChange({ target: { value: "db1-prod" } });
+  tree = h.render();
+  h.findAll(tree, (n) => n.type === "button" && h.textOf(n).includes("Restart service"))[0].props.onClick();
+  tree = h.render();
+  const liveCancel = h.findAll(tree, (n) => n.type === "button" && h.textOf(n).includes("Cancel"))[0];
+  liveCancel.props.onClick();
+  await new Promise((r) => setTimeout(r, 450));
+  assert.ok(cancelCalls >= 3, `expected cancel retries until cancelled=true, got ${cancelCalls}`);
+  resolveRun({
+    schema: "remote-action-result-1.0",
+    action: "service_restart",
+    status: "refused",
+    outcome: "cancelled",
+    message: "Cancelled before SSH started. Nothing was run.",
+    audit_id: 12,
+    progress_id: "a".repeat(32),
+    steps: [{ profile_id: "p-db1", unit: "mysql.service", command: "sudo -n -- systemctl restart mysql.service", exit_code: null, outcome: "not_sent", output: "", truncated: false, reason: "Cancelled before SSH started. Nothing was run.", verification: null }],
+    after_report: null,
+  });
+  await new Promise(setImmediate);
+  tree = h.render();
+  assert.equal(h.doneResults.length, 1);
+  h.unmount();
+}
+
+// 3i (R11). Cancel retry stops cleanly and clears Cancelling if /run resolves first.
+{
+  let resolveRun;
+  let cancelCalls = 0;
+  const h = await mountSheetHarness({
+    realTimers: true,
+    runImpl: () =>
+      new Promise((res) => {
+        resolveRun = res;
+      }),
+    cancelImpl: async () => {
+      cancelCalls += 1;
+      return { cancelled: false };
+    },
+  });
+  let tree = h.render();
+  h.findAll(tree, (n) => n.type === "input")[0].props.onChange({ target: { value: "db1-prod" } });
+  tree = h.render();
+  h.findAll(tree, (n) => n.type === "button" && h.textOf(n).includes("Restart service"))[0].props.onClick();
+  tree = h.render();
+  const liveCancel = h.findAll(tree, (n) => n.type === "button" && h.textOf(n).includes("Cancel"))[0];
+  liveCancel.props.onClick();
+  await new Promise((r) => setTimeout(r, 40));
+  resolveRun({
+    schema: "remote-action-result-1.0",
+    action: "service_restart",
+    status: "done",
+    outcome: "ok",
+    message: "Restarted.",
+    audit_id: 13,
+    progress_id: "a".repeat(32),
+    steps: [{ profile_id: "p-db1", unit: "mysql.service", command: "sudo -n -- systemctl restart mysql.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", main_pid: 208, sql_answered: true, proof_status: "proved" } }],
+    after_report: null,
+  });
+  await new Promise(setImmediate);
+  tree = h.render();
+  const callsAtDone = cancelCalls;
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(cancelCalls, callsAtDone, "cancel retries must stop once result arrives");
+  assert.match(h.textOf(tree), /Done/);
+  h.unmount();
+}
+
+// 3j (R11). HTTP 4xx cancel refusal resets the button from Cancelling back to Cancel.
+{
+  let resolveRun;
+  const h = await mountSheetHarness({
+    realTimers: true,
+    runImpl: () =>
+      new Promise((res) => {
+        resolveRun = res;
+      }),
+    cancelImpl: async () => {
+      throw new ApiError("This service action belongs to another connection or request.", 400, { code: "not_owner" });
+    },
+  });
+  let tree = h.render();
+  h.findAll(tree, (n) => n.type === "input")[0].props.onChange({ target: { value: "db1-prod" } });
+  tree = h.render();
+  h.findAll(tree, (n) => n.type === "button" && h.textOf(n).includes("Restart service"))[0].props.onClick();
+  tree = h.render();
+  const liveCancel = h.findAll(tree, (n) => n.type === "button" && h.textOf(n).includes("Cancel"))[0];
+  liveCancel.props.onClick();
+  await new Promise((r) => setTimeout(r, 30));
+  tree = h.render();
+  const cancelBtnAfter = h.findAll(tree, (n) => n.type === "button" && h.textOf(n).includes("Cancel"))[0];
+  assert.equal(cancelBtnAfter.props.disabled, false, "4xx cancel refusal must clear Cancelling state");
+  assert.equal(h.textOf(cancelBtnAfter), "Cancel");
+  resolveRun({
+    schema: "remote-action-result-1.0",
+    action: "service_restart",
+    status: "done",
+    outcome: "ok",
+    message: "Restarted.",
+    audit_id: 14,
+    progress_id: "a".repeat(32),
+    steps: [{ profile_id: "p-db1", unit: "mysql.service", command: "sudo -n -- systemctl restart mysql.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", main_pid: 208, sql_answered: true, proof_status: "proved" } }],
+    after_report: null,
+  });
+  await new Promise(setImmediate);
   h.unmount();
 }
 

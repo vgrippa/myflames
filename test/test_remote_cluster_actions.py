@@ -377,7 +377,7 @@ class ClusterActionsHarness(unittest.TestCase):
             self.host_show[host] = _show_block(unit='mariadb.service', pid=os_pid, started='@1700000000')
             self.host_boot_show[host] = _show_block(
                 unit='mysql@bootstrap.service', active='inactive', sub='dead', pid=0, started='')
-            self.host_sudo_ok[host] = {'restart', 'start', 'stop', 'galera_new_cluster'}
+            self.host_sudo_ok[host] = {'restart', 'start', 'stop', 'restart_all', 'galera_new_cluster'}
 
         self.store.save_connection_group(self.GROUP_NAME, ['n1', 'n2', 'n3'])
         for pid in ('n1', 'n2', 'n3'):
@@ -551,13 +551,16 @@ class ClusterActionsHarness(unittest.TestCase):
                 return {'exit_code': 1, 'output': 'sudo: a password is required\n',
                         'truncated': False, 'outcome': 'error', 'reason': None}
             if argv[:6] == ['sudo', '-n', '-l', '-l', '--', 'systemctl']:
-                verb, unit = argv[6], argv[7]
+                if len(argv) == 9 and argv[6:8] == ['start', '--no-block']:
+                    verb, cmd_verb, unit = 'restart_all', 'start --no-block', argv[8]
+                else:
+                    verb, cmd_verb, unit = argv[6], argv[6], argv[7]
                 ov = self.host_sudo_override.get((host, verb, unit)) or self.host_sudo_override.get((host, verb))
                 if ov is not None:
                     return dict(ov)
                 key = (verb, unit) if unit == galera_host.BOOTSTRAP_UNIT else verb
                 if key in self.host_sudo_ok[host] or verb in self.host_sudo_ok[host]:
-                    return {'exit_code': 0, 'output': _sudo_1915(verb, unit),
+                    return {'exit_code': 0, 'output': _sudo_1915(cmd_verb, unit),
                             'truncated': False, 'outcome': 'ok', 'reason': None}
                 return {'exit_code': 1, 'output': 'sudo: a password is required\n',
                         'truncated': False, 'outcome': 'error', 'reason': None}
@@ -592,7 +595,7 @@ class ClusterActionsHarness(unittest.TestCase):
                 version='8.0.39-30.1', now='1700000205', uptime='5')
             self.host_sftp[host]['/run/mysqld/mysqld.pid'] = ('%d\n' % new_pid).encode('utf-8')
         elif argv[:5] == ['sudo', '-n', '--', 'systemctl', 'start']:
-            unit = argv[5]
+            unit = argv[6] if len(argv) == 7 and argv[5] == '--no-block' else argv[5]
             self.host_show[host] = _show_block(unit=unit, pid=new_pid, started=new_started)
             self.host_sql[host] = _galera_sql_state(
                 host, new_pid, info['gcomm'], state_uuid=STATE_UUID, cluster_size=3, cluster_weight=3,
@@ -707,7 +710,7 @@ class Phase3HappyPathsTests(ClusterActionsHarness):
 
         planned = remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
         self.assertEqual(planned['typed_guard'], 'galera-3')
-        self.assertEqual(planned['commands'][0]['argv'], ['sudo', '-n', '--', 'systemctl', 'start', 'mariadb.service'])
+        self.assertEqual(planned['commands'][0]['argv'], ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', 'mariadb.service'])
         self.assertEqual(planned['cluster_impact']['primary_synced_peers'], 2)
 
         res = remote_cluster_actions.run(self._run_payload(planned, typed='galera-3'), self.workspace)
@@ -1637,9 +1640,9 @@ class Phase3AbuseTests(ClusterActionsHarness):
             remote_cluster_actions.acknowledge({'connection': self._conn_dict('n1'), 'profile_id': 'n1'}, self.workspace)
         self.assertEqual(ctx.exception.code, 'too_soon')
 
-        # Backdate spawned_at past RUN_TIMEOUT + PENDING_MARGIN -> acknowledge clears claim.
+        # Backdate spawned_at past SSH + verification + after-report + PENDING_MARGIN -> acknowledge clears claim.
         old_ts = (datetime.datetime.now(datetime.timezone.utc)
-                  - datetime.timedelta(seconds=cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 30)).isoformat()
+                  - datetime.timedelta(seconds=2000)).isoformat()
         conn = self.store._transaction()
         try:
             row = conn.execute('SELECT target FROM audit WHERE id = ?', (stale_audit.id,)).fetchone()

@@ -2458,7 +2458,8 @@ def run(payload, workspace):
         # Command exited 0: run bounded cancellable verification.
         progress.set('reading', ['done'])
         verification, _proved = _verify_after(workspace, pre, event)
-        after_report = _read_after_report(workspace, pre) if verification.get('state') == 'verified' else None
+        vstate = verification.get('state')
+        after_report = _read_after_report(workspace, pre) if vstate == 'verified' else None
         msg = verification.get('detail') or ('%s completed.' % pre['label'])
         after = {
             'exit_code': exit_code,
@@ -2466,6 +2467,9 @@ def run(payload, workspace):
             'output_preview': output_preview,
             'verification': verification,
         }
+        audit_outcome = vstate if vstate in ('failed', 'timeout', 'cancelled', 'joining') else 'ok'
+        prog_states = ['failed'] if vstate == 'failed' else ['done']
+        prog_status = 'failed' if vstate == 'failed' else 'done'
         response = {
             'schema': RESULT_SCHEMA,
             'action': action,
@@ -2487,8 +2491,8 @@ def run(payload, workspace):
             }],
             'after_report': after_report,
         }
-        progress.set('finished', ['done'], 'done')
-        audit.complete('ok', outcome='ok', message=msg, after=after)
+        progress.set('finished', prog_states, prog_status)
+        audit.complete('ok', outcome=audit_outcome, message=msg, after=after)
         return response
 
     except BaseException as exc:
@@ -2552,7 +2556,7 @@ def cancel(payload, workspace):
 
 
 def acknowledge(payload, workspace):
-    """Resolve abandoned pending host-command audits after RUN_TIMEOUT + PENDING_MARGIN."""
+    """Resolve abandoned pending host-command audits after SSH, verification and after-report wait."""
     _check_workspace(workspace)
     _check_fields(payload, ACK_FIELDS)
     connection = _check_connection_dict(payload['connection'])
@@ -2601,8 +2605,18 @@ def acknowledge(payload, workspace):
                     )
             now = datetime.datetime.now(datetime.timezone.utc)
             for row in rows:
-                spawned_at = (row.get('target') or {}).get('spawned_at')
+                row_target = row.get('target') or {}
+                spawned_at = row_target.get('spawned_at') if isinstance(row_target, dict) else None
                 wait = cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN
+                if row.get('operation') in (OPERATION, CLUSTER_OPERATION):
+                    action_name = row_target.get('action') if isinstance(row_target, dict) else None
+                    ckind = row_target.get('cluster_kind') if isinstance(row_target, dict) else None
+                    is_galera = (ckind == 'galera'
+                                 or (isinstance(action_name, str) and action_name.startswith('galera_')))
+                    verify_wait = VERIFY_GALERA_TIMEOUT_S if is_galera else VERIFY_TIMEOUT_S
+                    verify_poll_grace = 2 * SSH_READ_TIMEOUT + 2 * SQL_TIMEOUT + SSH_READ_TIMEOUT
+                    after_report_wait = SQL_TIMEOUT + 11 * remote_service.TIMEOUT
+                    wait += verify_wait + verify_poll_grace + after_report_wait
                 if spawned_at is None:
                     wait += cluster_recovery.PRE_SPAWN_TIMEOUT
                 try:

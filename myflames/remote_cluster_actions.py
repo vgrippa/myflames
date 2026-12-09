@@ -1038,8 +1038,11 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
                     fix='Verify that the linked SSH host is the same Galera node.',
                 )
 
-        # 5. Build argv, check transport trust, verify exact sudo for start.
-        argv = ['sudo', '-n', '--', 'systemctl', 'start', unit]
+        # 5. Build argv, check transport trust, verify exact sudo for start --no-block.
+        # Engine: mariadb-server/sql/wsrep_sst.cc:162-178 extends systemd startup timeout
+        # during joiner SST and mysqld.cc:6656-6657 sends READY=1 only after SST completes,
+        # so a blocking `systemctl start` stalls past the 900 s SSH cap on long SSTs.
+        argv = ['sudo', '-n', '--', 'systemctl', 'start', '--no-block', unit]
         try:
             command = galera_host._command(argv, remote_action=True)
         except ValueError as exc:
@@ -1048,14 +1051,14 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
             transport = cluster_recovery._transport_trust(ssh, trust, argv)
         except ValueError as exc:
             raise RemoteActionRefusal(str(exc), code='transport_untrusted') from None
-        verb_sudo, sudo_matched = remote_service.check_sudo_verb(run_ro, ssh['user'], unit, verb='start')
+        verb_sudo, sudo_matched = remote_service.check_sudo_verb(run_ro, ssh['user'], unit, verb='restart_all')
         if verb_sudo['status'] != 'ok':
             raise RemoteActionRefusal(
                 verb_sudo['detail'],
                 code='sudo_' + verb_sudo['status'],
-                fix=('Install sudo and grant passwordless sudo for systemctl start %s.' % unit
+                fix=('Install sudo and grant passwordless sudo for systemctl start --no-block %s.' % unit
                      if verb_sudo['status'] == 'missing' else
-                     'Grant passwordless sudo for systemctl start %s on this host.' % unit),
+                     'Grant passwordless sudo for systemctl start --no-block %s on this host.' % unit),
                 sudoers_line=verb_sudo.get('sudoers_line'),
             )
 
@@ -1252,13 +1255,13 @@ def _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=Non
             'service': chosen,
             'unit': unit,
             'verify_unit': unit,
-            'verb': 'start',
+            'verb': 'restart_all',
             'label': ACTIONS['galera_rejoin']['label'],
             'argv': argv,
             'command': command,
             'proof': proof_out,
             'proof_facts': proof_facts,
-            'sudo': dict(verb_sudo, verb='start', matched_command=sudo_matched),
+            'sudo': dict(verb_sudo, verb='restart_all', matched_command=sudo_matched),
             'sudo_matched': sudo_matched,
             'cluster_impact': cluster_impact,
             'cluster_kind': 'galera',
@@ -3212,17 +3215,42 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
         verification, _proved = _verify_cluster_node(workspace, verify_ctx, event)
         if verify_ctx.get('verified_link_core') is not None:
             pre['verified_link_core'] = verify_ctx['verified_link_core']
-        after_report = _read_after_report(workspace, pre) if verification.get('state') == 'verified' else None
+        vstate = verification.get('state')
+        after_report = _read_after_report(workspace, pre) if vstate == 'verified' else None
         msg = verification.get('detail') or ('%s completed.' % pre['label'])
         after = {
             'exit_code': exit_code, 'output_sha256': output_sha256,
             'output_preview': output_preview, 'verification': verification,
         }
+        if vstate == 'failed':
+            res_status = 'failed' if action in ('galera_rejoin', 'galera_bootstrap') else 'done'
+            res_outcome = 'failed'
+            prog_states = ['failed']
+            prog_status = 'failed'
+            audit_outcome = 'failed'
+        elif vstate == 'timeout':
+            res_status = 'done'
+            res_outcome = 'timeout'
+            prog_states = ['done']
+            prog_status = 'done'
+            audit_outcome = 'timeout'
+        elif vstate in ('cancelled', 'joining'):
+            res_status = 'done'
+            res_outcome = 'ok'
+            prog_states = ['done']
+            prog_status = 'done'
+            audit_outcome = vstate
+        else:
+            res_status = 'done'
+            res_outcome = 'ok'
+            prog_states = ['done']
+            prog_status = 'done'
+            audit_outcome = 'ok'
         response = {
             'schema': RESULT_SCHEMA,
             'action': action,
-            'status': 'done',
-            'outcome': 'ok',
+            'status': res_status,
+            'outcome': res_outcome,
             'message': msg,
             'audit_id': audit.id,
             'progress_id': progress_id,
@@ -3234,8 +3262,8 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
             }],
             'after_report': after_report,
         }
-        progress.set('finished', ['done'], 'done')
-        audit.complete('ok', outcome='ok', message=msg, after=after)
+        progress.set('finished', prog_states, prog_status)
+        audit.complete('ok', outcome=audit_outcome, message=msg, after=after)
         return response
 
     except BaseException as exc:

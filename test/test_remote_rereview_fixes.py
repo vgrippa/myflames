@@ -660,10 +660,10 @@ class ClusterReReviewFixesTests(ClusterActionsHarness):
             remote_actions.acknowledge({'connection': alt_conn, 'profile_id': 'n2-alias'}, ws2)
         self.assertEqual(ctx_alias_early.exception.code, 'too_soon')
 
-        # Age attempted_at and spawned_at past RUN_TIMEOUT + PENDING_MARGIN.
+        # Age attempted_at and spawned_at past SSH + verification + after-report + PENDING_MARGIN.
         old_iso = (
             datetime.datetime.now(datetime.timezone.utc)
-            - datetime.timedelta(seconds=cluster_recovery.RUN_TIMEOUT + cluster_recovery.PENDING_MARGIN + 60)
+            - datetime.timedelta(seconds=2000)
         ).isoformat()
         conn = store1._transaction()
         try:

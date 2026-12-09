@@ -28,6 +28,7 @@ import {
 import "./service.css";
 
 const PROGRESS_POLL_MS = 400;
+const CANCEL_RETRY_MS = 150;
 const OPEN_AUDIT_EVENT = "myflames-open-audit";
 const DEFAULT_BOOTSTRAP_ACK =
   "Confirm that no node or partition was bootstrapped separately and both quorum overrides, " +
@@ -206,6 +207,15 @@ export function remoteOutcomeSummary(result: RemoteActionResult): RemoteOutcomeS
     };
   }
   const verifications = result.steps.map((s) => s.verification?.state).filter(Boolean);
+  if (verifications.includes("failed")) {
+    return {
+      tone: "problem",
+      label: "Failed",
+      detail: result.message || "Verification failed after the host command ran.",
+      isUnknown: false,
+      isPartial: false,
+    };
+  }
   if (verifications.includes("joining")) {
     return {
       tone: "watch",
@@ -217,8 +227,7 @@ export function remoteOutcomeSummary(result: RemoteActionResult): RemoteOutcomeS
   }
   if (
     verifications.includes("timeout") ||
-    verifications.includes("cancelled") ||
-    verifications.includes("failed")
+    verifications.includes("cancelled")
   ) {
     return {
       tone: "watch",
@@ -337,6 +346,7 @@ export function unknownRemoteActionResult(
   plan: RemoteActionPlan,
   err: unknown,
   progressStates?: string[],
+  progressPhase?: string,
 ): RemoteActionResult {
   const info = remoteActionErrorInfo(err);
   const rawMessage = (info.message || "No answer arrived from the workspace server.").replace(/\.+$/, "");
@@ -344,7 +354,9 @@ export function unknownRemoteActionResult(
     ? info.message
     : `Outcome unknown: the command may have run on the host (${rawMessage}).`;
   const hasPerStepStates =
-    Array.isArray(progressStates) && progressStates.length === plan.commands.length;
+    progressPhase === "finished" &&
+    Array.isArray(progressStates) &&
+    progressStates.length === plan.commands.length;
   return {
     schema: "remote-action-result-1.0",
     action: plan.action,
@@ -669,8 +681,16 @@ function runningPhaseText(
   progress: PolledProgress | null,
   elapsedS: number,
   cancelling: boolean,
+  replyLost = false,
 ): string {
+  const targetHost = isRollingRemotePlan(plan) ? "the cluster hosts" : plan.ssh_target;
+  if (cancelling && replyLost) {
+    return `The run reply was lost; cancelling… this action may still run on ${targetHost}. (${elapsedS} s)`;
+  }
   if (cancelling) return `Cancelling… (${elapsedS} s elapsed)`;
+  if (replyLost) {
+    return `The run reply was lost; this action may still run on ${targetHost}. Checking progress… (${elapsedS} s)`;
+  }
   const phase = progress?.phase;
   if (phase === "checking") return `Re-checking target, host keys and sudo… (${elapsedS} s)`;
   if (phase === "sending") {
@@ -704,6 +724,7 @@ export function RemoteActionSheet({
   const [ackChecked, setAckChecked] = useState(false);
   const [running, setRunning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [replyLost, setReplyLost] = useState(false);
   const [progress, setProgress] = useState<PolledProgress | null>(null);
   const [elapsedS, setElapsedS] = useState(0);
   const [result, setResult] = useState<RemoteActionResult | null>(null);
@@ -713,8 +734,15 @@ export function RemoteActionSheet({
 
   const runningRef = useRef(false);
   runningRef.current = running;
+  const replyLostRef = useRef(false);
+  replyLostRef.current = replyLost;
+  const lostRunErrRef = useRef<unknown>(null);
+  const runSeqRef = useRef(0);
   const sentRef = useRef(false);
   const cancelPostedRef = useRef(false);
+  const cancelInFlightRef = useRef(false);
+  const cancelSucceededRef = useRef(false);
+  const cancelTimerRef = useRef<number | null>(null);
   const tokenActiveRef = useRef(Boolean(plan.review_token));
   const mountedRef = useRef(true);
   const onDoneRef = useRef(onDone);
@@ -723,6 +751,40 @@ export function RemoteActionSheet({
   latestPlanRef.current = plan;
   const latestConnectionRef = useRef(connection);
   latestConnectionRef.current = connection;
+
+  function clearCancelRetry() {
+    if (cancelTimerRef.current !== null) {
+      window.clearTimeout?.(cancelTimerRef.current);
+      cancelTimerRef.current = null;
+    }
+    cancelInFlightRef.current = false;
+  }
+
+  function finalizeLostReply(snap?: PolledProgress | null) {
+    if (!mountedRef.current || !replyLostRef.current) return;
+    const err = lostRunErrRef.current;
+    const finalStates =
+      snap?.phase === "finished" &&
+      Array.isArray(snap.states) &&
+      snap.states.length === latestPlanRef.current.commands.length
+        ? snap.states
+        : undefined;
+    clearCancelRetry();
+    runSeqRef.current += 1;
+    replyLostRef.current = false;
+    runningRef.current = false;
+    setReplyLost(false);
+    setRunning(false);
+    setCancelling(false);
+    const unknownOutcome = unknownRemoteActionResult(
+      latestPlanRef.current,
+      err,
+      finalStates,
+      snap?.phase,
+    );
+    setResult(unknownOutcome);
+    onDoneRef.current?.(unknownOutcome);
+  }
 
   // Reset form state if a new plan arrives while mounted, revoking any previous unused token.
   const prevTokenRef = useRef(plan.review_token);
@@ -733,12 +795,19 @@ export function RemoteActionSheet({
       }
       prevTokenRef.current = plan.review_token;
       tokenActiveRef.current = Boolean(plan.review_token);
+      clearCancelRetry();
+      runSeqRef.current += 1;
       sentRef.current = false;
       cancelPostedRef.current = false;
+      cancelSucceededRef.current = false;
+      replyLostRef.current = false;
+      lostRunErrRef.current = null;
+      runningRef.current = false;
       setTyped("");
       setAckChecked(false);
       setRunning(false);
       setCancelling(false);
+      setReplyLost(false);
       setProgress(null);
       setElapsedS(0);
       setResult(null);
@@ -757,21 +826,64 @@ export function RemoteActionSheet({
   }
 
   function postCancel() {
-    if (cancelPostedRef.current) return;
+    if (cancelSucceededRef.current || cancelInFlightRef.current || !runningRef.current) return;
+    cancelInFlightRef.current = true;
     cancelPostedRef.current = true;
     setCancelling(true);
-    void remoteActionCancel({
-      connection: latestConnectionRef.current,
-      profile_id: latestPlanRef.current.profile_id,
-      progress_id: latestPlanRef.current.progress_id,
-    }).catch(() => {});
+    const seq = runSeqRef.current;
+
+    async function attemptCancel() {
+      if (!mountedRef.current || !runningRef.current || runSeqRef.current !== seq) {
+        if (runSeqRef.current === seq) cancelInFlightRef.current = false;
+        return;
+      }
+      try {
+        const res = await remoteActionCancel({
+          connection: latestConnectionRef.current,
+          profile_id: latestPlanRef.current.profile_id,
+          progress_id: latestPlanRef.current.progress_id,
+        });
+        if (!mountedRef.current || !runningRef.current || runSeqRef.current !== seq) {
+          if (runSeqRef.current === seq) cancelInFlightRef.current = false;
+          return;
+        }
+        if (res?.cancelled === true) {
+          cancelSucceededRef.current = true;
+          cancelInFlightRef.current = false;
+          return;
+        }
+      } catch (err) {
+        if (!mountedRef.current || !runningRef.current || runSeqRef.current !== seq) {
+          if (runSeqRef.current === seq) cancelInFlightRef.current = false;
+          return;
+        }
+        const info = remoteActionErrorInfo(err);
+        if (info.status !== null && info.status >= 400 && info.status < 500) {
+          cancelInFlightRef.current = false;
+          cancelPostedRef.current = false;
+          setCancelling(false);
+          return;
+        }
+      }
+      if (!mountedRef.current || !runningRef.current || runSeqRef.current !== seq) {
+        if (runSeqRef.current === seq) cancelInFlightRef.current = false;
+        return;
+      }
+      cancelTimerRef.current = window.setTimeout(() => {
+        cancelTimerRef.current = null;
+        void attemptCancel();
+      }, CANCEL_RETRY_MS);
+    }
+
+    void attemptCancel();
   }
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (runningRef.current && !cancelPostedRef.current) {
+      clearCancelRetry();
+      if (runningRef.current && !cancelSucceededRef.current) {
         cancelPostedRef.current = true;
         void remoteActionCancel({
           connection: latestConnectionRef.current,
@@ -815,6 +927,7 @@ export function RemoteActionSheet({
       setElapsedS(Math.max(0, Math.round((Date.now() - started) / 1000)));
     }, 1000);
     let stopped = false;
+    let pollFailures = 0;
     async function poll() {
       while (!stopped && mountedRef.current) {
         await new Promise((resolve) => window.setTimeout(resolve, PROGRESS_POLL_MS));
@@ -823,8 +936,23 @@ export function RemoteActionSheet({
           const snap = await api<PolledProgress>("live/action/progress", {
             progress_id: plan.progress_id,
           });
-          if (!stopped && mountedRef.current) setProgress(snap);
+          if (stopped || !mountedRef.current) return;
+          pollFailures = 0;
+          setProgress(snap);
+          if (replyLostRef.current && (snap?.phase === "finished" || snap?.phase === "unknown")) {
+            stopped = true;
+            finalizeLostReply(snap);
+            return;
+          }
         } catch {
+          if (replyLostRef.current) {
+            pollFailures += 1;
+            if (pollFailures >= 3) {
+              stopped = true;
+              finalizeLostReply(null);
+              return;
+            }
+          }
           // Progress only describes an active run; /run's own response decides.
         }
       }
@@ -847,11 +975,18 @@ export function RemoteActionSheet({
 
   async function handleConfirm() {
     if (!confirmEnabled) return;
+    clearCancelRetry();
+    runSeqRef.current += 1;
     sentRef.current = true;
     tokenActiveRef.current = false;
     cancelPostedRef.current = false;
+    cancelSucceededRef.current = false;
+    replyLostRef.current = false;
+    lostRunErrRef.current = null;
+    runningRef.current = true;
     setRunning(true);
     setCancelling(false);
+    setReplyLost(false);
     setProgress(null);
     const runOptions = effectiveRemoteRunOptions(plan, ackChecked, options);
     try {
@@ -865,8 +1000,13 @@ export function RemoteActionSheet({
         progress_id: plan.progress_id,
       });
       if (!mountedRef.current) return;
+      clearCancelRetry();
+      runSeqRef.current += 1;
+      runningRef.current = false;
+      replyLostRef.current = false;
       setRunning(false);
       setCancelling(false);
+      setReplyLost(false);
       setResult(outcome);
       onDoneRef.current?.(outcome);
     } catch (err) {
@@ -874,8 +1014,13 @@ export function RemoteActionSheet({
       const info = remoteActionErrorInfo(err);
       // HTTP 400 refusal before SSH started (nothing was run).
       if (info.status !== null && info.status < 500 && !info.unknownOutcome) {
+        clearCancelRetry();
+        runSeqRef.current += 1;
+        runningRef.current = false;
+        replyLostRef.current = false;
         setRunning(false);
         setCancelling(false);
+        setReplyLost(false);
         const refusedOutcome: RemoteActionResult = {
           schema: "remote-action-result-1.0",
           action: plan.action,
@@ -901,24 +1046,52 @@ export function RemoteActionSheet({
         onDoneRef.current?.(refusedOutcome);
         return;
       }
-      // HTTP 500 RunOutcomeUnknown or dropped network reply -> unknown (it may have run).
-      let finalStates: string[] | undefined;
-      if (isRollingRemotePlan(plan)) {
-        try {
-          const snap = await api<PolledProgress>("live/action/progress", {
-            progress_id: plan.progress_id,
-          });
-          if (Array.isArray(snap?.states) && snap.states.length === plan.commands.length) {
-            finalStates = snap.states;
-          }
-        } catch {
-          // Fallback marks all steps unknown below.
+      // HTTP 500 RunOutcomeUnknown or dropped network reply -> check progress, keep polling if still running.
+      try {
+        const snap = await api<PolledProgress>("live/action/progress", {
+          progress_id: plan.progress_id,
+        });
+        if (!mountedRef.current) return;
+        if (
+          (info.status === null || !info.unknownOutcome) &&
+          (snap?.phase === "received" ||
+            snap?.phase === "checking" ||
+            snap?.phase === "sending" ||
+            snap?.phase === "reading")
+        ) {
+          lostRunErrRef.current = err;
+          replyLostRef.current = true;
+          setReplyLost(true);
+          setProgress(snap);
+          return;
         }
+        clearCancelRetry();
+        runSeqRef.current += 1;
+        runningRef.current = false;
+        replyLostRef.current = false;
+        setRunning(false);
+        setCancelling(false);
+        setReplyLost(false);
+        const unknownOutcome = unknownRemoteActionResult(
+          plan,
+          err,
+          snap?.states,
+          snap?.phase,
+        );
+        setResult(unknownOutcome);
+        onDoneRef.current?.(unknownOutcome);
+        return;
+      } catch {
         if (!mountedRef.current) return;
       }
+      clearCancelRetry();
+      runSeqRef.current += 1;
+      runningRef.current = false;
+      replyLostRef.current = false;
       setRunning(false);
       setCancelling(false);
-      const unknownOutcome = unknownRemoteActionResult(plan, err, finalStates);
+      setReplyLost(false);
+      const unknownOutcome = unknownRemoteActionResult(plan, err);
       setResult(unknownOutcome);
       onDoneRef.current?.(unknownOutcome);
     }
@@ -1004,6 +1177,9 @@ export function RemoteActionSheet({
 
   const stepLiveStates = plan.commands.map((_c, idx) => {
     const raw = progress?.states?.[idx];
+    if (replyLost && progress?.phase !== "finished") {
+      return "unknown";
+    }
     return raw || "waiting";
   });
 
@@ -1208,7 +1384,7 @@ export function RemoteActionSheet({
           <>
             <p className="action-phase" role="status" aria-live="polite">
               <span className="spinner" aria-hidden="true" />{" "}
-              {runningPhaseText(plan, progress, elapsedS, cancelling)}
+              {runningPhaseText(plan, progress, elapsedS, cancelling, replyLost)}
             </p>
             <ol className="action-steps" aria-label="Host commands and their state">
               {plan.commands.map((cmd, idx) => {
@@ -1513,7 +1689,11 @@ export function RemoteActionSheet({
 
       <div className="dialog-actions sheet-actions">
         <span className="sheet-progress" role="status" aria-live="polite" data-busy={running || undefined}>
-          {running && <span className="sheet-progress-text">{cancelling ? "Cancelling" : "Running on host"}</span>}
+          {running && (
+            <span className="sheet-progress-text">
+              {cancelling ? "Cancelling" : replyLost ? "Reply lost; checking progress" : "Running on host"}
+            </span>
+          )}
         </span>
         <div className="sheet-buttons">
           {result ? (
