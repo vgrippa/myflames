@@ -1650,7 +1650,9 @@ class TestReplicationSkipAuditScrub(unittest.TestCase):
                 self.assertNotIn(SKIP_PW, text or '', name)
         self.assertNotIn(SKIP_PW.encode('utf-8'), self.path.read_bytes())
         worker = records[ids['worker']]
-        omitted = dbops.CREDENTIAL_MESSAGE_OMITTED
+        # The number and replication.TEXT_HIDDEN, as the Replication view shows
+        # an applier text whose statement carried a credential.
+        from myflames.replication import TEXT_HIDDEN as omitted
         self.assertEqual(worker['target']['worker_error']['message'], 'ERROR 1064: ' + omitted)
         self.assertEqual(worker['target']['last_sql_error'], 'Worker 1 stopped: an earlier failure.')
         self.assertEqual(worker['after']['last_sql_error'], 'ERROR 1064: ' + omitted)

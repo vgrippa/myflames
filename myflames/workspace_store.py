@@ -4230,18 +4230,21 @@ _SKIP_UNKNOWN_ERRNO = 1064
 
 def _stored_error_text(text, number):
     """*text*, an applier error as a 3.7.0 audit row stored it, projected as
-    replication.display_error projects a raw text: the fixed credential
-    sentence when it hides the text, else None (the text stays). The stored
-    copy went through dbops.redact, so [redacted] stands where a credential
-    was; a same-length stand-in puts one back for the echo rule."""
-    from .dbops import CREDENTIAL_MESSAGE_OMITTED, REDACTED, _credential_message
-    from .replication import display_error
-    if not isinstance(text, str) or not text or CREDENTIAL_MESSAGE_OMITTED in text:
+    replication.display_error projects a raw text: the error number and
+    replication.TEXT_HIDDEN when the rule hides the text (TEXT_HIDDEN alone
+    for a number the row does not hold), else None (the text stays). The
+    stored copy went through dbops.redact, so [redacted] stands where a
+    credential was; a same-length stand-in puts one back for the rule."""
+    from .dbops import CREDENTIAL_MESSAGE_OMITTED, REDACTED
+    from .replication import TEXT_HIDDEN, display_error
+    if (not isinstance(text, str) or not text or TEXT_HIDDEN in text
+            or CREDENTIAL_MESSAGE_OMITTED in text):
         return None
     known = isinstance(number, int) and not isinstance(number, bool) and number > 0
     for probe in (text, text.replace(REDACTED, 'x' * len(REDACTED))):
-        if CREDENTIAL_MESSAGE_OMITTED in display_error(probe, number if known else _SKIP_UNKNOWN_ERRNO):
-            return _credential_message(text, number if known else None)
+        shown = display_error(probe, number if known else _SKIP_UNKNOWN_ERRNO)
+        if TEXT_HIDDEN in shown:
+            return shown if known else TEXT_HIDDEN
     return None
 
 

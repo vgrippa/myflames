@@ -24,6 +24,7 @@ try:
 except ImportError:
     from ._perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture
 from myflames import error_log as m, ui
+from myflames.replication import TEXT_HIDDEN
 from myflames.connector import ConnectorError
 
 START = '2026-10-19 20:26:00'
@@ -1088,6 +1089,8 @@ class TestCredentialProjection(LogCase):
                                               "ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK"), 1064),
             'plain': mysql_applier(query_error("Duplicate entry '5' for key 't.PRIMARY'", 'shop',
                                                'INSERT INTO t VALUES (5)'), 1062),
+            # Any other line goes through dbops.redact (synthetic text).
+            'other': "Statement quoted by a plugin: ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK",
         }
         # Client-range numbers are logged as ER_RPL_REPLICA_ERROR_INFO_FROM_DA
         # (MY-010584, M/sql/rpl_reporting.cc:178-181).
@@ -1097,22 +1100,25 @@ class TestCredentialProjection(LogCase):
              json.dumps({'msg': self.lines['hashed'], 'err_code': 10584})],
             ['2026-10-19 20:27:03.000000', 9, 'Error', 'MY-010584', 'Repl', self.lines['echo']],
             ['2026-10-19 20:27:04.000000', 9, 'Error', 'MY-010584', 'Repl', self.lines['plain']],
+            ['2026-10-19 20:27:05.000000', 9, 'Warning', 'MY-000004', 'Server', self.lines['other']],
         ]
         return conn
 
     def test_mysql_84_applier_lines_hide_the_password(self):
         report = self.report(self.mysql_conn())
         self.assert_no_secret(report)
-        created = self.message(report, "for 'u'@'%'")
-        self.assertIn("IDENTIFIED BY '[redacted]'", created)
-        self.assertTrue(created.startswith("Replica SQL for channel '': Worker 1 failed executing transaction "))
-        self.assertTrue(created.endswith(', Error_code: MY-001396'), created)
-        self.assertIn("AS '[redacted]'", self.message(report, "for 'v'@'%'"))
-        # The echo starts at the password: only the number's fixed sentence.
-        echo = self.message(report, 'MY-001064')
-        self.assertIn('ERROR 1064: The server\'s text is not stored because the statement carried a credential.', echo)
-        self.assertNotIn('ACCOUNT LOCK', echo)
-        self.assertTrue(echo.startswith("Replica SQL for channel '': "))
+        messages = [entry['message'] for entry in report['entries']]
+        # The statement carried a credential (IDENTIFIED BY, and the AS hash
+        # of the JSON sink's line): the server's prefix and suffix around the
+        # number and TEXT_HIDDEN, whatever the error number.
+        self.assertEqual([text for text in messages if 'MY-001396' in text],
+                         ["Replica SQL for channel '': ERROR 1396: %s Error_code: MY-001396" % TEXT_HIDDEN] * 2)
+        # The echo starts at the password.
+        self.assertEqual(self.message(report, 'MY-001064'),
+                         "Replica SQL for channel '': ERROR 1064: %s Error_code: MY-001064" % TEXT_HIDDEN)
+        # Not an applier line: the statement shows, redacted.
+        self.assertEqual(self.message(report, 'quoted by a plugin'),
+                         "Statement quoted by a plugin: ALTER USER u IDENTIFIED BY '[redacted]' ACCOUNT LOCK")
         # Ordinary lines read back unchanged.
         self.assertEqual(self.message(report, 'Duplicate entry'), self.lines['plain'])
         self.assertEqual(self.message(report, 'a note'), 'a note')
@@ -1163,18 +1169,19 @@ class TestCredentialProjection(LogCase):
         report = self.maria_report(''.join('2026-10-19 20:27:%02d 12 [ERROR] %s\n' % (n, line)
                                            for n, line in enumerate(lines)))
         self.assert_no_secret(report)
-        shown = self.message(report, "for 'u'@'%'")
-        self.assertIn("IDENTIFIED BY '[redacted]'", shown)
-        # The server's suffix is cut off before redaction, so it stays.
-        self.assertTrue(shown.endswith(", Gtid 0-1-42, Internal MariaDB error code: 1396"), shown)
-        echo_shown = self.message(report, 'Gtid 0-1-43')
-        self.assertEqual(echo_shown, "Master 'east': Slave SQL: ERROR 1064: The server's text is not stored because "
-                                     "the statement carried a credential. Gtid 0-1-43, Internal MariaDB error code: 1064")
-        self.assertIn("IDENTIFIED BY '[redacted]'", self.message(report, "for 'w'@'%'"))
-        # No error number left: the echo rule applies as for 1064 and 1231.
+        # The statement carried a credential: the server's prefix and suffix
+        # (cut off before redaction, so the GTID and number stay) around the
+        # number and TEXT_HIDDEN.
+        self.assertEqual(self.message(report, 'Gtid 0-1-42'),
+                         'Slave SQL: ERROR 1396: %s Gtid 0-1-42, Internal MariaDB error code: 1396' % TEXT_HIDDEN)
+        self.assertEqual(self.message(report, 'Gtid 0-1-43'),
+                         "Master 'east': Slave SQL: ERROR 1064: %s Gtid 0-1-43, Internal MariaDB error code: 1064"
+                         % TEXT_HIDDEN)
+        self.assertEqual(self.message(report, 'Gtid 0-1-44'),
+                         'Slave SQL: ERROR 1396: %s Gtid 0-1-44, Internal MariaDB error code: 1396' % TEXT_HIDDEN)
+        # No error number left: TEXT_HIDDEN alone.
         cut_shown = [e['message'] for e in report['entries'] if e['logged'] == '2026-10-19 20:27:04']
-        self.assertEqual(cut_shown, ["Slave SQL: The server's text is not stored because the statement carried "
-                                     "a credential."])
+        self.assertEqual(cut_shown, ['Slave SQL: ' + TEXT_HIDDEN])
         # Ordinary lines read back unchanged; levels and grouping come from the raw lines.
         self.assertEqual(self.message(report, 'Duplicate entry'), plain)
         self.assertEqual(self.message(report, 'Error running query'), aborted)

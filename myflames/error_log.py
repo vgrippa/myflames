@@ -171,7 +171,7 @@ def display_message(message, engine):
     dbops.redact reads the quote after a password as doubled and would hide
     the rest of the line. Every other message goes through dbops.redact.
     Unchanged text comes back as read."""
-    from .replication import display_error
+    from .replication import TEXT_HIDDEN, display_error
     prefix = (_MARIA_APPLIER if engine == 'mariadb' else _MYSQL_APPLIER).match(message)
     if prefix is None:
         return dbops.redact(message)
@@ -181,9 +181,9 @@ def display_message(message, engine):
         shown = display_error(body, int(end.group(2)))
     else:
         shown = display_error(body, _UNKNOWN_ERRNO)
-        if dbops.CREDENTIAL_MESSAGE_OMITTED in shown and dbops.CREDENTIAL_MESSAGE_OMITTED not in body:
+        if TEXT_HIDDEN in shown and TEXT_HIDDEN not in body:
             # The fixed sentence without a number the line did not give.
-            shown = dbops._credential_message(body)
+            shown = TEXT_HIDDEN
     if shown == body:
         return message
     if end is None:
