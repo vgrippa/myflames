@@ -31,7 +31,13 @@
         "commands": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/plan_command"}},
         "proof": {"$ref": "#/$defs/proof"},
         "sudo": {"$ref": "#/$defs/sudo"},
-        "cluster_impact": {"type": ["object", "null"]},
+        "cluster_impact": {
+          "type": ["object", "null"],
+          "properties": {
+            "requires_ack": {"type": ["string", "null"], "enum": ["no_separate_bootstrap", null]},
+            "acknowledgement": {"type": ["string", "null"]}
+          }
+        },
         "warnings": {"type": "array", "items": {"type": "string"}},
         "typed_guard": {"type": ["string", "null"]},
         "progress_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$"},

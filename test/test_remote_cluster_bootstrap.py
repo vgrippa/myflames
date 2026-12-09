@@ -31,6 +31,7 @@ from myflames import (
     connector,
     dbops,
     galera_host,
+    galera_recovery,
     remote_actions,
     remote_cluster_actions,
     remote_service,
@@ -1266,6 +1267,212 @@ class RMBR_A_F8_AuditTypedGuardAndSudoGapTests(BootstrapRejoinHarness):
             )
         self.assertEqual(ctx_unk.exception.code, 'sudo_unknown')
         self.assertEqual(self.write_cmds, [])
+
+
+class RMFA3_BootstrapAckAtRunTests(BootstrapRejoinHarness):
+    """Tests for RMF-A3: Galera bootstrap acknowledgement at run, not plan."""
+
+    def _setup_stopped_cluster(self):
+        self._stop_node('n1', seqno=300, safe=1)
+        self._stop_node('n2', seqno=290, safe=0)
+        self._stop_node('n3', seqno=280, safe=0)
+
+    def test_plan_without_ack_succeeds_with_requires_ack_and_matches_schema(self):
+        self._setup_stopped_cluster()
+        schema = json.loads(
+            (Path(__file__).resolve().parent.parent / 'docs' / 'schemas' / 'remote-action-1.0.json')
+            .read_text(encoding='utf-8')
+        )
+        from test_chart_data import validate
+        self.assertIn('requires_ack', (schema['$defs']['plan']['properties']['cluster_impact'].get('properties') or {}))
+
+        for plan_opts in ({}, {'ack': False}, {'ack': None}):
+            with self.subTest(plan_opts=plan_opts):
+                planned = remote_cluster_actions.plan(
+                    self._plan_payload('galera_bootstrap', pid='n1', options=plan_opts),
+                    self.workspace,
+                )
+                self.assertEqual(planned['action'], 'galera_bootstrap')
+                self.assertEqual(planned['cluster_impact']['requires_ack'], 'no_separate_bootstrap')
+                self.assertEqual(planned['cluster_impact']['acknowledgement'], galera_recovery._ACKNOWLEDGEMENT)
+                validate(planned, schema)
+        bad_impact = json.loads(json.dumps(planned))
+        bad_impact['cluster_impact']['requires_ack'] = 'bogus'
+        with self.assertRaises(AssertionError):
+            validate(bad_impact, schema)
+        self.assertEqual(self.write_cmds, [])
+
+    def test_run_without_ack_refuses_missing_ack_without_consuming_token_then_corrected_run_succeeds(self):
+        self._setup_stopped_cluster()
+        schema = json.loads(
+            (Path(__file__).resolve().parent.parent / 'docs' / 'schemas' / 'remote-action-1.0.json')
+            .read_text(encoding='utf-8')
+        )
+        from test_chart_data import validate
+        planned = remote_cluster_actions.plan(
+            self._plan_payload('galera_bootstrap', pid='n1', options={}),
+            self.workspace,
+        )
+        self.assertEqual(planned['cluster_impact']['requires_ack'], 'no_separate_bootstrap')
+        self.ro_cmds.clear()
+
+        for missing_opts in ({}, {'ack': False}, {'ack': None}):
+            with self.subTest(missing_opts=missing_opts):
+                res = remote_cluster_actions.run(
+                    self._run_payload(planned, typed='galera-1', options=missing_opts),
+                    self.workspace,
+                )
+                self._assert_audited_refusal(res, 'missing_ack')
+                self.assertEqual(res['steps'][0]['outcome'], 'not_sent')
+                validate(res, schema)
+                self.assertEqual(self.write_cmds, [])
+                self.assertEqual(self.ro_cmds, [])
+
+        # The review token and progress_id were NOT consumed, so the corrected run succeeds within window.
+        ok_res = remote_cluster_actions.run(
+            self._run_payload(planned, typed='galera-1', options={'ack': 'no_separate_bootstrap'}),
+            self.workspace,
+        )
+        self.assertEqual(ok_res['status'], 'done')
+        self.assertEqual(ok_res['outcome'], 'ok')
+        self.assertEqual(ok_res['steps'][0]['verification']['state'], 'verified')
+        validate(ok_res, schema)
+        self.assertEqual(len(self.write_cmds), 1)
+
+        # Once executed, the token is single-use and replay is refused even after stopping n1 again.
+        self._stop_node('n1', seqno=300, safe=1)
+        replay = remote_cluster_actions.run(
+            self._run_payload(planned, typed='galera-1', options={'ack': 'no_separate_bootstrap'}),
+            self.workspace,
+        )
+        self._assert_audited_refusal(replay, 'review')
+        self.assertEqual(len(self.write_cmds), 1)
+
+    def test_pxc_plan_without_ack_and_legacy_plan_with_ack_stay_valid(self):
+        self._configure_pxc_cluster()
+        self._setup_stopped_cluster()
+
+        # PXC plan without ack -> run without ack refused -> corrected run with ack='no_separate_bootstrap' succeeds.
+        pxc_plan = remote_cluster_actions.plan(
+            self._plan_payload('galera_bootstrap', pid='n1', options={}),
+            self.workspace,
+        )
+        self.assertEqual(pxc_plan['cluster_impact']['requires_ack'], 'no_separate_bootstrap')
+        refused = remote_cluster_actions.run(
+            self._run_payload(pxc_plan, typed='galera-1', options={}),
+            self.workspace,
+        )
+        self._assert_audited_refusal(refused, 'missing_ack')
+        self.assertEqual(self.write_cmds, [])
+        done = remote_cluster_actions.run(
+            self._run_payload(pxc_plan, typed='galera-1', options={'ack': 'no_separate_bootstrap'}),
+            self.workspace,
+        )
+        self.assertEqual(done['status'], 'done')
+        self.assertEqual(len(self.write_cmds), 1)
+
+        # A plan that already carries ack=True or ack='no_separate_bootstrap' remains valid for run.
+        self._setup_stopped_cluster()
+        self.host_boot_show['db1.example'] = _show_block(
+            unit='mysql@bootstrap.service', active='inactive', sub='dead', pid=0, started='')
+        legacy_plan = remote_cluster_actions.plan(
+            self._plan_payload('galera_bootstrap', pid='n1', options={'ack': True}),
+            self.workspace,
+        )
+        self.assertEqual(legacy_plan['cluster_impact']['requires_ack'], 'no_separate_bootstrap')
+        legacy_done = remote_cluster_actions.run(
+            self._run_payload(legacy_plan, typed='galera-1', options={'ack': 'no_separate_bootstrap'}),
+            self.workspace,
+        )
+        self.assertEqual(legacy_done['status'], 'done')
+        self.assertEqual(len(self.write_cmds), 2)
+
+    def test_token_cannot_drop_ack_or_tamper_options_and_expires_after_missing_ack(self):
+        from myflames import review_tokens
+        self._setup_stopped_cluster()
+
+        # 1. Tampered / unexpected options refused before store or SSH at both plan and run.
+        planned = remote_cluster_actions.plan(
+            self._plan_payload('galera_bootstrap', pid='n1', options={}),
+            self.workspace,
+        )
+        bad_bootstrap_opts = (
+            {'ack': 'wrong'},
+            {'ack': 1},
+            {'ack': ''},
+            {'ack': []},
+            {'order': ['n1']},
+            {'requires_ack': False},
+            {'ack': 'no_separate_bootstrap', 'extra': 1},
+            ['no_separate_bootstrap'],
+            'no_separate_bootstrap',
+            None,
+        )
+        for bad_opts in bad_bootstrap_opts:
+            with self.subTest(bad_opts=bad_opts):
+                plan_req = dict(self._plan_payload('galera_bootstrap', pid='n1'), options=bad_opts)
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_p:
+                    remote_cluster_actions.plan(plan_req, self.workspace)
+                self.assertEqual(ctx_p.exception.code, 'invalid_request')
+                run_req = dict(self._run_payload(planned, typed='galera-1'), options=bad_opts)
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_r:
+                    remote_cluster_actions.run(run_req, self.workspace)
+                self.assertEqual(ctx_r.exception.code, 'invalid_request')
+
+        # Other cluster actions refuse options={'ack': ...} too.
+        for other_action in ('galera_rejoin', 'galera_rolling_restart', 'ic_restart_member'):
+            with self.subTest(other_action=other_action):
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_o:
+                    remote_cluster_actions.plan(
+                        self._plan_payload(other_action, pid='n1', options={'ack': 'no_separate_bootstrap'}),
+                        self.workspace,
+                    )
+                self.assertEqual(ctx_o.exception.code, 'invalid_request')
+
+        # 2. Cannot drop requires_ack by replaying a galera_bootstrap token as galera_rejoin (or vice versa).
+        self.host_sql['db2.example'] = _galera_sql_state('db2.example', 102, GCOMM_2, cluster_size=1, cluster_weight=1)
+        self.host_show['db2.example'] = _show_block(unit='mariadb.service', pid=102, started='@1700000000')
+        rejoin_attempt = self._run_payload(planned, typed='galera-1', options={})
+        rejoin_attempt['action'] = 'galera_rejoin'
+        drop_res = remote_cluster_actions.run(rejoin_attempt, self.workspace)
+        self._assert_audited_refusal(drop_res, 'review')
+
+        rejoin_plan = remote_cluster_actions.plan(
+            self._plan_payload('galera_rejoin', pid='n1'),
+            self.workspace,
+        )
+        self._stop_node('n2', seqno=290, safe=0)
+        boot_attempt = self._run_payload(rejoin_plan, typed='galera-1', options={'ack': 'no_separate_bootstrap'})
+        boot_attempt['action'] = 'galera_bootstrap'
+        escalate_res = remote_cluster_actions.run(boot_attempt, self.workspace)
+        self._assert_audited_refusal(escalate_res, 'review')
+        self.assertEqual(self.write_cmds, [])
+
+        # 3. After missing_ack refusal, a corrected run past the 300s token window is refused.
+        mono = [1000.0]
+        wall = [1700000000.0]
+        self.workspace.review_tokens = review_tokens.ReviewTokens(
+            ttl=300, clock=lambda: mono[0], wall_clock=lambda: wall[0],
+        )
+        try:
+            exp_plan = remote_cluster_actions.plan(
+                self._plan_payload('galera_bootstrap', pid='n1', options={}),
+                self.workspace,
+            )
+            r_miss = remote_cluster_actions.run(
+                self._run_payload(exp_plan, typed='galera-1', options={}),
+                self.workspace,
+            )
+            self._assert_audited_refusal(r_miss, 'missing_ack')
+            mono[0] += 301.0
+            r_exp = remote_cluster_actions.run(
+                self._run_payload(exp_plan, typed='galera-1', options={'ack': 'no_separate_bootstrap'}),
+                self.workspace,
+            )
+            self._assert_audited_refusal(r_exp, 'review')
+            self.assertEqual(self.write_cmds, [])
+        finally:
+            self.workspace.review_tokens = review_tokens.ReviewTokens()
 
 
 if __name__ == '__main__':

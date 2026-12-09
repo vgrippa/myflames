@@ -104,6 +104,16 @@ def _check_cluster_action(action):
     return ACTIONS[action]
 
 
+def _require_bootstrap_ack():
+    """Refuse Galera bootstrap unless the explicit operator acknowledgement was sent."""
+    raise RemoteActionRefusal(
+        'Operator acknowledgement is required before bootstrapping a Galera Primary component. '
+        + galera_recovery._ACKNOWLEDGEMENT,
+        code='missing_ack',
+        fix=galera_recovery._ACKNOWLEDGEMENT,
+    )
+
+
 def _check_cluster_options(options, action, require_ack=True):
     """Validate strict options allowlist per cluster action before any store or SSH call."""
     if not isinstance(options, dict):
@@ -119,12 +129,7 @@ def _check_cluster_options(options, action, require_ack=True):
             return {'ack': BOOTSTRAP_ACK_ID}
         if raw_ack is None or raw_ack is False:
             if require_ack:
-                raise RemoteActionRefusal(
-                    'Operator acknowledgement is required before bootstrapping a Galera Primary component. '
-                    + galera_recovery._ACKNOWLEDGEMENT,
-                    code='missing_ack',
-                    fix=galera_recovery._ACKNOWLEDGEMENT,
-                )
+                _require_bootstrap_ack()
             return {'ack': None}
         raise RemoteActionRefusal(
             'ack must be true or "no_separate_bootstrap".',
@@ -1306,20 +1311,15 @@ def _classify_rank_refusal(reasons, evidence_nodes):
     return 'galera_bootstrap_refused'
 
 
-def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_event=None, check_read_cancel=False):
+def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_event=None, check_read_cancel=False,
+                                require_ack=False):
     """Preflight Galera/PXC bootstrap across the complete stopped topology inventory."""
     store = workspace.store
     ctx = _resolve_target(store, connection, profile_id)
     _require_topology(ctx, ACTIONS['galera_bootstrap']['label'])
     decision, typed_guard = _policy_decision(ctx)
-    ack = opts.get('ack')
-    if ack != BOOTSTRAP_ACK_ID:
-        raise RemoteActionRefusal(
-            'Operator acknowledgement is required before bootstrapping a Galera Primary component. '
-            + galera_recovery._ACKNOWLEDGEMENT,
-            code='missing_ack',
-            fix=galera_recovery._ACKNOWLEDGEMENT,
-        )
+    if require_ack and opts.get('ack') != BOOTSTRAP_ACK_ID:
+        _require_bootstrap_ack()
 
     # Step 1: Verify complete SSH links and Galera node records across EVERY topology member.
     member_meta = {}
@@ -1849,7 +1849,7 @@ def _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_
             'sudo_matched_command': sudo_matched,
             'cluster_snapshot_hash': cluster_recovery._hash(cluster_snapshot),
             'order': None,
-            'ack': ack,
+            'requires_ack': BOOTSTRAP_ACK_ID,
         }
         ssh_target = '%s@%s:%s' % (transport['user'], target_ssh['host'], target_ssh.get('port') or 22)
         return {
@@ -2698,7 +2698,8 @@ def plan(payload, workspace):
     elif action == 'galera_rejoin':
         pre = _preflight_galera_rejoin(workspace, connection, profile_id, check_read_cancel=True)
     elif action == 'galera_bootstrap':
-        pre = _preflight_galera_bootstrap(workspace, connection, profile_id, opts, check_read_cancel=True)
+        pre = _preflight_galera_bootstrap(
+            workspace, connection, profile_id, opts, check_read_cancel=True, require_ack=False)
     else:
         pre = _preflight_galera_rolling_restart(workspace, connection, profile_id, opts, check_read_cancel=True)
 
@@ -2875,6 +2876,8 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
 
         if action == 'galera_bootstrap':
             _require_topology(ctx, ACTIONS['galera_bootstrap']['label'])
+            if opts.get('ack') != BOOTSTRAP_ACK_ID:
+                _require_bootstrap_ack()
             # Atomically lock the topology and every member before preflight so two concurrent
             # bootstraps (or a peer service_start) cannot both pass preflight and spawn.
             boot_keys = [_topology_run_key(workspace, ctx['group_name']), _run_key(workspace, profile_id)]
@@ -2893,7 +2896,8 @@ def _run_single_cluster_action(payload, workspace, connection, profile_id, actio
         elif action == 'galera_rejoin':
             pre = _preflight_galera_rejoin(workspace, connection, profile_id, cancel_event=event, check_read_cancel=False)
         else:
-            pre = _preflight_galera_bootstrap(workspace, connection, profile_id, opts, cancel_event=event, check_read_cancel=False)
+            pre = _preflight_galera_bootstrap(
+                workspace, connection, profile_id, opts, cancel_event=event, check_read_cancel=False, require_ack=True)
 
         unit = pre['unit']
         command = pre['command']

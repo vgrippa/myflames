@@ -1404,13 +1404,27 @@ class Phase3AbuseTests(ClusterActionsHarness):
         self.assertEqual(self.write_cmds, [])
 
     def test_t7_galera_bootstrap_refusals(self):
-        # 1. Missing operator acknowledgement -> missing_ack.
+        # 1. Plan succeeds without ack (reporting requires_ack), run without ack refuses missing_ack
+        # with zero SSH spawns and token preserved for a corrected run with ack.
         self._stop_node('n1', seqno=200, safe=1)
         self._stop_node('n2', seqno=190, safe=0)
         self._stop_node('n3', seqno=180, safe=0)
-        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
-            remote_cluster_actions.plan(self._plan_payload('galera_bootstrap', pid='n1', options={}), self.workspace)
-        self.assertEqual(ctx.exception.code, 'missing_ack')
+        boot_plan = remote_cluster_actions.plan(
+            self._plan_payload('galera_bootstrap', pid='n1', options={}), self.workspace)
+        self.assertEqual(boot_plan['cluster_impact']['requires_ack'], 'no_separate_bootstrap')
+        no_ack = remote_cluster_actions.run(
+            self._run_payload(boot_plan, typed='galera-1', options={}), self.workspace)
+        self.assertEqual(no_ack['status'], 'refused')
+        self.assertEqual(no_ack['outcome'], 'missing_ack')
+        self.assertEqual(no_ack['steps'][0]['outcome'], 'not_sent')
+        self.assertEqual(self.write_cmds, [])
+        ok_after = remote_cluster_actions.run(
+            self._run_payload(boot_plan, typed='galera-1', options={'ack': 'no_separate_bootstrap'}),
+            self.workspace)
+        self.assertEqual(ok_after['status'], 'done')
+        self.assertEqual(len(self.write_cmds), 1)
+        self.write_cmds.clear()
+        self._stop_node('n1', seqno=200, safe=1)
 
         # 2. Another node has higher seqno -> galera_not_highest_seqno.
         self._stop_node('n1', seqno=200, safe=1)

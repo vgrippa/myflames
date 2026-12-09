@@ -666,11 +666,25 @@ class RemoteGaleraActionsLiveTest(_RemoteClusterActionsBase):
             self.assertEqual(before_parsed["mf-rgal-2"].get("safe_to_bootstrap"), "0", before_parsed)
             self.assertEqual(before_parsed["mf-rgal-3"].get("safe_to_bootstrap"), "0", before_parsed)
 
-            # 2. Bootstrap without operator acknowledgement is refused.
-            status, body = self._plan("galera_bootstrap", target_name="mf-rgal-1", active_name="mf-rgal-1", options={})
-            self.assertEqual(status, 400, self._redact(body))
-            self.assertEqual(body.get("code"), "missing_ack", self._redact(body))
-            self.assertNotIn("review_token", body)
+            # 2. Plan without ack succeeds with requires_ack, and run without ack is refused missing_ack.
+            no_ack_plan = self._plan_ok(
+                "galera_bootstrap",
+                target_name="mf-rgal-1",
+                active_name="mf-rgal-1",
+                options={},
+            )
+            self.assertEqual((no_ack_plan["cluster_impact"] or {}).get("requires_ack"), "no_separate_bootstrap")
+            no_ack_res = self._run_ok(no_ack_plan, active_name="mf-rgal-1", options={}, typed=None)
+            self.assertEqual(no_ack_res["status"], "refused", self._redact(no_ack_res))
+            self.assertEqual(no_ack_res["outcome"], "missing_ack", self._redact(no_ack_res))
+            self.assertEqual(no_ack_res["steps"][0]["outcome"], "not_sent", self._redact(no_ack_res))
+            for node in self.NODES:
+                after_digest, _ = self._grastate_info(node["name"])
+                self.assertEqual(
+                    after_digest,
+                    before_hashes[node["name"]],
+                    "%s grastate.dat changed after missing_ack refusal" % node["name"],
+                )
 
             # 3. Bootstrap on a lower-seqno peer (mf-rgal-2) is refused.
             status, body = self._plan(
