@@ -664,6 +664,9 @@ export function memberHostActions({
     label: string;
     remoteAction: RemoteActionId;
     description: string;
+    /** Why this one action is off even when the member's host link is fine. */
+    whyNot?: string;
+    fix?: string;
   }[] = galera
     ? [
         {
@@ -681,10 +684,16 @@ export function memberHostActions({
         {
           id: "host_galera_rejoin",
           label: "Start / Rejoin…",
-          remoteAction: groupName ? "galera_rejoin" : "service_start",
-          description: groupName
-            ? "Starts a stopped Galera node over SSH and verifies it rejoins the Primary component."
-            : "Starts a stopped database systemd service over pinned SSH using saved same-server proof.",
+          // Service Start refuses a Galera member (it skips the rejoin checks):
+          // rejoin needs a Primary Synced peer from the node's topology.
+          remoteAction: "galera_rejoin",
+          description: "Starts a stopped Galera node over SSH and verifies it rejoins the Primary component.",
+          ...(groupName
+            ? {}
+            : {
+                whyNot: "Start / Rejoin checks a Primary Synced peer in this node's topology, and this connection is not opened as a topology.",
+                fix: "Open the node through its saved topology, then use Start / Rejoin.",
+              }),
         },
       ]
     : [
@@ -747,9 +756,9 @@ export function memberHostActions({
     scope: "member",
     danger: true,
     description: d.description,
-    enabled: !whyNot,
-    why_not: whyNot,
-    fix,
+    enabled: !whyNot && !d.whyNot,
+    why_not: whyNot || d.whyNot || null,
+    fix: whyNot ? fix : d.fix || fix,
     remoteAction: d.remoteAction,
     profileId,
     profileName,

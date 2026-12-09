@@ -528,12 +528,15 @@ class ClusterReReviewFixesTests(ClusterActionsHarness):
                 'profile_id': pid, 'group_name': self.GROUP_NAME,
             }
 
-        # Process 2 plans service_start on stopped peer n2 BEFORE Process 1 inserts the bootstrap claim.
-        planned_n2 = remote_actions.plan(
-            {'connection': peer_conn('n2'), 'profile_id': 'n2', 'action': 'service_start', 'options': {}},
-            ws2,
-        )
-        self.assertEqual(planned_n2['action'], 'service_start')
+        # Service Start on a saved Galera node refuses and points to Start / Rejoin (R2), before any
+        # claim exists; the pending-claim checks below still run first once a claim exists.
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_member:
+            remote_actions.plan(
+                {'connection': peer_conn('n2'), 'profile_id': 'n2', 'action': 'service_start', 'options': {}},
+                ws2,
+            )
+        self.assertEqual(ctx_member.exception.code, 'galera_use_rejoin')
+        planned_n2 = {'review_token': 'stale-token-from-an-earlier-review', 'progress_id': 'p' * 32}
 
         # Process 1 inserts a cross-process pending galera_bootstrap topology claim on n1 covering n1, n2, n3.
         member_specs = [
@@ -683,12 +686,15 @@ class ClusterReReviewFixesTests(ClusterActionsHarness):
         self.assertTrue(ack_res['acknowledged'])
         self.assertEqual(ack_res['audit_id'], boot_audit.id)
 
-        # Once acknowledged, service_start plan on peer n2 is unblocked.
-        planned_after = remote_actions.plan(
-            {'connection': peer_conn('n2'), 'profile_id': 'n2', 'action': 'service_start', 'options': {}},
-            ws2,
-        )
-        self.assertEqual(planned_after['action'], 'service_start')
+        # Once acknowledged, the claim no longer blocks peer n2: Service Start now reaches the
+        # Galera membership check (R2) instead of pending_audit.
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_after:
+            remote_actions.plan(
+                {'connection': peer_conn('n2'), 'profile_id': 'n2', 'action': 'service_start', 'options': {}},
+                ws2,
+            )
+        self.assertEqual(ctx_after.exception.code, 'galera_use_rejoin')
+        self.assertEqual(list(remote_actions._pending_rows('n2', None, None, ws2)), [])
 
     def test_n4_galera_failed_state_comment_allowlisted_never_echoes_raw_text(self):
         # 1. Known Galera provider failure comments are allowed cleanly.

@@ -260,7 +260,8 @@ const fullLinksState = {
     ],
   );
 
-  // Standalone connection on local node maps Start / Rejoin to service_start.
+  // Standalone connection on local node: Start / Rejoin stays Galera rejoin,
+  // disabled with the reason (Service Start refuses a Galera member).
   const standaloneConn = { profile_id: "g-1", name: "galera-1", group_name: "", read_only: false };
   const localStandalone = memberHostActions({
     report: galeraReport,
@@ -269,8 +270,11 @@ const fullLinksState = {
     profiles: galeraProfiles,
     linksState: fullLinksState,
   });
-  assert.equal(localStandalone[2].remoteAction, "service_start");
-  assert.equal(localStandalone[2].enabled, true);
+  assert.equal(localStandalone[2].remoteAction, "galera_rejoin");
+  assert.equal(localStandalone[2].enabled, false);
+  assert.match(localStandalone[2].why_not, /not opened as a topology/);
+  assert.match(localStandalone[2].fix, /Open the node through its saved topology/);
+  assert.equal(localStandalone[0].enabled, true, "Restart service stays enabled on a standalone connection");
 
   // Non-local member on standalone connection stays visible, disabled with switchProfile.
   const remoteStandalone = memberHostActions({

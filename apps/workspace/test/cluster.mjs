@@ -4513,28 +4513,25 @@ try {
   await clickHostButton(hostInspectorSel, "Restart service…");
   await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
 
-  // Local member Start / Rejoin… on standalone Galera plans service_start (not galera_rejoin).
-  remoteMock.planReply = (body) => ({
-    status: 200,
-    body: makeRemotePlan({
-      action: body.action,
-      label: "Start database service",
-      profileId: body.profile_id,
-      profileName: "Solo",
-      command: "sudo -n -- systemctl start mysql.service",
-      unit: "mysql.service",
-      typedGuard: null,
-      policyKind: "development",
-      policyText: "Confirm start.",
-    }),
-  });
+  // Local member Start / Rejoin… on standalone Galera is disabled with the reason:
+  // Service Start refuses a Galera member and rejoin needs the node's topology.
+  const plansBeforeStandaloneRejoin = remoteCalls.plan.length;
   await h.select(`${view} .cluster-card[data-row-key="${m1.key}"]`);
   await page.waitForSelector(hostInspectorSel);
+  const standaloneM1 = await page.$$eval(hostInspectorSel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(standaloneM1.map((b) => b.label), ["Restart service…", "Stop service…", "Start / Rejoin…"]);
+  assert.equal(standaloneM1[2].disabled, "true", "standalone Start / Rejoin is disabled");
   await clickHostButton(hostInspectorSel, "Start / Rejoin…");
-  await page.waitForSelector(remoteSheetSel, { visible: true });
-  assert.equal(remoteCalls.plan.at(-1).action, "service_start", "standalone Start / Rejoin plans service_start");
-  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
-  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+  await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
+  assert.match(
+    await h.text(".view-inspector .cluster-action-why:popover-open"),
+    /not opened as a topology.*Open the node through its saved topology/,
+  );
+  assert.equal(remoteCalls.plan.length, plansBeforeStandaloneRejoin, "disabled Start / Rejoin never calls /plan");
+  await clickHostButton(hostInspectorSel, "Start / Rejoin…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
 
   // InnoDB Cluster member inspector: Restart member… plans ic_restart_member; read replica is disabled.
   await refreshTo(R["ic-8.4-healthy"]);

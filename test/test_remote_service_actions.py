@@ -1448,7 +1448,8 @@ class Phase2LifecycleAndAbuseTests(RemoteActionsHarness):
             remote_actions.plan(self._plan_payload('service_restart', connection=topo_conn), self.workspace)
         self.assertEqual(ctx_wt.exception.code, 'galera_quorum_loss')
 
-        # Stopped Galera node: gvwstate.dat my_uuid mismatch -> refused on service_start.
+        # Stopped Galera node: Service Start refuses any saved Galera node before reading
+        # gvwstate.dat and points to Start / Rejoin (R2).
         self.host_sql.clear()
         self.show_text = _show_block(active='inactive', sub='dead', pid=0, started='')
         self.default_sql = dict(self.default_sql, down=True)
@@ -1473,7 +1474,7 @@ class Phase2LifecycleAndAbuseTests(RemoteActionsHarness):
         )
         with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_uuid:
             remote_actions.plan(self._plan_payload('service_start', connection=topo_conn), self.workspace)
-        self.assertEqual(ctx_uuid.exception.code, 'galera_uuid_mismatch')
+        self.assertEqual(ctx_uuid.exception.code, 'galera_use_rejoin')
 
     def test_production_topology_promotes_development_member_typed_guard_and_gr_failover_and_nonzero_exit(self):
         # Development member in a topology with a Production peer gets Production typed_guard!

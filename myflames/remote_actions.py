@@ -294,6 +294,33 @@ def _run_key(workspace, profile_id):
     return (os.path.abspath(str(workspace.store.path)), 'remote_service', profile_id)
 
 
+def _cluster_scope_id(galera_cluster_uuid=None, gr_group_name=None):
+    """Return canonical ('galera', uuid) or ('group_replication', uuid), or None."""
+    guuid = galera_recovery._uuid(galera_cluster_uuid)
+    if guuid:
+        return ('galera', guuid)
+    gruuid = galera_recovery._uuid(gr_group_name)
+    if gruuid:
+        return ('group_replication', gruuid)
+    return None
+
+
+def _cluster_run_key(workspace, galera_cluster_uuid=None, gr_group_name=None):
+    scope = _cluster_scope_id(galera_cluster_uuid=galera_cluster_uuid, gr_group_name=gr_group_name)
+    if scope is None:
+        return None
+    return (os.path.abspath(str(workspace.store.path)), 'remote_cluster_scope', scope[0], scope[1])
+
+
+def _cluster_claim_id(workspace, galera_cluster_uuid=None, gr_group_name=None):
+    scope = _cluster_scope_id(galera_cluster_uuid=galera_cluster_uuid, gr_group_name=gr_group_name)
+    if scope is None:
+        return None
+    return cluster_recovery._hash([
+        os.path.abspath(str(workspace.store.path)), 'remote_cluster_scope', scope[0], scope[1],
+    ])
+
+
 def _host_claim_id(workspace, profile_id, ssh_id, unit):
     return cluster_recovery._hash([os.path.abspath(str(workspace.store.path)), profile_id, ssh_id, unit])
 
@@ -429,8 +456,9 @@ def _policy_decision(ctx):
     return decision, typed_guard
 
 
-def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None):
-    """Yield pending host-command audits matching this profile, SSH/unit pair, claim, gcomm UUID or topology members."""
+def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None,
+                  galera_cluster_uuid=None, gr_group_name=None):
+    """Yield pending host-command audits matching this profile, SSH/unit pair, claim, gcomm UUID, cluster scope or topology members."""
     placeholders = ','.join('?' for _ in HOST_CLAIM_OPERATIONS)
     if connection is None:
         rows = [row for row in workspace.store.audit_records(status='pending')
@@ -443,6 +471,11 @@ def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uu
         ]
     claim = _host_claim_id(workspace, profile_id, ssh_id, unit) if ssh_id and unit else None
     fixed_gcomm = galera_recovery._fixed_uuid(gcomm_uuid) if galera_recovery._uuid(gcomm_uuid) else None
+    norm_galera_uuid = galera_recovery._uuid(galera_cluster_uuid)
+    norm_gr_group = galera_recovery._uuid(gr_group_name)
+    cluster_claim = _cluster_claim_id(
+        workspace, galera_cluster_uuid=norm_galera_uuid, gr_group_name=norm_gr_group,
+    )
     for row in rows:
         target = row.get('target') or {}
         if not isinstance(target, dict):
@@ -457,6 +490,19 @@ def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uu
         if claim is not None and target.get('host_claim') == claim:
             yield row
             continue
+        if cluster_claim is not None and target.get('cluster_claim') == cluster_claim:
+            yield row
+            continue
+        if norm_galera_uuid:
+            if any(galera_recovery._uuid(target.get(field)) == norm_galera_uuid
+                   for field in ('galera_cluster_uuid', 'cluster_state_uuid')):
+                yield row
+                continue
+        if norm_gr_group:
+            if any(galera_recovery._uuid(target.get(field)) == norm_gr_group
+                   for field in ('gr_group_name', 'group_replication_group_name')):
+                yield row
+                continue
         if ssh_id and unit and target.get('ssh_id') == ssh_id and target.get('unit') == unit:
             yield row
             continue
@@ -483,26 +529,39 @@ def _pending_rows(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uu
                 continue
 
 
-def _check_no_pending(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None):
-    for _row in _pending_rows(profile_id, ssh_id, unit, workspace, connection=connection, gcomm_uuid=gcomm_uuid):
+def _check_no_pending(profile_id, ssh_id, unit, workspace, connection=None, gcomm_uuid=None,
+                      galera_cluster_uuid=None, gr_group_name=None):
+    for _row in _pending_rows(
+        profile_id, ssh_id, unit, workspace, connection=connection, gcomm_uuid=gcomm_uuid,
+        galera_cluster_uuid=galera_cluster_uuid, gr_group_name=gr_group_name,
+    ):
         raise RemoteActionRefusal(
-            'This node has an unacknowledged pending host-command audit. '
+            'This node or cluster has an unacknowledged pending host-command audit. '
             'Check its outcome or acknowledge it after timeout before running another action. Nothing was run.',
             code='pending_audit',
             fix='Wait for the running command to finish or acknowledge an abandoned claim after timeout.',
         )
 
 
-def _claim_attempt(audit, profile_id, ssh_id, unit, workspace, command, target, verified, gcomm_uuid=None):
+def _claim_attempt(audit, profile_id, ssh_id, unit, workspace, command, target, verified,
+                   gcomm_uuid=None, galera_cluster_uuid=None, gr_group_name=None):
     """Write cross-process BEGIN IMMEDIATE pending host-command claim under SQLite write lock."""
     store = audit.store
     writer = copy.copy(store)
     claim = _host_claim_id(workspace, profile_id, ssh_id, unit)
+    norm_galera_uuid = galera_recovery._uuid(galera_cluster_uuid)
+    norm_gr_group = galera_recovery._uuid(gr_group_name)
+    cluster_claim = _cluster_claim_id(
+        workspace, galera_cluster_uuid=norm_galera_uuid, gr_group_name=norm_gr_group,
+    )
 
     def transaction():
         conn = store._transaction()
         try:
-            _check_no_pending(profile_id, ssh_id, unit, workspace, connection=conn, gcomm_uuid=gcomm_uuid)
+            _check_no_pending(
+                profile_id, ssh_id, unit, workspace, connection=conn, gcomm_uuid=gcomm_uuid,
+                galera_cluster_uuid=norm_galera_uuid, gr_group_name=norm_gr_group,
+            )
             return conn
         except BaseException:
             if conn.in_transaction:
@@ -514,6 +573,12 @@ def _claim_attempt(audit, profile_id, ssh_id, unit, workspace, command, target, 
         row = dict(row)
         clean_target = json.loads(row['target'])
         clean_target['host_claim'] = claim
+        if norm_galera_uuid:
+            clean_target['galera_cluster_uuid'] = norm_galera_uuid
+        if norm_gr_group:
+            clean_target['gr_group_name'] = norm_gr_group
+        if cluster_claim is not None:
+            clean_target['cluster_claim'] = cluster_claim
         row['target'] = json.dumps(clean_target)
         return type(store).audit_insert(writer, row)
 
@@ -712,22 +777,62 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
     }
 
 
-def _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard):
-    """Read consenting saved topology peers for Galera quorum verification."""
+def _is_non_galera_statement_error(exc, conn=None):
+    """True only when a reachable non-Galera server (ProxySQL Admin, Readyset) rejected a SQL probe.
+
+    Network/transport errors (2000-2999), auth failures (Access denied,
+    ClientAuthPluginError), and WSREP errors (e.g. 1047) always return False
+    so unreachable or degraded peers still refuse.
+    """
+    from .connector import ClientAuthPluginError
+    if isinstance(exc, ClientAuthPluginError) or not galera_peers._server_answered(exc):
+        return False
+    text = str(exc)
+    lower = text.lower()
+    if 'access denied' in lower or 'wsrep' in lower:
+        return False
+    code = getattr(exc, 'server_error_code', None)
+    if type(code) is not int or code <= 0:
+        code = dbops.error_code(text)
+    if code == 1045 and 'proxysql admin error:' in lower:
+        return True
+    if code in (1064, 1146, 1193, 1235):
+        return True
+    if code == 1105 and conn is not None:
+        from . import proxysql, readyset
+        for identify in (readyset.identify, proxysql.identify):
+            try:
+                matched, _ver = identify(conn)
+                if matched:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard, cluster_state_uuid=None):
+    """Read consenting saved topology members and keep the Galera peers of this cluster.
+
+    Peers are members that report wsrep_on=ON (or this cluster's
+    wsrep_cluster_state_uuid) and do not report another cluster's UUID; a
+    member reporting wsrep_on=ON with no cluster UUID yet stays a peer and
+    fails the health check. Async replicas, ProxySQL admin, Readyset and
+    members of another Galera cluster are not peers. A member that cannot be
+    reached still refuses. Members without a saved password are returned as
+    unverified for the caller to judge.
+    """
     peers = []
+    unverified = []
     passwords = []
     if not ctx['consented_topology'] or not ctx['group_name']:
-        return peers, passwords
+        return peers, unverified, passwords
+    target_uuid = galera_recovery._uuid(cluster_state_uuid)
     other_members = [m for m in ctx['members'] if m['id'] != target_profile_id]
     for member in other_members:
         consent_guard()
         if not member.get('remember_password'):
-            raise RemoteActionRefusal(
-                'Cannot verify Galera peer %s because its database password is not saved.'
-                % (member.get('name') or member['id']),
-                code='galera_peer_unverified',
-                fix='Save passwords for all topology members so peer Synced state can be verified.',
-            )
+            unverified.append(member)
+            continue
         try:
             with group_members.open_group_member(
                 workspace.store, ctx['group_name'], member, consent_guard,
@@ -736,12 +841,27 @@ def _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard
                 if opts.get('password'):
                     passwords.append(opts['password'])
                 pvars, pstatus = {}, {}
-                for row in conn.query_rows(SQL_GALERA_VARS):
-                    if len(row) >= 2:
-                        pvars[str(row[0]).lower()] = row[1]
-                for row in conn.query_rows(SQL_GALERA_STATUS):
-                    if len(row) >= 2:
-                        pstatus[str(row[0]).lower()] = row[1]
+                try:
+                    for row in conn.query_rows(SQL_GALERA_VARS):
+                        if len(row) >= 2:
+                            pvars[str(row[0]).lower()] = row[1]
+                    for row in conn.query_rows(SQL_GALERA_STATUS):
+                        if len(row) >= 2:
+                            pstatus[str(row[0]).lower()] = row[1]
+                except ConnectorError as exc:
+                    if _is_non_galera_statement_error(exc, conn=conn):
+                        continue
+                    raise
+                p_uuid = galera_recovery._uuid(pstatus.get('wsrep_cluster_state_uuid'))
+                same_cluster = bool(target_uuid and p_uuid == target_uuid)
+                if _bool_var(pvars.get('wsrep_on')) is not True and not same_cluster:
+                    # Not a Galera node: an async replica, a plain server or a proxy
+                    # that answered. A node that reports this cluster's UUID with
+                    # wsrep_on=OFF stays a peer and fails the health check.
+                    continue
+                if target_uuid and p_uuid is not None and not same_cluster:
+                    # Another Galera cluster (other history UUID): not a peer.
+                    continue
                 peers.append({
                     'profile_id': member['id'],
                     'name': member.get('name') or member['id'],
@@ -755,7 +875,7 @@ def _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard
                 code='galera_peer_unhealthy',
                 fix='Ensure every Galera peer is running, Primary and Synced before stopping or restarting this node.',
             ) from None
-    return peers, passwords
+    return peers, unverified, passwords
 
 
 def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera_vars, galera_status, galera_node, consent_guard):
@@ -827,22 +947,29 @@ def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera
         total_pc_weight = cluster_weight if cluster_weight is not None else cluster_size
 
     cluster_state_uuid = galera_status.get('wsrep_cluster_state_uuid')
+    target_cluster_uuid = galera_recovery._uuid(cluster_state_uuid)
     gcomm_uuid = galera_status.get('wsrep_gcomm_uuid')
+    target_fixed_gcomm = galera_recovery._fixed_uuid(gcomm_uuid) if galera_recovery._uuid(gcomm_uuid) else None
 
-    peers, extra_passwords = _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard)
+    peers, unverified_members, extra_passwords = _read_galera_topology_peers(
+        workspace, ctx, target_profile_id, consent_guard, cluster_state_uuid=target_cluster_uuid,
+    )
     peer_snapshot = []
+    seen_gcomms = {target_fixed_gcomm} if target_fixed_gcomm else set()
+    distinct_peers = 0
     if peers:
         peer_weight_sum = 0
         for peer in peers:
             pstatus = peer['status']
             pvars = peer['vars']
+            p_wsrep_on = _bool_var(pvars.get('wsrep_on'))
             p_comp = pstatus.get('wsrep_cluster_status')
             p_state = _int_val(pstatus.get('wsrep_local_state'))
             p_ready = _bool_var(pstatus.get('wsrep_ready'))
             p_desync = _bool_var(pvars.get('wsrep_desync'))
-            p_uuid = pstatus.get('wsrep_cluster_state_uuid')
-            if (p_comp != 'Primary' or p_state != 4 or p_ready is not True or p_desync is True
-                    or (cluster_state_uuid and p_uuid and p_uuid != cluster_state_uuid)):
+            p_uuid = galera_recovery._uuid(pstatus.get('wsrep_cluster_state_uuid'))
+            if (p_wsrep_on is not True or p_comp != 'Primary' or p_state != 4 or p_ready is not True
+                    or p_desync is True or (target_cluster_uuid and p_uuid != target_cluster_uuid)):
                 raise RemoteActionRefusal(
                     'Galera peer %s is not a healthy Synced Primary member (status=%s, state=%s, ready=%s, desync=%s).'
                     % (peer['name'], p_comp, pstatus.get('wsrep_local_state_comment') or p_state,
@@ -859,17 +986,44 @@ def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera
                         fix='Verify pc.weight on every node before stopping or restarting this node.',
                     )
                 pw = 1
+            p_gcomm = pstatus.get('wsrep_gcomm_uuid')
+            p_fixed = galera_recovery._fixed_uuid(p_gcomm) if galera_recovery._uuid(p_gcomm) else None
+            if p_fixed is not None and p_fixed in seen_gcomms:
+                # Duplicate alias or proxy forwarding to target or an already-counted peer:
+                # never double-count its quorum weight.
+                continue
+            if p_fixed is not None:
+                seen_gcomms.add(p_fixed)
+            distinct_peers += 1
             peer_weight_sum += pw
-            peer_snapshot.append([peer['profile_id'], pstatus.get('wsrep_gcomm_uuid'), pw])
-        if len(peers) >= cluster_size - 1:
+            peer_snapshot.append([peer['profile_id'], p_gcomm, pw])
+
+    for member in unverified_members:
+        # Saved evidence is a restriction only: it can make a member count as a
+        # peer that must be verified, never exempt one.
+        known_galera = (isinstance(workspace.store.galera_node_effective(member['id']), dict)
+                        or _identity_is_galera(_saved_identity(member)))
+        if known_galera or distinct_peers < cluster_size - 1:
+            raise RemoteActionRefusal(
+                'Cannot verify Galera peer %s because its database password is not saved.'
+                % (member.get('name') or member['id']),
+                code='galera_peer_unverified',
+                fix='Save passwords for all topology members so peer Synced state can be verified.',
+            )
+
+    if distinct_peers > 0:
+        if distinct_peers >= cluster_size - 1:
             remaining_weight = peer_weight_sum
         else:
             remaining_weight = max(0, total_pc_weight - local_weight)
     else:
         remaining_weight = max(0, total_pc_weight - local_weight)
         warnings.append(
-            'This connection is not opened as a topology, so peer Synced and wsrep_desync states were inferred from '
-            'wsrep_cluster_size (%d) and wsrep_cluster_weight (%d).' % (cluster_size, total_pc_weight)
+            ('This connection is not opened as a topology, so peer Synced and wsrep_desync states were inferred from '
+             'wsrep_cluster_size (%d) and wsrep_cluster_weight (%d).' % (cluster_size, total_pc_weight))
+            if not ctx['consented_topology'] else
+            ('No other Galera peers in this cluster were verified in this topology, so peer Synced and wsrep_desync '
+             'states were inferred from wsrep_cluster_size (%d) and wsrep_cluster_weight (%d).' % (cluster_size, total_pc_weight))
         )
 
     # Quorum-loss guard (galera/gcomm/src/pc_proto.cpp:548-555): an ungraceful
@@ -896,7 +1050,7 @@ def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera
         'weight_after': remaining_weight,
         'quorum_before': True,
         'quorum_after': remaining_weight * 2 > total_pc_weight,
-        'peers_checked': len(peers),
+        'peers_checked': distinct_peers,
         'primary_failover': False,
         '_snapshot': {
             'kind': 'galera',
@@ -1182,6 +1336,104 @@ def _read_systemd_units(run_ro, units):
     return remote_service.parse_show(output, units)
 
 
+_GALERA_KINDS = ('galera', 'pxc')
+_GR_KINDS = ('group_replication', 'innodb_cluster')
+
+
+def _galera_use_rejoin(reason):
+    return RemoteActionRefusal(
+        'This stopped server is a Galera member (%s). Service Start skips the Galera rejoin and bootstrap '
+        'checks, and a Galera node started this way can bootstrap a second Primary component; use Start / Rejoin '
+        'instead. Nothing was run.' % reason,
+        code='galera_use_rejoin',
+        fix='Open the node through its saved topology and use Start / Rejoin (it checks a Primary Synced peer '
+            'first), or Bootstrap Primary when every Galera node is stopped.',
+    )
+
+
+def _saved_identity(profile):
+    identity = profile.get('topology_identity') if isinstance(profile, dict) else None
+    return identity if isinstance(identity, dict) else {}
+
+
+def _identity_is_galera(identity):
+    return (identity.get('cluster_kind') in _GALERA_KINDS
+            or bool(galera_recovery._uuid(identity.get('wsrep_cluster_uuid')))
+            or bool(galera_recovery._uuid(identity.get('wsrep_node_uuid'))))
+
+
+def _identity_is_not_galera(identity):
+    """True when this server's own saved evidence names it a Group Replication member or an async replica."""
+    if _identity_is_galera(identity):
+        return False
+    if identity.get('cluster_kind') in _GR_KINDS or galera_recovery._uuid(identity.get('gr_group_name')):
+        return True
+    sources = identity.get('source_uuids')
+    return isinstance(sources, list) and bool(sources)
+
+
+def _service_start_membership(store, ctx, profile_id, link, galera_node):
+    """Decide from saved local records only whether service_start targets a Galera member.
+
+    A rebuilt Galera node (empty datadir) has no grastate.dat, so Galera
+    defaults safe_to_bootstrap to true (../galera/galera/src/saved_state.cpp:28)
+    and a gcomm:// address then bootstraps a new Primary component
+    (../galera/galera/src/replicator_smm.cpp:337-346). Service Start therefore
+    refuses every server known as a Galera member: a saved Galera record for
+    this endpoint, this server's saved cluster identity, or saved Galera
+    evidence on another member of its topology (unless this server's own saved
+    identity names it a Group Replication member or an async replica). No
+    network read happens here.
+    """
+    profile = ctx['profile']
+    identity = _saved_identity(profile)
+    endpoint_fp = link['bound']['endpoint_fingerprint']
+    raw_node = store.galera_node_get(profile_id)
+    if isinstance(galera_node, dict) or (
+            isinstance(raw_node, dict)
+            and (raw_node.get('bound') or {}).get('endpoint_fingerprint') == endpoint_fp):
+        raise _galera_use_rejoin('saved Galera node record')
+    if _identity_is_galera(identity):
+        raise _galera_use_rejoin('saved cluster kind %s' % (identity.get('cluster_kind') or 'galera'))
+
+    saved_group = (profile.get('group') or '').strip() if isinstance(profile.get('group'), str) else ''
+    if ctx['consented_topology']:
+        members = [m for m in ctx['members'] if m['id'] != profile_id]
+        topology_group, topology_generation = ctx['group_name'], ctx['group_generation']
+    elif saved_group:
+        # Saved metadata only: no login to members of a topology that was not opened.
+        saved_gen = profile.get('group_generation') or ''
+        members = [
+            m for m in store.list('profile')
+            if m['id'] != profile_id and (m.get('group') or '') == saved_group
+            and (m.get('group_generation') or '') == saved_gen
+        ]
+        topology_group, topology_generation = saved_group, saved_gen
+    else:
+        members, topology_group, topology_generation = [], None, None
+
+    own_not_galera = _identity_is_not_galera(identity)
+    if not own_not_galera:
+        for member in members:
+            if (isinstance(store.galera_node_effective(member['id']), dict)
+                    or _identity_is_galera(_saved_identity(member))):
+                raise _galera_use_rejoin('saved Galera evidence on topology member %s'
+                                         % (member.get('name') or member['id']))
+    gr_group = galera_recovery._uuid(identity.get('gr_group_name'))
+    return {
+        'status': 'not_galera' if own_not_galera else 'unknown',
+        'evidence': {
+            'cluster_kind': identity.get('cluster_kind') if isinstance(identity.get('cluster_kind'), str) else None,
+            'gr_group_name': gr_group,
+            'async_replica': bool(isinstance(identity.get('source_uuids'), list) and identity.get('source_uuids')),
+        },
+        'gr_group_name': gr_group,
+        'topology_group': topology_group,
+        'topology_generation': topology_generation,
+        'topology_members': members,
+    }
+
+
 def _preflight(workspace, connection, profile_id, action, cancel_event=None, check_read_cancel=False):
     """Run all preflight reads, refusals, transport trust and token-binding construction."""
     store = workspace.store
@@ -1239,6 +1491,9 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
     gcomm_from_store = ((galera_node or {}).get('install_provenance') or {}).get('gcomm_uuid')
 
     _check_no_pending(profile_id, ssh['id'], link.get('unit'), workspace, gcomm_uuid=gcomm_from_store)
+    start_membership = None
+    if action == 'service_start':
+        start_membership = _service_start_membership(store, ctx, profile_id, link, galera_node)
 
     def current():
         if check_read_cancel:
@@ -1313,10 +1568,8 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
         units = (link['unit'],) if link['unit'] else galera_host.SERVICE_CANDIDATES
         services = _read_systemd_units(run_ro, units)
 
-        # SFTP reads: /etc/hostname, optional @@pid_file, optional Galera state files on stopped start.
+        # SFTP reads: /etc/hostname and optional @@pid_file.
         host_hostname = None
-        grastate_parsed = None
-        gvwstate_parsed = None
         sftp_notes = []
         open_sftp = cluster_recovery._transport_function(sftp, 'SftpSession', ('host_key_alias', 'pin_known_hosts'))
         try:
@@ -1337,47 +1590,6 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
                         host_hostname = raw_host.decode('utf-8').strip()
                     except UnicodeError:
                         host_hostname = None
-                if is_stopped_action and isinstance(galera_node, dict) and galera_recovery._uuid(gcomm_from_store):
-                    state_dir = galera_node.get('sftp_state_dir') or (galera_node.get('install') or {}).get('state_dir')
-                    if state_dir:
-                        try:
-                            state_dir = galera_recovery._path(state_dir, 'state_dir')
-                        except ValueError:
-                            raise RemoteActionRefusal(
-                                'This Galera node\'s saved state directory is invalid.',
-                                code='galera_state_unreadable',
-                            ) from None
-                        current()
-                        try:
-                            raw_gra = remote.read_small(state_dir.rstrip('/') + '/grastate.dat', limit=65536)
-                            grastate_parsed = galera_recovery.parse_grastate(raw_gra.decode('utf-8'))
-                        except (sftp.SftpError, UnicodeError) as exc:
-                            raise RemoteActionRefusal(
-                                'Could not read Galera grastate.dat over SFTP: %s' % _redact_text(str(exc), ssh_secret, db_password),
-                                code='galera_state_unreadable',
-                            ) from None
-                        if grastate_parsed.get('problems'):
-                            raise RemoteActionRefusal(
-                                'grastate.dat could not be parsed: ' + ' '.join(grastate_parsed['problems']),
-                                code='galera_state_unreadable',
-                            )
-                        current()
-                        try:
-                            raw_gvw = remote.read_small(state_dir.rstrip('/') + '/gvwstate.dat', limit=65536)
-                            gvwstate_parsed = galera_recovery.parse_gvwstate(raw_gvw.decode('utf-8'))
-                            if gvwstate_parsed.get('problems'):
-                                raise RemoteActionRefusal(
-                                    'gvwstate.dat could not be parsed: ' + ' '.join(gvwstate_parsed['problems']),
-                                    code='galera_state_unreadable',
-                                )
-                        except sftp.SftpError as exc:
-                            if getattr(exc, 'reason', None) != 'missing':
-                                raise RemoteActionRefusal(
-                                    'Could not read Galera gvwstate.dat over SFTP: %s' % _redact_text(str(exc), ssh_secret, db_password),
-                                    code='galera_state_unreadable',
-                                ) from None
-                        except UnicodeError:
-                            raise RemoteActionRefusal('gvwstate.dat is not valid UTF-8 text.', code='galera_state_unreadable') from None
         except sftp.SftpError as exc:
             raise RemoteActionRefusal(
                 _redact_text(str(exc), ssh_secret, db_password),
@@ -1447,6 +1659,8 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
         cluster_impact = None
         cluster_snapshot = {'kind': 'none'}
         member_uuid = None
+        galera_cluster_uuid = None
+        gr_group_name = None
 
         safe_fragment = (_redact_text(chosen['fragment_path'], ssh_secret, db_password)
                          if chosen.get('fragment_path') else None)
@@ -1499,9 +1713,13 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
                 cluster_snapshot = galera_impact.pop('_snapshot')
                 cluster_impact = galera_impact
                 member_uuid = galera_impact.get('member_uuid')
+                galera_cluster_uuid = galera_recovery._uuid(galera_impact.get('cluster_state_uuid'))
                 warnings.extend(g_warn)
-                if member_uuid:
-                    _check_no_pending(profile_id, ssh['id'], unit, workspace, gcomm_uuid=member_uuid)
+                if member_uuid or galera_cluster_uuid:
+                    _check_no_pending(
+                        profile_id, ssh['id'], unit, workspace,
+                        gcomm_uuid=member_uuid, galera_cluster_uuid=galera_cluster_uuid,
+                    )
             else:
                 gr_impact, gr_warn = _check_gr_quorum(
                     action, verb, spec['label'],
@@ -1511,7 +1729,13 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
                     cluster_snapshot = gr_impact.pop('_snapshot')
                     cluster_impact = gr_impact
                     member_uuid = gr_impact.get('member_uuid')
+                    gr_group_name = galera_recovery._uuid(cluster_snapshot.get('group_name'))
                     warnings.extend(gr_warn)
+                    if gr_group_name:
+                        _check_no_pending(
+                            profile_id, ssh['id'], unit, workspace,
+                            gr_group_name=gr_group_name,
+                        )
         else:
             if chosen.get('active_state') not in ('inactive', 'failed') or chosen.get('main_pid') != 0:
                 raise RemoteActionRefusal(
@@ -1532,31 +1756,59 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
                     code='proof_missing' if not isinstance(saved_lp, dict) else 'proof_mismatch',
                     fix='Start the service on the host and refresh Service status to save current same-machine proof.',
                 )
-            # Galera stopped UUID and startup-config check if linked as a Galera node.
-            grastate_uuid = None
-            gvwstate_my_uuid = None
-            if isinstance(galera_node, dict) and galera_recovery._uuid(gcomm_from_store):
-                saved_cfg = (galera_node.get('install') or {}).get('config') or {}
-                if saved_cfg.get('wsrep_new_cluster') is True or saved_cfg.get('bootstrap_address') is True:
-                    raise RemoteActionRefusal(
-                        'Persistent --wsrep-new-cluster or bootstrap address is recorded for this Galera node.',
-                        code='galera_bootstrap_config',
-                        fix='Remove the persistent bootstrap option before starting this node.',
-                    )
-                addr_prob = _bootstrap_cluster_address_problem(saved_cfg.get('wsrep_cluster_address'))
-                if addr_prob:
-                    raise RemoteActionRefusal(addr_prob, code='galera_bootstrap_config')
-                if gvwstate_parsed is not None:
-                    if galera_recovery._fixed_uuid(gvwstate_parsed['my_uuid']) != galera_recovery._fixed_uuid(gcomm_from_store):
-                        raise RemoteActionRefusal(
-                            'The SSH host gvwstate.dat UUID does not match this Galera node\'s last proved communication UUID.',
-                            code='galera_uuid_mismatch',
-                            fix='Verify that the linked SSH host is the same Galera node.',
-                        )
-                    gvwstate_my_uuid = gvwstate_parsed['my_uuid']
-                if grastate_parsed is not None:
-                    grastate_uuid = grastate_parsed.get('uuid')
-                member_uuid = gcomm_from_store
+            # R2: a live probe of consenting topology members when no saved
+            # evidence settled this server's Galera membership (local checks ran
+            # before any network read, in _service_start_membership).
+            topology_peers_checked = []
+            if (start_membership['status'] == 'unknown' and ctx['consented_topology']
+                    and start_membership['topology_members']):
+                for sibling in start_membership['topology_members']:
+                    current()
+                    if not sibling.get('remember_password'):
+                        topology_peers_checked.append([sibling['id'], 'no_saved_password'])
+                        continue
+                    try:
+                        with group_members.open_group_member(
+                            store, ctx['group_name'], sibling, current,
+                            options_override={'query_timeout': SQL_TIMEOUT, 'connect_timeout': SQL_TIMEOUT},
+                        ) as (pconn, popts):
+                            if popts.get('password'):
+                                peer_passwords.append(popts['password'])
+                            pvars = {}
+                            try:
+                                for row in pconn.query_rows(SQL_GALERA_VARS):
+                                    if len(row) >= 2:
+                                        pvars[str(row[0]).lower()] = row[1]
+                            except ConnectorError as exc:
+                                if _is_non_galera_statement_error(exc, conn=pconn):
+                                    topology_peers_checked.append([sibling['id'], 'non_galera'])
+                                    continue
+                                raise
+                            if _bool_var(pvars.get('wsrep_on')) is True:
+                                raise _galera_use_rejoin('a member of its topology reports wsrep_on=ON')
+                            topology_peers_checked.append([sibling['id'], 'non_galera'])
+                    except ConnectorError:
+                        topology_peers_checked.append([sibling['id'], 'unreachable'])
+
+            if start_membership['status'] == 'unknown':
+                warnings.append(
+                    'Galera membership of this stopped server could not be confirmed: there is no saved Galera '
+                    'record, no saved cluster kind and no Galera member in its topology. If it belongs to a Galera '
+                    'cluster, cancel and use Start / Rejoin in Cluster instead: a Galera node started this way can '
+                    'bootstrap a second Primary component.'
+                )
+            stopped_membership = {
+                'membership_status': start_membership['status'],
+                'evidence': start_membership['evidence'],
+                'topology_group': start_membership['topology_group'],
+                'topology_generation': start_membership['topology_generation'],
+                'topology_members': sorted(m['id'] for m in start_membership['topology_members']),
+                'topology_peers_checked': sorted(topology_peers_checked),
+            }
+            gr_group_name = start_membership['gr_group_name']
+            if gr_group_name:
+                _check_no_pending(profile_id, ssh['id'], unit, workspace, gr_group_name=gr_group_name)
+            cluster_snapshot = dict(stopped_membership, kind='stopped_service_start')
 
             lp_summary = remote_service.last_proved_summary(
                 saved_lp, link['bound']['endpoint_fingerprint'], link['ssh_connection_id'],
@@ -1584,8 +1836,9 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
                 'host_key_fingerprint': saved_lp.get('host_key_fingerprint'),
                 'hostname': safe_ssh_host,
                 'fragment_path': safe_fragment,
-                'grastate_uuid': grastate_uuid,
-                'gvwstate_my_uuid': gvwstate_my_uuid,
+                'grastate_uuid': None,
+                'gvwstate_my_uuid': None,
+                'cluster_membership': stopped_membership,
             }
 
         # Re-read local authority and host keys after network/local-tool work.
@@ -1651,6 +1904,8 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
             'cluster_impact': cluster_impact,
             'cluster_kind': cluster_impact['kind'] if cluster_impact else None,
             'member_uuid': member_uuid,
+            'galera_cluster_uuid': galera_cluster_uuid,
+            'gr_group_name': gr_group_name,
             'warnings': warnings,
             'identity': identity,
             'details': details,
@@ -2188,6 +2443,7 @@ def run(payload, workspace):
 
     run_key = _run_key(workspace, profile_id)
     gcomm_run_key = None
+    cluster_run_key = None
     event = threading.Event()
     owner = _owner_key(connection, profile_id, connection.get('group_name'))
     with cluster_recovery._RUN_LOCK:
@@ -2234,17 +2490,30 @@ def run(payload, workspace):
         db_password = pre['db_password']
         peer_passwords = list(pre['peer_passwords'])
 
+        extra_lock_keys = []
+        cand_gcomm_key = None
         if pre['member_uuid'] and galera_recovery._uuid(pre['member_uuid']):
-            gcomm_run_key = cluster_recovery._run_key(
+            cand_gcomm_key = cluster_recovery._run_key(
                 workspace, {'node': profile_id, 'last_proved_gcomm_uuid': pre['member_uuid']})
+            extra_lock_keys.append(cand_gcomm_key)
+        cand_cluster_key = _cluster_run_key(
+            workspace,
+            galera_cluster_uuid=pre.get('galera_cluster_uuid'),
+            gr_group_name=pre.get('gr_group_name'),
+        )
+        if cand_cluster_key is not None:
+            extra_lock_keys.append(cand_cluster_key)
+        if extra_lock_keys:
             with cluster_recovery._RUN_LOCK:
-                if gcomm_run_key in cluster_recovery._RUNS:
-                    gcomm_run_key = None
+                if any(k in cluster_recovery._RUNS for k in extra_lock_keys):
                     raise RemoteActionRefusal(
-                        'A host command is already running on this node. Nothing was run.',
+                        'A host command is already running on this node or cluster. Nothing was run.',
                         code='busy',
                     )
-                cluster_recovery._RUNS[gcomm_run_key] = cluster_recovery._RUNS[run_key]
+                for k in extra_lock_keys:
+                    cluster_recovery._RUNS[k] = cluster_recovery._RUNS[run_key]
+                gcomm_run_key = cand_gcomm_key
+                cluster_run_key = cand_cluster_key
 
         audit.connection = dict(
             ctx['route'],
@@ -2286,6 +2555,8 @@ def run(payload, workspace):
             'spawned_at': None,
             'cluster_kind': pre['cluster_kind'],
             'member_uuid': pre['member_uuid'],
+            'galera_cluster_uuid': pre.get('galera_cluster_uuid'),
+            'gr_group_name': pre.get('gr_group_name'),
         }
         audit_verified = {
             'proof': pre['proof_facts'],
@@ -2299,7 +2570,10 @@ def run(payload, workspace):
         preparation_started = time.monotonic()
         _claim_attempt(
             audit, profile_id, pre['ssh']['id'], unit, workspace,
-            command, audit_target, audit_verified, gcomm_uuid=pre['member_uuid'],
+            command, audit_target, audit_verified,
+            gcomm_uuid=pre['member_uuid'],
+            galera_cluster_uuid=pre.get('galera_cluster_uuid'),
+            gr_group_name=pre.get('gr_group_name'),
         )
 
         # Step 4: final_check() inside cluster_recovery._SpawnGuard right before Popen.
@@ -2528,6 +2802,8 @@ def run(payload, workspace):
             cluster_recovery._RUNS.pop(run_key, None)
             if gcomm_run_key is not None:
                 cluster_recovery._RUNS.pop(gcomm_run_key, None)
+            if cluster_run_key is not None:
+                cluster_recovery._RUNS.pop(cluster_run_key, None)
 
 
 def cancel(payload, workspace):
