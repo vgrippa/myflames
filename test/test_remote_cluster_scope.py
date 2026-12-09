@@ -780,3 +780,24 @@ class R5ClusterWideClaimAndLockTests(ClusterActionsHarness):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class NonGaleraStatementErrorTests(unittest.TestCase):
+    """Which statement errors mean "not a Galera server" (a proxy that answered)."""
+
+    def test_1146_naming_performance_schema_stays_a_peer(self):
+        from myflames import remote_actions
+        from myflames.connector import ConnectorError
+        # A MySQL 5.7-based node (PXC 5.7) reads SHOW GLOBAL VARIABLES/STATUS from
+        # performance_schema (show_compatibility_56=OFF) and answers 1146 when the
+        # tables are missing after an upgrade without mysql_upgrade: a real peer,
+        # so it is never skipped as a non-Galera member.
+        pfs = ConnectorError("ERROR 1146 (42S02) at line 1: Table "
+                             "'performance_schema.global_variables' doesn't exist")
+        self.assertFalse(remote_actions._is_non_galera_statement_error(pfs))
+        other = ConnectorError("ERROR 1146 (42S02) at line 1: Table 'main.global_variables' doesn't exist")
+        self.assertTrue(remote_actions._is_non_galera_statement_error(other))
+        for code in (1064, 1193, 1235):
+            with self.subTest(code=code):
+                exc = ConnectorError('ERROR %d (42000) at line 1: not supported here' % code)
+                self.assertTrue(remote_actions._is_non_galera_statement_error(exc))

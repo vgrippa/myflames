@@ -218,7 +218,31 @@ class Phase2GrAndGaleraVerifyTests(unittest.TestCase):
         for w in plan_57['warnings']:
             self.assertNotIn('\u2014', w)
 
-        # 3. MySQL 8.4 with persisted OFF or absent -> allowed, cluster_impact + review warnings explain my.cnf limit.
+        # 2b. MySQL 5.7 answers 1142, not 1146, for the missing table to an account
+        # without SELECT on performance_schema (mysql-5.7.44
+        # storage/perfschema/pfs_engine_table.cc:1058-1077): also 'unsupported'.
+        # The same 1142 on 8.0 or later cannot be a missing table and refuses.
+        for version, expect in (('5.7.44', 'runtime_only'), ('8.4.7', 'gr_unreadable')):
+            with self.subTest(version=version):
+                self.sql_identity = [['/run/mysqld/mysqld.pid', 'db1.example', '1700000100', version]]
+                self.gr = {
+                    'vars': ConnectorError(
+                        "ERROR 1142 (42000): SELECT command denied to user 'ops'@'%' for table 'persisted_variables'"
+                    ),
+                    'vars_fallback': fallback_off,
+                    'members': members_3,
+                }
+                if expect == 'runtime_only':
+                    plan_1142 = self._plan('service_restart')
+                    self.assertEqual(plan_1142['cluster_impact']['bootstrap_group_check'], 'runtime_only')
+                else:
+                    with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_1142:
+                        self._plan('service_restart')
+                    self.assertEqual(ctx_1142.exception.code, expect)
+                    self.assertNotIn('Grant SELECT', ctx_1142.exception.fix or '')
+
+        # 3. MySQL 8.4 with persisted OFF or absent -> allowed; the review explains the my.cnf limit when
+        # nothing is persisted, and that a persisted OFF overrides option files.
         self.sql_identity = [['/run/mysqld/mysqld.pid', 'db1.example', '1700000100', '8.4.7']]
         for persisted_val, expected_val in (('NULL', None), ('OFF', False)):
             with self.subTest(persisted_val=persisted_val):
@@ -230,8 +254,15 @@ class Phase2GrAndGaleraVerifyTests(unittest.TestCase):
                 impact_84 = plan_84['cluster_impact']
                 self.assertEqual(impact_84['bootstrap_group_check'], 'runtime_and_persisted')
                 self.assertIs(impact_84['bootstrap_group_persisted'], expected_val)
-                self.assertIn('my.cnf', impact_84['bootstrap_group_my_cnf_note'])
-                self.assertTrue(any('my.cnf' in w and 'cannot be read over SQL' in w for w in plan_84['warnings']))
+                if expected_val is None:
+                    # Nothing persisted: an option-file value cannot be read over SQL.
+                    self.assertIn('my.cnf', impact_84['bootstrap_group_my_cnf_note'])
+                    self.assertTrue(any('my.cnf' in w and 'cannot be read over SQL' in w for w in plan_84['warnings']))
+                else:
+                    # Persisted OFF overrides option files at startup
+                    # (mysql-server sql/persisted_variable.cc:2111, 2124-2160).
+                    self.assertIn('overrides option files at startup', impact_84['bootstrap_group_my_cnf_note'])
+                    self.assertTrue(any('overrides option files' in w for w in plan_84['warnings']))
                 for w in plan_84['warnings']:
                     self.assertNotIn('\u2014', w)
 

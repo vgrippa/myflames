@@ -732,7 +732,15 @@ def _read_sql_state(workspace, route, guard=None, read_cluster=True, session_pas
                     # every other failure, privilege errors included, is
                     # 'unreadable' and refuses an active member's stop or restart.
                     err_lower = (gr_vars_error or '').lower()
+                    version_text = str(sql.get('version') or '')
+                    major = re.match(r'\s*(\d+)\.', version_text)
+                    before_80 = bool(major) and int(major.group(1)) < 8
                     if '1146' in err_lower or '42s02' in err_lower or "doesn't exist" in err_lower:
+                        gr_vars['persisted_bootstrap_group_status'] = 'unsupported'
+                    elif before_80 and '1142' in err_lower and 'persisted_variables' in err_lower:
+                        # MySQL 5.7 has no persisted_variables and answers 1142 instead
+                        # of 1146 to an account without SELECT on performance_schema
+                        # (mysql-5.7.44 storage/perfschema/pfs_engine_table.cc:1058-1077).
                         gr_vars['persisted_bootstrap_group_status'] = 'unsupported'
                     else:
                         gr_vars['persisted_bootstrap_group_status'] = 'unreadable'
@@ -796,7 +804,12 @@ def _is_non_galera_statement_error(exc, conn=None):
         code = dbops.error_code(text)
     if code == 1045 and 'proxysql admin error:' in lower:
         return True
-    if code in (1064, 1146, 1193, 1235):
+    if code in (1064, 1193, 1235):
+        return True
+    if code == 1146 and 'performance_schema' not in lower:
+        # A MySQL 5.7-based node (PXC 5.7) reads SHOW GLOBAL VARIABLES/STATUS from
+        # performance_schema and answers 1146 when those tables are missing
+        # after an upgrade without mysql_upgrade: that is a real peer, not a proxy.
         return True
     if code == 1105 and conn is not None:
         from . import proxysql, readyset
@@ -1105,8 +1118,8 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
         if persisted_bootstrap_unsafe:
             raise RemoteActionRefusal(
                 'group_replication_bootstrap_group is persisted ON (or not OFF) in '
-                'performance_schema.persisted_variables. Restarting this server would bootstrap a new '
-                'single-member split group even when the runtime global value is OFF.',
+                'performance_schema.persisted_variables. The next start with group_replication_start_on_boot ON '
+                'would bootstrap a new single-member split group even though the runtime value is OFF.',
                 code='gr_bootstrap_on',
                 fix='Run RESET PERSIST IF EXISTS group_replication_bootstrap_group '
                     '(and check my.cnf, which cannot be read over SQL) before %s.' % when,
@@ -1139,7 +1152,8 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
                     'Could not read performance_schema.persisted_variables to check whether '
                     'group_replication_bootstrap_group is persisted ON.',
                     code='gr_unreadable',
-                    fix='Grant SELECT on performance_schema.persisted_variables before %s this server.'
+                    fix=('Make sure SELECT VARIABLE_VALUE FROM performance_schema.persisted_variables answers on this '
+                         'server (MySQL 8.0 and later need no privilege for it) before %s this server.')
                         % ('stopping' if action == 'service_stop' else 'restarting'),
                 )
             return None, warnings
@@ -1156,7 +1170,8 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
                 'Could not read performance_schema.persisted_variables to check whether '
                 'group_replication_bootstrap_group is persisted ON.',
                 code='gr_unreadable',
-                fix='Grant SELECT on performance_schema.persisted_variables before %s this server.'
+                fix=('Make sure SELECT VARIABLE_VALUE FROM performance_schema.persisted_variables answers on this '
+                         'server (MySQL 8.0 and later need no privilege for it) before %s this server.')
                     % ('stopping' if action == 'service_stop' else 'restarting'),
             )
         return None, warnings
@@ -1214,7 +1229,8 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
             'Could not read performance_schema.persisted_variables to check whether '
             'group_replication_bootstrap_group is persisted ON.',
             code='gr_unreadable',
-            fix='Grant SELECT on performance_schema.persisted_variables before %s this Group Replication member.'
+            fix=('Make sure SELECT VARIABLE_VALUE FROM performance_schema.persisted_variables answers on this '
+                 'server (MySQL 8.0 and later need no privilege for it) before %s this Group Replication member.')
                 % ('stopping' if action == 'service_stop' else 'restarting'),
         )
 
@@ -1257,9 +1273,8 @@ def _check_gr_quorum(action, verb, label, gr_vars, gr_members, gr_members_error)
         if persisted_bootstrap is False:
             my_cnf_note = (
                 'group_replication_bootstrap_group is OFF at runtime and persisted OFF in '
-                'performance_schema.persisted_variables; an option-file (my.cnf) setting cannot be '
-                'read over SQL, so confirm my.cnf does not set group_replication_bootstrap_group = ON '
-                'before restarting.'
+                'performance_schema.persisted_variables, which overrides option files at startup '
+                'unless persisted_globals_load is OFF.'
             )
         else:
             my_cnf_note = (
@@ -1377,7 +1392,7 @@ def _service_start_membership(store, ctx, profile_id, link, galera_node):
 
     A rebuilt Galera node (empty datadir) has no grastate.dat, so Galera
     defaults safe_to_bootstrap to true (../galera/galera/src/saved_state.cpp:28)
-    and a gcomm:// address then bootstraps a new Primary component
+    and an empty gcomm:// address then bootstraps a new Primary component
     (../galera/galera/src/replicator_smm.cpp:337-346). Service Start therefore
     refuses every server known as a Galera member: a saved Galera record for
     this endpoint, this server's saved cluster identity, or saved Galera
