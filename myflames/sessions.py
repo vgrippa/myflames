@@ -70,6 +70,7 @@ import re
 
 from .server_info import product_name, server_label
 from .connector import ConnectorError
+from .dbops import redact
 from .discover import _processlist_source
 from .health import CONNECTIONS_USED_PCT, _grade
 from .perf_common import _count_text, _duration_text, _number, _round
@@ -312,7 +313,7 @@ def _last_statements(reader, server, idle, notes):
     for row in rows:
         session = by_id.get(_int(row[0]) if row else None)
         if session is not None and len(row) > 1 and row[1]:
-            session["last_statement"] = row[1]
+            session["last_statement"] = redact(row[1])
     if not rows and server.engine == "mariadb":
         notes.append("The last statement of a session idle in a transaction needs the events_statements_current "
                      "consumer, which MariaDB ships off even with Performance Schema on.")
@@ -417,10 +418,11 @@ def sessions_history(conn, connection_id):
     for row in rows[:HISTORY_LIMIT]:
         row = list(row) + [None] * (8 - len(row))
         timer = _number(row[2])
-        result["statements"].append({"event_id": row[0], "sql": row[1][:TEXT_CAP] if row[1] else None,
+        result["statements"].append({"event_id": row[0], "sql": redact(row[1][:TEXT_CAP]) if row[1] else None,
                                      "duration_ms": timer / 1000000000.0 if timer is not None else None,
                                      "rows_examined": _int(row[3]), "rows_sent": _int(row[4]),
-                                     "errors": _int(row[5]), "errno": _int(row[6]), "message": row[7]})
+                                     "errors": _int(row[5]), "errno": _int(row[6]),
+                                     "message": redact(row[7]) if row[7] else row[7]})
     result["available"] = True
     if not rows:
         result["reason"] = "No completed statements are retained for this session."
@@ -434,12 +436,14 @@ def _session(row, engine, source, trx):
         row = list(row) + [None] * (9 - len(row))
     user, host, command, state = row[1], row[2], row[4] or "", row[6] or None
     seconds = _number(row[5])
-    info = row[7]
+    raw_info = row[7]
+    info = redact(raw_info) if raw_info else raw_info
     length = _int(row[8])
     client_host, client_port = split_host(host)
     kind = thread_kind(user, command, state)
-    truncated = bool(info and length is not None and length > len(info.encode("utf-8"))) or bool(
-        info and source == "performance_schema.processlist" and len(info.encode("utf-8")) >= PS_INFO_BYTES)
+    # Check raw byte length before redacting so shortened secrets keep truncation status.
+    truncated = bool(raw_info and length is not None and length > len(raw_info.encode("utf-8"))) or bool(
+        raw_info and source == "performance_schema.processlist" and len(raw_info.encode("utf-8")) >= PS_INFO_BYTES)
     session = {
         "id": _int(row[0]), "user": user, "host": host, "client_host": client_host,
         "client_port": client_port, "db": row[3], "command": command,
@@ -448,7 +452,7 @@ def _session(row, engine, source, trx):
         "thread_kind": kind, "trx": None, "lock_wait": None, "last_statement": None, "progress": None,
         "memory_used": None, "rows_examined": None, "ddl": None,
         "kill_blocked_reason": GROUP_REPLICATION_KILL_REASON if is_group_replication_command(command) else None,
-        "explainable": command == "Query" and bool(info) and kind == "client",
+        "explainable": command == "Query" and bool(raw_info) and kind == "client",
     }
     if engine == "mariadb":
         max_stage = _int(row[10])

@@ -167,11 +167,15 @@ def _config_secret_pattern(names):
     )
     # Redact the entire value RHS on matching option lines so secrets containing '#'
     # (quoted or unquoted) never leak after '#', and match '-'/'_' interchangeably
-    # per MySQL option-file rules (mysys/my_getopt.cc).
+    # per MySQL option-file rules (mysys/my_getopt.cc). Strip stacked special
+    # prefixes (skip, disable, enable, maximum, loose; mysql-server
+    # mysys/my_getopt.cc:86-88,415-451; plus autoset in MariaDB my_getopt.c:48-49
+    # and persisted) and use horizontal whitespace around '=' so an empty value
+    # never matches across the newline onto the following option line.
     return re.compile(
-        r"(?im)^(\s*(?:--)?(?:(?:loose|maximum|persisted)[-_])?(?:"
+        r"(?im)^([ \t]*(?:--)?(?:(?:loose|maximum|persisted|skip|disable|enable|autoset)[-_])*(?:"
         + alternatives
-        + r")\s*=\s*)[^\r\n]*"
+        + r")[ \t]*=[ \t]*)[^\r\n]*"
     )
 
 

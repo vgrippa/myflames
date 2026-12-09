@@ -4362,11 +4362,48 @@ def _log_unexpected_error(path, exc_info, payload=None):
     diagnostics must never read the store, even if group consent has changed.
     """
     import traceback
-    from .dbops import redact
+    from .dbops import redact, sensitive
     try:
         text = "".join(traceback.format_exception(*exc_info))
+        secrets = _secret_values(payload) | request_secrets.values()
+        pending = [(payload, 0)]
+        while pending:
+            node, depth = pending.pop()
+            if depth > 12:
+                continue
+            if isinstance(node, dict):
+                name = node.get("name")
+                expect = node.get("expect") if isinstance(node.get("expect"), dict) else None
+                variable = node.get("variable") if isinstance(node.get("variable"), dict) else None
+                plan = node.get("plan") if isinstance(node.get("plan"), dict) else None
+                is_secret_var = (
+                    (isinstance(name, str) and sensitive(name.strip()))
+                    or bool(node.get("sensitive"))
+                    or (expect is not None and ("value_bindings" in expect or bool(expect.get("sensitive"))))
+                    or (variable is not None and (
+                        bool(variable.get("sensitive"))
+                        or (isinstance(variable.get("name"), str) and sensitive(variable["name"].strip()))
+                    ))
+                    or (plan is not None and bool(plan.get("sensitive")))
+                )
+                if is_secret_var:
+                    for field in ("value", "requested"):
+                        for container in (node, expect):
+                            if isinstance(container, dict):
+                                val = container.get(field)
+                                if isinstance(val, str) and val:
+                                    secrets.add(val)
+                                elif isinstance(val, (int, float)) and not isinstance(val, bool) and len(str(val)) >= 4:
+                                    secrets.add(str(val))
+                for item in node.values():
+                    if isinstance(item, (dict, list, tuple)):
+                        pending.append((item, depth + 1))
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    if isinstance(item, (dict, list, tuple)):
+                        pending.append((item, depth + 1))
         variants = set()
-        for secret in _secret_values(payload) | request_secrets.values():
+        for secret in secrets:
             # Also as it reads inside a repr or JSON text of the exception.
             variants.update((secret, repr(secret)[1:-1], json.dumps(secret)[1:-1]))
         for secret in sorted(variants, key=len, reverse=True):

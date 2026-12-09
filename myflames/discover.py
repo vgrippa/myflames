@@ -105,6 +105,7 @@ import datetime
 import re
 
 from .connector import ConnectorError, unescape_mysql
+from .dbops import redact
 # Compatibility exports for one release; these primitives no longer belong to discovery.
 from .perf_common import SERVER_STATE_SQL, _denied, _reason, _server, _version_tuple, conn_identity, text_rows
 
@@ -1014,7 +1015,8 @@ def _digest_rows(conn, where, tail, exclude=False, extra_metrics=False, detail=F
             "select_full_join": _int(row[extra_at]),
             "select_range_check": _int(row[extra_at + 1]),
             "select_scan": _int(row[extra_at + 2]),
-            "sample_text": sample,
+            # Check raw length before redacting so shortened secrets still report truncation.
+            "sample_text": redact(sample) if sample is not None else None,
             "sample_truncated": _sample_cut(sample, max_text),
             "first_seen": _null(row[13]),
             "last_seen": _null(row[14]),
@@ -1383,7 +1385,8 @@ def _running(conn, min_seconds=0, connection_id=None):
     for row in rows:
         row = list(row) + [""] * (8 - len(row))
         command = _null(row[4]) or ""
-        info = _null(row[7])
+        raw_info = _null(row[7])
+        info = redact(raw_info) if raw_info is not None else None
         seconds = _float(_null(row[5]))
         statements.append({
             "id": _int(row[0]), "user": _null(row[1]), "host": _null(row[2]),
@@ -1392,7 +1395,7 @@ def _running(conn, min_seconds=0, connection_id=None):
             "state": _null(row[6]), "info": info,
             # Prepared statements (Execute) are refused by EXPLAIN FOR CONNECTION
             # (sql/opt_explain.cc:2505); only text-protocol queries qualify.
-            "explainable": command == "Query" and bool(info),
+            "explainable": command == "Query" and bool(raw_info),
         })
     return engine, version, ver, source, statements
 
