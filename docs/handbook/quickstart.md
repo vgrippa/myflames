@@ -6,13 +6,13 @@ myflames is a desktop performance workspace for MySQL, MariaDB, Percona Server f
 
 ### macOS, Apple Silicon
 
-Download `myflames-3.7.0-macos-arm64.dmg` from [official downloads](https://github.com/vgrippa/myflames/releases/latest), open it, and drag `myflames.app` to Applications. Open `myflames.app` from Applications; it is signed with a Developer ID and notarized by Apple.
+Download `myflames-3.7.1-macos-arm64.dmg` from [official downloads](https://github.com/vgrippa/myflames/releases/latest), open it, and drag `myflames.app` to Applications. Open `myflames.app` from Applications; it is signed with a Developer ID and notarized by Apple.
 
 A macOS Intel binary is not advertised in this release. Application data lives under `~/Library/Application Support/myflames-desktop`.
 
 ### Windows x64, preview
 
-Download `myflames-3.7.0-windows-x64-setup.exe` from [official downloads](https://github.com/vgrippa/myflames/releases/latest) and run it. The installer is not code signed yet, so when Windows SmartScreen shows "Windows protected your PC", choose **More info**, then **Run anyway**. It installs for the current user without an administrator prompt and keeps its data in `%APPDATA%\myflames-desktop`.
+Download `myflames-3.7.1-windows-x64-setup.exe` from [official downloads](https://github.com/vgrippa/myflames/releases/latest) and run it. The installer is not code signed yet, so when Windows SmartScreen shows "Windows protected your PC", choose **More info**, then **Run anyway**. It installs for the current user without an administrator prompt and keeps its data in `%APPDATA%\myflames-desktop`.
 
 The Windows build is a preview tested on Windows 11 x64. SSH tunnels stop with the app, while an in-flight query or a running dump, restore or clone job can keep running on the server after an app crash until it finishes. Read [Server diagnostics & operations](server.md) and the [desktop reference](../DESKTOP.md) before running maintenance jobs on Windows.
 
