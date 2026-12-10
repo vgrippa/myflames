@@ -16,6 +16,9 @@ name: Docs and release sync
 #   .sha256, the DMG uploaded before the zip, plus windows-install-evidence.json
 #   whose commit is the tag commit and whose sha256 is the attached installer's
 #   digest (scripts/check_release_assets.py).
+#   Then, for a published final release (not a prerelease), the store job
+#   dispatches store-submit.yml on master to submit the Windows package to the
+#   Microsoft Store with publish mode immediate.
 
 on:
   pull_request:
@@ -160,3 +163,38 @@ jobs:
           else
             python3 scripts/check_release_assets.py "$VERSION" "$RUNNER_TEMP/release.json"
           fi
+
+  store:
+    # A published final release goes to the Microsoft Store by itself
+    # (DEVELOPER_REFERENCE "Microsoft Store submission"), after the release job
+    # has checked its files and the Windows install evidence. It dispatches
+    # store-submit.yml on master, the only ref the microsoft-store environment
+    # lets read the Store credential, with publish mode immediate; this job
+    # holds no Store secret. Prereleases and manual syncs of a tag do not submit.
+    needs: release
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Submit the release to the Microsoft Store
+        run: |
+          # The whole value must match a final release tag (no suffix).
+          if ! [[ $TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Not a final release tag (expected vX.Y.Z); nothing was submitted."
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          if ! [[ $commit =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not read the commit of $TAG; nothing was submitted."
+            exit 1
+          fi
+          gh workflow run store-submit.yml --repo "$GITHUB_REPOSITORY" --ref master \
+            -f action=submit -f version="$version" -f commit="$commit" -f publish_mode=immediate
+          echo "Dispatched the Microsoft Store submission of $version ($commit) on master, publish mode immediate."

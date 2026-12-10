@@ -1584,12 +1584,14 @@ are the contracts of the tools that check them.
   and that the evidence binds the attached installer to the tag commit's CI run.
   Microsoft Store releases do not attach `.appx` or `.msix` packages to GitHub
   releases; `scripts/check_release_assets.py` refuses them.
-- **Microsoft Store submission.** After the GitHub release is published, the
-  `Microsoft Store` workflow (`.github/workflows/store-submit.yml`) submits the
-  release commit's `.appx` package once its WACK report passes
-  ([Microsoft Store submission](#microsoft-store-submission)).
+- **Microsoft Store submission.** When the GitHub release is published, the
+  `store` job of `docs-sync.yml` dispatches the `Microsoft Store` workflow
+  (`.github/workflows/store-submit.yml`) on master, which submits the release
+  commit's `.appx` package once its WACK report passes, with publish mode
+  `immediate` ([Microsoft Store submission](#microsoft-store-submission)).
 - **`.github/workflows/docs-sync.yml`** (`contents: read`; `contents: write`
-  only in the release job). On a pull request to master (also when its labels
+  only in the release job; `actions: write` only in the store job, which
+  dispatches the Microsoft Store submission of a published final release). On a pull request to master (also when its labels
   change): a change under `apps/workspace/src/`, `apps/desktop/` (not
   `test/`) or `myflames/` (not `tests/` or `test_*.py`; both
   sides of a rename count, and names are compared whole, so a name holding a
@@ -1841,13 +1843,29 @@ so the client secret stays in reviewed stdlib code.
   files (`store-out/*.json`, never the downloaded package) as
   `store-plan-<version>`. Job `store` (when not `dry_run`) checks
   `github.repository == 'vgrippa/myflames' && github.ref == 'refs/heads/master'`,
-  uses GitHub environment `microsoft-store` (required reviewer `vgrippa`,
+  uses GitHub environment `microsoft-store` (no required reviewer since
+  2026-12-10, when Windows Store publishing became automatic like macOS;
   admins cannot bypass, deployments only from branch `master`, holding secrets
   `MYFLAMES_STORE_TENANT_ID`, `MYFLAMES_STORE_CLIENT_ID` and
   `MYFLAMES_STORE_CLIENT_SECRET`), sets `timeout-minutes: 45`, passes the three
   secrets and `GH_TOKEN: ${{ github.token }}` in `env`, and uploads only the
   `--out` folder's top-level `*.json` files as `store-<action>-<version>` with
   `if: always()` (never the `.appx` or upload `.zip`).
+- **Automatic submission on release (`store` job in
+  `.github/workflows/docs-sync.yml`).** When a final release is published (not a
+  prerelease, not a manual sync of a tag), the job runs after the `release` job
+  has checked the release files and the Windows install evidence, with
+  `permissions: {actions: write, contents: read}`, no environment and no Store
+  secret. It takes the version from the tag only when the whole tag is
+  `vX.Y.Z`, reads the tag's commit (`gh api repos/<repo>/commits/<tag> --jq .sha`,
+  exactly 40 lowercase hex characters), and runs
+  `gh workflow run store-submit.yml --ref master` with `action=submit`, that
+  version and commit, and `publish_mode=immediate`, so the Store publishes the
+  package as soon as it passes certification. Anything else fails the job with
+  one line and submits nothing. A submission still pending in Partner Center
+  makes `store-submit.yml` refuse (no `replace_pending`). Manual dispatches of
+  `store-submit.yml` (status, dry run, a retry with `replace_pending`) work as
+  before. `DocsSyncWorkflowTest` pins the job.
 - **WACK job (`store-wack` in `.github/workflows/windows-desktop.yml`).** Runs
   after `installer` (which uploads `myflames-windows-x64-store`), on `push` to
   `master` and `workflow_dispatch` only (never on `pull_request`), with
@@ -13768,9 +13786,10 @@ evaluates each completed desktop run separately.
   run's artifact. `scripts/release_source_archive.py --check` (with `--lock`
   only there) is its read-only counterpart and exits 1 when a file is
   missing.
-- `store-submit.yml` (Microsoft Store): manual `workflow_dispatch` only. Runs
+- `store-submit.yml` (Microsoft Store): `workflow_dispatch` only, by hand or
+  from `docs-sync.yml`'s `store` job when a final release is published. Runs
   `rehearse` (`--dry-run`, no secrets) or `store` in the `microsoft-store`
-  environment on `master` with required approval from `vgrippa`
+  environment, deployable only from `master`
   ([Microsoft Store submission](#microsoft-store-submission)).
 - `macos-desktop.yml` (macOS desktop): pull requests to master that touch
   `apps/desktop`, `myflames`, `apps/workspace/package-lock.json`,

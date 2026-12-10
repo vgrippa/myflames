@@ -1071,6 +1071,62 @@ class DocsSyncWorkflowTest(unittest.TestCase):
         self.assertIn("persist-credentials: false", settings)
         self.assertNotIn("refs/tags/", release_job)
 
+    def store_job(self):
+        workflow = (REPO / ".github/workflows/docs-sync.yml").read_text(encoding="utf-8")
+        jobs = workflow.split("\njobs:\n", 1)[1]
+        return jobs.split("\n  store:\n", 1)[1]
+
+    def test_store_job_dispatches_only_published_final_releases_and_holds_no_secret(self):
+        job = self.store_job()
+        lines = [line.strip() for line in job.splitlines()]
+        self.assertIn("needs: release", lines)
+        self.assertIn("if: github.event_name == 'release' && !github.event.release.prerelease", lines)
+        permissions = job.split("    permissions:\n", 1)[1].split("\n    env:", 1)[0]
+        self.assertEqual(sorted(line.strip() for line in permissions.splitlines() if line.strip()),
+                         ["actions: write", "contents: read"])
+        self.assertNotIn("secrets.", job)
+        self.assertNotIn("environment:", job)
+        step = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Submit the release to the Microsoft Store")
+        self.assertNotIn("${{", step)
+
+    def run_store_step(self, tag, sha):
+        script = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Submit the release to the Microsoft Store")
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "calls"
+            fake = Path(tmp) / "gh"
+            fake.write_text('#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nprintf "\\n" >> "$CALLS"\n'
+                            'if [ "$1" = api ]; then printf "%s\\n" "$FAKE_SHA"; fi\n', encoding="utf-8")
+            fake.chmod(0o755)
+            env = {"PATH": "%s:/usr/bin:/bin" % tmp, "TAG": tag, "FAKE_SHA": sha, "CALLS": str(calls),
+                   "GITHUB_REPOSITORY": "vgrippa/myflames"}
+            done = subprocess.run(["bash", "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True)
+            recorded = [line.split("\0")[:-1] for line in calls.read_text().splitlines()] if calls.exists() else []
+            return done, recorded
+
+    def test_store_step_dispatches_store_submit_on_master_with_immediate_publishing(self):
+        sha = "46044bd6d3a4a24707f60e979cf768666ac7ce6e"
+        done, calls = self.run_store_step("v3.7.2", sha)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(calls, [
+            ["api", "repos/vgrippa/myflames/commits/v3.7.2", "--jq", ".sha"],
+            ["workflow", "run", "store-submit.yml", "--repo", "vgrippa/myflames", "--ref", "master",
+             "-f", "action=submit", "-f", "version=3.7.2", "-f", "commit=" + sha, "-f", "publish_mode=immediate"],
+        ])
+
+    def test_store_step_refuses_anything_but_a_final_tag_and_a_full_commit(self):
+        sha = "46044bd6d3a4a24707f60e979cf768666ac7ce6e"
+        for tag in ("v3.7.2-rc.1", "v3.7.2+build", "3.7.2", "v3.7", "v3.7.2\nX", "refs/tags/v3.7.2", ""):
+            with self.subTest(tag=tag):
+                done, calls = self.run_store_step(tag, sha)
+                self.assertEqual(done.returncode, 1)
+                self.assertEqual(calls, [])
+        for answer in ("", "46044bd6", sha.upper(), sha + "\nx", "g" * 40):
+            with self.subTest(answer=answer):
+                done, calls = self.run_store_step("v3.7.2", answer)
+                self.assertEqual(done.returncode, 1)
+                self.assertFalse(any(call[:2] == ["workflow", "run"] for call in calls))
+
     def run_tag_step(self, tag):
         script = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Release tag")
         with tempfile.TemporaryDirectory() as tmp:
