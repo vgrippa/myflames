@@ -2455,6 +2455,13 @@ def _client_settings_response(path, payload, workspace):
         raise _ClientChoiceError('Unexpected client tools setting.')
     if 'read_server' in payload and not isinstance(payload['read_server'], bool):
         raise _ClientChoiceError('Send read_server as true or false.')
+    # A request that will sign in is checked before it changes anything: a saved
+    # password goes only to its own endpoint, and the fields must be valid. A
+    # refused request leaves the stored client choice as it was.
+    reading = 'connection' in payload and payload.get('read_server') is True
+    if reading:
+        filled = _with_saved_password(payload, workspace)
+        options = _lifecycle_connection(filled.get('connection'))
     if choosing:
         if 'path' not in payload or 'engine' not in payload:
             raise _ClientChoiceError('Choose an engine and client tools path, or null for Automatic.')
@@ -2500,10 +2507,8 @@ def _client_settings_response(path, payload, workspace):
         # one a session the user opened already identified, else it is not
         # read and the roles are chosen without server facts.
         result.update(server=None, server_error=None, server_read='not-read')
-        if payload.get('read_server') is True:
+        if reading:
             from . import lifecycle as lc
-            filled = _with_saved_password(payload, workspace)
-            options = _lifecycle_connection(filled.get('connection'))
             passwords = [(filled.get('connection') or {}).get('password')]
             result['server_read'] = 'read'
             try:

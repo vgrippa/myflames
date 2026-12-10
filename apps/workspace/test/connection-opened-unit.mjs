@@ -16,7 +16,7 @@ const out = await build({ entryPoints: [entry], bundle: true, format: "esm", wri
 // react is only needed for the context provider, which these tests never render.
 const react = "const createContext=()=>({Provider:{}}),createElement=()=>null,useContext=()=>null;\n";
 const code = react + out.outputFiles[0].text.replace(/import\s*{[^}]*}\s*from\s*"react";?/g, "");
-const { isUntouchedDefaultConnection, isOpenedConnection, openedEndpoint } =
+const { isUntouchedDefaultConnection, isOpenedConnection, openedEndpoint, testOpens } =
   await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
 
 // As the workspace sends the default form (requestConnection adds password and type).
@@ -71,4 +71,18 @@ test("another endpoint's opening never opens the default form", () => {
     assert.equal(isOpenedConnection(DEFAULT, openedEndpoint(connection)), sameServer, `opening ${name}`);
   }
   assert.equal(isOpenedConnection(DEFAULT, ""), false, "nothing opened");
+});
+
+test("a Test opens the connection in use only with the same endpoint and the same password", () => {
+  // The privileges read that follows signs in with the connection in use, so a
+  // Test whose form carries a password the connection in use lacks opens nothing.
+  assert.equal(testOpens(DEFAULT, DEFAULT), true, "the connection in use, tested as it stands");
+  assert.equal(testOpens({ ...DEFAULT, password: undefined }, DEFAULT), true, "no password on either side");
+  assert.equal(testOpens({ ...DEFAULT, password: "typed" }, DEFAULT), false, "a password typed in the form only");
+  assert.equal(testOpens(DEFAULT, { ...DEFAULT, password: "typed" }), false, "a password in use only");
+  assert.equal(testOpens({ ...DEFAULT, password: "typed" }, { ...DEFAULT, password: "typed" }), true, "the same password on both");
+  assert.equal(testOpens({ ...DEFAULT, password: "one" }, { ...DEFAULT, password: "two" }), false, "another password");
+  assert.equal(testOpens({ ...DEFAULT, host: "db.example" }, DEFAULT), false, "another endpoint");
+  assert.equal(testOpens({ ...DEFAULT, port: 3307 }, DEFAULT), false, "another port");
+  assert.equal(testOpens({ ...DEFAULT, user: "root" }, DEFAULT), false, "another user");
 });

@@ -570,7 +570,9 @@ export const QueryLab = forwardRef<
     onTabsNow?: (tabs: Tab[]) => void;
     /** Reports whether a capture started here is running. */
     onBusyChange?: (busy: boolean) => void;
-    onConnected?: (connection: Connection) => void;
+    /** A session opened on this connection: by editor/open ("open", which
+     * includes Reconnect) or by the Run that opened it ("run"). */
+    onConnected?: (connection: Connection, how: "open" | "run") => void;
     /** Automatic DDL reads and the schema catalog read stop while the kept
      * editor is off screen. */
     onScreen?: boolean;
@@ -1938,10 +1940,11 @@ export const QueryLab = forwardRef<
     const previousSession = runtimeRef.current[id]?.session;
     adoptSession(id, reply.session, payload);
     // A session opened by this reply, by editor/open or by the Run that opened
-    // it, is the user opening that connection (Client tools, privileges).
+    // it, is the user opening that connection (Client tools, privileges). The
+    // caller learns which: only editor/open (Reconnect) reads the account again.
     if (reply.session && !reply.session.ended && payload.connection
         && (!previousSession || previousSession.ended || previousSession.connection_id !== reply.session.connection_id))
-      onConnected?.(payload.connection as Connection);
+      onConnected?.(payload.connection as Connection, path === "editor/open" ? "open" : "run");
     denied(reply, payload.connection as Connection);
     const done = { running: false, explaining: false, operation: "" as const, execConnection: null, sessionFeedback: IDLE_ACTION };
     if (reply.status === "needs_confirmation" && reply.confirmation) {

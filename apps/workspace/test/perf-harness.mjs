@@ -291,7 +291,7 @@ export async function open(endpoint, name, extra = {}, {
   page.on("pageerror", (e) => errors.push(String(e)));
   // slowAssets (a RegExp of paths) holds matching static files back by slowAssetsMs (a lazy chunk that loads late);
   // failAssets (a RegExp of paths) aborts matching static files (a lazy chunk that cannot be read).
-  const state = { queue: [], fallback, delay: 0, slowAssets: null, slowAssetsMs: 1500, failAssets: null, seen: [], other: [], blocked: [], privilegeReads: [], privileges: { schema_version: "privileges-1.0", account: "root@localhost", actions: {} } };
+  const state = { queue: [], fallback, delay: 0, slowAssets: null, slowAssetsMs: 1500, failAssets: null, seen: [], other: [], blocked: [], privilegeReads: [], privilegesFail: "", privileges: { schema_version: "privileges-1.0", account: "root@localhost", actions: {} } };
   const server = new URL(url).origin;
   await page.setRequestInterception(true);
   page.on("request", (request) => {
@@ -314,8 +314,12 @@ export async function open(endpoint, name, extra = {}, {
     if (pathname !== endpoint && pathname === "/api/live/privileges") {
       // The privileges read of the connection in use (PrivilegesProvider) is
       // not a view read: kept in state.privilegeReads, apart from state.other,
-      // and answered from state.privileges (no actions: nothing greyed).
+      // and answered from state.privileges (no actions: nothing greyed), or
+      // refused with state.privilegesFail when that is set.
       state.privilegeReads.push(JSON.parse(request.postData() || "{}"));
+      // state.privilegesFail: the message of a read the server refuses (a failed login).
+      if (state.privilegesFail)
+        return request.respond({ status: 400, contentType: "application/json", body: JSON.stringify({ error: state.privilegesFail }) });
       return request.respond({ status: 200, contentType: "application/json", body: JSON.stringify(state.privileges) });
     }
     if (pathname !== endpoint) {

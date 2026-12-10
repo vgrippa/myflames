@@ -12,6 +12,9 @@
 // window's untouched default form) is never signed in to, in the privileges
 // read or in Client tools. Test connection on the default form, a Query editor
 // session opened by Reconnect and one opened by a Run each send exactly one read.
+// A Run that opens a session on a connection already read adds none; a Test with
+// a password typed in the form opens nothing; and a failed read is not retried by
+// the window's focus (a new Use or a successful read ends the pause).
 // Opening Replication or Server reads once; Replication opened for a new
 // connection reads once for that connection instead of keeping the report
 // of the previous one. Run after `npm run build`: node test/startup-reads.mjs
@@ -327,6 +330,85 @@ const openClientTools = async (page) => {
   }
 }
 
+// A Test with a password typed in the form is not the user opening the connection in use:
+// the privileges read signs in with the connection in use, which does not have that
+// password, so nothing is read (a Test without one is the case above).
+{
+  const c = await open("/api/unused", "startup-reads-test-password", {});
+  const { page, state } = c;
+  try {
+    await pause(800);
+    await page.waitForSelector("#connections-table tbody tr");
+    await page.click('button[aria-label="Actions for Local MySQL"]');
+    await page.click('button[aria-label="Save Local MySQL"]');
+    await page.waitForSelector(".password-field input[type=password]");
+    await page.type(".password-field input[type=password]", "typed-secret");
+    await page.locator("button ::-p-text(Test connection)").click();
+    await waitFor(() => state.other.some((o) => o.path === "/api/connection/test"), "the Test reached the server");
+    assert.ok(state.other.find((o) => o.path === "/api/connection/test").body.connection?.password, "the Test itself sends the typed password");
+    await pause(1000);
+    assert.equal(state.privilegeReads.length, 0, "a Test with a typed password opens nothing: no privileges read");
+    // Nor does the window's focus returning.
+    await page.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 61_000;
+      try { window.dispatchEvent(new Event("focus")); } finally { Date.now = now; }
+    });
+    await pause(400);
+    assert.equal(state.privilegeReads.length, 0, "nor does a focus refresh");
+  } finally {
+    await c.close();
+  }
+}
+
+// A failed privileges read is not retried by the window's focus: every retry is one more
+// failed login. A new Use (another connection), and a successful read, end the pause.
+{
+  const c = await open("/api/unused", "startup-reads-failed", noTools);
+  const { page, state } = c;
+  const focus = async () => {
+    await page.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 61_000;
+      try { window.dispatchEvent(new Event("focus")); } finally { Date.now = now; }
+    });
+    await pause(500);
+  };
+  try {
+    await pause(800);
+    await authed(page, "/api/profiles/save", { value: { name: "Staging", host: "db.staging", port: 3307, user: "dev", database: "", ssl_mode: "PREFERRED", ssl_ca: "" } });
+    await page.reload({ waitUntil: "networkidle0" });
+    await pause(800);
+    state.privilegesFail = "ERROR 1045 (28000): Access denied for user 'dba'@'localhost' (using password: NO)";
+    await page.waitForSelector("#connections-table tbody tr");
+    await page.click('#connections-table tbody tr[data-row-key="active"] .cell-name', { count: 2 });
+    await waitFor(() => state.privilegeReads.length > 0, "Use reads the account");
+    await pause(600);
+    assert.equal(state.privilegeReads.length, 1, "Use sends one read, and it fails");
+    await focus();
+    await focus();
+    assert.equal(state.privilegeReads.length, 1, "two focus events after a failed read send nothing");
+    // Even once the server would answer: only a new read clears the failure.
+    state.privilegesFail = "";
+    await focus();
+    assert.equal(state.privilegeReads.length, 1, "a focus event does not retry a failed read");
+    // A new Use reads again.
+    await page.locator(".main-nav button[data-place=server]").click();
+    await pause(900);
+    await chooseConnection(page, await connectionOption(page, "Staging"));
+    await waitFor(() => state.privilegeReads.length > 1, "a new Use reads again");
+    await pause(600);
+    assert.equal(state.privilegeReads.length, 2, "a new Use sends one read");
+    assert.equal(state.privilegeReads[1].connection.host, "db.staging");
+    // That read succeeded: the window's focus refreshes it as usual.
+    await focus();
+    assert.equal(state.privilegeReads.length, 3, "after a successful read the focus refresh is back");
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.close();
+  }
+}
+
 // A Query editor session opened on the default form is the user opening it: exactly
 // one read, whether the session was opened by a Run (the first Run opens it) or by
 // Reconnect (editor/open). Another endpoint's session never opens the default form.
@@ -385,6 +467,51 @@ const openClientTools = async (page) => {
       await pause(800);
       assert.equal(state.privilegeReads.length, 1, "a session opened by a Run sends exactly one privileges read");
       assert.equal(state.privilegeReads[0].connection.host, "127.0.0.1");
+      assert.deepEqual(c.errors, []);
+    } finally {
+      await c.close();
+    }
+  }
+
+  // A saved connection: Use read the account once. The first Run of each new tab opens a
+  // session on it, and that is not a reconnect: no further read, however many tabs open.
+  {
+    let nextId = 50;
+    let staging = null;
+    const runs = [];
+    const c = await open("/api/unused", "startup-reads-run-saved", {
+      ...editorMocks(() => ({ status: "none", session: null, run: null })),
+      "/api/editor/run": (body) => { runs.push(body); return ok({ status: "complete", session: session(body.tab_id, { connection: staging, connection_id: nextId++ }), run: runOf(body.sql || "SELECT 1") }); },
+    });
+    const { page, state } = c;
+    try {
+      await pause(800);
+      const saved = await authed(page, "/api/profiles/save", { value: { name: "Staging", host: "db.staging", port: 3307, user: "dev", database: "", ssl_mode: "PREFERRED", ssl_ca: "" } });
+      staging = { profile_id: saved.body.id, name: "Staging", host: "db.staging", port: 3307, user: "dev", type: "production", read_only: false };
+      await page.reload({ waitUntil: "networkidle0" });
+      await pause(800);
+      await page.locator(".main-nav button ::-p-text(Query editor)").click();
+      await page.waitForSelector(EDITOR);
+      await chooseConnection(page, await connectionOption(page, "Staging"));
+      await waitFor(() => state.privilegeReads.length > 0, "Use reads the account");
+      await pause(800);
+      assert.equal(state.privilegeReads.length, 1, "Use on a saved connection sends one read");
+      const modifier = (await mac(page)) ? "Meta" : "Control";
+      const runHere = async (count) => {
+        await setEditorText(page, "SELECT 1");
+        await page.keyboard.down(modifier);
+        await page.keyboard.press("Enter");
+        await page.keyboard.up(modifier);
+        await waitFor(() => runs.length === count, `Run ${count} reached the server`);
+        await pause(1200);
+      };
+      await runHere(1);
+      assert.equal(state.privilegeReads.length, 1, "the first Run of a tab (a new session) reads nothing more");
+      await page.click('button[aria-label="New query tab"]');
+      await pause(600);
+      await runHere(2);
+      assert.equal(state.privilegeReads.length, 1, "nor does the first Run of a second tab");
+      assert.deepEqual(state.privilegeReads.map((r) => r.connection.host), ["db.staging"]);
       assert.deepEqual(c.errors, []);
     } finally {
       await c.close();

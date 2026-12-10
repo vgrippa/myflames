@@ -858,6 +858,33 @@ class TestClientToolsAPI(unittest.TestCase):
             for mock_ in (connect, read, client):
                 mock_.assert_not_called()
 
+    def test_choose_with_read_server_changes_nothing_when_the_request_is_refused(self):
+        # /choose stores the client the user picked and then reads the server. A
+        # read that is refused (a saved password for another endpoint, or fields
+        # that are not a connection) must refuse before the choice is written, so a
+        # refused request leaves the stored choice, and the clients in use, as they were.
+        from myflames import connector, lifecycle
+        saved = self.workspace.store.save('profile', {'name': 'prod', 'host': 'db.prod', 'port': 3306, 'user': 'app'},
+                                          password='not-a-real-secret', remember=True)
+        kept = self.binary(folder='kept')
+        self.workspace.store.set_client_choice('mysql', kept)
+        connector.set_client_choices({'mysql': kept, 'mariadb': None})
+        chosen = self.binary(folder='chosen')
+        with mock.patch.object(lifecycle, '_connect', side_effect=AssertionError('login attempted')) as connect:
+            for name, connection in (
+                    ('another host', {'host': 'other.host', 'port': 3306, 'user': 'app', 'profile_id': saved['id']}),
+                    ('another port', {'host': 'db.prod', 'port': 3307, 'user': 'app', 'profile_id': saved['id']}),
+                    ('not a connection', {'host': 'db.prod', 'port': 'not-a-port', 'user': 'app'})):
+                with self.subTest(name):
+                    status, result = self.post('/api/client/tools/choose', dict(
+                        engine='mysql', path=chosen, read_server=True, connection=connection))
+                    self.assertEqual(status, 400, result)
+                    self.assertEqual(self.workspace.store.client_choice('mysql'), kept,
+                                     'the stored choice is unchanged')
+                    self.assertEqual(connector.client_choices()['mysql'], kept,
+                                     'the client in use is unchanged')
+            connect.assert_not_called()
+
     def test_the_dialog_finds_a_fact_remembered_under_the_connectors_key(self):
         # The connector, editor sessions and lifecycle reads remember facts under
         # MySQLConnection._endpoint_key(); the dialog looks them up through

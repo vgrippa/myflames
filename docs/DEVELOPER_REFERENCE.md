@@ -656,7 +656,9 @@ runs the sign-in (`lc._connect`, `lc.read_server`, `remember_server`) and may
 answer `server_error`. Detect again, a stored choice and the dialog opening
 never send `read_server`. Missing API authentication answers 403; invalid
 fields, paths or engine choices answer 400 with a plain `{error}` and no code,
-leaving the active choice intact. Both return `client-tools-1.0`:
+leaving the active choice intact; `/choose` with `read_server: true` checks the
+connection (a saved password goes only to its own endpoint, and the fields must
+be valid) before it stores the choice, so a refused request changes nothing. Both return `client-tools-1.0`:
 
 - `installations[]`: `key`, `engine`, `version`, `series`, `folder`, `found_in`,
   `origin`, `origin_label`, `bundled`, `has_auth_plugins`, `programs` keyed by
@@ -1225,7 +1227,10 @@ the window-open handler always denies a new app window. Tests:
   restored connection and choosing a connection send only the connected
   account's `/api/live/privileges` read (`PrivilegesProvider`, `privileges.ts`:
   on connect, on focus when older than 60 s, after an account change; it
-  enables or greys actions and is not a view read); nothing else reads until a
+  enables or greys actions and is not a view read; a failed read is not retried
+  by a window focus, since each retry is one more failed login: Refresh, a new
+  Use, a connection or password change, or a successful read ends the pause);
+  nothing else reads until a
   view is on screen. Only a connection the user opened gets that read, and the
   same gate decides whether Settings > Client tools… names a connection in
   use (`placeConnected` in `main.tsx`, `isUntouchedDefaultConnection` in
@@ -1238,10 +1243,13 @@ the window-open handler always denies a new app window. Tests:
   `endpointKey` of the connection, compared with the one in use by
   `isOpenedConnection` in `connectionInUse.ts`): it is set by **Use** (any
   explicit connection choice, `applyConnection`, including a double click on its
-  Home row), by **Test connection** of the same endpoint (`Connections.tsx`
-  `onTested`), and when a Query editor session opens on it (`onConnected` of
-  `QueryLab`, for `editor/open` and for the Run that opens the session); Start
-  fresh clears it. A session that replaces the form without a choice of the user
+  Home row), by **Test connection** of the same endpoint and the same password
+  (`Connections.tsx` `onTested`, `testOpens` in `connectionInUse.ts`: a Test with
+  a password typed in the form opens nothing, because the read signs in with the
+  connection in use), and when a Query editor session opens on it (`onConnected`
+  of `QueryLab`, told how: `editor/open` or the Run that opens the session; both
+  open the endpoint, but only `editor/open`, Reconnect, reads the account again,
+  so the first Run of a new tab never adds a login); Start fresh clears it. A session that replaces the form without a choice of the user
   (a save conflict adopting another window's untouched default form, a restore)
   never matches it, so it fails closed. A saved connection, a topology, an edited
   form, a typed password, SSH and a restored session connection that differs from
@@ -1254,8 +1262,10 @@ the window-open handler always denies a new app window. Tests:
   the privileges read and Client tools stay unsent. Browser suites
   `startup-reads.mjs` (a fresh load and a focus refresh send no privileges read;
   Use on the default form, Test connection on it, and a Query editor session
-  opened by a Run or by Reconnect each send exactly one; a save conflict that
-  adopts the default form sends none, and Client tools sends no `connection`),
+  opened by a Run or by Reconnect each send exactly one; the first Runs of two
+  tabs on a saved connection add none; a Test with a typed password sends none;
+  a failed read is not retried on focus; a save conflict that adopts the default
+  form sends none, and Client tools sends no `connection`),
   `client-tools.mjs` (scenario 0), and the socket-free `connection-opened-unit.mjs`
   (every variant that counts as opened). The same report is shown by `AccountPrivilegesSheet`
   (`Connections.tsx`), opened from the connection picker's **Account and

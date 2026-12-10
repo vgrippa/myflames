@@ -2,7 +2,7 @@
 import "./styles";
 import { setUnsavedWorkCheck } from "./unsavedWork";
 import { PrivilegesProvider, PrivilegeWhyHost, preloadWhyDisabled } from "./privileges";
-import { ConnectionInUseProvider, isOpenedConnection, openedEndpoint } from "./connectionInUse";
+import { ConnectionInUseProvider, isOpenedConnection, openedEndpoint, testOpens } from "./connectionInUse";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type SyntheticEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -3282,8 +3282,10 @@ function App() {
                   busy={labBusy || batchRunning}
                   onUse={applyConnection}
                   onTested={(tested) => {
-                    // Testing the endpoint in use is opening it.
-                    if (openedEndpoint(tested) === openedEndpoint(requestRef.current)) setOpenedKey(openedEndpoint(tested));
+                    // Testing the connection in use is opening it: the same
+                    // endpoint and the same password, because the read that follows
+                    // signs in with the one in use, not with the one typed in the test.
+                    if (testOpens(tested, requestRef.current)) setOpenedKey(openedEndpoint(tested));
                   }}
                   loading={!profilesLoaded && !profilesFailed}
                   loadError={profilesFailed}
@@ -3338,7 +3340,15 @@ function App() {
                 onStateChange={reportEditor}
                 onTabsNow={tabsNow}
                 onBusyChange={setLabBusy}
-                onConnected={(via) => { if (queryRequestRef.current && connectionKey(via) === connectionKey(queryRequestRef.current)) { setOpenedKey(openedEndpoint(via)); setConnectRevision(n => n + 1); } }}
+                onConnected={(via, how) => {
+                  if (queryRequestRef.current && connectionKey(via) === connectionKey(queryRequestRef.current)) {
+                    setOpenedKey(openedEndpoint(via));
+                    // A Run that opens a session is not a reconnect: the account was
+                    // read when the connection was chosen, and a new tab's first Run
+                    // must not sign in again. Reconnect (editor/open) reads it again.
+                    if (how === "open") setConnectRevision(n => n + 1);
+                  }
+                }}
                 onCapture={capture}
                 onCompareCaptures={async (before, after) => {
                   const left = await capture(before.capture, before.name, { open: false });

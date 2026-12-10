@@ -34,6 +34,15 @@ export function isOpenedConnection(connection: Connection, openedKey: string): b
   return !isUntouchedDefaultConnection(connection) || (openedKey !== "" && openedKey === openedEndpoint(connection));
 }
 
+/** Whether a Test of `tested` is the user opening the connection in use: the
+ * same endpoint and the same password. The privileges read that follows signs
+ * in with the connection in use, so a Test with a password typed in the form
+ * (which the connection in use does not have) opens nothing: it would sign in
+ * again without the password the user just typed. */
+export function testOpens(tested: Connection, inUse: Connection): boolean {
+  return openedEndpoint(tested) === openedEndpoint(inUse) && (tested.password || "") === (inUse.password || "");
+}
+
 const ConnectionInUseContext = createContext<Connection | null>(null);
 
 export function ConnectionInUseProvider({ connection, connected = true, children }: PropsWithChildren<{
