@@ -420,6 +420,7 @@ export function Connections({
   active,
   busy,
   onUse,
+  onTested,
   onActiveDeleted,
   onGroupSaved,
   onGroupDeleted,
@@ -441,6 +442,8 @@ export function Connections({
   busy: boolean;
   /** Make these settings the active connection. */
   onUse: (id: string, fields: SessionConnection, password: string) => void;
+  /** A click on Test connection (the form or a row), as it is sent. */
+  onTested?: (connection: Connection) => void;
   loading?: boolean;
   loadError?: string;
   /** Clear both settings and typed credentials after removing the active row. */
@@ -828,6 +831,7 @@ export function Connections({
     setTesting(true);
     setTestSince(Date.now());
     setError("");
+    onTested?.(formConnection);
     // The result line belongs to this test from now on.
     if (statusFromTest.current) { statusFromTest.current = false; setStatus(""); }
     try {
@@ -945,6 +949,7 @@ export function Connections({
     const seq = ++rowSeq.current;
     const put = (next: RowTest) => setRowTests((t) => (t[key]?.seq === seq ? { ...t, [key]: next } : t));
     setRowTests((t) => ({ ...t, [key]: { state: "testing", identity, seq } }));
+    onTested?.(connection);
     try {
       const [test] = await Promise.allSettled([
         api<ConnectionTestResult>("connection/test", { connection }),

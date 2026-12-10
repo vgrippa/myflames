@@ -50,11 +50,17 @@ export function PrivilegesProvider({ connection, connected = true, connectRevisi
   const pending = useRef<{ key: string; controller: AbortController; promise: Promise<void> } | null>(null);
   const generation = useRef(0);
   const at = useRef(0);
+  // The last read of this connection failed. A window focus does not retry it:
+  // every retry is one more failed login, with the costs of an unwanted one
+  // (account locking, delays, Access denied lines). Refresh, a new Use, a new
+  // connection or password, and a successful read clear it.
+  const failed = useRef(false);
 
   const refresh = useCallback((fresh = false): Promise<void> => {
     const c = latest.current;
     // Focus and incidental refreshes must not authenticate with a draft either.
     if (!c.connected || !c.passwordCommitted) return Promise.resolve();
+    failed.current = false;
     if (!fresh && pending.current?.key === c.key) return pending.current.promise;
     pending.current?.controller.abort();
     const controller = new AbortController();
@@ -68,6 +74,7 @@ export function PrivilegesProvider({ connection, connected = true, connectRevisi
       }).catch((e: Error) => {
         if (seq !== generation.current || latest.current.key !== c.key || controller.signal.aborted) return;
         // A failed refresh invalidates earlier denials as well as allowances.
+        failed.current = true;
         setValue({ key: c.key, report: null, at: 0, error: e.message });
       }).finally(() => {
         if (seq === generation.current) { pending.current = null; setLoading(false); }
@@ -83,17 +90,19 @@ export function PrivilegesProvider({ connection, connected = true, connectRevisi
     pending.current = null;
     setValue(null);
     at.current = 0;
+    failed.current = false;
     await refresh(true);
   }, [refresh]);
 
   useEffect(() => {
-    setValue(null); setLoading(false); at.current = 0;
+    setValue(null); setLoading(false); at.current = 0; failed.current = false;
     void refresh(true);
     return () => { ++generation.current; pending.current?.controller.abort(); pending.current = null; };
   }, [key, connected, connectRevision, passwordRevision, refresh]);
   useEffect(() => {
     const focus = () => {
       if (document.activeElement?.matches(".picker-password")) return;
+      if (failed.current) return;
       if (Date.now() - at.current > 60_000) void refresh();
     };
     window.addEventListener("focus", focus);

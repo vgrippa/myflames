@@ -642,6 +642,16 @@ def server_facts(key):
     return None
 
 
+def known_server(options):
+    """The {engine,version} this process already knows for a connection's endpoint, or None.
+
+    Reads only the facts that sessions the user opened remembered (editor
+    sessions, connector reads, lifecycle reads); it never connects. An
+    endpoint remembered as unidentified, or never seen, is not known.
+    """
+    return server_facts(endpoint_key(options))
+
+
 def first_contact_client(discovered, keys):
     """Prefer a valid Settings choice, then the trusted unknown-server fallback.
 

@@ -482,6 +482,12 @@ class TestClientToolsAPI(unittest.TestCase):
         previous = connector.client_choices()
         connector.set_client_choices({})
         self.addCleanup(connector.set_client_choices, previous)
+        # The remembered server facts are process wide: every test starts with none.
+        import collections
+        from myflames import client_tools
+        facts = mock.patch.object(client_tools, '_FACTS', collections.OrderedDict())
+        facts.start()
+        self.addCleanup(facts.stop)
         self.workspace = types.SimpleNamespace(store=WorkspaceStore(Path(self.temp.name) / 'workspace.sqlite3'),
                                                token='test-token', editor=EditorSessions())
         self.addCleanup(self.workspace.editor.close)
@@ -657,14 +663,266 @@ class TestClientToolsAPI(unittest.TestCase):
         with mock.patch.dict(os.environ, {'PATH': str(Path(binary).parent)}), \
                 mock.patch.object(lifecycle, 'read_server', return_value=dict(
                     engine='mysql', version='8.4.13', product='MySQL')) as read:
-            status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}})
+            status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': True})
         self.assertEqual(status, 200, result)
         read.assert_called_once()
         self.assertEqual(result['server'], dict(engine='mysql', version='8.4.13', product='MySQL'))
+        self.assertEqual(result['server_read'], 'read')
         self.assertIsNone(result['server_error'])
         self.assertEqual(result['used']['client']['path'], binary)
         self.assertEqual(result['used']['client']['reason'], 'series')
         self.assertEqual(set(result['used']), {'client', 'dump', 'load', 'backup', 'shell', 'missing', 'notes'})
+
+    def no_login(self):
+        """Patch every way this route could sign in; any call fails the test."""
+        from myflames import connector, lifecycle
+        from myflames.workspace_store import WorkspaceStore
+        patches = [mock.patch.object(lifecycle, '_connect', side_effect=AssertionError('login attempted')),
+                   mock.patch.object(lifecycle, 'read_server', side_effect=AssertionError('server read')),
+                   mock.patch.object(connector, 'MySQLConnection', side_effect=AssertionError('connector login')),
+                   mock.patch.object(WorkspaceStore, 'connection_with_saved_password',
+                                     side_effect=AssertionError('saved password read'))]
+        mocks = [patch.start() for patch in patches]
+        for patch in patches:
+            self.addCleanup(patch.stop)
+        return mocks
+
+    def test_tools_connection_without_read_server_never_connects(self):
+        # A first start: the untouched default form is handed to the route and
+        # nothing has been read. The dialog must not log in by itself.
+        connect, read, _, _ = self.no_login()
+        binary = self.binary()
+        for connection in ({'host': '127.0.0.1', 'port': 3306, 'name': 'Local MySQL'},
+                           {'host': 'db', 'profile_id': 'saved-profile'}):
+            with self.subTest(connection=connection), mock.patch.dict(os.environ, {'PATH': str(Path(binary).parent)}):
+                status, result = self.post('/api/client/tools', {'connection': connection})
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result['server_read'], 'not-read')
+                self.assertIsNone(result['server'])
+                self.assertIsNone(result['server_error'])
+                # The roles are still chosen, without server facts.
+                self.assertEqual(set(result['used']), {'client', 'dump', 'load', 'backup', 'shell', 'missing', 'notes'})
+                self.assertEqual(result['used']['client']['path'], binary)
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_tools_connection_uses_remembered_server_without_connecting(self):
+        from myflames import client_tools
+        connect, read, _, _ = self.no_login()
+        binary = self.binary()
+        client_tools.remember_server(client_tools.endpoint_key({'host': 'db'}), 'mysql', '8.4.13')
+        with mock.patch.dict(os.environ, {'PATH': str(Path(binary).parent)}):
+            status, result = self.post('/api/client/tools', {'connection': {'host': 'db', 'profile_id': 'saved-profile'}})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['server_read'], 'remembered')
+        self.assertEqual(result['server'], dict(engine='mysql', version='8.4.13'))
+        self.assertIsNone(result['server_error'])
+        self.assertEqual(result['used']['client']['path'], binary)
+        self.assertEqual(result['used']['client']['reason'], 'series')
+        connect.assert_not_called()
+        read.assert_not_called()
+        # Another endpoint (another port) is not that server.
+        with mock.patch.dict(os.environ, {'PATH': str(Path(binary).parent)}):
+            status, other = self.post('/api/client/tools', {'connection': {'host': 'db', 'port': 3307}})
+        self.assertEqual((status, other['server_read'], other['server']), (200, 'not-read', None))
+
+    def test_tools_connection_unidentified_endpoint_counts_as_not_known(self):
+        from myflames import client_tools
+        connect, read, _, _ = self.no_login()
+        client_tools.remember_unidentified_server(client_tools.endpoint_key({'host': 'proxy', 'port': 6032}))
+        status, result = self.post('/api/client/tools', {'connection': {'host': 'proxy', 'port': 6032}})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['server_read'], 'not-read')
+        self.assertIsNone(result['server'])
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_tools_read_server_true_signs_in_and_remembers_the_server(self):
+        from myflames import client_tools, lifecycle
+        with mock.patch.object(lifecycle, '_connect') as connect, \
+                mock.patch.object(lifecycle, 'read_server', return_value=dict(
+                    engine='mariadb', version='11.4.5-MariaDB', product='MariaDB')) as read:
+            status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': True})
+        self.assertEqual(status, 200, result)
+        connect.assert_called_once()
+        read.assert_called_once()
+        self.assertEqual(result['server_read'], 'read')
+        self.assertEqual(result['server'], dict(engine='mariadb', version='11.4.5-MariaDB', product='MariaDB'))
+        # What the click read is what the next plain request answers, with no login.
+        self.assertEqual(client_tools.known_server({'host': 'db'}), dict(engine='mariadb', version='11.4.5-MariaDB'))
+        connect.reset_mock()
+        read.reset_mock()
+        status, again = self.post('/api/client/tools', {'connection': {'host': 'db'}})
+        self.assertEqual((status, again['server_read'], again['server']),
+                         (200, 'remembered', dict(engine='mariadb', version='11.4.5-MariaDB')))
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_tools_read_server_false_is_not_a_read(self):
+        connect, read, _, _ = self.no_login()
+        status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': False})
+        self.assertEqual((status, result['server_read']), (200, 'not-read'))
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_choose_connection_follows_the_same_read_rules(self):
+        from myflames import client_tools, lifecycle
+        connect, read, _, _ = self.no_login()
+        mysql = self.binary(folder='mysql')
+        for body, expected in (({}, 'not-read'), ({'read_server': False}, 'not-read')):
+            with self.subTest(body=body):
+                status, result = self.post('/api/client/tools/choose', dict(
+                    engine='mysql', path=mysql, connection={'host': 'db'}, **body))
+                self.assertEqual(status, 200, result)
+                self.assertEqual((result['server_read'], result['server']), (expected, None))
+        client_tools.remember_server(client_tools.endpoint_key({'host': 'db'}), 'mysql', '8.4.13')
+        status, result = self.post('/api/client/tools/choose', dict(engine='mysql', path=mysql, connection={'host': 'db'}))
+        self.assertEqual((status, result['server_read'], result['server']),
+                         (200, 'remembered', dict(engine='mysql', version='8.4.13')))
+        self.assertEqual(result['used']['client']['path'], mysql)
+        self.assertEqual(result['used']['client']['reason'], 'chosen')
+        connect.assert_not_called()
+        read.assert_not_called()
+        # Only read_server: true signs in, here as well.
+        with mock.patch.object(lifecycle, '_connect') as connect2, \
+                mock.patch.object(lifecycle, 'read_server', return_value=dict(
+                    engine='mysql', version='8.4.14', product='MySQL')) as read2:
+            status, result = self.post('/api/client/tools/choose', dict(
+                engine='mysql', path=mysql, connection={'host': 'db2'}, read_server=True))
+        self.assertEqual((status, result['server_read']), (200, 'read'))
+        connect2.assert_called_once()
+        read2.assert_called_once()
+
+    def test_tools_and_choose_refuse_unexpected_and_malformed_fields(self):
+        connect, read, _, _ = self.no_login()
+        mysql = self.binary(folder='mysql')
+        for route, body in (('/api/client/tools', {'connection': {'host': 'db'}, 'read': True}),
+                            ('/api/client/tools', {'connection': {'host': 'db'}, 'readServer': True}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'read': True}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'refresh': True}),
+                            ('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': 'yes'}),
+                            ('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': 1}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'read_server': None})):
+            with self.subTest(route=route, body=body):
+                status, result = self.post(route, body)
+                self.assertEqual(status, 400, result)
+                self.assertEqual(set(result), {'error'})
+        self.assertIsNone(self.workspace.store.client_choice('mysql'), 'a refused request chose nothing')
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_tools_ssh_fields_never_reach_the_tunnel_without_read_server(self):
+        # A connection through SSH, even with refresh: true, signs in nowhere and
+        # opens no tunnel: acquire, lease and spawn all fail the test.
+        from myflames import ssh_tunnel
+        connect, read, _, _ = self.no_login()
+        tunnel = AssertionError('an SSH tunnel was touched')
+        patches = [mock.patch.object(ssh_tunnel.TunnelManager, name, side_effect=tunnel)
+                   for name in ('acquire', 'lease', '_spawn')]
+        patches.append(mock.patch.object(ssh_tunnel, 'find_ssh', side_effect=tunnel))
+        mocks = [patch.start() for patch in patches]
+        for patch in patches:
+            self.addCleanup(patch.stop)
+        mysql = self.binary(folder='mysql')
+        connection = {'host': '127.0.0.1', 'port': 3306, 'ssh_host': 'bastion', 'ssh_user': 'deploy', 'ssh_port': 2222}
+        for route, body in (('/api/client/tools', {'connection': connection, 'refresh': True}),
+                            ('/api/client/tools', {'connection': connection, 'refresh': True, 'read_server': False}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'connection': connection})):
+            with self.subTest(route=route, body=body):
+                status, result = self.post(route, body)
+                self.assertEqual(status, 200, result)
+                self.assertEqual((result['server_read'], result['server']), ('not-read', None))
+        for mock_ in [connect, read] + mocks:
+            mock_.assert_not_called()
+
+    def test_tools_read_server_with_a_profile_of_another_endpoint_is_refused(self):
+        # A saved password goes only to its own endpoint: a request that names the
+        # profile but another host answers 400 and signs in nowhere.
+        from myflames import connector, lifecycle
+        saved = self.workspace.store.save('profile', {'name': 'prod', 'host': 'db.prod', 'port': 3306, 'user': 'app'},
+                                          password='not-a-real-secret', remember=True)
+        with mock.patch.object(lifecycle, '_connect', side_effect=AssertionError('login attempted')) as connect, \
+                mock.patch.object(lifecycle, 'read_server', side_effect=AssertionError('server read')) as read, \
+                mock.patch.object(connector, 'MySQLConnection', side_effect=AssertionError('connector login')) as client:
+            mysql = self.binary(folder='mysql')
+            for route, body in (('/api/client/tools', {}), ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql})):
+                for other in ({'host': 'other.host', 'port': 3306, 'user': 'app'},
+                              {'host': 'db.prod', 'port': 3307, 'user': 'app'},
+                              {'host': 'db.prod', 'port': 3306, 'user': 'someone-else'}):
+                    with self.subTest(route=route, other=other):
+                        status, result = self.post(route, dict(
+                            body, read_server=True, connection=dict(other, profile_id=saved['id'])))
+                        self.assertEqual(status, 400, result)
+                        self.assertIn('only sent to its own host', result['error'])
+                        self.assertNotIn('not-a-real-secret', json.dumps(result))
+            for mock_ in (connect, read, client):
+                mock_.assert_not_called()
+
+    def test_choose_with_read_server_changes_nothing_when_the_request_is_refused(self):
+        # /choose stores the client the user picked and then reads the server. A
+        # read that is refused (a saved password for another endpoint, or fields
+        # that are not a connection) must refuse before the choice is written, so a
+        # refused request leaves the stored choice, and the clients in use, as they were.
+        from myflames import connector, lifecycle
+        saved = self.workspace.store.save('profile', {'name': 'prod', 'host': 'db.prod', 'port': 3306, 'user': 'app'},
+                                          password='not-a-real-secret', remember=True)
+        kept = self.binary(folder='kept')
+        self.workspace.store.set_client_choice('mysql', kept)
+        connector.set_client_choices({'mysql': kept, 'mariadb': None})
+        chosen = self.binary(folder='chosen')
+        with mock.patch.object(lifecycle, '_connect', side_effect=AssertionError('login attempted')) as connect:
+            for name, connection in (
+                    ('another host', {'host': 'other.host', 'port': 3306, 'user': 'app', 'profile_id': saved['id']}),
+                    ('another port', {'host': 'db.prod', 'port': 3307, 'user': 'app', 'profile_id': saved['id']}),
+                    ('not a connection', {'host': 'db.prod', 'port': 'not-a-port', 'user': 'app'})):
+                with self.subTest(name):
+                    status, result = self.post('/api/client/tools/choose', dict(
+                        engine='mysql', path=chosen, read_server=True, connection=connection))
+                    self.assertEqual(status, 400, result)
+                    self.assertEqual(self.workspace.store.client_choice('mysql'), kept,
+                                     'the stored choice is unchanged')
+                    self.assertEqual(connector.client_choices()['mysql'], kept,
+                                     'the client in use is unchanged')
+            connect.assert_not_called()
+
+    def test_the_dialog_finds_a_fact_remembered_under_the_connectors_key(self):
+        # The connector, editor sessions and lifecycle reads remember facts under
+        # MySQLConnection._endpoint_key(); the dialog looks them up through
+        # ui._lifecycle_connection. The two must name the same endpoint.
+        from myflames import client_tools, connector, ui
+        from myflames.live import connection_options
+
+        def produced(connection):
+            options = connection_options(connection)
+            return connector.MySQLConnection(
+                host=options.get('host'), port=options.get('port'), user=options.get('user'),
+                password=options.get('password'), ssl_mode=options.get('ssl_mode'),
+                ssh_host=options.get('ssh_host'), ssh_user=options.get('ssh_user'),
+                ssh_port=options.get('ssh_port'))._endpoint_key()
+
+        def looked_up(connection):
+            return client_tools.endpoint_key(ui._lifecycle_connection(connection))
+
+        direct = {'host': '127.0.0.1', 'port': 3306, 'user': '', 'ssl_mode': 'PREFERRED'}
+        through = dict(direct, ssh_host='bastion', ssh_user='deploy', ssh_port=2222)
+        other = dict(direct, ssh_host='other-bastion', ssh_user='deploy', ssh_port=2222)
+        for name, connection in (('direct', direct), ('through SSH', through), ('another SSH host', other),
+                                 ('pasted spaces', {'host': ' db1 ', 'port': 3306}),
+                                 ('localhost', {'host': 'localhost', 'port': 3306})):
+            with self.subTest(connection=name):
+                self.assertEqual(produced(connection), looked_up(connection))
+        client_tools.remember_server(produced(through), 'mariadb', '11.4.5-MariaDB')
+        known = client_tools.known_server(ui._lifecycle_connection(through))
+        self.assertEqual(known, dict(engine='mariadb', version='11.4.5-MariaDB'))
+        # Not for the same server reached another way, nor through another SSH target.
+        for name, connection in (('direct', direct), ('another SSH host', other),
+                                 ('another SSH port', dict(through, ssh_port=2223)),
+                                 ('another SSH user', dict(through, ssh_user='root'))):
+            with self.subTest(not_found=name):
+                self.assertIsNone(client_tools.known_server(ui._lifecycle_connection(connection)))
+        self.no_login()
+        status, result = self.post('/api/client/tools', {'connection': other})
+        self.assertEqual((status, result['server_read'], result['server']), (200, 'not-read', None))
 
     def test_untrusted_path_copy_is_skipped_with_a_plain_reason(self):
         marker = str(Path(self.temp.name) / 'ran')
@@ -704,8 +962,9 @@ class TestClientToolsAPI(unittest.TestCase):
         from myflames import lifecycle, connector
         for kind in (connector.ClientMissingError, connector.ClientAuthPluginError):
             with mock.patch.object(lifecycle, 'read_server', side_effect=kind('client unavailable')):
-                status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}})
+                status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': True})
             self.assertEqual(status, 200, result)
+            self.assertEqual(result['server_read'], 'read')
             self.assertIsNone(result['server'])
             self.assertEqual(result['server_error'], dict(code=kind.code, error='client unavailable'))
             self.assertIsNone(result['used']['client'])

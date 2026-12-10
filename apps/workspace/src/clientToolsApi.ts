@@ -3,9 +3,16 @@
 import { api, type ClientTools, type ClientToolsEngine, type Connection, type ManagedShellStatus } from "./api";
 
 /** The client tools on this computer; with a connection, also the programs the
- * resolver picked for its server. refresh re-probes every copy. */
-export const clientTools = (connection?: Connection, refresh = false, signal?: AbortSignal) =>
-  api<ClientTools>("client/tools", { ...(connection ? { connection } : {}), ...(refresh ? { refresh: true } : {}) }, signal);
+ * resolver picked for its server. refresh re-probes every copy. The backend
+ * signs in to the server only when readServer is true, which only a click on
+ * Read server version sends; otherwise it uses what an opened session already
+ * identified, or answers server_read "not-read". */
+export const clientTools = (connection?: Connection, refresh = false, signal?: AbortSignal, readServer = false) =>
+  api<ClientTools>("client/tools", {
+    ...(connection ? { connection } : {}),
+    ...(refresh ? { refresh: true } : {}),
+    ...(connection && readServer ? { read_server: true } : {}),
+  }, signal);
 /** Store the choice for one engine: the absolute path of a client program or
  * its folder, "bundled" for the bundled one, or null for Automatic. A refused
  * path answers 400 with a plain sentence. */

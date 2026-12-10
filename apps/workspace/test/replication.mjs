@@ -14,7 +14,7 @@ import { chooseConnection, connectionOption, openRefreshMenu } from "./chrome-he
 // connection switch, MariaDB connections, and 390 px.
 import assert from "node:assert/strict";
 import path from "node:path";
-import { assertPrivilege as assertPrivilegeState, privilegeAnswer, load, open, pause } from "./perf-harness.mjs";
+import { assertPrivilege as assertPrivilegeState, privilegeAnswer, load, open, pause, useDefaultConnection } from "./perf-harness.mjs";
 
 // Older live recordings predate receiver coverage and reviewed loop targets.
 // Add explicitly synthetic coverage and target identity, keeping recorded SQL.
@@ -249,6 +249,9 @@ try {
   // A view that is not on screen reads nothing at startup (ViewOnScreenContext, viewOnScreen.ts).
   await pause(500);
   assert.equal(state.seen.length, 0, "Replication reads nothing while its place is not on screen");
+  // The reload returned the untouched default form: Use it on Home, as a person
+  // does, so the connection's privileges are read (the focus refreshes below).
+  await useDefaultConnection(page);
   // Opening the view reads once (auto-load); the first answer is the denied one.
   await h.view("replication");
   // The Topology tab is the default; the table-based checks below use Channels.

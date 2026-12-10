@@ -385,8 +385,10 @@ class TestWorkspaceAPI(unittest.TestCase):
                 patch.object(lifecycle, '_connect'), \
                 patch.object(lifecycle, 'read_server', side_effect=KeyError(secret)), \
                 patch.object(ui.sys, 'stderr', log):
+            # The sign-in only runs for a click that sends read_server: true.
             status, body, unused = self.request('/api/client/tools',
-                {'connection': {'host': 'db', 'port': 3306, 'user': 'app', 'password': secret}})
+                {'connection': {'host': 'db', 'port': 3306, 'user': 'app', 'password': secret},
+                 'read_server': True})
         self.assertEqual(status, 400)
         self.assertEqual(body, {'error': ui._unexpected_error_message('/api/client/tools')})
         self.assertIn('KeyError', log.getvalue())

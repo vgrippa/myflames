@@ -621,13 +621,44 @@ REQUIRED to `ssl`, VERIFY_CA and VERIFY_IDENTITY to `ssl` plus
 cipher options. This mapping uses the client engine, not the server engine.
 
 **Client tools API.** Authenticated `POST /api/client/tools` accepts `{}` for
-inventory only, optional `refresh: true` to re-probe, and optional `connection`
-to read that server and select roles. `POST /api/client/tools/choose` requires
+inventory only, optional `refresh: true` to re-probe, optional `connection`
+to select roles for that server, and optional `read_server` (boolean).
+`POST /api/client/tools/choose` requires
 `engine` (mysql or mariadb), `path` (absolute program/folder, `bundled`, or null
-for Automatic), and optionally `connection`; unexpected fields are refused.
-Only choose mutates settings. Missing API authentication answers 403; invalid
+for Automatic), and optionally `connection` and `read_server`; unexpected fields
+(and a `read_server` that is not true or false) are refused.
+Only choose mutates settings.
+
+**The route never logs in by itself.** The dialog sends a `connection` only
+for a connection the user opened (see "Workspace navigation and configuration
+controls": the untouched default form of a first start is not one). A `connection` alone opens no database
+connection and reads no saved password (opening Settings > Client tools…, or
+Change… in Maintenance, on a first start with nothing connected must not try
+the connection form's server). The main reason is the rule against logins the
+user did not choose; an unwanted login also has real costs on the server: it can
+lock an account that uses `FAILED_LOGIN_ATTEMPTS` and `PASSWORD_LOCK_TIME`
+(MariaDB: `max_password_errors`), `connection_control` delays it where
+installed, it writes `Access denied` lines to the error log (MySQL at
+`log_error_verbosity` 3) and to the audit log, and it counts in
+`Aborted_connects`. It does not count toward `max_connect_errors`: only
+handshake errors do (`sum_connect_errors` copies `m_handshake`, in
+`sql/hostname_cache.h` and MariaDB `sql/hostname.h`), and loopback addresses
+skip the host cache (`hostname_cache.cc`). The reply's `server_read` says how `server` was
+found: `"remembered"` when this backend process already knows the endpoint
+(`client_tools.known_server(options)`, over the endpoint facts that editor
+sessions, connector reads and lifecycle reads filled; an endpoint remembered as
+unidentified counts as not known), with `server` `{engine, version}` and no
+`product`; `"not-read"` when it does not, with `server: null`,
+`server_error: null` and `used` selected without server facts (the same
+selection as a failed read); `"read"` only for a request that carries
+`read_server: true`, which a click on **Read server version** sends, and which
+runs the sign-in (`lc._connect`, `lc.read_server`, `remember_server`) and may
+answer `server_error`. Detect again, a stored choice and the dialog opening
+never send `read_server`. Missing API authentication answers 403; invalid
 fields, paths or engine choices answer 400 with a plain `{error}` and no code,
-leaving the active choice intact. Both return `client-tools-1.0`:
+leaving the active choice intact; `/choose` with `read_server: true` checks the
+connection (a saved password goes only to its own endpoint, and the fields must
+be valid) before it stores the choice, so a refused request changes nothing. Both return `client-tools-1.0`:
 
 - `installations[]`: `key`, `engine`, `version`, `series`, `folder`, `found_in`,
   `origin`, `origin_label`, `bundled`, `has_auth_plugins`, `programs` keyed by
@@ -637,8 +668,9 @@ leaving the active choice intact. Both return `client-tools-1.0`:
   then other copies newest first;
   `skipped[]`: `{path, reason}`; `choice`: mysql and mariadb objects with
   `{path, installation, error}` (null where absent).
-- With a connection only: `server` `{engine, version, product}` or null,
-  `server_error` `{code, error}` or null, and `used` with nullable `client`,
+- With a connection only: `server` `{engine, version, product}` (no `product`
+  when `server_read` is `"remembered"`) or null, `server_error` `{code, error}`
+  or null, `server_read` (`"not-read"`, `"remembered"` or `"read"`), and `used` with nullable `client`,
   `dump`, `load`, `backup`, `shell`, plus `missing[]` `{role, program, text}`
   and `notes[]`. Each use has `role`, `program`, `path`, `version`, `engine`,
   `installation` (null for Shell), `origin`, `origin_label`, `bundled`,
@@ -648,8 +680,21 @@ leaving the active choice intact. Both return `client-tools-1.0`:
 
 `/api/client/settings`, `/api/client/detect` and `client-settings-1.0` are
 removed; the old endpoints return 404. The dialog shows the programs for the
-connection in use, separate engine choices and **Found on this computer** with
-**Detect again**. Its install hint appears only when no installation was found.
+connection in use (when the reply says `not-read` it shows "myflames has not
+read the server for <connection> yet." and a **Read server version** button
+instead, which sends `read_server: true`, shows its busy state, and then either
+the **Used for** section or the server's error with the button again; the
+not-read line and the error are one section, so the button keeps its place and
+focus when a read fails, and a successful read moves focus to the **Used for**
+section (`tabIndex` -1); when the reply says `remembered`, **Used for** carries
+a small **Read again** button, the only way to read a remembered server again
+after an upgrade or a failover, with the same `read_server: true`, busy state,
+announcement and focus handling), separate engine choices and **Found on this
+computer** with **Detect again**. The dialog's reads stop with it (one
+`AbortController`, aborted on close; a stored choice is a write and is never
+aborted), one action runs at a time, and the re-read after a managed MySQL
+Shell install (`refresh: true`, never `read_server`) waits for an action in
+flight instead of overwriting its newer answer. Its install hint appears only when no installation was found.
 `toolUseLine` renders program, version, origin and selection reason in
 Maintenance and the review sheet; Maintenance heads this block **Used for this
 server**. The Dump tool choice names the program, version and origin (or the
@@ -664,7 +709,12 @@ and `TestWindowsClientTrust`: validation/trust; `TestClientSecurityFixes`:
 trust, exact 2059 matching and MariaDB TLS; `TestBundledClientResolution`:
 bundle paths). `test/test_workspace_store.py` (`TestWorkspaceStore`: independent
 choices and legacy migration); `test/test_ui.py` (`TestClientToolsAPI`:
-authentication, validation, wire fields, removed routes and typed errors).
+authentication, validation, wire fields, removed routes, typed errors, and the
+no-login rule: not-read, remembered, unidentified and `read_server` cases on
+both routes); `test/test_client_tools.py` (`EndpointTests.test_known_server_*`);
+browser suite `apps/workspace/test/client-tools.mjs` (first start: no
+`read_server` on open, the not-read line and button, busy state, error, result,
+remembered).
 `test/test_editor_session.py` (`ProcessTests`, `PinnedClientTrustTests`): pinned
 helpers and permission changes. UI: `apps/workspace/test/client-tools.mjs`
 (`npm run test:client-tools`), replacing `database-client.mjs`.
@@ -1173,12 +1223,51 @@ the window-open handler always denies a new app window. Tests:
   opens its place. The sidebar's Replication item is drawn by the shell from
   the shared `replication-1.0` report (`replicationNav` in `opsApi.ts`):
   muted with "This connection is not a replica" when `replica` is false,
-  Unknown only when `available` is false. Startup, a reload with a
+  Unknown only when `available` is false. A reload with a
   restored connection and choosing a connection send only the connected
   account's `/api/live/privileges` read (`PrivilegesProvider`, `privileges.ts`:
   on connect, on focus when older than 60 s, after an account change; it
-  enables or greys actions and is not a view read); nothing else reads until a
-  view is on screen. The same report is shown by `AccountPrivilegesSheet`
+  enables or greys actions and is not a view read; a failed read is not retried
+  by a window focus, since each retry is one more failed login: Refresh, a new
+  Use, a connection or password change, or a successful read ends the pause);
+  nothing else reads until a
+  view is on screen. Only a connection the user opened gets that read, and the
+  same gate decides whether Settings > Client tools… names a connection in
+  use (`placeConnected` in `main.tsx`, `isUntouchedDefaultConnection` in
+  `connectionInUse.ts`). The untouched default form of a first start (no saved
+  connection or topology, no typed password, the identity of `defaultConnection`
+  in `session.ts`: 127.0.0.1:3306, no user) is shown as in use, but a fresh load,
+  a focus refresh and the Client tools dialog never sign in to it: the dialog
+  sends no `connection` and shows no Used for section or not-read line. What
+  the user opened is an endpoint, not a flag (`openedKey` in `main.tsx`, the
+  `endpointKey` of the connection, compared with the one in use by
+  `isOpenedConnection` in `connectionInUse.ts`): it is set by **Use** (any
+  explicit connection choice, `applyConnection`, including a double click on its
+  Home row), by **Test connection** of the same endpoint and the same password
+  (`Connections.tsx` `onTested`, `testOpens` in `connectionInUse.ts`: a Test with
+  a password typed in the form opens nothing, because the read signs in with the
+  connection in use), and when a Query editor session opens on it (`onConnected`
+  of `QueryLab`, told how: `editor/open` or the Run that opens the session; both
+  open the endpoint, but only `editor/open`, Reconnect, reads the account again,
+  so the first Run of a new tab never adds a login); Start fresh clears it. A session that replaces the form without a choice of the user
+  (a save conflict adopting another window's untouched default form, a restore)
+  never matches it, so it fails closed. A saved connection, a topology, an edited
+  form, a typed password, SSH and a restored session connection that differs from
+  the default are opened from the start and keep their reads. It is not saved:
+  after a reload an untouched default form is untouched again. This is about the
+  connection itself: a relaunch that restores a Server view (or any view) on the
+  untouched default form still reads that view's connection when the view is on
+  screen, as every view does on open (once per connection; Refresh retries), and
+  that read is not gated. Opening a view is the user's own act on the place;
+  the privileges read and Client tools stay unsent. Browser suites
+  `startup-reads.mjs` (a fresh load and a focus refresh send no privileges read;
+  Use on the default form, Test connection on it, and a Query editor session
+  opened by a Run or by Reconnect each send exactly one; the first Runs of two
+  tabs on a saved connection add none; a Test with a typed password sends none;
+  a failed read is not retried on focus; a save conflict that adopts the default
+  form sends none, and Client tools sends no `connection`),
+  `client-tools.mjs` (scenario 0), and the socket-free `connection-opened-unit.mjs`
+  (every variant that counts as opened). The same report is shown by `AccountPrivilegesSheet`
   (`Connections.tsx`), opened from the connection picker's **Account and
   privileges…** item or the palette's **Account and privileges** action; its
   Refresh privileges calls `refresh(true)`. The top bar has no Privileges
@@ -8700,7 +8789,7 @@ Backend `myflames/lifecycle.py` (contract and evidence: the server-lifecycle ski
 - Job ownership and replies: `_lifecycle_add` records an `(endpoint, saved_connection_id)` owner before the job starts. `endpoint` is `dbops.identity_endpoint(dbops.connection_identity(connection))`: saved-connection id, host, port, user, TLS settings and SSH target, without type, read-only or topology name. The saved id is recorded only when Start's `dbops.connection_safety(_request_profile(connection, store), connection, store=store)` reports `endpoint_matches`; an unsaved, unknown or mismatched profile keeps endpoint ownership only. On every jobs, status and cancel request, `_lifecycle_profile_id` repeats that same store check. A `ValueError` means no verified saved id, and `profile_id` is used only when `endpoint_matches` is true. Merely carrying profile A's id with unsaved edits to its host, port, user, TLS or SSH settings grants no access through A's id. After those settings are saved to A, the same request can manage A's existing jobs. The original endpoint still matches independently, including after a policy or topology-name change; another saved connection stays refused even when its address is identical.
   `POST /api/lifecycle/jobs` (`connection`; `lifecycle-jobs-1.0`, `_lifecycle_jobs_response`) lists this owner's running and retained finished jobs, oldest first, without opening a database connection or starting work. Each listed job and each `/api/lifecycle/status` or `/api/lifecycle/cancel` reply includes `owner_match: "endpoint" | "saved_connection"`: `endpoint` takes precedence when both match; `saved_connection` means only the verified saved id matched. This field is computed per job and per request, never stored on the job. Status and cancel check ownership before retrieving or cancelling the job; missing, expired or mismatched jobs return "No such job." An unauthorized list is empty and an unauthorized cancel never calls the job's cancel method. Ownership checks and listing/status read no saved password and open no database connection. Cancellation acts on the original job and its captured connection, never the caller's edited endpoint. Owners expire with `LifecycleJobs`; `_lifecycle_add` also prunes entries whose job id is no longer in the registry. Tests: `test/test_lifecycle_cli.py`.
 - Lifecycle topology consent: a request carrying `group_name` must name a saved profile that currently belongs to that topology in the store, for both endpoint and saved-connection ownership. A stale, empty or invalid topology claim lists no jobs, and status or Cancel returns "No such job." without calling Cancel. The jobs reply marks that refusal as `scope_denied: true` (`_lifecycle_caller` returns no caller when `_registry_group_allowed` fails), so a scope-denied caller is distinct from an owner whose registry is genuinely empty (`scope_denied: false` with an empty `jobs` list): a denied caller is no evidence that the owner's registry is empty, and restoring clients must retain the member until access can be rechecked. Plain opens retain access to their own jobs after a saved endpoint or topology edit. The shell requires a current successful saved-connections read and current membership before restoring, polling or cancelling another member, even when the open topology still lists that member. Registry checks read no password and open no database connection. Banner Cancel failures follow the job into Maintenance and remain visible across task changes and successful status polls.
-- Workspace UI (`Maintenance.tsx`, Server > Setup): Tools, Upgrade check (MySQL Shell, or the labeled partial check), Dump, Restore, Clone. Tools are detected on open through `useOpenRead` (`lifecycle/tools` without `check_updates`; successful version probes use the shared identity-keyed cache without a time limit); the view's Refresh is labeled **Detect again** and shows only on **Tools**; **Check for updates** sends `check_updates: true`. **Used for this server** shows the role selections with program, version, origin and reason; **Change…** opens the same dialog as **Settings > Client tools…**. The table lists every copy with **From**, **Path** and **Used**, and selects rows by path so copies of one program keep distinct inspectors. The review uses the same `toolUseLine` as the dialog; the Dump tool choice names the selected program, version and origin, or the Shell version for Automatic. These are separate from the dialog's **Detect again**, which sends `refresh: true` to `/api/client/tools`. Start dump…, Start restore… and Start clone… run the preflight (it only reads) and open the confirmation only when `ready` (target, exact commands, warnings, checks; restore and clone type the target; stale after `PREFLIGHT_TTL_MS`, 60 s). For SQL dump and restore tools (`mysqldump`, `mariadb-dump`, `mysql`, `mariadb`), `lifecycle.py` formats the displayed commands with `shlex.quote` and appends a warning noting POSIX shell syntax (on Windows, naming a POSIX shell such as WSL or Git Bash rather than Command Prompt), and `Maintenance.tsx` labels both **Planned commands** and **Exact commands** as POSIX shell commands (adding the WSL/Git Bash note when `WINDOWS` is true). Failed checks show under the button with a Next step (Choose another folder…, Review fields, Remove <table> from the selection); passed ones fold into a details line. A preflight error clears the old plan; after a field changes, the old checks are labeled as the last preflight's and the planned commands are hidden. Dump's Output folder is suggested (`OpsShared.suggestDumpFolder`: `dumpFolderStem` of the database or connection plus the local date, in the backend reply's `default_dump_parent`, or the last dump's parent when this window already started a dump, `-2`, `-3` past names already listed or reserved this session; never over a typed path); Browse… picks the parent. The dump confirmation is primary-toned (policy, review token and audit unchanged), names its Contents and shows non-routine warnings first. A restore plan with `required_acknowledgement` needs its own checkbox; the workspace sends that exact string as `typed_acknowledgement` only when checked, and `lifecycle.restore_job` compares it with the fresh plan's; Cancel and Escape call `audit/declined`. Frontend callers must send either the original `connection` or the current store-verified owning saved connection on every status and cancel request, and show both `plan.expect.donor.endpoint` and `plan.expect.recipient.endpoint` with their policy when confirming clone. Jobs are polled while they run and bound to their connection (greyed after a switch). On open the view reads `lifecycle/jobs` and restores its jobs, including saved-connection matches labelled `started on <host>:<port>` (plus `via <ssh_host>:<ssh_port>` for SSH) from `started_on` so they never acquire the edited endpoint's label. After a Start whose reply failed, recovery adopts only `owner_match: "endpoint"` jobs; a saved-connection-only match from an earlier endpoint cannot stand in for that Start. A job card (`JobProgress`) shows a bar from `lifecycleProgress`: determinate on the tool's `progress`, else an estimated "≈N%" from `output.written_bytes` over `output.estimated_bytes` (capped at 99, with a title saying it is estimated from table sizes), else indeterminate (also once the written size passes the estimate: "X written, more than the Y estimate"). Under it one facts line: the `phase` while it runs, the bytes written (of about the estimate), a rate from two snapshots on the job's own clock (`elapsed_s`), and "Elapsed m:ss" ("Completed in m:ss" when done). The last log line shows only when it differs from the phase. While a job runs on the connection, the actions row shows `JobSummary` beside the disabled Start button ("Dump running · ≈46% · 120.0 MiB", Show progress); after Start (and after a lost reply is found in the job list) the view switches to the job's task and scrolls to and focuses its card (no smooth scroll under reduced motion). Every job stays mounted across task switches so completion is noticed. A completed dump (`state` done, `result.status` completed) has Open in Finder / Open in File Explorer / Open folder, which reveals `<result.directory>/myflames-manifest.json` through `files/local/reveal` (the dump folder opens with its manifest selected; nothing is run); a dump this mounted view started opens it once by itself (`autoRevealDump`: claimed before the request, never retried by rendering, never for adopted, failed or cancelled jobs, restore or clone, and never on Windows, where File Explorer's `/select,` argument splits a path at commas: security open lead 17). The session keeps `slow.maintenance_section` and `slow.lifecycle_job_members`, the saved-connection ids of members with running dump, restore or clone jobs (deduplicated, at most 64 ids, each at most 200 characters). These member ids let Server restore each same-topology member's job list after reload without a database login. Failed reads retain the ids for retry until that member has a successful registry listing, even when another job starts or finishes on the same saved connection id. A reply with `scope_denied: true` (a stale topology claim refused before the profiles list caught up) is treated like a failed read: it adopts no job, keeps the member's id saved, names the member "Status not refreshed" and retries every `JOB_POLL_MS` until topology consent is restored; a profiles refresh that reclassifies the member outside moves it to the outside note and stops the retries. A connection, topology or profiles change aborts the old restore batch and requeues its pending members; outside-member reconciliation also follows the serialized set of outside ids. Topology scope uses JSON of the topology name and sorted member ids, so commas in ids cannot collide. Members outside the active connection's topology stay named in a status note without a read or cancel, and deleted saved connections are forgotten. Job snapshots and donor passwords are not saved in the session; the donor password stays in the page. Browser suite `apps/workspace/test/maintenance.mjs`.
+- Workspace UI (`Maintenance.tsx`, Server > Setup): Tools, Upgrade check (MySQL Shell, or the labeled partial check), Dump, Restore, Clone. Tools are detected on open through `useOpenRead` (`lifecycle/tools` without `check_updates`; successful version probes use the shared identity-keyed cache without a time limit); the view's Refresh is labeled **Detect again** and shows only on **Tools**; **Check for updates** sends `check_updates: true`. **Used for this server** shows the role selections with program, version, origin and reason; **Change…** opens the same dialog as **Settings > Client tools…**, which never signs in by itself (see "Client tools API"): it uses the server this view's read already identified (`server_read: "remembered"`), and otherwise offers **Read server version**. The table lists every copy with **From**, **Path** and **Used**, and selects rows by path so copies of one program keep distinct inspectors. The review uses the same `toolUseLine` as the dialog; the Dump tool choice names the selected program, version and origin, or the Shell version for Automatic. These are separate from the dialog's **Detect again**, which sends `refresh: true` to `/api/client/tools`. Start dump…, Start restore… and Start clone… run the preflight (it only reads) and open the confirmation only when `ready` (target, exact commands, warnings, checks; restore and clone type the target; stale after `PREFLIGHT_TTL_MS`, 60 s). For SQL dump and restore tools (`mysqldump`, `mariadb-dump`, `mysql`, `mariadb`), `lifecycle.py` formats the displayed commands with `shlex.quote` and appends a warning noting POSIX shell syntax (on Windows, naming a POSIX shell such as WSL or Git Bash rather than Command Prompt), and `Maintenance.tsx` labels both **Planned commands** and **Exact commands** as POSIX shell commands (adding the WSL/Git Bash note when `WINDOWS` is true). Failed checks show under the button with a Next step (Choose another folder…, Review fields, Remove <table> from the selection); passed ones fold into a details line. A preflight error clears the old plan; after a field changes, the old checks are labeled as the last preflight's and the planned commands are hidden. Dump's Output folder is suggested (`OpsShared.suggestDumpFolder`: `dumpFolderStem` of the database or connection plus the local date, in the backend reply's `default_dump_parent`, or the last dump's parent when this window already started a dump, `-2`, `-3` past names already listed or reserved this session; never over a typed path); Browse… picks the parent. The dump confirmation is primary-toned (policy, review token and audit unchanged), names its Contents and shows non-routine warnings first. A restore plan with `required_acknowledgement` needs its own checkbox; the workspace sends that exact string as `typed_acknowledgement` only when checked, and `lifecycle.restore_job` compares it with the fresh plan's; Cancel and Escape call `audit/declined`. Frontend callers must send either the original `connection` or the current store-verified owning saved connection on every status and cancel request, and show both `plan.expect.donor.endpoint` and `plan.expect.recipient.endpoint` with their policy when confirming clone. Jobs are polled while they run and bound to their connection (greyed after a switch). On open the view reads `lifecycle/jobs` and restores its jobs, including saved-connection matches labelled `started on <host>:<port>` (plus `via <ssh_host>:<ssh_port>` for SSH) from `started_on` so they never acquire the edited endpoint's label. After a Start whose reply failed, recovery adopts only `owner_match: "endpoint"` jobs; a saved-connection-only match from an earlier endpoint cannot stand in for that Start. A job card (`JobProgress`) shows a bar from `lifecycleProgress`: determinate on the tool's `progress`, else an estimated "≈N%" from `output.written_bytes` over `output.estimated_bytes` (capped at 99, with a title saying it is estimated from table sizes), else indeterminate (also once the written size passes the estimate: "X written, more than the Y estimate"). Under it one facts line: the `phase` while it runs, the bytes written (of about the estimate), a rate from two snapshots on the job's own clock (`elapsed_s`), and "Elapsed m:ss" ("Completed in m:ss" when done). The last log line shows only when it differs from the phase. While a job runs on the connection, the actions row shows `JobSummary` beside the disabled Start button ("Dump running · ≈46% · 120.0 MiB", Show progress); after Start (and after a lost reply is found in the job list) the view switches to the job's task and scrolls to and focuses its card (no smooth scroll under reduced motion). Every job stays mounted across task switches so completion is noticed. A completed dump (`state` done, `result.status` completed) has Open in Finder / Open in File Explorer / Open folder, which reveals `<result.directory>/myflames-manifest.json` through `files/local/reveal` (the dump folder opens with its manifest selected; nothing is run); a dump this mounted view started opens it once by itself (`autoRevealDump`: claimed before the request, never retried by rendering, never for adopted, failed or cancelled jobs, restore or clone, and never on Windows, where File Explorer's `/select,` argument splits a path at commas: security open lead 17). The session keeps `slow.maintenance_section` and `slow.lifecycle_job_members`, the saved-connection ids of members with running dump, restore or clone jobs (deduplicated, at most 64 ids, each at most 200 characters). These member ids let Server restore each same-topology member's job list after reload without a database login. Failed reads retain the ids for retry until that member has a successful registry listing, even when another job starts or finishes on the same saved connection id. A reply with `scope_denied: true` (a stale topology claim refused before the profiles list caught up) is treated like a failed read: it adopts no job, keeps the member's id saved, names the member "Status not refreshed" and retries every `JOB_POLL_MS` until topology consent is restored; a profiles refresh that reclassifies the member outside moves it to the outside note and stops the retries. A connection, topology or profiles change aborts the old restore batch and requeues its pending members; outside-member reconciliation also follows the serialized set of outside ids. Topology scope uses JSON of the topology name and sorted member ids, so commas in ids cannot collide. Members outside the active connection's topology stay named in a status note without a read or cancel, and deleted saved connections are forgotten. Job snapshots and donor passwords are not saved in the session; the donor password stays in the page. Browser suite `apps/workspace/test/maintenance.mjs`.
 - MariaDB physical backups (`mariadb-backup`) are a host-operator task: Tools reports whether `mariadb-backup` is installed, and `clone` on MariaDB prints the `mariadb-backup` steps instead of running them. (3.7.0 removed the unwired `physical_backup_job` chain.)
 
 ### Replication: status, skip, skip-loop
@@ -13339,6 +13428,10 @@ PATH, CI, PYTHON, MYFLAMES_NO_SANDBOX, MYFLAMES_BROWSER_ARGS, MYFLAMES_CPU_THROT
 and PUPPETEER_* from the parent, plus Windows system executable variables where
 needed. In `apps/workspace/test/perf-harness.mjs`, `MYFLAMES_CPU_THROTTLE=N`
 (`N > 1`, off by default) calls `page.emulateCPUThrottling(N)` for stress runs;
+a suite that needs the connection's privileges (`setPrivileges`) or a connection in use
+passes `useConnection: true` to `open()` or calls `useDefaultConnection(page)` (a double
+click on the default form's Home row, then back to the place it left), because the
+untouched default form is never signed in to and a page reload returns to it;
 `launchBrowser` starts Chrome detached in its own process group on POSIX so
 `killBrowserTree` (`closeBrowser`'s bounded force path) terminates the whole
 browser tree (`kill(-pid, "SIGKILL")`, or Windows `taskkill /F /T`). Suites run
