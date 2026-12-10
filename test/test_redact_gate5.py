@@ -59,8 +59,11 @@ class TestGate5Fixes(TempHome):
                 s65 = make_stmt(65536, keyword)
                 t16 = _best_cpu_time(dbops.redact, s16)
                 t65 = _best_cpu_time(dbops.redact, s65)
-                self.assertLess(t16, 0.25, "%s 16384 took %.3fs" % (keyword, t16))
-                self.assertLess(t65, 1.0, "%s 65536 took %.3fs" % (keyword, t65))
+                # Absolute bounds leave room for slower CI runners (CPU time there is
+                # about 4.5 times this Mac's); the ratio check below is what catches a
+                # return to quadratic work (about 16 times for 4 times the text).
+                self.assertLess(t16, 0.5, "%s 16384 took %.3fs" % (keyword, t16))
+                self.assertLess(t65, 2.0, "%s 65536 took %.3fs" % (keyword, t65))
                 self.assertLess(t65, 8.0 * max(t16, 1e-4), "%s ratio %.2fx" % (keyword, t65 / max(t16, 1e-9)))
 
     def test_g5_2_rds_secret_argument_walk_stays_linear(self):
