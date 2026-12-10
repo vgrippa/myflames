@@ -26,17 +26,18 @@ class _MemoryAuditStore(object):
 
 
 def _best_cpu_time(fn, text, min_sample=0.05):
-    started = time.process_time()
+    # This thread's CPU time: process CPU time also counts the suite's other threads.
+    started = time.thread_time()
     fn(text)
-    probe = time.process_time() - started
+    probe = time.thread_time() - started
     reps = max(1, int(min_sample / max(probe, 1e-4)) + 1)
     best = float("inf")
     for _ in range(2):
         while True:
-            started = time.process_time()
+            started = time.thread_time()
             for _ in range(reps):
                 fn(text)
-            elapsed = time.process_time() - started
+            elapsed = time.thread_time() - started
             if elapsed >= min_sample or reps >= 100000:
                 break
             reps = max(reps * 2, int(min_sample / max(elapsed / reps, 1e-6)) + 1)

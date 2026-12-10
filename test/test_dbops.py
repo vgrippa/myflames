@@ -1950,10 +1950,11 @@ class TestClassifyCache(unittest.TestCase):
                 if was_enabled:
                     gc.disable()
                 try:
-                    # CPU time: a shared CI runner's wall clock also counts other jobs.
-                    start = time.process_time()
+                    # This thread's CPU time: a shared CI runner's wall clock counts other
+                    # jobs, and process CPU time counts the suite's other threads too.
+                    start = time.thread_time()
                     result = dbops.classify(sql, _use_cache=enabled)
-                    samples[label].append(time.process_time() - start)
+                    samples[label].append(time.thread_time() - start)
                 finally:
                     if was_enabled:
                         gc.enable()
