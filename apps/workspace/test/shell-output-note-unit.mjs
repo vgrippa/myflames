@@ -79,3 +79,13 @@ assert.match(m[2], /exact and case-sensitive/);
 assert.match(m[2], /ending with one space/);
 assert.match(m[2], /from a line's first character/);
 console.log("Shell output note: matcher boundaries and the canonical-sentence drift check passed.");
+
+// Drift: the break set named in DEVELOPER_REFERENCE is exactly the set the matcher rejects.
+const breaks = /Line breaks there are ([^:]+): a tail holding any of them is not that line\./.exec(doc);
+assert.ok(breaks, "DEVELOPER_REFERENCE names the line-break set after the canonical sentence");
+const NAMED = { CR: "\r", LF: "\n", VT: "\v", FF: "\f", "NEL (U+0085)": "\u0085", "U+2028": " ", "U+2029": " " };
+const named = breaks[1].split(/, | and /).map((s) => s.trim());
+assert.deepEqual([...named].sort(), Object.keys(NAMED).sort(), "the documented break set is CR, LF, VT, FF, NEL, U+2028 and U+2029");
+for (const name of named) {
+  assert.equal(isExpectedShellStderrLine(`${P}a${NAMED[name]}b`), false, `${name} ends the match`);
+}
