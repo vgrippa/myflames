@@ -17,7 +17,7 @@ The shell remembers theme, sidebar width, Server navigation and Health auto-refr
 The workspace ships as the macOS desktop app: an Apple Silicon
 `.app` that bundles Python and opens directly from Finder, signed with a
 Developer ID, notarized by Apple and attached to the GitHub release as
-`myflames-3.7.1-macos-arm64.dmg`. A Windows x64 preview ships in the
+`myflames-3.7.1-macos-arm64.dmg`. Windows x64 ships in the
 [Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID
 `9NS0NZGL63LF`, signed by Microsoft and updated by the Store), and an unsigned
 Windows x64 installer (`myflames-3.7.1-windows-x64-setup.exe`) ships beside
@@ -30,10 +30,8 @@ myflames is the desktop app, and new features land there only. The
 `myflames-mcp` agent tools were removed the same way. Windows code signing goes
 through the Microsoft Store (Store ID `9NS0NZGL63LF`), which signs the Store
 copy and delivers its updates (submitted for each release through the reviewed
-Store submission workflow); the installer on GitHub stays an unsigned preview
-until a certificate exists. The rest of Windows crash
-supervision (SSH tunnels now end with the backend however it ends, but dump,
-restore and clone tools still outlive a backend that crashed), automatic
+Store submission workflow); the installer on GitHub stays unsigned until a
+certificate exists. Windows supervision of maintenance tools, automatic
 updates and Linux remain release work.
 The app is Electron around the existing React/TypeScript workspace and Python
 engine. The

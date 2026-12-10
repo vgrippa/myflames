@@ -5,14 +5,14 @@ workspace, with Python providing the same engine. Download size is
 secondary to consistent rendering and reliable native integration.
 
 The workspace ships as this macOS app (Apple Silicon, signed with a
-Developer ID and notarized by Apple), plus a Windows x64 preview in the
+Developer ID and notarized by Apple) and Windows x64, in the
 [Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID
 `9NS0NZGL63LF`, Windows 10 version 1809 / build 17763 or later, signed by
 Microsoft) and as an unsigned GitHub installer for PCs without the Store. There
 is no browser version; the app starts the backend (`myflames/backend.py`, its
 `ui` mode) internally. Linux distribution is deferred. The Windows installer is
 built and smoke-tested in CI and attached to releases unsigned
-([Windows build](../apps/desktop/README.md#build-the-windows-installer-preview)),
+([Windows build](../apps/desktop/README.md#build-the-windows-installer)),
 and the Store `.appx` package is built beside it for Store submission
 ([Microsoft Store package](../apps/desktop/README.md#build-the-microsoft-store-package)).
 
@@ -122,7 +122,7 @@ are not defined by this development foundation. No payment or entitlement
 checks have been added.
 
 Bundle the Python engine with PyInstaller on the target operating system (macOS,
-and Windows x64 for the Store package and preview installer).
+and Windows x64 for the Store package and the GitHub installer).
 The Apple Silicon `.app` bundles Python and opens directly from Finder.
 Releases are signed with a Developer ID under the hardened runtime, notarized
 and stapled, and ship in a DMG that is signed, notarized and stapled too (see
