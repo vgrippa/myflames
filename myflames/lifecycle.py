@@ -259,10 +259,17 @@ _NOTE_PREFIX = re.compile(r'(?:NOTE|WARNING|INFO):', re.I)
 _SHELL_PROGRAMDATA_LINE = re.compile(r'Error when gathering the PROGRAMDATA folder path: [^\r\n]{1,512}\Z')
 
 
-def _expected_shell_stderr(line):
-    """True only for that exact line, matched from its first character: a
-    line that merely contains the words is still shown."""
-    return bool(_SHELL_PROGRAMDATA_LINE.match(line))
+def _expected_shell_stderr(line, index):
+    """True only for that exact line, matched from its first character, as the
+    first stderr line (*index* 0) of a tool run on Windows. Shell prints it
+    while it starts (Command_line_shell -> finish_init -> init_scripts),
+    before it connects, so no server text can come before it: a later line
+    with the same words (a server message with a line break) is shown."""
+    return index == 0 and _on_windows() and bool(_SHELL_PROGRAMDATA_LINE.match(line))
+
+
+def _on_windows():
+    return os.name == 'nt'
 
 
 _SHELL_ERROR_CODE = re.compile(
@@ -338,7 +345,7 @@ def _pick_error_line(lines, redacted=False):
     candidates = []
     for index, raw in enumerate(lines):
         line = _strip_stdin_location(raw).strip()
-        if line and not _NOTE_PREFIX.match(line) and not _expected_shell_stderr(raw):
+        if line and not _NOTE_PREFIX.match(line) and not _expected_shell_stderr(raw, index):
             candidates.append((index, line))
     for index, line in candidates:
         if _ERROR_WORDS.search(' '.join(line.split())):
@@ -1473,6 +1480,8 @@ class LifecycleJob(object):
         self.marker = 'myflames_job_' + self.id + ':'
         self._guard_marker = None
         self._run_marker_seen = False
+        #: stderr lines this tool run has emitted (_expected_shell_stderr).
+        self._run_stderr_lines = 0
         #: The SSH tunnel watch found this tool run's tunnel lost, and the
         #: KILL QUERY it started for the run ((thread, outcome) of
         #: _start_kill_query, or None while no session id was known): the
@@ -1569,8 +1578,12 @@ class LifecycleJob(object):
             return
         if stream == 'stdout' and self._guard_marker and raw == self._guard_marker:
             return
-        if stream == 'stderr' and self._tool_shell and _expected_shell_stderr(raw):
-            return  # Expected on Windows, never worth showing (_SHELL_PROGRAMDATA_LINE).
+        if stream == 'stderr':
+            with self.lock:
+                index, self._run_stderr_lines = self._run_stderr_lines, self._run_stderr_lines + 1
+                shell = self._tool_shell
+            if shell and _expected_shell_stderr(raw, index):
+                return  # Expected on Windows, never worth showing (_SHELL_PROGRAMDATA_LINE).
         use_echo = stream == 'stderr' and (self._echo_stderr is None or self._echo_stderr)
         if use_echo:
             cleaned = _ANSI.sub('', raw)
@@ -1956,6 +1969,7 @@ class LifecycleJob(object):
         self.check_cancel()
         with self.lock:
             self._run_marker_seen = False
+            self._run_stderr_lines = 0
             self._run_tunnel_lost, self._run_kill = False, None
         marker_seen = False
         resolved_echo = [False]
