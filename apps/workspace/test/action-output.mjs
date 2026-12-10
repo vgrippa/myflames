@@ -191,7 +191,7 @@ let proxyActionHeld = false;
 let heldProxyReply = null;
 const progressCalls = [];
 
-const h = await open("/api/live/cluster", "action-output", {
+const startHarness = (beforeGoto = null) => open("/api/live/cluster", "action-output", {
   "/api/profiles/list": { status: 200, body: { items: profiles,
     secret_store: { backend: "vault", label: "myflames encrypted vault", available: true } } },
   "/api/connect": (body) => {
@@ -232,12 +232,54 @@ const h = await open("/api/live/cluster", "action-output", {
     return { status: 200, body: proxyResult };
   },
   "/api/audit/declined": { status: 200, body: { audit_id: "d1", status: "declined" } },
-}, { fallback: { status: 200, body: clusterReport } });
+}, { fallback: { status: 200, body: clusterReport }, beforeGoto });
 
-const { page } = h;
+const h = await startHarness();
+let { page } = h;
 const clusterView = '.server-view[data-view="cluster"]';
 const proxyView = '.server-view[data-view="proxysql"]';
 const dialogSel = "dialog.action-review[open]";
+
+// Expected MySQL Shell line on Windows (ShellOutput.tsx expectedNoteIndex: completed
+// output only, first stderr line only, not truncated, Windows only).
+const PD = "Error when gathering the PROGRAMDATA folder path: ";
+const PD_LINE = `${PD}The system cannot find the path specified. (3)`;
+const PD_NOTE = "Expected on Windows: MySQL Shell could not locate the shared ProgramData folder because myflames starts it without SystemDrive. This does not affect the action.";
+const INJECTED = `${PD}' (MySQL Error 3100) failed`;
+const pdNoMatch = [
+  `see: ${PD}elsewhere in the line`,
+  ` ${PD}leading space`,
+  `${PD.toLowerCase()}wrong case`,
+  `${PD.trimEnd()}no trailing space`,
+  PD,
+  `${PD}${"y".repeat(513)}`,
+];
+// One entry per line: its stream, text and the note row right after it (never part of the text).
+const readRows = (root) => page.$$eval(`${root} .shell-output-line`, (els) => els.map((el) => {
+  const next = el.nextElementSibling;
+  const note = next?.classList.contains("shell-output-note") ? next : null;
+  return {
+    stream: el.dataset.stream,
+    text: el.querySelector(".shell-output-text")?.textContent || "",
+    notes: note ? [note.textContent] : [],
+    noteLive: note ? !!note.closest('[role="alert"], [role="status"], [aria-live]:not(dialog)') : false,
+  };
+}));
+const noteCount = (rows) => rows.reduce((n, r) => n + r.notes.length, 0);
+function assertNoNotes(rows, label) {
+  assert.equal(noteCount(rows), 0, `${label}: no note anywhere`);
+}
+// The real line at the head of stderr: exactly one note, on it, exact text; everything else bare.
+function assertRealLineNoted(rows, label) {
+  assert.equal(noteCount(rows), 1, `${label}: exactly one note`);
+  const first = rows.find((r) => r.stream === "stderr");
+  assert.equal(first.text, PD_LINE, `${label}: the noted line keeps its exact text`);
+  assert.deepEqual(first.notes, [PD_NOTE], `${label}: the note follows the first stderr line`);
+  assert.equal(rows.some((r) => r.noteLive), false, `${label}: the note is neither an alert nor a live region`);
+  const twin = rows.find((r) => r.stream === "stdout" && r.text === PD_LINE);
+  assert.ok(twin, `${label}: stdout twin present`);
+  assert.deepEqual(twin.notes, [], `${label}: a stdout line gets no note`);
+}
 
 async function clickClusterSetAction(label) {
   // Opening the Group connection changes the report key. Wait for its
@@ -273,6 +315,7 @@ async function closeDialog() {
   await page.waitForFunction(() => !document.querySelector("dialog.action-review[open]"));
 }
 
+let h2 = null;
 try {
   // Spy clipboard writes via navigator.clipboard.writeText.
   await page.evaluate(() => {
@@ -444,6 +487,22 @@ try {
   await page.click(`${dialogSel} .shell-output-follow`);
   const afterJump = await page.$eval(`${dialogSel} .shell-output-log`, (el) => el.scrollHeight - el.scrollTop - el.clientHeight);
   assert.ok(afterJump <= 8, `Jump to latest returns to bottom (gap=${afterJump})`);
+
+  // 1b. Live chunks never get the note, even for matching lines (here also not Windows).
+  const baseChunks = progressChunks.length;
+  progressChunks.push(
+    { stream: "stderr", text: PD_LINE },
+    { stream: "stdout", text: PD_LINE },
+    ...pdNoMatch.map((text) => ({ stream: "stderr", text })),
+  );
+  await page.waitForFunction((n) => document.querySelectorAll("dialog.action-review[open] .shell-output-line").length === n,
+    {}, baseChunks + 2 + pdNoMatch.length);
+  const liveRows = await readRows(`${dialogSel} .shell-output-live`);
+  assertNoNotes(liveRows, "live");
+  assert.ok(liveRows.some((r) => r.text === PD_LINE && r.stream === "stderr"), "live: the matching line is shown unchanged");
+  assert.equal(await page.$(`${dialogSel} .shell-output-note`), null);
+  progressChunks.splice(baseChunks);
+  await page.waitForFunction((n) => document.querySelectorAll("dialog.action-review[open] .shell-output-line").length === n, {}, baseChunks);
 
   // 2. Finish cluster action with 450 stdout lines + stderr warning (tests cap + Copy).
   const manyLines = Array.from({ length: 450 }, (_, i) => `Shell step ${i + 1}: applied`).join("\n") + "\n";
@@ -817,6 +876,27 @@ try {
   assert.doesNotMatch(await h.text(`${dialogSel} .shell-result-output`), /no structured summary/i);
   await closeDialog();
 
+  // 4b2. Not Windows: the expected line in a completed result is shown unchanged and gets no note; Copy is raw.
+  {
+    const priorReply = clusterActionReply;
+    const pdStderr = [PD_LINE, "WARNING: another stderr line", ...pdNoMatch].join("\n") + "\n";
+    const pdStdout = `${PD_LINE}\nplain stdout line\n`;
+    clusterActionReply = { ...priorReply, audit_id: "audit-cs-programdata-mac", shell_output: pdStdout,
+      shell_output_truncated: false, shell_stderr: pdStderr, shell_stderr_truncated: false };
+    await clickClusterSetAction("Make drcluster the primary cluster…");
+    await confirmDialog();
+    await page.waitForSelector(`${dialogSel} .shell-output-details`, { visible: true });
+    await page.click(`${dialogSel} .shell-output-details > summary`);
+    const rows = await readRows(`${dialogSel} .shell-output-details`);
+    assertNoNotes(rows, "completed, not Windows");
+    assert.ok(rows.some((r) => r.stream === "stderr" && r.text === PD_LINE), "the line itself is still shown");
+    await page.click(`${dialogSel} .shell-output-copy button`);
+    await page.waitForFunction(() => document.querySelector("dialog.action-review[open] .shell-output-copy [role=status]")?.textContent === "Copied.");
+    assert.equal(await page.evaluate(() => window.__copied.at(-1)), `${pdStdout}[stderr]\n${pdStderr}`, "Copy holds the raw output");
+    await closeDialog();
+    clusterActionReply = priorReply;
+  }
+
   // 4c. C17 consistency: a SQL action with session_guard uses the exact same "Identity check" label.
   await page.click(`${clusterView} .clusterset-cluster[data-cluster="mfcluster"] .clusterset-open`);
   await page.waitForSelector(`${clusterView} .cluster-card.is-local`, { visible: true });
@@ -880,7 +960,113 @@ try {
   assert.doesNotMatch(await h.text(`${proxyView} .action-result`), /MySQL Shell output/);
 
   assert.deepEqual(h.errors, [], `unexpected page errors: ${h.errors.join("; ")}`);
+
+  // 5. Windows (navigator.platform "Win32"): the note marks MySQL Shell's startup line in the
+  // completed output only, on the first stderr line only, and never on a truncated stderr.
+  heldReply = null;
+  clusterActionReply = null;
+  h2 = await startHarness((pg) => pg.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, "platform", { get: () => "Win32" });
+  }));
+  page = h2.page;
+  assert.equal(await page.evaluate(() => navigator.platform), "Win32", "the page emulates Windows");
+  await page.evaluate(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true,
+      value: { writeText: (text) => { window.__copied.push(text); return Promise.resolve(); } } });
+  });
+  await page.click('.main-nav button[data-place="cluster"]');
+  await page.waitForSelector(`${clusterView} .cluster-actions`, { visible: true });
+  await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
+  await openConnectionPicker(page);
+  await page.click('button[aria-label="Open topology production"]');
+  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+  await h2.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, clusterView);
+
+  const winChunks = [];
+  activeProgress = () => ({
+    schema_version: "action-progress-1.0", phase: "sending", states: ["sent"], status: null,
+    elapsed_s: 1.0, waiting_s: 0.5, timeout_s: 300, output: [...winChunks],
+  });
+  const winReply = (extra) => ({
+    schema_version: "cluster-action-1.1",
+    action: "set_primary_cluster:drcluster",
+    status: "done",
+    message: "Verified by SQL on every required route.",
+    statements: switchPlan.statements,
+    sent: switchPlan.statements,
+    not_sent: [],
+    error: null,
+    after: null,
+    undo: switchPlan.undo,
+    next: null,
+    audit_id: "audit-cs-win",
+    states: ["done"],
+    effect: [["Primary cluster", "mfcluster", "drcluster"]],
+    checks: switchPlan.checks,
+    shell_output: "",
+    shell_stderr: "",
+    shell_stderr_truncated: false,
+    outcome_class: "verified",
+    ...extra,
+  });
+  const openResult = async () => {
+    await clickClusterSetAction("Make drcluster the primary cluster…");
+    await confirmDialog();
+    await page.waitForSelector(`${dialogSel} .shell-output-details`, { visible: true });
+    await page.click(`${dialogSel} .shell-output-details > summary`);
+    return readRows(`${dialogSel} .shell-output-details`);
+  };
+
+  // 5a. Live chunks never show the note, even when the first stderr line is the real one.
+  await clickClusterSetAction("Make drcluster the primary cluster…");
+  await confirmDialog();
+  winChunks.push({ stream: "stderr", text: PD_LINE }, { stream: "stdout", text: PD_LINE },
+    { stream: "stderr", text: INJECTED });
+  await page.waitForFunction(() => document.querySelectorAll("dialog.action-review[open] .shell-output-line").length === 3);
+  const winLive = await readRows(`${dialogSel} .shell-output-live`);
+  assert.equal(winLive[0].text, PD_LINE, "live: the line is shown unchanged");
+  assertNoNotes(winLive, "live on Windows");
+  assert.equal(await page.$(`${dialogSel} .shell-output-note`), null);
+
+  // 5b. The completed result with the real line first: one note, on that line, exact text, raw Copy.
+  const winStdout = `${PD_LINE}\nplain stdout line\n`;
+  const winStderr = `${PD_LINE}\nWARNING: another stderr line\n`;
+  assert.ok(heldReply, "cluster action reply was held");
+  heldReply(winReply({ shell_output: winStdout, shell_stderr: winStderr }));
+  heldReply = null;
+  await page.waitForSelector(`${dialogSel} .shell-output-details`, { visible: true });
+  await page.click(`${dialogSel} .shell-output-details > summary`);
+  const winRows = await readRows(`${dialogSel} .shell-output-details`);
+  assertRealLineNoted(winRows, "completed on Windows");
+  assert.deepEqual(winRows.find((r) => r.text === "WARNING: another stderr line").notes, [], "another stderr line gets no note");
+  await page.click(`${dialogSel} .shell-output-copy button`);
+  await page.waitForFunction(() => document.querySelector("dialog.action-review[open] .shell-output-copy [role=status]")?.textContent === "Copied.");
+  const winCopied = await page.evaluate(() => window.__copied.at(-1));
+  assert.equal(winCopied, `${winStdout}[stderr]\n${winStderr}`, "Copy holds the raw output byte for byte");
+  assert.doesNotMatch(winCopied, /Expected on Windows/, "the note never enters the copied text");
+  await closeDialog();
+
+  // 5c. Abuse cases: none of these gets a note.
+  const abuse = [
+    ["server error text with a line break and the prefix", { shell_stderr: `ERROR: x\n${INJECTED}\n` }],
+    ["a matching line second", { shell_stderr: `WARNING: first\n${PD_LINE}\n` }],
+    ["a blank first line", { shell_stderr: `\n${PD_LINE}\n` }],
+    ["a truncated stderr", { shell_stderr: `${PD_LINE}\n`, shell_stderr_truncated: true }],
+    ...pdNoMatch.map((text, i) => [`a non-matching first line (${i})`, { shell_stderr: `${text}\n` }]),
+  ];
+  for (const [label, extra] of abuse) {
+    clusterActionReply = winReply({ audit_id: `audit-cs-win-${label}`, shell_output: winStdout, ...extra });
+    const rows = await openResult();
+    assertNoNotes(rows, label);
+    assert.ok(rows.some((r) => r.stream === "stderr"), `${label}: stderr is still shown`);
+    await closeDialog();
+  }
+  assert.deepEqual(h2.errors, [], `unexpected page errors on Windows: ${h2.errors.join("; ")}`);
+  console.log("Action output: the expected Windows line gets its note only in completed output, on the first stderr line, not truncated.");
   console.log("Action output: live progress, autoscroll, throttling, result cap/Copy, check_clusterset summary, and ProxySQL isolation passed.");
 } finally {
   await h.close();
+  if (h2) await h2.close();
 }

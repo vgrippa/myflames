@@ -4,9 +4,13 @@
 // shows a collapsible "MySQL Shell output" block with Copy (kit copyToClipboard)
 // and, for check_clusterset, leads with the backend's validated status facts
 // above the raw output. Redacted display JSON is never machine evidence. All server text
-// renders as plain React text nodes with nothing semantic stripped.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+// renders as plain React text nodes with nothing semantic stripped. In completed
+// output on Windows, the first stderr line gets a muted note when it is MySQL
+// Shell's expected startup line; the text, Copy and every backend value stay
+// unchanged.
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { copyToClipboard, Disclosure, StatusPill, type Tone } from "./kit";
+import { WINDOWS } from "./platform";
 
 export type ProgressOutputChunk = {
   stream: string;
@@ -27,6 +31,8 @@ type ShellStatusFact = { server: string; fact: string; actual: unknown; status: 
 export type OutputLine = {
   stream: "stdout" | "stderr";
   text: string;
+  /** Show the expected-line note under this line (completed output only). */
+  note?: boolean;
 };
 
 export type ParsedShellCluster = {
@@ -49,6 +55,34 @@ export const MAX_RESULT_LINES = 400;
 const MAX_DISPLAY_CHARS = 120_000;
 const ANNOUNCE_THROTTLE_MS = 1500;
 const BOTTOM_TOLERANCE_PX = 8;
+
+/** Prefix of the one harmless line MySQL Shell prints on Windows (DEVELOPER_REFERENCE
+ * "MySQL Shell trust and TLS" holds the canonical rule; a drift test compares them). */
+export const EXPECTED_SHELL_STDERR_PREFIX = "Error when gathering the PROGRAMDATA folder path: ";
+export const EXPECTED_SHELL_STDERR_TAIL_MAX = 512;
+export const EXPECTED_SHELL_STDERR_NOTE =
+  "Expected on Windows: MySQL Shell could not locate the shared ProgramData folder because myflames starts it without SystemDrive. This does not affect the action.";
+
+/** True when a stderr line starts with the exact prefix and carries 1 to 512
+ * characters of error text. Lines are already split, so a line break never occurs. */
+export function isExpectedShellStderrLine(text: string): boolean {
+  if (typeof text !== "string" || !text.startsWith(EXPECTED_SHELL_STDERR_PREFIX)) return false;
+  const tail = text.slice(EXPECTED_SHELL_STDERR_PREFIX.length);
+  // Characters are counted as code points, like the backend's Python check.
+  const chars = Array.from(tail).length;
+  // Any character a browser draws as a line break ends the match, not only CR and LF.
+  return chars >= 1 && chars <= EXPECTED_SHELL_STDERR_TAIL_MAX && !/[\r\n\v\f\u0085\u2028\u2029]/.test(tail);
+}
+
+/** Index of the stderr line that gets the note, or -1. MySQL Shell prints the real
+ * line while it starts up, before any connection, so it is always the first stderr
+ * line and only on Windows. A later line is server text (an error message can carry
+ * a line break and the prefix), and a truncated stderr no longer starts at line one. */
+export function expectedNoteIndex(stderr: string, truncated: boolean, windows: boolean): number {
+  if (!windows || truncated || typeof stderr !== "string" || stderr.length === 0) return -1;
+  const first = splitStringLines(stderr, "stderr")[0];
+  return first && isExpectedShellStderrLine(first.text) ? 0 : -1;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -215,16 +249,18 @@ function OutputLines({ lines }: { lines: readonly OutputLine[] }) {
   return (
     <>
       {lines.map((line, i) => (
-        <div
-          key={i}
-          className={`shell-output-line${line.stream === "stderr" ? " is-stderr" : ""}`}
-          data-stream={line.stream}
-        >
-          {line.stream === "stderr" && (
-            <span className="shell-output-stream">stderr</span>
-          )}
-          <span className="shell-output-text">{line.text}</span>
-        </div>
+        <Fragment key={i}>
+          <div
+            className={`shell-output-line${line.stream === "stderr" ? " is-stderr" : ""}`}
+            data-stream={line.stream}
+          >
+            {line.stream === "stderr" && (
+              <span className="shell-output-stream">stderr</span>
+            )}
+            <span className="shell-output-text">{line.text}</span>
+          </div>
+          {line.note && <div className="shell-output-note">{EXPECTED_SHELL_STDERR_NOTE}</div>}
+        </Fragment>
       ))}
     </>
   );
@@ -410,9 +446,12 @@ export function ShellActionOutput({ result }: { result: ShellOutputResult }) {
   const isCheck = result.action === "check_clusterset" || result.action.startsWith("check_clusterset:");
   const parsed = isCheck ? clusterSetStatusFromFacts(result.verification?.facts) : null;
 
+  const stderrLines = splitStringLines(stderr, "stderr");
+  const noteAt = expectedNoteIndex(stderr, stderrTruncated, WINDOWS);
+  if (noteAt >= 0) stderrLines[noteAt] = { ...stderrLines[noteAt], note: true };
   const allLines = [
     ...splitStringLines(stdout, "stdout"),
-    ...splitStringLines(stderr, "stderr"),
+    ...stderrLines,
   ];
   const capped = capOutputLines(allLines, MAX_RESULT_LINES);
   const copyText = buildCopyText(stdout, stderr);
