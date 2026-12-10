@@ -282,7 +282,9 @@ def scan(store, payload):
         fd, _ = secret_store._open_private_file(path, os.O_RDWR, create=True)
         os.close(fd)
         argv = [binary, '-T', '-o', 'StrictHostKeyChecking=accept-new',
-                '-o', 'UserKnownHostsFile=' + sftp.quoted_path(path), '-o', 'GlobalKnownHostsFile=/dev/null',
+                '-o', 'UserKnownHostsFile=' + sftp.quoted_path(path),
+                # Only the temporary file: never a machine-wide one (NUL on Windows).
+                '-o', 'GlobalKnownHostsFile=' + ssh_tunnel.null_file(),
                 '-o', 'HashKnownHosts=no', '-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no',
                 '-o', 'PermitLocalCommand=no', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
                 '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
@@ -344,8 +346,9 @@ def scan(store, payload):
 
 def _known_hosts_files(binary, record, env):
     """Exactly the known_hosts files a session for this connection consults
-    (sftp.known_hosts_config: the user's files, the global ones, and the
-    myflames file), so the scan and the session judge trust alike."""
+    (sftp.known_hosts_config: the user's files, the global ones on POSIX,
+    none on Windows, and the myflames file), so the scan and the session
+    judge trust alike."""
     user, global_files = sftp.known_hosts_config(binary, session_spec(record)['spec'])
     return user + global_files + [record['_known_hosts']]
 

@@ -318,14 +318,22 @@ def _paths_of(value):
             current = joined
     if current:
         paths.append(current)
-    return [os.path.abspath(os.path.expanduser(path)) for path in paths if path]
+    # Windows: the null device stays NUL (abspath would turn it into \\.\NUL,
+    # which no pinned-file comparison expects).
+    return [path if (os.name == 'nt' and path.upper() == 'NUL') else os.path.abspath(os.path.expanduser(path))
+            for path in paths if path]
 
 
 def known_hosts_config(binary, spec):
     """(user files, global files) ssh consults for this endpoint, from
     ``ssh -G``; the OpenSSH defaults when it cannot say. Sessions keep the
     user files and use the global list plus myflames' file; the host-key scan
-    searches exactly those, so both judge trust from the same files."""
+    searches exactly those, so both judge trust from the same files.
+
+    Windows: no global files. Windows OpenSSH reads
+    %ProgramData%\\ssh\\ssh_known_hosts (``ssh -G`` prints it as
+    ``__PROGRAMDATA__\\ssh/ssh_known_hosts``); myflames takes host keys only
+    from the user's own files and its own file there."""
     argv = [binary, '-G']
     if spec.get('ssh_port'):
         argv += ['-p', str(spec['ssh_port'])]
@@ -343,6 +351,8 @@ def known_hosts_config(binary, spec):
         pass
     home = os.path.join(ssh_tunnel.ssh_home(), '.ssh')
     user = found.get('userknownhostsfile') or [os.path.join(home, 'known_hosts'), os.path.join(home, 'known_hosts2')]
+    if os.name == 'nt':
+        return user, []
     global_files = found.get('globalknownhostsfile') or (list(_DEFAULT_GLOBAL) if os.name == 'posix' else [])
     return user, global_files
 
@@ -512,15 +522,20 @@ def ssh_options(record, has_secret=False, binary=None, host_key_alias=None, pin_
                     or _knows_transport_option(binary, assignment)):
                 options += ['-o', assignment]
         options += ['-o', 'UserKnownHostsFile=' + quoted_path(known_hosts),
-                    '-o', 'GlobalKnownHostsFile=' + ('NUL' if os.name == 'nt' else '/dev/null')]
+                    '-o', 'GlobalKnownHostsFile=' + ssh_tunnel.null_file()]
     elif known_hosts is not None:
         paths = []
-        for path in known_hosts_config(binary, spec)[1]:
+        # Windows: myflames' file alone, never the machine-wide one
+        # (known_hosts_config); the user's own files still apply.
+        for path in ([] if os.name == 'nt' else known_hosts_config(binary, spec)[1]):
             try:
                 paths.append(quoted_path(path))
             except ValueError:
                 pass
         options += ['-o', 'GlobalKnownHostsFile=' + ' '.join(paths + [quoted_path(known_hosts)])]
+    elif os.name == 'nt':
+        # No myflames file given (the legacy seam): still never the machine-wide file.
+        options += ['-o', 'GlobalKnownHostsFile=' + ssh_tunnel.null_file()]
     if auth == 'key':
         options += ['-o', 'IdentityFile=' + quoted_path(key_path), '-o', 'IdentitiesOnly=yes',
                     '-o', 'PreferredAuthentications=publickey']

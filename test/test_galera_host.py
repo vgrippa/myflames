@@ -743,6 +743,8 @@ class HostRunnerTests(unittest.TestCase):
         self.assertEqual(result['outcome'], 'ok')
         join.assert_called_once_with(process)
         self.assertTrue(spawn.call_args[1]['creationflags'] & win_job.CREATE_SUSPENDED)
+        # Only the workspace file: never Windows OpenSSH's machine-wide known_hosts.
+        self.assertIn('GlobalKnownHostsFile=NUL', spawn.call_args[0][0])
         self.assertNotIn('start_new_session', spawn.call_args[1])
 
     def test_windows_password_and_passphrase_fail_before_spawn(self):

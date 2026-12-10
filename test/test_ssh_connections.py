@@ -20,7 +20,7 @@ from email.message import Message
 from pathlib import Path
 from unittest import mock
 
-from myflames import secret_store, sftp, sftp_api, ssh_connections as ssh, ui
+from myflames import secret_store, sftp, sftp_api, ssh_connections as ssh, ssh_tunnel, ui
 from myflames.workspace_store import WorkspaceStore
 
 _LOCAL_RUN = subprocess.run
@@ -725,14 +725,24 @@ class TestHostKeys(Isolated):
         self.assertEqual(argv[-3:], ['--', 'example.test', 'true'])
         for method in ('Pubkey', 'Password', 'KbdInteractive', 'GSSAPI', 'Hostbased'):
             self.assertIn(method + 'Authentication=no', argv)
-        for option in ('StrictHostKeyChecking=accept-new', 'GlobalKnownHostsFile=/dev/null', 'HashKnownHosts=no',
-                       'BatchMode=yes', 'ControlMaster=no', 'ControlPath=none', 'PermitLocalCommand=no'):
+        for option in ('StrictHostKeyChecking=accept-new', 'GlobalKnownHostsFile=' + ssh_tunnel.null_file(),
+                       'HashKnownHosts=no', 'BatchMode=yes', 'ControlMaster=no', 'ControlPath=none',
+                       'PermitLocalCommand=no'):
             self.assertIn(option, argv)
         self.assertIn('2222', argv)
         self.assertIn('reader', argv)
         temp_file = captured[1][0][-1]
         self.assertFalse(os.path.exists(temp_file))
         self.assertEqual(self.store.list(ssh.KIND), [])
+
+    def test_scan_on_windows_reads_no_machine_wide_known_hosts_file(self):
+        # Windows OpenSSH also trusts %ProgramData%\ssh\ssh_known_hosts; the
+        # scan names the null device as Windows spells it.
+        with mock.patch.object(ssh.ssh_tunnel, 'null_file', return_value='NUL'):
+            _result, captured = self.scan()
+        argv = captured[0][0]
+        self.assertEqual([value for value in argv if value.startswith('GlobalKnownHostsFile=')],
+                         ['GlobalKnownHostsFile=NUL'])
 
     def test_trust_exact_append_dedup_permissions_and_single_use(self):
         result, _ = self.scan()
