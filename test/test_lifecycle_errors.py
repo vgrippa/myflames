@@ -706,6 +706,90 @@ class _MinimalClassicServer(object):
             thread.join(1)
 
 
+class ShellProgramDataLineTests(unittest.TestCase):
+    """MySQL Shell on Windows prints one expected stderr line because tools run
+    without SystemDrive (lifecycle._SHELL_PROGRAMDATA_LINE): a Shell run never
+    logs it, and a failed run names its real error, not this line."""
+
+    LINE = 'Error when gathering the PROGRAMDATA folder path: The system cannot find the path specified.'
+    DENIED = "MySQL Error 1045 (28000): Access denied for user 'app'@'10.0.0.5' (using password: YES)"
+
+    def _texts(self, job):
+        return [event['text'] for event in job.snapshot()['events']]
+
+    def test_only_the_exact_line_from_its_first_character_is_expected(self):
+        expected = (
+            self.LINE,
+            'Error when gathering the PROGRAMDATA folder path: Das System kann den angegebenen Pfad nicht finden.',
+            'Error when gathering the PROGRAMDATA folder path: ' + 'x' * 512,
+        )
+        shown = (
+            '',
+            'Error when gathering the PROGRAMDATA folder path: ',
+            ' ' + self.LINE,
+            'ERROR: ' + self.LINE,
+            'Dump failed. ' + self.LINE,
+            'error when gathering the programdata folder path: x',
+            'Error when gathering the APPDATA folder path: The system cannot find the path specified.',
+            'Error when gathering the PROGRAMDATA folder path: ' + 'x' * 513,
+            self.LINE + '\n' + self.DENIED,
+            self.LINE + '\r',
+        )
+        for line in expected:
+            with self.subTest(line=line[:80]):
+                self.assertTrue(lc._expected_shell_stderr(line))
+        for line in shown:
+            with self.subTest(line=line[:80]):
+                self.assertFalse(lc._expected_shell_stderr(line))
+
+    def test_a_shell_run_does_not_log_the_line_and_its_other_lines_still_show(self):
+        job = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+        job._tool_shell = True
+        before = self._texts(job)
+        job.emit(self.LINE, 'stderr')
+        self.assertEqual(self._texts(job), before)
+        job.emit('ERROR: ' + self.LINE, 'stderr')
+        job.emit('Acquiring global read lock', 'stderr')
+        self.assertEqual(self._texts(job)[len(before):], ['ERROR: ' + self.LINE, 'Acquiring global read lock'])
+
+    def test_other_tools_and_other_streams_still_log_the_line(self):
+        job = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+        before = len(self._texts(job))
+        job.emit(self.LINE, 'stderr')  # mysqldump, mariadb-dump, the mysql client
+        job._tool_shell = True
+        job.emit(self.LINE, 'stdout')
+        job.emit(self.LINE, 'status')
+        self.assertEqual(self._texts(job)[before:], [self.LINE] * 3)
+
+    def test_a_failed_shell_run_names_its_real_error_not_the_line(self):
+        for newline in ('\n', '\r\n'):
+            with self.subTest(newline=repr(newline)):
+                stderr = newline.join((self.LINE, 'Acquiring global read lock', self.DENIED, ''))
+                self.assertEqual(lc.tool_error_line(stderr), self.DENIED)
+                self.assertEqual(lc._tool_error_code(stderr), 1045)
+        # Alone, the line is not an error line; process_tool then shows the
+        # whole stderr, so nothing is hidden from a failure.
+        self.assertEqual(lc.tool_error_line(self.LINE + '\n'), '')
+
+    @unittest.skipUnless(os.name == 'posix', 'runs a fake mysqlsh script through its shebang')
+    def test_a_real_shell_process_run_drops_the_line_from_the_log_and_the_error(self):
+        with tempfile.TemporaryDirectory(prefix='lc-pd-') as temp:
+            tool = Path(temp).resolve() / 'mysqlsh'
+            tool.write_text('#!%s\nimport sys\nsys.stderr.write(%r)\nsys.stderr.flush()\nsys.exit(1)\n' % (
+                sys.executable, self.LINE + '\nAcquiring global read lock\n' + self.DENIED + '\n'), encoding='utf-8')
+            tool.chmod(0o700)
+            job = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+            with mock.patch('myflames.connector.checked_shell_program', side_effect=lambda p, **kw: p):
+                with self.assertRaises(lc.LifecycleError) as caught:
+                    job.process_tool([str(tool), '--py'], dict(os.environ))
+        self.assertEqual(str(caught.exception), 'Tool exited 1: ' + self.DENIED)
+        self.assertEqual(caught.exception.server_error_code, 1045)
+        texts = self._texts(job)
+        self.assertIn('Acquiring global read lock', texts)
+        self.assertIn(self.DENIED, texts)
+        self.assertFalse(any('PROGRAMDATA' in text for text in texts))
+
+
 class ShellPre9ConnectionIdTests(unittest.TestCase):
     """Item 1: connection id marker works on MySQL Shell 8.0 and 8.4 (no get_connection_id)."""
 

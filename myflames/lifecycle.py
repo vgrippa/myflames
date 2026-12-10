@@ -246,6 +246,23 @@ def _is_redacted_frame(line):
 _PY_EXCEPTION = re.compile(r'^[A-Za-z_][\w.]*(?::|\s*$)')
 _PY_EXCEPTION_REDACTED = re.compile(r'^(?:[A-Za-z_]|\[redacted\])(?:[\w.]|\[redacted\])*(?::|\s*$)')
 _NOTE_PREFIX = re.compile(r'(?:NOTE|WARNING|INFO):', re.I)
+# MySQL Shell on Windows looks for global startup scripts under
+# %SystemDrive%\ProgramData (the ProfileList ProgramData value). Tools run
+# without SystemDrive (_clean_env), so Shell prints this one stderr line and
+# skips every startup script (mysql-shell utils_file.cc
+# get_global_config_path, base_shell.cc Base_shell::init_scripts). That is
+# wanted: with SystemDrive, MySQL Shell before 8.0.31 (Bug #34353095) would
+# run a mysqlshrc that any local user can create in C:\ProgramData. The rest
+# of the line is Windows' own, possibly translated, error text.
+_SHELL_PROGRAMDATA_LINE = re.compile(r'Error when gathering the PROGRAMDATA folder path: [^\r\n]{1,512}\Z')
+
+
+def _expected_shell_stderr(line):
+    """True only for that exact line, matched from its first character: a
+    line that merely contains the words is still shown."""
+    return bool(_SHELL_PROGRAMDATA_LINE.match(line))
+
+
 _SHELL_ERROR_CODE = re.compile(
     r'^(?:'
     r'(?:(?:ERROR|mysqlsh\.(?:DBError|Error)):\s*)*'
@@ -319,7 +336,7 @@ def _pick_error_line(lines, redacted=False):
     candidates = []
     for index, raw in enumerate(lines):
         line = _strip_stdin_location(raw).strip()
-        if line and not _NOTE_PREFIX.match(line):
+        if line and not _NOTE_PREFIX.match(line) and not _expected_shell_stderr(raw):
             candidates.append((index, line))
     for index, line in candidates:
         if _ERROR_WORDS.search(' '.join(line.split())):
@@ -1546,6 +1563,8 @@ class LifecycleJob(object):
             return
         if stream == 'stdout' and self._guard_marker and raw == self._guard_marker:
             return
+        if stream == 'stderr' and self._tool_shell and _expected_shell_stderr(raw):
+            return  # Expected on Windows, never worth showing (_SHELL_PROGRAMDATA_LINE).
         use_echo = stream == 'stderr' and (self._echo_stderr is None or self._echo_stderr)
         if use_echo:
             cleaned = _ANSI.sub('', raw)
