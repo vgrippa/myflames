@@ -252,8 +252,10 @@ _NOTE_PREFIX = re.compile(r'(?:NOTE|WARNING|INFO):', re.I)
 # skips every startup script (mysql-shell utils_file.cc
 # get_global_config_path, base_shell.cc Base_shell::init_scripts). That is
 # wanted: with SystemDrive, MySQL Shell before 8.0.31 (Bug #34353095) would
-# run a mysqlshrc that any local user can create in C:\ProgramData. The rest
-# of the line is Windows' own, possibly translated, error text.
+# run a global C:\ProgramData\MySQL\mysqlsh\mysqlshrc.py, a folder any local
+# user can create. The rest of the line is Windows' own, possibly translated,
+# error text. DEVELOPER_REFERENCE holds the prefix as the one source the
+# workspace's Shell output panel also reads (a test keeps them equal).
 _SHELL_PROGRAMDATA_LINE = re.compile(r'Error when gathering the PROGRAMDATA folder path: [^\r\n]{1,512}\Z')
 
 

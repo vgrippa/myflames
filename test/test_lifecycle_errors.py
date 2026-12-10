@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import struct
@@ -770,6 +771,20 @@ class ShellProgramDataLineTests(unittest.TestCase):
         # Alone, the line is not an error line; process_tool then shows the
         # whole stderr, so nothing is hidden from a failure.
         self.assertEqual(lc.tool_error_line(self.LINE + '\n'), '')
+
+    def test_the_prefix_and_bound_are_the_ones_the_developer_reference_states(self):
+        # The workspace's Shell output panel mirrors this sentence too, so the
+        # documented line is the one source for both.
+        reference = (Path(__file__).resolve().parents[1] / 'docs' / 'DEVELOPER_REFERENCE.md').read_text(encoding='utf-8')
+        found = re.findall(r'Expected MySQL Shell line prefix: `([^`]+)` \(exact and case-sensitive, ending with one '
+                           r'space, matched only from a line\'s first character and followed by 1 to (\d+) characters',
+                           reference)
+        self.assertEqual(len(found), 1)
+        prefix, bound = found[0]
+        self.assertTrue(prefix.endswith(': ') and not prefix.endswith('  '))
+        self.assertEqual(re.sub(r'[A-Za-z :]', '', prefix), '')  # plain text: no regular expression syntax
+        self.assertEqual(lc._SHELL_PROGRAMDATA_LINE.pattern, prefix + r'[^\r\n]{1,%s}\Z' % bound)
+        self.assertTrue(self.LINE.startswith(prefix))
 
     @unittest.skipUnless(os.name == 'posix', 'runs a fake mysqlsh script through its shebang')
     def test_a_real_shell_process_run_drops_the_line_from_the_log_and_the_error(self):
