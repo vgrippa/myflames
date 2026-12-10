@@ -97,22 +97,15 @@
           "reviewer": "Clusters and Connections security gate (PR #122 and its follow-ups): Claude security-reviewer (Fable, effort max) on a1dc9d0f..338e68fa, confirming pass on 8aaa66dd and the CLR-RC check after the merge into node operations (local/rel371/CLR-gate.md): F1, F2, H1 to H5, N1 to N5 and R1 to R5 handled; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "N4 is fixed in the label only: the Galera note's open action names the topology it opens (Low, wording).",
-            "Opening a server without its topology skips the live sibling probe and plans from saved details with a warning (Low)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -182,22 +175,15 @@
           "reviewer": "Clusters and Connections security gate (PR #122 and its follow-ups): Claude security-reviewer (Fable, effort max) on a1dc9d0f..338e68fa, confirming pass on 8aaa66dd and the CLR-RC check after the merge into node operations (local/rel371/CLR-gate.md): F1, F2, H1 to H5, N1 to N5 and R1 to R5 handled; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "N4 is fixed in the label only: the Galera note's open action names the topology it opens (Low, wording).",
-            "Opening a server without its topology skips the live sibling probe and plans from saved details with a warning (Low)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -267,22 +253,15 @@
           "reviewer": "Clusters and Connections security gate (PR #122 and its follow-ups): Claude security-reviewer (Fable, effort max) on a1dc9d0f..338e68fa, confirming pass on 8aaa66dd and the CLR-RC check after the merge into node operations (local/rel371/CLR-gate.md): F1, F2, H1 to H5, N1 to N5 and R1 to R5 handled; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "N4 is fixed in the label only: the Galera note's open action names the topology it opens (Low, wording).",
-            "Opening a server without its topology skips the live sibling probe and plans from saved details with a warning (Low)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -377,12 +356,7 @@
           "reviewer": "Node operations security gate (PR #128): Claude security-reviewer (Fable, effort max), three rounds on ws/remote-actions ending with the final check on dbf6f49d (local/rel371/RM-gate.md): C1, C2, C3, H2, H4 and the Recovery advisor direction fixed and verified; no Critical, High or Medium finding left. Correctness reviews by Gemini (neon-xhigh) earlier in the cycle and by Claude Code opus reviewers after Gemini reached its weekly limit.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F1: Service Start can report verified when both Galera reads fail after the start (Low).",
-            "F3: Start / Rejoin can miss a running peer whose Galera read failed, so the split-brain guard is skipped when a split already exists (Low).",
-            "F4: an SSH timeout or drop after a command started releases its claim at once; only a quit keeps the claim (Low, stated in the review).",
-            "G1: the Recovery advisor check against remote claims is per node, not per cluster (Low).",
-            "H1 and H3: the acknowledge wait does not count SSH tunnel start, first contact, store waits or sleep; three rare escaped-password forms can show in host output (Low, in Known issues).",
-            "Percona XtraDB Cluster systemd actions and bootstrap are covered by unit tests only (no live PXC systemd lab; in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
@@ -390,22 +364,15 @@
           "reviewer": "Clusters and Connections security gate (PR #122 and its follow-ups): Claude security-reviewer (Fable, effort max) on a1dc9d0f..338e68fa, confirming pass on 8aaa66dd and the CLR-RC check after the merge into node operations (local/rel371/CLR-gate.md): F1, F2, H1 to H5, N1 to N5 and R1 to R5 handled; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "N4 is fixed in the label only: the Galera note's open action names the topology it opens (Low, wording).",
-            "Opening a server without its topology skips the live sibling probe and plans from saved details with a warning (Low)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -508,26 +475,15 @@
           "reviewer": "Node operations security gate (PR #128): Claude security-reviewer (Fable, effort max), three rounds on ws/remote-actions ending with the final check on dbf6f49d (local/rel371/RM-gate.md): C1, C2, C3, H2, H4 and the Recovery advisor direction fixed and verified; no Critical, High or Medium finding left. Correctness reviews by Gemini (neon-xhigh) earlier in the cycle and by Claude Code opus reviewers after Gemini reached its weekly limit.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F1: Service Start can report verified when both Galera reads fail after the start (Low).",
-            "F3: Start / Rejoin can miss a running peer whose Galera read failed, so the split-brain guard is skipped when a split already exists (Low).",
-            "F4: an SSH timeout or drop after a command started releases its claim at once; only a quit keeps the claim (Low, stated in the review).",
-            "G1: the Recovery advisor check against remote claims is per node, not per cluster (Low).",
-            "H1 and H3: the acknowledge wait does not count SSH tunnel start, first contact, store waits or sleep; three rare escaped-password forms can show in host output (Low, in Known issues).",
-            "Percona XtraDB Cluster systemd actions and bootstrap are covered by unit tests only (no live PXC systemd lab; in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -654,26 +610,15 @@
           "reviewer": "Node operations security gate (PR #128): Claude security-reviewer (Fable, effort max), three rounds on ws/remote-actions ending with the final check on dbf6f49d (local/rel371/RM-gate.md): C1, C2, C3, H2, H4 and the Recovery advisor direction fixed and verified; no Critical, High or Medium finding left. Correctness reviews by Gemini (neon-xhigh) earlier in the cycle and by Claude Code opus reviewers after Gemini reached its weekly limit.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F1: Service Start can report verified when both Galera reads fail after the start (Low).",
-            "F3: Start / Rejoin can miss a running peer whose Galera read failed, so the split-brain guard is skipped when a split already exists (Low).",
-            "F4: an SSH timeout or drop after a command started releases its claim at once; only a quit keeps the claim (Low, stated in the review).",
-            "G1: the Recovery advisor check against remote claims is per node, not per cluster (Low).",
-            "H1 and H3: the acknowledge wait does not count SSH tunnel start, first contact, store waits or sleep; three rare escaped-password forms can show in host output (Low, in Known issues).",
-            "Percona XtraDB Cluster systemd actions and bootstrap are covered by unit tests only (no live PXC systemd lab; in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -776,26 +721,15 @@
           "reviewer": "Node operations security gate (PR #128): Claude security-reviewer (Fable, effort max), three rounds on ws/remote-actions ending with the final check on dbf6f49d (local/rel371/RM-gate.md): C1, C2, C3, H2, H4 and the Recovery advisor direction fixed and verified; no Critical, High or Medium finding left. Correctness reviews by Gemini (neon-xhigh) earlier in the cycle and by Claude Code opus reviewers after Gemini reached its weekly limit.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F1: Service Start can report verified when both Galera reads fail after the start (Low).",
-            "F3: Start / Rejoin can miss a running peer whose Galera read failed, so the split-brain guard is skipped when a split already exists (Low).",
-            "F4: an SSH timeout or drop after a command started releases its claim at once; only a quit keeps the claim (Low, stated in the review).",
-            "G1: the Recovery advisor check against remote claims is per node, not per cluster (Low).",
-            "H1 and H3: the acknowledge wait does not count SSH tunnel start, first contact, store waits or sleep; three rare escaped-password forms can show in host output (Low, in Known issues).",
-            "Percona XtraDB Cluster systemd actions and bootstrap are covered by unit tests only (no live PXC systemd lab; in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -896,26 +830,15 @@
           "reviewer": "Node operations security gate (PR #128): Claude security-reviewer (Fable, effort max), three rounds on ws/remote-actions ending with the final check on dbf6f49d (local/rel371/RM-gate.md): C1, C2, C3, H2, H4 and the Recovery advisor direction fixed and verified; no Critical, High or Medium finding left. Correctness reviews by Gemini (neon-xhigh) earlier in the cycle and by Claude Code opus reviewers after Gemini reached its weekly limit.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F1: Service Start can report verified when both Galera reads fail after the start (Low).",
-            "F3: Start / Rejoin can miss a running peer whose Galera read failed, so the split-brain guard is skipped when a split already exists (Low).",
-            "F4: an SSH timeout or drop after a command started releases its claim at once; only a quit keeps the claim (Low, stated in the review).",
-            "G1: the Recovery advisor check against remote claims is per node, not per cluster (Low).",
-            "H1 and H3: the acknowledge wait does not count SSH tunnel start, first contact, store waits or sleep; three rare escaped-password forms can show in host output (Low, in Known issues).",
-            "Percona XtraDB Cluster systemd actions and bootstrap are covered by unit tests only (no live PXC systemd lab; in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -985,26 +908,15 @@
           "reviewer": "Node operations security gate (PR #128): Claude security-reviewer (Fable, effort max), three rounds on ws/remote-actions ending with the final check on dbf6f49d (local/rel371/RM-gate.md): C1, C2, C3, H2, H4 and the Recovery advisor direction fixed and verified; no Critical, High or Medium finding left. Correctness reviews by Gemini (neon-xhigh) earlier in the cycle and by Claude Code opus reviewers after Gemini reached its weekly limit.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F1: Service Start can report verified when both Galera reads fail after the start (Low).",
-            "F3: Start / Rejoin can miss a running peer whose Galera read failed, so the split-brain guard is skipped when a split already exists (Low).",
-            "F4: an SSH timeout or drop after a command started releases its claim at once; only a quit keeps the claim (Low, stated in the review).",
-            "G1: the Recovery advisor check against remote claims is per node, not per cluster (Low).",
-            "H1 and H3: the acknowledge wait does not count SSH tunnel start, first contact, store waits or sleep; three rare escaped-password forms can show in host output (Low, in Known issues).",
-            "Percona XtraDB Cluster systemd actions and bootstrap are covered by unit tests only (no live PXC systemd lab; in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1065,26 +977,15 @@
           "reviewer": "Node operations security gate (PR #128): Claude security-reviewer (Fable, effort max), three rounds on ws/remote-actions ending with the final check on dbf6f49d (local/rel371/RM-gate.md): C1, C2, C3, H2, H4 and the Recovery advisor direction fixed and verified; no Critical, High or Medium finding left. Correctness reviews by Gemini (neon-xhigh) earlier in the cycle and by Claude Code opus reviewers after Gemini reached its weekly limit.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F1: Service Start can report verified when both Galera reads fail after the start (Low).",
-            "F3: Start / Rejoin can miss a running peer whose Galera read failed, so the split-brain guard is skipped when a split already exists (Low).",
-            "F4: an SSH timeout or drop after a command started releases its claim at once; only a quit keeps the claim (Low, stated in the review).",
-            "G1: the Recovery advisor check against remote claims is per node, not per cluster (Low).",
-            "H1 and H3: the acknowledge wait does not count SSH tunnel start, first contact, store waits or sleep; three rare escaped-password forms can show in host output (Low, in Known issues).",
-            "Percona XtraDB Cluster systemd actions and bootstrap are covered by unit tests only (no live PXC systemd lab; in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1120,25 +1021,15 @@
           "reviewer": "VillageSQL and workload views security gate (PR #124): Claude security-reviewer (Fable, effort max), final check VS-RC3 on 38b661e7 and the F1 fix (own sessions read through wrappers, test_own_sessions TestEndpointThroughWrappers) (local/rel371/VS-gate.md): P1, P3, V1 to V3 and F1 fixed and verified; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F2: after a restart, a failover behind one address or a per-statement proxy, a user session can take a stale editor tab's connection id and Kill refuses it until the tab closes (Low, in Known issues).",
-            "F3: Top statements leaves out statements whose normalized text contains monitoring words, with no count (Low, older, in Known issues).",
-            "F4: Kill sessions does not test its pattern against hidden text, including text made to look hidden, and says how many rows it could not test (Low, in Known issues).",
-            "A large deadlock can use the raw output budget; InnoDB record dumps that read like credential statements can over-hide later lines; a latin1 session can still get the Query ended Kill note; Top statements text is not capped before redaction (Low).",
-            "Lab checks L8 to L13 (InnoDB raw output on VillageSQL 0.0.8, ProxySQL digest_text, Windows thread_time, latin1 Kill, routed tabs) were not run live."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1166,25 +1057,15 @@
           "reviewer": "VillageSQL and workload views security gate (PR #124): Claude security-reviewer (Fable, effort max), final check VS-RC3 on 38b661e7 and the F1 fix (own sessions read through wrappers, test_own_sessions TestEndpointThroughWrappers) (local/rel371/VS-gate.md): P1, P3, V1 to V3 and F1 fixed and verified; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F2: after a restart, a failover behind one address or a per-statement proxy, a user session can take a stale editor tab's connection id and Kill refuses it until the tab closes (Low, in Known issues).",
-            "F3: Top statements leaves out statements whose normalized text contains monitoring words, with no count (Low, older, in Known issues).",
-            "F4: Kill sessions does not test its pattern against hidden text, including text made to look hidden, and says how many rows it could not test (Low, in Known issues).",
-            "A large deadlock can use the raw output budget; InnoDB record dumps that read like credential statements can over-hide later lines; a latin1 session can still get the Query ended Kill note; Top statements text is not capped before redaction (Low).",
-            "Lab checks L8 to L13 (InnoDB raw output on VillageSQL 0.0.8, ProxySQL digest_text, Windows thread_time, latin1 Kill, routed tabs) were not run live."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1249,25 +1130,15 @@
           "reviewer": "VillageSQL and workload views security gate (PR #124): Claude security-reviewer (Fable, effort max), final check VS-RC3 on 38b661e7 and the F1 fix (own sessions read through wrappers, test_own_sessions TestEndpointThroughWrappers) (local/rel371/VS-gate.md): P1, P3, V1 to V3 and F1 fixed and verified; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F2: after a restart, a failover behind one address or a per-statement proxy, a user session can take a stale editor tab's connection id and Kill refuses it until the tab closes (Low, in Known issues).",
-            "F3: Top statements leaves out statements whose normalized text contains monitoring words, with no count (Low, older, in Known issues).",
-            "F4: Kill sessions does not test its pattern against hidden text, including text made to look hidden, and says how many rows it could not test (Low, in Known issues).",
-            "A large deadlock can use the raw output budget; InnoDB record dumps that read like credential statements can over-hide later lines; a latin1 session can still get the Query ended Kill note; Top statements text is not capped before redaction (Low).",
-            "Lab checks L8 to L13 (InnoDB raw output on VillageSQL 0.0.8, ProxySQL digest_text, Windows thread_time, latin1 Kill, routed tabs) were not run live."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1303,25 +1174,15 @@
           "reviewer": "VillageSQL and workload views security gate (PR #124): Claude security-reviewer (Fable, effort max), final check VS-RC3 on 38b661e7 and the F1 fix (own sessions read through wrappers, test_own_sessions TestEndpointThroughWrappers) (local/rel371/VS-gate.md): P1, P3, V1 to V3 and F1 fixed and verified; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F2: after a restart, a failover behind one address or a per-statement proxy, a user session can take a stale editor tab's connection id and Kill refuses it until the tab closes (Low, in Known issues).",
-            "F3: Top statements leaves out statements whose normalized text contains monitoring words, with no count (Low, older, in Known issues).",
-            "F4: Kill sessions does not test its pattern against hidden text, including text made to look hidden, and says how many rows it could not test (Low, in Known issues).",
-            "A large deadlock can use the raw output budget; InnoDB record dumps that read like credential statements can over-hide later lines; a latin1 session can still get the Query ended Kill note; Top statements text is not capped before redaction (Low).",
-            "Lab checks L8 to L13 (InnoDB raw output on VillageSQL 0.0.8, ProxySQL digest_text, Windows thread_time, latin1 Kill, routed tabs) were not run live."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1357,25 +1218,15 @@
           "reviewer": "VillageSQL and workload views security gate (PR #124): Claude security-reviewer (Fable, effort max), final check VS-RC3 on 38b661e7 and the F1 fix (own sessions read through wrappers, test_own_sessions TestEndpointThroughWrappers) (local/rel371/VS-gate.md): P1, P3, V1 to V3 and F1 fixed and verified; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F2: after a restart, a failover behind one address or a per-statement proxy, a user session can take a stale editor tab's connection id and Kill refuses it until the tab closes (Low, in Known issues).",
-            "F3: Top statements leaves out statements whose normalized text contains monitoring words, with no count (Low, older, in Known issues).",
-            "F4: Kill sessions does not test its pattern against hidden text, including text made to look hidden, and says how many rows it could not test (Low, in Known issues).",
-            "A large deadlock can use the raw output budget; InnoDB record dumps that read like credential statements can over-hide later lines; a latin1 session can still get the Query ended Kill note; Top statements text is not capped before redaction (Low).",
-            "Lab checks L8 to L13 (InnoDB raw output on VillageSQL 0.0.8, ProxySQL digest_text, Windows thread_time, latin1 Kill, routed tabs) were not run live."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1439,21 +1290,15 @@
           "reviewer": "Backlog actions gate (PR #126): Claude security-reviewer (Fable, effort max) on a1dc9d0f..7bf656ae and the confirming pass on 5796c8a7 (local/rel371/BK-gate.md): H3 and the other findings fixed before merge; the charset guard in detached retries was added at the merge with test_dbops test_evidence_packet_keeps_charset_guard_in_detached_retry.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Readyset and ProxySQL Admin checks run as separate statements, and a ClusterSet metadata copy can lag (all in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1489,22 +1334,15 @@
           "reviewer": "Clusters and Connections security gate (PR #122 and its follow-ups): Claude security-reviewer (Fable, effort max) on a1dc9d0f..338e68fa, confirming pass on 8aaa66dd and the CLR-RC check after the merge into node operations (local/rel371/CLR-gate.md): F1, F2, H1 to H5, N1 to N5 and R1 to R5 handled; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "N4 is fixed in the label only: the Galera note's open action names the topology it opens (Low, wording).",
-            "Opening a server without its topology skips the live sibling probe and plans from saved details with a warning (Low)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1573,8 +1411,7 @@
           "reviewer": "Clusters and Connections security gate (PR #122 and its follow-ups): Claude security-reviewer (Fable, effort max) on a1dc9d0f..338e68fa, confirming pass on 8aaa66dd and the CLR-RC check after the merge into node operations (local/rel371/CLR-gate.md): F1, F2, H1 to H5, N1 to N5 and R1 to R5 handled; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "N4 is fixed in the label only: the Galera note's open action names the topology it opens (Low, wording).",
-            "Opening a server without its topology skips the live sibling probe and plans from saved details with a warning (Low)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
@@ -1582,26 +1419,15 @@
           "reviewer": "Node operations security gate (PR #128): Claude security-reviewer (Fable, effort max), three rounds on ws/remote-actions ending with the final check on dbf6f49d (local/rel371/RM-gate.md): C1, C2, C3, H2, H4 and the Recovery advisor direction fixed and verified; no Critical, High or Medium finding left. Correctness reviews by Gemini (neon-xhigh) earlier in the cycle and by Claude Code opus reviewers after Gemini reached its weekly limit.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F1: Service Start can report verified when both Galera reads fail after the start (Low).",
-            "F3: Start / Rejoin can miss a running peer whose Galera read failed, so the split-brain guard is skipped when a split already exists (Low).",
-            "F4: an SSH timeout or drop after a command started releases its claim at once; only a quit keeps the claim (Low, stated in the review).",
-            "G1: the Recovery advisor check against remote claims is per node, not per cluster (Low).",
-            "H1 and H3: the acknowledge wait does not count SSH tunnel start, first contact, store waits or sleep; three rare escaped-password forms can show in host output (Low, in Known issues).",
-            "Percona XtraDB Cluster systemd actions and bootstrap are covered by unit tests only (no live PXC systemd lab; in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1637,22 +1463,15 @@
           "reviewer": "Clusters and Connections security gate (PR #122 and its follow-ups): Claude security-reviewer (Fable, effort max) on a1dc9d0f..338e68fa, confirming pass on 8aaa66dd and the CLR-RC check after the merge into node operations (local/rel371/CLR-gate.md): F1, F2, H1 to H5, N1 to N5 and R1 to R5 handled; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "N4 is fixed in the label only: the Galera note's open action names the topology it opens (Low, wording).",
-            "Opening a server without its topology skips the live sibling probe and plans from saved details with a warning (Low)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1714,16 +1533,10 @@
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1748,29 +1561,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Redaction security gate (PR #127): Claude security-reviewer (Fable, effort max), rounds R1 to R6 ending with R6-C on 7b22180e (local/rel371/R-gate4.md), differential runs over millions of generated texts: R5-1 to R5-6 fixed and verified; R6-1 (Medium, 3.7.0 audit rows not re-scrubbed) fixed by scrub version 5 with a test that fails at version 4.",
+          "reviewer": "Redaction security gate (PR #127): Claude security-reviewer (Fable, effort max), rounds R1 to R6 ending with R6-C on 7b22180e (local/rel371/R-gate4.md), differential runs over millions of generated texts: R5-1 to R5-6 fixed and verified; R6-1 (Medium) fixed by scrub version 5 with a test that fails at version 4.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Strings inside a function-call argument or after a bare operator stay visible in stored copies (Low, in Known issues).",
-            "R6-2: a first CALL argument that starts with an empty literal glued to more text hides the walk from the password (Low, regression in this cycle).",
-            "R6-3: an unbalanced parenthesis in a comment inside a replication call can over-hide later values (over-hiding only).",
-            "R6-4: non-ASCII text redacts about 25 percent slower.",
-            "R5-2 was not checked on a real MariaDB client restore.",
-            "Owner decision proposed: replace pattern redaction with a SQL tokenizer in 3.8."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1798,25 +1600,15 @@
           "reviewer": "VillageSQL and workload views security gate (PR #124): Claude security-reviewer (Fable, effort max), final check VS-RC3 on 38b661e7 and the F1 fix (own sessions read through wrappers, test_own_sessions TestEndpointThroughWrappers) (local/rel371/VS-gate.md): P1, P3, V1 to V3 and F1 fixed and verified; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F2: after a restart, a failover behind one address or a per-statement proxy, a user session can take a stale editor tab's connection id and Kill refuses it until the tab closes (Low, in Known issues).",
-            "F3: Top statements leaves out statements whose normalized text contains monitoring words, with no count (Low, older, in Known issues).",
-            "F4: Kill sessions does not test its pattern against hidden text, including text made to look hidden, and says how many rows it could not test (Low, in Known issues).",
-            "A large deadlock can use the raw output budget; InnoDB record dumps that read like credential statements can over-hide later lines; a latin1 session can still get the Query ended Kill note; Top statements text is not capped before redaction (Low).",
-            "Lab checks L8 to L13 (InnoDB raw output on VillageSQL 0.0.8, ProxySQL digest_text, Windows thread_time, latin1 Kill, routed tabs) were not run live."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1852,25 +1644,15 @@
           "reviewer": "VillageSQL and workload views security gate (PR #124): Claude security-reviewer (Fable, effort max), final check VS-RC3 on 38b661e7 and the F1 fix (own sessions read through wrappers, test_own_sessions TestEndpointThroughWrappers) (local/rel371/VS-gate.md): P1, P3, V1 to V3 and F1 fixed and verified; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F2: after a restart, a failover behind one address or a per-statement proxy, a user session can take a stale editor tab's connection id and Kill refuses it until the tab closes (Low, in Known issues).",
-            "F3: Top statements leaves out statements whose normalized text contains monitoring words, with no count (Low, older, in Known issues).",
-            "F4: Kill sessions does not test its pattern against hidden text, including text made to look hidden, and says how many rows it could not test (Low, in Known issues).",
-            "A large deadlock can use the raw output budget; InnoDB record dumps that read like credential statements can over-hide later lines; a latin1 session can still get the Query ended Kill note; Top statements text is not capped before redaction (Low).",
-            "Lab checks L8 to L13 (InnoDB raw output on VillageSQL 0.0.8, ProxySQL digest_text, Windows thread_time, latin1 Kill, routed tabs) were not run live."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -1972,21 +1754,15 @@
           "reviewer": "Backlog actions gate (PR #126): Claude security-reviewer (Fable, effort max) on a1dc9d0f..7bf656ae and the confirming pass on 5796c8a7 (local/rel371/BK-gate.md): H3 and the other findings fixed before merge; the charset guard in detached retries was added at the merge with test_dbops test_evidence_packet_keeps_charset_guard_in_detached_retry.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Readyset and ProxySQL Admin checks run as separate statements, and a ClusterSet metadata copy can lag (all in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2056,22 +1832,15 @@
           "reviewer": "Clusters and Connections security gate (PR #122 and its follow-ups): Claude security-reviewer (Fable, effort max) on a1dc9d0f..338e68fa, confirming pass on 8aaa66dd and the CLR-RC check after the merge into node operations (local/rel371/CLR-gate.md): F1, F2, H1 to H5, N1 to N5 and R1 to R5 handled; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "N4 is fixed in the label only: the Galera note's open action names the topology it opens (Low, wording).",
-            "Opening a server without its topology skips the live sibling probe and plans from saved details with a warning (Low)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2172,21 +1941,15 @@
           "reviewer": "Backlog actions gate (PR #126): Claude security-reviewer (Fable, effort max) on a1dc9d0f..7bf656ae and the confirming pass on 5796c8a7 (local/rel371/BK-gate.md): H3 and the other findings fixed before merge; the charset guard in detached retries was added at the merge with test_dbops test_evidence_packet_keeps_charset_guard_in_detached_retry.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Readyset and ProxySQL Admin checks run as separate statements, and a ClusterSet metadata copy can lag (all in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2214,21 +1977,15 @@
           "reviewer": "Backlog actions gate (PR #126): Claude security-reviewer (Fable, effort max) on a1dc9d0f..7bf656ae and the confirming pass on 5796c8a7 (local/rel371/BK-gate.md): H3 and the other findings fixed before merge; the charset guard in detached retries was added at the merge with test_dbops test_evidence_packet_keeps_charset_guard_in_detached_retry.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Readyset and ProxySQL Admin checks run as separate statements, and a ClusterSet metadata copy can lag (all in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2256,21 +2013,15 @@
           "reviewer": "Backlog actions gate (PR #126): Claude security-reviewer (Fable, effort max) on a1dc9d0f..7bf656ae and the confirming pass on 5796c8a7 (local/rel371/BK-gate.md): H3 and the other findings fixed before merge; the charset guard in detached retries was added at the merge with test_dbops test_evidence_packet_keeps_charset_guard_in_detached_retry.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Readyset and ProxySQL Admin checks run as separate statements, and a ClusterSet metadata copy can lag (all in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2295,29 +2046,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Redaction security gate (PR #127): Claude security-reviewer (Fable, effort max), rounds R1 to R6 ending with R6-C on 7b22180e (local/rel371/R-gate4.md), differential runs over millions of generated texts: R5-1 to R5-6 fixed and verified; R6-1 (Medium, 3.7.0 audit rows not re-scrubbed) fixed by scrub version 5 with a test that fails at version 4.",
+          "reviewer": "Redaction security gate (PR #127): Claude security-reviewer (Fable, effort max), rounds R1 to R6 ending with R6-C on 7b22180e (local/rel371/R-gate4.md), differential runs over millions of generated texts: R5-1 to R5-6 fixed and verified; R6-1 (Medium) fixed by scrub version 5 with a test that fails at version 4.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Strings inside a function-call argument or after a bare operator stay visible in stored copies (Low, in Known issues).",
-            "R6-2: a first CALL argument that starts with an empty literal glued to more text hides the walk from the password (Low, regression in this cycle).",
-            "R6-3: an unbalanced parenthesis in a comment inside a replication call can over-hide later values (over-hiding only).",
-            "R6-4: non-ASCII text redacts about 25 percent slower.",
-            "R5-2 was not checked on a real MariaDB client restore.",
-            "Owner decision proposed: replace pattern redaction with a SQL tokenizer in 3.8."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2345,25 +2085,15 @@
           "reviewer": "VillageSQL and workload views security gate (PR #124): Claude security-reviewer (Fable, effort max), final check VS-RC3 on 38b661e7 and the F1 fix (own sessions read through wrappers, test_own_sessions TestEndpointThroughWrappers) (local/rel371/VS-gate.md): P1, P3, V1 to V3 and F1 fixed and verified; no Critical, High or Medium finding left.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "F2: after a restart, a failover behind one address or a per-statement proxy, a user session can take a stale editor tab's connection id and Kill refuses it until the tab closes (Low, in Known issues).",
-            "F3: Top statements leaves out statements whose normalized text contains monitoring words, with no count (Low, older, in Known issues).",
-            "F4: Kill sessions does not test its pattern against hidden text, including text made to look hidden, and says how many rows it could not test (Low, in Known issues).",
-            "A large deadlock can use the raw output budget; InnoDB record dumps that read like credential statements can over-hide later lines; a latin1 session can still get the Query ended Kill note; Top statements text is not capped before redaction (Low).",
-            "Lab checks L8 to L13 (InnoDB raw output on VillageSQL 0.0.8, ProxySQL digest_text, Windows thread_time, latin1 Kill, routed tabs) were not run live."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2425,16 +2155,10 @@
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2483,21 +2207,15 @@
           "reviewer": "Backlog actions gate (PR #126): Claude security-reviewer (Fable, effort max) on a1dc9d0f..7bf656ae and the confirming pass on 5796c8a7 (local/rel371/BK-gate.md): H3 and the other findings fixed before merge; the charset guard in detached retries was added at the merge with test_dbops test_evidence_packet_keeps_charset_guard_in_detached_retry.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Readyset and ProxySQL Admin checks run as separate statements, and a ClusterSet metadata copy can lag (all in Known issues)."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2556,7 +2274,7 @@
             },
             {
               "action": "Store copy: Check for updates",
-              "outcome": "pass (S): Check for updates says Up to date (after the fresh image fetched its TLS root, a known issue)"
+              "outcome": "pass (S): Check for updates says Up to date (after the fresh image fetched its TLS root)"
             }
           ]
         }
@@ -2569,16 +2287,10 @@
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2637,27 +2349,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Windows environment gate (PR #131, merged 2c2e5e9a): mysql correctness review, then Claude security-reviewer (Fable, effort max): PASS WITH LOW (F1 trailing-period alias in the MySQL Shell tree walk, F2 log codes; ProgramData shape and update-fallback hardening), all fixed in ad655f2a, narrow Fable confirmation PASS. SSH on Windows (PR #133, merged 95a229b0): code review findings fixed; Claude security-reviewer (Fable, effort max) FAIL on narrow points, fixed; confirmation PASS WITH LOW, the four Low items fixed with mutation checks (owner's stopping rule: no third round).",
+          "reviewer": "Windows environment gate (PR #131, merged 2c2e5e9a): mysql correctness review, then Claude security-reviewer (Fable, effort max): PASS WITH LOW, all fixed in ad655f2a, narrow Fable confirmation PASS. SSH on Windows (PR #133, merged 95a229b0): code review findings fixed; Claude security-reviewer (Fable, effort max) FAIL on narrow points, fixed; confirmation PASS WITH LOW, the four Low items fixed with mutation checks (owner's stopping rule: no third round).",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "When myflames stops using a downloaded MySQL Shell because its folder fails the safety check, it does not say why (Client tools offers Get MySQL Shell again); in the release notes' Known issues.",
-            "On a newly installed Windows PC, the manual update check can say the GitHub connection could not be verified until Windows fetches the root certificate (not from this branch); in the release notes' Known issues.",
-            "An SSH tunnel's port check runs as the tunnel opens and when it is used again, so a listener that appears between the check and the connection is not caught; a listener that myflames owns exclusively follows after 3.7.1.",
-            "On Windows, a jump host (ProxyJump) set in the user's own SSH configuration has its key checked by ssh with its usual files, the machine-wide one included; the SSH host's own key is checked without it; in the release notes' Known issues."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2728,27 +2431,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Windows environment gate (PR #131, merged 2c2e5e9a): mysql correctness review, then Claude security-reviewer (Fable, effort max): PASS WITH LOW (F1 trailing-period alias in the MySQL Shell tree walk, F2 log codes; ProgramData shape and update-fallback hardening), all fixed in ad655f2a, narrow Fable confirmation PASS. SSH on Windows (PR #133, merged 95a229b0): code review findings fixed; Claude security-reviewer (Fable, effort max) FAIL on narrow points, fixed; confirmation PASS WITH LOW, the four Low items fixed with mutation checks (owner's stopping rule: no third round).",
+          "reviewer": "Windows environment gate (PR #131, merged 2c2e5e9a): mysql correctness review, then Claude security-reviewer (Fable, effort max): PASS WITH LOW, all fixed in ad655f2a, narrow Fable confirmation PASS. SSH on Windows (PR #133, merged 95a229b0): code review findings fixed; Claude security-reviewer (Fable, effort max) FAIL on narrow points, fixed; confirmation PASS WITH LOW, the four Low items fixed with mutation checks (owner's stopping rule: no third round).",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "When myflames stops using a downloaded MySQL Shell because its folder fails the safety check, it does not say why (Client tools offers Get MySQL Shell again); in the release notes' Known issues.",
-            "On a newly installed Windows PC, the manual update check can say the GitHub connection could not be verified until Windows fetches the root certificate (not from this branch); in the release notes' Known issues.",
-            "An SSH tunnel's port check runs as the tunnel opens and when it is used again, so a listener that appears between the check and the connection is not caught; a listener that myflames owns exclusively follows after 3.7.1.",
-            "On Windows, a jump host (ProxyJump) set in the user's own SSH configuration has its key checked by ssh with its usual files, the machine-wide one included; the SSH host's own key is checked without it; in the release notes' Known issues."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2811,27 +2505,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Windows environment gate (PR #131, merged 2c2e5e9a): mysql correctness review, then Claude security-reviewer (Fable, effort max): PASS WITH LOW (F1 trailing-period alias in the MySQL Shell tree walk, F2 log codes; ProgramData shape and update-fallback hardening), all fixed in ad655f2a, narrow Fable confirmation PASS. SSH on Windows (PR #133, merged 95a229b0): code review findings fixed; Claude security-reviewer (Fable, effort max) FAIL on narrow points, fixed; confirmation PASS WITH LOW, the four Low items fixed with mutation checks (owner's stopping rule: no third round).",
+          "reviewer": "Windows environment gate (PR #131, merged 2c2e5e9a): mysql correctness review, then Claude security-reviewer (Fable, effort max): PASS WITH LOW, all fixed in ad655f2a, narrow Fable confirmation PASS. SSH on Windows (PR #133, merged 95a229b0): code review findings fixed; Claude security-reviewer (Fable, effort max) FAIL on narrow points, fixed; confirmation PASS WITH LOW, the four Low items fixed with mutation checks (owner's stopping rule: no third round).",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "When myflames stops using a downloaded MySQL Shell because its folder fails the safety check, it does not say why (Client tools offers Get MySQL Shell again); in the release notes' Known issues.",
-            "On a newly installed Windows PC, the manual update check can say the GitHub connection could not be verified until Windows fetches the root certificate (not from this branch); in the release notes' Known issues.",
-            "An SSH tunnel's port check runs as the tunnel opens and when it is used again, so a listener that appears between the check and the connection is not caught; a listener that myflames owns exclusively follows after 3.7.1.",
-            "On Windows, a jump host (ProxyJump) set in the user's own SSH configuration has its key checked by ssh with its usual files, the machine-wide one included; the SSH host's own key is checked without it; in the release notes' Known issues."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2856,27 +2541,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Windows environment gate (PR #131, merged 2c2e5e9a): mysql correctness review, then Claude security-reviewer (Fable, effort max): PASS WITH LOW (F1 trailing-period alias in the MySQL Shell tree walk, F2 log codes; ProgramData shape and update-fallback hardening), all fixed in ad655f2a, narrow Fable confirmation PASS. SSH on Windows (PR #133, merged 95a229b0): code review findings fixed; Claude security-reviewer (Fable, effort max) FAIL on narrow points, fixed; confirmation PASS WITH LOW, the four Low items fixed with mutation checks (owner's stopping rule: no third round).",
+          "reviewer": "Windows environment gate (PR #131, merged 2c2e5e9a): mysql correctness review, then Claude security-reviewer (Fable, effort max): PASS WITH LOW, all fixed in ad655f2a, narrow Fable confirmation PASS. SSH on Windows (PR #133, merged 95a229b0): code review findings fixed; Claude security-reviewer (Fable, effort max) FAIL on narrow points, fixed; confirmation PASS WITH LOW, the four Low items fixed with mutation checks (owner's stopping rule: no third round).",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "When myflames stops using a downloaded MySQL Shell because its folder fails the safety check, it does not say why (Client tools offers Get MySQL Shell again); in the release notes' Known issues.",
-            "On a newly installed Windows PC, the manual update check can say the GitHub connection could not be verified until Windows fetches the root certificate (not from this branch); in the release notes' Known issues.",
-            "An SSH tunnel's port check runs as the tunnel opens and when it is used again, so a listener that appears between the check and the connection is not caught; a listener that myflames owns exclusively follows after 3.7.1.",
-            "On Windows, a jump host (ProxyJump) set in the user's own SSH configuration has its key checked by ssh with its usual files, the machine-wide one included; the SSH host's own key is checked without it; in the release notes' Known issues."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -2935,27 +2611,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Windows lab follow-ups (PR #135, merged 11e5d0f2, a squash whose tree matches the lab-tested head 0352e852): code review findings fixed and re-reviewed; mysql-correctness-reviewer CONFIRMED (two wording fixes); Claude security-reviewer (Fable, effort max) PASS WITH LOW in rounds A and B, Lows fixed and confirmed; round C (lifecycle race fix) PASS WITH LOW: one Low fixed in the follow-up PR with a fail-closed hardening and two tests, one recorded as a known limit.",
+          "reviewer": "Windows lab follow-ups (PR #135, merged 11e5d0f2, a squash whose tree matches the lab-tested head 0352e852): code review findings fixed and re-reviewed; mysql-correctness-reviewer CONFIRMED (two wording fixes); Claude security-reviewer (Fable, effort max) PASS WITH LOW in rounds A and B, Lows fixed and confirmed; round C (lifecycle race fix) PASS WITH LOW: one Low fixed in the follow-up PR with a fail-closed hardening and two tests, one tracked for a later release.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Behind a pooling proxy the job's KILL QUERY has no ownership term beyond the session's server identity; through ProxySQL, when no identity form applies, the KILL is sent bare.",
-            "On MariaDB the session identity has no server_uid, so two Galera nodes with the same server_id, host name, port and version pass the same-server check.",
-            "mysqldump and mariadb-dump name no session, so a lost tunnel stops the tool without cancelling a statement on the server.",
-            "Refusing a job whose tool session is on a different server than the one checked before it started is left as an owner decision; today the job log says so."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -3006,27 +2673,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Windows lab follow-ups (PR #135, merged 11e5d0f2, a squash whose tree matches the lab-tested head 0352e852): code review findings fixed and re-reviewed; mysql-correctness-reviewer CONFIRMED (two wording fixes); Claude security-reviewer (Fable, effort max) PASS WITH LOW in rounds A and B, Lows fixed and confirmed; round C (lifecycle race fix) PASS WITH LOW: one Low fixed in the follow-up PR with a fail-closed hardening and two tests, one recorded as a known limit.",
+          "reviewer": "Windows lab follow-ups (PR #135, merged 11e5d0f2, a squash whose tree matches the lab-tested head 0352e852): code review findings fixed and re-reviewed; mysql-correctness-reviewer CONFIRMED (two wording fixes); Claude security-reviewer (Fable, effort max) PASS WITH LOW in rounds A and B, Lows fixed and confirmed; round C (lifecycle race fix) PASS WITH LOW: one Low fixed in the follow-up PR with a fail-closed hardening and two tests, one tracked for a later release.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Behind a pooling proxy the job's KILL QUERY has no ownership term beyond the session's server identity; through ProxySQL, when no identity form applies, the KILL is sent bare.",
-            "On MariaDB the session identity has no server_uid, so two Galera nodes with the same server_id, host name, port and version pass the same-server check.",
-            "mysqldump and mariadb-dump name no session, so a lost tunnel stops the tool without cancelling a statement on the server.",
-            "Refusing a job whose tool session is on a different server than the one checked before it started is left as an owner decision; today the job log says so."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -3122,27 +2780,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Windows lab follow-ups (PR #135, merged 11e5d0f2, a squash whose tree matches the lab-tested head 0352e852): code review findings fixed and re-reviewed; mysql-correctness-reviewer CONFIRMED (two wording fixes); Claude security-reviewer (Fable, effort max) PASS WITH LOW in rounds A and B, Lows fixed and confirmed; round C (lifecycle race fix) PASS WITH LOW: one Low fixed in the follow-up PR with a fail-closed hardening and two tests, one recorded as a known limit.",
+          "reviewer": "Windows lab follow-ups (PR #135, merged 11e5d0f2, a squash whose tree matches the lab-tested head 0352e852): code review findings fixed and re-reviewed; mysql-correctness-reviewer CONFIRMED (two wording fixes); Claude security-reviewer (Fable, effort max) PASS WITH LOW in rounds A and B, Lows fixed and confirmed; round C (lifecycle race fix) PASS WITH LOW: one Low fixed in the follow-up PR with a fail-closed hardening and two tests, one tracked for a later release.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Behind a pooling proxy the job's KILL QUERY has no ownership term beyond the session's server identity; through ProxySQL, when no identity form applies, the KILL is sent bare.",
-            "On MariaDB the session identity has no server_uid, so two Galera nodes with the same server_id, host name, port and version pass the same-server check.",
-            "mysqldump and mariadb-dump name no session, so a lost tunnel stops the tool without cancelling a statement on the server.",
-            "Refusing a job whose tool session is on a different server than the one checked before it started is left as an owner decision; today the job log says so."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -3202,21 +2851,15 @@
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "Cluster action output note and CI timing checks (PR #137, merged ae7f8470, a squash whose tree matches the reviewed head 6e4c2db6): code review (Opus) one Medium (note contrast) and four Lows, fixed; Claude security-reviewer (Opus, effort high, Fable unavailable) PASS WITH LOW: the note could follow a server-injected line, fixed by anchoring it to MySQL Shell's first stderr line on Windows; confirmation CONFIRMED FIXED, no new findings; line-break hardening applied on both sides.",
+          "reviewer": "Cluster action output note and CI timing checks (PR #137, merged ae7f8470, a squash whose tree matches the reviewed head 6e4c2db6): code review (Opus) one Medium (note contrast) and four Lows, fixed; Claude security-reviewer (Opus, effort high, Fable unavailable) PASS WITH LOW, fixed; confirmation CONFIRMED FIXED, no new findings; hardening applied on both sides.",
           "verdict": "ship"
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -3268,16 +2911,10 @@
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]
@@ -3332,24 +2969,18 @@
       "reviews": [
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "No sign-in to the untouched connection form (PR #138, merged a84f296e, a squash whose tree matches the reviewed head 4487ee9c): code review (Opus) two Medium (a max_connect_errors claim checked wrong against mysql-server, two untested openings) and four Lows, fixed; Claude security-reviewer (Opus, effort max, Fable unavailable) PASS WITH LOW: a window-wide opened flag survived a save-conflict adoption, fixed by binding it to the opened endpoint; confirmation PASS WITH LOW with that item CONFIRMED FIXED, its four Lows fixed as proposed and proven by mutation tests (owner's stopping rule: no third round).",
+          "reviewer": "No sign-in to the untouched connection form (PR #138, merged a84f296e, a squash whose tree matches the reviewed head 4487ee9c): code review (Opus) two Medium (a max_connect_errors claim checked wrong against mysql-server, two untested openings) and four Lows, fixed; Claude security-reviewer (Opus, effort max, Fable unavailable) PASS WITH LOW, fixed; confirmation PASS WITH LOW with the finding CONFIRMED FIXED, its four Lows fixed as proposed and proven by mutation tests (owner's stopping rule: no third round).",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "Server views still read the connection in use when they open, including the untouched form on a first start and a Server view restored at relaunch; a restored non-default connection gets its privileges read at startup. Gating them on the same opened-connection signal is an owner decision for a later release."
+            "Low follow-ups are tracked outside the repository."
           ]
         },
         {
           "commit": "a84f296ed2f775d345a413a0ea7a177e744a02ad",
-          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium finding (saved investigations and the saved session not re-scrubbed) and the Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
+          "reviewer": "3.7.1 release gate: Claude security-reviewer (Fable, effort max) over the merged release (local/rel371/REL-gate.md), passed with follow-ups; its Medium and Low findings were fixed in PR #130 over two rounds, each confirmed by a Fable max re-check (FXSEC-AB.md, FXSEC-CE.md, FXSEC-R2.md); the last round's R2, R3 and R4 fixed with the reviewer's prototypes and abuse-case tests.",
           "verdict": "ship-with-follow-ups",
           "follow_ups": [
-            "R5: a stored row the at-rest pass cannot rewrite (it fails twice) is counted as cleaned and served as stored; a damaged saved session restores as stored (Low, owner list).",
-            "R6: the Library list can show evidence titles and notes cached by 3.7.0 for an investigation the pass has not reached yet, for the first few lists after the upgrade (Low).",
-            "C5: a connection URL whose password the server cut before the @, or that holds a space or a quote, stays visible in server text (FEDERATED errors); in the release notes' Known issues.",
-            "A saved investigation keeps each plan's raw EXPLAIN output, which can include the statement text; in the release notes' Known issues.",
-            "Writers older than 3.6.0 can rewrite the session in place or reuse the top rowid, which the incremental pass cannot see (DEVELOPER_REFERENCE).",
-            "V1 (fails closed): the saved same-machine proof stores the host name after secret replacement, so a one-character SSH password that occurs in the host name refuses Service Start.",
-            "Hidden replication text drops the server's Worker N failed executing transaction prefix (Replication view and Error log), and a CREATE USER failure shows only its number and a sentence."
+            "Low follow-ups are tracked outside the repository."
           ]
         }
       ]

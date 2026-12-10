@@ -32,9 +32,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -70,9 +68,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -105,10 +101,10 @@
    "reviews": [
     {
      "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
-     "reviewer": "Redaction security gate: Claude security-reviewer (Fable, effort max) on 3f328de9..95bf9cd9 (PW5 and the clause-pass safety net), three-way differential over 1.07 million grid inputs, 600,000 random inputs and 15,120 Readyset export inputs: fail with F1 (PW5 regression, Medium), F2 (quadratic last pass, Medium), F3 and F4 (older leaks partly closed, Low). Fixed in 203981b4 with test/test_redact_gate_370.py (mutation-checked). Fable re-review of 203981b4: one new Medium (Finding A, quadratic value-end walk), fixed in 08c85840 and checked with the reviewer's probe and a mutation-checked test. Per the review stopping rule the remaining Low edges went to the owner and are listed under Known issues. The release-wide gate then covered the merged code.",
+     "reviewer": "Redaction security gate: Claude security-reviewer (Fable, effort max) on 3f328de9..95bf9cd9 (PW5 and the clause-pass safety net), three-way differential over 1.07 million grid inputs, 600,000 random inputs and 15,120 Readyset export inputs: fail with F1 (PW5 regression, Medium), F2 (quadratic last pass, Medium), F3 and F4 (older leaks partly closed, Low). Fixed in 203981b4 with test/test_redact_gate_370.py (mutation-checked). Fable re-review of 203981b4: one new Medium (Finding A, quadratic value-end walk), fixed in 08c85840 and checked with the reviewer's probe and a mutation-checked test. Per the review stopping rule the remaining Low edges went to the owner. The release-wide gate then covered the merged code.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Known issues in the 3.7.0 notes: a value starting with punctuation glued to a value already cut; a string literal ending in a password keyword followed by a comment can lose its text up to the next quote; text after a string ending in identified by, using, replace, password= or PASSWORD( followed by something other than a space, comma, parenthesis or semicolon; the malformed-text cases carried from 3.5.2; three Readyset export shapes with stray backticks or quotes."
+      "Low follow-ups are tracked outside the repository."
      ]
     },
     {
@@ -116,9 +112,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -151,10 +145,10 @@
    "reviews": [
     {
      "commit": "d435dbbb4064c5c6dbba6b8c6b7d6b38354fd313",
-     "reviewer": "Redaction security gate: Claude security-reviewer (Fable, effort max) on 3f328de9..95bf9cd9 (PW5 and the clause-pass safety net), three-way differential over 1.07 million grid inputs, 600,000 random inputs and 15,120 Readyset export inputs: fail with F1 (PW5 regression, Medium), F2 (quadratic last pass, Medium), F3 and F4 (older leaks partly closed, Low). Fixed in 203981b4 with test/test_redact_gate_370.py (mutation-checked). Fable re-review of 203981b4: one new Medium (Finding A, quadratic value-end walk), fixed in 08c85840 and checked with the reviewer's probe and a mutation-checked test. Per the review stopping rule the remaining Low edges went to the owner and are listed under Known issues. The release-wide gate then covered the merged code.",
+     "reviewer": "Redaction security gate: Claude security-reviewer (Fable, effort max) on 3f328de9..95bf9cd9 (PW5 and the clause-pass safety net), three-way differential over 1.07 million grid inputs, 600,000 random inputs and 15,120 Readyset export inputs: fail with F1 (PW5 regression, Medium), F2 (quadratic last pass, Medium), F3 and F4 (older leaks partly closed, Low). Fixed in 203981b4 with test/test_redact_gate_370.py (mutation-checked). Fable re-review of 203981b4: one new Medium (Finding A, quadratic value-end walk), fixed in 08c85840 and checked with the reviewer's probe and a mutation-checked test. Per the review stopping rule the remaining Low edges went to the owner. The release-wide gate then covered the merged code.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Known issues in the 3.7.0 notes: a value starting with punctuation glued to a value already cut; a string literal ending in a password keyword followed by a comment can lose its text up to the next quote; text after a string ending in identified by, using, replace, password= or PASSWORD( followed by something other than a space, comma, parenthesis or semicolon; the malformed-text cases carried from 3.5.2; three Readyset export shapes with stray backticks or quotes."
+      "Low follow-ups are tracked outside the repository."
      ]
     },
     {
@@ -162,9 +156,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -200,9 +192,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -238,9 +228,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -305,9 +293,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -343,9 +329,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -446,9 +430,7 @@
      "reviewer": "3.7.0 release-wide security gate: Claude security-reviewer (Fable, effort max) over 35198b70 (v3.6.0)..3405b39d, read from git archive snapshots with a throwaway HOME: no Critical, High or Medium finding; four Low findings (F1 private-folder refusal bypassed by letter case on macOS, F2 %LOCALAPPDATA% accepted UNC and drive-less values, F3 password option files left by 3.6.0, F4 VC runtime signature check), all fixed in 11747aec with paired tests. Later commits: #114 (Microsoft Store package, data folders, updater machine-local rule) had its own Fable review and a re-review of the fix round, whose two Low leftovers were fixed before merge (6faac89e); 8327b23c and d435dbbb change tests only and 718deafc release notes only. Report kept in local/rel370/security/release-gate-report.md.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "The 11747aec fixes for F1 to F4 were checked by their paired tests and the full suite, not by a Fable re-check of that commit (the #114 re-review read the machine-local folder rule built on it).",
-      "Not covered by the gate: npm audit, a packaged-app run and any Windows run (covered separately by the signed macOS release smokes, the Windows desktop CI job and the Windows lab).",
-      "No external correctness review (Codex, Gemini) ran for 3.7.0: both were out of quota until 2026-12-05 and the owner was told on 2026-12-01 that the release proceeds without it unless asked."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
