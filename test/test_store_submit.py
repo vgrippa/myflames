@@ -3217,10 +3217,16 @@ class ListingOnlySubmissionTest(StoreSubmitTestBase):
         self.assertEqual(put["notesForCertification"], "Previous notes")
 
     def test_release_notes_version_must_be_a_version_and_its_page_must_exist(self):
-        code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir, "--release-notes-version", "3.7"],
-                                               env={}, gh=FakeGitHub(), transport=FakeStoreTransport())
-        self.assertEqual(code, 2)
-        self.assertIn("--release-notes-version must match X.Y.Z", stderr)
+        for bad in ("3.7", "../../x", "3.7.1/../../a", "3.7.1\n", "3.7.1?ref=x"):
+            with self.subTest(version=bad):
+                gh = FakeGitHub()
+                store = FakeStoreTransport()
+                code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir, "--release-notes-version", bad],
+                                                       env={}, gh=gh, transport=store)
+                self.assertEqual(code, 2)
+                self.assertIn("--release-notes-version must match X.Y.Z", stderr)
+                self.assertEqual(gh.calls, [])
+                self.assertEqual(store.requests, [])
         gh = FakeGitHub(release_notes_md=None)
         store = FakeStoreTransport()
         code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir, "--release-notes-version", VERSION],
