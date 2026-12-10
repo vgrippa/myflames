@@ -11,7 +11,8 @@ only the Python standard library.
         --out <new folder> [--publish-mode manual|immediate] \\
         [--replace-pending] [--dry-run] [--listing <listing.json>]
     python3 scripts/store_submit.py listing --commit <40 hex on master> --out <new folder> \\
-        [--publish-mode manual|immediate] [--dry-run] [--listing <listing.json>]
+        [--publish-mode manual|immediate] [--release-notes-version X.Y.Z] [--dry-run] \\
+        [--listing <listing.json>]
     python3 scripts/store_submit.py status --out <new folder>
 
 The Store listing text and images come from apps/desktop/store/listing.json
@@ -1634,12 +1635,14 @@ def _copied_en_us_base_listing(submission):
     return edited, base_listing
 
 
-def edit_listing_submission(submission, listing, publish_mode):
-    """Listing-only edit: the listing text and images change; applicationPackages, releaseNotes,
-    notesForCertification and every other field stay as copied; targetPublishMode changes only
-    when publish_mode is given."""
+def edit_listing_submission(submission, listing, publish_mode, release_notes=None):
+    """Listing-only edit: the listing text and images change, and releaseNotes when release_notes
+    is given; applicationPackages, notesForCertification and every other field stay as copied;
+    targetPublishMode changes only when publish_mode is given."""
     edited, base_listing = _copied_en_us_base_listing(submission)
     apply_listing(base_listing, listing)
+    if release_notes is not None:
+        base_listing["releaseNotes"] = release_notes
     if publish_mode is not None:
         edited["targetPublishMode"] = PUBLISH_MODES[publish_mode]
     return edited
@@ -2285,6 +2288,14 @@ def run_listing(
     # The listing read from this checkout must be the one committed at <commit>.
     verify_listing_at_commit(gh_runner, listing, args.commit)
     listing_plan["verified_at_commit"] = args.commit
+    release_notes = None
+    if args.release_notes_version is not None:
+        # "What's new" from the release notes page of that version, as committed at <commit>.
+        notes_md = _gh_file_text(gh_runner, "docs/release-notes/%s.md" % args.release_notes_version, args.commit)
+        if len(notes_md) > MAX_RELEASE_NOTES_SOURCE_CHARS:
+            raise Refused("docs/release-notes/%s.md is longer than %d characters"
+                          % (args.release_notes_version, MAX_RELEASE_NOTES_SOURCE_CHARS))
+        release_notes = format_release_notes(notes_md, args.release_notes_version)
     publish_mode = PUBLISH_MODES[args.publish_mode] if args.publish_mode is not None else None
     os.makedirs(args.out, exist_ok=False)
 
@@ -2301,11 +2312,14 @@ def run_listing(
                 targetPublishMode=publish_mode or PUBLISH_MODE_AS_COPIED,
                 applicationPackages="unchanged",
                 **{
-                    "listings.en-us.baseListing.releaseNotes": "unchanged",
+                    "listings.en-us.baseListing.releaseNotes": release_notes if release_notes is not None else "unchanged",
                     CERTIFICATION_NOTES_FIELD: "unchanged",
                 }
             ),
         }
+        if release_notes is not None:
+            plan["release_notes"] = release_notes
+            plan["release_notes_chars"] = len(release_notes)
         plan_path = os.path.join(args.out, "plan.json")
         _write_json(plan_path, plan, redactor)
         print("dry run: wrote %s (listing-only, %d images)" % (plan_path, len(listing.images)))
@@ -2336,7 +2350,7 @@ def run_listing(
     record_path = os.path.join(args.out, "store-listing-%s.json" % args.commit[:12])
 
     def edit(submission):
-        edited = edit_listing_submission(submission, listing, args.publish_mode)
+        edited = edit_listing_submission(submission, listing, args.publish_mode, release_notes)
         mode = edited.get("targetPublishMode")
         record_base["publish_mode"] = sanitize_line(redactor.scrub(mode))[:40] if isinstance(mode, str) else "unknown"
         return edited
@@ -2458,6 +2472,12 @@ def _build_parser():
         help="Store targetPublishMode (default: as in the last published submission).",
     )
     listing_p.add_argument(
+        "--release-notes-version",
+        default=None,
+        metavar="X.Y.Z",
+        help="Also set What's new from docs/release-notes/X.Y.Z.md at --commit (default: as published).",
+    )
+    listing_p.add_argument(
         "--dry-run",
         action="store_true",
         help="Verify the listing against the commit, write plan.json, and make no Store requests.",
@@ -2501,6 +2521,10 @@ def main(
     if args.command == "submit":
         if not _VERSION_RE.fullmatch(args.version):
             print("usage error: --version must match X.Y.Z", file=sys.stderr)
+            return 2
+    if args.command == "listing" and args.release_notes_version is not None:
+        if not _VERSION_RE.fullmatch(args.release_notes_version):
+            print("usage error: --release-notes-version must match X.Y.Z", file=sys.stderr)
             return 2
     if not args.out or not args.out.strip():
         print("usage error: --out must be a non-empty folder path", file=sys.stderr)

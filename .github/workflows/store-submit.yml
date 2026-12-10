@@ -23,7 +23,7 @@ on:
         default: submit
         required: true
       version:
-        description: "Release version (X.Y.Z, for example 3.7.1; for listing, the label of the run and its artifacts)"
+        description: "Release version (X.Y.Z, for example 3.7.1; for listing, the version whose release notes page becomes What's new)"
         type: string
         required: true
       commit:
@@ -101,7 +101,7 @@ jobs:
                 exit 2
               fi
               python3 -I scripts/store_submit.py listing --commit "$STORE_COMMIT" --out "$out_dir" \
-                --publish-mode "$STORE_PUBLISH_MODE" --dry-run
+                --publish-mode "$STORE_PUBLISH_MODE" --release-notes-version "$STORE_VERSION" --dry-run
               ;;
             *)
               echo "::error::dry_run applies only to action=submit or action=listing."
@@ -160,7 +160,7 @@ jobs:
                 exit 2
               fi
               python3 -I scripts/store_submit.py listing --commit "$STORE_COMMIT" --out "$out_dir" \
-                --publish-mode "$STORE_PUBLISH_MODE"
+                --publish-mode "$STORE_PUBLISH_MODE" --release-notes-version "$STORE_VERSION"
               ;;
             status)
               python3 -I scripts/store_submit.py status --out "$out_dir"
