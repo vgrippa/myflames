@@ -1491,6 +1491,14 @@ class LifecycleJob(object):
         #: marker handler starts it when the marker line comes later.
         self._run_tunnel_lost = False
         self._run_kill = None
+        #: KILL QUERY calls still running (_kill_query), and the condition a
+        #: cancelled job waits on before it builds its result, so a cancel's
+        #: failure is in cancel_error when the job ends (_wait_for_kills).
+        self._kills_running = 0
+        self._kills_idle = threading.Condition(self.lock)
+        #: Set by LifecycleJobs.shutdown: the workspace is closing, so the
+        #: job does not wait for KILL QUERY answers (shutdown is bounded).
+        self._shutting_down = False
         self._started = False
         self.cancel_error = ''
         #: What a failure or cancel may leave behind; the operation sets it.
@@ -1568,8 +1576,8 @@ class LifecycleJob(object):
                 # watch's own terms (process_tool waits for this KILL QUERY
                 # and words its failure by its outcome). After a Cancel the
                 # job reports "Cancelled" without that wait, so the KILL
-                # QUERY runs below as for any Cancel: its failure is then in
-                # cancel_error when the job ends.
+                # QUERY runs below as for any Cancel, and the cancelled job
+                # waits for it (_wait_for_kills) before it builds its result.
                 tunnel_kill = (self._run_tunnel_lost and self._run_kill is None
                                and not self.cancelled.is_set())
                 if tunnel_kill:
@@ -1684,6 +1692,8 @@ class LifecycleJob(object):
             self.result = _report_safe(self.work(self), self.passwords)
             self.state = 'cancelled' if self.cancelled.is_set() else 'done'
         except (Exception, KeyboardInterrupt) as exc:
+            if self.cancelled.is_set():
+                self._wait_for_kills()
             code = exc.server_error_code if hasattr(exc, 'server_error_code') else dbops.error_code(str(exc))
             self.error = _safe(self._failure_message(exc), self.passwords)
             from .connection_groups import ProfileReadError
@@ -1777,6 +1787,33 @@ class LifecycleJob(object):
         return statement, None, False
 
     def _kill_query(self, connection_id=None, session=None):
+        with self.lock:
+            self._kills_running += 1
+        try:
+            return self._kill_query_now(connection_id, session)
+        finally:
+            self._kill_done()
+
+    def _kill_done(self):
+        with self.lock:
+            self._kills_running -= 1
+            if not self._kills_running:
+                self._kills_idle.notify_all()
+
+    def _wait_for_kills(self):
+        """Wait, at most TUNNEL_KILL_WAIT_SECONDS, for KILL QUERY calls still
+        running (a Cancel's, or the one the marker handler sends after a
+        Cancel), so their failure is in cancel_error when the job ends. Not
+        while the workspace closes: shutdown is bounded."""
+        deadline = time.monotonic() + TUNNEL_KILL_WAIT_SECONDS
+        with self.lock:
+            while self._kills_running and not self._shutting_down:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._kills_idle.wait(left)
+
+    def _kill_query_now(self, connection_id=None, session=None):
         # Only the job-owned session identified on its own stdout. Never use
         # a saved processlist id supplied by a caller. This is cancellation of
         # an already authorized operation, not an arbitrary kill endpoint.
@@ -1879,8 +1916,20 @@ class LifecycleJob(object):
                 process.kill() if force else process.terminate()
 
     def cancel(self):
-        self.cancelled.set()
-        self._kill_query()
+        # One hold of the lock for three things: this KILL QUERY is counted, so
+        # a job that sees the flag also waits for its answer (_wait_for_kills);
+        # the flag is set, so a marker read later is cancelled by its handler;
+        # and the session the tool already named is read before process_tool,
+        # seeing the flag, can stop the tool and clear it.
+        with self.lock:
+            self._kills_running += 1
+            self.cancelled.set()
+            connection_id, session = self._session()
+        try:
+            if connection_id:
+                self._kill_query(connection_id, session)
+        finally:
+            self._kill_done()
         self._signal(signal.SIGTERM)
 
     def _measure(self, handle):
@@ -4637,8 +4686,14 @@ class LifecycleJobs(object):
             jobs.extend(self.runners)
         sessions = []
         for job in jobs:
-            sessions.append((job,) + job._session())
-            job.cancelled.set()
+            # The flag and the session in one hold of the job's lock, as
+            # cancel() does: a marker read after it gets its KILL QUERY from
+            # the marker handler, one read before it is in the session here.
+            with job.lock:
+                job._shutting_down = True
+                job.cancelled.set()
+                job._kills_idle.notify_all()
+                sessions.append((job,) + job._session())
         # No tool starts from here on; one being started is listed first.
         self.groups.close_spawning()
         for job, connection_id, session in sessions:
