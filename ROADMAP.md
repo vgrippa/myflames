@@ -17,10 +17,10 @@ The shell remembers theme, sidebar width, Server navigation and Health auto-refr
 The workspace ships as the macOS desktop app: an Apple Silicon
 `.app` that bundles Python and opens directly from Finder, signed with a
 Developer ID, notarized by Apple and attached to the GitHub release as
-`myflames-3.7.0-macos-arm64.dmg`. A Windows x64 preview ships in the
+`myflames-3.7.1-macos-arm64.dmg`. A Windows x64 preview ships in the
 [Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID
 `9NS0NZGL63LF`, signed by Microsoft and updated by the Store), and an unsigned
-Windows x64 installer (`myflames-3.7.0-windows-x64-setup.exe`) ships beside
+Windows x64 installer (`myflames-3.7.1-windows-x64-setup.exe`) ships beside
 it on GitHub for PCs without the Store.
 Both platforms bundle the official MySQL 8.4 LTS client (`mysql`, `mysqldump`) as the
 last place the app looks for one, so a computer with no client installed can
