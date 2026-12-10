@@ -102,11 +102,11 @@ SHELL_SESSION_ALREADY_ENDED = ("MySQL Shell's main session on the server had alr
 KILL_OTHER_SERVER = "The new connection reached a different server than the job's, so no KILL QUERY was sent."
 #: The event line when the identity the tool's own session printed with its
 #: session marker is not the one the job checked before it started
-#: (LifecycleJob._note_session_server). The job goes on; a cancel goes to the
-#: tool session's server.
+#: (LifecycleJob._note_session_server). The job goes on; a cancel is sent
+#: only to the tool session's server (the guard sends nothing elsewhere).
 SESSION_OTHER_SERVER = ("The tool's own session is on a different server than the one myflames checked before the "
                         'job started (a router or load balancer can send each login to another server). A cancel '
-                        "goes to the tool session's server.")
+                        "is sent only to the tool session's server.")
 #: Longest identity text accepted after a session marker's id: a MariaDB
 #: identity is at most 3 + 10 + 1 + 510 + 1 + 5 + 1 + 128 characters
 #: (_parse_session_identity); anything longer is not read.
@@ -1283,11 +1283,17 @@ def _session_marker_statement(job):
 
 
 def _session_marker_query(job):
-    """The query MySQL Shell's script runs for the same line (_shell_script):
-    always one CONCAT, never the exact text ``SELECT CONNECTION_ID()``, which
-    ProxySQL answers itself with its own frontend session id
-    (lib/MySQL_Session.cpp, SELECT_CONNECTION_ID); the CONCAT goes to the
-    server, so the id and the identity come from the same server session."""
+    """The query MySQL Shell's script runs for the same line (_shell_script).
+    With an identity form, one CONCAT, never the exact text
+    ``SELECT CONNECTION_ID()``: ProxySQL answers that text itself with its own
+    frontend session id (lib/MySQL_Session.cpp, SELECT_CONNECTION_ID), while
+    the CONCAT goes to the server, so the id and the identity come from the
+    same server session, as the guarded KILL QUERY packet (forwarded to a
+    server) needs. Without one, exactly ``SELECT CONNECTION_ID()``: the KILL
+    QUERY is then the bare statement, which ProxySQL also handles itself, so
+    both name its own frontend session."""
+    if _session_identity_form(job.target_server) is None:
+        return 'SELECT CONNECTION_ID()'
     return 'SELECT CONCAT(%s)' % _session_marker_select(job.target_server)
 
 
@@ -1441,7 +1447,9 @@ class LifecycleJob(object):
         #: its main session (its worker sessions have their own).
         self.session_shell = False
         self._tool_shell = False
-        self._noted_servers = []
+        #: The last tool session identity SESSION_OTHER_SERVER was said for
+        #: (one value: the same server is not said again run after run).
+        self._noted_server = None
         self.thread = None
         self.marker = 'myflames_job_' + self.id + ':'
         self._guard_marker = None
@@ -1495,23 +1503,29 @@ class LifecycleJob(object):
         # a one-character password may overlap the marker or session number.
         raw = str(text)
         if stream in ('stdout', 'status') and raw.startswith(self.marker):
-            # The job's own marker line (random per job): never logged. Its
-            # identity text comes from the server and is read only in its
-            # exact form (_parse_session_marker).
+            # The job's own marker line (random per job): never logged. Only
+            # the first one of a tool run counts: a later one (a second row,
+            # or text a server split into lines) is consumed and changes
+            # nothing. Its identity text comes from the server and is read
+            # only in the exact form the job asked for (_parse_session_marker).
             with self.lock:
-                bound = self.target_server
-            parsed = _parse_session_marker(raw[len(self.marker):], bound['engine'] if bound else None)
-            if parsed is None:
-                return
-            connection_id, identity = parsed
-            session = {'engine': bound['engine'], 'identity': identity} if identity is not None else None
-            with self.lock:
-                self.connection_id = connection_id
-                self.session_server = session
-                self.session_shell = self._tool_shell
+                if self._run_marker_seen:
+                    return
                 self._run_marker_seen = True
                 if self.restore_started_state is not None:
                     self.partial_state = self.restore_started_state
+                bound = self.target_server
+                # No identity form asked (not bound, no valid UUID): no
+                # identity is read, whatever the line carries.
+                engine = bound['engine'] if _session_identity_form(bound) else None
+                parsed = _parse_session_marker(raw[len(self.marker):], engine)
+                if parsed is None:
+                    return
+                connection_id, identity = parsed
+                session = {'engine': engine, 'identity': identity} if identity is not None else None
+                self.connection_id = connection_id
+                self.session_server = session
+                self.session_shell = self._tool_shell
             if session is not None:
                 self._note_session_server(bound, identity)
             if self.cancelled.is_set():
@@ -1665,16 +1679,17 @@ class LifecycleJob(object):
             pass
 
     def _note_session_server(self, bound, identity):
-        """One event line, once per server, when the tool's own session is on
-        a server other than the one the job checked (bound). The job goes on:
-        whether to refuse it is a separate decision."""
+        """One event line when the tool's own session is on a server other
+        than the one the job checked (bound), at most once per tool run (only
+        a run's first marker line is read) and not again for the same server
+        as the last one said. The job goes on: whether to refuse it is a
+        separate decision."""
         if not _session_server_differs(bound, identity):
             return
-        key = sorted(identity.items())
         with self.lock:
-            if key in self._noted_servers:
+            if self._noted_server == identity:
                 return
-            self._noted_servers.append(key)
+            self._noted_server = dict(identity)
         self.emit(SESSION_OTHER_SERVER)
 
     def _session(self):

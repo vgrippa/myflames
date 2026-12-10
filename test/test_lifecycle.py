@@ -330,7 +330,7 @@ elif name == 'mysqlsh':
             # The session marker query (lifecycle._session_marker_query): a job
             # bound to a MySQL server also reads @@global.server_uuid, answered
             # from session_identity when the test wrote one.
-            assert sql in ('SELECT CONCAT(CONNECTION_ID())',
+            assert sql in ('SELECT CONNECTION_ID()',
                            "SELECT CONCAT(CONNECTION_ID(),':u:',HEX(@@global.server_uuid))"), sql
             identity = root/'session_identity'
             if 'server_uuid' in sql and identity.exists():
@@ -619,7 +619,7 @@ class ShellPythonScriptTests(unittest.TestCase):
         util = types.SimpleNamespace(**{method: capture})
         with mock.patch('sys.stdout', output), mock.patch.object(output, 'flush', side_effect=flush):
             exec(compiled, {'session': session, 'util': util})
-        self.assertEqual(seen_sql, ['SELECT CONCAT(CONNECTION_ID())'])
+        self.assertEqual(seen_sql, ['SELECT CONNECTION_ID()'])
         self.assertEqual(len(observed), 1)
         return observed[0]
 
@@ -1241,6 +1241,7 @@ class KillQueryAnswerTests(unittest.TestCase):
                 job.bind_server(bound)
                 for unused in range(3):
                     job.emit(marker_line(job, other), 'stdout')
+                    job._run_marker_seen = False  # Each a new tool run (process_tool resets it).
                 self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
                 self.assertEqual(job.session_server, {'engine': bound['engine'],
                                                       'identity': {k: v for k, v in other['identity'].items()}})
@@ -1342,9 +1343,13 @@ class SessionMarkerTests(unittest.TestCase):
                 job = self.job(server)
                 self.assertEqual(lc._session_marker_statement(job),
                                  lc.TAG + "SELECT CONCAT('%s',CONNECTION_ID());\n" % job.marker)
-                self.assertEqual(lc._session_marker_query(job), 'SELECT CONCAT(CONNECTION_ID())')
-        # Never the exact text ProxySQL answers itself (its own frontend session id).
-        for server in (None, MYSQL_SERVER, MARIADB_SERVER):
+                # Exactly the text ProxySQL answers itself: the KILL QUERY is then the bare
+                # statement, which ProxySQL also handles itself (both name its frontend session).
+                self.assertEqual(lc._session_marker_query(job), 'SELECT CONNECTION_ID()')
+                self.assertIn('session.run_sql("SELECT CONNECTION_ID()")', lc._shell_script(job, 'pass'))
+        # With an identity form, never that text: the id must be the server session's, as the
+        # guarded KILL QUERY packet (forwarded to a server) needs.
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
             self.assertNotEqual(lc._session_marker_query(self.job(server)).upper(), 'SELECT CONNECTION_ID()')
             self.assertNotIn('SELECT CONNECTION_ID()', lc._shell_script(self.job(server), 'pass').upper())
 
@@ -1385,6 +1390,9 @@ class SessionMarkerTests(unittest.TestCase):
             maria.replace(':7:', ':12345678901:'),          # server_id longer than 10 digits
             maria.replace(':3306:', ':123456:'),
             maria.replace(':3306:', ':99999:'),             # a port the guard refuses
+            maria + ':x',                                   # anything after a valid identity
+            maria + ':',
+            ':u:' + uuid_hex,                               # the MySQL form on a MariaDB job
             maria.replace('6D61726961', '6D61722069'),      # host name "mar i1": the guard cannot compare it
             ':m:7:%s:3306' % 'maria1'.encode().hex().upper(),  # version missing
             ':m:7:%s:3306:%s' % ('maria1'.encode().hex().upper(), ('9' * 65).encode().hex().upper()))]
@@ -1394,6 +1402,81 @@ class SessionMarkerTests(unittest.TestCase):
                 job.emit(job.marker + '41' + tail, 'stdout')
                 self.assertEqual((job.connection_id, job.session_server), (41, None))
                 self.assertEqual(list(job.events), [])
+
+    def test_only_the_first_marker_line_of_a_run_counts(self):
+        """A second row of the marker query, or a value a server split into lines, is consumed and
+        changes nothing: not the id, not the identity, no event. A new tool run reads its own."""
+        for second in (lambda job: marker_line(job, OTHER_MYSQL, 99),   # another id and server
+                       lambda job: job.marker + '99',                    # an id without identity
+                       lambda job: marker_line(job, MYSQL_SERVER, 41)):  # the same line again
+            job = self.job()
+            job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+            first = job._session()
+            with self.subTest(second=second(job)):
+                job.emit(second(job), 'stdout')
+                self.assertEqual(job._session(), first)
+                self.assertEqual(first[0], 41)
+                self.assertEqual(first[1][0]['identity']['server_uuid'], MYSQL_SERVER['identity']['server_uuid'])
+                self.assertEqual(list(job.events), [])
+        job._run_marker_seen = False  # As process_tool does when the next tool starts.
+        job.emit(marker_line(job, OTHER_MYSQL, 99), 'stdout')
+        self.assertEqual(job._session()[0], 99)
+        self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+
+    def test_many_marker_lines_stay_fast_and_bounded(self):
+        job = self.job()
+        lines = [marker_line(job, {'engine': 'mysql', 'identity': {'server_uuid': str(uuid.UUID(int=n))}}, n + 1)
+                 for n in range(20000)]
+        started = time.monotonic()
+        for line in lines:
+            job.emit(line, 'stdout')
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(job.connection_id, 1)
+        self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+        self.assertEqual(job._noted_server, {'server_uuid': str(uuid.UUID(int=0))})
+        self.assertFalse(hasattr(job, '_noted_servers'))
+
+    def test_many_marker_lines_from_a_real_tool_run_keep_the_first(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tool = Path(folder, 'many-markers')
+            tool.write_text('#!' + sys.executable + '\n'
+                            'import sys\nmarker, first, other = sys.argv[1:4]\n'
+                            'print(marker + "41" + first)\n'
+                            'for n in range(20000):\n    print(marker + str(n + 100) + other)\n', encoding='utf-8')
+            tool.chmod(0o700)
+            job = self.job()
+            started = time.monotonic()
+            job.process_tool([str(tool), job.marker, identity_tail(MYSQL_SERVER), identity_tail(OTHER_MYSQL)],
+                             dict(os.environ))
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertEqual(list(job.events), [])
+            self.assertTrue(job._run_marker_seen)
+
+    def test_a_marker_line_on_stderr_is_not_the_session_marker(self):
+        job = self.job()
+        job.emit(marker_line(job, MYSQL_SERVER), 'stderr')
+        self.assertEqual(job._session(), (None, (None, False)))
+        self.assertFalse(job._run_marker_seen)
+        # The stdout line that follows is still the run's first marker line.
+        job.emit(marker_line(job, MYSQL_SERVER, 7), 'stdout')
+        self.assertEqual(job._session()[0], 7)
+
+    def test_an_identity_is_read_only_in_the_form_the_job_asked_for(self):
+        """A job whose server reported no valid UUID asks for no identity: a line carrying one
+        is read for its id only, and its KILL QUERY stays bare (a 1094 unconfirmed)."""
+        no_uuid = dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid=''))
+        for server, line in ((no_uuid, lambda job: marker_line(job, MYSQL_SERVER)),
+                             (MARIADB_SERVER, lambda job: marker_line(job, MYSQL_SERVER)),
+                             (MYSQL_SERVER, lambda job: marker_line(job, MARIADB_SERVER))):
+            with self.subTest(server=server['engine'], line=line(self.job(None))[-20:]):
+                factory = _ScriptedKill(ConnectorError('ERROR 1094 (HY000) at line 1: Unknown thread id: 41'))
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+                job.bind_server(server)
+                job.emit(line(job), 'stdout')
+                self.assertEqual(job._session(), (41, (None, False)))
+                self.assertIs(job._kill_query(), False)
+                if server is no_uuid:
+                    self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
 
     def test_an_oversized_identity_is_not_read(self):
         long_host = 'h' * 255
@@ -6363,7 +6446,7 @@ class LifecycleTests(unittest.TestCase):
         with mock.patch('sys.stdout', output):
             exec(compile(lc._shell_script(job, 'print("after marker")'), '<marker>', 'exec'),
                  {'session': types.SimpleNamespace(run_sql=run_sql)})
-        self.assertEqual(seen_sql, ['SELECT CONCAT(CONNECTION_ID())'])
+        self.assertEqual(seen_sql, ['SELECT CONNECTION_ID()'])
         self.assertEqual(output.getvalue(), job.marker + '41\nafter marker\n')
 
     def test_tools_never_fetch_untrusted_server_public_keys(self):
