@@ -2488,11 +2488,17 @@ def _client_settings_response(path, payload, workspace):
                   skipped=[dict(path=entry['path'], reason=entry['reason']) for entry in discovered['skipped']],
                   choice={e: dict(path=choices[e], installation=keys[e], error=errors[e]) for e in keys})
     if 'connection' in payload:
-        # Opening the dialog must never sign in by itself (a login attempt that
-        # fails also counts toward the server's max_connect_errors). Only a
-        # click that sends read_server: true reads the server; without it the
-        # server is the one a session the user opened already identified, else
-        # it is not read and the roles are chosen without server facts.
+        # Opening the dialog must never sign in by itself: the user did not
+        # choose that login, and an unwanted one has real costs. It can lock
+        # an account that uses FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME
+        # (MariaDB: max_password_errors), connection_control delays it where
+        # installed, it writes Access denied lines to the error log and the
+        # audit log, and it counts in Aborted_connects. (It does not count
+        # toward max_connect_errors: only handshake errors do, and loopback
+        # addresses skip the host cache.) Only a click that sends
+        # read_server: true reads the server; without it the server is the
+        # one a session the user opened already identified, else it is not
+        # read and the roles are chosen without server facts.
         result.update(server=None, server_error=None, server_read='not-read')
         if payload.get('read_server') is True:
             from . import lifecycle as lc

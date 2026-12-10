@@ -205,21 +205,6 @@ export async function setUiPreferences(page, changes) {
   return preferences;
 }
 
-/** Start the workspace, open the Server place, and mock *endpoint*.
- * *extra* maps other paths to fixed responses ({status, body, delay?}), for
- * example the database picker's /api/live/schemas, or to a function
- * (body, request) returning one, or null when it answers the request itself
- * later (request.respond). *list* "docked" starts with the list of views
- * docked, as a person who docked it would (suites that assert the list's
- * markers and keys directly); the default is the floating list. *seed* is
- * Python code run with the new store's path as sys.argv[1] before the server
- * starts (its stdout, JSON, is returned as helpers.seeded); *beforeGoto(page)*
- * runs before the first navigation (clock, time zone, media features);
- * *viewport* is the first window size; *refuse* (a RegExp of paths) records
- * and refuses more requests the way unmocked live reads are refused; *offline*
- * aborts every request that is not for the local server (kept in
- * state.blocked); *launchArgs* are extra Chromium switches. Returns helpers;
- * call close() in a finally block. */
 /** Use on the untouched default connection form, as a person does it (a double
  * click on its Home row). myflames reads the server's privileges only for a
  * connection the user opened, so a suite that needs privilege answers (or a
@@ -243,6 +228,21 @@ export async function useDefaultConnection(page) {
   if (away && from) await page.locator(`.main-nav button[data-place=${from}]`).click();
 }
 
+/** Start the workspace, open the Server place, and mock *endpoint*.
+ * *extra* maps other paths to fixed responses ({status, body, delay?}), for
+ * example the database picker's /api/live/schemas, or to a function
+ * (body, request) returning one, or null when it answers the request itself
+ * later (request.respond). *list* "docked" starts with the list of views
+ * docked, as a person who docked it would (suites that assert the list's
+ * markers and keys directly); the default is the floating list. *seed* is
+ * Python code run with the new store's path as sys.argv[1] before the server
+ * starts (its stdout, JSON, is returned as helpers.seeded); *beforeGoto(page)*
+ * runs before the first navigation (clock, time zone, media features);
+ * *viewport* is the first window size; *refuse* (a RegExp of paths) records
+ * and refuses more requests the way unmocked live reads are refused; *offline*
+ * aborts every request that is not for the local server (kept in
+ * state.blocked); *launchArgs* are extra Chromium switches. Returns helpers;
+ * call close() in a finally block. */
 export async function open(endpoint, name, extra = {}, {
   fallback = null, list = "floating", seed = "", beforeGoto = null, viewport = { width: 1440, height: 1000 }, refuse = null,
   offline = false, launchArgs = [],

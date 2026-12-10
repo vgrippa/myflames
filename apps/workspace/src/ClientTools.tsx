@@ -447,6 +447,18 @@ export function ClientToolsDialog({
   const [answer, setAnswer] = useState<ClientTools | null>(null);
   const [busy, setBusy] = useState<ClientAction>("read");
   const [error, setError] = useState("");
+  // Every read of the dialog stops with it (a write, a choice, is never aborted).
+  const lifetime = useRef<AbortController | null>(null);
+  // The action in flight, readable between renders: a second one waits for it,
+  // and a re-read after a Shell install waits for it too, so it can never
+  // overwrite the answer of a newer Read server version.
+  const busyRef = useRef<ClientAction>("read");
+  const reloadWaiting = useRef(false);
+  // A Read server version (or Read again) finished: focus goes to the Used for
+  // section, or back to the button when the read failed.
+  const focusAfterRead = useRef(false);
+  const usedSection = useRef<HTMLElement>(null);
+  const readButton = useRef<HTMLButtonElement>(null);
   const [pathText, setPathText] = useState<Record<ClientToolsEngine, string>>({ mysql: "", mariadb: "" });
   // The desktop app resolves a chosen File to its on-disk path; a plain
   // browser cannot, so there the path is typed.
@@ -465,44 +477,74 @@ export function ClientToolsDialog({
   useEffect(() => {
     const d = dialog.current;
     if (d && !d.open) d.showModal();
-    let live = true;
-    clientTools(connection ?? undefined).then(
-      (reply) => { if (live) { setAnswer(reply); setBusy(""); } },
-      (e) => { if (live) { setError(errorText(e)); setBusy(""); } },
+    const controller = new AbortController();
+    lifetime.current = controller;
+    clientTools(connection ?? undefined, false, controller.signal).then(
+      (reply) => { if (!controller.signal.aborted) { setAnswer(reply); busyRef.current = ""; setBusy(""); } },
+      (e) => { if (!controller.signal.aborted) { setError(errorText(e)); busyRef.current = ""; setBusy(""); } },
     );
-    return () => { live = false; };
+    return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function apply(action: Exclude<ClientAction, "">, run: () => Promise<ClientTools>) {
-    if (busy) return;
+  async function apply(
+    action: Exclude<ClientAction, "">,
+    run: (signal: AbortSignal | undefined) => Promise<ClientTools>,
+    { quiet = false, abortable = true }: { quiet?: boolean; abortable?: boolean } = {},
+  ) {
+    if (busyRef.current) return;
+    const signal = abortable ? lifetime.current?.signal : undefined;
+    busyRef.current = action;
     setBusy(action);
     setError("");
     try {
-      setAnswer(await run());
+      const reply = await run(signal);
+      if (signal?.aborted) return;
+      setAnswer(reply);
       if (action === "choose") onChanged?.();
     } catch (e) {
-      setError(errorText(e));
+      if (signal?.aborted) return;
+      if (!quiet) setError(errorText(e));
     } finally {
-      setBusy("");
+      if (!signal?.aborted) {
+        if (action === "read-server") focusAfterRead.current = true;
+        busyRef.current = "";
+        setBusy("");
+      }
     }
   }
 
-  const detect = () => void apply("detect", () => clientTools(connection ?? undefined, true));
+  const detect = () => void apply("detect", (signal) => clientTools(connection ?? undefined, true, signal));
   // The only request that signs in to the server: a click on Read server
-  // version. Opening the dialog, Detect again and a choice never do.
+  // version or Read again. Opening the dialog, Detect again, a choice and a
+  // Shell install never do.
   const readServer = () =>
-    void apply("read-server", () => clientTools(connection ?? undefined, false, undefined, true));
+    void apply("read-server", (signal) => clientTools(connection ?? undefined, false, signal, true));
   // A finished managed MySQL Shell install re-probes so the Found list and
   // the Used for section show the new copy; a failed re-read keeps the page.
+  // It waits for an action in flight (and runs after it), so it cannot
+  // overwrite a newer answer.
+  const reloadNow = () =>
+    void apply("detect", (signal) => clientTools(connection ?? undefined, true, signal), { quiet: true });
   const reload = () => {
-    void clientTools(connection ?? undefined, true).then(
-      (reply) => setAnswer(reply),
-      () => { /* Detect again retries the read */ },
-    );
+    if (busyRef.current) reloadWaiting.current = true;
+    else reloadNow();
   };
+  useEffect(() => {
+    if (busy) return;
+    if (reloadWaiting.current) {
+      reloadWaiting.current = false;
+      reloadNow();
+      return;
+    }
+    if (focusAfterRead.current) {
+      focusAfterRead.current = false;
+      (usedSection.current ?? readButton.current ?? closeButton.current)?.focus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy]);
   const choose = (engine: ClientToolsEngine, path: string | null) =>
-    void apply("choose", () => chooseClientTools(engine, path, connection ?? undefined));
+    void apply("choose", () => chooseClientTools(engine, path, connection ?? undefined), { abortable: false });
 
   function onFileChosen(files: FileList | null) {
     const file = files?.[0];
@@ -594,15 +636,24 @@ export function ClientToolsDialog({
     busy === "read-server" ? `Reading the server version for ${connectionLabel(connection)}…` :
     answer?.server_read === "read" && answer.server ? `Read the server for ${connectionLabel(connection)}: version ${answer.server.version}.` :
     answer?.server_read === "read" && answer.server_error ? `Could not read the server for ${connectionLabel(connection)}. ${answer.server_error.error}` : "";
-  const readServerButton = (
-    <button type="button" className="button small" disabled={!!busy} aria-busy={busy === "read-server"} onClick={readServer}>
+  const remembered = !!usedConnection && answer?.server_read === "remembered";
+  const readServerButton = (label: string) => (
+    <button
+      ref={readButton}
+      type="button"
+      className="button small"
+      disabled={!!busy}
+      aria-busy={busy === "read-server"}
+      data-read-again={label === "Read again" ? "" : undefined}
+      onClick={readServer}
+    >
       {busy === "read-server" ? (
         <>
           <span className="spinner" aria-hidden="true" />
           <span>Reading the server…</span>
         </>
       ) : (
-        "Read server version"
+        label
       )}
     </button>
   );
@@ -638,21 +689,33 @@ export function ClientToolsDialog({
             out): announces the Read server version click, its progress and result. */}
         <p className="account-sr" role="status" data-read-server-status>{readServerStatus}</p>
         {usedConnection && answer?.used && answer.server && (
-          <section className="client-tools-section" aria-label={`Used for ${connectionLabel(usedConnection)}`}>
+          <section
+            ref={usedSection}
+            tabIndex={-1}
+            className="client-tools-section client-tools-used"
+            aria-label={`Used for ${connectionLabel(usedConnection)}`}
+            data-server-source={answer.server_read}
+          >
             <strong>Used for {connectionLabel(usedConnection)}</strong>
             <UsedForServer used={answer.used} server={answer.server} />
+            {remembered && (
+              <div className="client-tools-reread">
+                <p className="hint">myflames read this server earlier. Read it again after an upgrade or a failover.</p>
+                {readServerButton("Read again")}
+              </div>
+            )}
           </section>
         )}
-        {notRead && connection && (
-          <section className="client-tools-section" aria-label={`Server of ${connectionLabel(connection)}`} data-server-read="not-read">
-            <p className="hint">{`myflames has not read the server for ${connectionLabel(connection)} yet.`}</p>
-            {readServerButton}
-          </section>
-        )}
-        {!usedConnection && connection && answer?.server_error && (
-          <section className="client-tools-section" data-server-read="failed">
-            <p className="hint">{answer.server_error.error}</p>
-            {readServerButton}
+        {/* One section for both states, so the button keeps its place (and
+            focus) when a read fails: not read yet, or the read failed. */}
+        {connection && !usedConnection && (notRead || !!answer?.server_error) && (
+          <section
+            className="client-tools-section"
+            aria-label={`Server of ${connectionLabel(connection)}`}
+            data-server-read={notRead ? "not-read" : "failed"}
+          >
+            <p className="hint">{notRead ? `myflames has not read the server for ${connectionLabel(connection)} yet.` : answer?.server_error?.error}</p>
+            {readServerButton("Read server version")}
           </section>
         )}
 

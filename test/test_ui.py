@@ -811,6 +811,92 @@ class TestClientToolsAPI(unittest.TestCase):
         connect.assert_not_called()
         read.assert_not_called()
 
+    def test_tools_ssh_fields_never_reach_the_tunnel_without_read_server(self):
+        # A connection through SSH, even with refresh: true, signs in nowhere and
+        # opens no tunnel: acquire, lease and spawn all fail the test.
+        from myflames import ssh_tunnel
+        connect, read, _, _ = self.no_login()
+        tunnel = AssertionError('an SSH tunnel was touched')
+        patches = [mock.patch.object(ssh_tunnel.TunnelManager, name, side_effect=tunnel)
+                   for name in ('acquire', 'lease', '_spawn')]
+        patches.append(mock.patch.object(ssh_tunnel, 'find_ssh', side_effect=tunnel))
+        mocks = [patch.start() for patch in patches]
+        for patch in patches:
+            self.addCleanup(patch.stop)
+        mysql = self.binary(folder='mysql')
+        connection = {'host': '127.0.0.1', 'port': 3306, 'ssh_host': 'bastion', 'ssh_user': 'deploy', 'ssh_port': 2222}
+        for route, body in (('/api/client/tools', {'connection': connection, 'refresh': True}),
+                            ('/api/client/tools', {'connection': connection, 'refresh': True, 'read_server': False}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'connection': connection})):
+            with self.subTest(route=route, body=body):
+                status, result = self.post(route, body)
+                self.assertEqual(status, 200, result)
+                self.assertEqual((result['server_read'], result['server']), ('not-read', None))
+        for mock_ in [connect, read] + mocks:
+            mock_.assert_not_called()
+
+    def test_tools_read_server_with_a_profile_of_another_endpoint_is_refused(self):
+        # A saved password goes only to its own endpoint: a request that names the
+        # profile but another host answers 400 and signs in nowhere.
+        from myflames import connector, lifecycle
+        saved = self.workspace.store.save('profile', {'name': 'prod', 'host': 'db.prod', 'port': 3306, 'user': 'app'},
+                                          password='not-a-real-secret', remember=True)
+        with mock.patch.object(lifecycle, '_connect', side_effect=AssertionError('login attempted')) as connect, \
+                mock.patch.object(lifecycle, 'read_server', side_effect=AssertionError('server read')) as read, \
+                mock.patch.object(connector, 'MySQLConnection', side_effect=AssertionError('connector login')) as client:
+            mysql = self.binary(folder='mysql')
+            for route, body in (('/api/client/tools', {}), ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql})):
+                for other in ({'host': 'other.host', 'port': 3306, 'user': 'app'},
+                              {'host': 'db.prod', 'port': 3307, 'user': 'app'},
+                              {'host': 'db.prod', 'port': 3306, 'user': 'someone-else'}):
+                    with self.subTest(route=route, other=other):
+                        status, result = self.post(route, dict(
+                            body, read_server=True, connection=dict(other, profile_id=saved['id'])))
+                        self.assertEqual(status, 400, result)
+                        self.assertIn('only sent to its own host', result['error'])
+                        self.assertNotIn('not-a-real-secret', json.dumps(result))
+            for mock_ in (connect, read, client):
+                mock_.assert_not_called()
+
+    def test_the_dialog_finds_a_fact_remembered_under_the_connectors_key(self):
+        # The connector, editor sessions and lifecycle reads remember facts under
+        # MySQLConnection._endpoint_key(); the dialog looks them up through
+        # ui._lifecycle_connection. The two must name the same endpoint.
+        from myflames import client_tools, connector, ui
+        from myflames.live import connection_options
+
+        def produced(connection):
+            options = connection_options(connection)
+            return connector.MySQLConnection(
+                host=options.get('host'), port=options.get('port'), user=options.get('user'),
+                password=options.get('password'), ssl_mode=options.get('ssl_mode'),
+                ssh_host=options.get('ssh_host'), ssh_user=options.get('ssh_user'),
+                ssh_port=options.get('ssh_port'))._endpoint_key()
+
+        def looked_up(connection):
+            return client_tools.endpoint_key(ui._lifecycle_connection(connection))
+
+        direct = {'host': '127.0.0.1', 'port': 3306, 'user': '', 'ssl_mode': 'PREFERRED'}
+        through = dict(direct, ssh_host='bastion', ssh_user='deploy', ssh_port=2222)
+        other = dict(direct, ssh_host='other-bastion', ssh_user='deploy', ssh_port=2222)
+        for name, connection in (('direct', direct), ('through SSH', through), ('another SSH host', other),
+                                 ('pasted spaces', {'host': ' db1 ', 'port': 3306}),
+                                 ('localhost', {'host': 'localhost', 'port': 3306})):
+            with self.subTest(connection=name):
+                self.assertEqual(produced(connection), looked_up(connection))
+        client_tools.remember_server(produced(through), 'mariadb', '11.4.5-MariaDB')
+        known = client_tools.known_server(ui._lifecycle_connection(through))
+        self.assertEqual(known, dict(engine='mariadb', version='11.4.5-MariaDB'))
+        # Not for the same server reached another way, nor through another SSH target.
+        for name, connection in (('direct', direct), ('another SSH host', other),
+                                 ('another SSH port', dict(through, ssh_port=2223)),
+                                 ('another SSH user', dict(through, ssh_user='root'))):
+            with self.subTest(not_found=name):
+                self.assertIsNone(client_tools.known_server(ui._lifecycle_connection(connection)))
+        self.no_login()
+        status, result = self.post('/api/client/tools', {'connection': other})
+        self.assertEqual((status, result['server_read'], result['server']), (200, 'not-read', None))
+
     def test_untrusted_path_copy_is_skipped_with_a_plain_reason(self):
         marker = str(Path(self.temp.name) / 'ran')
         binary = self.binary(body='open(%r, "w").close(); print("mysql Ver 99.0.0")' % marker)

@@ -2,7 +2,7 @@
 import "./styles";
 import { setUnsavedWorkCheck } from "./unsavedWork";
 import { PrivilegesProvider, PrivilegeWhyHost, preloadWhyDisabled } from "./privileges";
-import { ConnectionInUseProvider, isUntouchedDefaultConnection } from "./connectionInUse";
+import { ConnectionInUseProvider, isOpenedConnection, openedEndpoint } from "./connectionInUse";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type SyntheticEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -626,13 +626,16 @@ function App() {
   const [activePassword, setActivePassword] = useState("");
   const [connectionNote, setConnectionNote] = useState("");
   const [connectRevision, setConnectRevision] = useState(0);
-  // The user opened the connection in use in this window: Use (any explicit
-  // connection choice), Test connection on it, or a Query editor session on
-  // it. The untouched default form of a first start is shown as the connection
-  // in use, but nothing signs in to it (privileges, Client tools) until this
-  // is set; Start fresh clears it. Saved connections, topologies, edited forms
-  // and typed passwords never need it (isUntouchedDefaultConnection).
-  const [userOpened, setUserOpened] = useState(false);
+  // The endpoint the user opened in this window: Use (any explicit connection
+  // choice), Test connection on the one in use, or a Query editor session
+  // (opened or by a Run) on it. The untouched default form of a first start
+  // is shown as the connection in use, but nothing signs in to it (privileges,
+  // Client tools) unless this is that form's own endpoint; Start fresh clears
+  // it. It is an endpoint, not a flag, so a session that replaces the form
+  // without a choice (a save conflict, a restore) fails closed. Saved
+  // connections, topologies, edited forms and typed passwords never need it
+  // (isOpenedConnection).
+  const [openedKey, setOpenedKey] = useState("");
   const [passwordRevision, setPasswordRevision] = useState(0);
   const [labBusy, setLabBusy] = useState(false);
   const [batchRunning, setBatchRunning] = useState(false);
@@ -706,7 +709,7 @@ function App() {
   const connectionChoice = useRef(0);
   function applyConnection(id: string, fields: SessionConnection, password: string, group: GroupConnection | null = null) {
     connectionChoice.current += 1;
-    setUserOpened(true);
+    setOpenedKey(openedEndpoint({ ...fields, profile_id: id }));
     if (!group) {
       setMemberByPlace({});
       setMemberNote("");
@@ -1304,7 +1307,7 @@ function App() {
     setReturnToPlan(false);
     setLabInitial(undefined);
     setLabState(defaultLab());
-    setUserOpened(false);
+    setOpenedKey("");
     setReplicationLoops({});
     setLoopRevision(0);
     setRestoredMembers(null);
@@ -1923,7 +1926,7 @@ function App() {
     ? usingNote(placeRequest)
     : "";
   const placeConnected = ready && safety.known && !!placeRequest.host
-    && (userOpened || !isUntouchedDefaultConnection(placeRequest));
+    && isOpenedConnection(placeRequest, openedKey);
   const placeConnectionName = groupActive && placeRequest.profile_id
     ? profiles.find((p) => p.id === placeRequest.profile_id)?.name
       || groupActive.members.find((m) => m.profile_id === placeRequest.profile_id)?.profile_name
@@ -3280,7 +3283,7 @@ function App() {
                   onUse={applyConnection}
                   onTested={(tested) => {
                     // Testing the endpoint in use is opening it.
-                    if (endpointKey(connectionKey(tested)) === endpointKey(connectionKey(requestRef.current))) setUserOpened(true);
+                    if (openedEndpoint(tested) === openedEndpoint(requestRef.current)) setOpenedKey(openedEndpoint(tested));
                   }}
                   loading={!profilesLoaded && !profilesFailed}
                   loadError={profilesFailed}
@@ -3335,7 +3338,7 @@ function App() {
                 onStateChange={reportEditor}
                 onTabsNow={tabsNow}
                 onBusyChange={setLabBusy}
-                onConnected={(via) => { if (queryRequestRef.current && connectionKey(via) === connectionKey(queryRequestRef.current)) { setUserOpened(true); setConnectRevision(n => n + 1); } }}
+                onConnected={(via) => { if (queryRequestRef.current && connectionKey(via) === connectionKey(queryRequestRef.current)) { setOpenedKey(openedEndpoint(via)); setConnectRevision(n => n + 1); } }}
                 onCapture={capture}
                 onCompareCaptures={async (before, after) => {
                   const left = await capture(before.capture, before.name, { open: false });

@@ -634,8 +634,16 @@ for a connection the user opened (see "Workspace navigation and configuration
 controls": the untouched default form of a first start is not one). A `connection` alone opens no database
 connection and reads no saved password (opening Settings > Client tools…, or
 Change… in Maintenance, on a first start with nothing connected must not try
-the connection form's server: a login attempt that fails also counts toward the
-server's `max_connect_errors`). The reply's `server_read` says how `server` was
+the connection form's server). The main reason is the rule against logins the
+user did not choose; an unwanted login also has real costs on the server: it can
+lock an account that uses `FAILED_LOGIN_ATTEMPTS` and `PASSWORD_LOCK_TIME`
+(MariaDB: `max_password_errors`), `connection_control` delays it where
+installed, it writes `Access denied` lines to the error log (MySQL at
+`log_error_verbosity` 3) and to the audit log, and it counts in
+`Aborted_connects`. It does not count toward `max_connect_errors`: only
+handshake errors do (`sum_connect_errors` copies `m_handshake`, in
+`sql/hostname_cache.h` and MariaDB `sql/hostname.h`), and loopback addresses
+skip the host cache (`hostname_cache.cc`). The reply's `server_read` says how `server` was
 found: `"remembered"` when this backend process already knows the endpoint
 (`client_tools.known_server(options)`, over the endpoint facts that editor
 sessions, connector reads and lifecycle reads filled; an endpoint remembered as
@@ -673,9 +681,18 @@ removed; the old endpoints return 404. The dialog shows the programs for the
 connection in use (when the reply says `not-read` it shows "myflames has not
 read the server for <connection> yet." and a **Read server version** button
 instead, which sends `read_server: true`, shows its busy state, and then either
-the **Used for** section or the server's error with the button again),
-separate engine choices and **Found on this computer** with
-**Detect again**. Its install hint appears only when no installation was found.
+the **Used for** section or the server's error with the button again; the
+not-read line and the error are one section, so the button keeps its place and
+focus when a read fails, and a successful read moves focus to the **Used for**
+section (`tabIndex` -1); when the reply says `remembered`, **Used for** carries
+a small **Read again** button, the only way to read a remembered server again
+after an upgrade or a failover, with the same `read_server: true`, busy state,
+announcement and focus handling), separate engine choices and **Found on this
+computer** with **Detect again**. The dialog's reads stop with it (one
+`AbortController`, aborted on close; a stored choice is a write and is never
+aborted), one action runs at a time, and the re-read after a managed MySQL
+Shell install (`refresh: true`, never `read_server`) waits for an action in
+flight instead of overwriting its newer answer. Its install hint appears only when no installation was found.
 `toolUseLine` renders program, version, origin and selection reason in
 Maintenance and the review sheet; Maintenance heads this block **Used for this
 server**. The Dump tool choice names the program, version and origin (or the
@@ -1216,17 +1233,31 @@ the window-open handler always denies a new app window. Tests:
   connection or topology, no typed password, the identity of `defaultConnection`
   in `session.ts`: 127.0.0.1:3306, no user) is shown as in use, but a fresh load,
   a focus refresh and the Client tools dialog never sign in to it: the dialog
-  sends no `connection` and shows no Used for section or not-read line. It
-  becomes opened (`userOpened` in `main.tsx`) on **Use** (any explicit
-  connection choice, `applyConnection`, including a double click on its Home
-  row), on **Test connection** of the same endpoint (`Connections.tsx`
+  sends no `connection` and shows no Used for section or not-read line. What
+  the user opened is an endpoint, not a flag (`openedKey` in `main.tsx`, the
+  `endpointKey` of the connection, compared with the one in use by
+  `isOpenedConnection` in `connectionInUse.ts`): it is set by **Use** (any
+  explicit connection choice, `applyConnection`, including a double click on its
+  Home row), by **Test connection** of the same endpoint (`Connections.tsx`
   `onTested`), and when a Query editor session opens on it (`onConnected` of
-  `QueryLab`); Start fresh clears it. A saved connection, a topology, an edited
-  form, a typed password and a restored session connection that differs from the
-  default are opened from the start and keep their reads. A view the user opens
-  on screen still reads the connection in use as before. Browser suites
+  `QueryLab`, for `editor/open` and for the Run that opens the session); Start
+  fresh clears it. A session that replaces the form without a choice of the user
+  (a save conflict adopting another window's untouched default form, a restore)
+  never matches it, so it fails closed. A saved connection, a topology, an edited
+  form, a typed password, SSH and a restored session connection that differs from
+  the default are opened from the start and keep their reads. It is not saved:
+  after a reload an untouched default form is untouched again. This is about the
+  connection itself: a relaunch that restores a Server view (or any view) on the
+  untouched default form still reads that view's connection when the view is on
+  screen, as every view does on open (once per connection; Refresh retries), and
+  that read is not gated. Opening a view is the user's own act on the place;
+  the privileges read and Client tools stay unsent. Browser suites
   `startup-reads.mjs` (a fresh load and a focus refresh send no privileges read;
-  Use on the default form sends exactly one) and `client-tools.mjs` (scenario 0). The same report is shown by `AccountPrivilegesSheet`
+  Use on the default form, Test connection on it, and a Query editor session
+  opened by a Run or by Reconnect each send exactly one; a save conflict that
+  adopts the default form sends none, and Client tools sends no `connection`),
+  `client-tools.mjs` (scenario 0), and the socket-free `connection-opened-unit.mjs`
+  (every variant that counts as opened). The same report is shown by `AccountPrivilegesSheet`
   (`Connections.tsx`), opened from the connection picker's **Account and
   privileges…** item or the palette's **Account and privileges** action; its
   Refresh privileges calls `refresh(true)`. The top bar has no Privileges

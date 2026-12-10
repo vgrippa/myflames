@@ -136,6 +136,8 @@ const resolveChoice = (engine, path) => {
 let serverKnown = true;
 let readFails = false;
 let readDelay = 0;
+// A plain (no read_server) answer held back, to close the dialog while it is on its way.
+let plainDelay = 0;
 const READ_ERROR = "ERROR 2003 (HY000): Can't connect to MySQL server on '127.0.0.1:3306' (10061)";
 const toolsAnswer = (withConnection, body = {}) => {
   const answer = {
@@ -160,7 +162,7 @@ const toolsAnswer = (withConnection, body = {}) => {
     answer.server_error = null;
     answer.server_read = "not-read";
     answer.used = USED_UNREAD;
-    return { status: 200, body: answer };
+    return { status: 200, body: answer, delay: plainDelay };
   }
   if (withConnection) {
     if (body.read_server === true) { serverKnown = true; answer.server_read = "read"; }
@@ -179,7 +181,7 @@ const toolsAnswer = (withConnection, body = {}) => {
       answer.used = variant === "empty" ? USED_EMPTY : USED_843;
     }
   }
-  return { status: 200, body: answer, delay: body.read_server === true ? readDelay : 0 };
+  return { status: 200, body: answer, delay: body.read_server === true ? readDelay : plainDelay };
 };
 
 // Maintenance > Tools when the server cannot be read for lack of a client.
@@ -357,6 +359,9 @@ try {
   await page.waitForSelector(unreadSection);
 
   // The click: busy state while the read runs, then the server's error.
+  // The not-read and failed states are one section with one button: mark the
+  // nodes to see they are the same ones afterwards (so focus stays on the button).
+  await page.$eval(unreadSection, (e) => { e.dataset.probe = "kept"; e.querySelector("button").dataset.probe = "kept"; });
   await page.click(readButton);
   await page.waitForFunction(() => document.querySelector('dialog.client-tools-dialog [data-server-read] button')?.getAttribute("aria-busy") === "true");
   assert.match(await h.text(readButton), /Reading the server…/);
@@ -371,6 +376,9 @@ try {
   assert.equal(await page.$(unreadSection), null, "the not-read line gives way to the error");
   assert.equal(await page.$eval(readButton, (e) => e.disabled), false, "the button is back for another try");
   assert.match(await h.text(readButton), /^Read server version$/);
+  assert.equal(await page.$eval(failedSection, (e) => e.dataset.probe), "kept", "the failed state is the same section as the not-read one");
+  assert.equal(await page.$eval(readButton, (e) => e.dataset.probe), "kept", "the button is the same element across the failure");
+  await page.waitForFunction(() => document.activeElement === document.querySelector("dialog.client-tools-dialog [data-server-read] button"));
   await shoot("read-failed", dialog);
 
   // Another try that works: the result renders as Used for, without the button.
@@ -382,6 +390,9 @@ try {
   assert.equal(await page.$(`${dialog} [data-server-read]`), null, "no not-read line or button once the server is read");
   assert.match(await h.text(`${dialog} [data-read-server-status]`), /^Read the server for .+: version 8\.4\.3\.$/, "the live region announces the result");
   assert.match(await h.text(`${dialog} [data-client-tools-used]`), /Queriesmysql 8\.4\.13 · Bundled with myflames · matches this server \(MySQL 8\.4\)/);
+  // The result takes focus (the Used for section), not the button that went away.
+  await page.waitForFunction(() => document.activeElement?.matches('dialog.client-tools-dialog [aria-label^="Used for"]'));
+  assert.equal(await page.$(`${dialog} [data-read-again]`), null, "a server read just now has no Read again");
   await closeClientTools();
 
   // Reopened after the read: the backend remembers it, so Used for shows with
@@ -393,8 +404,62 @@ try {
   assert.deepEqual(reads(secondCall), [], "a remembered server is not read again");
   assert.equal(await page.$(`${dialog} [data-server-read]`), null, "a remembered server has no Read server version button");
   assert.match(await h.text(`${dialog} [aria-label^="Used for"]`), /^Used for /);
+  // A remembered server can be read again (after an upgrade or a failover):
+  // only that click sends read_server: true, with the same busy state,
+  // announcement and focus handling as the first read.
+  const readAgain = `${dialog} [data-read-again]`;
+  const usedFor = `${dialog} [aria-label^="Used for"]`;
+  await page.waitForSelector(readAgain);
+  assert.match(await h.text(readAgain), /^Read again$/);
+  assert.deepEqual(reads(secondCall), [], "showing Read again sends nothing");
+  await shoot("remembered", dialog);
+  await page.click(readAgain);
+  await page.waitForFunction(() => document.querySelector('dialog.client-tools-dialog [data-read-again]')?.getAttribute("aria-busy") === "true");
+  assert.match(await h.text(readAgain), /Reading the server…/);
+  assert.match(await h.text(`${dialog} [data-read-server-status]`), /^Reading the server version for .+…$/);
+  assert.equal(await page.$eval(readAgain, (e) => e.disabled), true, "busy: Read again is off");
+  assert.equal(reads(secondCall).length, 1);
+  assert.equal(reads(secondCall)[0].read_server, true, "Read again sends read_server: true");
+  await page.waitForFunction(() => !document.querySelector('dialog.client-tools-dialog [data-read-again]'));
+  assert.match(await h.text(`${dialog} [data-read-server-status]`), /^Read the server for .+: version 8\.4\.3\.$/);
+  await page.waitForFunction(() => document.activeElement?.matches('dialog.client-tools-dialog [aria-label^="Used for"]'));
+  await closeClientTools();
+  // A Read again that fails shows the error with the button where the focus is;
+  // the next try works and focus goes to Used for.
+  const thirdCall = toolsCalls().length;
+  await openClientTools();
+  await page.waitForSelector(readAgain);
+  readFails = true;
+  await page.click(readAgain);
+  await page.waitForSelector(failedSection);
+  assert.ok((await h.text(failedSection)).includes(READ_ERROR), "a failed Read again shows the server's error");
+  assert.ok((await h.text(`${dialog} [data-read-server-status]`)).includes(READ_ERROR), "the live region announces it");
+  await page.waitForFunction(() => document.activeElement === document.querySelector("dialog.client-tools-dialog [data-server-read] button"));
+  readFails = false;
+  await page.click(readButton);
+  await page.waitForSelector(usedFor);
+  await page.waitForFunction(() => document.activeElement?.matches('dialog.client-tools-dialog [aria-label^="Used for"]'));
+  assert.deepEqual(reads(thirdCall).map((b) => b.read_server), [true, true], "only the two clicks read");
   await closeClientTools();
   readDelay = 0;
+
+  // Closing the dialog stops its read: the request is aborted, not left to answer.
+  const abortedReads = [];
+  const onFailed = (request) => {
+    if (new URL(request.url()).pathname === "/api/client/tools") abortedReads.push(request.failure()?.errorText || "");
+  };
+  page.on("requestfailed", onFailed);
+  plainDelay = 5000;
+  await openClientTools();
+  await pause(150);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog"));
+  for (let i = 0; i < 60 && !abortedReads.length; i++) await pause(50);
+  assert.deepEqual(abortedReads, ["net::ERR_ABORTED"], "closing the dialog aborts the read in flight");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".settings-page"));
+  page.off("requestfailed", onFailed);
+  plainDelay = 0;
 
   // The remaining scenarios run on the opened connection; leave the counters clean.
   state.other.length = 0;
@@ -720,16 +785,30 @@ try {
   await shootShell("shell-failed");
 
   // 21. Done: the ready line, and the client tools list is read again so the
-  // new copy shows under Found on this computer.
+  // new copy shows under Found on this computer. The re-read never signs in,
+  // and it waits for an action in flight (a Read again here) instead of
+  // overwriting its newer answer.
   shellNext = shellJob("downloading");
   await h.button("Try again", `${shellSection} `);
   await page.waitForSelector(`${shellSection} progress`);
+  readDelay = 800;
   const toolsBefore = toolsCalls().length;
+  await page.click(`${dialog} [data-read-again]`);
+  for (let i = 0; i < 100 && toolsCalls().length === toolsBefore; i++) await pause(25);
+  assert.equal(toolsCalls().at(-1).read_server, true, "the Read again is in flight");
   shellState.job = { ...shellState.job, state: "done" };
   await page.waitForFunction(() => /MySQL Shell 9\.7\.0 is ready\./.test(document.querySelector("[data-shell-section]")?.textContent || ""));
-  for (let i = 0; i < 100 && toolsCalls().length === toolsBefore; i++) await pause(50);
-  assert.equal(toolsCalls().length, toolsBefore + 1, "a finished install re-reads the client tools");
+  await pause(300);
+  assert.equal(toolsCalls().length, toolsBefore + 1, "the re-read waits for the read in flight");
+  for (let i = 0; i < 100 && toolsCalls().length === toolsBefore + 1; i++) await pause(50);
+  assert.equal(toolsCalls().length, toolsBefore + 2, "a finished install re-reads the client tools, once");
   assert.equal(toolsCalls().at(-1).refresh, true, "the re-read re-probes");
+  assert.equal(toolsCalls().at(-1).read_server, undefined, "the re-read after a Shell install never signs in");
+  await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog .spinner"));
+  assert.ok(await page.$(`${dialog} [aria-label^="Used for"]`), "the page keeps the server's answer");
+  // The read's focus handling waited for the re-read and then applied.
+  await page.waitForFunction(() => document.activeElement?.matches('dialog.client-tools-dialog [aria-label^="Used for"]'));
+  readDelay = 0;
   await shootShell("shell-done");
   await closeDialog();
 

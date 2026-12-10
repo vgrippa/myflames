@@ -268,6 +268,16 @@ try {
   assert.match(await text(usedBlock), /MySQL Shellmysqlsh 9\.6\.0 · Homebrew mysql-shell · newest MySQL Shell found/);
   assert.equal(await page.$(`${usedBlock} [data-role=backup]`), null, "no physical backup line without one");
   assert.match(await text(usedBlock), /Change…/);
+  // Change… opens Client tools. Opening it signs in to nothing: the request never carries read_server.
+  const toolsReads = () => state.other.filter((o) => o.path === "/api/client/tools");
+  const toolsBefore = toolsReads().length;
+  await page.locator(`${usedBlock} button ::-p-text(Change…)`).click();
+  await page.waitForSelector("dialog.client-tools-dialog[open]");
+  for (let i = 0; i < 100 && toolsReads().length === toolsBefore; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(toolsReads().length, toolsBefore + 1, "opening Client tools from Change… reads the tools once");
+  assert.equal(toolsReads().at(-1).body.read_server, undefined, "Change… never sends read_server");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog"));
   // One row per copy: From and Path columns, and the Used marker on the copy
   // chosen for this server (never on the bundled mysqldump beside it).
   const shellRow = `${view} [data-row-key="tool:/usr/local/bin/mysqlsh"]`;
@@ -1039,8 +1049,11 @@ try {
   assert.match(await text(`${view} .ops-actions`), /No usable mariadb-dump was found\./);
   assert.doesNotMatch(await text(`${view} .ops-actions`), /Checks first/, "the reason replaces the Checks first hint");
   await captureSheet("dump-no-tool");
+  const gateReadsBefore = toolsReads().length;
   await h.button("Choose client tools…", `${view} .gate `);
   await page.waitForSelector("dialog.client-tools-dialog[open]");
+  for (let i = 0; i < 100 && toolsReads().length === gateReadsBefore; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(toolsReads().at(-1).body.read_server, undefined, "Choose client tools… never sends read_server");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog"));
   assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Choose client tools…", "closing the dialog returns focus to the gate button");

@@ -114,6 +114,7 @@
     "test:tuning": "npm run test:tuning-rules && npm run test:tuning-browser",
     "test:accounts": "npm run build && node test/accounts.mjs",
     "test:account-connection-races": "node --test test/account-connection-races-unit.mjs",
+    "test:connection-opened": "node --test test/connection-opened-unit.mjs",
     "test:compare-text": "node test/compare-text.mjs",
     "test:parameter-versions": "node test/parameter-versions.mjs",
     "test:kit-primitives": "npm run build && node test/kit-primitives.mjs",
