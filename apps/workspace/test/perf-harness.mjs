@@ -205,6 +205,29 @@ export async function setUiPreferences(page, changes) {
   return preferences;
 }
 
+/** Use on the untouched default connection form, as a person does it (a double
+ * click on its Home row). myflames reads the server's privileges only for a
+ * connection the user opened, so a suite that needs privilege answers (or a
+ * connection in use) opens one first. Resolves once the privileges read has
+ * been answered. Goes to Home when the Connections list is not on screen, and back. */
+export async function useDefaultConnection(page) {
+  const listShown = () => page.$eval("#connections-table", (e) => !e.closest("[hidden]") && e.offsetParent !== null).catch(() => false);
+  const from = await page.$eval(".main-nav button[aria-current=page]", (e) => e.dataset.place).catch(() => "");
+  const away = !(await listShown());
+  if (away) await page.locator(".main-nav button[data-place=home]").click();
+  await page.waitForSelector("#connections-table tbody tr .cell-name", { visible: true });
+  // The unsaved active connection is the default form's row; with saved
+  // connections listed, the first row is not necessarily it.
+  const row = (await page.$('#connections-table tbody tr[data-row-key="active"] .cell-name'))
+    ? '#connections-table tbody tr[data-row-key="active"] .cell-name' : "#connections-table tbody tr .cell-name";
+  const answered = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/live/privileges");
+  await page.click(row, { count: 2 });
+  await answered;
+  await pause(200);
+  // Back to the place the suite was in.
+  if (away && from) await page.locator(`.main-nav button[data-place=${from}]`).click();
+}
+
 /** Start the workspace, open the Server place, and mock *endpoint*.
  * *extra* maps other paths to fixed responses ({status, body, delay?}), for
  * example the database picker's /api/live/schemas, or to a function
@@ -225,6 +248,9 @@ export async function open(endpoint, name, extra = {}, {
   offline = false, launchArgs = [],
   /** The Connections pane's stored view: "list" (the suites' default) or null for the Map. */
   connectionsView = "list",
+  /** Use the default connection form once the page has loaded (see
+   * useDefaultConnection): false for the suites about the untouched start. */
+  useConnection = false,
   /** A report field (e.g. "taken_at") set to the moment each view read is answered,
    * for views that only trust reports read after an action (a Kill note). */
   stampReport = "",
@@ -265,7 +291,7 @@ export async function open(endpoint, name, extra = {}, {
   page.on("pageerror", (e) => errors.push(String(e)));
   // slowAssets (a RegExp of paths) holds matching static files back by slowAssetsMs (a lazy chunk that loads late);
   // failAssets (a RegExp of paths) aborts matching static files (a lazy chunk that cannot be read).
-  const state = { queue: [], fallback, delay: 0, slowAssets: null, slowAssetsMs: 1500, failAssets: null, seen: [], other: [], blocked: [], privilegeReads: [], privileges: { schema_version: "privileges-1.0", account: "root@localhost", actions: {} } };
+  const state = { queue: [], fallback, delay: 0, slowAssets: null, slowAssetsMs: 1500, failAssets: null, seen: [], other: [], blocked: [], privilegeReads: [], privilegesFail: "", privileges: { schema_version: "privileges-1.0", account: "root@localhost", actions: {} } };
   const server = new URL(url).origin;
   await page.setRequestInterception(true);
   page.on("request", (request) => {
@@ -288,8 +314,12 @@ export async function open(endpoint, name, extra = {}, {
     if (pathname !== endpoint && pathname === "/api/live/privileges") {
       // The privileges read of the connection in use (PrivilegesProvider) is
       // not a view read: kept in state.privilegeReads, apart from state.other,
-      // and answered from state.privileges (no actions: nothing greyed).
+      // and answered from state.privileges (no actions: nothing greyed), or
+      // refused with state.privilegesFail when that is set.
       state.privilegeReads.push(JSON.parse(request.postData() || "{}"));
+      // state.privilegesFail: the message of a read the server refuses (a failed login).
+      if (state.privilegesFail)
+        return request.respond({ status: 400, contentType: "application/json", body: JSON.stringify({ error: state.privilegesFail }) });
       return request.respond({ status: 200, contentType: "application/json", body: JSON.stringify(state.privileges) });
     }
     if (pathname !== endpoint) {
@@ -320,6 +350,7 @@ export async function open(endpoint, name, extra = {}, {
   if (connectionsView) await page.evaluateOnNewDocument((view) => { try { localStorage.setItem("myflames.connections.view", view); } catch {} }, connectionsView);
   if (beforeGoto) await beforeGoto(page);
   await page.goto(url, { waitUntil: "networkidle0" });
+  if (useConnection) await useDefaultConnection(page);
   /** The element is on screen (not in a hidden place, view or list). */
   const shown = (selector) => page.$eval(selector, (e) => !e.closest("[hidden]") && e.offsetParent !== null).catch(() => false);
   const shots = process.env.PERF_SHOTS || directory;

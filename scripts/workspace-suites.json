@@ -8,6 +8,12 @@
       "safety": "A reconnect or incidental read never authenticates with a partially typed password; only the explicit commit sends credentials (test at line 72, asserts at lines 87-89).",
       "reason": "Socket-free node --test regressions of the account/connection components; header: no sockets, responses released explicitly."
     },
+    "connection-opened-unit.mjs": {
+      "kind": "suite",
+      "script": "test:connection-opened",
+      "timeout": 180,
+      "reason": "Socket-free node --test unit of isUntouchedDefaultConnection and isOpenedConnection: only a Use, Test connection or Query editor session on the default form's own endpoint opens it; every other connection counts as opened as it stands."
+    },
     "accounts-all-grants.mjs": {
       "kind": "suite",
       "script": "test:accounts-all",

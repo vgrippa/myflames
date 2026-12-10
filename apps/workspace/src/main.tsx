@@ -2,7 +2,7 @@
 import "./styles";
 import { setUnsavedWorkCheck } from "./unsavedWork";
 import { PrivilegesProvider, PrivilegeWhyHost, preloadWhyDisabled } from "./privileges";
-import { ConnectionInUseProvider } from "./connectionInUse";
+import { ConnectionInUseProvider, isOpenedConnection, openedEndpoint, testOpens } from "./connectionInUse";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type SyntheticEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -626,6 +626,16 @@ function App() {
   const [activePassword, setActivePassword] = useState("");
   const [connectionNote, setConnectionNote] = useState("");
   const [connectRevision, setConnectRevision] = useState(0);
+  // The endpoint the user opened in this window: Use (any explicit connection
+  // choice), Test connection on the one in use, or a Query editor session
+  // (opened or by a Run) on it. The untouched default form of a first start
+  // is shown as the connection in use, but nothing signs in to it (privileges,
+  // Client tools) unless this is that form's own endpoint; Start fresh clears
+  // it. It is an endpoint, not a flag, so a session that replaces the form
+  // without a choice (a save conflict, a restore) fails closed. Saved
+  // connections, topologies, edited forms and typed passwords never need it
+  // (isOpenedConnection).
+  const [openedKey, setOpenedKey] = useState("");
   const [passwordRevision, setPasswordRevision] = useState(0);
   const [labBusy, setLabBusy] = useState(false);
   const [batchRunning, setBatchRunning] = useState(false);
@@ -699,6 +709,7 @@ function App() {
   const connectionChoice = useRef(0);
   function applyConnection(id: string, fields: SessionConnection, password: string, group: GroupConnection | null = null) {
     connectionChoice.current += 1;
+    setOpenedKey(openedEndpoint({ ...fields, profile_id: id }));
     if (!group) {
       setMemberByPlace({});
       setMemberNote("");
@@ -1296,6 +1307,7 @@ function App() {
     setReturnToPlan(false);
     setLabInitial(undefined);
     setLabState(defaultLab());
+    setOpenedKey("");
     setReplicationLoops({});
     setLoopRevision(0);
     setRestoredMembers(null);
@@ -1913,7 +1925,8 @@ function App() {
   const placeMemberNote = mode === "readyset" || mode === "proxysql" || mode === "cluster" || mode === "replication"
     ? usingNote(placeRequest)
     : "";
-  const placeConnected = ready && safety.known && !!placeRequest.host;
+  const placeConnected = ready && safety.known && !!placeRequest.host
+    && isOpenedConnection(placeRequest, openedKey);
   const placeConnectionName = groupActive && placeRequest.profile_id
     ? profiles.find((p) => p.id === placeRequest.profile_id)?.name
       || groupActive.members.find((m) => m.profile_id === placeRequest.profile_id)?.profile_name
@@ -3268,6 +3281,12 @@ function App() {
                   active={activeConnection}
                   busy={labBusy || batchRunning}
                   onUse={applyConnection}
+                  onTested={(tested) => {
+                    // Testing the connection in use is opening it: the same
+                    // endpoint and the same password, because the read that follows
+                    // signs in with the one in use, not with the one typed in the test.
+                    if (testOpens(tested, requestRef.current)) setOpenedKey(openedEndpoint(tested));
+                  }}
                   loading={!profilesLoaded && !profilesFailed}
                   loadError={profilesFailed}
                   onActiveDeleted={() => applyConnection("", { ...defaultLab().connection, name: "", host: "", user: "", database: "", ssl_ca: "" }, "")}
@@ -3321,7 +3340,15 @@ function App() {
                 onStateChange={reportEditor}
                 onTabsNow={tabsNow}
                 onBusyChange={setLabBusy}
-                onConnected={(via) => { if (queryRequestRef.current && connectionKey(via) === connectionKey(queryRequestRef.current)) setConnectRevision(n => n + 1); }}
+                onConnected={(via, how) => {
+                  if (queryRequestRef.current && connectionKey(via) === connectionKey(queryRequestRef.current)) {
+                    setOpenedKey(openedEndpoint(via));
+                    // A Run that opens a session is not a reconnect: the account was
+                    // read when the connection was chosen, and a new tab's first Run
+                    // must not sign in again. Reconnect (editor/open) reads it again.
+                    if (how === "open") setConnectRevision(n => n + 1);
+                  }
+                }}
                 onCapture={capture}
                 onCompareCaptures={async (before, after) => {
                   const left = await capture(before.capture, before.name, { open: false });

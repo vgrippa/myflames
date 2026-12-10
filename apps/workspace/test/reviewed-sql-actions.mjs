@@ -42,7 +42,7 @@ const extra = {
   '/api/editor/close': request => { calls.push(['close', request]); return { ...body({ closed: true, session: null }), delay: closeDelay }; },
   '/api/editor/stop': request => { calls.push(['stop', request]); phase = 'complete'; phases.set(request.tab_id, phase); return body({ stopped: true }); },
 };
-const h = await open('/api/live/tables', 'reviewed-sql-actions', extra);
+const h = await open('/api/live/tables', 'reviewed-sql-actions', extra, { useConnection: true });
 const { page, state } = h;
 await fs.mkdir(h.shots, { recursive: true });
 state.fallback = body(tables);

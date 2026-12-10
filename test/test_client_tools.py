@@ -1671,6 +1671,22 @@ class EndpointTests(unittest.TestCase):
         ct.remember_server(key, 'mysql', '2.7.3')
         self.assertEqual(ct.server_facts(key)['engine'], 'mariadb')
 
+    def test_known_server_reads_only_remembered_facts_by_endpoint(self):
+        options = dict(host='db', port=3307, user='first', password='not-a-real-secret')
+        self.assertIsNone(ct.known_server(options))
+        ct.remember_server(ct.endpoint_key(options), 'mysql', '8.4.14')
+        # User, password and TLS are not identity; another port is another server.
+        self.assertEqual(ct.known_server(dict(host='db', port=3307, user='second')),
+                         dict(engine='mysql', version='8.4.14'))
+        self.assertIsNone(ct.known_server(dict(host='db', port=3306)))
+        # An independent copy: changing it never changes what is remembered.
+        ct.known_server(options)['engine'] = 'changed'
+        self.assertEqual(ct.known_server(options)['engine'], 'mysql')
+        # Answered but unidentified is not a known server.
+        ct.remember_unidentified_server(ct.endpoint_key(dict(host='proxy', port=6032)))
+        self.assertIsNone(ct.known_server(dict(host='proxy', port=6032)))
+        self.assertIsNone(ct.known_server(None))
+
     def test_lru_eviction_at_256_and_read_recency(self):
         for i in range(256):
             ct.remember_server(i, 'mysql', '8.4.3')
