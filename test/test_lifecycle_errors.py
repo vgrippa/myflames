@@ -742,7 +742,7 @@ class ShellProgramDataLineTests(unittest.TestCase):
             self.PREFIX + 'x' * 513,
             self.LINE + '\n' + self.DENIED,
             self.LINE + '\r',
-        )
+        ) + tuple(self.PREFIX + 'a' + brk + 'b' for brk in ('\r', '\n', '\x0b', '\x0c', '\x85', '\u2028', '\u2029'))
         for line in expected:
             with self.subTest(line=line[:80]):
                 self.assertTrue(lc._expected_shell_stderr(line, 0))
@@ -809,7 +809,9 @@ class ShellProgramDataLineTests(unittest.TestCase):
         prefix, bound = found[0]
         self.assertTrue(prefix.endswith(': ') and not prefix.endswith('  '))
         self.assertEqual(re.sub(r'[A-Za-z :]', '', prefix), '')  # plain text: no regular expression syntax
-        self.assertEqual(lc._SHELL_PROGRAMDATA_LINE.pattern, prefix + r'[^\r\n]{1,%s}\Z' % bound)
+        self.assertEqual(lc._SHELL_PROGRAMDATA_LINE.pattern,
+                         prefix + '[^\r\n\x0b\x0c\x85\u2028\u2029]{1,%s}\\Z' % bound)
+        self.assertIn('Line breaks there are CR, LF, VT, FF, NEL (U+0085), U+2028 and U+2029', reference)
         self.assertTrue(self.LINE.startswith(prefix))
 
     @unittest.skipUnless(os.name == 'posix', 'runs a fake mysqlsh script through its shebang')

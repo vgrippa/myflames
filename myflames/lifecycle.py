@@ -256,7 +256,10 @@ _NOTE_PREFIX = re.compile(r'(?:NOTE|WARNING|INFO):', re.I)
 # user can create. The rest of the line is Windows' own, possibly translated,
 # error text. DEVELOPER_REFERENCE holds the prefix as the one source the
 # workspace's Shell output panel also reads (a test keeps them equal).
-_SHELL_PROGRAMDATA_LINE = re.compile(r'Error when gathering the PROGRAMDATA folder path: [^\r\n]{1,512}\Z')
+# The tail has no character a browser draws as a line break (CR, LF, VT, FF,
+# NEL, U+2028, U+2029), the set the workspace's Shell output panel rejects too.
+_SHELL_PROGRAMDATA_LINE = re.compile('Error when gathering the PROGRAMDATA folder path: '
+                                     '[^\r\n\x0b\x0c\x85\u2028\u2029]{1,512}\\Z')
 
 
 def _expected_shell_stderr(line, index):
