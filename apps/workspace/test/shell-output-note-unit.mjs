@@ -39,6 +39,11 @@ assert.equal(isExpectedShellStderrLine(`${P.toLowerCase()}tail`), false, "case-s
 assert.equal(isExpectedShellStderrLine(`${P.toUpperCase()}tail`), false);
 assert.equal(isExpectedShellStderrLine(`${P}two\nlines`), false, "a line break never matches");
 assert.equal(isExpectedShellStderrLine(`${P}two\rlines`), false);
+assert.equal(isExpectedShellStderrLine(`${P}two\vlines`), false, "VT ends the match");
+assert.equal(isExpectedShellStderrLine(`${P}two\flines`), false, "FF ends the match");
+assert.equal(isExpectedShellStderrLine(`${P}two\u0085lines`), false, "NEL ends the match");
+assert.equal(isExpectedShellStderrLine(`${P}two\u2028lines`), false, "LINE SEPARATOR ends the match");
+assert.equal(isExpectedShellStderrLine(`${P}two\u2029lines`), false, "PARAGRAPH SEPARATOR ends the match");
 assert.equal(isExpectedShellStderrLine(""), false);
 assert.equal(EXPECTED_SHELL_STDERR_NOTE,
   "Expected on Windows: MySQL Shell could not locate the shared ProgramData folder because myflames starts it without SystemDrive. This does not affect the action.");

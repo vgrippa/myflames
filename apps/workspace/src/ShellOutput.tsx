@@ -70,7 +70,8 @@ export function isExpectedShellStderrLine(text: string): boolean {
   const tail = text.slice(EXPECTED_SHELL_STDERR_PREFIX.length);
   // Characters are counted as code points, like the backend's Python check.
   const chars = Array.from(tail).length;
-  return chars >= 1 && chars <= EXPECTED_SHELL_STDERR_TAIL_MAX && !/[\r\n]/.test(tail);
+  // Any character a browser draws as a line break ends the match, not only CR and LF.
+  return chars >= 1 && chars <= EXPECTED_SHELL_STDERR_TAIL_MAX && !/[\r\n\v\f\u0085\u2028\u2029]/.test(tail);
 }
 
 /** Index of the stderr line that gets the note, or -1. MySQL Shell prints the real
