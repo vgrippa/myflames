@@ -1692,7 +1692,7 @@ class LifecycleJob(object):
             self.result = _report_safe(self.work(self), self.passwords)
             self.state = 'cancelled' if self.cancelled.is_set() else 'done'
         except (Exception, KeyboardInterrupt) as exc:
-            if self.cancelled.is_set():
+            if self.cancelled.is_set() and not getattr(exc, 'kills_waited', False):
                 self._wait_for_kills()
             code = exc.server_error_code if hasattr(exc, 'server_error_code') else dbops.error_code(str(exc))
             self.error = _safe(self._failure_message(exc), self.passwords)
@@ -1869,15 +1869,26 @@ class LifecycleJob(object):
         KILL QUERY (a new SSH tunnel to open first) never delays stopping the
         tool. Returns (thread, outcome) with outcome['sent'] set to its result
         when it ends, or None without a session."""
-        connection_id, session = self._session()
-        if not connection_id:
-            return None
+        with self.lock:
+            connection_id, session = self._session()
+            if not connection_id:
+                return None
+            # Counted before the thread starts, so a job that waits for KILL
+            # QUERY answers (_wait_for_kills) never misses this one.
+            self._kills_running += 1
         outcome = {}
 
         def kill():
-            outcome['sent'] = self._kill_query(connection_id, session)
+            try:
+                outcome['sent'] = self._kill_query_now(connection_id, session)
+            finally:
+                self._kill_done()
         thread = threading.Thread(target=kill, name='lifecycle-kill-query', daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            self._kill_done()
+            raise
         return thread, outcome
 
     def _signal(self, sig):
@@ -2146,8 +2157,8 @@ class LifecycleJob(object):
         tunnel_lost = False
         try:
             while proc.poll() is None:
-                if timeout and time.monotonic() - started > timeout:
-                    self.cancel()
+                if timeout and time.monotonic() - started > timeout and not self.cancelled.is_set():
+                    self.cancel()  # Once: the loop below stops the tool.
                 if output_file is not None and time.monotonic() - measured >= 0.5:
                     measured = time.monotonic()
                     self._measure(output_file)
@@ -2216,6 +2227,9 @@ class LifecycleJob(object):
                 unconfirmed = thread.is_alive() or outcome.get('sent') is not True
             error = self._tunnel_closed(argv, tunnel, unconfirmed, marker_seen)
             error.marker_seen = marker_seen
+            # Already waited for (TUNNEL_KILL_WAIT_SECONDS above): a Cancel
+            # that came during that wait does not make _run wait again.
+            error.kills_waited = True
             raise error
         from .connector import _client_text
         stdout = _client_text(captured['stdout'])
