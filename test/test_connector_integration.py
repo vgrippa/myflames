@@ -540,7 +540,7 @@ class BaseLiveServerTest(unittest.TestCase):
         lc, job, server, connection, tool, errors = self._lifecycle()
         shell = lc._tool(lc.detect_tools(), "mysqlsh")
         if not shell.get("available"):
-            self.skipTest("MySQL Shell is not installed")
+            self.skipTest("mysqlsh is not installed")
         outcome = {}
 
         def run():
