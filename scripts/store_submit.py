@@ -1018,7 +1018,8 @@ def _os_problem(err):
 
 
 def _check_listing_entry(info, last, max_bytes):
-    if stat.S_ISLNK(info.st_mode):
+    # Windows reports a directory junction (a reparse point) as a folder, not a symlink.
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise _ListingFileProblem("symlink")
     if not last and not stat.S_ISDIR(info.st_mode):
         raise _ListingFileProblem("missing")

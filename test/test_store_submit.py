@@ -10,10 +10,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 import urllib.error
@@ -2927,6 +2929,22 @@ class _ListingOpenGuards:
         _swap_before_open(self, _file_open("listing.json"), swap)
         self.refused("Store listing %s cannot be read (" % self.path)
 
+    def test_screenshots_folder_that_is_a_symlink_is_refused(self):
+        shots = os.path.join(self.base, "screenshots")
+        elsewhere = os.path.join(self.parent, "elsewhere")
+        shutil.copytree(shots, elsewhere)
+        shutil.rmtree(shots)
+        os.symlink(elsewhere, shots)
+        with self.assertRaises(submit.Refused):
+            submit.load_store_listing(self.path)
+
+    def test_a_reparse_point_counts_as_a_symlink(self):
+        junction = types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_size=0,
+                                         st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with self.assertRaises(submit._ListingFileProblem) as ctx:
+            submit._check_listing_entry(junction, False, 100)
+        self.assertEqual(ctx.exception.args[0], "symlink")
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
     def test_fifo_swapped_in_before_open_is_refused_without_blocking(self):
         def swap(flags):
@@ -3029,9 +3047,34 @@ class ListingOpenGuardsWithoutDirFdTest(_ListingOpenGuards, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        patcher = mock.patch.object(submit, "_LISTING_OPEN_BY_DIR_FD", False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # Windows: no dir_fd, no O_NOFOLLOW, no O_NONBLOCK.
+        for name, value in (("_LISTING_OPEN_BY_DIR_FD", False), ("_O_NOFOLLOW", 0), ("_O_NONBLOCK", 0)):
+            patcher = mock.patch.object(submit, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # Without O_NOFOLLOW the guarantee is that the file read is the file checked: a symlink to
+    # the same file swapped in before the open reads that same file.
+    def test_image_open_does_not_follow_a_symlink_to_the_same_file(self):
+        def swap(flags):
+            os.link(self.icon, os.path.join(self.base, "icon-keep.png"))
+            os.remove(self.icon)
+            os.symlink("icon-keep.png", self.icon)
+
+        _swap_before_open(self, _file_open("icon-300.png"), swap)
+        submit.load_store_listing(self.path)
+
+    def test_listing_open_does_not_follow_a_symlink_to_the_same_file(self):
+        def swap(flags):
+            os.link(self.path, os.path.join(self.base, "listing-keep.json"))
+            os.remove(self.path)
+            os.symlink("listing-keep.json", self.path)
+
+        _swap_before_open(self, _file_open("listing.json"), swap)
+        submit.load_store_listing(self.path)
+
+    def test_fifo_swapped_in_before_open_is_refused_without_blocking(self):
+        self.skipTest("Windows has no FIFO and no O_NONBLOCK; the dir_fd path covers it")
 
 
 class ListingCommitBindingTest(StoreSubmitTestBase):

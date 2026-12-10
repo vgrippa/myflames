@@ -1864,7 +1864,10 @@ so the client secret stays in reviewed stdlib code.
     `O_DIRECTORY | O_NOFOLLOW` and must be the folder checked, and the file is
     opened with `O_NOFOLLOW | O_NONBLOCK` and must be the regular file checked
     (same device and inode), so a file, folder, symlink or FIFO put in its
-    place in between is refused. The file is at most 50 MB (52,428,800 bytes),
+    place in between is refused. Where `dir_fd` is unavailable (Windows), each
+    part is checked with `lstat` (a symlink or a reparse point such as a
+    directory junction is refused) and the file opened must be the file checked
+    (same device and inode). The file is at most 50 MB (52,428,800 bytes),
     and each file (by path and by device and inode) is used once.
     `listing.json` is opened the same way from its folder. With the default
     path, the listing folder, once every link is resolved, must be
