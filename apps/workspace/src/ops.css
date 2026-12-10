@@ -461,15 +461,13 @@
   flex: 1;
   min-width: 0;
 }
-/* Note beside an expected stderr line (isExpectedShellStderrLine): muted, on its
-   own row under the line text, never the danger tone. */
-.shell-output-line.has-note { flex-wrap: wrap; }
+/* Note under the expected stderr line (expectedNoteIndex): its own row on the log
+   background, not the stderr tint, in the secondary ink for 4.5:1 contrast. */
 .shell-output-note {
-  flex: 0 0 100%;
   font-family: var(--font-sans);
   font-size: var(--text-xs);
   line-height: var(--leading-sm);
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   user-select: none;
 }
 .shell-output-sr {

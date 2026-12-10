@@ -60,7 +60,7 @@ class TestGate5Fixes(TempHome):
                 t16 = _best_cpu_time(dbops.redact, s16)
                 t65 = _best_cpu_time(dbops.redact, s65)
                 # Absolute bounds leave room for slower CI runners (CPU time there is
-                # about 4.5 times this Mac's); the ratio check below is what catches a
+                # about 4.5 times a developer Mac's); the ratio check below is what catches a
                 # return to quadratic work (about 16 times for 4 times the text).
                 self.assertLess(t16, 0.5, "%s 16384 took %.3fs" % (keyword, t16))
                 self.assertLess(t65, 2.0, "%s 65536 took %.3fs" % (keyword, t65))

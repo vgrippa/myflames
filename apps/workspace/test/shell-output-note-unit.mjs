@@ -8,7 +8,7 @@ import { build } from "esbuild";
 
 const result = await build({
   stdin: {
-    contents: `export { isExpectedShellStderrLine, EXPECTED_SHELL_STDERR_PREFIX,
+    contents: `export { isExpectedShellStderrLine, expectedNoteIndex, EXPECTED_SHELL_STDERR_PREFIX,
       EXPECTED_SHELL_STDERR_TAIL_MAX, EXPECTED_SHELL_STDERR_NOTE } from './src/ShellOutput';`,
     loader: "tsx", resolveDir: new URL("..", import.meta.url).pathname,
   },
@@ -18,7 +18,7 @@ const result = await build({
 });
 const out = { exports: {} };
 new Function("require", "module", "exports", result.outputFiles[0].text)(createRequire(import.meta.url), out, out.exports);
-const { isExpectedShellStderrLine, EXPECTED_SHELL_STDERR_PREFIX, EXPECTED_SHELL_STDERR_TAIL_MAX, EXPECTED_SHELL_STDERR_NOTE } = out.exports;
+const { isExpectedShellStderrLine, expectedNoteIndex, EXPECTED_SHELL_STDERR_PREFIX, EXPECTED_SHELL_STDERR_TAIL_MAX, EXPECTED_SHELL_STDERR_NOTE } = out.exports;
 
 // Matcher.
 const P = "Error when gathering the PROGRAMDATA folder path: ";
@@ -40,6 +40,21 @@ assert.equal(isExpectedShellStderrLine(`${P.toUpperCase()}tail`), false);
 assert.equal(isExpectedShellStderrLine(`${P}two\nlines`), false, "a line break never matches");
 assert.equal(isExpectedShellStderrLine(`${P}two\rlines`), false);
 assert.equal(isExpectedShellStderrLine(""), false);
+assert.equal(EXPECTED_SHELL_STDERR_NOTE,
+  "Expected on Windows: MySQL Shell could not locate the shared ProgramData folder because myflames starts it without SystemDrive. This does not affect the action.");
+
+// Which stderr line gets the note: only the first, only on Windows, never when truncated.
+const real = `${P}The system cannot find the path specified. (3)`;
+assert.equal(expectedNoteIndex(`${real}\n`, false, true), 0, "the real line as line 0 on Windows");
+assert.equal(expectedNoteIndex(`${real}\r\nWARNING: later\n`, false, true), 0, "CRLF input");
+assert.equal(expectedNoteIndex(`${real}\n`, false, false), -1, "not on another platform");
+assert.equal(expectedNoteIndex(`${real}\n`, true, true), -1, "never when stderr is truncated");
+assert.equal(expectedNoteIndex(`WARNING: first\n${real}\n`, false, true), -1, "a matching line at index 1 gets none");
+assert.equal(expectedNoteIndex(`ERROR: x\n${P}' (MySQL Error 3100) failed`, false, true), -1,
+  "server error text with a line break and the prefix gets none");
+assert.equal(expectedNoteIndex(`\n${real}`, false, true), -1, "an empty first line pushes it to index 1");
+assert.equal(expectedNoteIndex("", false, true), -1);
+assert.equal(expectedNoteIndex(`${P}`, false, true), -1, "an empty tail gets none");
 assert.match(EXPECTED_SHELL_STDERR_NOTE, /^Expected on Windows: /);
 assert.doesNotMatch(EXPECTED_SHELL_STDERR_NOTE, /—/, "no em dash in the note");
 
@@ -50,9 +65,11 @@ assert.equal(sentences.length, 1, "DEVELOPER_REFERENCE holds exactly one 'Expect
 const m = /Expected MySQL Shell line prefix: `([^`]+)` \(([^)]*)\)/.exec(sentences[0]);
 assert.ok(m, "the canonical sentence keeps its form: prefix in a code span, rule in parentheses");
 assert.equal(m[1], EXPECTED_SHELL_STDERR_PREFIX, "documented prefix equals the exported constant");
-const bound = /followed by 1 to (\d+) characters/.exec(m[2]);
-assert.ok(bound, "the canonical sentence states 'followed by 1 to N characters'");
-assert.equal(Number(bound[1]), EXPECTED_SHELL_STDERR_TAIL_MAX, "documented bound equals the exported constant");
+const bound = /followed by (\d+) to (\d+) characters/.exec(m[2]);
+assert.ok(bound, "the canonical sentence states 'followed by N to M characters'");
+assert.equal(Number(bound[1]), 1, "documented lower bound is 1 (the matcher requires a non-empty tail)");
+assert.equal(Number(bound[2]), EXPECTED_SHELL_STDERR_TAIL_MAX, "documented upper bound equals the exported constant");
+assert.match(m[2], /with no line break/);
 assert.match(m[2], /exact and case-sensitive/);
 assert.match(m[2], /ending with one space/);
 assert.match(m[2], /from a line's first character/);
