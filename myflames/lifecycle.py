@@ -90,12 +90,30 @@ TUNNEL_CHECK_SECONDS = 2.0
 #: QUERY without an answer by then counts as not confirmed.
 TUNNEL_KILL_WAIT_SECONDS = 30.0
 #: The event line when KILL QUERY on the job's session is answered with the
-#: server's own "unknown thread id" after the identity guard passed
-#: (_session_already_ended).
+#: server's own "unknown thread id" after the guard on the identity the
+#: tool's own session printed passed (_session_already_ended).
 SESSION_ALREADY_ENDED = "The job's session on the server had already ended, so its statement is not running."
+#: The same for MySQL Shell, whose marker names only its main session: its
+#: worker sessions are not covered by that answer.
+SHELL_SESSION_ALREADY_ENDED = ("MySQL Shell's main session on the server had already ended; its other sessions may "
+                               'still be finishing their statements.')
 #: The identity guard of the job's KILL QUERY refused: the new connection
 #: reached another server, so no KILL QUERY ran (_kill_query).
 KILL_OTHER_SERVER = "The new connection reached a different server than the job's, so no KILL QUERY was sent."
+#: The event line when the identity the tool's own session printed with its
+#: session marker is not the one the job checked before it started
+#: (LifecycleJob._note_session_server). The job goes on; a cancel goes to the
+#: tool session's server.
+SESSION_OTHER_SERVER = ("The tool's own session is on a different server than the one myflames checked before the "
+                        'job started (a router or load balancer can send each login to another server). A cancel '
+                        "goes to the tool session's server.")
+#: Longest identity text accepted after a session marker's id: a MariaDB
+#: identity is at most 3 + 10 + 1 + 510 + 1 + 5 + 1 + 128 characters
+#: (_parse_session_identity); anything longer is not read.
+SESSION_IDENTITY_MAX = 700
+_SESSION_HEX = r'((?:[0-9A-F]{2})+)'
+_SESSION_MYSQL = re.compile(r':u:' + _SESSION_HEX)
+_SESSION_MARIADB = re.compile(r':m:([0-9]{1,10}):' + _SESSION_HEX + r':([0-9]{1,5}):' + _SESSION_HEX)
 DOC = 'https://dev.mysql.com/doc/refman/8.4/en/'
 SHELL_DOC = 'https://dev.mysql.com/doc/mysql-shell/9.6/en/mysql-shell-utilities-upgrade.html'
 # Intentionally limited metadata checks; dates verified in the versioned manual.
@@ -1222,26 +1240,143 @@ def _require_shell_python_mode(argv):
         raise LifecycleError('MySQL Shell lifecycle invocations must pass --py; refusing to start.')
 
 
+_MYSQL_FAMILY = ('mysql', 'percona', 'percona_server', 'pxc')
+
+
+def _session_identity_form(server):
+    """How the tool's own session prints its server's identity with its
+    marker, for a job bound to *server* ({'engine', 'identity'}): 'u' (the
+    MySQL family: @@global.server_uuid), 'm' (MariaDB: @@global.server_id,
+    @@global.hostname, @@global.port, @@global.version), the fields
+    dbops.target_session_guard compares; None (only CONNECTION_ID()) when the
+    job is not bound or its server reported no valid UUID (such as Readyset),
+    so the marker query never names a variable that server may lack."""
+    if not server:
+        return None
+    engine = server.get('engine')
+    if engine == 'mariadb':
+        return 'm'
+    uuid_value = (server.get('identity') or {}).get('server_uuid')
+    if engine in _MYSQL_FAMILY and isinstance(uuid_value, str) and dbops._TARGET_UUID.fullmatch(uuid_value):
+        return 'u'
+    return None
+
+
+def _session_marker_select(server):
+    """The CONCAT arguments after a session marker: the session's id, then
+    its server's identity in the exact form _parse_session_identity reads
+    (numbers as digits, text as HEX so host names and versions can carry no
+    separator, line break or second marker)."""
+    form = _session_identity_form(server)
+    if form == 'u':
+        return "CONNECTION_ID(),':u:',HEX(@@global.server_uuid)"
+    if form == 'm':
+        return ("CONNECTION_ID(),':m:',@@global.server_id,':',HEX(@@global.hostname),':',@@global.port,':',"
+                "HEX(@@global.version)")
+    return 'CONNECTION_ID()'
+
+
+def _session_marker_statement(job):
+    """The mysql or mariadb client's first statement: one line that prints
+    the job's marker, its session id and (bound jobs) its server's identity."""
+    return TAG + "SELECT CONCAT('%s',%s);\n" % (job.marker, _session_marker_select(job.target_server))
+
+
+def _session_marker_query(job):
+    """The query MySQL Shell's script runs for the same line (_shell_script):
+    always one CONCAT, never the exact text ``SELECT CONNECTION_ID()``, which
+    ProxySQL answers itself with its own frontend session id
+    (lib/MySQL_Session.cpp, SELECT_CONNECTION_ID); the CONCAT goes to the
+    server, so the id and the identity come from the same server session."""
+    return 'SELECT CONCAT(%s)' % _session_marker_select(job.target_server)
+
+
+def _unhex(text):
+    try:
+        return bytes.fromhex(text).decode('utf-8')
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _parse_session_identity(text, engine):
+    """The identity in *text* (what follows a session marker's id) for a job
+    bound to *engine*, or None. Server text is untrusted: only the exact form
+    _session_marker_select asks for, at most SESSION_IDENTITY_MAX characters,
+    and values dbops.target_session_guard accepts."""
+    if not isinstance(text, str) or len(text) > SESSION_IDENTITY_MAX:
+        return None
+    if engine in _MYSQL_FAMILY:
+        match = _SESSION_MYSQL.fullmatch(text)
+        identity = match and {'server_uuid': _unhex(match.group(1))}
+    elif engine == 'mariadb':
+        match = _SESSION_MARIADB.fullmatch(text)
+        identity = match and {'server_id': match.group(1), 'hostname': _unhex(match.group(2)),
+                              'port': match.group(3), 'version': _unhex(match.group(4))}
+    else:
+        return None
+    if not identity or any(value is None for value in identity.values()):
+        return None
+    try:
+        dbops.target_session_guard(engine, identity)
+    except Exception:
+        return None
+    return identity
+
+
+def _parse_session_marker(rest, engine):
+    """(connection_id, identity or None) from *rest*, the text after a job's
+    session marker, or None when it is not a session marker line. The id is
+    read as before (old marker form, an identity that does not parse); only
+    a parsed identity binds the KILL QUERY guard to the tool's own session
+    (LifecycleJob._kill_packet)."""
+    match = re.match(r'([0-9]{1,20})(?=:|\Z)', rest)
+    if not match:
+        return None
+    tail = rest[match.end():]
+    return int(match.group(1)), (_parse_session_identity(tail, engine) if tail else None)
+
+
+def _session_server_differs(server, identity):
+    """True when *identity* (the tool session's) names another server than
+    the job's bound *server* on the fields the identity guard compares."""
+    bound = server.get('identity') or {}
+    try:
+        if server.get('engine') == 'mariadb':
+            return (int(bound.get('server_id')) != int(identity['server_id'])
+                    or str(bound.get('hostname')) != identity['hostname']
+                    or int(bound.get('port')) != int(identity['port'])
+                    or str(bound.get('version')) != identity['version'])
+        return str(bound.get('server_uuid') or '').lower() != identity['server_uuid'].lower()
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
 def _session_already_ended(exc, connection_id, packet_lines):
     """True when *exc* is the server's own answer that no session has
     *connection_id*, given after the identity guard of the job's KILL QUERY
     packet passed: ERROR 1094 (ER_NO_SUCH_THREAD, "Unknown thread id: N"), which
     the session's end explains (the tool stopped and its connection closed
-    first, or the statement finished).
+    first, or the statement finished). The caller (_kill_query) takes it as
+    the session's end only when the guard compared the identity the tool's
+    own session printed (_kill_packet); the preflight's identity proves
+    nothing about a session that a router may have put on another server.
 
     KILL QUERY <id> answers 1094 only when no thread has that id (MySQL
     sql/sql_parse.cc kill_one_thread, MariaDB sql/sql_parse.cc kill_one_thread);
     a session the account may not end is 1095 (ER_KILL_DENIED_ERROR), a
     different case that stays "could not be confirmed", as does any client
     error (2000-2999), a tunnel or time-limit failure and any other text.
-    The same standard as the Query editor's Stop (editor_session._send_kill):
-    every acknowledgement of the packet's guard is among exc.guard_markers (the
-    server compared the job's own identity, so the new connection reached the
-    job's server and the 1094 is that server's), the code is dbops.error_code
-    of the diagnostic without echoed SQL, and the text names this id (the
-    message carries it in every language). Without a guarded packet
-    (*packet_lines* is None: no usable identity) nothing is acknowledged, so a
-    1094 is never taken as the session's end.
+    The same reading of the 1094 answer as the Query editor's Stop
+    (editor_session._send_kill), which also checks that the session is still
+    its own (ownership); the job does not: every acknowledgement of the packet's guard is among exc.guard_markers (the
+    server compared the identity, so the new connection reached that server
+    and the 1094 is that server's), the client's own `ERROR 1094 (...) at line
+    n:` line (dbops._TARGET_ERROR, without echoed SQL) and, in the server's
+    message after that prefix, this id as the last number (the message
+    carries %lu as its only number in every language of both engines'
+    errmsg files). Without a guarded packet (*packet_lines* is None: no
+    usable identity) nothing is acknowledged, so a 1094 is never taken as the
+    session's end.
     """
     if packet_lines is None or not isinstance(exc, ConnectorError):
         return False
@@ -1249,9 +1384,11 @@ def _session_already_ended(exc, connection_id, packet_lines):
     if not markers or not all(marker in getattr(exc, 'guard_markers', ()) for marker in markers):
         return False
     diagnostic = dbops.target_error_text(exc)
-    if dbops.error_code(diagnostic) != 1094:
+    match = dbops._TARGET_ERROR.match(diagnostic)
+    if match is None or int(match.group(1)) != 1094:
         return False
-    return re.search(r'(?<![0-9])%d(?![0-9])' % connection_id, diagnostic) is not None
+    numbers = re.findall(r'[0-9]+', diagnostic[match.end():].split('\n', 1)[0])
+    return bool(numbers) and int(numbers[-1]) == connection_id
 
 
 class LifecycleJob(object):
@@ -1293,8 +1430,18 @@ class LifecycleJob(object):
         self.tool_started = False
         self.connection_id = None
         #: {'engine', 'identity'} of the server this job's connection reached
-        #: (bind_server), which binds its KILL QUERY to that same server.
+        #: (bind_server): the guard of its KILL QUERY when the tool's own
+        #: session printed no identity (session_server).
         self.target_server = None
+        #: {'engine', 'identity'} the tool's own session printed with its
+        #: marker (_parse_session_marker), for the session connection_id
+        #: names: the server its KILL QUERY is bound to. None without one.
+        self.session_server = None
+        #: True when that marker came from MySQL Shell, whose marker names only
+        #: its main session (its worker sessions have their own).
+        self.session_shell = False
+        self._tool_shell = False
+        self._noted_servers = []
         self.thread = None
         self.marker = 'myflames_job_' + self.id + ':'
         self._guard_marker = None
@@ -1347,12 +1494,26 @@ class LifecycleJob(object):
         # Control data must be consumed before any password replacement. Even
         # a one-character password may overlap the marker or session number.
         raw = str(text)
-        if stream in ('stdout', 'status') and re.fullmatch(re.escape(self.marker) + r'[0-9]+', raw):
+        if stream in ('stdout', 'status') and raw.startswith(self.marker):
+            # The job's own marker line (random per job): never logged. Its
+            # identity text comes from the server and is read only in its
+            # exact form (_parse_session_marker).
             with self.lock:
-                self.connection_id = int(raw[len(self.marker):])
+                bound = self.target_server
+            parsed = _parse_session_marker(raw[len(self.marker):], bound['engine'] if bound else None)
+            if parsed is None:
+                return
+            connection_id, identity = parsed
+            session = {'engine': bound['engine'], 'identity': identity} if identity is not None else None
+            with self.lock:
+                self.connection_id = connection_id
+                self.session_server = session
+                self.session_shell = self._tool_shell
                 self._run_marker_seen = True
                 if self.restore_started_state is not None:
                     self.partial_state = self.restore_started_state
+            if session is not None:
+                self._note_session_server(bound, identity)
             if self.cancelled.is_set():
                 self._kill_query()
             return
@@ -1484,6 +1645,7 @@ class LifecycleJob(object):
                 if isinstance(self.result, dict):
                     self.result['audit_id'] = self.audit.id
             self.process, self.connection_id = None, None
+            self.session_server, self.session_shell = None, False
             self.ended = time.monotonic()
 
     def check_cancel(self):
@@ -1492,49 +1654,83 @@ class LifecycleJob(object):
 
     def bind_server(self, server):
         """Remember the identity of the server this job's connection reached
-        (a read_server result), so that KILL QUERY on the job's session is
-        sent only to that server (_kill_packet). A job never bound still
-        cancels, with the bare statement."""
+        (a read_server result). Its engine says which identity the tool's own
+        session prints with its marker (_session_marker_select), and it
+        guards the job's KILL QUERY when that session printed none
+        (_kill_packet). A job never bound still cancels, with the bare
+        statement."""
         try:
             self.target_server = {'engine': server['engine'], 'identity': dict(server['identity'])}
         except (KeyError, TypeError, ValueError):
             pass
 
-    def _kill_packet(self, connection_id):
-        """(script, packet_lines) for KILL QUERY *connection_id*: one packet
-        whose first statement compares the server's identity with the job's
+    def _note_session_server(self, bound, identity):
+        """One event line, once per server, when the tool's own session is on
+        a server other than the one the job checked (bound). The job goes on:
+        whether to refuse it is a separate decision."""
+        if not _session_server_differs(bound, identity):
+            return
+        key = sorted(identity.items())
+        with self.lock:
+            if key in self._noted_servers:
+                return
+            self._noted_servers.append(key)
+        self.emit(SESSION_OTHER_SERVER)
+
+    def _session(self):
+        """(connection_id, (session_server, session_shell)) read together."""
+        with self.lock:
+            return self.connection_id, (self.session_server, self.session_shell)
+
+    def _kill_packet(self, connection_id, session_server=None):
+        """(script, packet_lines, confirms) for KILL QUERY *connection_id*: one
+        packet whose first statement compares the server's identity
         (dbops.target_session_guard, the guard reviewed writes use), so a new
         connection that a router or a failover sends to another server kills
-        nothing there. (statement, None) when the identity cannot be used
-        (never bound, a missing UUID, a host name the guard cannot compare):
-        the cancel is never skipped for that."""
+        nothing there. The identity is the one the tool's own session printed
+        (*session_server*); only then can a 1094 answer mean that session
+        ended (*confirms*). Without it, the identity the job checked before it
+        started (bind_server), and without that, or when it cannot be used (a
+        missing UUID, a host name the guard cannot compare), the bare statement
+        (packet_lines None): the cancel is never skipped for that."""
         statement = TAG + 'KILL QUERY %d' % connection_id
-        server = self.target_server
-        if server:
-            try:
-                guard = dbops.target_session_guard(server['engine'], server['identity'])
-                return dbops.target_guarded_script(guard, [statement], engine=server['engine'])
-            except (ValueError, KeyError, TypeError):
-                pass
-        return statement, None
+        for server, confirms in ((session_server, True), (self.target_server, False)):
+            if server:
+                try:
+                    guard = dbops.target_session_guard(server['engine'], server['identity'])
+                    script, packet_lines = dbops.target_guarded_script(guard, [statement], engine=server['engine'])
+                    return script, packet_lines, confirms
+                except Exception:
+                    # Any failure to build a guard falls back (a session
+                    # identity always builds one: _parse_session_identity
+                    # checked it); the cancel itself is never skipped.
+                    pass
+        return statement, None, False
 
-    def _kill_query(self, connection_id=None):
+    def _kill_query(self, connection_id=None, session=None):
         # Only the job-owned session identified on its own stdout. Never use
         # a saved processlist id supplied by a caller. This is cancellation of
         # an already authorized operation, not an arbitrary kill endpoint.
-        # Shutdown passes the id it read before stopping the tool.
-        # Returns True once KILL QUERY ran or the job's own server said the
-        # session had already ended (_session_already_ended), False when it
-        # could not be confirmed or the guard found another server, None
-        # without a session to cancel.
-        connection_id = connection_id or self.connection_id
+        # Shutdown passes the id and session it read before stopping the tool.
+        # Returns True once KILL QUERY ran or the tool session's own server
+        # said the session had already ended (_session_already_ended), False
+        # when it could not be confirmed or the guard found another server,
+        # None without a session to cancel.
+        if session is None:
+            current, session = self._session()
+            if connection_id is None:
+                connection_id = current
+            elif connection_id != current:
+                session = (None, False)
         if not connection_id:
             return None
-        script, packet_lines = self._kill_packet(connection_id)
+        session_server, shell = session
+        script, packet_lines, confirms = self._kill_packet(connection_id, session_server)
         for attempt in (1, 2):
             try:
                 with _connect(self.factory, self.connection) as conn:
                     conn.run(script, extra_flags=list(dbops.WRITE_CLIENT_FLAGS), timeout=5)
+                self.cancel_error = ''
                 return True
             except Exception as exc:
                 if attempt == 1 and getattr(exc, 'retired', False):
@@ -1542,15 +1738,17 @@ class LifecycleJob(object):
                     # listener check and retired it (ssh_tunnel, check (c)):
                     # the next use opens a new, checked tunnel on a new port.
                     continue
-                if _session_already_ended(exc, connection_id, packet_lines):
-                    # The job's own server answered that no session has this
-                    # id, so the job's statement is not running.
-                    self.emit(SESSION_ALREADY_ENDED)
+                if confirms and _session_already_ended(exc, connection_id, packet_lines):
+                    # The server the tool's session printed answered that no
+                    # session has this id, so its statement is not running.
+                    # MySQL Shell's marker names only its main session.
+                    self.cancel_error = ''
+                    self.emit(SHELL_SESSION_ALREADY_ENDED if shell else SESSION_ALREADY_ENDED)
                     return True
                 refusal = dbops.target_guard_failed(exc, packet_lines) if packet_lines is not None else None
                 if refusal and refusal['outcome'] == 'identity_mismatch':
                     # The guard refused before its acknowledgement: the server
-                    # that answered is not the job's, and the packet's
+                    # that answered is not the session's, and the packet's
                     # KILL QUERY did not run there.
                     self.cancel_error = KILL_OTHER_SERVER
                     self.emit(KILL_OTHER_SERVER)
@@ -1565,13 +1763,13 @@ class LifecycleJob(object):
         KILL QUERY (a new SSH tunnel to open first) never delays stopping the
         tool. Returns (thread, outcome) with outcome['sent'] set to its result
         when it ends, or None without a session."""
-        connection_id = self.connection_id
+        connection_id, session = self._session()
         if not connection_id:
             return None
         outcome = {}
 
         def kill():
-            outcome['sent'] = self._kill_query(connection_id)
+            outcome['sent'] = self._kill_query(connection_id, session)
         thread = threading.Thread(target=kill, name='lifecycle-kill-query', daemon=True)
         thread.start()
         return thread, outcome
@@ -1661,16 +1859,25 @@ class LifecycleJob(object):
         # retired: the tunnel may still run, so not "closed".
         message = ('The SSH tunnel through %s could no longer be used while the job ran, so myflames stopped %s. '
                    'Nothing more was sent through the tunnel.' % (host, name))
-        if unconfirmed:
+        # MySQL Shell runs its work on sessions of its own besides the main
+        # session its marker names, the only one KILL QUERY reaches.
+        shell = name == 'MySQL Shell'
+        if unconfirmed and shell:
+            message += (" Cancelling the statement of MySQL Shell's main session on the server could not be "
+                        'confirmed, so it may still be running, and its other sessions may still be finishing '
+                        'their statements.')
+        elif unconfirmed:
             message += (" Cancelling the job's statement on the server could not be confirmed, so it may still be "
                         'running.')
+        elif shell:
+            message += " MySQL Shell's other sessions on the server may still be finishing their statements."
         # A restore writes once its load began (restore_started_state is set
         # then); its preflight's MySQL Shell dryRun before that changes nothing.
         writes = self.operation == 'clone' or (self.operation == 'restore' and self.restore_started_state is not None)
         if writes:
             message += (' The server may hold a partial %s: check it before trying again.'
                         % ('restore' if self.operation == 'restore' else 'clone'))
-        elif unconfirmed:
+        elif unconfirmed or shell:
             message += ' Check the server before trying again.'
         else:
             message += ' Try again.'
@@ -1724,6 +1931,8 @@ class LifecycleJob(object):
                 guard()  # Last check before a tool may open its own sessions.
             if is_shell:
                 _require_shell_python_mode(command)
+            with self.lock:
+                self._tool_shell = is_shell
             # Leave false when the login guard refuses the first tool. Set
             # before spawning: process registration can fail after it starts.
             self.tool_started = True
@@ -1863,6 +2072,7 @@ class LifecycleJob(object):
             with self.lock:
                 marker_seen = self._run_marker_seen
                 self.process, self.connection_id = None, None
+                self.session_server, self.session_shell = None, False
                 self._echo_stderr = None
             if groups is not None:
                 groups.settle(proc.pid)
@@ -1994,9 +2204,13 @@ def _shell_script(job, expression):
     # Python print ends and flushes the marker line before the utility runs,
     # so cancellation can identify this session while the operation is busy.
     # ClassicSession gained get_connection_id() only in Shell 9.0.0; reading
-    # CONNECTION_ID() over SQL works on Shell 8.0, 8.4 and 9.x.
-    return 'print(%s + str(session.run_sql("SELECT CONNECTION_ID()").fetch_one()[0]), flush=True)\n%s\n' % (
-        _shell_literal(job.marker), expression)
+    # CONNECTION_ID() over SQL works on Shell 8.0, 8.4 and 9.x. It is read in
+    # one CONCAT with the server's identity for a bound job
+    # (_session_marker_query); the value is server text, so a line break in
+    # it can never start a second line.
+    return ('print(%s + str(session.run_sql(%s).fetch_one()[0]).replace("\\r", " ").replace("\\n", " "), '
+            'flush=True)\n%s\n' % (_shell_literal(job.marker), _shell_literal(_session_marker_query(job)),
+                                    expression))
 
 
 def parse_upgrade_json(text):
@@ -2275,9 +2489,10 @@ def full_folder_path(path, required=True, pathmod=None, home=None):
     Browse, and the folder facts read one.
 
     A leading ``~`` (alone or before a separator) is the person's real home
-    folder (ssh_home, the one the default dump folder uses), never the
-    desktop backend's isolated HOME (a private folder inside the app's data);
-    ``~name`` is refused. An empty value is refused when *required*, else
+    folder, MYFLAMES_SSH_HOME (the one ssh_home and the default dump folder
+    use), never the desktop backend's isolated HOME (a private folder inside
+    the app's data): without an absolute MYFLAMES_SSH_HOME, ssh_home would
+    fall back to HOME, so ``~`` is refused then, as is ``~name``. An empty value is refused when *required*, else
     returned as '' for the caller's own message (a restore without a folder).
     """
     pathmod = pathmod or os.path
@@ -2293,8 +2508,9 @@ def full_folder_path(path, required=True, pathmod=None, home=None):
         if rest and rest[0] not in separators:
             raise ValueError(FULL_PATH_MESSAGE)
         if home is None:
-            from .ssh_tunnel import ssh_home
-            home = ssh_home()
+            home = os.environ.get('MYFLAMES_SSH_HOME') or ''
+            if not is_full_path(home):
+                raise ValueError(FULL_PATH_MESSAGE)
         rest = rest.lstrip(separators)
         path = pathmod.join(home, rest) if rest else home
     if not is_full_path(path, pathmod):
@@ -3715,7 +3931,7 @@ def restore_job(connection, plan, confirmed=False, typed_target=None, audit=None
             # An stdin prefix prints the actual executing session id before
             # streaming the dump. No password or SQL is put in -e/argv.
             with tempfile.TemporaryFile('w+b', dir=request['staging_directory']) as sql:
-                sql.write((TAG + "SELECT CONCAT('%s',CONNECTION_ID());\n" % job.marker).encode('utf-8'))
+                sql.write(_session_marker_statement(job).encode('utf-8'))
                 record = next(r for r in manifest['files'] if r['path'] == 'dump.sql')
                 job.step('Copying the reviewed dump.sql to staging.')
                 _copy_reviewed_file(request['directory'], record, sql, job)
@@ -4126,7 +4342,7 @@ def clone_job(donor_connection, recipient_connection, plan, confirmed=False, typ
         restarted = False
         client_error = None
         try:
-            marker_stmt = TAG + "SELECT CONCAT('%s',CONNECTION_ID());\n" % job.marker
+            marker_stmt = _session_marker_statement(job)
             clone_sql = clone_statement(donor_connection, request.get('data_directory'), request.get('require_ssl', True),
                                         redact=False, donor_address=donor_address)
             clone_args = (['--local-infile=0', '--batch', '--skip-column-names', '--unbuffered', '--skip-reconnect']
@@ -4340,14 +4556,13 @@ class LifecycleJobs(object):
             jobs.extend(self.runners)
         sessions = []
         for job in jobs:
-            with job.lock:
-                sessions.append((job, job.connection_id))
+            sessions.append((job,) + job._session())
             job.cancelled.set()
         # No tool starts from here on; one being started is listed first.
         self.groups.close_spawning()
-        for job, connection_id in sessions:
+        for job, connection_id, session in sessions:
             if connection_id:
-                thread = threading.Thread(target=job._kill_query, args=(connection_id,),
+                thread = threading.Thread(target=job._kill_query, args=(connection_id, session),
                                           name='lifecycle-kill-query', daemon=True)
                 thread.start()
                 self._kill_threads.append(thread)

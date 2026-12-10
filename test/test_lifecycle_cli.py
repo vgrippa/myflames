@@ -845,6 +845,30 @@ class Endpoints(Isolated):
             self.call('/api/lifecycle/dump-info', {'directory': '~/dumps'})
         info.assert_called_once_with(os.path.join(real, 'dumps'))
 
+    def test_a_tilde_without_an_absolute_real_home_is_refused_never_the_isolated_one(self):
+        """Without an absolute MYFLAMES_SSH_HOME, ssh_home would fall back to HOME, the backend's
+        isolated home: "~" and "~/dumps" are refused before anything else happens."""
+        isolated = os.path.join(os.path.realpath(self.tmp.name), 'isolated-home')
+        for real in (None, '', 'relative-home'):
+            env = {'HOME': isolated, 'USERPROFILE': isolated}
+            if real is not None:
+                env['MYFLAMES_SSH_HOME'] = real
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(lc, '_connect', side_effect=AssertionError('connected')), \
+                    mock.patch.object(lc, 'prepare_dump', side_effect=AssertionError('planned')), \
+                    mock.patch.object(lc, 'dump_info', side_effect=AssertionError('read')):
+                if real is None:
+                    os.environ.pop('MYFLAMES_SSH_HOME', None)
+                for typed in ('~', '~/dumps'):
+                    for path, payload in (('/api/lifecycle/prepare', {'operation': 'dump',
+                                                                      'connection': self.connection,
+                                                                      'directory': typed}),
+                                          ('/api/lifecycle/dump-info', {'directory': typed})):
+                        with self.subTest(real=real, typed=typed, path=path), \
+                                self.assertRaises(ValueError) as caught:
+                            self.call(path, payload)
+                        self.assertEqual(str(caught.exception), lc.FULL_PATH_MESSAGE)
+
     def test_dump_info_refuses_a_folder_that_is_not_a_full_path_without_reading_anything(self):
         for value in self.NOT_FULL:
             with self.subTest(value=value), mock.patch.object(lc, '_absolute', side_effect=AssertionError('touched')), \

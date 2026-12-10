@@ -488,7 +488,7 @@ class _MinimalClassicServer(object):
 
     Completes Handshake v10 without TLS, records the auth response payload and
     queries, answers Shell's connect-time session-tracking queries and
-    SELECT CONNECTION_ID(), and optionally returns a configured ERR packet for
+    SELECT CONCAT(CONNECTION_ID()), and optionally returns a configured ERR packet for
     other queries.
     """
 
@@ -669,7 +669,7 @@ class _MinimalClassicServer(object):
                                              [['time_zone,autocommit,character_set_client']])
                     elif low.startswith('set session session_track_system_variables'):
                         self._send(conn, seq + 1, ok)
-                    elif low == 'select connection_id()':
+                    elif low in ('select connection_id()', 'select concat(connection_id())'):
                         self._send_resultset(conn, seq + 1, ['CONNECTION_ID()'], [[cid]])
                     elif err_code is not None:
                         err = b'\xff' + struct.pack('<H', err_code) + b'#45000' + err_msg.encode('utf-8')
@@ -714,7 +714,7 @@ class ShellPre9ConnectionIdTests(unittest.TestCase):
         script = lc._shell_script(job, 'util.dump_schemas(["app"], "/out", {"dryRun": True})')
         first_line = script.splitlines()[0]
         self.assertNotIn('get_connection_id', script)
-        self.assertIn('session.run_sql("SELECT CONNECTION_ID()").fetch_one()[0]', first_line)
+        self.assertIn('session.run_sql("SELECT CONCAT(CONNECTION_ID())").fetch_one()[0]', first_line)
         self.assertIn('flush=True', first_line)
 
         # Simulate a Shell 8.0/8.4 ClassicSession: exposes run_sql/fetch_one, no get_connection_id.
@@ -740,7 +740,7 @@ class ShellPre9ConnectionIdTests(unittest.TestCase):
         util = types.SimpleNamespace(dump_schemas=lambda *args: called.append((output.getvalue(), list(flushed), args)))
         with mock.patch('sys.stdout', output), mock.patch.object(output, 'flush', side_effect=flush):
             exec(compile(script, '<pre9-shell>', 'exec'), {'session': session, 'util': util})
-        self.assertEqual(session.queries, ['SELECT CONNECTION_ID()'])
+        self.assertEqual(session.queries, ['SELECT CONCAT(CONNECTION_ID())'])
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0][0], job.marker + '73\n')
         self.assertIn(job.marker + '73\n', called[0][1])
@@ -821,8 +821,8 @@ class PasswordlessShellTests(unittest.TestCase):
         self.assertLess(elapsed, 25)
         self.assertIn(job.marker + '41', stdout)
         self.assertIn('FLAGS 1 1 False', stdout)
-        self.assertTrue(any('select connection_id()' == ' '.join(q.strip().lower().split()) for q in server.queries),
-                        server.queries)
+        self.assertTrue(any('select concat(connection_id())' == ' '.join(q.strip().lower().split())
+                            for q in server.queries), server.queries)
         self.assertEqual(server.auth_responses, [b''])
         self.assertNotIn('Please provide the password', stderr)
 
