@@ -190,9 +190,10 @@ jobs:
             exit 1
           fi
           version=${BASH_REMATCH[1]}
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          # The release event's own commit (the tag's), not a second lookup.
+          commit=$GITHUB_SHA
           if ! [[ $commit =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Could not read the commit of $TAG; nothing was submitted."
+            echo "::error::The release event carries no commit SHA; nothing was submitted."
             exit 1
           fi
           gh workflow run store-submit.yml --repo "$GITHUB_REPOSITORY" --ref master \

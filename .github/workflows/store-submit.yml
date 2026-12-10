@@ -4,8 +4,9 @@ run-name: "Microsoft Store ${{ inputs.action }} ${{ inputs.version }} (${{ input
 # Submits a released Windows x64 Store package (.appx) to the Microsoft Store
 # or checks the current Store submission status via scripts/store_submit.py.
 # Dry runs rehearse release checks, package verification and plan generation
-# without Store secrets; live Store actions require master and approval on the
-# microsoft-store environment.
+# without Store secrets; live Store actions run only on master, in the
+# microsoft-store environment. docs-sync.yml's store job dispatches a submit
+# with publish mode immediate when a final release is published.
 
 on:
   workflow_dispatch:

@@ -1857,15 +1857,21 @@ so the client secret stays in reviewed stdlib code.
   has checked the release files and the Windows install evidence, with
   `permissions: {actions: write, contents: read}`, no environment and no Store
   secret. It takes the version from the tag only when the whole tag is
-  `vX.Y.Z`, reads the tag's commit (`gh api repos/<repo>/commits/<tag> --jq .sha`,
-  exactly 40 lowercase hex characters), and runs
+  `vX.Y.Z`, takes the commit from the release event (`GITHUB_SHA`, exactly 40
+  lowercase hex characters), and runs
   `gh workflow run store-submit.yml --ref master` with `action=submit`, that
   version and commit, and `publish_mode=immediate`, so the Store publishes the
   package as soon as it passes certification. Anything else fails the job with
   one line and submits nothing. A submission still pending in Partner Center
-  makes `store-submit.yml` refuse (no `replace_pending`). Manual dispatches of
-  `store-submit.yml` (status, dry run, a retry with `replace_pending`) work as
-  before. `DocsSyncWorkflowTest` pins the job.
+  makes `store-submit.yml` refuse (no `replace_pending`), and so does a release
+  commit whose `Windows desktop` run has not finished. A prerelease that later
+  becomes final starts no `published` event. In those cases, run
+  `store-submit.yml` by hand (status, dry run, or a retry with
+  `replace_pending` work as before). `DocsSyncWorkflowTest` pins the job's whole
+  text (one shell step, no action, only the `GH_TOKEN` and `TAG` expressions),
+  and a tripwire test keeps every other workflow free of `environment:`,
+  `secrets.` and `pull_request_target`, so only `store-submit.yml`'s `store` job
+  can read the Store credential.
 - **WACK job (`store-wack` in `.github/workflows/windows-desktop.yml`).** Runs
   after `installer` (which uploads `myflames-windows-x64-store`), on `push` to
   `master` and `workflow_dispatch` only (never on `pull_request`), with

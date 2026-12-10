@@ -485,11 +485,12 @@ downloaded tool runs, and Software update offers no download.
 
 The Store signs whatever is uploaded, so a release submits the package built
 for the release commit itself, never one from a pull request run or another
-commit. After the GitHub release `v<version>` is published, run the `Microsoft
-Store` workflow (`.github/workflows/store-submit.yml` via `workflow_dispatch`;
-`dry_run: true` runs `rehearse` without secrets and writes `plan.json`, and
-`dry_run: false` requires `vgrippa` approval in the `microsoft-store`
-environment on `master`). The workflow invokes `scripts/store_submit.py`, which
+commit. When the GitHub release `v<version>` is published, `docs-sync.yml`'s
+`store` job dispatches the `Microsoft Store` workflow
+(`.github/workflows/store-submit.yml`) on `master` with publish mode
+`immediate`; it can also be run by hand (`dry_run: true` runs `rehearse`
+without secrets and writes `plan.json`; `dry_run: false` runs in the
+`microsoft-store` environment, deployable only from `master`). The workflow invokes `scripts/store_submit.py`, which
 reuses `scripts/fetch_store_package.py` to download and verify the package from
 the release commit's successful `master` push run of `Windows desktop`,
 downloads `windows-store-wack-report` from that same run and refuses to submit

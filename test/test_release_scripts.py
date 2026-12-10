@@ -1088,6 +1088,44 @@ class DocsSyncWorkflowTest(unittest.TestCase):
         self.assertNotIn("environment:", job)
         step = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Submit the release to the Microsoft Store")
         self.assertNotIn("${{", step)
+        self.assert_store_job_shape(job)
+
+    def assert_store_job_shape(self, job):
+        """The job holds actions: write: one shell step, no action, and only its two expressions."""
+        self.assertEqual(workflow_scan.expression_lines(job),
+                         ["GH_TOKEN: ${{ github.token }}", "TAG: ${{ github.event.release.tag_name }}"])
+        self.assertEqual(workflow_scan.run_key_count(job), 1)
+        self.assertNotIn("uses:", job)
+        self.assertNotIn("secrets.", job)
+
+    def test_store_job_shape_refuses_an_added_action_expression_or_script(self):
+        job = self.store_job()
+        mutants = (
+            job + "      - uses: some/action@v1\n",
+            job + '      - run: echo "${{ github.event.release.body }}"\n',
+            job + "      - uses: actions/checkout@v6\n      - run: python3 scripts/anything.py\n",
+        )
+        for mutant in mutants:
+            with self.subTest(mutant=mutant[-60:]):
+                with self.assertRaises(AssertionError):
+                    self.assert_store_job_shape(mutant)
+
+    def test_only_store_submit_names_an_environment_or_reads_a_secret(self):
+        # A tripwire: only store-submit.yml's store job may reach the Store credential.
+        for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=path.name):
+                self.assertNotIn("pull_request_target", text)
+                environments = re.findall(r"(?m)^\s*environment\s*:\s*(\S.*)$", text)
+                secrets = re.findall(r"secrets\.[A-Za-z_]+", text)
+                if path.name == "store-submit.yml":
+                    self.assertEqual(environments, ["microsoft-store"])
+                    self.assertEqual(sorted(set(secrets)), ["secrets.MYFLAMES_STORE_CLIENT_ID",
+                                                            "secrets.MYFLAMES_STORE_CLIENT_SECRET",
+                                                            "secrets.MYFLAMES_STORE_TENANT_ID"])
+                else:
+                    self.assertEqual(environments, [])
+                    self.assertEqual(secrets, [])
 
     def run_store_step(self, tag, sha):
         script = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Submit the release to the Microsoft Store")
@@ -1097,7 +1135,7 @@ class DocsSyncWorkflowTest(unittest.TestCase):
             fake.write_text('#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nprintf "\\n" >> "$CALLS"\n'
                             'if [ "$1" = api ]; then printf "%s\\n" "$FAKE_SHA"; fi\n', encoding="utf-8")
             fake.chmod(0o755)
-            env = {"PATH": "%s:/usr/bin:/bin" % tmp, "TAG": tag, "FAKE_SHA": sha, "CALLS": str(calls),
+            env = {"PATH": "%s:/usr/bin:/bin" % tmp, "TAG": tag, "GITHUB_SHA": sha, "CALLS": str(calls),
                    "GITHUB_REPOSITORY": "vgrippa/myflames"}
             done = subprocess.run(["bash", "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   universal_newlines=True)
@@ -1109,7 +1147,6 @@ class DocsSyncWorkflowTest(unittest.TestCase):
         done, calls = self.run_store_step("v3.7.2", sha)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(calls, [
-            ["api", "repos/vgrippa/myflames/commits/v3.7.2", "--jq", ".sha"],
             ["workflow", "run", "store-submit.yml", "--repo", "vgrippa/myflames", "--ref", "master",
              "-f", "action=submit", "-f", "version=3.7.2", "-f", "commit=" + sha, "-f", "publish_mode=immediate"],
         ])
@@ -1125,7 +1162,7 @@ class DocsSyncWorkflowTest(unittest.TestCase):
             with self.subTest(answer=answer):
                 done, calls = self.run_store_step("v3.7.2", answer)
                 self.assertEqual(done.returncode, 1)
-                self.assertFalse(any(call[:2] == ["workflow", "run"] for call in calls))
+                self.assertEqual(calls, [])
 
     def run_tag_step(self, tag):
         script = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Release tag")
