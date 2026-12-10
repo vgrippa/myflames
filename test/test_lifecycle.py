@@ -5392,7 +5392,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(stdout.strip(), 'done')
         self.assertGreater(lease.checks, 0)
 
-    def tunnel_watch_trips(self, kill, ignore_sigterm, operation='dump', server=None, session='bound'):
+    def tunnel_watch_trips(self, kill, ignore_sigterm, operation='dump', server=None, session='bound',
+                           marker_after_loss=False):
         """Run a tool through a lease that stops being alive once the tool
         runs (session 41 known, from a marker line with *session*'s identity:
         by default the bound *server*'s, None for the id only), KILL QUERY
@@ -5441,14 +5442,48 @@ class LifecycleTests(unittest.TestCase):
             while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(ready.exists())
-            job.emit(marker_line(job, server if session == 'bound' else session), 'stdout')
-            self.assertEqual(job.connection_id, 41)
-            lost.set()
+            line = marker_line(job, server if session == 'bound' else session)
+            if marker_after_loss:
+                # The watch finds the tunnel lost before the marker line is read: it has no
+                # session to cancel yet.
+                lost.set()
+                deadline = time.monotonic() + 10
+                while not job._run_tunnel_lost and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(job._run_tunnel_lost)
+                self.assertEqual([e for e in events if e[0] == 'kill'], [])  # No KILL QUERY yet.
+                job.emit(line, 'stdout')
+            else:
+                job.emit(line, 'stdout')
+                self.assertEqual(job.connection_id, 41)
+                lost.set()
             thread.join(30)
         self.assertFalse(thread.is_alive())
         error, = errors
         kill_after = sent[9] - sent[signal.SIGTERM] if 9 in sent else None
         return job, error, events, kill_after
+
+    def test_a_marker_read_after_the_tunnel_was_found_lost_still_cancels_and_words_the_failure_by_it(self):
+        """The watch found the tunnel lost before the tool's marker line was read (no session id
+        yet): the marker handler sends the KILL QUERY, and the job waits for it and says
+        "could not be confirmed" only when it failed."""
+        stopped = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                   'stopped test-tool. Nothing more was sent through the tunnel. ')
+        for answer, tail in (
+                (None, 'Try again.'),
+                ('ERROR 1095 (HY000) at line 2: You are not owner of thread 41',
+                 "Cancelling the job's statement on the server could not be confirmed, so it may still be running. "
+                 'Check the server before trying again.')):
+            with self.subTest(answer=answer):
+                kill = _KillConnection([], error=acknowledged(answer) if answer else None)
+                job, error, events, unused = self.tunnel_watch_trips(kill, ignore_sigterm=True, server=MYSQL_SERVER,
+                                                                     marker_after_loss=True)
+                packets = [event[1] for event in events if event[0] == 'kill']
+                self.assertEqual(len(packets), 1)
+                self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+                self.assertIn('@@global.server_uuid', packets[0])
+                self.assertEqual(str(error), stopped + tail)
+                self.assertEqual(job.cancel_error, '' if answer is None else answer)
 
     def test_a_lost_tunnel_signals_the_tool_before_it_cancels_the_statement(self):
         """SIGTERM first, so the tool opens no new connection to the

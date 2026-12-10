@@ -1454,6 +1454,12 @@ class LifecycleJob(object):
         self.marker = 'myflames_job_' + self.id + ':'
         self._guard_marker = None
         self._run_marker_seen = False
+        #: The SSH tunnel watch found this tool run's tunnel lost, and the
+        #: KILL QUERY it started for the run ((thread, outcome) of
+        #: _start_kill_query, or None while no session id was known): the
+        #: marker handler starts it when the marker line comes later.
+        self._run_tunnel_lost = False
+        self._run_kill = None
         self._started = False
         self.cancel_error = ''
         #: What a failure or cancel may leave behind; the operation sets it.
@@ -1526,9 +1532,16 @@ class LifecycleJob(object):
                 self.connection_id = connection_id
                 self.session_server = session
                 self.session_shell = self._tool_shell
+                # The tunnel watch found the tunnel lost before this line was
+                # read, so it had no session to cancel: cancel it now, on the
+                # watch's own terms (process_tool waits for this KILL QUERY
+                # and words its failure by its outcome).
+                tunnel_kill = self._run_tunnel_lost and self._run_kill is None
+                if tunnel_kill:
+                    self._run_kill = self._start_kill_query()
             if session is not None:
                 self._note_session_server(bound, identity)
-            if self.cancelled.is_set():
+            if self.cancelled.is_set() and not tunnel_kill:
                 self._kill_query()
             return
         if stream == 'stdout' and self._guard_marker and raw == self._guard_marker:
@@ -1918,6 +1931,7 @@ class LifecycleJob(object):
         self.check_cancel()
         with self.lock:
             self._run_marker_seen = False
+            self._run_tunnel_lost, self._run_kill = False, None
         marker_seen = False
         resolved_echo = [False]
         def spawn():
@@ -2038,7 +2052,7 @@ class LifecycleJob(object):
         started = time.monotonic()
         terminating = None
         measured = checked = started
-        tunnel_lost, kill = False, None
+        tunnel_lost = False
         try:
             while proc.poll() is None:
                 if timeout and time.monotonic() - started > timeout:
@@ -2058,7 +2072,11 @@ class LifecycleJob(object):
                         tunnel_lost = True
                         terminating = time.monotonic()
                         self._signal(signal.SIGTERM)
-                        kill = self._start_kill_query()
+                        with self.lock:
+                            # Under the lock with the marker handler: a
+                            # session id read later is cancelled there.
+                            self._run_tunnel_lost = True
+                            self._run_kill = self._start_kill_query()
                 if self.cancelled.is_set() or tunnel_lost:
                     if terminating is None:
                         terminating = time.monotonic()
@@ -2088,6 +2106,7 @@ class LifecycleJob(object):
                 writer.join(3)
             with self.lock:
                 marker_seen = self._run_marker_seen
+                kill = self._run_kill
                 self.process, self.connection_id = None, None
                 self.session_server, self.session_shell = None, False
                 self._echo_stderr = None
@@ -2221,10 +2240,11 @@ def _shell_script(job, expression):
     # Python print ends and flushes the marker line before the utility runs,
     # so cancellation can identify this session while the operation is busy.
     # ClassicSession gained get_connection_id() only in Shell 9.0.0; reading
-    # CONNECTION_ID() over SQL works on Shell 8.0, 8.4 and 9.x. It is read in
-    # one CONCAT with the server's identity for a bound job
-    # (_session_marker_query); the value is server text, so a line break in
-    # it can never start a second line.
+    # CONNECTION_ID() over SQL works on Shell 8.0, 8.4 and 9.x. A job with an
+    # identity form reads it in one CONCAT with the server's identity; one
+    # without (not bound, or bound to a server without a valid UUID) sends
+    # exactly SELECT CONNECTION_ID() (_session_marker_query). The value is
+    # server text, so a line break in it can never start a second line.
     return ('print(%s + str(session.run_sql(%s).fetch_one()[0]).replace("\\r", " ").replace("\\n", " "), '
             'flush=True)\n%s\n' % (_shell_literal(job.marker), _shell_literal(_session_marker_query(job)),
                                     expression))
