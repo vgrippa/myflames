@@ -5485,10 +5485,239 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(str(error), stopped + tail)
                 self.assertEqual(job.cancel_error, '' if answer is None else answer)
 
+    def _job_with_tool(self, source, kill, tunnel=None, args=()):
+        """A started dump job running *source* as its tool (through *tunnel*, a lease), its
+        KILL QUERY going to *kill*, bound to MYSQL_SERVER."""
+        program = self.tool_script(source)
+
+        def work(job):
+            job.process_tool([program] + [str(arg) for arg in args], dict(os.environ), tunnel=tunnel)
+        job = lc.LifecycleJob('dump', work, CONNECTION, kill)
+        job.bind_server(MYSQL_SERVER)
+        return job
+
+    def test_a_cancel_after_the_marker_waits_for_its_kill_query_answer_before_the_job_ends(self):
+        """The common order: the session marker is read, then the person clicks Cancel. The job
+        ends only after the Cancel's KILL QUERY answered, so its failure is in result.cancel_error."""
+        answer = 'ERROR 1095 (HY000) at line 2: You are not owner of thread 41'
+        events = []
+        kill = _KillConnection(events, seconds=2.0, error=acknowledged(answer))
+        go = self.root / ('marker-%s' % uuid.uuid4().hex)
+        job = self._job_with_tool(
+            'import pathlib, sys, time\n'
+            'sys.stdout.write(pathlib.Path(sys.argv[1]).read_text())\nsys.stdout.flush()\ntime.sleep(30)\n',
+            kill, args=(go,))
+        go.write_text(marker_line(job, MYSQL_SERVER) + '\n', encoding='utf-8')
+        job.start()
+        deadline = time.monotonic() + 10
+        while job.connection_id != 41 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(job.connection_id, 41)
+        # A slow start between the cancelled flag and the KILL QUERY itself: the Cancel counts its
+        # KILL QUERY before it sets the flag, so the job still waits for it.
+        kill_query = job._kill_query
+
+        def slow_kill_query(*args):
+            time.sleep(0.5)
+            return kill_query(*args)
+        job._kill_query = slow_kill_query
+        canceller = threading.Thread(target=job.cancel, daemon=True)
+        canceller.start()
+        snapshot = job.wait(20)
+        canceller.join(5)
+        self.assertEqual(snapshot['state'], 'cancelled')
+        self.assertEqual(snapshot['result']['cancel_error'], answer)
+        packets = [event[1] for event in events if event[0] == 'kill']
+        self.assertEqual(len(packets), 1)
+        self.assertIn('@@global.server_uuid', packets[0])
+
+    def test_a_cancel_between_the_tunnel_loss_and_the_marker_reports_its_kill_query_when_the_job_ends(self):
+        """The watch found the tunnel lost, the person clicked Cancel, then the tool printed its
+        marker line. One KILL QUERY goes to that session, as for any Cancel, and the job waits for
+        its answer even past the tool's reader joins: its failure is in result.cancel_error."""
+        answer = 'ERROR 1095 (HY000) at line 2: You are not owner of thread 41'
+        events, lost = [], threading.Event()
+        # Slower than the tool's stop (SIGKILL 2 s after SIGTERM) and both 3 s reader joins.
+        kill = _KillConnection(events, seconds=10.0, error=acknowledged(answer))
+        ready = self.root / ('ready-%s' % uuid.uuid4().hex)
+        go = self.root / ('go-%s' % uuid.uuid4().hex)
+        lease = _FakeLease(lambda: not lost.is_set())
+        job = self._job_with_tool(
+            'import pathlib, signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'pathlib.Path(sys.argv[1]).touch()\n'
+            'go = pathlib.Path(sys.argv[2])\n'
+            'while not go.exists():\n    time.sleep(0.01)\n'
+            'sys.stdout.write(go.read_text())\nsys.stdout.flush()\ntime.sleep(30)\n',
+            kill, tunnel=lease, args=(ready, go))
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05):
+            job.start()
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            lost.set()
+            deadline = time.monotonic() + 10
+            while not job._run_tunnel_lost and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(job._run_tunnel_lost)
+            job.cancel()
+            staged = self.root / ('staged-%s' % uuid.uuid4().hex)
+            staged.write_text(marker_line(job, MYSQL_SERVER) + '\n', encoding='utf-8')
+            os.replace(str(staged), str(go))  # The tool reads the whole line at once.
+            snapshot = job.wait(40)
+        packets = [event[1] for event in events if event[0] == 'kill']
+        self.assertEqual(len(packets), 1)
+        self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+        self.assertIn('@@global.server_uuid', packets[0])
+        self.assertEqual(snapshot['state'], 'cancelled')
+        self.assertEqual(snapshot['error'], 'Cancelled; partial files or server changes may remain. Check the '
+                                            'target before retrying.')
+        self.assertEqual(snapshot['result']['cancel_error'], answer)
+
+    def test_the_wait_for_kill_queries_is_bounded_and_skipped_while_the_workspace_closes(self):
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        with job.lock:
+            job._kills_running = 1
+        with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 0.3):
+            began = time.monotonic()
+            job._wait_for_kills()
+            self.assertGreaterEqual(time.monotonic() - began, 0.25)  # Bounded, not forever.
+            threading.Timer(0.1, job._kill_done).start()
+            began = time.monotonic()
+            with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 5.0):
+                job._wait_for_kills()
+            self.assertLess(time.monotonic() - began, 2.0)  # Woken when the last one ends.
+        with job.lock:
+            job._kills_running = 1
+        job._shutting_down = True
+        began = time.monotonic()
+        job._wait_for_kills()
+        self.assertLess(time.monotonic() - began, 0.2)
+
+    def test_shutdown_wakes_a_job_that_waits_for_kill_query_answers(self):
+        registry = lc.LifecycleJobs()
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        job.state = 'running'
+        registry.jobs[job.id] = job
+        with job.lock:
+            job._kills_running = 1
+        with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 10.0):
+            waiter = threading.Thread(target=job._wait_for_kills, daemon=True)
+            waiter.start()
+            time.sleep(0.2)
+            self.assertTrue(waiter.is_alive())
+            began = time.monotonic()
+            registry.shutdown(term_wait=0.1, kill_wait=0.1, join_wait=0.1)
+            waiter.join(5)
+        self.assertFalse(waiter.is_alive())
+        self.assertLess(time.monotonic() - began, 3.0)
+
+    def test_a_job_waits_once_for_kill_query_answers(self):
+        """A lost tunnel's error says its KILL QUERY was already waited for: a Cancel that came
+        during that wait does not make the job wait again."""
+        for waited, at_least, at_most in ((True, 0.0, 0.8), (False, 0.9, 5.0)):
+            with self.subTest(waited=waited):
+                def work(job):
+                    with job.lock:
+                        job._kills_running = 1  # A KILL QUERY that never answers.
+                    job.cancelled.set()
+                    error = lc.LifecycleError('The SSH tunnel could no longer be used.')
+                    if waited:
+                        error.kills_waited = True
+                    raise error
+                job = lc.LifecycleJob('dump', work, CONNECTION)
+                with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 1.0):
+                    began = time.monotonic()
+                    snapshot = job.start().wait(10)
+                    took = time.monotonic() - began
+                self.assertEqual(snapshot['state'], 'cancelled')
+                self.assertGreaterEqual(took, at_least)
+                self.assertLess(took, at_most)
+
+    def test_the_tunnel_watchs_kill_query_is_counted_before_its_thread_starts(self):
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, _KillConnection([]))
+        job.bind_server(MYSQL_SERVER)
+        job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+        started = []
+
+        class Held(object):
+            def __init__(self, target, name=None, daemon=None):
+                self.target = target
+
+            def start(self):
+                started.append(self)
+        with mock.patch.object(lc.threading, 'Thread', Held):
+            thread, outcome = job._start_kill_query()
+        self.assertEqual(len(started), 1)
+        self.assertEqual(job._kills_running, 1)  # Counted though the thread has not run.
+        thread.target()
+        self.assertEqual(job._kills_running, 0)
+        self.assertIs(outcome['sent'], True)
+
+    @unittest.skipUnless(os.name == 'posix', 'tool process groups are POSIX')
+    def test_the_time_limit_cancels_once(self):
+        program = self.tool_script('import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                                   'time.sleep(30)\n')
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        calls = []
+        cancel = job.cancel
+
+        def counted():
+            calls.append(time.monotonic())
+            cancel()
+        job.cancel = counted
+        with self.assertRaises(lc.LifecycleError):
+            job.process_tool([program], dict(os.environ), timeout=0.2)
+        self.assertEqual(len(calls), 1)
+
+    def test_shutdown_sets_the_cancelled_flag_before_it_reads_each_jobs_session(self):
+        registry = lc.LifecycleJobs()
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        job.state = 'running'
+        registry.jobs[job.id] = job
+        seen = []
+        session = job._session
+
+        def read():
+            seen.append((job.cancelled.is_set(), job._shutting_down))
+            return session()
+        job._session = read
+        registry.shutdown(term_wait=0.1, kill_wait=0.1, join_wait=0.1)
+        self.assertEqual(seen, [(True, True)])
+
+    def test_a_marker_read_after_the_tunnel_was_found_lost_binds_its_one_kill_query_to_an_identity(self):
+        """Lead 24's bound on the session id a marker read after the loss names: one KILL QUERY,
+        always behind an identity guard (the marker's own identity when it printed one, else the
+        server the job was bound to), never a bare statement."""
+        for session, guarded_uuid in ((None, MYSQL_SERVER['identity']['server_uuid']),
+                                      (OTHER_MYSQL, OTHER_MYSQL['identity']['server_uuid'])):
+            with self.subTest(session=session and 'other server'):
+                job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False,
+                                                                     server=MYSQL_SERVER, session=session,
+                                                                     marker_after_loss=True)
+                packets = [event[1] for event in events if event[0] == 'kill']
+                self.assertEqual(len(packets), 1)
+                self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+                self.assertIn("@@global.server_uuid <> '%s'" % guarded_uuid, packets[0])
+                self.assertLess(packets[0].index('@@global.server_uuid'), packets[0].index('KILL QUERY 41'))
+
+    def test_a_kill_query_thread_that_ended_without_a_result_is_not_a_confirmed_cancel(self):
+        """Fail closed: the lost-tunnel message says the statement may still be running unless the
+        KILL QUERY thread returned True."""
+        died = []
+        with mock.patch.object(lc.LifecycleJob, '_kill_query_now', side_effect=RuntimeError('unexpected')), \
+                mock.patch.object(threading, 'excepthook', side_effect=lambda args: died.append(args.exc_type)):
+            job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False,
+                                                                 server=MYSQL_SERVER)
+        self.assertEqual(died, [RuntimeError])
+        self.assertIn('could not be confirmed, so it may still be running', str(error))
+
     def test_a_lost_tunnel_signals_the_tool_before_it_cancels_the_statement(self):
         """SIGTERM first, so the tool opens no new connection to the
         tunnel's port, then KILL QUERY on the job's own session."""
         job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False)
+        self.assertIs(error.kills_waited, True)  # _run does not wait for it again.
         self.assertEqual(events[0], ('signal', signal.SIGTERM))
         self.assertEqual(events.count(('start kill',)), 1)
         self.assertLess(events.index(('start kill',)), events.index(('kill', lc.TAG + 'KILL QUERY 41')))
