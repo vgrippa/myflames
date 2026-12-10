@@ -3073,8 +3073,13 @@ class ListingOpenGuardsWithoutDirFdTest(_ListingOpenGuards, unittest.TestCase):
         _swap_before_open(self, _file_open("listing.json"), swap)
         submit.load_store_listing(self.path)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
     def test_fifo_swapped_in_before_open_is_refused_without_blocking(self):
-        self.skipTest("Windows has no FIFO and no O_NONBLOCK; the dir_fd path covers it")
+        # Without O_NONBLOCK an open would wait on a FIFO, so here the per-part lstat check is
+        # what refuses one: a FIFO in place of the file is never opened.
+        os.remove(self.icon)
+        os.mkfifo(self.icon)
+        self.refused("Store listing icon icon-300.png is not a regular file")
 
 
 class ListingCommitBindingTest(StoreSubmitTestBase):
