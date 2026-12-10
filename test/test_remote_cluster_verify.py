@@ -80,6 +80,13 @@ def _ic_state(hostname, pid, server_uuid, members, start_on_boot=1, bootstrap_gr
     return state
 
 
+# Thread handshakes: an Event wait returns as soon as the other side sets it, so a
+# long limit costs nothing when the machine is fast and keeps a loaded CI runner
+# from failing the handshake itself.
+_HANDSHAKE_S = 30.0
+_JOIN_S = 60.0
+
+
 class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
     """Targeted regression tests for RMBR-A F3, F4, F5, F6 and F8 gaps."""
 
@@ -896,7 +903,7 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             if on_spawn:
                 on_spawn()
             spawned_ev.set()
-            cancelled_ev.wait(2.0)
+            cancelled_ev.wait(_HANDSHAKE_S)
             return {
                 'exit_code': None, 'output': '', 'truncated': False,
                 'outcome': 'unknown', 'reason': 'Cancelled after SSH started; it may have run.',
@@ -910,17 +917,20 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
             daemon=True,
         )
         t.start()
-        self.assertTrue(spawned_ev.wait(2.0))
-        self.assertEqual(
-            remote_cluster_actions.cancel(
-                {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': p_can['progress_id']},
-                self.workspace,
-            ),
-            {'cancelled': True},
-        )
-        cancelled_ev.set()
-        t.join(60.0)
-        self.assertFalse(t.is_alive())
+        try:
+            self.assertTrue(spawned_ev.wait(_HANDSHAKE_S), 'the run never spawned the restart')
+            self.assertEqual(
+                remote_cluster_actions.cancel(
+                    {'connection': self._conn_dict('n1'), 'profile_id': 'n1', 'progress_id': p_can['progress_id']},
+                    self.workspace,
+                ),
+                {'cancelled': True},
+            )
+        finally:
+            cancelled_ev.set()
+        t.join(_JOIN_S)
+        self.assertFalse(t.is_alive(), 'the run did not finish after the cancel')
+        self.assertEqual(len(out_box), 1, 'the run thread raised')
         self.assertEqual(out_box[0]['status'], 'unknown')
         self.assertEqual(out_box[0]['outcome'], 'unknown')
         self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
@@ -935,7 +945,7 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
 
         def hold_lock(rec):
             entered_run.set()
-            release_run.wait(2.0)
+            release_run.wait(_HANDSHAKE_S)
             return orig_secret(rec)
 
         self.write_handler = None
@@ -948,13 +958,16 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
                 daemon=True,
             )
             t1.start()
-            self.assertTrue(entered_run.wait(2.0))
-            res_busy = remote_cluster_actions.run(self._run_payload(p_busy2, typed='galera-1'), self.workspace)
-            self.assertEqual(res_busy['status'], 'refused')
-            self.assertEqual(res_busy['outcome'], 'busy')
-            release_run.set()
-            t1.join(60.0)
-            self.assertFalse(t1.is_alive())
+            try:
+                self.assertTrue(entered_run.wait(_HANDSHAKE_S), 'the first run never took the lock')
+                res_busy = remote_cluster_actions.run(self._run_payload(p_busy2, typed='galera-1'), self.workspace)
+                self.assertEqual(res_busy['status'], 'refused')
+                self.assertEqual(res_busy['outcome'], 'busy')
+            finally:
+                release_run.set()
+            t1.join(_JOIN_S)
+            self.assertFalse(t1.is_alive(), 'the first run did not finish after the release')
+        self.assertEqual(len(box1), 1, 'the first run thread raised')
         busy_audits = [a for a in self.store.audit_records() if a['outcome'] == 'busy']
         self.assertGreaterEqual(len(busy_audits), 1)
         self.assertEqual(len(self.write_cmds), 1)
@@ -979,7 +992,7 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
 
         def hold_rolling(rec):
             rb_entered.set()
-            rb_release.wait(2.0)
+            rb_release.wait(_HANDSHAKE_S)
             return orig_secret(rec)
 
         self.write_handler = None
@@ -993,17 +1006,20 @@ class ClusterVerifyAndRollingFixesTests(ClusterActionsHarness):
                 daemon=True,
             )
             t_rb.start()
-            self.assertTrue(rb_entered.wait(2.0))
-            res_rb_busy = remote_cluster_actions.run(
-                self._run_payload(p_rb2, typed=self.GROUP_NAME, connection=self._conn_dict('n2'),
-                                  options={'order': ['n2', 'n3', 'n1']}),
-                self.workspace,
-            )
-            self.assertEqual(res_rb_busy['status'], 'refused')
-            self.assertEqual(res_rb_busy['outcome'], 'busy')
-            rb_release.set()
-            t_rb.join(60.0)
-            self.assertFalse(t_rb.is_alive())
+            try:
+                self.assertTrue(rb_entered.wait(_HANDSHAKE_S), 'the rolling restart never took the lock')
+                res_rb_busy = remote_cluster_actions.run(
+                    self._run_payload(p_rb2, typed=self.GROUP_NAME, connection=self._conn_dict('n2'),
+                                      options={'order': ['n2', 'n3', 'n1']}),
+                    self.workspace,
+                )
+                self.assertEqual(res_rb_busy['status'], 'refused')
+                self.assertEqual(res_rb_busy['outcome'], 'busy')
+            finally:
+                rb_release.set()
+            t_rb.join(_JOIN_S)
+            self.assertFalse(t_rb.is_alive(), 'the rolling restart did not finish after the release')
+        self.assertEqual(len(rb_box), 1, 'the rolling restart thread raised')
 
         # 3. Rolling-restart peer secret redaction (n2 & n3 SSH + DB secrets, including split across PREVIEW_CAP).
         for pid, os_pid, gcomm in (('n1', 101, GCOMM_1), ('n2', 102, GCOMM_2), ('n3', 103, GCOMM_3)):

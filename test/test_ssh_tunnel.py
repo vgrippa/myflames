@@ -601,6 +601,472 @@ class TestStartFailures(ManagerCase):
         self.assertEqual(manager.snapshot(), [])
 
 
+#: A process id that is never the tunnel's: another program's listener.
+OTHER_PID = 2 ** 31 - 7
+
+#: A mysql client stand-in: connects to the host and port of its option file
+#: (its first argument, --defaults-file=), sends a line to the database
+#: stand-in, and records the port, the SQL read on stdin and the reply in
+#: client.jsonl beside itself.
+RECORDING_CLIENT = r'''import json, os, re, socket, sys
+path = sys.argv[1].split('=', 1)[1]
+fields = dict(re.findall(r'^([a-z-]+)=(.*)$', open(path).read(), re.M))
+sql = sys.stdin.read()
+host, port = fields['host'].strip('"'), int(fields['port'].strip('"'))
+try:
+    with socket.create_connection((host, port), timeout=5) as sock:
+        sock.sendall(b'ping\n')
+        reply = sock.recv(1024).decode().strip()
+except OSError as exc:
+    reply = 'connect failed: %s' % exc
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'client.jsonl'), 'a') as out:
+    out.write(json.dumps({'port': port, 'sql': sql.strip(), 'reply': reply}) + '\n')
+'''
+
+
+class ListenerTable(object):
+    """Stands in for Windows' listener table (TunnelManager's ``listeners``
+    seam): each running tunnel's own listener, owned by its process (a
+    retired tunnel's too: its ssh still listens, as on Windows), plus
+    what the test adds. ``foreign`` puts another process's listener at that
+    address on every running tunnel's port; ``ports`` maps a port to the
+    address of another process's listener there; ``error`` is raised by
+    every read, ``error_after_spawn`` only once a tunnel's process runs;
+    ``after_read`` (a function) runs once the rows are read, before they are
+    returned (a race inside the read)."""
+
+    def __init__(self, manager):
+        self.manager = manager
+        self.own = True
+        self.foreign = None
+        self.ports = {}
+        self.error = None
+        self.error_after_spawn = None
+        self.after_read = None
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        rows = []
+        manager = self.manager()
+        for tunnel in list(manager.tunnels.values()) + list(manager.retired):
+            process = tunnel.process
+            if process is None or tunnel.port is None or process.poll() is not None:
+                continue
+            if self.error_after_spawn is not None:
+                raise self.error_after_spawn
+            if self.own:
+                rows.append(ssh_tunnel.Listener('127.0.0.1', tunnel.port, process.pid))
+            if self.foreign is not None:
+                rows.append(ssh_tunnel.Listener(self.foreign, tunnel.port, OTHER_PID))
+        rows += [ssh_tunnel.Listener(address, port, OTHER_PID) for port, address in self.ports.items()]
+        if self.after_read is not None:
+            self.after_read()
+        return rows
+
+
+class TestListenerOwner(ManagerCase):
+    """Windows: the tunnel's local port is used only while every listener on
+    it, at any address, is the tunnel's own ssh.exe. The checks run through
+    the ``listeners`` seam, so they are exercised here with the fake ssh and
+    rows a test chooses."""
+
+    ADDRESSES = ('127.0.0.1', '0.0.0.0', '::', '::1')
+
+    def setUp(self):
+        super().setUp()
+        self.table = ListenerTable(lambda: self.manager)
+        self.manager.listeners = self.table
+
+    def started_ports(self):
+        return [int(s['argv'][s['argv'].index('-L') + 1].split(':')[1]) for s in self.fake.starts()]
+
+    def assert_closed(self, start):
+        # The refused tunnel's ssh (and its watchdog) is stopped and nothing is kept.
+        deadline = time.monotonic() + 5
+        while _alive(start['pid']) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(_alive(start['pid']))
+        self.assertEqual(self.manager.snapshot(), [])
+
+    def two_ports(self):
+        with socket.socket() as one, socket.socket() as two:
+            one.bind(('127.0.0.1', 0))
+            two.bind(('127.0.0.1', 0))
+            return one.getsockname()[1], two.getsockname()[1]
+
+    def test_defaults_read_the_table_on_windows_only(self):
+        self.assertIsNone(TunnelManager().listeners)  # POSIX: no table, behavior unchanged.
+        with mock.patch.object(ssh_tunnel.os, 'name', 'nt'):
+            self.assertIs(TunnelManager().listeners, ssh_tunnel.windows_listeners)
+        seam = lambda: []  # noqa: E731
+        self.assertIs(TunnelManager(listeners=seam).listeners, seam)
+
+    def test_its_own_listener_alone_opens_and_reuses_the_tunnel(self):
+        spec = self.spec()
+        with self.manager.acquire(spec) as first:
+            self.assertEqual(self.roundtrip(first.port), b'pong:ping\n')
+            opened = self.table.calls
+            self.assertEqual(opened, 2)  # Before ssh started, and after it said it listens.
+            self.assertTrue(first.alive())
+            with self.manager.acquire(spec) as second:
+                self.assertEqual(second.port, first.port)
+                self.assertEqual(self.roundtrip(second.port), b'pong:ping\n')
+            self.assertEqual(self.table.calls, opened + 2)  # The reuse, and alive() above.
+        self.assertEqual(len(self.fake.starts()), 1)
+
+    def test_a_port_with_any_listener_is_never_given_to_ssh(self):
+        for address in self.ADDRESSES:
+            with self.subTest(address=address):
+                taken, free = self.two_ports()
+                self.table.ports = {taken: address}
+                before = len(self.fake.starts())
+                with mock.patch.object(ssh_tunnel, 'free_port', side_effect=[taken, free]):
+                    with self.manager.acquire(self.spec()) as lease:
+                        self.assertEqual(lease.port, free)
+                        self.assertEqual(self.roundtrip(lease.port), b'pong:ping\n')
+                self.assertEqual(self.started_ports()[before:], [free])
+                self.manager.close_all()
+
+    def test_every_offered_port_taken_refuses_before_ssh_starts(self):
+        ports = list(range(40000, 40000 + ssh_tunnel.PORT_PICKS))
+        self.table.ports = dict((port, '0.0.0.0') for port in ports)
+        with mock.patch.object(ssh_tunnel, 'free_port', side_effect=ports):
+            with self.assertRaises(TunnelError) as caught:
+                self.manager.acquire(self.spec())
+        self.assertEqual(str(caught.exception), ssh_tunnel.PORTS_TAKEN % ssh_tunnel.PORT_PICKS)
+        self.assertEqual(self.fake.starts(), [])
+        self.assertEqual(self.manager.snapshot(), [])
+
+    def test_another_listener_once_ssh_listens_closes_the_tunnel(self):
+        for address in self.ADDRESSES:
+            with self.subTest(address=address):
+                self.table.foreign = address
+                before = len(self.fake.starts())
+                with self.assertRaises(TunnelError) as caught:
+                    self.manager.acquire(self.spec())
+                start = self.fake.starts()[-1]
+                port = self.started_ports()[-1]
+                self.assertEqual(len(self.fake.starts()), before + 1)
+                self.assertEqual(str(caught.exception), ssh_tunnel.FOREIGN_LISTENER % port)
+                self.assert_closed(start)
+        # Without the other listener the next use opens a new tunnel.
+        self.table.foreign = None
+        with self.manager.acquire(self.spec()) as lease:
+            self.assertEqual(self.roundtrip(lease.port), b'pong:ping\n')
+
+    def test_ssh_missing_from_the_table_closes_the_tunnel(self):
+        self.table.own = False
+        with self.assertRaises(TunnelError) as caught:
+            self.manager.acquire(self.spec())
+        self.assertEqual(str(caught.exception), ssh_tunnel.LISTENER_MISSING % self.started_ports()[-1])
+        self.assert_closed(self.fake.starts()[-1])
+
+    def wait_stopped(self, pid):
+        deadline = time.monotonic() + 5
+        while _alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return not _alive(pid)
+
+    def retire_held(self, address='127.0.0.1'):
+        """Lease A on a tunnel, then another program's listener on A's port
+        and a second use refused at check (c): (A, A's start, the tunnel)."""
+        spec = self.spec()
+        first = self.manager.acquire(spec)
+        start, tunnel = self.fake.starts()[-1], self.manager.tunnels[spec]
+        self.table.ports = {first.port: address}
+        with self.assertRaises(TunnelError) as caught:
+            self.manager.acquire(spec)
+        self.assertEqual(str(caught.exception), ssh_tunnel.FOREIGN_LISTENER % first.port)
+        return first, start, tunnel
+
+    def test_another_listener_when_the_tunnel_is_used_again_retires_it(self):
+        for address in self.ADDRESSES:
+            with self.subTest(address=address):
+                self.table.ports = {}
+                first, start, tunnel = self.retire_held(address)
+                # Never handed out again, but its ssh still runs for A, whose
+                # client may be connected: A's port stays ssh's.
+                self.assertEqual(self.manager.snapshot(), [])
+                self.assertEqual(self.manager.retired, {tunnel})
+                self.assertEqual(tunnel.users, 1)
+                self.assertTrue(_alive(start['pid']))
+                self.assertEqual(self.roundtrip(first.port), b'pong:ping\n')
+                self.assertFalse(first.alive())
+                # Retired for good: once the other program has gone, its ssh
+                # is again the only listener there, and A is still not alive.
+                self.table.ports = {}
+                rows = self.table()
+                self.assertEqual([row[2] for row in rows if row[1] == first.port], [tunnel.process.pid])
+                self.assertFalse(first.alive())
+                # The next use opens another ssh on another port.
+                with self.manager.acquire(self.spec()) as again:
+                    self.assertNotEqual(again.port, first.port)
+                    self.assertNotEqual(self.fake.starts()[-1]['pid'], start['pid'])
+                    self.assertEqual(self.roundtrip(again.port), b'pong:ping\n')
+                    # A's release stops the retired ssh, and only that one.
+                    first.release()
+                    self.assertTrue(self.wait_stopped(start['pid']))
+                    self.assertEqual(self.manager.retired, set())
+                    self.assertEqual(tunnel.users, 0)
+                    self.assertTrue(again.alive())
+                    self.assertEqual(self.roundtrip(again.port), b'pong:ping\n')
+                first.release()  # A second release does nothing.
+                self.manager.close_all()
+
+    def test_a_retired_tunnel_stops_at_close_all(self):
+        first, start, _tunnel = self.retire_held()
+        self.assertTrue(_alive(start['pid']))
+        self.assertEqual(self.manager.owned_groups(), [self.fake.starts()[-1]['pgid']])
+        self.manager.close_all()
+        self.assertTrue(self.wait_stopped(start['pid']))
+        self.assertEqual(self.manager.retired, set())
+        first.release()  # Releasing after shutdown is harmless.
+
+    def test_a_retired_tunnel_counts_toward_the_tunnel_limit(self):
+        self.manager.max_tunnels = 2
+        first, _start, _tunnel = self.retire_held()
+        with self.manager.acquire(self.spec()):
+            with self.assertRaisesRegex(TunnelError, '2 SSH tunnels are in use'):
+                self.manager.acquire(self.spec(ssh_host='other'))
+        first.release()
+        with self.manager.acquire(self.spec(ssh_host='other')):
+            pass
+
+    def test_a_tunnel_that_stops_while_it_is_checked_says_it_stopped(self):
+        stopped = ssh_tunnel.TUNNEL_STOPPED % 'bastion'
+        # Its process set to None meanwhile (close_all, or another use's
+        # refusal), with another program's listener in the rows read.
+        first = self.manager.acquire(self.spec())
+        self.addCleanup(first.release)
+        self.table.ports = {first.port: '0.0.0.0'}
+        self.table.after_read = lambda: (setattr(self.table, 'after_read', None), self.manager.close_all())
+        with self.assertRaises(TunnelError) as caught:
+            self.manager.acquire(self.spec())
+        self.assertEqual(str(caught.exception), stopped)
+        # ssh ended on its own while the table was read, so its listener is
+        # missing from the rows.
+        self.table.ports = {}
+        second = self.manager.acquire(self.spec())
+        self.addCleanup(second.release)
+        process = self.manager.tunnels[self.spec()].process
+
+        def end_ssh():
+            self.table.after_read = None
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(5)
+        self.table.own, self.table.after_read = False, end_ssh
+        with self.assertRaises(TunnelError) as caught:
+            self.manager.acquire(self.spec())
+        self.assertEqual(str(caught.exception), stopped)
+        self.assertFalse(second.alive())
+        self.assertEqual(self.manager.snapshot(), [])
+
+    def test_a_use_checked_while_another_retires_the_tunnel_is_refused(self):
+        spec = self.spec()
+        first = self.manager.acquire(spec)
+        self.addCleanup(first.release)
+        tunnel = self.manager.tunnels[spec]
+        refused = []
+
+        def another_use():
+            # While this use's rows (only ssh's own) are read, another
+            # program starts listening and another use is refused at (c).
+            self.table.after_read = None
+            self.table.ports = {first.port: '0.0.0.0'}
+            try:
+                self.manager.acquire(spec)
+            except TunnelError as exc:
+                refused.append(str(exc))
+        self.table.after_read = another_use
+        with self.assertRaises(TunnelError) as caught:
+            self.manager.acquire(spec)
+        self.assertEqual([str(caught.exception)] + refused, [ssh_tunnel.FOREIGN_LISTENER % first.port] * 2)
+        self.assertEqual(tunnel.users, 1)
+        self.assertEqual(self.manager.retired, {tunnel})
+
+    def race_waiters(self, count, at_b):
+        """*count* first uses of one new tunnel at once: the starter's check
+        (b) reads the table once every other use waits on the tunnel. With
+        *at_b* another program listens from check (b), else from (c) on.
+        Returns (leases, errors, tunnel)."""
+        spec = self.spec()
+        seen = []
+
+        def all_waiting():
+            tunnel = self.manager.tunnels.get(spec)
+            if tunnel is None or tunnel.process is None:
+                return  # Check (a): before ssh starts.
+            self.table.after_read = None
+            seen.append(tunnel)
+            deadline = time.monotonic() + 10
+            while tunnel.users < count and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not at_b:
+                self.table.ports = {tunnel.port: '0.0.0.0'}
+        if at_b:
+            self.table.foreign = '0.0.0.0'
+        self.table.after_read = all_waiting
+        leases, errors = [], []
+
+        def take():
+            try:
+                leases.append(self.manager.acquire(spec))
+            except TunnelError as exc:
+                errors.append(str(exc))
+        threads = [threading.Thread(target=take) for _ in range(count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(len(self.fake.starts()), 1)
+        tunnel, = seen
+        return leases, errors, tunnel
+
+    def test_every_waiter_gets_the_refusal_at_check_b(self):
+        leases, errors, tunnel = self.race_waiters(4, at_b=True)
+        self.assertEqual(leases, [])
+        self.assertEqual(errors, [ssh_tunnel.FOREIGN_LISTENER % tunnel.port] * 4)
+        self.assertEqual(tunnel.users, 0)
+        self.assertEqual(self.manager.retired, set())
+        self.assert_closed(self.fake.starts()[-1])
+
+    def test_every_waiter_gets_the_refusal_at_check_c(self):
+        leases, errors, tunnel = self.race_waiters(4, at_b=False)
+        # The starter passed check (b) and keeps its lease; each waiter is refused.
+        lease, = leases
+        self.assertEqual(errors, [ssh_tunnel.FOREIGN_LISTENER % tunnel.port] * 3)
+        self.assertEqual(tunnel.users, 1)
+        self.assertEqual(self.manager.retired, {tunnel})
+        start = self.fake.starts()[-1]
+        self.assertTrue(_alive(start['pid']))
+        self.assertEqual(self.roundtrip(lease.port), b'pong:ping\n')
+        self.assertFalse(lease.alive())
+        lease.release()
+        self.assertEqual(tunnel.users, 0)
+        self.assertEqual(self.manager.retired, set())
+        self.assert_closed(start)
+
+    def test_a_job_whose_watch_sees_another_listener_cancels_its_statement_over_a_new_tunnel(self):
+        """A lifecycle job's tunnel watch (process_tool) is the first to see
+        another program listening on its tunnel's port. KILL QUERY's own use
+        of that tunnel retires it at check (c) and is refused; its second use
+        opens a new tunnel on another port, so the job's statement is
+        cancelled there, never through the port the other program shares."""
+        folder = self.temp / 'bin'
+        folder.mkdir(mode=0o700)
+        client, tool = folder / 'mysql', folder / 'test-tool'
+        client.write_text('#!%s\n%s' % (sys.executable, RECORDING_CLIENT), encoding='utf-8')
+        tool.write_text('#!%s\nimport time\ntime.sleep(30)\n' % sys.executable, encoding='utf-8')
+        client.chmod(0o755)
+        tool.chmod(0o755)
+        connection = {'host': '127.0.0.1', 'port': self.db.port, 'user': 'app', 'password': 'db-secret',
+                      'ssh_host': 'bastion', 'ssh_user': 'deploy', 'ssh_port': 2222}
+
+        def factory(**options):
+            return lifecycle.LifecycleConnection(binary=str(client), **options)
+        errors = []
+        with mock.patch.object(ssh_tunnel, 'TUNNELS', self.manager), \
+                mock.patch.object(lifecycle, 'TUNNEL_CHECK_SECONDS', 0.05):
+            job = lifecycle.LifecycleJob('dump', lambda job: None, connection, factory)
+            spec = ssh_tunnel.spec_of(lifecycle._options(connection))
+            lease = self.manager.acquire(spec)  # What _credentials holds for the tool's run.
+            self.addCleanup(lease.release)
+            tunnel, first = self.manager.tunnels[spec], self.fake.starts()[-1]
+
+            def run():
+                try:
+                    job.process_tool([str(tool)], dict(os.environ), tunnel=lease)
+                except lifecycle.LifecycleError as exc:
+                    errors.append(str(exc))
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while job.process is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            job.connection_id = 41  # As after the job's marker line.
+            self.table.ports = {lease.port: '0.0.0.0'}
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, ['The SSH tunnel through bastion could no longer be used while the job ran, so '
+                                  'myflames stopped test-tool. Nothing more was sent through the tunnel. Try again.'])
+        self.assertEqual(job.cancel_error, '')
+        calls = [json.loads(line) for line in (folder / 'client.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['sql'], lifecycle.TAG + 'KILL QUERY 41')
+        self.assertNotEqual(calls[0]['port'], lease.port)
+        self.assertEqual(calls[0]['reply'], 'pong:ping')  # Through the new tunnel to the database.
+        # The job's tunnel is retired (its ssh runs until the lease goes);
+        # the new one is the only tunnel handed out.
+        self.assertEqual(self.manager.retired, {tunnel})
+        self.assertEqual([port for _spec, _users, port, _alive in self.manager.snapshot()], [calls[0]['port']])
+        self.assertEqual(len(self.fake.starts()), 2)
+        lease.release()
+        self.assertTrue(self.wait_stopped(first['pid']))
+
+    def test_a_held_lease_is_not_alive_while_another_program_listens(self):
+        # The legacy option file keeps a lease's port for later clients and
+        # asks alive() before each one (connector._ensure_defaults_file).
+        lease = self.manager.acquire(self.spec())
+        self.addCleanup(lease.release)
+        self.assertTrue(lease.alive())
+        self.table.foreign = '0.0.0.0'
+        self.assertFalse(lease.alive())
+        self.table.foreign = None
+        self.table.error = OSError(5, 'Access is denied')
+        self.assertFalse(lease.alive())
+
+    def test_a_kept_option_file_is_not_reused_while_another_program_listens(self):
+        options = connection_options({'host': '127.0.0.1', 'port': self.db.port, 'user': 'app',
+                                      'password': 'db-secret', 'ssh_host': 'bastion'})
+        with mock.patch.object(ssh_tunnel, 'TUNNELS', self.manager):
+            conn = MySQLConnection(**options)
+            self.addCleanup(conn.close)
+            path = conn._ensure_defaults_file()
+            port = conn._legacy_lease.port
+            self.assertIn('port=%d' % port, Path(path).read_text())
+            self.table.foreign = '127.0.0.1'
+            with self.assertRaises(TunnelError) as caught:
+                conn._ensure_defaults_file()
+        self.assertEqual(str(caught.exception), ssh_tunnel.FOREIGN_LISTENER % port)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(self.manager.snapshot(), [])
+
+    def test_an_unreadable_table_refuses_the_tunnel_at_every_check(self):
+        denied = OSError(5, 'Access is denied')
+        expected = ssh_tunnel.LISTENERS_UNREADABLE % 'Access is denied'
+        # Before ssh starts: never started.
+        self.table.error = denied
+        with self.assertRaises(TunnelError) as caught:
+            self.manager.acquire(self.spec())
+        self.assertEqual(str(caught.exception), expected)
+        self.assertEqual(self.fake.starts(), [])
+        # After ssh said it listens: stopped.
+        self.table.error, self.table.error_after_spawn = None, denied
+        with self.assertRaises(TunnelError) as caught:
+            self.manager.acquire(self.spec())
+        self.assertEqual(str(caught.exception), expected)
+        self.assert_closed(self.fake.starts()[-1])
+        # When an open tunnel is used again: retired, its ssh kept for the
+        # lease still held until that one is released.
+        self.table.error_after_spawn = None
+        first = self.manager.acquire(self.spec())
+        start = self.fake.starts()[-1]
+        self.table.error = denied
+        with self.assertRaises(TunnelError) as caught:
+            self.manager.acquire(self.spec())
+        self.assertEqual(str(caught.exception), expected)
+        self.assertEqual(self.manager.snapshot(), [])
+        self.assertTrue(_alive(start['pid']))
+        self.assertEqual(self.roundtrip(first.port), b'pong:ping\n')
+        self.assertFalse(first.alive())
+        first.release()
+        self.assert_closed(start)
+        self.assertEqual(self.manager.retired, set())
+
+
 class TestToolGroups(ManagerCase):
 
     def test_tunnels_are_listed_as_service_groups_and_unlisted_when_closed(self):

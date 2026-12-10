@@ -2,6 +2,8 @@
 ^Windows Credential Manager exists only on Windows$
 # Windows job-object coverage runs only on Windows (test_ssh_tunnel).
 ^job objects are Windows$
+# The SSH tunnel's listener check reads the real Windows TCP listener table only on Windows (test_windows_ssh).
+^Windows only: reads the real TCP listener table$
 # The real ssh.exe and profile under the desktop backend's environment run only on Windows (test_windows_env).
 ^Windows only: runs Windows OpenSSH and the chooser environment on Windows$
 # Windows long-path coverage of the managed MySQL Shell runs only on Windows (test_windows_long_paths).

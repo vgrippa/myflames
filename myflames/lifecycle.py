@@ -80,6 +80,14 @@ MAX_RESTORE_DIRECTORIES = 10000
 # Folder picks are advisory (the UI reads after each pause in typing): scan
 # at most this much; the restore review decides for larger dumps.
 DUMP_INFO_SCAN_BYTES = 16 * 1024 * 1024
+#: Seconds between checks, while a tool runs through an SSH tunnel, that the
+#: tool's tunnel lease is still alive (ssh_tunnel.Lease.alive: its ssh runs
+#: and, on Windows, is still the only listener on the tunnel's port).
+TUNNEL_CHECK_SECONDS = 2.0
+#: Seconds a job whose tunnel could no longer be used waits, once its tool
+#: has stopped, for the KILL QUERY on its session before it fails; a KILL
+#: QUERY without an answer by then counts as not confirmed.
+TUNNEL_KILL_WAIT_SECONDS = 30.0
 DOC = 'https://dev.mysql.com/doc/refman/8.4/en/'
 SHELL_DOC = 'https://dev.mysql.com/doc/mysql-shell/9.6/en/mysql-shell-utilities-upgrade.html'
 # Intentionally limited metadata checks; dates verified in the versioned manual.
@@ -688,11 +696,13 @@ def _connect(factory, connection):
 
 
 @contextlib.contextmanager
-def _credentials(connection, tool):
+def _credentials(connection, tool, leases=None):
     """0600 option file first on argv, removed even after cancellation/spawn errors.
 
     Reuses the connector's option-file escaping pattern, quoting every value
     rather than only the password. Never put a credential in a URI or env.
+    Through SSH, the tunnel's lease is held until the block ends and, when
+    *leases* is a list, appended to it (process_tool watches it).
     """
     guard = connection.get('_login_guard')
     if guard is not None:
@@ -711,6 +721,8 @@ def _credentials(connection, tool):
             from .ssh_tunnel import TUNNELS, spec_of
             lease = stack.enter_context(TUNNELS.lease(spec_of(options)))
             options['host'], options['port'] = '127.0.0.1', lease.port
+            if leases is not None:
+                leases.append(lease)
         for key in ('ssh_host', 'ssh_user', 'ssh_port'):
             options.pop(key, None)  # Never a client option.
         with _credential_file(options, tool, shell) as result:
@@ -932,6 +944,15 @@ class _BoundedConnection(object):
         finally:
             if self.job:
                 self.job.check_cancel()
+
+
+def _lease_alive(lease):
+    """ssh_tunnel.Lease.alive(), False when the question itself fails: a tool
+    never keeps running on a tunnel that could not be checked."""
+    try:
+        return bool(lease.alive())
+    except Exception:
+        return False
 
 
 def _group_alive(pgid):
@@ -1423,15 +1444,42 @@ class LifecycleJob(object):
         # a saved processlist id supplied by a caller. This is cancellation of
         # an already authorized operation, not an arbitrary kill endpoint.
         # Shutdown passes the id it read before stopping the tool.
+        # Returns True once KILL QUERY ran, False when it could not be
+        # confirmed, None without a session to cancel.
         connection_id = connection_id or self.connection_id
-        if connection_id:
+        if not connection_id:
+            return None
+        for attempt in (1, 2):
             try:
                 with _connect(self.factory, self.connection) as conn:
                     conn.run(TAG + 'KILL QUERY %d' % connection_id,
                              extra_flags=list(dbops.WRITE_CLIENT_FLAGS), timeout=5)
+                return True
             except Exception as exc:
+                if attempt == 1 and getattr(exc, 'retired', False):
+                    # This use found the job's SSH tunnel failing its
+                    # listener check and retired it (ssh_tunnel, check (c)):
+                    # the next use opens a new, checked tunnel on a new port.
+                    continue
                 self.cancel_error = _safe(str(exc), self.passwords)
                 self.emit('Server-side cancellation could not be confirmed: ' + self.cancel_error)
+                return False
+
+    def _start_kill_query(self):
+        """_kill_query for the job's session on a thread of its own, so a slow
+        KILL QUERY (a new SSH tunnel to open first) never delays stopping the
+        tool. Returns (thread, outcome) with outcome['sent'] set to its result
+        when it ends, or None without a session."""
+        connection_id = self.connection_id
+        if not connection_id:
+            return None
+        outcome = {}
+
+        def kill():
+            outcome['sent'] = self._kill_query(connection_id)
+        thread = threading.Thread(target=kill, name='lifecycle-kill-query', daemon=True)
+        thread.start()
+        return thread, outcome
 
     def _signal(self, sig):
         process = self.process
@@ -1504,12 +1552,49 @@ class LifecycleJob(object):
                 self.thread.join()
         return self.snapshot()
 
+    def _tunnel_closed(self, argv, tunnel, unconfirmed=False):
+        """The failure of a tool stopped because its SSH tunnel lease is no
+        longer alive (see process_tool). *unconfirmed*: the KILL QUERY on the
+        job's session failed or did not answer in time."""
+        name = os.path.basename(argv[0])
+        if name.lower().endswith('.exe'):
+            name = name[:-4]
+        if name.lower() == 'mysqlsh':
+            name = 'MySQL Shell'
+        host = getattr(getattr(tunnel, 'spec', None), 'ssh_host', None) or 'the SSH host'
+        # Its ssh ended, or (Windows) it failed its listener check or was
+        # retired: the tunnel may still run, so not "closed".
+        message = ('The SSH tunnel through %s could no longer be used while the job ran, so myflames stopped %s. '
+                   'Nothing more was sent through the tunnel.' % (host, name))
+        if unconfirmed:
+            message += (" Cancelling the job's statement on the server could not be confirmed, so it may still be "
+                        'running.')
+        # A restore writes once its load began (restore_started_state is set
+        # then); its preflight's MySQL Shell dryRun before that changes nothing.
+        writes = self.operation == 'clone' or (self.operation == 'restore' and self.restore_started_state is not None)
+        if writes:
+            message += (' The server may hold a partial %s: check it before trying again.'
+                        % ('restore' if self.operation == 'restore' else 'clone'))
+        elif unconfirmed:
+            message += ' Check the server before trying again.'
+        else:
+            message += ' Try again.'
+        error = LifecycleError(message)
+        # The tool was stopped mid-run: whether a restore or clone statement
+        # ran is unknown (the job and audit say so, as for a lost connection).
+        error.guarded_unknown = writes
+        return error
+
     def process_tool(self, argv, env, input_data=None, input_file=None, output_file=None, timeout=None,
-                     login_guard=None, echo_stderr=None):
+                     login_guard=None, echo_stderr=None, tunnel=None):
         """Stream both pipes without deadlock; bound captured text to 16 MiB.
 
         SQL dump stdout goes directly to its binary file, never a log. SQL and
         Shell scripts containing secrets go only to stdin, on a writer thread.
+        *tunnel*: the SSH tunnel lease the tool connects through (_invoke).
+        Every TUNNEL_CHECK_SECONDS while the tool runs, a lease that is no
+        longer alive (its ssh ended, or on Windows the tunnel failed its
+        listener check) stops the tool like Cancel and fails the job.
         """
         self.check_cancel()
         with self.lock:
@@ -1631,7 +1716,8 @@ class LifecycleJob(object):
             writer.start()
         started = time.monotonic()
         terminating = None
-        measured = started
+        measured = checked = started
+        tunnel_lost, kill = False, None
         try:
             while proc.poll() is None:
                 if timeout and time.monotonic() - started > timeout:
@@ -1639,13 +1725,27 @@ class LifecycleJob(object):
                 if output_file is not None and time.monotonic() - measured >= 0.5:
                     measured = time.monotonic()
                     self._measure(output_file)
-                if self.cancelled.is_set():
+                if (tunnel is not None and not tunnel_lost and not self.cancelled.is_set()
+                        and time.monotonic() - checked >= TUNNEL_CHECK_SECONDS):
+                    checked = time.monotonic()
+                    if not _lease_alive(tunnel):
+                        # Stop the tool first, so it opens no new connection
+                        # to the tunnel's port, then cancel the job's own
+                        # server statement as Cancel does (KILL QUERY over a
+                        # new, checked tunnel) on its own thread: SIGKILL
+                        # follows 2 s after SIGTERM however long that takes.
+                        tunnel_lost = True
+                        terminating = time.monotonic()
+                        self._signal(signal.SIGTERM)
+                        kill = self._start_kill_query()
+                if self.cancelled.is_set() or tunnel_lost:
                     if terminating is None:
                         terminating = time.monotonic()
                         self._signal(signal.SIGTERM)
                     elif time.monotonic() - terminating > 2:
                         self._terminate_tree(force=True)
-                self.cancelled.wait(0.05) if not self.cancelled.is_set() else time.sleep(0.01)
+                stopping = self.cancelled.is_set() or tunnel_lost
+                self.cancelled.wait(0.05) if not stopping else time.sleep(0.01)
             proc.wait()
         except BaseException:
             self.cancel()
@@ -1674,6 +1774,15 @@ class LifecycleJob(object):
             if output_file is not None:
                 self._measure(output_file)
         self.check_cancel()
+        if tunnel_lost:
+            unconfirmed = False
+            if kill is not None:
+                thread, outcome = kill
+                thread.join(TUNNEL_KILL_WAIT_SECONDS)
+                unconfirmed = thread.is_alive() or outcome.get('sent') is False
+            error = self._tunnel_closed(argv, tunnel, unconfirmed)
+            error.marker_seen = marker_seen
+            raise error
         from .connector import _client_text
         stdout = _client_text(captured['stdout'])
         stderr = _client_text(captured['stderr']).replace('\r\n', '\n')
@@ -1738,7 +1847,10 @@ def _invoke_charset_guarded_sql(job, tool, connection, args, statement, prefix_s
 
 def _invoke(job, tool, connection, args, script=None, **kwargs):
     _check_profile_policy(job)
-    with _credentials(connection, tool) as (argv, env):
+    leases = []
+    with _credentials(connection, tool, leases) as (argv, env):
+        if leases:
+            kwargs['tunnel'] = leases[0]
         from .connector import (CLIENT_CHARSET_FLAGS, checked_program, checked_shell_program,
                                 bundled_client_dir, _same_dir)
         bundle = bundled_client_dir()

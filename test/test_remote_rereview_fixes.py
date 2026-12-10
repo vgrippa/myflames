@@ -11,6 +11,7 @@
   provider's own state strings (../galera/galera/src/replicator_smm_stats.cpp:28-65,263-273)
   and never echoes untrusted server text.
 """
+import contextlib
 import datetime
 import os
 from pathlib import Path
@@ -233,6 +234,17 @@ class Phase2ReReviewFixesTests(unittest.TestCase):
 
 class ClusterReReviewFixesTests(ClusterActionsHarness):
     """N1 (cluster), N2 (cross-process topology claim) and N4 (Galera comment) tests."""
+
+    @contextlib.contextmanager
+    def _verify_window(self, seconds):
+        """Widen the Galera verification window (the harness uses 0.25 s) for a
+        case that needs a second poll to reach its verdict, so the result does
+        not depend on the runner's speed: on a loaded CI runner the first poll
+        alone took longer than 0.25 s and the run ended 'joining' after it. The
+        second poll returns the verdict, so a wide window costs nothing."""
+        with mock.patch.object(remote_cluster_actions, 'VERIFY_GALERA_TIMEOUT_S', seconds), \
+                mock.patch.object(remote_actions, 'VERIFY_GALERA_TIMEOUT_S', seconds):
+            yield
 
     def _setup_ic_cluster(self):
         members = [
@@ -471,7 +483,8 @@ class ClusterReReviewFixesTests(ClusterActionsHarness):
         self.write_cmds.clear()
         self.write_handler = start_joined
         p1 = remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
-        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=promote_on_second_poll):
+        with self._verify_window(30.0), \
+                mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=promote_on_second_poll):
             r1 = remote_cluster_actions.run(self._run_payload(p1, typed='galera-3'), self.workspace)
         self.assertGreaterEqual(polls['n'], 2)
         self.assertEqual(r1['steps'][0]['verification']['state'], 'verified')
@@ -501,7 +514,8 @@ class ClusterReReviewFixesTests(ClusterActionsHarness):
         self.write_cmds.clear()
         self.write_handler = start_joined
         p2 = remote_cluster_actions.plan(self._plan_payload('galera_rejoin', pid='n3'), self.workspace)
-        with mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=external_edit_on_second_poll), \
+        with self._verify_window(30.0), \
+                mock.patch.object(remote_cluster_actions, '_read_sql_state', side_effect=external_edit_on_second_poll), \
                 mock.patch.object(remote_service, 'read_service', side_effect=lambda *a, **kw: (read_calls.append(1), orig_read(*a, **kw))[1]):
             r2 = remote_cluster_actions.run(self._run_payload(p2, typed='galera-3'), self.workspace)
         self.assertEqual(r2['steps'][0]['verification']['state'], 'failed')

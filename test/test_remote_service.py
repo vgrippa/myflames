@@ -214,6 +214,13 @@ SUDO_PROBES_OLD = {
 }
 
 
+# Thread handshakes: an Event wait returns as soon as the other side sets it, so a
+# long limit costs nothing when the machine is fast and keeps a loaded CI runner
+# from failing the handshake itself.
+_HANDSHAKE_S = 30.0
+_JOIN_S = 60.0
+
+
 class FakeConn(object):
     def __init__(self, identity=None, uptime=None, main_pid=None):
         self.identity = identity
@@ -1569,12 +1576,12 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
             if kwargs.get('before_login'):
                 kwargs['before_login']()
             started.set()
-            self.assertTrue(event.wait(2.0), 'cancel event was never signalled')
+            self.assertTrue(event.wait(_HANDSHAKE_S), 'cancel event was never signalled')
             return {'exit_code': None, 'output': '', 'truncated': False,
                     'outcome': 'unknown', 'reason': 'SSH was cancelled; it may have run.'}
 
         def trigger():
-            if started.wait(2.0):
+            if started.wait(_HANDSHAKE_S):
                 cancel.set()
 
         thread = threading.Thread(target=trigger, daemon=True)
@@ -1583,7 +1590,8 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
                 mock.patch.object(sftp, 'SftpSession', side_effect=lambda **kw: sftp_called.append(kw)):
             with read_cancel.scope(cancel), self.assertRaises(read_cancel.CancelledRead):
                 remote_service.read_service(self.store, 'p1', conn)
-        thread.join(2.0)
+        thread.join(_JOIN_S)
+        self.assertFalse(thread.is_alive(), 'the cancel trigger thread did not finish')
         self.assertEqual(len(commands), 1)
         self.assertEqual(sftp_called, [])
 
@@ -1639,11 +1647,11 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
                 return {'exit_code': 0, 'output': '/usr/bin/systemctl %s mysql.service\n' % argv[6],
                         'truncated': False, 'outcome': 'ok', 'reason': None}
             started4.set()
-            self.assertTrue(kwargs['cancel'].wait(2.0))
+            self.assertTrue(kwargs['cancel'].wait(_HANDSHAKE_S))
             return {'exit_code': None, 'output': '', 'truncated': False,
                     'outcome': 'unknown', 'reason': 'SSH was cancelled; it may have run.'}
 
-        thread4 = threading.Thread(target=lambda: started4.wait(2.0) and cancel4.set(), daemon=True)
+        thread4 = threading.Thread(target=lambda: started4.wait(_HANDSHAKE_S) and cancel4.set(), daemon=True)
         thread4.start()
         with mock.patch.object(galera_host, 'run', side_effect=run_step2_hangs), \
                 mock.patch.object(sftp, 'SftpSession',
@@ -1651,7 +1659,8 @@ class RemoteServiceReadAndSchemaTests(unittest.TestCase):
                                       {'/etc/hostname': b'db1\n'}, [], before_login=kw.get('before_login'))):
             with read_cancel.scope(cancel4), self.assertRaises(read_cancel.CancelledRead):
                 remote_service.read_service(self.store, 'p1', conn)
-        thread4.join(2.0)
+        thread4.join(_JOIN_S)
+        self.assertFalse(thread4.is_alive(), 'the cancel trigger thread did not finish')
         self.assertEqual(commands4[-1], ['sudo', '-n', '-l', '-l'])
 
 

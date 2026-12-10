@@ -29,6 +29,24 @@ Contract:
   from then on. Otherwise ssh is stopped and its message mapped to plain
   words. Debug lines are only matched, never kept or shown. No probe
   connection is made (it would reach the database as an aborted connect).
+- Windows only: myflames checks that the tunnel's own ssh is the only
+  listener on its local port. TunnelManager reads the system's TCP listener
+  table with owner process ids (:func:`windows_listeners`, iphlpapi.dll from
+  System32 by its full path) and requires (a) that the tunnel's local port
+  has no listener before ssh starts (else another port is picked), (b) that
+  every listener on it, at any address, is the tunnel's own ssh.exe right
+  after ssh's readiness line, and (c) the same each time the tunnel is handed
+  to a client again. At (b) no client has the port yet: any other listener
+  stops the tunnel with ``FOREIGN_LISTENER``. At (c) the tunnel is retired:
+  never handed out again (the next use opens a new tunnel on a new port), its
+  leases are no longer alive, and its ssh keeps running for the leases
+  already held (a client of one may still be connected or reconnect) until
+  the last is released, or close_all. A table that cannot be read refuses the
+  tunnel the same way (fail closed); a tunnel whose ssh ended while it was
+  checked is reported as stopped. POSIX does not read the table.
+- Windows only: ssh never reads the machine-wide known_hosts file
+  (``%ProgramData%\\ssh\\ssh_known_hosts``): ``GlobalKnownHostsFile=NUL``.
+  Host keys come from the user's own known_hosts files.
 - On POSIX each ssh is started by a small watchdog (``ssh_watchdog.py``)
   that leads the tunnel's process group and stops ssh when its pipe from
   this process closes, so a tunnel never outlives the process that opened
@@ -60,6 +78,7 @@ import posixpath
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -77,6 +96,27 @@ IDLE_SECONDS = 300.0
 MAX_TUNNELS = 8
 #: Bytes of ssh's standard error kept for messages.
 STDERR_KEEP = 16 * 1024
+#: Windows: ports tried for a new tunnel before giving up when each one
+#: already has a listener (see the module contract).
+PORT_PICKS = 8
+
+#: Windows: what a use of a tunnel is refused with when a listener on its
+#: local port is not its own ssh.exe (the tunnel is stopped or retired).
+FOREIGN_LISTENER = ("Another program on this computer is also listening on the SSH tunnel's local port %d, so "
+                    "myflames stopped using the tunnel. Try again; if it keeps happening, check which program uses that "
+                    "port.")
+#: Windows: the listener table could not be read (fail closed).
+LISTENERS_UNREADABLE = ("Windows did not return its list of listening ports (%s), so myflames could not confirm "
+                        "that only the SSH tunnel listens on its local port and did not use the tunnel. Nothing was "
+                        "sent. Try again.")
+#: Windows: ssh said it listens, but the table does not show its listener.
+LISTENER_MISSING = ("Windows does not list the SSH tunnel's own listener on local port %d, so myflames could not "
+                    "confirm who receives its connections and stopped using the tunnel. Nothing was sent. Try again.")
+#: Windows: every port offered for a new tunnel already had a listener.
+PORTS_TAKEN = ("Every local port Windows offered for the SSH tunnel already had a listener (%d tries), so the tunnel "
+               "was not opened. Try again; if it keeps happening, check which programs listen on this computer.")
+#: A tunnel whose ssh ended before it could be handed out (the SSH host's name).
+TUNNEL_STOPPED = 'The SSH tunnel through %s stopped. Try again.'
 
 #: An SSH host name, address or Host alias: no option, user, port, path or
 #: token syntax can get through. ``\Z``, not ``$`` (which also matches
@@ -99,6 +139,17 @@ _SSH_ENV = ('PATH', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 
 
 class TunnelError(ConnectorError):
     """An SSH tunnel could not be opened (the message says why in plain words)."""
+
+    #: True when this use was refused because the tunnel it found is retired
+    #: (check (c)): the next acquire() for the spec opens a new tunnel on a
+    #: new port, so a caller may try once more.
+    retired = False
+
+
+def _retired_error(error):
+    error = TunnelError(str(error))
+    error.retired = True
+    return error
 
 
 Spec = collections.namedtuple('Spec', 'ssh_host ssh_user ssh_port db_host db_port')
@@ -302,6 +353,11 @@ def ssh_environment():
     return env
 
 
+def null_file():
+    """The null device as ssh options name it: ``NUL`` on Windows."""
+    return 'NUL' if os.name == 'nt' else '/dev/null'
+
+
 def ssh_argv(binary, spec, local_port):
     """The ssh command line of one tunnel, as a list. ``--`` ends the
     options, so the target is never read as one (it cannot start with ``-``
@@ -317,6 +373,11 @@ def ssh_argv(binary, spec, local_port):
             # ssh_options, ssh_connections.py scan).
             '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
             '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3']
+    if os.name == 'nt':
+        # Windows OpenSSH also reads %ProgramData%\ssh\ssh_known_hosts:
+        # host keys come only from the user's own known_hosts (POSIX keeps
+        # /etc/ssh, which root owns).
+        argv += ['-o', 'GlobalKnownHostsFile=' + null_file()]
     if os.name == 'posix':
         # A shared master from the user's ControlMaster settings would own the
         # forward and could outlive this process; every tunnel has its own.
@@ -338,6 +399,103 @@ def free_port():
         return probe.getsockname()[1]
     finally:
         probe.close()
+
+
+# ---- Windows: who listens on a local port ----------------------------------------------
+
+#: One listening TCP socket: local address (text), port and owning process id.
+Listener = collections.namedtuple('Listener', 'address port pid')
+
+_AF_INET, _AF_INET6 = 2, 23
+#: TCP_TABLE_CLASS: listening sockets only, each with its owning process id.
+_TCP_TABLE_OWNER_PID_LISTENER = 3
+_NO_ERROR, _ERROR_NOT_SUPPORTED, _ERROR_INSUFFICIENT_BUFFER = 0, 50, 122
+#: MIB_TCPROW_OWNER_PID (24 bytes): state, local address (network order),
+#: local port (network order in the low 16 bits), remote address, remote
+#: port, owning pid.
+_ROW4 = struct.Struct('<I4s2s2x4s4xI')
+#: MIB_TCP6ROW_OWNER_PID (56 bytes): local address, scope id, local port,
+#: remote address, remote scope id, remote port, state, owning pid.
+_ROW6 = struct.Struct('<16s4x2s2x16s4x4x4xI')
+
+
+def parse_tcp_table(raw, family):
+    """The rows of a MIB_TCPTABLE_OWNER_PID (*family* AF_INET, 2) or
+    MIB_TCP6TABLE_OWNER_PID (AF_INET6, 23) as Listener tuples. Raises
+    ValueError when *raw* is shorter than its row count says."""
+    if len(raw) < 4:
+        raise ValueError('the listener table is truncated')
+    count = struct.unpack_from('<I', raw, 0)[0]
+    row = _ROW4 if family == _AF_INET else _ROW6
+    if 4 + count * row.size > len(raw):
+        raise ValueError('the listener table is truncated')
+    found = []
+    for index in range(count):
+        fields = row.unpack_from(raw, 4 + index * row.size)
+        if family == _AF_INET:
+            _state, address, port, _remote, pid = fields
+            text = socket.inet_ntoa(address)
+        else:
+            address, port, _remote, pid = fields
+            text = _ipv6_text(address)
+        found.append(Listener(text, struct.unpack('!H', port)[0], pid))
+    return found
+
+
+def _ipv6_text(packed):
+    if hasattr(socket, 'inet_ntop'):
+        try:
+            return socket.inet_ntop(socket.AF_INET6, packed)
+        except (OSError, ValueError):
+            pass
+    return ':'.join('%x' % group for group in struct.unpack('!8H', packed))
+
+
+def iphlpapi_path():
+    """iphlpapi.dll in the Windows System32 folder, by its full path: never a
+    DLL search by name (which could find a copy in another folder). Raises
+    OSError when the Windows folder is not an absolute path or the file is
+    not there (the listener checks then fail closed)."""
+    root = os.environ.get('SYSTEMROOT') or os.environ.get('SystemRoot') or 'C:\\Windows'
+    if not os.path.isabs(root) or (os.name == 'nt' and not ntpath.splitdrive(root)[0]):
+        raise OSError('the Windows folder is not an absolute path: %s' % root[:200])
+    path = os.path.join(root, 'System32', 'iphlpapi.dll')
+    if not os.path.isfile(path):
+        raise OSError('%s was not found' % path[:200])
+    return path
+
+
+def windows_listeners():
+    """Every listening TCP socket on this computer, IPv4 and IPv6, with the
+    process that owns it: [Listener]. Reads iphlpapi's GetExtendedTcpTable
+    (TCP_TABLE_OWNER_PID_LISTENER), which needs no administrator rights.
+    Raises OSError when Windows cannot say."""
+    import ctypes
+    function = ctypes.WinDLL(iphlpapi_path()).GetExtendedTcpTable
+    function.restype = ctypes.c_uint32
+    function.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_int, ctypes.c_uint32,
+                         ctypes.c_int, ctypes.c_uint32]
+    found = []
+    for family in (_AF_INET, _AF_INET6):
+        size = ctypes.c_uint32(64 * 1024)
+        for _attempt in range(8):
+            capacity = size.value + 4096  # Room for listeners opened since the size was given.
+            buffer = ctypes.create_string_buffer(capacity)
+            size.value = capacity
+            status = function(buffer, ctypes.byref(size), 0, family, _TCP_TABLE_OWNER_PID_LISTENER, 0)
+            if status == _NO_ERROR:
+                try:
+                    found += parse_tcp_table(buffer.raw, family)
+                except ValueError as exc:
+                    raise OSError(str(exc)) from None
+                break
+            if status == _ERROR_NOT_SUPPORTED and family == _AF_INET6:
+                break  # No IPv6 stack: nothing can listen there.
+            if status != _ERROR_INSUFFICIENT_BUFFER:
+                raise OSError(status, 'GetExtendedTcpTable failed with error %d' % status)
+        else:
+            raise OSError('the listener table kept growing while it was read')
+    return found
 
 
 # ---- what ssh said ---------------------------------------------------------------------
@@ -391,7 +549,11 @@ def failure_message(text, spec, returncode=None):
                 'administrator before you connect; myflames never changes known_hosts.' % host)
     if 'host key verification failed' in lowered:
         # known_hosts keys a non-default port as [host]:port: check that one.
-        command = 'ssh -p %d %s' % (spec.ssh_port, host) if spec.ssh_port and spec.ssh_port != 22 else 'ssh ' + host
+        command = '-p %d %s' % (spec.ssh_port, host) if spec.ssh_port and spec.ssh_port != 22 else host
+        # Windows: the tunnel reads no machine-wide known_hosts (ssh_argv), but
+        # ssh run by hand does, and would then connect without saving the key
+        # where the tunnel looks: the same option makes it ask and save.
+        command = ('ssh -o GlobalKnownHostsFile=%s ' % null_file() if os.name == 'nt' else 'ssh ') + command
         return ('The SSH host key of %s is not known yet. Run `%s` once in Terminal to check and accept it.'
                 % (host, command))
     if 'permission denied' in lowered:
@@ -576,9 +738,18 @@ class Lease(object):
 
     def alive(self):
         """Whether its ssh still runs (and so still holds the port). Once it
-        ended, another program may listen on that port: never connect to it."""
+        ended, another program may listen on that port: never connect to it.
+        On Windows also whether its ssh is still the only listener there (a
+        caller that reuses the port for a new client checks this first); a
+        retired tunnel's lease is never alive again."""
         tunnel = self._tunnel
-        return tunnel.error is None and tunnel.port == self.port and tunnel.alive()
+        if not (tunnel.error is None and tunnel.port == self.port and tunnel.alive()):
+            return False
+        try:
+            self._manager._check_owner(tunnel)
+        except TunnelError:
+            return False
+        return True
 
     def release(self):
         with self._lock:
@@ -598,14 +769,21 @@ class TunnelManager(object):
     """The tunnels of this process (see the module contract)."""
 
     def __init__(self, idle_seconds=IDLE_SECONDS, ready_timeout=READY_TIMEOUT, max_tunnels=MAX_TUNNELS,
-                 clock=time.monotonic, binary=None):
+                 clock=time.monotonic, binary=None, listeners=None):
         self.idle_seconds = idle_seconds
         self.ready_timeout = ready_timeout
         self.max_tunnels = max_tunnels
         self.clock = clock
         self.binary = binary
+        #: A function returning [Listener] for this computer (the listener
+        #: owner checks of the module contract): windows_listeners on
+        #: Windows, none elsewhere; tests pass their own rows.
+        self.listeners = listeners if listeners is not None else (windows_listeners if os.name == 'nt' else None)
         self.lock = threading.Lock()
         self.tunnels = {}
+        #: Tunnels retired at check (c) whose ssh still runs for the leases
+        #: held on them: stopped by the last release, or close_all.
+        self.retired = set()
         self.groups = None
         self._reaper = None
         self._wake = threading.Event()
@@ -638,13 +816,15 @@ class TunnelManager(object):
                 tunnel = None
             starter = tunnel is None
             if starter:
-                if len(self.tunnels) >= self.max_tunnels:
+                # A retired tunnel's ssh still runs (and holds its process group).
+                running = len(self.tunnels) + len(self.retired)
+                if running >= self.max_tunnels:
                     idle = sorted((t for t in self.tunnels.values() if t.users == 0 and t.ready.is_set()),
                                   key=lambda t: t.idle_since or 0)
-                    if not idle:
+                    if len(idle) < running - self.max_tunnels + 1:
                         raise TunnelError('%d SSH tunnels are in use. Close a Query editor tab or wait for a '
                                           'running read to finish, then try again.' % self.max_tunnels)
-                    for t in idle[:len(self.tunnels) - self.max_tunnels + 1]:
+                    for t in idle[:running - self.max_tunnels + 1]:
                         del self.tunnels[t.spec]
                         evicted.append(t)
                 tunnel = Tunnel(spec)
@@ -689,7 +869,20 @@ class TunnelManager(object):
                 self._release(tunnel)
                 if tunnel.error is not None:
                     raise TunnelError(str(tunnel.error))
-                raise TunnelError('The SSH tunnel through %s stopped. Try again.' % spec.ssh_host)
+                raise TunnelError(TUNNEL_STOPPED % spec.ssh_host)
+            try:
+                # Check (c), Windows: handed to another client only while its
+                # ssh is still the only listener on the port.
+                self._check_owner(tunnel)
+            except TunnelError as exc:
+                self._retire(tunnel, exc)
+                raise _retired_error(tunnel.error) from None
+            with self.lock:
+                error = tunnel.error
+            if error is not None:
+                # Retired by another use while this one checked it.
+                self._release(tunnel)
+                raise _retired_error(error)
         return Lease(self, tunnel)
 
     def lease(self, spec):
@@ -697,10 +890,85 @@ class TunnelManager(object):
         return self.acquire(spec)
 
     def _release(self, tunnel):
+        stop = False
         with self.lock:
             tunnel.users = max(0, tunnel.users - 1)
             if tunnel.users == 0:
                 tunnel.idle_since = self.clock()
+                if tunnel in self.retired:
+                    # The last lease on a retired tunnel: its ssh stops now.
+                    self.retired.discard(tunnel)
+                    stop = True
+        if stop:
+            self._stop(tunnel)
+        self._wake.set()
+
+    # -- Windows: listeners on a tunnel's port ----------------------------------------
+
+    def _port_listeners(self, port):
+        """[Listener] on *port* at any address. Raises TunnelError when the
+        table cannot be read: never a tunnel whose port could not be checked."""
+        try:
+            rows = list(self.listeners())
+        except Exception as exc:
+            reason = (getattr(exc, 'strerror', None) or str(exc) or type(exc).__name__).strip().rstrip('.')
+            raise TunnelError(LISTENERS_UNREADABLE % reason[:200]) from None
+        return [row for row in rows if row[1] == port]
+
+    def _pick_port(self):
+        """A local port for a new tunnel. Windows: one without any listener
+        (including one this process's bind test cannot see), at most
+        PORT_PICKS tries."""
+        if self.listeners is None:
+            return free_port()
+        for _attempt in range(PORT_PICKS):
+            port = free_port()
+            if not self._port_listeners(port):
+                return port
+        raise TunnelError(PORTS_TAKEN % PORT_PICKS)
+
+    def _check_owner(self, tunnel):
+        """Windows: every listener on the tunnel's port is its own ssh.exe
+        (there is no watchdog on Windows: the process is ssh itself), and
+        that listener is there. A tunnel whose ssh ended before or while the
+        table was read (close_all, another use's refusal, or ssh on its own)
+        raises TUNNEL_STOPPED: its listener is gone for that reason, not
+        another program's. Raises TunnelError; elsewhere does nothing."""
+        if self.listeners is None:
+            return
+        process, port = tunnel.process, tunnel.port
+        rows = self._port_listeners(port) if process is not None else []
+        if process is None or tunnel.process is not process or process.poll() is not None:
+            raise TunnelError(TUNNEL_STOPPED % tunnel.spec.ssh_host)
+        pid = getattr(process, 'pid', None)
+        if pid is None or any(row[2] != pid for row in rows):
+            raise TunnelError(FOREIGN_LISTENER % port)
+        if not rows:
+            raise TunnelError(LISTENER_MISSING % port)
+
+    def _retire(self, tunnel, error):
+        """A running tunnel that failed check (c) when it was handed out
+        again: never handed out again (it leaves self.tunnels, so the next use
+        opens a new tunnel on a new port through check (a)), and its leases
+        are no longer alive. Its ssh keeps running while other users hold it
+        (stopping it would leave the port their clients use to the other
+        listener) and stops when the last is released (_release) or at
+        close_all; at once when nobody else holds it. Releases the caller's
+        own use."""
+        with self.lock:
+            tunnel.users = max(0, tunnel.users - 1)
+            if tunnel.error is None:
+                tunnel.error = error
+            if self.tunnels.get(tunnel.spec) is tunnel:
+                del self.tunnels[tunnel.spec]
+                self.retired.add(tunnel)
+            # Else another use retired it already, or what dropped it
+            # (close_all, a dead tunnel's replacement) stops it.
+            stop = tunnel in self.retired and not tunnel.users
+            if stop:
+                self.retired.discard(tunnel)
+        if stop:
+            self._stop(tunnel)
         self._wake.set()
 
     def channel_problem(self, spec, since):
@@ -765,7 +1033,7 @@ class TunnelManager(object):
         spec = tunnel.spec
         binary = self.binary or find_ssh()
         for attempt in (1, 2):
-            port = free_port()
+            port = self._pick_port()
             try:
                 process, recorded = self._spawn(ssh_argv(binary, spec, port))
             except OSError as exc:
@@ -779,6 +1047,10 @@ class TunnelManager(object):
             tunnel.reader.start()
             state = self._wait_ready(tunnel, announcement)
             if state == 'ready':
+                # Check (b), Windows: its own ssh is the only listener on the
+                # port; acquire() stops the tunnel when this raises (no client
+                # has the port yet).
+                self._check_owner(tunnel)
                 return
             self._stop(tunnel, keep_state=True)
             text = tunnel.stderr_text()
@@ -904,8 +1176,9 @@ class TunnelManager(object):
         shutdown deadline and its final close) waits for the first."""
         with self._closing:
             with self.lock:
-                tunnels = list(self.tunnels.values())
+                tunnels = list(self.tunnels.values()) + list(self.retired)
                 self.tunnels.clear()
+                self.retired.clear()
             for tunnel in tunnels:
                 process = tunnel.process
                 if os.name == 'posix' and process is not None and process.poll() is None:
@@ -924,7 +1197,7 @@ class TunnelManager(object):
         found = set()
         locked = self.lock.acquire(timeout=0.5)
         try:
-            tunnels, groups = list(self.tunnels.values()), self.groups
+            tunnels, groups = list(self.tunnels.values()) + list(self.retired), self.groups
         finally:
             if locked:
                 self.lock.release()
