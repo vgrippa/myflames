@@ -1,8 +1,10 @@
 name: Microsoft Store
 run-name: "Microsoft Store ${{ inputs.action }} ${{ inputs.version }} (${{ inputs.commit }}, ${{ inputs.publish_mode }}${{ inputs.replace_pending && ', replace pending' || '' }}${{ inputs.dry_run && ', dry run' || '' }})"
 
-# Submits a released Windows x64 Store package (.appx) to the Microsoft Store
-# or checks the current Store submission status via scripts/store_submit.py.
+# Submits a released Windows x64 Store package (.appx) to the Microsoft Store,
+# submits only the Store listing (text, screenshots and icon from
+# apps/desktop/store at a commit on master, packages unchanged), or checks the
+# current Store submission status via scripts/store_submit.py.
 # Dry runs rehearse release checks, package verification and plan generation
 # without Store secrets; live Store actions run only on master, in the
 # microsoft-store environment. docs-sync.yml's store job dispatches a submit
@@ -16,15 +18,16 @@ on:
         type: choice
         options:
           - submit
+          - listing
           - status
         default: submit
         required: true
       version:
-        description: "Release version (X.Y.Z, for example 3.7.1)"
+        description: "Release version (X.Y.Z, for example 3.7.1; for listing, the label of the run and its artifacts)"
         type: string
         required: true
       commit:
-        description: "Release commit SHA (40 lowercase hex characters; required for submit)"
+        description: "Commit SHA (40 lowercase hex characters): the release commit for submit, a commit on master holding the listing for listing"
         type: string
         required: false
       publish_mode:
@@ -36,12 +39,12 @@ on:
         default: manual
         required: false
       replace_pending:
-        description: "Delete an existing pending Store submission before creating a new one"
+        description: "Delete an existing pending Store submission before creating a new one (submit only)"
         type: boolean
         default: false
         required: false
       dry_run:
-        description: "Rehearse submit without Store secrets or Store API requests"
+        description: "Rehearse submit or listing without Store secrets or Store API requests"
         type: boolean
         default: false
         required: false
@@ -76,23 +79,35 @@ jobs:
           STORE_REPLACE_PENDING: ${{ inputs.replace_pending }}
         run: |
           set -euo pipefail
-          if [ "$STORE_ACTION" != "submit" ]; then
-            echo "::error::dry_run applies only to action=submit."
-            exit 2
-          fi
           out_dir="$RUNNER_TEMP/store-out"
-          args=(
-            scripts/store_submit.py submit
-            --commit "$STORE_COMMIT"
-            --version "$STORE_VERSION"
-            --out "$out_dir"
-            --publish-mode "$STORE_PUBLISH_MODE"
-            --dry-run
-          )
-          if [ "$STORE_REPLACE_PENDING" = "true" ]; then
-            args+=(--replace-pending)
-          fi
-          python3 -I "${args[@]}"
+          case "$STORE_ACTION" in
+            submit)
+              args=(
+                scripts/store_submit.py submit
+                --commit "$STORE_COMMIT"
+                --version "$STORE_VERSION"
+                --out "$out_dir"
+                --publish-mode "$STORE_PUBLISH_MODE"
+                --dry-run
+              )
+              if [ "$STORE_REPLACE_PENDING" = "true" ]; then
+                args+=(--replace-pending)
+              fi
+              python3 -I "${args[@]}"
+              ;;
+            listing)
+              if [ "$STORE_REPLACE_PENDING" = "true" ]; then
+                echo "::error::replace_pending applies only to action=submit."
+                exit 2
+              fi
+              python3 -I scripts/store_submit.py listing --commit "$STORE_COMMIT" --out "$out_dir" \
+                --publish-mode "$STORE_PUBLISH_MODE" --dry-run
+              ;;
+            *)
+              echo "::error::dry_run applies only to action=submit or action=listing."
+              exit 2
+              ;;
+          esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: store-plan-${{ inputs.version }}
@@ -138,6 +153,14 @@ jobs:
                 args+=(--replace-pending)
               fi
               python3 -I "${args[@]}"
+              ;;
+            listing)
+              if [ "$STORE_REPLACE_PENDING" = "true" ]; then
+                echo "::error::replace_pending applies only to action=submit."
+                exit 2
+              fi
+              python3 -I scripts/store_submit.py listing --commit "$STORE_COMMIT" --out "$out_dir" \
+                --publish-mode "$STORE_PUBLISH_MODE"
               ;;
             status)
               python3 -I scripts/store_submit.py status --out "$out_dir"
