@@ -497,7 +497,9 @@ downloads `windows-store-wack-report` from that same run and refuses to submit
 unless `wack-report.xml` reports `PASS` or `WARNING` (so WACK is advisory in CI
 and gates submission through `store_submit.py`), builds
 release notes from `docs/release-notes/<version>.md` and certification notes
-from `apps/desktop/store/notes-for-certification.txt`, uploads the `.appx`
+from `apps/desktop/store/notes-for-certification.txt`, takes the Store listing
+text, screenshots and icon from `apps/desktop/store/listing.json` (validated
+before any request), uploads the `.appx` and the listing images
 inside a zip via Azure Blob REST, commits the submission with `Manual` or
 `Immediate` publish mode, and polls status. API-created submissions must be
 updated and committed through the API rather than Partner Center, and each
