@@ -37,7 +37,9 @@
 ^Workspace npm dependencies are needed to bundle the actual TypeScript helper$
 # Source checkouts do not track the optional workspace build.
 ^Workspace assets are not built; run `npm ci` and `npm run build` in apps/workspace$
-# Real MySQL Shell runs need mysqlsh, which CI runners do not install (test_lifecycle_errors).
+# Real MySQL Shell runs need mysqlsh, which CI runners do not install (test_lifecycle_errors, test_connector_integration).
 ^mysqlsh is not installed$
+# The live MySQL Shell session-marker test runs against MySQL servers only; the MariaDB class skips it (test_connector_integration).
+^MySQL Shell is offered for MySQL servers only$
 # The private-folder letter-case check needs a case-insensitive volume (macOS default); Linux CI is case sensitive (test_file_picker).
 ^case-sensitive volume$
