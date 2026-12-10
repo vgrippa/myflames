@@ -2449,9 +2449,12 @@ def _client_settings_response(path, payload, workspace):
     if workspace is None:
         raise ValueError("This operation requires a running workspace.")
     choosing = path == '/api/client/tools/choose'
-    allowed = {'engine', 'path', 'connection'} if choosing else {'refresh', 'connection'}
+    allowed = ({'engine', 'path', 'connection', 'read_server'} if choosing
+               else {'refresh', 'connection', 'read_server'})
     if set(payload) - allowed:
         raise _ClientChoiceError('Unexpected client tools setting.')
+    if 'read_server' in payload and not isinstance(payload['read_server'], bool):
+        raise _ClientChoiceError('Send read_server as true or false.')
     if choosing:
         if 'path' not in payload or 'engine' not in payload:
             raise _ClientChoiceError('Choose an engine and client tools path, or null for Automatic.')
@@ -2485,20 +2488,33 @@ def _client_settings_response(path, payload, workspace):
                   skipped=[dict(path=entry['path'], reason=entry['reason']) for entry in discovered['skipped']],
                   choice={e: dict(path=choices[e], installation=keys[e], error=errors[e]) for e in keys})
     if 'connection' in payload:
-        from . import lifecycle as lc
-        filled = _with_saved_password(payload, workspace)
-        options = _lifecycle_connection(filled.get('connection'))
-        passwords = [(filled.get('connection') or {}).get('password')]
-        result.update(server=None, server_error=None)
-        try:
-            with lc._connect(lc.LifecycleConnection, options) as conn:
-                server = lc.read_server(conn, options)
-                client_tools.remember_server(client_tools.endpoint_key(options), server['engine'], server['version'])
-            result['server'] = {k: server[k] for k in ('engine', 'version', 'product')}
-        except (ConnectorError, ValueError, OSError) as exc:
-            missing = connector.client_missing_error(exc)
-            result['server_error'] = dict(code=missing.code if missing else 'server-read',
-                                         error=lc._safe(str(missing or exc), passwords))
+        # Opening the dialog must never sign in by itself (a login attempt that
+        # fails also counts toward the server's max_connect_errors). Only a
+        # click that sends read_server: true reads the server; without it the
+        # server is the one a session the user opened already identified, else
+        # it is not read and the roles are chosen without server facts.
+        result.update(server=None, server_error=None, server_read='not-read')
+        if payload.get('read_server') is True:
+            from . import lifecycle as lc
+            filled = _with_saved_password(payload, workspace)
+            options = _lifecycle_connection(filled.get('connection'))
+            passwords = [(filled.get('connection') or {}).get('password')]
+            result['server_read'] = 'read'
+            try:
+                with lc._connect(lc.LifecycleConnection, options) as conn:
+                    server = lc.read_server(conn, options)
+                    client_tools.remember_server(client_tools.endpoint_key(options),
+                                                 server['engine'], server['version'])
+                result['server'] = {k: server[k] for k in ('engine', 'version', 'product')}
+            except (ConnectorError, ValueError, OSError) as exc:
+                missing = connector.client_missing_error(exc)
+                result['server_error'] = dict(code=missing.code if missing else 'server-read',
+                                             error=lc._safe(str(missing or exc), passwords))
+        else:
+            # No saved password is read for a lookup: the endpoint does not depend on it.
+            known = client_tools.known_server(_lifecycle_connection(payload.get('connection')))
+            if known is not None:
+                result.update(server=known, server_read='remembered')
         used = client_tools.select(discovered, result['server'], keys)
         used.pop('server', None)
         for role in ('client', 'dump', 'load', 'backup', 'shell'):

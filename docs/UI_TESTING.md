@@ -410,7 +410,7 @@ npm run test:digest-actions   # Top statements Explain / Run analysis / Explain 
 npm run test:connection-binding  # reports, selections, reads and actions bound to their connection; late answers dropped; Kill, Explain top N and Run analysis targets; Locks polling while hidden; sheet focus; compare, capture cancel, and connection save/test races (mocked API)
 npm run test:session-rules    # legacy view names, query tab ids, unload risk, connection identity (Node, no browser)
 npm run test:connections      # Home connections against real profile storage and a temporary vault (database reads mocked): two unclipped pills, Default database, "—" Last used, form width, Cancel, the danger Delete connection
-npm run test:startup-reads    # nothing reads a server until its view is on screen; startup sends only the privileges read
+npm run test:startup-reads    # nothing reads a server until its view is on screen; a fresh load sends no read at all (the untouched default form is not signed in to), and a connection the user opened sends only the privileges read
 npm run test:home-workspace   # Home navigation and the Mermaid parser, with all database traffic refused
 npm run test:desktop-shell    # the workspace shell and detail navigation with captured table data
 npm run test:bundle-split     # code splitting: stylesheet order, no static import of a lazy module, entry chunk budget (no browser)

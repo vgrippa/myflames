@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
 import { killReviewed } from "./chrome-helpers.mjs";
-import { assertPrivilege as assertPrivilegeState, privilegeAnswer, seedUiPreferences } from "./perf-harness.mjs";
+import { assertPrivilege as assertPrivilegeState, privilegeAnswer, seedUiPreferences, useDefaultConnection } from "./perf-harness.mjs";
 
 
 // Retain the shared semantic/focus checks, then check the touch-visible feedback.
@@ -155,6 +155,8 @@ try {
   await page.setViewport({ width: 1440, height: 1000 });
   // The list of views docked, as a person who docked it: this suite asserts
   // the list's markers and keys (server-nav covers the floating default).
+  // The Connections pane's stored view is the List, for the Use click below.
+  await page.evaluateOnNewDocument(() => { try { localStorage.setItem("myflames.connections.view", "list"); } catch {} });
   await page.goto(url, { waitUntil: "networkidle0" });
   const view = ".server-view[data-view=locks]";
   const button = (text, scope = "") => page.locator(`${scope}button ::-p-text(${text})`).click();
@@ -191,6 +193,9 @@ try {
     await page.click(`${view} .segmented button[data-value=${name}]`);
   };
 
+  // The privileges of the connection in use are read for a connection the user
+  // opened: Use on the default form first, as a person does.
+  await useDefaultConnection(page);
   await button("Server", ".main-nav ");
   await page.waitForSelector(".server-place .source-list");
 

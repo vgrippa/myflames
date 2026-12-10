@@ -10,7 +10,10 @@
 // Automatic sends null, a refused path and a stale stored choice show their
 // errors), Found on this computer, Detect again, the older-than-server
 // warning, a MariaDB server with only MySQL tools, and the install hint only
-// when nothing was found.
+// when nothing was found. Opening the dialog never signs in to the server by
+// itself (a first start with nothing connected): it shows "has not read the
+// server yet" with Read server version, and only that click sends
+// read_server: true, with its busy state, its error and its result.
 // Mocked /api/client/tools, /api/client/tools/choose, /api/connection/test,
 // /api/lifecycle/tools, /api/editor/* and /api/accounts/*; the real Python
 // server for the rest. The MySQL Shell section mocks /api/client/shell/*:
@@ -95,6 +98,14 @@ const USED_MARIADB = {
   ],
   notes: ["The MySQL tools on this computer cannot read this MariaDB server."],
 };
+// The roles chosen without server facts (nothing read yet): never rendered as
+// "Used for", which names the server.
+const USED_UNREAD = {
+  client: bundledUse("client", "mysql", "unknown_server", null),
+  dump: bundledUse("dump", "mysqldump", "unknown_server", null),
+  load: bundledUse("load", "mysql", "unknown_server", null),
+  backup: null, shell: shellUse, missing: [], notes: [],
+};
 const USED_EMPTY = {
   client: null, dump: null, load: null, backup: null, shell: null,
   missing: [
@@ -119,7 +130,14 @@ const resolveChoice = (engine, path) => {
     ? { path, installation: inst.key, error: null }
     : { path, installation: null, error: `The client tools chosen in Settings > Client tools are no longer at ${path}.` };
 };
-const toolsAnswer = (withConnection) => {
+// Whether a session the user opened already identified the server (the
+// backend answers "remembered"); false is a first start: "not-read", and the
+// server is read only when the request carries read_server: true.
+let serverKnown = true;
+let readFails = false;
+let readDelay = 0;
+const READ_ERROR = "ERROR 2003 (HY000): Can't connect to MySQL server on '127.0.0.1:3306' (10061)";
+const toolsAnswer = (withConnection, body = {}) => {
   const answer = {
     schema_version: "client-tools-1.0",
     installations: variant === "empty" ? [] : INSTALLATIONS,
@@ -130,7 +148,23 @@ const toolsAnswer = (withConnection) => {
       mariadb: stored.mariadb || { path: null, installation: null, error: null },
     },
   };
+  if (withConnection && body.read_server === true && readFails) {
+    answer.server = null;
+    answer.server_error = { code: "server-read", error: READ_ERROR };
+    answer.server_read = "read";
+    answer.used = USED_UNREAD;
+    return { status: 200, body: answer, delay: readDelay };
+  }
+  if (withConnection && body.read_server !== true && !serverKnown) {
+    answer.server = null;
+    answer.server_error = null;
+    answer.server_read = "not-read";
+    answer.used = USED_UNREAD;
+    return { status: 200, body: answer };
+  }
   if (withConnection) {
+    if (body.read_server === true) { serverKnown = true; answer.server_read = "read"; }
+    else answer.server_read = "remembered";
     if (variant === "mariadb") {
       answer.server = { engine: "mariadb", version: "11.4.5" };
       answer.server_error = null;
@@ -145,7 +179,7 @@ const toolsAnswer = (withConnection) => {
       answer.used = variant === "empty" ? USED_EMPTY : USED_843;
     }
   }
-  return { status: 200, body: answer };
+  return { status: 200, body: answer, delay: body.read_server === true ? readDelay : 0 };
 };
 
 // Maintenance > Tools when the server cannot be read for lack of a client.
@@ -184,7 +218,7 @@ const shellReply = (kind, request, answer) => {
 const SHELL_33 = 51990703; // 33% of 157547585: "52 MB of 158 MB"
 
 const h = await open("/api/live/health", "client-tools", {
-  "/api/client/tools": (body) => toolsAnswer(!!body.connection),
+  "/api/client/tools": (body) => toolsAnswer(!!body.connection, body),
   "/api/client/shell/status": (_body, request) => shellReply("status", request, shellStatusAnswer()),
   "/api/client/shell/install": (_body, request) => {
     if (!shellActive(shellState.job) && !shellState.job?.cleaning) {
@@ -201,7 +235,7 @@ const h = await open("/api/live/health", "client-tools", {
   "/api/client/tools/choose": (body) => {
     if (body.path === REFUSED) return { status: 400, body: { error: "That path is not a MySQL or MariaDB client." } };
     stored[body.engine] = resolveChoice(body.engine, body.path);
-    return toolsAnswer(!!body.connection);
+    return toolsAnswer(!!body.connection, body);
   },
   "/api/connection/test": () => missing("Could not test the connection: "),
   "/api/lifecycle/tools": () => lifecycleTools,
@@ -254,6 +288,118 @@ const detectAgain = async () => {
 };
 
 try {
+  // 0. A first start: the default connection form, never opened. Settings >
+  // Client tools… signs in to nothing and names no connection in use (the form
+  // is shown as in use but the user did not choose it): the request carries no
+  // connection, and there is no Used for section, no not-read line and no
+  // Read server version button. Then Use on that form (a double click on its
+  // Home row) is the user's choice: the dialog names the connection, says
+  // "has not read the server yet", and shows its button. Detect again and a
+  // choice do not read either. Only the click sends read_server: true, shows
+  // its busy state, then the error (and the button again) or the result.
+  serverKnown = false;
+  readFails = true;
+  readDelay = 400;
+  const unreadSection = `${dialog} [data-server-read="not-read"]`;
+  const failedSection = `${dialog} [data-server-read="failed"]`;
+  const readButton = `${dialog} [data-server-read] button`;
+  const reads = (from) => toolsCalls().slice(from).filter((b) => b.read_server !== undefined);
+  const openClientTools = async () => {
+    await page.click(".settings-button");
+    await page.waitForSelector(".settings-page .source-item");
+    await page.locator(".settings-page .source-item ::-p-text(Client tools)").click();
+    await h.button("Client tools…", ".settings-panel ");
+    await page.waitForSelector(`${dialog}[open]`);
+  };
+  const closeClientTools = async () => {
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog"));
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".settings-page"));
+  };
+  const freshCall = toolsCalls().length;
+  await openClientTools();
+  await page.waitForSelector(`${dialog} .client-tools-table tbody tr`);
+  assert.equal(toolsCalls().length, freshCall + 1, "opening the dialog reads the client tools once");
+  assert.equal(toolsCalls()[freshCall].connection, undefined, "a first start names no connection in use");
+  assert.deepEqual(reads(freshCall), [], "a first start sends no read_server request");
+  assert.equal(await page.$(`${dialog} [aria-label^="Used for"]`), null, "no Used for section without a connection in use");
+  assert.equal(await page.$(`${dialog} [data-server-read]`), null, "no not-read line or button without a connection in use");
+  assert.doesNotMatch(await h.text(dialog), /ERROR 2003/, "no connection error on a first start");
+  await shoot("first-start", dialog);
+  await closeClientTools();
+  // Use on the default form: the user opens it.
+  await page.click('.main-nav button[data-place="home"]');
+  await page.waitForSelector("#connections-table tbody tr");
+  await page.click("#connections-table tbody tr .cell-name", { count: 2 });
+  await pause(300);
+  const firstCall = toolsCalls().length;
+  await openClientTools();
+  await page.waitForSelector(unreadSection);
+  await page.waitForSelector(`${dialog} .client-tools-table tbody tr`);
+  assert.ok(toolsCalls()[firstCall].connection, "after Use the dialog names the connection in use");
+  assert.deepEqual(reads(firstCall), [], "opening Client tools sends no read_server request");
+  assert.match(await h.text(unreadSection), /^myflames has not read the server for .+ yet\.Read server version$/);
+  assert.equal(await page.$(`${dialog} [aria-label^="Used for"]`), null, "no Used for section before a read");
+  assert.equal(await page.$(failedSection), null, "no error before the click");
+  assert.doesNotMatch(await h.text(dialog), /ERROR 2003/, "no connection error before the click");
+  assert.equal(await page.$eval(readButton, (e) => e.disabled), false, "the button is visible and enabled");
+  await shoot("not-read", dialog);
+  // Detect again and a choice stay reads of this computer only.
+  await detectAgain();
+  assert.deepEqual(reads(firstCall), [], "Detect again sends no read_server request");
+  await page.select(`${engineSection("mysql")} select`, "mysql:/opt/homebrew/Cellar/mysql@8.4/8.4.8/bin");
+  await page.waitForFunction(() => document.querySelector('dialog.client-tools-dialog [data-engine="mysql"] select')?.value === "mysql:/opt/homebrew/Cellar/mysql@8.4/8.4.8/bin");
+  assert.deepEqual(reads(firstCall), [], "choosing a client sends no read_server request");
+  assert.equal(chooseCalls().at(-1).read_server, undefined);
+  await page.select(`${engineSection("mysql")} select`, "auto");
+  await page.waitForFunction(() => document.querySelector('dialog.client-tools-dialog [data-engine="mysql"] select')?.value === "auto");
+  await page.waitForSelector(unreadSection);
+
+  // The click: busy state while the read runs, then the server's error.
+  await page.click(readButton);
+  await page.waitForFunction(() => document.querySelector('dialog.client-tools-dialog [data-server-read] button')?.getAttribute("aria-busy") === "true");
+  assert.match(await h.text(readButton), /Reading the server…/);
+  assert.match(await h.text(`${dialog} [data-read-server-status]`), /^Reading the server version for .+…$/, "the live region announces the read");
+  assert.equal(await page.$eval(readButton, (e) => e.disabled), true, "busy: the button is off");
+  assert.equal(await page.$eval(`${dialog} .client-detected-head button`, (e) => e.disabled), true, "busy: Detect again is off");
+  assert.equal(reads(firstCall).length, 1, "the click sent one request");
+  assert.equal(reads(firstCall)[0].read_server, true, "the click sends read_server: true");
+  await page.waitForSelector(failedSection);
+  assert.ok((await h.text(failedSection)).includes(READ_ERROR), "the server's error shows after the click");
+  assert.ok((await h.text(`${dialog} [data-read-server-status]`)).includes(READ_ERROR), "the live region announces the error");
+  assert.equal(await page.$(unreadSection), null, "the not-read line gives way to the error");
+  assert.equal(await page.$eval(readButton, (e) => e.disabled), false, "the button is back for another try");
+  assert.match(await h.text(readButton), /^Read server version$/);
+  await shoot("read-failed", dialog);
+
+  // Another try that works: the result renders as Used for, without the button.
+  readFails = false;
+  await page.click(readButton);
+  await page.waitForSelector(`${dialog} [aria-label^="Used for"]`);
+  assert.equal(reads(firstCall).length, 2);
+  assert.equal(reads(firstCall)[1].read_server, true);
+  assert.equal(await page.$(`${dialog} [data-server-read]`), null, "no not-read line or button once the server is read");
+  assert.match(await h.text(`${dialog} [data-read-server-status]`), /^Read the server for .+: version 8\.4\.3\.$/, "the live region announces the result");
+  assert.match(await h.text(`${dialog} [data-client-tools-used]`), /Queriesmysql 8\.4\.13 · Bundled with myflames · matches this server \(MySQL 8\.4\)/);
+  await closeClientTools();
+
+  // Reopened after the read: the backend remembers it, so Used for shows with
+  // no button and no read_server request.
+  const secondCall = toolsCalls().length;
+  await openClientTools();
+  await page.waitForSelector(`${dialog} [aria-label^="Used for"]`);
+  await page.waitForSelector(`${dialog} .client-tools-table tbody tr`);
+  assert.deepEqual(reads(secondCall), [], "a remembered server is not read again");
+  assert.equal(await page.$(`${dialog} [data-server-read]`), null, "a remembered server has no Read server version button");
+  assert.match(await h.text(`${dialog} [aria-label^="Used for"]`), /^Used for /);
+  await closeClientTools();
+  readDelay = 0;
+
+  // The remaining scenarios run on the opened connection; leave the counters clean.
+  state.other.length = 0;
+  state.seen.length = 0;
+
   // 1. Health refused for a missing client: the notice, not the bare text.
   await h.server();
   const notice = '.server-view[data-view=health] [data-client-missing]';

@@ -165,6 +165,7 @@ export type ClientToolsUsed = {
   backup: ClientToolUse | null; shell: ClientToolUse | null;
   missing: ClientToolMissing[]; notes: string[];
 };
+export type ClientToolsServerRead = "not-read" | "remembered" | "read";
 export type ClientTools = {
   schema_version: "client-tools-1.0";
   /** Sorted: engine, then version newest first, then search order. */
@@ -173,9 +174,14 @@ export type ClientTools = {
   shells: ClientToolsShell[];
   skipped: { path: string; reason: string }[];
   choice: { mysql: ClientToolsChoice; mariadb: ClientToolsChoice };
-  /** Present only when the request names a connection (null: unreadable). */
+  /** Present only when the request names a connection (null: not read, or unreadable).
+   * A remembered server carries no product. */
   server?: { engine: ClientToolsEngine; version: string; product?: string } | null;
   server_error?: { code: string; error: string } | null;
+  /** How `server` came: "not-read" (nothing signed in; the roles are chosen
+   * without server facts), "remembered" (a session the user opened already
+   * identified it) or "read" (the request carried read_server: true). */
+  server_read?: ClientToolsServerRead;
   used?: ClientToolsUsed;
 };
 // ---- Managed MySQL Shell (Settings > Client tools > MySQL Shell) ----------

@@ -220,11 +220,37 @@ export async function setUiPreferences(page, changes) {
  * aborts every request that is not for the local server (kept in
  * state.blocked); *launchArgs* are extra Chromium switches. Returns helpers;
  * call close() in a finally block. */
+/** Use on the untouched default connection form, as a person does it (a double
+ * click on its Home row). myflames reads the server's privileges only for a
+ * connection the user opened, so a suite that needs privilege answers (or a
+ * connection in use) opens one first. Resolves once the privileges read has
+ * been answered. Goes to Home when the Connections list is not on screen, and back. */
+export async function useDefaultConnection(page) {
+  const listShown = () => page.$eval("#connections-table", (e) => !e.closest("[hidden]") && e.offsetParent !== null).catch(() => false);
+  const from = await page.$eval(".main-nav button[aria-current=page]", (e) => e.dataset.place).catch(() => "");
+  const away = !(await listShown());
+  if (away) await page.locator(".main-nav button[data-place=home]").click();
+  await page.waitForSelector("#connections-table tbody tr .cell-name", { visible: true });
+  // The unsaved active connection is the default form's row; with saved
+  // connections listed, the first row is not necessarily it.
+  const row = (await page.$('#connections-table tbody tr[data-row-key="active"] .cell-name'))
+    ? '#connections-table tbody tr[data-row-key="active"] .cell-name' : "#connections-table tbody tr .cell-name";
+  const answered = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/live/privileges");
+  await page.click(row, { count: 2 });
+  await answered;
+  await pause(200);
+  // Back to the place the suite was in.
+  if (away && from) await page.locator(`.main-nav button[data-place=${from}]`).click();
+}
+
 export async function open(endpoint, name, extra = {}, {
   fallback = null, list = "floating", seed = "", beforeGoto = null, viewport = { width: 1440, height: 1000 }, refuse = null,
   offline = false, launchArgs = [],
   /** The Connections pane's stored view: "list" (the suites' default) or null for the Map. */
   connectionsView = "list",
+  /** Use the default connection form once the page has loaded (see
+   * useDefaultConnection): false for the suites about the untouched start. */
+  useConnection = false,
   /** A report field (e.g. "taken_at") set to the moment each view read is answered,
    * for views that only trust reports read after an action (a Kill note). */
   stampReport = "",
@@ -320,6 +346,7 @@ export async function open(endpoint, name, extra = {}, {
   if (connectionsView) await page.evaluateOnNewDocument((view) => { try { localStorage.setItem("myflames.connections.view", view); } catch {} }, connectionsView);
   if (beforeGoto) await beforeGoto(page);
   await page.goto(url, { waitUntil: "networkidle0" });
+  if (useConnection) await useDefaultConnection(page);
   /** The element is on screen (not in a hidden place, view or list). */
   const shown = (selector) => page.$eval(selector, (e) => !e.closest("[hidden]") && e.offsetParent !== null).catch(() => false);
   const shots = process.env.PERF_SHOTS || directory;

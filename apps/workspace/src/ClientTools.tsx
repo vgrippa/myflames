@@ -91,7 +91,7 @@ export function UsedForServer({
   );
 }
 
-type ClientAction = "read" | "detect" | "choose" | "";
+type ClientAction = "read" | "detect" | "choose" | "read-server" | "";
 
 /** Whole megabytes (decimal) of a byte count, for download sizes. */
 const wholeMB = (bytes: number) => Math.round(bytes / 1e6);
@@ -489,6 +489,10 @@ export function ClientToolsDialog({
   }
 
   const detect = () => void apply("detect", () => clientTools(connection ?? undefined, true));
+  // The only request that signs in to the server: a click on Read server
+  // version. Opening the dialog, Detect again and a choice never do.
+  const readServer = () =>
+    void apply("read-server", () => clientTools(connection ?? undefined, false, undefined, true));
   // A finished managed MySQL Shell install re-probes so the Found list and
   // the Used for section show the new copy; a failed re-read keeps the page.
   const reload = () => {
@@ -583,6 +587,25 @@ export function ClientToolsDialog({
 
   const usedConnection = connection && answer?.used && answer.server ? connection : null;
   const noneFound = !!answer && !answer.installations.length;
+  // A connection is in use but myflames has not read its server: the roles
+  // are chosen without server facts until the user asks for the read.
+  const notRead = !!connection && !usedConnection && answer?.server_read === "not-read" && !answer.server_error;
+  const readServerStatus = !connection ? "" :
+    busy === "read-server" ? `Reading the server version for ${connectionLabel(connection)}…` :
+    answer?.server_read === "read" && answer.server ? `Read the server for ${connectionLabel(connection)}: version ${answer.server.version}.` :
+    answer?.server_read === "read" && answer.server_error ? `Could not read the server for ${connectionLabel(connection)}. ${answer.server_error.error}` : "";
+  const readServerButton = (
+    <button type="button" className="button small" disabled={!!busy} aria-busy={busy === "read-server"} onClick={readServer}>
+      {busy === "read-server" ? (
+        <>
+          <span className="spinner" aria-hidden="true" />
+          <span>Reading the server…</span>
+        </>
+      ) : (
+        "Read server version"
+      )}
+    </button>
+  );
 
   return (
     <dialog
@@ -611,14 +634,26 @@ export function ClientToolsDialog({
         {busy === "read" && !answer && (
           <p className="hint" role="status">Reading the client tools on this computer…</p>
         )}
+        {/* Always mounted (a live region that mounts with its text is not read
+            out): announces the Read server version click, its progress and result. */}
+        <p className="account-sr" role="status" data-read-server-status>{readServerStatus}</p>
         {usedConnection && answer?.used && answer.server && (
           <section className="client-tools-section" aria-label={`Used for ${connectionLabel(usedConnection)}`}>
             <strong>Used for {connectionLabel(usedConnection)}</strong>
             <UsedForServer used={answer.used} server={answer.server} />
           </section>
         )}
+        {notRead && connection && (
+          <section className="client-tools-section" aria-label={`Server of ${connectionLabel(connection)}`} data-server-read="not-read">
+            <p className="hint">{`myflames has not read the server for ${connectionLabel(connection)} yet.`}</p>
+            {readServerButton}
+          </section>
+        )}
         {!usedConnection && connection && answer?.server_error && (
-          <p className="hint">{answer.server_error.error}</p>
+          <section className="client-tools-section" data-server-read="failed">
+            <p className="hint">{answer.server_error.error}</p>
+            {readServerButton}
+          </section>
         )}
 
         {engineSection("mysql")}

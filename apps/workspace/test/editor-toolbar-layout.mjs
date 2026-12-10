@@ -53,7 +53,7 @@ const h = await open("/api/unused", "editor-toolbar-layout", {
     if (!profilesArm) { request.continue(); return null; }
     return { status: 200, delay: profilesArm.delay, body: profilesArm.body };
   },
-});
+}, { useConnection: true });
 const { page } = h;
 const shots = process.env.EDITOR_TOOLBAR_SHOTS || h.shots;
 await fs.mkdir(shots, { recursive: true });
