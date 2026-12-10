@@ -461,6 +461,17 @@
   flex: 1;
   min-width: 0;
 }
+/* Note beside an expected stderr line (isExpectedShellStderrLine): muted, on its
+   own row under the line text, never the danger tone. */
+.shell-output-line.has-note { flex-wrap: wrap; }
+.shell-output-note {
+  flex: 0 0 100%;
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+  user-select: none;
+}
 .shell-output-sr {
   position: absolute;
   width: 1px;

@@ -4,7 +4,9 @@
 // shows a collapsible "MySQL Shell output" block with Copy (kit copyToClipboard)
 // and, for check_clusterset, leads with the backend's validated status facts
 // above the raw output. Redacted display JSON is never machine evidence. All server text
-// renders as plain React text nodes with nothing semantic stripped.
+// renders as plain React text nodes with nothing semantic stripped. One expected
+// Windows stderr line gets a muted note beside it; the text, Copy and every
+// backend value stay unchanged.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { copyToClipboard, Disclosure, StatusPill, type Tone } from "./kit";
 
@@ -49,6 +51,23 @@ export const MAX_RESULT_LINES = 400;
 const MAX_DISPLAY_CHARS = 120_000;
 const ANNOUNCE_THROTTLE_MS = 1500;
 const BOTTOM_TOLERANCE_PX = 8;
+
+/** Prefix of the one harmless line MySQL Shell prints on Windows (DEVELOPER_REFERENCE
+ * "MySQL Shell trust and TLS" holds the canonical rule; a drift test compares them). */
+export const EXPECTED_SHELL_STDERR_PREFIX = "Error when gathering the PROGRAMDATA folder path: ";
+export const EXPECTED_SHELL_STDERR_TAIL_MAX = 512;
+export const EXPECTED_SHELL_STDERR_NOTE =
+  "Expected on Windows: MySQL Shell could not find the shared ProgramData folder, which myflames does not pass to it. This does not affect the action.";
+
+/** True when a stderr line starts with the exact prefix and carries 1 to 512
+ * characters of error text. Lines are already split, so a line break never occurs. */
+export function isExpectedShellStderrLine(text: string): boolean {
+  if (typeof text !== "string" || !text.startsWith(EXPECTED_SHELL_STDERR_PREFIX)) return false;
+  const tail = text.slice(EXPECTED_SHELL_STDERR_PREFIX.length);
+  // Characters are counted as code points, like the backend's Python check.
+  const chars = Array.from(tail).length;
+  return chars >= 1 && chars <= EXPECTED_SHELL_STDERR_TAIL_MAX && !/[\r\n]/.test(tail);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -214,18 +233,22 @@ function buildCopyText(stdout: string, stderr: string): string {
 function OutputLines({ lines }: { lines: readonly OutputLine[] }) {
   return (
     <>
-      {lines.map((line, i) => (
+      {lines.map((line, i) => {
+        const expected = line.stream === "stderr" && isExpectedShellStderrLine(line.text);
+        return (
         <div
           key={i}
-          className={`shell-output-line${line.stream === "stderr" ? " is-stderr" : ""}`}
+          className={`shell-output-line${line.stream === "stderr" ? " is-stderr" : ""}${expected ? " has-note" : ""}`}
           data-stream={line.stream}
         >
           {line.stream === "stderr" && (
             <span className="shell-output-stream">stderr</span>
           )}
           <span className="shell-output-text">{line.text}</span>
+          {expected && <span className="shell-output-note">{EXPECTED_SHELL_STDERR_NOTE}</span>}
         </div>
-      ))}
+        );
+      })}
     </>
   );
 }

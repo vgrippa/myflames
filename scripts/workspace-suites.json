@@ -73,6 +73,12 @@
       "timeout": 300,
       "reason": "Live MySQL Shell progress and completed Shell output in ActionReview and ActionResult (retained-tail truncation, check_clusterset summary, server text rendered as text); real build and Python server on a throwaway HOME with /api/live/cluster*, /api/live/proxysql* and /api/live/action/progress intercepted."
     },
+    "shell-output-note-unit.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 120,
+      "reason": "no npm script; bundles ShellOutput.tsx with esbuild and checks isExpectedShellStderrLine boundaries plus the drift check against the canonical 'Expected MySQL Shell line prefix:' sentence in docs/DEVELOPER_REFERENCE.md; no browser or server."
+    },
     "analysis-projection.mjs": {
       "kind": "suite",
       "script": "test:analysis-projection",
