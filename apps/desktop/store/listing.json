@@ -1,0 +1,46 @@
+{
+  "schema_version": "store-listing-1.0",
+  "language": "en-us",
+  "shortDescription": "A free, open-source workspace for MySQL and MariaDB performance: read query plans as diagrams and flame graphs, find the statements that cost the most, and check server health.",
+  "description": "myflames is a free, open-source performance workspace for MySQL, MariaDB, Percona Server for MySQL and VillageSQL. Follow a question from the query plan to the SQL, the schema and the server behind it.\n\nRead a query plan the way the server runs it. Import EXPLAIN ANALYZE FORMAT=JSON or EXPLAIN FORMAT=JSON output, or capture it from a live server, and see it as a Visual Explain diagram, a flame graph, an execution tree or a bar chart. Ranked findings point at full scans, misestimated row counts and other costly steps, and Compare puts a before and after plan side by side.\n\nFind the statements that cost the most. Workload views list the top statements, the running sessions and the locks. The Query editor runs SQL in tabs that each keep their own session, with completion, history and results you can filter, export and pin.\n\nCheck a server's health and configuration. Server views cover health, InnoDB, indexes, tables, I/O, configuration and replication. Topologies open replication setups, Galera, Percona XtraDB Cluster and InnoDB Cluster as one connection, and ProxySQL and Readyset have views of their own.\n\nChange things with care. myflames shows the exact statements a change will run before it runs them. A production connection asks before every change and a development one before risky changes, and the audit log records what was sent.\n\nConnect directly or through an SSH tunnel, and move files over SSH with File transfer. Saved connections and the passwords you choose to save stay on your computer. myflames has no account, no telemetry and no analytics.\n\nSupported servers: MySQL 5.7, 8.0, 8.4 and 9.x, MariaDB 10.11 and later, Percona Server for MySQL 8.0 and 8.4, and VillageSQL.",
+  "features": [
+    "Visual Explain diagrams, flame graphs, execution trees and bar charts for EXPLAIN ANALYZE and EXPLAIN plans",
+    "Ranked plan findings, operator search and a side-by-side Compare of before and after plans",
+    "Query editor with tabs that keep their own sessions, completion, history and result export",
+    "Top statements, running sessions and locks to find what costs the most",
+    "Server views for health, InnoDB, indexes, tables, I/O, configuration and replication",
+    "Topologies for replication, Galera, Percona XtraDB Cluster and InnoDB Cluster, with ProxySQL and Readyset views",
+    "Exact statements shown for review before any change runs, and an audit log of what was sent",
+    "Dump, restore, clone and upgrade checks with mysqldump, mariadb-dump or MySQL Shell",
+    "Users and roles: privileges, accounts and grants with reviewed changes",
+    "Database diagram, schema versions and CSV import for the tables you work with",
+    "SSH tunnels and File transfer over SSH",
+    "Learn: interactive lessons that step through the algorithms behind query plans, such as joins, index scans and semijoins",
+    "No account and no telemetry: saved connections and passwords stay on your computer"
+  ],
+  "copyrightAndTrademarkInfo": "Copyright 2026 Vinicius Grippa and the myflames contributors",
+  "licenseTerms": "myflames is licensed under the Apache License, Version 2.0.\n\nThe app includes the MySQL command-line client programs mysql and mysqldump from MySQL 8.4.13 Community Server, Copyright (c) 1997, 2026, Oracle and/or its affiliates, redistributed unmodified under the GNU General Public License version 2 with the Universal FOSS Exception, version 1.0. The app also includes the Microsoft Visual C++ runtime libraries those programs load, redistributed unmodified under Microsoft's Visual Studio license terms for distributable code. Their license text is inside the app, and each myflames release on GitHub carries their unmodified source code. The full list of notices is in the licenses folder inside the app.",
+  "icon": "icon-300.png",
+  "screenshots": [
+    {
+      "file": "screenshots/plan-visual-explain.png",
+      "caption": "Visual Explain draws a query plan as a diagram, with each operator's time, rows and loops."
+    },
+    {
+      "file": "screenshots/plan-flame-graph.png",
+      "caption": "The flame graph shows where the plan spends its time."
+    },
+    {
+      "file": "screenshots/query-editor.png",
+      "caption": "The Query editor runs SQL in tabs, each with its own session."
+    },
+    {
+      "file": "screenshots/server-health.png",
+      "caption": "Server Health reads throughput, connections and the InnoDB buffer pool, and flags what needs attention."
+    },
+    {
+      "file": "screenshots/home.png",
+      "caption": "Home lists your topologies and your server, database and SSH connections."
+    }
+  ]
+}
