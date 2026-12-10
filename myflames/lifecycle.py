@@ -246,6 +246,35 @@ def _is_redacted_frame(line):
 _PY_EXCEPTION = re.compile(r'^[A-Za-z_][\w.]*(?::|\s*$)')
 _PY_EXCEPTION_REDACTED = re.compile(r'^(?:[A-Za-z_]|\[redacted\])(?:[\w.]|\[redacted\])*(?::|\s*$)')
 _NOTE_PREFIX = re.compile(r'(?:NOTE|WARNING|INFO):', re.I)
+# MySQL Shell on Windows looks for global startup scripts under
+# %SystemDrive%\ProgramData (the ProfileList ProgramData value). Tools run
+# without SystemDrive (_clean_env), so Shell prints this one stderr line and
+# skips every startup script (mysql-shell utils_file.cc
+# get_global_config_path, base_shell.cc Base_shell::init_scripts). That is
+# wanted: with SystemDrive, MySQL Shell before 8.0.31 (Bug #34353095) would
+# run a global C:\ProgramData\MySQL\mysqlsh\mysqlshrc.py, a folder any local
+# user can create. The rest of the line is Windows' own, possibly translated,
+# error text. DEVELOPER_REFERENCE holds the prefix as the one source the
+# workspace's Shell output panel also reads (a test keeps them equal).
+# The tail has no character a browser draws as a line break (CR, LF, VT, FF,
+# NEL, U+2028, U+2029), the set the workspace's Shell output panel rejects too.
+_SHELL_PROGRAMDATA_LINE = re.compile('Error when gathering the PROGRAMDATA folder path: '
+                                     '[^\r\n\x0b\x0c\x85\u2028\u2029]{1,512}\\Z')
+
+
+def _expected_shell_stderr(line, index):
+    """True only for that exact line, matched from its first character, as the
+    first stderr line (*index* 0) of a tool run on Windows. Shell prints it
+    while it starts (Command_line_shell -> finish_init -> init_scripts),
+    before it connects, so no server text can come before it: a later line
+    with the same words (a server message with a line break) is shown."""
+    return index == 0 and _on_windows() and bool(_SHELL_PROGRAMDATA_LINE.match(line))
+
+
+def _on_windows():
+    return os.name == 'nt'
+
+
 _SHELL_ERROR_CODE = re.compile(
     r'^(?:'
     r'(?:(?:ERROR|mysqlsh\.(?:DBError|Error)):\s*)*'
@@ -319,7 +348,7 @@ def _pick_error_line(lines, redacted=False):
     candidates = []
     for index, raw in enumerate(lines):
         line = _strip_stdin_location(raw).strip()
-        if line and not _NOTE_PREFIX.match(line):
+        if line and not _NOTE_PREFIX.match(line) and not _expected_shell_stderr(raw, index):
             candidates.append((index, line))
     for index, line in candidates:
         if _ERROR_WORDS.search(' '.join(line.split())):
@@ -1454,12 +1483,22 @@ class LifecycleJob(object):
         self.marker = 'myflames_job_' + self.id + ':'
         self._guard_marker = None
         self._run_marker_seen = False
+        #: stderr lines this tool run has emitted (_expected_shell_stderr).
+        self._run_stderr_lines = 0
         #: The SSH tunnel watch found this tool run's tunnel lost, and the
         #: KILL QUERY it started for the run ((thread, outcome) of
         #: _start_kill_query, or None while no session id was known): the
         #: marker handler starts it when the marker line comes later.
         self._run_tunnel_lost = False
         self._run_kill = None
+        #: KILL QUERY calls still running (_kill_query), and the condition a
+        #: cancelled job waits on before it builds its result, so a cancel's
+        #: failure is in cancel_error when the job ends (_wait_for_kills).
+        self._kills_running = 0
+        self._kills_idle = threading.Condition(self.lock)
+        #: Set by LifecycleJobs.shutdown: the workspace is closing, so the
+        #: job does not wait for KILL QUERY answers (shutdown is bounded).
+        self._shutting_down = False
         self._started = False
         self.cancel_error = ''
         #: What a failure or cancel may leave behind; the operation sets it.
@@ -1535,8 +1574,12 @@ class LifecycleJob(object):
                 # The tunnel watch found the tunnel lost before this line was
                 # read, so it had no session to cancel: cancel it now, on the
                 # watch's own terms (process_tool waits for this KILL QUERY
-                # and words its failure by its outcome).
-                tunnel_kill = self._run_tunnel_lost and self._run_kill is None
+                # and words its failure by its outcome). After a Cancel the
+                # job reports "Cancelled" without that wait, so the KILL
+                # QUERY runs below as for any Cancel, and the cancelled job
+                # waits for it (_wait_for_kills) before it builds its result.
+                tunnel_kill = (self._run_tunnel_lost and self._run_kill is None
+                               and not self.cancelled.is_set())
                 if tunnel_kill:
                     self._run_kill = self._start_kill_query()
             if session is not None:
@@ -1546,6 +1589,12 @@ class LifecycleJob(object):
             return
         if stream == 'stdout' and self._guard_marker and raw == self._guard_marker:
             return
+        if stream == 'stderr':
+            with self.lock:
+                index, self._run_stderr_lines = self._run_stderr_lines, self._run_stderr_lines + 1
+                shell = self._tool_shell
+            if shell and _expected_shell_stderr(raw, index):
+                return  # Expected on Windows, never worth showing (_SHELL_PROGRAMDATA_LINE).
         use_echo = stream == 'stderr' and (self._echo_stderr is None or self._echo_stderr)
         if use_echo:
             cleaned = _ANSI.sub('', raw)
@@ -1643,6 +1692,8 @@ class LifecycleJob(object):
             self.result = _report_safe(self.work(self), self.passwords)
             self.state = 'cancelled' if self.cancelled.is_set() else 'done'
         except (Exception, KeyboardInterrupt) as exc:
+            if self.cancelled.is_set() and not getattr(exc, 'kills_waited', False):
+                self._wait_for_kills()
             code = exc.server_error_code if hasattr(exc, 'server_error_code') else dbops.error_code(str(exc))
             self.error = _safe(self._failure_message(exc), self.passwords)
             from .connection_groups import ProfileReadError
@@ -1736,6 +1787,33 @@ class LifecycleJob(object):
         return statement, None, False
 
     def _kill_query(self, connection_id=None, session=None):
+        with self.lock:
+            self._kills_running += 1
+        try:
+            return self._kill_query_now(connection_id, session)
+        finally:
+            self._kill_done()
+
+    def _kill_done(self):
+        with self.lock:
+            self._kills_running -= 1
+            if not self._kills_running:
+                self._kills_idle.notify_all()
+
+    def _wait_for_kills(self):
+        """Wait, at most TUNNEL_KILL_WAIT_SECONDS, for KILL QUERY calls still
+        running (a Cancel's, or the one the marker handler sends after a
+        Cancel), so their failure is in cancel_error when the job ends. Not
+        while the workspace closes: shutdown is bounded."""
+        deadline = time.monotonic() + TUNNEL_KILL_WAIT_SECONDS
+        with self.lock:
+            while self._kills_running and not self._shutting_down:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._kills_idle.wait(left)
+
+    def _kill_query_now(self, connection_id=None, session=None):
         # Only the job-owned session identified on its own stdout. Never use
         # a saved processlist id supplied by a caller. This is cancellation of
         # an already authorized operation, not an arbitrary kill endpoint.
@@ -1791,15 +1869,26 @@ class LifecycleJob(object):
         KILL QUERY (a new SSH tunnel to open first) never delays stopping the
         tool. Returns (thread, outcome) with outcome['sent'] set to its result
         when it ends, or None without a session."""
-        connection_id, session = self._session()
-        if not connection_id:
-            return None
+        with self.lock:
+            connection_id, session = self._session()
+            if not connection_id:
+                return None
+            # Counted before the thread starts, so a job that waits for KILL
+            # QUERY answers (_wait_for_kills) never misses this one.
+            self._kills_running += 1
         outcome = {}
 
         def kill():
-            outcome['sent'] = self._kill_query(connection_id, session)
+            try:
+                outcome['sent'] = self._kill_query_now(connection_id, session)
+            finally:
+                self._kill_done()
         thread = threading.Thread(target=kill, name='lifecycle-kill-query', daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            self._kill_done()
+            raise
         return thread, outcome
 
     def _signal(self, sig):
@@ -1838,8 +1927,20 @@ class LifecycleJob(object):
                 process.kill() if force else process.terminate()
 
     def cancel(self):
-        self.cancelled.set()
-        self._kill_query()
+        # One hold of the lock for three things: this KILL QUERY is counted, so
+        # a job that sees the flag also waits for its answer (_wait_for_kills);
+        # the flag is set, so a marker read later is cancelled by its handler;
+        # and the session the tool already named is read before process_tool,
+        # seeing the flag, can stop the tool and clear it.
+        with self.lock:
+            self._kills_running += 1
+            self.cancelled.set()
+            connection_id, session = self._session()
+        try:
+            if connection_id:
+                self._kill_query(connection_id, session)
+        finally:
+            self._kill_done()
         self._signal(signal.SIGTERM)
 
     def _measure(self, handle):
@@ -1931,6 +2032,7 @@ class LifecycleJob(object):
         self.check_cancel()
         with self.lock:
             self._run_marker_seen = False
+            self._run_stderr_lines = 0
             self._run_tunnel_lost, self._run_kill = False, None
         marker_seen = False
         resolved_echo = [False]
@@ -2055,8 +2157,8 @@ class LifecycleJob(object):
         tunnel_lost = False
         try:
             while proc.poll() is None:
-                if timeout and time.monotonic() - started > timeout:
-                    self.cancel()
+                if timeout and time.monotonic() - started > timeout and not self.cancelled.is_set():
+                    self.cancel()  # Once: the loop below stops the tool.
                 if output_file is not None and time.monotonic() - measured >= 0.5:
                     measured = time.monotonic()
                     self._measure(output_file)
@@ -2120,9 +2222,14 @@ class LifecycleJob(object):
             if kill is not None:
                 thread, outcome = kill
                 thread.join(TUNNEL_KILL_WAIT_SECONDS)
-                unconfirmed = thread.is_alive() or outcome.get('sent') is False
+                # Fail closed: a KILL QUERY thread that ended without a
+                # result is not a confirmed cancel.
+                unconfirmed = thread.is_alive() or outcome.get('sent') is not True
             error = self._tunnel_closed(argv, tunnel, unconfirmed, marker_seen)
             error.marker_seen = marker_seen
+            # Already waited for (TUNNEL_KILL_WAIT_SECONDS above): a Cancel
+            # that came during that wait does not make _run wait again.
+            error.kills_waited = True
             raise error
         from .connector import _client_text
         stdout = _client_text(captured['stdout'])
@@ -4593,8 +4700,14 @@ class LifecycleJobs(object):
             jobs.extend(self.runners)
         sessions = []
         for job in jobs:
-            sessions.append((job,) + job._session())
-            job.cancelled.set()
+            # The flag and the session in one hold of the job's lock, as
+            # cancel() does: a marker read after it gets its KILL QUERY from
+            # the marker handler, one read before it is in the session here.
+            with job.lock:
+                job._shutting_down = True
+                job.cancelled.set()
+                job._kills_idle.notify_all()
+                sessions.append((job,) + job._session())
         # No tool starts from here on; one being started is listed first.
         self.groups.close_spawning()
         for job, connection_id, session in sessions:
